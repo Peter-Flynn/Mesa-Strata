@@ -47,7 +47,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Block-level backups to a NixOS/ZFS server";
-    license = lib.licenses.mit;
+    license = lib.licenses.cc0;
     mainProgram = "strata";
     platforms = lib.platforms.linux;
   };
