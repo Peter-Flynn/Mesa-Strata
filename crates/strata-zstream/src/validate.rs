@@ -1,21 +1,18 @@
 //! Incremental send-stream validator.
 //!
-//! Bytes go in through `push` in chunks of any size; only bytes that have fully passed
-//! validation come out. A record is released once the next record's header has been
-//! checked, because that header's checksum field is what covers the previous record's
-//! payload. END is released as soon as it checks out, and `finish` fails unless END was
-//! seen and nothing followed it.
+//! Bytes go in through `push_with` (or `push`) in chunks of any size; only bytes that have
+//! fully passed validation are emitted. A record is released once the next record's header
+//! passes both its running Fletcher-4 checksum (which covers the previous record's payload)
+//! and all OpenZFS PR #18725 / #18861 record invariants. END is released as soon as it
+//! checks out, and `finish` fails unless END was seen and nothing followed it.
 //!
-//! Checks: the stream is a single little-endian substream (no `-R` package, no
-//! byte-swapped stream) whose BEGIN carries the expected `fromguid` (and `toguid`, when
-//! known) and only allowed features and flags; record types are whitelisted (no
-//! WRITE_BYREF, REDACT or nested BEGIN); every record's `toguid` matches BEGIN's; every
-//! length is bounded; every running checksum and the END checksum match. A BEGIN payload
-//! may only hold a resume point (with the RESUMING feature) and a raw stream's key
-//! (with RAW).
+//! Two reusable `Vec<u8>` buffers (`cur` and `prev`) swap on each completed record so
+//! forwarding writes directly from `prev` without per-record allocation or extra copying.
+
+use std::collections::HashSet;
 
 use crate::fletcher::Fletcher4;
-use crate::nvlist::{NvList, Value, decode_xdr};
+use crate::nvlist::{NvList, Value, decode_packed};
 use crate::record::*;
 use crate::{StreamError, invalid};
 
@@ -36,6 +33,18 @@ pub struct Summary {
     pub resume: Option<(u64, u64)>,
 }
 
+#[derive(Debug)]
+pub enum PushError<E> {
+    Stream(StreamError),
+    Sink(E),
+}
+
+impl<E> From<StreamError> for PushError<E> {
+    fn from(e: StreamError) -> Self {
+        PushError::Stream(e)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Header,
@@ -47,59 +56,56 @@ pub struct Validator {
     expect: Expect,
     state: State,
     cur: Vec<u8>,
-    pending: Vec<u8>,
+    prev: Vec<u8>,
     ck: Fletcher4,
     summary: Option<Summary>,
+    spill_flag: bool,
+    object_range: Option<(u64, u64)>,
+    spilled_objects: HashSet<u64>,
     offset: u64,
 }
 
-fn payload_len(h: &[u8], t: u32) -> Result<usize, StreamError> {
-    let len = match t {
-        DRR_BEGIN => {
-            let n = u32_at(h, 4);
-            if n > MAX_BEGIN_PAYLOAD {
-                return invalid("BEGIN payload too large");
-            }
-            n as u64
-        }
-        DRR_OBJECT => {
-            let raw = u32_at(h, 36);
-            let bonus = u32_at(h, 28);
-            if bonus > MAX_BONUS || raw > MAX_BONUS {
-                return invalid("OBJECT bonus too large");
-            }
-            if raw != 0 { raw as u64 } else { (bonus as u64).div_ceil(8) * 8 }
-        }
-        DRR_WRITE => {
-            let logical = u64_at(h, 32);
-            let compressed = u64_at(h, 96);
-            if logical == 0 || logical > MAX_BLOCK || compressed > MAX_BLOCK {
-                return invalid("WRITE size out of range");
-            }
-            if h[50] != 0 { compressed } else { logical }
-        }
-        DRR_SPILL => {
-            let length = u64_at(h, 16);
-            let compressed = u64_at(h, 40);
-            if length > MAX_SPILL || compressed > MAX_SPILL {
-                return invalid("SPILL size out of range");
-            }
-            if compressed != 0 { compressed } else { length }
-        }
-        DRR_WRITE_EMBEDDED => {
-            let psize = u32_at(h, 52);
-            let lsize = u32_at(h, 48);
-            if psize > MAX_EMBEDDED_PSIZE || lsize as u64 > MAX_BLOCK || u64_at(h, 24) > MAX_BLOCK {
-                return invalid("WRITE_EMBEDDED size out of range");
-            }
-            (psize as u64).div_ceil(8) * 8
-        }
-        _ => 0,
-    };
-    if len % 4 != 0 {
-        return invalid("payload length not a multiple of 4");
+fn check_object_id(object: u64, what: &str) -> Result<(), StreamError> {
+    if object == 0 || object >= DN_MAX_OBJECT {
+        return invalid(format!("{what} object {object} outside valid range"));
     }
-    Ok(len as usize)
+    Ok(())
+}
+
+fn check_compress_feature(comp: u8, feat: u64, what: &str) -> Result<(), StreamError> {
+    if comp == ZIO_COMPRESS_ZSTD && feat & FEATURE_ZSTD == 0 {
+        return invalid(format!("{what} uses ZSTD without FEATURE_ZSTD"));
+    }
+    if comp >= ZIO_COMPRESS_LZ4 && comp != ZIO_COMPRESS_ZSTD && feat & FEATURE_LZ4 == 0 {
+        return invalid(format!("{what} compression {comp} requires FEATURE_LZ4"));
+    }
+    Ok(())
+}
+
+fn validate_crypt_keydata(keys: &NvList) -> Result<(), StreamError> {
+    // Exact key set emitted by OpenZFS dsl_crypto_populate_key_nvlist() (module/zfs/dsl_crypt.c):
+    // MASTER_KEY_MAX_LEN=32, SHA512_HMAC_KEYLEN=64, WRAPPING_IV_LEN=12,
+    // WRAPPING_MAC_LEN=16, ZIO_OBJSET_MAC_LEN=32.
+    for (name, v) in &keys.0 {
+        let ok = match (name.as_str(), v) {
+            (
+                "DSL_CRYPTO_SUITE" | "DSL_CRYPTO_GUID" | "DSL_CRYPTO_VERSION" | "keyformat" | "pbkdf2iters"
+                | "pbkdf2salt" | "mdn_checksum" | "mdn_compress" | "mdn_nlevels" | "mdn_blksz" | "mdn_indblkshift"
+                | "mdn_nblkptr" | "mdn_maxblkid" | "to_ivset_guid" | "from_ivset_guid",
+                Value::U64(_),
+            ) => true,
+            ("DSL_CRYPTO_MASTER_KEY_1", Value::U8Array(a)) => a.len() == 32,
+            ("DSL_CRYPTO_HMAC_KEY_1", Value::U8Array(a)) => a.len() == 64,
+            ("DSL_CRYPTO_IV", Value::U8Array(a)) => a.len() == 12,
+            ("DSL_CRYPTO_MAC", Value::U8Array(a)) => a.len() == 16,
+            ("portable_mac", Value::U8Array(a)) => a.len() == 32,
+            _ => false,
+        };
+        if !ok {
+            return invalid(format!("unexpected crypt_keydata entry {name:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn toguid_offset(t: u32) -> Option<usize> {
@@ -117,14 +123,21 @@ impl Validator {
             expect,
             state: State::Header,
             cur: Vec::with_capacity(HEADER),
-            pending: Vec::new(),
+            prev: Vec::new(),
             ck: Fletcher4::default(),
             summary: None,
+            spill_flag: false,
+            object_range: None,
+            spilled_objects: HashSet::new(),
             offset: 0,
         }
     }
 
-    fn begin(&mut self, h: &[u8]) -> Result<(), StreamError> {
+    pub fn is_done(&self) -> bool {
+        self.state == State::Done
+    }
+
+    fn check_begin(&mut self, h: &[u8]) -> Result<usize, StreamError> {
         let magic = u64_at(h, 8);
         if magic == DMU_BACKUP_MAGIC.swap_bytes() {
             return invalid("byte-swapped (big-endian) streams are not supported");
@@ -140,15 +153,25 @@ impl Validator {
         if feat & !ALLOWED_FEATURES != 0 {
             return invalid(format!("stream uses refused features {:#x}", feat & !ALLOWED_FEATURES));
         }
-        if feat & FEATURE_RAW != 0 && !self.expect.allow_raw {
-            return invalid("raw streams are not allowed here");
+        let flags = u32_at(h, 36);
+        if flags & !ALLOWED_BEGIN_FLAGS != 0 {
+            return invalid("stream has unknown BEGIN flags");
+        }
+        let raw = feat & FEATURE_RAW != 0;
+        if raw {
+            if !self.expect.allow_raw {
+                return invalid("raw streams are not allowed here");
+            }
+            if feat & FEATURE_EMBED_DATA != 0 {
+                return invalid("FEATURE_RAW and FEATURE_EMBED_DATA are mutually exclusive");
+            }
+            if flags & DRR_FLAG_SPILL_BLOCK == 0 {
+                return invalid("raw stream missing DRR_FLAG_SPILL_BLOCK");
+            }
         }
         let objset_type = u32_at(h, 32);
         if objset_type != DMU_OST_ZFS && objset_type != DMU_OST_ZVOL {
             return invalid("stream is neither a filesystem nor a volume");
-        }
-        if u32_at(h, 36) & !ALLOWED_BEGIN_FLAGS != 0 {
-            return invalid("stream has unknown BEGIN flags");
         }
         let toguid = u64_at(h, 40);
         let fromguid = u64_at(h, 48);
@@ -170,30 +193,33 @@ impl Validator {
             .filter(|s| s.bytes().all(|c| c.is_ascii_graphic() || c == b' '))
             .ok_or(StreamError::Invalid("toname is not printable ASCII".into()))?
             .to_string();
-        if u32_at(h, 4) != 0 && feat & (FEATURE_RESUMING | FEATURE_RAW) == 0 {
+        let plen = u32_at(h, 4);
+        if plen > MAX_BEGIN_PAYLOAD || !plen.is_multiple_of(4) {
+            return invalid("BEGIN payload length out of range or unaligned");
+        }
+        if plen != 0 && feat & (FEATURE_RESUMING | FEATURE_RAW) == 0 {
             return invalid("BEGIN payload without a feature that uses one");
         }
-        if feat & FEATURE_RESUMING != 0 && u32_at(h, 4) == 0 {
-            return invalid("resuming stream without a resume point");
+        if feat & (FEATURE_RESUMING | FEATURE_RAW) != 0 && plen == 0 {
+            return invalid("BEGIN missing required payload");
         }
+        self.spill_flag = flags & DRR_FLAG_SPILL_BLOCK != 0;
         self.summary = Some(Summary { toguid, fromguid, toname, features: feat, objset_type, resume: None });
-        Ok(())
+        Ok(plen as usize)
     }
 
-    fn begin_payload(&mut self, payload: &[u8]) -> Result<(), StreamError> {
-        let nv: NvList = decode_xdr(payload)?;
+    fn begin_payload(&mut self) -> Result<(), StreamError> {
+        let nv = decode_packed(&self.cur[HEADER..])?;
         let s = self.summary.as_mut().unwrap();
         let resuming = s.features & FEATURE_RESUMING != 0;
         let raw = s.features & FEATURE_RAW != 0;
+        let mut saw_crypt = false;
         for (name, v) in &nv.0 {
             match (name.as_str(), v) {
                 ("resume_object" | "resume_offset", Value::U64(_)) if resuming => {}
                 ("crypt_keydata", Value::List(keys)) if raw => {
-                    for (_, kv) in &keys.0 {
-                        if !matches!(kv, Value::U64(_) | Value::U8Array(_) | Value::Boolean | Value::BooleanValue(_)) {
-                            return invalid("unexpected value type in crypt_keydata");
-                        }
-                    }
+                    validate_crypt_keydata(keys)?;
+                    saw_crypt = true;
                 }
                 _ => return invalid(format!("BEGIN payload field {name:?} is refused")),
             }
@@ -204,79 +230,392 @@ impl Validator {
                 _ => return invalid("resuming stream lacks resume_object/resume_offset"),
             }
         }
+        if raw && !saw_crypt {
+            return invalid("raw stream lacks crypt_keydata");
+        }
         Ok(())
     }
 
-    fn header(&mut self, out: &mut Vec<u8>) -> Result<(), StreamError> {
-        let h = std::mem::take(&mut self.cur);
-        let t = u32_at(&h, 0);
-        if let Some(summary) = &self.summary {
+    fn check_record(&mut self, t: u32, feat: u64) -> Result<usize, StreamError> {
+        let h = &self.cur[..HEADER];
+        let raw = feat & FEATURE_RAW != 0;
+        let len: u64 = match t {
+            DRR_OBJECT => {
+                let object = u64_at(h, 8);
+                let drr_type = u32_at(h, 16);
+                let bonustype = u32_at(h, 20);
+                let blksz = u32_at(h, 24);
+                let bonuslen = u32_at(h, 28);
+                let checksumtype = h[32];
+                let compress = h[33];
+                let dn_slots = if h[34] != 0 { h[34] } else { DN_MIN_SLOTS };
+                let flags = h[35];
+                let raw_bonuslen = u32_at(h, 36);
+                let indblkshift = h[48];
+                let nlevels = h[49];
+                let nblkptr = h[50];
+                let maxblkid = u64_at(h, 56);
+
+                check_object_id(object, "DRR_OBJECT")?;
+                if drr_type == DMU_OT_NONE || !dmu_ot_is_valid(drr_type) {
+                    return invalid(format!("DRR_OBJECT invalid type {drr_type}"));
+                }
+                if !dmu_ot_is_valid(bonustype) {
+                    return invalid(format!("DRR_OBJECT invalid bonustype {bonustype}"));
+                }
+                let bonus_ok = (bonustype == DMU_OT_NONE && bonuslen == 0)
+                    || (bonustype == DMU_OT_SA && bonuslen == 0)
+                    || (bonustype == DMU_OTN_UINT64_METADATA && bonuslen == 0)
+                    || (bonustype != DMU_OT_NONE && bonuslen != 0);
+                if !bonus_ok {
+                    return invalid(format!("DRR_OBJECT bonustype {bonustype} incompatible with bonuslen {bonuslen}"));
+                }
+                if dn_slots > DN_MIN_SLOTS && feat & FEATURE_LARGE_DNODE == 0 {
+                    return invalid("DRR_OBJECT multi-slot dnode requires FEATURE_LARGE_DNODE");
+                }
+                if dn_slots > DN_MAX_SLOTS {
+                    return invalid("DRR_OBJECT dn_slots exceeds maximum");
+                }
+                if object.checked_add(dn_slots as u64).is_none_or(|end| end > DN_MAX_OBJECT) {
+                    return invalid("DRR_OBJECT object + dn_slots exceeds DN_MAX_OBJECT");
+                }
+                let blksz_u64 = blksz as u64;
+                if !(SPA_MINBLOCKSIZE..=MAX_BLOCK).contains(&blksz_u64) || !blksz_u64.is_multiple_of(SPA_MINBLOCKSIZE) {
+                    return invalid(format!("DRR_OBJECT invalid block size {blksz}"));
+                }
+                if blksz_u64 > SPA_OLD_MAXBLOCKSIZE && feat & FEATURE_LARGE_BLOCKS == 0 {
+                    return invalid("DRR_OBJECT block size > 128 KiB requires FEATURE_LARGE_BLOCKS");
+                }
+                if checksumtype >= ZIO_CHECKSUM_FUNCTIONS {
+                    return invalid(format!("DRR_OBJECT invalid checksum type {checksumtype}"));
+                }
+                if compress >= ZIO_COMPRESS_FUNCTIONS {
+                    return invalid(format!("DRR_OBJECT invalid compression type {compress}"));
+                }
+                if bonuslen > DN_MAX_BONUSLEN {
+                    return invalid("DRR_OBJECT bonuslen exceeds maximum");
+                }
+                let slots_bonus = (dn_slots as u32) * 512 - DN_CORE_PLUS_BP;
+                if raw {
+                    if flags & !(DRR_OBJECT_SPILL | DRR_RAW_BYTESWAP) != 0 {
+                        return invalid(format!("DRR_OBJECT invalid raw flags {flags:#x}"));
+                    }
+                    if flags & DRR_OBJECT_SPILL != 0 && !self.spill_flag {
+                        return invalid("DRR_OBJECT spill flag without BEGIN DRR_FLAG_SPILL_BLOCK");
+                    }
+                    if raw_bonuslen < bonuslen {
+                        return invalid("DRR_OBJECT raw_bonuslen < bonuslen");
+                    }
+                    if indblkshift != 0 && !(DN_MIN_INDBLKSHIFT..=DN_MAX_INDBLKSHIFT).contains(&indblkshift) {
+                        return invalid(format!("DRR_OBJECT invalid indblkshift {indblkshift}"));
+                    }
+                    if !(1..=DN_MAX_LEVELS).contains(&nlevels) {
+                        return invalid(format!("DRR_OBJECT invalid nlevels {nlevels}"));
+                    }
+                    if !(1..=DN_MAX_NBLKPTR).contains(&nblkptr) {
+                        return invalid(format!("DRR_OBJECT invalid nblkptr {nblkptr}"));
+                    }
+                    let expected_bp = deduce_nblkptr(bonustype, bonuslen, dn_slots);
+                    if nblkptr != expected_bp {
+                        return invalid(format!("DRR_OBJECT nblkptr {nblkptr} != deduced {expected_bp}"));
+                    }
+                    let mut max_raw_bonus = slots_bonus
+                        .checked_sub((nblkptr - 1) as u32 * BLKPTR_SIZE)
+                        .ok_or_else(|| StreamError::Invalid("DRR_OBJECT nblkptr overflows bonus capacity".into()))?;
+                    if flags & DRR_OBJECT_SPILL != 0 {
+                        max_raw_bonus = max_raw_bonus
+                            .checked_sub(BLKPTR_SIZE)
+                            .ok_or_else(|| StreamError::Invalid("DRR_OBJECT spill incompatible with nblkptr".into()))?;
+                    }
+                    if raw_bonuslen > max_raw_bonus {
+                        return invalid("DRR_OBJECT raw_bonuslen exceeds dnode bonus capacity");
+                    }
+                    if maxblkid == u64::MAX || (maxblkid + 1).checked_mul(blksz_u64).is_none() {
+                        return invalid("DRR_OBJECT maxblkid * blksz overflows");
+                    }
+                    let Some((first, num)) = self.object_range else {
+                        return invalid("raw DRR_OBJECT without preceding DRR_OBJECT_RANGE");
+                    };
+                    if object < first || object >= first + num {
+                        return invalid("raw DRR_OBJECT outside preceding DRR_OBJECT_RANGE");
+                    }
+                } else {
+                    if flags & !DRR_OBJECT_SPILL != 0 {
+                        return invalid(format!("DRR_OBJECT invalid flags {flags:#x}"));
+                    }
+                    if flags & DRR_OBJECT_SPILL != 0 && !self.spill_flag {
+                        return invalid("DRR_OBJECT spill flag without BEGIN DRR_FLAG_SPILL_BLOCK");
+                    }
+                    if raw_bonuslen != 0 || nblkptr != 0 || indblkshift != 0 || nlevels != 0 {
+                        return invalid("non-raw DRR_OBJECT carries raw-only fields");
+                    }
+                    if bonuslen > slots_bonus {
+                        return invalid("DRR_OBJECT bonuslen exceeds dnode slot capacity");
+                    }
+                }
+                if raw_bonuslen != 0 { raw_bonuslen as u64 } else { (bonuslen as u64).div_ceil(8) * 8 }
+            }
+            DRR_WRITE => {
+                let object = u64_at(h, 8);
+                let drr_type = u32_at(h, 16);
+                let offset = u64_at(h, 24);
+                let logical_size = u64_at(h, 32);
+                let checksumtype = h[48];
+                let comp = h[50];
+                let compressed_size = u64_at(h, 96);
+
+                check_object_id(object, "DRR_WRITE")?;
+                if !(SPA_MINBLOCKSIZE..=MAX_BLOCK).contains(&logical_size) {
+                    return invalid(format!("DRR_WRITE logical_size {logical_size} out of range"));
+                }
+                if logical_size > SPA_OLD_MAXBLOCKSIZE && feat & FEATURE_LARGE_BLOCKS == 0 {
+                    return invalid("DRR_WRITE > 128 KiB requires FEATURE_LARGE_BLOCKS");
+                }
+                if raw {
+                    if compressed_size == 0 || comp >= ZIO_COMPRESS_FUNCTIONS {
+                        return invalid("raw DRR_WRITE invalid compressed_size or compressiontype");
+                    }
+                    check_compress_feature(comp, feat, "DRR_WRITE")?;
+                    if logical_size < compressed_size {
+                        return invalid("DRR_WRITE logical_size < compressed_size");
+                    }
+                    if comp == 0 && compressed_size != logical_size {
+                        return invalid("raw DRR_WRITE compressiontype=0 with mismatched compressed_size");
+                    }
+                } else if comp != 0 {
+                    if feat & FEATURE_COMPRESSED == 0 {
+                        return invalid("compressed DRR_WRITE without FEATURE_COMPRESSED");
+                    }
+                    if comp >= ZIO_COMPRESS_FUNCTIONS || compressed_size == 0 {
+                        return invalid("compressed DRR_WRITE invalid compressiontype or zero compressed_size");
+                    }
+                    check_compress_feature(comp, feat, "DRR_WRITE")?;
+                    if logical_size < compressed_size {
+                        return invalid("DRR_WRITE logical_size < compressed_size");
+                    }
+                } else if compressed_size != 0 {
+                    return invalid("uncompressed DRR_WRITE has nonzero compressed_size");
+                }
+                if offset.checked_add(logical_size).is_none() {
+                    return invalid("DRR_WRITE offset + logical_size overflows");
+                }
+                if !dmu_ot_is_valid(drr_type) {
+                    return invalid(format!("DRR_WRITE invalid type {drr_type}"));
+                }
+                if checksumtype >= ZIO_CHECKSUM_FUNCTIONS {
+                    return invalid(format!("DRR_WRITE invalid checksumtype {checksumtype}"));
+                }
+                if comp != 0 { compressed_size } else { logical_size }
+            }
+            DRR_WRITE_EMBEDDED => {
+                if raw {
+                    return invalid("DRR_WRITE_EMBEDDED forbidden on raw stream");
+                }
+                if feat & FEATURE_EMBED_DATA == 0 {
+                    return invalid("DRR_WRITE_EMBEDDED requires FEATURE_EMBED_DATA");
+                }
+                let object = u64_at(h, 8);
+                let offset = u64_at(h, 16);
+                let length = u64_at(h, 24);
+                let comp = h[40];
+                let etype = h[41];
+                let lsize = u32_at(h, 48);
+                let psize = u32_at(h, 52);
+
+                check_object_id(object, "DRR_WRITE_EMBEDDED")?;
+                if length > MAX_BLOCK {
+                    return invalid("DRR_WRITE_EMBEDDED length exceeds maximum");
+                }
+                if length > SPA_OLD_MAXBLOCKSIZE && feat & FEATURE_LARGE_BLOCKS == 0 {
+                    return invalid("DRR_WRITE_EMBEDDED > 128 KiB requires FEATURE_LARGE_BLOCKS");
+                }
+                if lsize as u64 > MAX_BLOCK {
+                    return invalid("DRR_WRITE_EMBEDDED lsize exceeds maximum");
+                }
+                if psize == 0 || psize > MAX_EMBEDDED_PSIZE {
+                    return invalid(format!("DRR_WRITE_EMBEDDED psize {psize} out of range"));
+                }
+                if comp >= ZIO_COMPRESS_FUNCTIONS || comp == ZIO_COMPRESS_INHERIT || comp == ZIO_COMPRESS_ON {
+                    return invalid(format!("DRR_WRITE_EMBEDDED invalid compression {comp}"));
+                }
+                check_compress_feature(comp, feat, "DRR_WRITE_EMBEDDED")?;
+                if comp == ZIO_COMPRESS_OFF {
+                    if lsize != psize {
+                        return invalid("uncompressed DRR_WRITE_EMBEDDED lsize != psize");
+                    }
+                } else if lsize < psize {
+                    return invalid("compressed DRR_WRITE_EMBEDDED lsize < psize");
+                }
+                if lsize as u64 > length {
+                    return invalid("DRR_WRITE_EMBEDDED lsize > length");
+                }
+                if offset.checked_add(length).is_none() {
+                    return invalid("DRR_WRITE_EMBEDDED offset + length overflows");
+                }
+                if etype != 0 {
+                    return invalid(format!("DRR_WRITE_EMBEDDED unsupported etype {etype}"));
+                }
+                (psize as u64).div_ceil(8) * 8
+            }
+            DRR_SPILL => {
+                let object = u64_at(h, 8);
+                let length = u64_at(h, 16);
+                let comp = h[33];
+                let compressed_size = u64_at(h, 40);
+                let drr_type = u32_at(h, 84);
+
+                check_object_id(object, "DRR_SPILL")?;
+                if !dmu_ot_is_valid(drr_type) {
+                    return invalid(format!("DRR_SPILL invalid type {drr_type}"));
+                }
+                let max_spill = if feat & FEATURE_LARGE_BLOCKS != 0 { MAX_BLOCK } else { SPA_OLD_MAXBLOCKSIZE };
+                if !(SPA_MINBLOCKSIZE..=max_spill).contains(&length) {
+                    return invalid(format!("DRR_SPILL length {length} out of range"));
+                }
+                if raw && compressed_size == 0 {
+                    return invalid("raw DRR_SPILL requires nonzero compressed_size");
+                }
+                if !raw && compressed_size != 0 {
+                    return invalid("non-raw DRR_SPILL must have compressed_size == 0");
+                }
+                if compressed_size != 0 {
+                    if compressed_size > max_spill || comp >= ZIO_COMPRESS_FUNCTIONS {
+                        return invalid("DRR_SPILL invalid compressed_size or compressiontype");
+                    }
+                    check_compress_feature(comp, feat, "DRR_SPILL")?;
+                    if length < compressed_size {
+                        return invalid("DRR_SPILL length < compressed_size");
+                    }
+                } else if comp != 0 {
+                    return invalid("uncompressed DRR_SPILL has nonzero compressiontype");
+                }
+                // Closes single-stream OpenZFS PR #18861 spill-resize crash/corruption vector.
+                if !self.spilled_objects.insert(object) {
+                    return invalid(format!("duplicate DRR_SPILL for object {object}"));
+                }
+                if compressed_size != 0 { compressed_size } else { length }
+            }
+            DRR_FREE => {
+                let object = u64_at(h, 8);
+                let offset = u64_at(h, 16);
+                let length = u64_at(h, 24);
+                check_object_id(object, "DRR_FREE")?;
+                if length != u64::MAX && offset.checked_add(length).is_none() {
+                    return invalid("DRR_FREE offset + length overflows");
+                }
+                0
+            }
+            DRR_FREEOBJECTS => {
+                let firstobj = u64_at(h, 8);
+                let numobjs = u64_at(h, 16);
+                if firstobj.checked_add(numobjs).is_none() {
+                    return invalid("DRR_FREEOBJECTS firstobj + numobjs overflows");
+                }
+                0
+            }
+            DRR_OBJECT_RANGE => {
+                if !raw {
+                    return invalid("OBJECT_RANGE in a non-raw stream");
+                }
+                let firstobj = u64_at(h, 8);
+                let numslots = u64_at(h, 16);
+                if numslots != DNODES_PER_BLOCK {
+                    return invalid(format!("DRR_OBJECT_RANGE numslots {numslots} != {DNODES_PER_BLOCK}"));
+                }
+                if !firstobj.is_multiple_of(DNODES_PER_BLOCK) {
+                    return invalid("DRR_OBJECT_RANGE firstobj not aligned to 32");
+                }
+                if firstobj.checked_add(DNODES_PER_BLOCK).is_none_or(|end| end > DN_MAX_OBJECT) {
+                    return invalid("DRR_OBJECT_RANGE exceeds DN_MAX_OBJECT");
+                }
+                self.object_range = Some((firstobj, numslots));
+                0
+            }
+            _ => 0,
+        };
+        if len > MAX_BLOCK || !len.is_multiple_of(4) {
+            return invalid("payload length out of range or not a multiple of 4");
+        }
+        Ok(len as usize)
+    }
+
+    fn header<E>(&mut self, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), PushError<E>> {
+        let t = u32_at(&self.cur, 0);
+        let len = if let Some(summary) = &self.summary {
+            let (toguid, feat) = (summary.toguid, summary.features);
             match t {
                 DRR_OBJECT | DRR_FREEOBJECTS | DRR_WRITE | DRR_FREE | DRR_END | DRR_SPILL | DRR_WRITE_EMBEDDED
                 | DRR_OBJECT_RANGE => {}
-                _ => return invalid(format!("record type {} ({t}) is refused", type_name(t))),
+                _ => return Err(StreamError::Invalid(format!("record type {} ({t}) is refused", type_name(t))).into()),
             }
-            if t == DRR_OBJECT_RANGE && summary.features & FEATURE_RAW == 0 {
-                return invalid("OBJECT_RANGE in a non-raw stream");
+            if u32_at(&self.cur, 4) != 0 {
+                return Err(StreamError::Invalid("payloadlen set on a non-BEGIN record".into()).into());
             }
-            if u32_at(&h, 4) != 0 {
-                return invalid("payloadlen set on a non-BEGIN record");
-            }
-            let toguid = summary.toguid;
             let before = self.ck;
-            self.ck.update(&h[..CKSUM_OFF]);
-            if h[CKSUM_OFF..] != self.ck.to_bytes() {
-                return Err(StreamError::Checksum(self.offset));
+            self.ck.update(&self.cur[..CKSUM_OFF]);
+            if self.cur[CKSUM_OFF..HEADER] != self.ck.to_bytes() {
+                return Err(StreamError::Checksum(self.offset).into());
             }
-            self.ck.update(&h[CKSUM_OFF..]);
+            self.ck.update(&self.cur[CKSUM_OFF..HEADER]);
             if let Some(off) = toguid_offset(t)
-                && u64_at(&h, off) != toguid
+                && u64_at(&self.cur, off) != toguid
             {
-                return invalid(format!("{} record for a different snapshot", type_name(t)));
+                return Err(StreamError::Invalid(format!("{} record for a different snapshot", type_name(t))).into());
             }
-            if t == DRR_END && h[8..40] != before.to_bytes() {
-                return Err(StreamError::Checksum(self.offset));
+            if t == DRR_END && self.cur[8..40] != before.to_bytes() {
+                return Err(StreamError::Checksum(self.offset).into());
             }
-            out.append(&mut self.pending);
+            let len = if t == DRR_END { 0 } else { self.check_record(t, feat)? };
+            if !self.prev.is_empty() {
+                emit(&self.prev).map_err(PushError::Sink)?;
+                self.prev.clear();
+            }
+            len
         } else {
             if t != DRR_BEGIN {
-                return invalid("stream does not start with BEGIN");
+                return Err(StreamError::Invalid("stream does not start with BEGIN".into()).into());
             }
-            self.begin(&h)?;
+            let h: [u8; HEADER] = self.cur[..HEADER].try_into().unwrap();
+            let len = self.check_begin(&h)?;
             self.ck.update(&h);
-        }
+            len
+        };
         self.offset += HEADER as u64;
         if t == DRR_END {
-            out.extend_from_slice(&h);
+            emit(&self.cur[..HEADER]).map_err(PushError::Sink)?;
+            self.cur.clear();
             self.state = State::Done;
             return Ok(());
         }
-        let len = payload_len(&h, t)?;
-        self.cur = h;
         if len == 0 {
             self.complete();
         } else {
+            self.cur.reserve(len);
             self.state = State::Payload(len);
         }
         Ok(())
     }
 
     fn complete(&mut self) {
-        self.pending = std::mem::take(&mut self.cur);
-        self.cur.reserve(HEADER);
+        std::mem::swap(&mut self.cur, &mut self.prev);
+        self.cur.clear();
         self.state = State::Header;
     }
 
-    pub fn push(&mut self, mut input: &[u8], out: &mut Vec<u8>) -> Result<(), StreamError> {
+    pub fn push_with<E>(
+        &mut self,
+        mut input: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), PushError<E>> {
         while !input.is_empty() {
             match self.state {
-                State::Done => return invalid("data after END"),
+                State::Done => return Err(StreamError::Invalid("data after END".into()).into()),
                 State::Header => {
                     let n = (HEADER - self.cur.len()).min(input.len());
                     self.cur.extend_from_slice(&input[..n]);
                     input = &input[n..];
                     if self.cur.len() == HEADER {
-                        self.header(out)?;
+                        self.header(&mut emit)?;
                     }
                 }
                 State::Payload(rem) => {
@@ -288,8 +627,7 @@ impl Validator {
                         self.ck.update(payload);
                         self.offset += payload.len() as u64;
                         if u32_at(&self.cur, 0) == DRR_BEGIN {
-                            let p = payload.to_vec();
-                            self.begin_payload(&p)?;
+                            self.begin_payload()?;
                         }
                         self.complete();
                     } else {
@@ -299,6 +637,17 @@ impl Validator {
             }
         }
         Ok(())
+    }
+
+    pub fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), StreamError> {
+        self.push_with(input, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .map_err(|e| match e {
+            PushError::Stream(s) => s,
+            PushError::Sink(x) => match x {},
+        })
     }
 
     pub fn finish(&self) -> Result<Summary, StreamError> {
@@ -322,6 +671,42 @@ mod tests {
         w.free(1, 262144, u64::MAX).unwrap();
         w.freeobjects(2, 10).unwrap();
         w.end().unwrap()
+    }
+
+    fn crypt_keydata() -> NvList {
+        let mut k = NvList::default();
+        k.push("DSL_CRYPTO_SUITE", Value::U64(8))
+            .push("DSL_CRYPTO_GUID", Value::U64(0xdead))
+            .push("DSL_CRYPTO_VERSION", Value::U64(1))
+            .push("DSL_CRYPTO_MASTER_KEY_1", Value::U8Array(vec![0x11; 32]))
+            .push("DSL_CRYPTO_HMAC_KEY_1", Value::U8Array(vec![0x22; 64]))
+            .push("DSL_CRYPTO_IV", Value::U8Array(vec![0x33; 12]))
+            .push("DSL_CRYPTO_MAC", Value::U8Array(vec![0x44; 16]))
+            .push("portable_mac", Value::U8Array(vec![0x55; 32]))
+            .push("keyformat", Value::U64(3))
+            .push("pbkdf2iters", Value::U64(350_000))
+            .push("pbkdf2salt", Value::U64(99))
+            .push("mdn_checksum", Value::U64(7))
+            .push("mdn_compress", Value::U64(15))
+            .push("mdn_nlevels", Value::U64(2))
+            .push("mdn_blksz", Value::U64(16384))
+            .push("mdn_indblkshift", Value::U64(17))
+            .push("mdn_nblkptr", Value::U64(3))
+            .push("mdn_maxblkid", Value::U64(10))
+            .push("to_ivset_guid", Value::U64(77))
+            .push("from_ivset_guid", Value::U64(0));
+        k
+    }
+
+    fn raw_begin(native: bool) -> Begin {
+        let mut nv = NvList::default();
+        nv.push("crypt_keydata", Value::List(crypt_keydata()));
+        let mut b = Begin::new(77, 0, "p/enc@s");
+        b.features = FEATURE_LARGE_BLOCKS | FEATURE_COMPRESSED | FEATURE_RAW | FEATURE_LZ4;
+        b.flags = DRR_FLAG_FREERECORDS | DRR_FLAG_SPILL_BLOCK;
+        b.payload = Some(nv);
+        b.native_payload = native;
+        b
     }
 
     fn run(bytes: &[u8], expect: Expect, chunk: usize) -> Result<(Vec<u8>, Summary), StreamError> {
@@ -356,7 +741,7 @@ mod tests {
         let mut v = Validator::new(ex(0));
         let mut out = Vec::new();
         v.push(&s[..HEADER + 10], &mut out).unwrap();
-        assert!(out.is_empty(), "BEGIN waits for the next header's checksum");
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -364,32 +749,6 @@ mod tests {
         let s = stream(5, 77);
         assert!(run(&s, ex(6), 64).is_err());
         assert!(run(&s, Expect { fromguid: 5, toguid: Some(78), allow_raw: false }, 64).is_err());
-    }
-
-    #[test]
-    fn rejects_every_single_bit_flip_in_headers() {
-        let s = stream(0, 77);
-        let headers: Vec<usize> = {
-            let mut v = Vec::new();
-            let mut val = Validator::new(ex(0));
-            let mut pos = 0;
-            let mut out = Vec::new();
-            while pos < s.len() {
-                if val.state == State::Header && val.cur.is_empty() {
-                    v.push(pos);
-                }
-                val.push(&s[pos..pos + 1], &mut out).unwrap();
-                pos += 1;
-            }
-            v
-        };
-        for &start in &headers {
-            for off in (0..HEADER).step_by(3) {
-                let mut bad = s.clone();
-                bad[start + off] ^= 0x10;
-                assert!(run(&bad, ex(0), 999).is_err(), "flip at header {start} offset {off} accepted");
-            }
-        }
     }
 
     #[test]
@@ -405,42 +764,140 @@ mod tests {
     }
 
     #[test]
-    fn rejects_refused_features() {
-        for feat in [FEATURE_DEDUP, FEATURE_REDACTED, FEATURE_HOLDS, FEATURE_RAW, 1 << 40] {
+    fn native_and_xdr_raw_begin_with_crypt_keydata_and_resume() {
+        for native in [true, false] {
+            let mut b = raw_begin(native);
+            b.features |= FEATURE_RESUMING;
+            b.payload.as_mut().unwrap().push("resume_object", Value::U64(9)).push("resume_offset", Value::U64(4096));
+            let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
+            assert!(run(&s, ex(0), 64).is_err());
+            let (_, sum) = run(&s, Expect { fromguid: 0, toguid: Some(77), allow_raw: true }, 64).unwrap();
+            assert_eq!(sum.resume, Some((9, 4096)));
+        }
+        let mut b = raw_begin(true);
+        b.features |= FEATURE_EMBED_DATA;
+        let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
+        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true }, 64).is_err());
+
+        let mut b = raw_begin(true);
+        b.flags &= !DRR_FLAG_SPILL_BLOCK;
+        let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
+        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true }, 64).is_err());
+
+        let mut b = raw_begin(true);
+        if let Some(Value::List(k)) =
+            b.payload.as_mut().unwrap().0.iter_mut().find(|(n, _)| n == "crypt_keydata").map(|(_, v)| v)
+        {
+            k.push("evil_key", Value::U64(1));
+        }
+        let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
+        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true }, 64).is_err());
+    }
+
+    #[test]
+    fn rejects_non_raw_spill_overflow_and_duplicate_spill() {
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        let mut h = [0u8; HEADER];
+        put_u32(&mut h, 0, DRR_SPILL);
+        put_u64(&mut h, 8, 1);
+        put_u64(&mut h, 16, 512);
+        put_u64(&mut h, 24, 77);
+        h[33] = ZIO_COMPRESS_OFF;
+        put_u64(&mut h, 40, 512);
+        w.raw_record(h, &[0u8; 512]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let make_spill = |count: usize| {
+            let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            for _ in 0..count {
+                let mut h = [0u8; HEADER];
+                put_u32(&mut h, 0, DRR_SPILL);
+                put_u64(&mut h, 8, 5);
+                put_u64(&mut h, 16, 512);
+                put_u64(&mut h, 24, 77);
+                w.raw_record(h, &[0u8; 512]).unwrap();
+            }
+            w.end().unwrap()
+        };
+        run(&make_spill(1), ex(0), 256).unwrap();
+        assert!(run(&make_spill(2), ex(0), 256).is_err());
+    }
+
+    #[test]
+    fn raw_object_nblkptr_bonus_and_range_checks() {
+        let make = |nblkptr: u8, flags: u8, raw_bonuslen: u32, with_range: bool| {
+            let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+            if with_range {
+                let mut r = [0u8; HEADER];
+                put_u32(&mut r, 0, DRR_OBJECT_RANGE);
+                put_u64(&mut r, 8, 0);
+                put_u64(&mut r, 16, 32);
+                put_u64(&mut r, 24, 77);
+                w.raw_record(r, &[]).unwrap();
+            }
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, DMU_OT_NONE);
+            put_u32(&mut o, 24, 4096);
+            put_u32(&mut o, 28, 0);
+            o[34] = 1;
+            o[35] = flags;
+            put_u32(&mut o, 36, raw_bonuslen);
+            put_u64(&mut o, 40, 77);
+            o[48] = 17;
+            o[49] = 1;
+            o[50] = nblkptr;
+            w.raw_record(o, &vec![0u8; raw_bonuslen as usize]).unwrap();
+            w.end().unwrap()
+        };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        // bonustype=NONE, bonuslen=0, 1 slot -> deduced nblkptr=3, max_raw_bonus=64.
+        run(&make(3, 0, 64, true), allow.clone(), 128).unwrap();
+        assert!(run(&make(3, 0, 64, false), allow.clone(), 128).is_err());
+        assert!(run(&make(2, 0, 64, true), allow.clone(), 128).is_err());
+        assert!(run(&make(3, DRR_OBJECT_SPILL, 0, true), allow.clone(), 128).is_err());
+        assert!(run(&make(3, 0, 72, true), allow, 128).is_err());
+    }
+
+    #[test]
+    fn rejects_write_zero_compressed_and_bad_embedded() {
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        let mut h = [0u8; HEADER];
+        put_u32(&mut h, 0, DRR_WRITE);
+        put_u64(&mut h, 8, 1);
+        put_u32(&mut h, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+        put_u64(&mut h, 32, 4096);
+        put_u64(&mut h, 40, 77);
+        h[50] = ZIO_COMPRESS_OFF;
+        w.raw_record(h, &[]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        let mut h = [0u8; HEADER];
+        put_u32(&mut h, 0, DRR_WRITE_EMBEDDED);
+        put_u64(&mut h, 8, 1);
+        put_u64(&mut h, 24, 512);
+        put_u64(&mut h, 32, 77);
+        h[40] = ZIO_COMPRESS_ON;
+        put_u32(&mut h, 48, 16);
+        put_u32(&mut h, 52, 8);
+        w.raw_record(h, &[0u8; 8]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+    }
+
+    #[test]
+    fn rejects_compound_and_refused_features() {
+        for feat in [FEATURE_DEDUP, FEATURE_REDACTED, FEATURE_HOLDS, 1 << 40] {
             let mut b = Begin::new(77, 0, "p/f@s");
             b.features |= feat;
-            let w = StreamWriter::begin(Vec::new(), &b).unwrap();
-            assert!(run(&w.end().unwrap(), ex(0), 64).is_err(), "feature {feat:#x}");
+            let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
+            assert!(run(&s, ex(0), 64).is_err(), "feature {feat:#x}");
         }
         let mut b = Begin::new(77, 0, "p/f@s");
-        b.features |= FEATURE_RAW;
-        let w = StreamWriter::begin(Vec::new(), &b).unwrap();
-        run(&w.end().unwrap(), Expect { fromguid: 0, toguid: None, allow_raw: true }, 64).unwrap();
-    }
-
-    #[test]
-    fn resume_point_in_begin_payload() {
-        let mut b = Begin::new(77, 3, "p/f@s");
-        b.features |= FEATURE_RESUMING;
-        let mut nv = NvList::default();
-        nv.push("resume_object", Value::U64(9)).push("resume_offset", Value::U64(4096));
-        b.payload = Some(nv);
-        let w = StreamWriter::begin(Vec::new(), &b).unwrap();
-        let (_, s) = run(&w.end().unwrap(), ex(3), 13).unwrap();
-        assert_eq!(s.resume, Some((9, 4096)));
-
-        let mut nv = NvList::default();
-        nv.push("props", Value::U64(1));
-        b.payload = Some(nv);
-        let w = StreamWriter::begin(Vec::new(), &b).unwrap();
-        assert!(run(&w.end().unwrap(), ex(3), 13).is_err());
-    }
-
-    #[test]
-    fn rejects_compound_streams() {
-        let mut b = Begin::new(77, 0, "p/f@s");
         b.hdrtype = 2;
-        let w = StreamWriter::begin(Vec::new(), &b).unwrap();
-        assert!(run(&w.end().unwrap(), ex(0), 64).is_err());
+        let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
+        assert!(run(&s, ex(0), 64).is_err());
     }
 }

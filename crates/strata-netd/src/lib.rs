@@ -17,7 +17,6 @@ use strata_proto::msg::{AuthMode, ErrorCode, HeadRef, Msg, PROTOCOL_VERSION, Res
 use strata_proto::names::valid_name;
 use strata_proto::session::Session;
 use strata_proto::zipc::{ZReq, ZResp};
-use strata_zstream::{Expect, Validator};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -143,13 +142,10 @@ fn handshake(tcp: TcpStream, z: &Zfsd) -> anyhow::Result<Option<(Session, String
 
 struct Receiving {
     pipe: File,
-    v: Validator,
-    out: Vec<u8>,
     forwarded: u64,
 }
 
 struct Backup {
-    resume_toguid: Option<u64>,
     rx: Option<Receiving>,
 }
 
@@ -161,7 +157,7 @@ fn ready(s: &mut Session, r: ZResp) -> anyhow::Result<Option<Backup>> {
                 head: head.map(|(name, guid)| HeadRef { name, guid }),
                 resume,
             })?;
-            Ok(Some(Backup { resume_toguid: resume.map(|r| r.toguid), rx: None }))
+            Ok(Some(Backup { rx: None }))
         }
         other => {
             s.writer.send_now(&zresp_to_msg(other))?;
@@ -220,7 +216,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 };
                 s.writer.send_now(&reply)?;
             }
-            Msg::BeginBackup { source, kind, .. } => {
+            Msg::BeginBackup { source, kind, raw, .. } => {
                 if backup.is_some() {
                     bail!("BeginBackup during a backup");
                 }
@@ -230,7 +226,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     continue;
                 }
                 log::info!("{client}: backup of {source} requested");
-                let r = z.call(&ZReq::BeginBackup { source, kind })?;
+                let r = z.call(&ZReq::BeginBackup { source, kind, raw })?;
                 backup = ready(&mut s, r)?;
             }
             Msg::DiscardResume => {
@@ -245,18 +241,9 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if b.rx.is_none() {
                     let (resp, fd) = z.call_fd(&ZReq::StartReceive, None)?;
                     match (resp, fd) {
-                        (ZResp::ReceiveReady { expected_fromguid }, Some(fd)) => {
+                        (ZResp::ReceiveReady, Some(fd)) => {
                             fault::point("netd.receive.started");
-                            b.rx = Some(Receiving {
-                                pipe: File::from(fd),
-                                v: Validator::new(Expect {
-                                    fromguid: expected_fromguid,
-                                    toguid: b.resume_toguid,
-                                    allow_raw: true,
-                                }),
-                                out: Vec::with_capacity(ZFS_CHUNK * 2),
-                                forwarded: 0,
-                            });
+                            b.rx = Some(Receiving { pipe: File::from(fd), forwarded: 0 });
                         }
                         (other, _) => {
                             s.writer.send_now(&zresp_to_msg(other))?;
@@ -266,38 +253,29 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     }
                 }
                 let rx = b.rx.as_mut().unwrap();
-                let res =
-                    rx.v.push(&data, &mut rx.out).map_err(|e| (ErrorCode::Validation, e.to_string())).and_then(|_| {
-                        rx.pipe
-                            .write_all(&rx.out)
-                            .map_err(|e| (ErrorCode::Internal, format!("zfs receive stopped reading: {e}")))
-                    });
+                let res = rx.pipe.write_all(&data);
                 let before = rx.forwarded;
-                rx.forwarded += rx.out.len() as u64;
+                rx.forwarded += data.len() as u64;
                 if before < MIDSTREAM && rx.forwarded >= MIDSTREAM {
                     fault::point("netd.receive.midstream");
                 }
-                rx.out.clear();
-                if let Err((code, message)) = res {
-                    log::warn!("{client}: backup stream refused: {message}");
-                    // Closes the receive pipe before Abort: zfsd waits for `zfs receive` to
-                    // exit, and the receive only sees EOF once this write end is gone.
+                if let Err(e) = res {
+                    // Close pipe1.w before Abort so zfsd can reap strata-zvalidate and recover
+                    // any validation diagnostic.
                     drop(backup.take());
-                    z.call(&ZReq::Abort)?;
-                    s.writer.send_now(&Msg::Error { code, message })?;
+                    let reply = match z.call(&ZReq::Abort)? {
+                        ZResp::Error { code, message } => Msg::Error { code, message },
+                        _ => Msg::Error { code: ErrorCode::Internal, message: format!("receive pipe closed: {e}") },
+                    };
+                    log::warn!("{client}: backup stream refused: {reply:?}");
+                    s.writer.send_now(&reply)?;
                     return Ok(());
                 }
             }
             Msg::Commit { generation, meta } => {
                 let Some(mut b) = backup.take() else { bail!("Commit outside a backup") };
                 let Some(rx) = b.rx.take() else { bail!("Commit before any stream data") };
-                if let Err(e) = rx.v.finish() {
-                    drop(rx);
-                    z.call(&ZReq::Abort)?;
-                    s.writer.send_now(&Msg::Error { code: ErrorCode::Validation, message: e.to_string() })?;
-                    return Ok(());
-                }
-                // zfsd's Commit waits for `zfs receive` to exit, which needs EOF on this pipe.
+                // Close pipe1.w before Commit so strata-zvalidate sees EOF after DRR_END.
                 drop(rx.pipe);
                 fault::point("netd.commit.sent");
                 match z.call(&ZReq::Commit { generation, interval_secs: meta.interval_secs })? {
@@ -310,7 +288,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
             }
             Msg::Abort => {
                 drop(backup.take());
-                z.call(&ZReq::Abort)?;
+                let _ = z.call(&ZReq::Abort)?;
                 return Ok(());
             }
             Msg::Rebase { source, snapshot } => {

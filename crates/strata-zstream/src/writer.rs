@@ -4,7 +4,7 @@
 use std::io::{self, Write};
 
 use crate::fletcher::Fletcher4;
-use crate::nvlist::{NvList, encode_xdr};
+use crate::nvlist::{NvList, encode_native, encode_xdr};
 use crate::record::*;
 
 #[derive(Clone, Debug)]
@@ -18,6 +18,7 @@ pub struct Begin {
     pub flags: u32,
     pub creation: u64,
     pub payload: Option<NvList>,
+    pub native_payload: bool,
 }
 
 impl Begin {
@@ -32,6 +33,7 @@ impl Begin {
             flags: DRR_FLAG_FREERECORDS,
             creation: 0,
             payload: None,
+            native_payload: false,
         }
     }
 }
@@ -55,8 +57,15 @@ impl<W: Write> StreamWriter<W> {
         put_u64(&mut h, 48, b.fromguid);
         assert!(b.toname.len() < MAXNAMELEN);
         h[56..56 + b.toname.len()].copy_from_slice(b.toname.as_bytes());
-        let mut payload = b.payload.as_ref().map(encode_xdr).unwrap_or_default();
-        payload.resize(payload.len().div_ceil(8) * 8, 0);
+        let payload = match &b.payload {
+            Some(nv) if b.native_payload => encode_native(nv),
+            Some(nv) => {
+                let mut p = encode_xdr(nv);
+                p.resize(p.len().div_ceil(8) * 8, 0);
+                p
+            }
+            None => Vec::new(),
+        };
         put_u32(&mut h, 4, payload.len() as u32);
         let mut sw = StreamWriter { w, ck: Fletcher4::default(), toguid: b.toguid };
         sw.ck.update(&h);
@@ -66,7 +75,7 @@ impl<W: Write> StreamWriter<W> {
         Ok(sw)
     }
 
-    fn record(&mut self, mut h: [u8; HEADER], payload: &[u8]) -> io::Result<()> {
+    pub fn raw_record(&mut self, mut h: [u8; HEADER], payload: &[u8]) -> io::Result<()> {
         self.ck.update(&h[..CKSUM_OFF]);
         h[CKSUM_OFF..].copy_from_slice(&self.ck.to_bytes());
         self.ck.update(&h[CKSUM_OFF..]);
@@ -75,11 +84,16 @@ impl<W: Write> StreamWriter<W> {
         self.w.write_all(payload)
     }
 
+    fn record(&mut self, h: [u8; HEADER], payload: &[u8]) -> io::Result<()> {
+        self.raw_record(h, payload)
+    }
+
     pub fn object(&mut self, object: u64, blksz: u32, bonus: &[u8]) -> io::Result<()> {
         let mut h = [0u8; HEADER];
         put_u32(&mut h, 0, DRR_OBJECT);
         put_u64(&mut h, 8, object);
         put_u32(&mut h, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+        put_u32(&mut h, 20, if bonus.is_empty() { DMU_OT_NONE } else { DMU_OT_SA });
         put_u32(&mut h, 24, blksz);
         put_u32(&mut h, 28, bonus.len() as u32);
         h[34] = 1;

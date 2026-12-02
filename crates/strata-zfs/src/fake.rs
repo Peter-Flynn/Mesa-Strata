@@ -310,7 +310,7 @@ fn gen_stream(
     b.objset_type = if kind == DsType::Volume { DMU_OST_ZVOL } else { DMU_OST_ZFS };
     b.creation = s.creation as u64;
     b.features = 0;
-    if flags.embed {
+    if flags.embed && !flags.raw {
         b.features |= FEATURE_EMBED_DATA;
     }
     if flags.large_block {
@@ -321,6 +321,7 @@ fn gen_stream(
     }
     if flags.raw {
         b.features |= FEATURE_RAW;
+        b.flags |= DRR_FLAG_SPILL_BLOCK;
     }
     if let Some((o, off)) = resume {
         b.features |= FEATURE_RESUMING;
@@ -369,7 +370,7 @@ impl Apply {
         match u32_at(h, 0) {
             DRR_OBJECT => {
                 let id = u64_at(h, 8);
-                let len = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                let len = payload.get(..8).map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap()));
                 self.lengths.insert(id, len);
                 let o = self.objects.entry(id).or_insert(Live { data: Vec::new(), birth: RECEIVING_TXG });
                 o.birth = RECEIVING_TXG;
@@ -1053,7 +1054,7 @@ mod tests {
         a.create_pool("rpool").unwrap();
         b.create_pool("tank").unwrap();
         a.create("rpool/d", &[]).unwrap();
-        for i in 0..40 {
+        for i in 1..=40 {
             a.write_object("rpool/d", i, &vec![i as u8; 200_000]).unwrap();
         }
         a.snapshot(&["rpool/d@s".into()], &[]).unwrap();

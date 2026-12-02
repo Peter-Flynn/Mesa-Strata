@@ -2,7 +2,7 @@
 //!
 //! Descriptors travel with three messages: `Connect` carries netd's accepted TCP socket
 //! (sent before netd reads a byte from the network, so zfsd learns the peer address from
-//! the kernel, not from netd), `ReceiveReady` carries the write end of the `zfs receive`
+//! the kernel, not from netd), `ReceiveReady` carries the write end of the `strata-zvalidate`
 //! stdin pipe, and `RestoreReady` the read end of the send pipe.
 
 use crate::hs::RejectReason;
@@ -22,7 +22,7 @@ pub enum ZReq {
     Confirm { ta: [u8; 64] },
     ListSources,
     ListSnapshots { source: String },
-    BeginBackup { source: String, kind: SourceKind },
+    BeginBackup { source: String, kind: SourceKind, raw: bool },
     DiscardResume,
     StartReceive,
     Commit { generation: u64, interval_secs: Option<u64> },
@@ -44,7 +44,7 @@ pub enum ZResp {
     ListEnd,
     Ready { server_gen: u64, head: Option<(String, u64)>, resume: Option<ResumePoint> },
     Busy { retry_after_ms: u32 },
-    ReceiveReady { expected_fromguid: u64 },
+    ReceiveReady,
     Committed { snapshot: String },
     RestoreReady { fromguid: u64, toguid: u64 },
     Error { code: ErrorCode, message: String },
@@ -174,7 +174,9 @@ impl ZReq {
             ZReq::Confirm { ta } => Enc::new(4).bytes(ta).finish(),
             ZReq::ListSources => Enc::new(5).finish(),
             ZReq::ListSnapshots { source } => Enc::new(6).str(source, NAME_MAX).finish(),
-            ZReq::BeginBackup { source, kind } => Enc::new(7).str(source, NAME_MAX).u8(kind_to(*kind)).finish(),
+            ZReq::BeginBackup { source, kind, raw } => {
+                Enc::new(7).str(source, NAME_MAX).u8(kind_to(*kind)).bool(*raw).finish()
+            }
             ZReq::DiscardResume => Enc::new(8).finish(),
             ZReq::StartReceive => Enc::new(9).finish(),
             ZReq::Commit { generation, interval_secs } => {
@@ -206,7 +208,7 @@ impl ZReq {
             4 => ZReq::Confirm { ta: d.array()? },
             5 => ZReq::ListSources,
             6 => ZReq::ListSnapshots { source: d.str(NAME_MAX)? },
-            7 => ZReq::BeginBackup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)? },
+            7 => ZReq::BeginBackup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)?, raw: d.bool()? },
             8 => ZReq::DiscardResume,
             9 => ZReq::StartReceive,
             10 => ZReq::Commit { generation: d.u64()?, interval_secs: get_opt_u64(&mut d)? },
@@ -268,7 +270,7 @@ impl ZResp {
                 e.finish()
             }
             ZResp::Busy { retry_after_ms } => Enc::new(10).u32(*retry_after_ms).finish(),
-            ZResp::ReceiveReady { expected_fromguid } => Enc::new(11).u64(*expected_fromguid).finish(),
+            ZResp::ReceiveReady => Enc::new(11).finish(),
             ZResp::Committed { snapshot } => Enc::new(12).str(snapshot, SNAP_MAX).finish(),
             ZResp::RestoreReady { fromguid, toguid } => Enc::new(13).u64(*fromguid).u64(*toguid).finish(),
             ZResp::Error { code, message } => Enc::new(14).u8(code_to(*code)).str(message, TEXT_MAX).finish(),
@@ -303,7 +305,7 @@ impl ZResp {
                 ZResp::Ready { server_gen, head: name.map(|n| (n, guid)), resume }
             }
             10 => ZResp::Busy { retry_after_ms: d.u32()? },
-            11 => ZResp::ReceiveReady { expected_fromguid: d.u64()? },
+            11 => ZResp::ReceiveReady,
             12 => ZResp::Committed { snapshot: d.str(SNAP_MAX)? },
             13 => ZResp::RestoreReady { fromguid: d.u64()?, toguid: d.u64()? },
             14 => ZResp::Error { code: code_from(d.u8()?)?, message: d.str(TEXT_MAX)? },
@@ -327,7 +329,7 @@ mod tests {
             ZReq::CpaceA { ya: [1; 32] },
             ZReq::Confirm { ta: [2; 64] },
             ZReq::ListSnapshots { source: "home".into() },
-            ZReq::BeginBackup { source: "home".into(), kind: SourceKind::Zvol },
+            ZReq::BeginBackup { source: "home".into(), kind: SourceKind::Zvol, raw: true },
             ZReq::Commit { generation: 4, interval_secs: Some(3600) },
             ZReq::Commit { generation: 4, interval_secs: None },
             ZReq::BeginRestore { source: "home".into(), snapshot: "s".into(), from: Some("t".into()) },
@@ -351,6 +353,7 @@ mod tests {
                 resume: Some(ResumePoint { fromguid: 1, toguid: 2, object: 3, offset: 4, raw: true }),
             },
             ZResp::Ready { server_gen: 0, head: None, resume: None },
+            ZResp::ReceiveReady,
             ZResp::Committed { snapshot: "strata-x-g4".into() },
             ZResp::error(ErrorCode::Validation, "bad\0stream"),
         ];

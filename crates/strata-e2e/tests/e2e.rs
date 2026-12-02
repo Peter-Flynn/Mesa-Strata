@@ -580,10 +580,12 @@ fn t_busy_and_one_session_per_source() -> anyhow::Result<()> {
     fill(&w.client, "rpool/home", 8, 2, 1000)?;
     let cfg = ClientConfig::load(&w.path("nas.json"))?;
     let (net, mut child) = spawn_net(&cfg)?;
-    let r = net.call(&CReq::Backup { source: "home".into(), kind: strata_proto::msg::SourceKind::Dataset })?;
+    let r =
+        net.call(&CReq::Backup { source: "home".into(), kind: strata_proto::msg::SourceKind::Dataset, raw: false })?;
     ensure!(matches!(r, CResp::Ready { .. }), "{r:?}");
     let (net2, mut child2) = spawn_net(&cfg)?;
-    let r = net2.call(&CReq::Backup { source: "other".into(), kind: strata_proto::msg::SourceKind::Dataset })?;
+    let r =
+        net2.call(&CReq::Backup { source: "other".into(), kind: strata_proto::msg::SourceKind::Dataset, raw: false })?;
     ensure!(matches!(r, CResp::Busy { .. }), "second session should be busy: {r:?}");
     drop(net);
     drop(net2);
@@ -748,6 +750,87 @@ fn t_rebase_after_replace() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
+    use std::io::Write;
+    use strata_proto::msg::{ErrorCode, SourceKind};
+    use strata_zstream::record::{DRR_SPILL, HEADER, put_u32, put_u64};
+    use strata_zstream::writer::{Begin, StreamWriter};
+
+    let send_stream = |cfg: &ClientConfig, source: &str, raw: bool, stream: Vec<u8>| -> anyhow::Result<CResp> {
+        let (net, mut child) = spawn_net(cfg)?;
+        let r = net.call(&CReq::Backup { source: source.into(), kind: SourceKind::Dataset, raw })?;
+        if !matches!(r, CResp::Ready { .. }) {
+            drop(net);
+            let _ = child.wait();
+            return Ok(r);
+        }
+        let (r_fd, w_fd) = strata_zfs::pipe()?;
+        net.send(&CReq::Stream, Some(&r_fd))?;
+        drop(r_fd);
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::File::from(w_fd);
+            let _ = f.write_all(&stream);
+        });
+        let resp = net.call(&CReq::StreamDone { ok: true, interval_secs: None })?;
+        let _ = writer.join();
+        drop(net);
+        let _ = child.wait();
+        Ok(resp)
+    };
+
+    let bad_spill_stream = |toguid: u64| -> anyhow::Result<Vec<u8>> {
+        let mut sw = StreamWriter::begin(Vec::new(), &Begin::new(toguid, 0, "rpool/home@s1"))?;
+        // Emit >16 records so Fake checkpoints partial state before the bad record arrives.
+        for o in 1..=20u64 {
+            sw.object(o, 512, &512u64.to_le_bytes())?;
+            sw.write(o, 0, &[o as u8; 512])?;
+        }
+        // Non-raw DRR_SPILL with nonzero compressed_size triggers OpenZFS 2.4.4's spill bug.
+        let mut spill = [0u8; HEADER];
+        put_u32(&mut spill, 0, DRR_SPILL);
+        put_u64(&mut spill, 8, 1);
+        put_u64(&mut spill, 16, 512);
+        put_u64(&mut spill, 24, toguid);
+        put_u64(&mut spill, 32, 512);
+        sw.raw_record(spill, &[0u8; 512])?;
+        Ok(sw.end()?)
+    };
+
+    let mut w = World::new()?;
+    let cfg = ClientConfig::load(&w.path("nas.json"))?;
+
+    let r = send_stream(&cfg, "home", true, Vec::new())?;
+    ensure!(matches!(r, CResp::Error { code: ErrorCode::BadRequest, .. }), "expected BadRequest for raw: {r:?}");
+
+    let r = send_stream(&cfg, "home", false, bad_spill_stream(0x1111)?)?;
+    ensure!(matches!(r, CResp::Error { code: ErrorCode::Validation, .. }), "expected Validation: {r:?}");
+    w.reap_netds();
+    ensure!(!w.server.exists(w.server_ds())?, "fresh rejected receive left a dataset behind");
+
+    fill(&w.client, "rpool/home", 12, 30, 200_000)?;
+    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")])?;
+    let (st, _, _) = w.client_cmd("nas.json", &["backup", "home"])?;
+    ensure!(!st.success(), "backup should have been cut off");
+    w.reap_netds();
+    w.set_env(&[])?;
+    let t = Instant::now();
+    while !w.server.has_partial(w.server_ds())? {
+        ensure!(t.elapsed() < Duration::from_secs(10), "no partial receive state on the server");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let tok_before = w.server.get_prop(w.server_ds(), "receive_resume_token")?.unwrap();
+    let r = send_stream(&cfg, "home", false, bad_spill_stream(0x9999)?)?;
+    ensure!(matches!(r, CResp::Error { code: ErrorCode::Validation, .. }), "expected Validation on bad resume: {r:?}");
+    w.reap_netds();
+    ensure!(
+        w.server.get_prop(w.server_ds(), "receive_resume_token")?.as_deref() == Some(tok_before.as_str()),
+        "validation error wiped a pre-existing valid resume token"
+    );
+    w.backup()?;
+    w.check_converged()?;
+    Ok(())
+}
+
 type TestFn = fn() -> anyhow::Result<()>;
 
 fn main() {
@@ -772,6 +855,7 @@ fn main() {
         ("restore_full_and_replace", t_restore_full_and_replace),
         ("restore_errors", t_restore_errors),
         ("resume_after_interrupted_stream", t_resume_after_interrupted_stream),
+        ("zvalidate_rejection_and_allow_raw", t_zvalidate_rejection_and_allow_raw),
         ("busy_and_one_session_per_source", t_busy_and_one_session_per_source),
         ("rebase_after_replace", t_rebase_after_replace),
         ("crash_inside_replace", t_crash_inside_replace),

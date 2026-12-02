@@ -78,9 +78,9 @@ fn expect_ready(r: CResp) -> anyhow::Result<Option<Ready>> {
     }
 }
 
-fn begin(net: &NetClient, source: &str, kind: SourceKind, retry_scale: f64) -> anyhow::Result<Ready> {
+fn begin(net: &NetClient, source: &str, kind: SourceKind, raw: bool, retry_scale: f64) -> anyhow::Result<Ready> {
     for attempt in 0..=MAX_BUSY_RETRIES {
-        let r = net.call(&CReq::Backup { source: source.into(), kind })?;
+        let r = net.call(&CReq::Backup { source: source.into(), kind, raw })?;
         let retry = match &r {
             CResp::Busy { retry_after_ms } => *retry_after_ms,
             _ => 0,
@@ -239,7 +239,7 @@ pub fn backup(
     };
     let cx = Ctx { zfs, net, source, src, ds, flags: SendFlags::standard(src.raw), interval_secs };
     let mut out = Outcome::default();
-    let mut ready = begin(net, source, kind, busy_retry_scale)?;
+    let mut ready = begin(net, source, kind, src.raw, busy_retry_scale)?;
     for _round in 0..3 {
         let base = cx.base(&ready.head)?;
         let keep = ready.resume.map(|r| r.toguid);
@@ -260,7 +260,7 @@ pub fn backup(
                     fault::point("client.committed");
                     cx.advance(&snap, base.as_ref())?;
                     out.committed.push(committed);
-                    ready = begin(net, source, kind, busy_retry_scale)?;
+                    ready = begin(net, source, kind, src.raw, busy_retry_scale)?;
                 }
                 _ => {
                     log::info!("{source}: the server's partial receive can't be resumed from here; discarding it");

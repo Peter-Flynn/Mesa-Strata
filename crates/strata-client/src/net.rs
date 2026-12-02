@@ -1,6 +1,5 @@
 //! The client's network half: holds no ZFS rights, talks to the server, and moves stream
 //! bytes between the server and the descriptors the ZFS half (or root CLI) hands it.
-//! Restore streams are validated here before any byte reaches the local `zfs receive`.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -14,7 +13,6 @@ use strata_proto::hs::{ClientAuth, client_handshake};
 use strata_proto::local::LocalSock;
 use strata_proto::msg::{CommitMeta, ErrorCode, Msg, RestoreMode, ZFS_CHUNK};
 use strata_proto::session::Session;
-use strata_zstream::{Expect, Validator};
 
 use crate::ipc::{CReq, CResp};
 
@@ -119,8 +117,8 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                 }
                 other => reply(&local, msg_to_resp(other))?,
             },
-            CReq::Backup { source, kind } => {
-                let r = remote(s.call(&Msg::BeginBackup { source, kind, base_gen: 0 }))?;
+            CReq::Backup { source, kind, raw } => {
+                let r = remote(s.call(&Msg::BeginBackup { source, kind, base_gen: 0, raw }))?;
                 if let Msg::Ready { server_gen: g, .. } = &r {
                     server_gen = *g;
                 }
@@ -173,9 +171,9 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                 sess = None;
                 reply(&local, CResp::Ok)?;
             }
-            CReq::Restore { source, snapshot, from, fromguid, toguid } => {
+            CReq::Restore { source, snapshot, from } => {
                 let fd = fds.pop().context("Restore needs a descriptor")?;
-                let r = restore(s, fd, source, snapshot, from, fromguid, toguid)?;
+                let r = restore(s, fd, source, snapshot, from)?;
                 if !matches!(r, CResp::Restored) {
                     sess = None;
                 }
@@ -204,8 +202,6 @@ fn restore(
     source: String,
     snapshot: String,
     from: Option<String>,
-    fromguid: u64,
-    toguid: u64,
 ) -> anyhow::Result<CResp> {
     let mode = match from {
         Some(f) => RestoreMode::Delta { from: f },
@@ -213,23 +209,16 @@ fn restore(
     };
     s.writer.send_now(&Msg::BeginRestore { source, snapshot, mode })?;
     let mut pipe = File::from(fd);
-    let mut v = Validator::new(Expect { fromguid, toguid: Some(toguid), allow_raw: true });
-    let mut out = Vec::with_capacity(ZFS_CHUNK * 2);
     loop {
         match remote(s.reader.recv())? {
             Msg::ZfsChunk(d) => {
-                if let Err(e) = v.push(&d, &mut out) {
-                    return Ok(CResp::error(ErrorCode::Validation, format!("restore stream refused: {e}")));
+                if let Err(e) = pipe.write_all(&d) {
+                    return Ok(CResp::error(ErrorCode::Internal, format!("validator pipe closed: {e}")));
                 }
-                if let Err(e) = pipe.write_all(&out) {
-                    return Ok(CResp::error(ErrorCode::Internal, format!("zfs receive stopped reading: {e}")));
-                }
-                out.clear();
             }
             Msg::RestoreDone => {
-                if let Err(e) = v.finish() {
-                    return Ok(CResp::error(ErrorCode::Validation, format!("restore stream refused: {e}")));
-                }
+                // Close pipe1.w before replying so strata-zvalidate sees EOF.
+                drop(pipe);
                 return Ok(CResp::Restored);
             }
             other => return Ok(msg_to_resp(other)),

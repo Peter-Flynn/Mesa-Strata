@@ -36,6 +36,8 @@ rustPlatform.buildRustPackage {
     "strata-netd"
     "-p"
     "strata-client"
+    "-p"
+    "strata-zstream"
   ];
   buildFeatures = [
     "strata-zfsd/lzc"

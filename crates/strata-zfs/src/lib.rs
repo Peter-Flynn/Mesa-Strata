@@ -1,13 +1,16 @@
 pub mod fake;
 mod lzc;
 pub mod real;
+pub mod zvalidate;
 
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub use fake::Fake;
 pub use real::Real;
+pub use zvalidate::{ZValidate, ZValidateOpts, ZValidateStatus};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ZfsError {
@@ -65,7 +68,7 @@ pub struct SendFlags {
 
 impl SendFlags {
     pub fn standard(raw: bool) -> SendFlags {
-        SendFlags { large_block: true, embed: true, compress: true, raw }
+        SendFlags { large_block: true, embed: !raw, compress: true, raw }
     }
 }
 
@@ -92,6 +95,31 @@ impl Job {
             Job::Thread(h) => h.join().unwrap_or_else(|_| Err(ZfsError::Failed("zfs worker thread panicked".into()))),
             Job::Child { mut child, what, stderr } => {
                 let status = child.wait()?;
+                let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(ZfsError::Failed(format!("{what}: {status}: {}", err.trim())))
+                }
+            }
+        }
+    }
+
+    pub fn wait_graceful(self, timeout: Duration) -> Result<()> {
+        match self {
+            Job::Thread(_) => self.wait(),
+            Job::Child { mut child, what, stderr } => {
+                let deadline = Instant::now() + timeout;
+                let status = loop {
+                    if let Some(st) = child.try_wait()? {
+                        break st;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        break child.wait()?;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
                 let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
                 if status.success() {
                     Ok(())

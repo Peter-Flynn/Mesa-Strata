@@ -38,7 +38,10 @@ in
             keep = 3;
             dailies = 0;
           };
-          clients.client.keyFile = "/var/lib/strata-test/client.key";
+          clients.client = {
+            keyFile = "/var/lib/strata-test/client.key";
+            allowRaw = [ "secret" ];
+          };
           clients.lab = {
             insecure = true;
             allowFrom = [ nodes.lab.networking.primaryIPAddress ];

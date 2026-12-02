@@ -33,6 +33,7 @@ let
             dailies
             insecure
             allowFrom
+            allowRaw
             ;
         }
       ) cfg.clients;
@@ -86,6 +87,12 @@ let
           type = types.listOf types.str;
           default = [ ];
           example = [ "192.168.1.20" ];
+        };
+        allowRaw = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [ "secret" ];
+          description = "Source names permitted to send raw encrypted ZFS streams (`zfs send -w`).";
         };
       };
     };

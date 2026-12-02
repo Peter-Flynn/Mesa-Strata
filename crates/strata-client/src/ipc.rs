@@ -18,11 +18,11 @@ pub enum CReq {
     Init { server: String, auth: ClientAuth },
     ListSources,
     ListSnapshots { source: String },
-    Backup { source: String, kind: SourceKind },
+    Backup { source: String, kind: SourceKind, raw: bool },
     DiscardResume,
     Stream,
     StreamDone { ok: bool, interval_secs: Option<u64> },
-    Restore { source: String, snapshot: String, from: Option<String>, fromguid: u64, toguid: u64 },
+    Restore { source: String, snapshot: String, from: Option<String> },
     Abort,
     Rebase { source: String, snapshot: String },
 }
@@ -59,19 +59,17 @@ impl CReq {
             }
             CReq::ListSources => Enc::new(2).finish(),
             CReq::ListSnapshots { source } => Enc::new(3).str(source, NAME_MAX).finish(),
-            CReq::Backup { source, kind } => Enc::new(4).str(source, NAME_MAX).u8(kind_to(*kind)).finish(),
+            CReq::Backup { source, kind, raw } => {
+                Enc::new(4).str(source, NAME_MAX).u8(kind_to(*kind)).bool(*raw).finish()
+            }
             CReq::DiscardResume => Enc::new(5).finish(),
             CReq::Stream => Enc::new(6).finish(),
             CReq::StreamDone { ok, interval_secs } => {
                 Enc::new(7).bool(*ok).bool(interval_secs.is_some()).u64(interval_secs.unwrap_or(0)).finish()
             }
-            CReq::Restore { source, snapshot, from, fromguid, toguid } => Enc::new(8)
-                .str(source, NAME_MAX)
-                .str(snapshot, SNAP_MAX)
-                .opt_str(from.as_deref(), SNAP_MAX)
-                .u64(*fromguid)
-                .u64(*toguid)
-                .finish(),
+            CReq::Restore { source, snapshot, from } => {
+                Enc::new(8).str(source, NAME_MAX).str(snapshot, SNAP_MAX).opt_str(from.as_deref(), SNAP_MAX).finish()
+            }
             CReq::Abort => Enc::new(9).finish(),
             CReq::Rebase { source, snapshot } => Enc::new(10).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
         }
@@ -107,7 +105,7 @@ impl CReq {
             }
             2 => CReq::ListSources,
             3 => CReq::ListSnapshots { source: d.str(NAME_MAX)? },
-            4 => CReq::Backup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)? },
+            4 => CReq::Backup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)?, raw: d.bool()? },
             5 => CReq::DiscardResume,
             6 => CReq::Stream,
             7 => {
@@ -119,13 +117,7 @@ impl CReq {
                 }
                 CReq::StreamDone { ok, interval_secs: has.then_some(v) }
             }
-            8 => CReq::Restore {
-                source: d.str(NAME_MAX)?,
-                snapshot: d.str(SNAP_MAX)?,
-                from: d.opt_str(SNAP_MAX)?,
-                fromguid: d.u64()?,
-                toguid: d.u64()?,
-            },
+            8 => CReq::Restore { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)?, from: d.opt_str(SNAP_MAX)? },
             9 => CReq::Abort,
             10 => CReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
             _ => return Err(Malformed("unknown request tag")),
@@ -225,9 +217,9 @@ mod tests {
             init(AuthMode::Psk, Some(ClientSecret::Password(b"pw".to_vec()))),
             init(AuthMode::Psk, Some(ClientSecret::Key([5; 32]))),
             init(AuthMode::None, None),
-            CReq::Backup { source: "home".into(), kind: SourceKind::Zvol },
+            CReq::Backup { source: "home".into(), kind: SourceKind::Zvol, raw: false },
             CReq::StreamDone { ok: true, interval_secs: Some(60) },
-            CReq::Restore { source: "h".into(), snapshot: "s".into(), from: None, fromguid: 0, toguid: 9 },
+            CReq::Restore { source: "h".into(), snapshot: "s".into(), from: None },
         ];
         for r in reqs {
             assert_eq!(CReq::decode(&r.encode().unwrap()).unwrap(), r);

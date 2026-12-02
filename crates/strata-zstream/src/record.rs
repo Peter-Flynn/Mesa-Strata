@@ -84,22 +84,68 @@ pub const DRR_FLAG_FREERECORDS: u32 = 1 << 2;
 pub const DRR_FLAG_SPILL_BLOCK: u32 = 1 << 3;
 pub const ALLOWED_BEGIN_FLAGS: u32 = DRR_FLAG_CLONE | DRR_FLAG_CI_DATA | DRR_FLAG_FREERECORDS | DRR_FLAG_SPILL_BLOCK;
 
+pub const DMU_OT_NONE: u32 = 0;
 pub const DMU_OT_PLAIN_FILE_CONTENTS: u32 = 19;
+pub const DMU_OT_SA: u32 = 44;
+pub const DMU_OT_NUMTYPES: u32 = 54;
+pub const DMU_BSWAP_NUMFUNCS: u32 = 10;
+// DMU_OT(DMU_BSWAP_UINT64=3, metadata=1, encrypted=0) = 0x80 | 0x40 | 3.
+pub const DMU_OTN_UINT64_METADATA: u32 = 0xc3;
 
 pub const DMU_OST_ZFS: u32 = 2;
 pub const DMU_OST_ZVOL: u32 = 3;
 
+pub const DRR_RAW_BYTESWAP: u8 = 1 << 1;
+pub const DRR_OBJECT_SPILL: u8 = 1 << 2;
+
+pub const ZIO_CHECKSUM_FUNCTIONS: u8 = 15;
+pub const ZIO_COMPRESS_INHERIT: u8 = 0;
+pub const ZIO_COMPRESS_ON: u8 = 1;
+pub const ZIO_COMPRESS_OFF: u8 = 2;
+pub const ZIO_COMPRESS_LZ4: u8 = 15;
+pub const ZIO_COMPRESS_ZSTD: u8 = 16;
+pub const ZIO_COMPRESS_FUNCTIONS: u8 = 17;
+
 pub const MAXNAMELEN: usize = 256;
-/// `SPA_MAXBLOCKSIZE`: 16 MiB.
+// OpenZFS limits: SPA_MINBLOCKSIZE, SPA_OLD_MAXBLOCKSIZE, SPA_MAXBLOCKSIZE.
+pub const SPA_MINBLOCKSIZE: u64 = 512;
+pub const SPA_OLD_MAXBLOCKSIZE: u64 = 128 << 10;
 pub const MAX_BLOCK: u64 = 16 << 20;
-/// `SPA_OLD_MAXBLOCKSIZE`: spill blocks never exceed 128 KiB.
-pub const MAX_SPILL: u64 = 128 << 10;
-/// `BPE_PAYLOAD_SIZE`: an embedded block pointer holds at most 112 bytes.
+// OpenZFS dnode geometry (include/sys/dnode.h): 16 KiB max dnode = 32 x 512 B slots,
+// 64 B core + 128 B blkptr leaves 16192 B max bonus; object IDs are 48-bit.
+pub const DN_MAX_OBJECT: u64 = 1 << 48;
+pub const DN_MIN_SLOTS: u8 = 1;
+pub const DN_MAX_SLOTS: u8 = 32;
+pub const DNODES_PER_BLOCK: u64 = 32;
+pub const DN_MIN_INDBLKSHIFT: u8 = 12;
+pub const DN_MAX_INDBLKSHIFT: u8 = 17;
+pub const DN_MAX_LEVELS: u8 = 12;
+pub const DN_MAX_NBLKPTR: u8 = 3;
+pub const DN_CORE_PLUS_BP: u32 = 192;
+pub const BLKPTR_SIZE: u32 = 128;
+pub const DN_MAX_BONUSLEN: u32 = 16192;
+// BPE_PAYLOAD_SIZE: 14 x 8-byte words in an embedded blkptr_t.
 pub const MAX_EMBEDDED_PSIZE: u32 = 112;
-/// A dnode is at most 32 slots of 512 bytes, so its bonus buffer is well under 64 KiB.
-pub const MAX_BONUS: u32 = 64 << 10;
-/// BEGIN payloads hold at most the resume point and a raw stream's wrapped key.
 pub const MAX_BEGIN_PAYLOAD: u32 = 64 << 10;
+
+pub fn dmu_ot_is_valid(ot: u32) -> bool {
+    if ot > 0xff {
+        return false;
+    }
+    if ot & 0x80 != 0 { (ot & 0x1f) < DMU_BSWAP_NUMFUNCS } else { ot < DMU_OT_NUMTYPES }
+}
+
+/// Mirrors `deduce_nblkptr()` in OpenZFS `dmu_recv.c`: derives the blkptr count
+/// `dnode_allocate()` chooses for a given bonus type, bonus length, and dnode slot count.
+pub fn deduce_nblkptr(bonustype: u32, bonuslen: u32, dn_slots: u8) -> u8 {
+    if bonustype == DMU_OT_SA {
+        1
+    } else {
+        let slots_bonus = (dn_slots as u32) * 512 - DN_CORE_PLUS_BP;
+        let extra = (slots_bonus - slots_bonus.min(bonuslen)) >> 7;
+        (1 + extra).min(DN_MAX_NBLKPTR as u32) as u8
+    }
+}
 
 pub fn u32_at(h: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(h[off..off + 4].try_into().unwrap())

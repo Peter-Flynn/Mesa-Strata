@@ -149,24 +149,48 @@ fn receive(
     let opts =
         RecvOpts { resumable: false, no_mount: src.raw, props: Vec::new(), origin: base.as_ref().map(|b| b.1.clone()) };
     let rx = zfs.receive(target, &opts)?;
+    let (pipe1_r, pipe1_w) = strata_zfs::pipe()?;
+    let zopts = strata_zfs::ZValidateOpts {
+        fromguid: base.as_ref().map_or(0, |b| b.0.guid),
+        toguid: Some(s.guid),
+        allow_raw: src.raw,
+        drop_to_nobody: true,
+    };
+    let zval = strata_zfs::ZValidate::spawn(&zopts, pipe1_r, rx.stdin).context("spawning strata-zvalidate")?;
+    let mut job = rx.job;
     net.send(
         &CReq::Restore {
             source: source.to_string(),
             snapshot: s.name.clone(),
             from: base.as_ref().map(|b| b.0.name.clone()),
-            fromguid: base.as_ref().map_or(0, |b| b.0.guid),
-            toguid: s.guid,
         },
-        Some(&rx.stdin),
+        Some(&pipe1_w),
     )?;
-    // The receive sees EOF only when every copy of the pipe's write end is closed, and the
-    // network half now holds its own.
-    drop(rx.stdin);
+    // Close our copy of pipe1.w so strata-zvalidate sees EOF once net-child closes its copy.
+    drop(pipe1_w);
     let reply = net.recv()?;
-    let recv = rx.job.wait();
+    let zstatus = zval.wait_graceful(std::time::Duration::from_secs(5)).context("waiting for strata-zvalidate")?;
+    if zstatus != strata_zfs::ZValidateStatus::Ok {
+        job.kill();
+    }
+    let recv = job.wait();
+    if matches!(reply, CResp::Error { code: ErrorCode::Conflict, .. }) && base.is_some() {
+        return Ok(Err(Refused::NotAncestor));
+    }
+    match zstatus {
+        strata_zfs::ZValidateStatus::Ok => {}
+        strata_zfs::ZValidateStatus::Invalid(msg) => {
+            return Ok(Err(Refused::Other(format!("Validation: restore stream refused: {msg}"))));
+        }
+        strata_zfs::ZValidateStatus::Truncated => {
+            if let CResp::Error { code, message } = reply {
+                return Ok(Err(Refused::Other(format!("{code:?}: {message}"))));
+            }
+            return Ok(Err(Refused::Other("Validation: restore stream ended before DRR_END".into())));
+        }
+    }
     match reply {
         CResp::Restored => {}
-        CResp::Error { code: ErrorCode::Conflict, .. } if base.is_some() => return Ok(Err(Refused::NotAncestor)),
         CResp::Error { code, message } => return Ok(Err(Refused::Other(format!("{code:?}: {message}")))),
         other => bail!("unexpected reply {other:?}"),
     }

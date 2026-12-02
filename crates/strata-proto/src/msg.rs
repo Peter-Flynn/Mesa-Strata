@@ -84,6 +84,7 @@ pub enum Msg {
         source: String,
         kind: SourceKind,
         base_gen: u64,
+        raw: bool,
     },
     Ready {
         server_gen: u64,
@@ -150,7 +151,7 @@ mod tests {
     #[test]
     fn roundtrip() {
         let msgs = vec![
-            Msg::BeginBackup { source: "home".into(), kind: SourceKind::Dataset, base_gen: 3 },
+            Msg::BeginBackup { source: "home".into(), kind: SourceKind::Dataset, base_gen: 3, raw: false },
             Msg::ZfsChunk(vec![1, 2, 3]),
             Msg::Ready {
                 server_gen: 7,

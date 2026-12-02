@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use strata_proto::cpace::{self, Keys};
 use strata_proto::fault;
@@ -23,7 +23,7 @@ use strata_proto::local::{LocalListener, LocalSock};
 use strata_proto::msg::{AuthMode, ErrorCode, ResumePoint, SUPPORTED_VERSIONS, SourceKind};
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
 use strata_proto::zipc::{ZReq, ZResp};
-use strata_zfs::{Job, RecvOpts, SendFlags, Zfs};
+use strata_zfs::{Job, RecvOpts, SendFlags, ZValidate, ZValidateOpts, ZValidateStatus, Zfs, ZfsError};
 
 use crate::auth::{Backoff, Key, peer_of};
 use crate::config::ServerConfig;
@@ -33,6 +33,7 @@ use crate::ops::{
 };
 
 const BUSY_RETRY_MS: u32 = 30_000;
+const GRACEFUL_WAIT: Duration = Duration::from_secs(5);
 
 pub struct Server {
     pub cfg: ServerConfig,
@@ -102,9 +103,18 @@ struct PendingHello {
     nonce_s: [u8; 16],
 }
 
+struct ActiveRecv {
+    zval: ZValidate,
+    job: Job,
+    target_ds: String,
+    target_snap: String,
+    had_resume: bool,
+}
+
 struct Backup {
     _slot: Slot,
     source: String,
+    raw: bool,
     generation: u64,
     /// GUID the next stream must be based on: the head's, or the rebase base's.
     base_guid: u64,
@@ -112,7 +122,7 @@ struct Backup {
     rebase_base: Option<String>,
     head_ds: Option<String>,
     resume: Option<(String, ResumePoint)>,
-    recv: Option<(Job, String)>,
+    recv: Option<ActiveRecv>,
 }
 
 struct Restore {
@@ -172,14 +182,53 @@ impl Conn {
         Ok(())
     }
 
-    fn cleanup(&mut self) {
-        if let Some(mut b) = self.backup.take()
-            && let Some((mut job, snap)) = b.recv.take()
-        {
-            job.kill();
-            let _ = job.wait();
-            log::info!("{}: backup into {snap} abandoned", b.source);
+    fn abort_fresh_partial(&self, target_ds: &str) {
+        match self.srv.zfs.receive_abort(target_ds) {
+            Ok(()) | Err(ZfsError::NotFound(_)) => {}
+            Err(ZfsError::Failed(m)) if m.contains("resumable") => {}
+            Err(e) => log::warn!("{target_ds}: receive -A after validation failure: {e}"),
         }
+    }
+
+    fn abort_backup(&mut self) -> Option<String> {
+        let mut b = self.backup.take()?;
+        let mut r = b.recv.take()?;
+        match r.zval.wait_graceful(GRACEFUL_WAIT) {
+            Ok(ZValidateStatus::Truncated) => {
+                // Keep zfs receive -s resume state by letting zfs receive flush and exit cleanly.
+                let _ = r.job.wait_graceful(GRACEFUL_WAIT);
+                log::info!("{}: backup into {} interrupted; resume state preserved", b.source, r.target_snap);
+                None
+            }
+            Ok(ZValidateStatus::Invalid(msg)) => {
+                r.job.kill();
+                let _ = r.job.wait();
+                if !r.had_resume {
+                    self.abort_fresh_partial(&r.target_ds);
+                }
+                log::warn!("{}: backup stream into {} rejected: {msg}", b.source, r.target_snap);
+                Some(msg)
+            }
+            Ok(ZValidateStatus::Ok) => {
+                r.job.kill();
+                let _ = r.job.wait();
+                if !r.had_resume {
+                    self.abort_fresh_partial(&r.target_ds);
+                }
+                log::info!("{}: backup into {} aborted", b.source, r.target_snap);
+                None
+            }
+            Err(e) => {
+                r.job.kill();
+                let _ = r.job.wait();
+                log::warn!("{}: reaping validator for {}: {e}", b.source, r.target_snap);
+                Some(format!("validator failed: {e}"))
+            }
+        }
+    }
+
+    fn cleanup(&mut self) {
+        let _ = self.abort_backup();
         if let Some(r) = self.restore.take() {
             let _ = r.job.wait();
         }
@@ -215,14 +264,14 @@ impl Conn {
             ZReq::Confirm { ta } => self.confirm(ta),
             ZReq::ListSources => self.list_sources(),
             ZReq::ListSnapshots { source } => self.list_snapshots(&source),
-            ZReq::BeginBackup { source, kind } => self.begin_backup(source, kind),
+            ZReq::BeginBackup { source, kind, raw } => self.begin_backup(source, kind, raw),
             ZReq::DiscardResume => self.discard_resume(),
             ZReq::StartReceive => self.start_receive(),
             ZReq::Commit { generation, interval_secs } => self.commit(generation, interval_secs),
-            ZReq::Abort => {
-                self.cleanup();
-                one(ZResp::Ok)
-            }
+            ZReq::Abort => match self.abort_backup() {
+                Some(msg) => err(ErrorCode::Validation, msg),
+                None => one(ZResp::Ok),
+            },
             ZReq::BeginRestore { source, snapshot, from } => self.begin_restore(&source, &snapshot, from.as_deref()),
             ZReq::Rebase { source, snapshot } => self.rebase(&source, &snapshot),
             ZReq::RestoreStatus => {
@@ -418,7 +467,7 @@ impl Conn {
         })
     }
 
-    fn begin_backup(&mut self, source: String, kind: SourceKind) -> Result<Reply, String> {
+    fn begin_backup(&mut self, source: String, kind: SourceKind, raw: bool) -> Result<Reply, String> {
         let set = match self.source_set(&source)? {
             Ok(s) => s,
             Err(r) => return Ok(r),
@@ -427,6 +476,9 @@ impl Conn {
             return Err("a session is already open".into());
         }
         let client = self.client.clone().unwrap();
+        if raw && !self.srv.cfg.allows_raw(&client, &source) {
+            return err(ErrorCode::BadRequest, format!("raw streams are not allowed for source {source}"));
+        }
         let zfs = &*self.srv.zfs;
         match zfs.exists(&set.client_ds) {
             Ok(true) => {}
@@ -450,6 +502,7 @@ impl Conn {
         self.backup = Some(Backup {
             _slot: slot,
             source,
+            raw,
             generation: 0,
             base_guid: 0,
             rebase_base: None,
@@ -484,30 +537,80 @@ impl Conn {
         let snap = server_snapshot_name(now(), generation);
         let mut opts =
             RecvOpts { resumable: true, no_mount: true, props: vec![("readonly".into(), "on".into())], origin: None };
-        let (target_ds, expected_fromguid) = match (&b.resume, &b.rebase_base, &b.head_ds) {
-            (Some((ds, r)), _, _) => (ds.clone(), r.fromguid),
+        let had_resume = b.resume.is_some();
+        let (target_ds, expected_fromguid, expected_toguid, allow_raw) = match (&b.resume, &b.rebase_base, &b.head_ds) {
+            (Some((ds, r)), _, _) => {
+                if r.raw && (!b.raw || !self.srv.cfg.allows_raw(&client, &b.source)) {
+                    return err(ErrorCode::BadRequest, format!("raw streams are not allowed for source {}", b.source));
+                }
+                (ds.clone(), r.fromguid, Some(r.toguid), r.raw && b.raw)
+            }
             (None, Some(base), _) => {
                 opts.origin = Some(base.clone());
-                (sibling(&client_ds, &b.source, generation), b.base_guid)
+                (sibling(&client_ds, &b.source, generation), b.base_guid, None, b.raw)
             }
-            (None, None, Some(head)) => (head.clone(), b.base_guid),
-            (None, None, None) => (format!("{client_ds}/{}", b.source), 0),
+            (None, None, Some(head)) => (head.clone(), b.base_guid, None, b.raw),
+            (None, None, None) => (format!("{client_ds}/{}", b.source), 0, None, b.raw),
         };
         let target = full(&target_ds, &snap);
         let rx = match self.srv.zfs.receive(&target, &opts) {
             Ok(r) => r,
             Err(e) => return err(ErrorCode::Internal, e.to_string()),
         };
+        let (pipe1_r, pipe1_w) = match strata_zfs::pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                let mut job = rx.job;
+                drop(rx.stdin);
+                job.kill();
+                let _ = job.wait();
+                return err(ErrorCode::Internal, e.to_string());
+            }
+        };
+        let zopts =
+            ZValidateOpts { fromguid: expected_fromguid, toguid: expected_toguid, allow_raw, drop_to_nobody: false };
+        let zval = match ZValidate::spawn(&zopts, pipe1_r, rx.stdin) {
+            Ok(z) => z,
+            Err(e) => {
+                let mut job = rx.job;
+                job.kill();
+                let _ = job.wait();
+                return err(ErrorCode::Internal, format!("spawning strata-zvalidate: {e}"));
+            }
+        };
         fault::point("zfsd.receive.started");
-        b.recv = Some((rx.job, target));
-        // zfsd keeps no copy of the write end: once netd closes it, `zfs receive` sees EOF.
-        Ok(vec![(ZResp::ReceiveReady { expected_fromguid }, Some(rx.stdin))])
+        b.recv = Some(ActiveRecv { zval, job: rx.job, target_ds, target_snap: target, had_resume });
+        // zfsd keeps no copy of pipe1_w: once netd closes it, strata-zvalidate sees EOF.
+        Ok(vec![(ZResp::ReceiveReady, Some(pipe1_w))])
     }
 
     fn commit(&mut self, generation: u64, interval: Option<u64>) -> Result<Reply, String> {
         let mut b = self.backup.take().ok_or("no backup session")?;
-        let (job, target) = b.recv.take().ok_or("nothing was received")?;
-        if let Err(e) = job.wait() {
+        let mut r = b.recv.take().ok_or("nothing was received")?;
+        match r.zval.wait() {
+            Ok(ZValidateStatus::Ok) => {}
+            Ok(ZValidateStatus::Invalid(msg)) => {
+                r.job.kill();
+                let _ = r.job.wait();
+                if !r.had_resume {
+                    self.abort_fresh_partial(&r.target_ds);
+                }
+                log::warn!("{}: stream rejected: {msg}", r.target_snap);
+                return err(ErrorCode::Validation, msg);
+            }
+            Ok(ZValidateStatus::Truncated) => {
+                let _ = r.job.wait_graceful(GRACEFUL_WAIT);
+                log::warn!("{}: stream ended before DRR_END", r.target_snap);
+                return err(ErrorCode::Validation, "send stream rejected: stream ended before its END record");
+            }
+            Err(e) => {
+                r.job.kill();
+                let _ = r.job.wait();
+                return err(ErrorCode::Internal, format!("validator failed: {e}"));
+            }
+        }
+        let target = r.target_snap;
+        if let Err(e) = r.job.wait() {
             log::warn!("{target}: receive failed: {e}");
             return err(ErrorCode::Validation, format!("zfs receive failed: {e}"));
         }

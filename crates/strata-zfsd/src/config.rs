@@ -31,6 +31,8 @@ pub struct ClientConfig {
     pub insecure: bool,
     #[serde(default)]
     pub allow_from: Vec<String>,
+    #[serde(default)]
+    pub allow_raw: Vec<String>,
 }
 
 fn default_max_sessions() -> usize {
@@ -85,8 +87,15 @@ impl ServerConfig {
             for a in &c.allow_from {
                 parse_cidr(a).with_context(|| format!("client {name}: bad allowFrom entry {a:?}"))?;
             }
+            for s in &c.allow_raw {
+                check_name("source", s).map_err(anyhow::Error::msg)?;
+            }
         }
         Ok(())
+    }
+
+    pub fn allows_raw(&self, client: &str, source: &str) -> bool {
+        self.clients.get(client).is_some_and(|c| c.allow_raw.iter().any(|s| s == source))
     }
 
     pub fn root(&self) -> String {

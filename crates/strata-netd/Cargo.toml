@@ -15,7 +15,6 @@ clap.workspace = true
 env_logger.workspace = true
 log.workspace = true
 strata-proto.workspace = true
-strata-zstream.workspace = true
 
 [lints]
 workspace = true

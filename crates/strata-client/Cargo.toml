@@ -24,7 +24,6 @@ serde.workspace = true
 serde_json.workspace = true
 strata-proto.workspace = true
 strata-zfs.workspace = true
-strata-zstream.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

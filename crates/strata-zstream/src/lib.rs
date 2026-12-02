@@ -5,7 +5,7 @@ pub mod token;
 pub mod validate;
 pub mod writer;
 
-pub use validate::{Expect, Summary, Validator};
+pub use validate::{Expect, PushError, Summary, Validator};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum StreamError {
