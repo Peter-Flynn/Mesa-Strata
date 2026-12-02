@@ -42,6 +42,13 @@ pub enum RejectReason {
 pub enum SourceKind {
     Dataset,
     Zvol,
+    Block,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockGeometry {
+    pub size_bytes: u64,
+    pub block_size: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -129,19 +136,46 @@ pub enum Msg {
         source: String,
         kind: SourceKind,
         raw: bool,
+        geometry: Option<BlockGeometry>,
+        base_gen: Option<u64>,
     },
     Ready {
         server_gen: u64,
         head: Option<HeadRef>,
         resume: Option<ResumePoint>,
+        in_progress: bool,
     },
     Busy {
         retry_after_ms: u32,
     },
     DiscardResume,
     ZfsChunk(#[serde(with = "serde_bytes")] Vec<u8>),
-    Checkpoint,
-    CheckpointAck,
+    Extent {
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+        hashes: Vec<[u8; 16]>,
+    },
+    Discard {
+        offset: u64,
+        len: u64,
+    },
+    HashRange {
+        source: Option<String>,
+        snapshot: Option<String>,
+        level: u8,
+        start_index: u64,
+        count: u32,
+    },
+    HashRangeReply {
+        hashes: Vec<[u8; 16]>,
+    },
+    Checkpoint {
+        seq: u64,
+    },
+    CheckpointAck {
+        seq: u64,
+    },
     Commit {
         generation: u64,
         meta: CommitMeta,
@@ -153,6 +187,10 @@ pub enum Msg {
         source: String,
         snapshot: String,
         mode: RestoreMode,
+    },
+    BlockRestoreReady {
+        size_bytes: u64,
+        block_size: u32,
     },
     RestoreDone,
     Abort,
@@ -194,12 +232,39 @@ mod tests {
             Msg::AuthChallenge { version: PROTOCOL_VERSION, nonce: [7; 32] },
             Msg::AuthResponse { version: PROTOCOL_VERSION, client: "nas".into(), pubkey: [1; 32], sig: [2; 64] },
             Msg::AuthOk { version: PROTOCOL_VERSION, role: Role::RestoreOnly },
-            Msg::BeginBackup { source: "home".into(), kind: SourceKind::Dataset, raw: false },
+            Msg::BeginBackup {
+                source: "home".into(),
+                kind: SourceKind::Dataset,
+                raw: false,
+                geometry: None,
+                base_gen: None,
+            },
+            Msg::BeginBackup {
+                source: "vm1".into(),
+                kind: SourceKind::Block,
+                raw: false,
+                geometry: Some(BlockGeometry { size_bytes: 1 << 30, block_size: 65_536 }),
+                base_gen: Some(4),
+            },
             Msg::ZfsChunk(vec![1, 2, 3]),
+            Msg::Extent { offset: 65_536, data: vec![0xAB; 64], hashes: vec![[9; 16]] },
+            Msg::Discard { offset: 131_072, len: 65_536 },
+            Msg::HashRange {
+                source: Some("vm1".into()),
+                snapshot: Some("strata-20260101T000000Z-g1".into()),
+                level: 1,
+                start_index: 0,
+                count: 16,
+            },
+            Msg::HashRangeReply { hashes: vec![[0; 16], [5; 16]] },
+            Msg::Checkpoint { seq: 3 },
+            Msg::CheckpointAck { seq: 3 },
+            Msg::BlockRestoreReady { size_bytes: 1 << 20, block_size: 65_536 },
             Msg::Ready {
                 server_gen: 7,
                 head: Some(HeadRef { name: "strata-x-g7".into(), guid: 99 }),
                 resume: Some(ResumePoint { fromguid: 1, toguid: 2, object: 3, offset: 4, raw: false }),
+                in_progress: true,
             },
         ];
         let mut buf = Vec::new();

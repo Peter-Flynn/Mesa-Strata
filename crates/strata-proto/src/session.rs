@@ -910,13 +910,13 @@ mod tests {
                 }
                 a.writer.send(&Msg::ZfsChunk(d)).unwrap();
             }
-            a.writer.send(&Msg::Checkpoint).unwrap();
+            a.writer.send(&Msg::Checkpoint { seq: 1 }).unwrap();
             a.close().unwrap();
         });
         for d in sent {
             assert_eq!(b.reader.recv().unwrap(), Msg::ZfsChunk(d));
         }
-        assert_eq!(b.reader.recv().unwrap(), Msg::Checkpoint);
+        assert_eq!(b.reader.recv().unwrap(), Msg::Checkpoint { seq: 1 });
         assert!(b.reader.recv().is_err());
         t.join().unwrap();
     }

@@ -60,6 +60,7 @@ struct FSnap {
     creation: i64,
     objects: Content,
     tombs: BTreeMap<u64, u64>,
+    files: BTreeMap<String, (String, u64)>,
     holds: BTreeSet<String>,
     props: BTreeMap<String, String>,
 }
@@ -269,9 +270,65 @@ impl Fake {
         c.iter().map(|(k, o)| Ok((*k, Live { data: self.blob(&o.blob)?, birth: o.birth }))).collect()
     }
 
+    fn ds_files_dir(&self, ds: &str) -> PathBuf {
+        let mut enc = String::with_capacity(ds.len());
+        for b in ds.bytes() {
+            match b {
+                b'%' => enc.push_str("%25"),
+                b'/' => enc.push_str("%2F"),
+                _ => enc.push(b as char),
+            }
+        }
+        self.root.join("files").join(enc)
+    }
+
+    fn snapshot_dir_files(&self, ds: &str) -> Result<BTreeMap<String, (String, u64)>> {
+        let dir = self.ds_files_dir(ds);
+        let mut out = BTreeMap::new();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            let data = std::fs::read(entry.path())?;
+            let len = data.len() as u64;
+            let blob = self.put_blob(&data)?;
+            out.insert(name, (blob, len));
+        }
+        Ok(out)
+    }
+
+    fn restore_dir_files(&self, ds: &str, files: &BTreeMap<String, (String, u64)>, readonly: bool) -> Result<()> {
+        let dir = self.ds_files_dir(ds);
+        std::fs::create_dir_all(&dir)?;
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        let mode = rustix::fs::Mode::from_raw_mode(if readonly { 0o400 } else { 0o600 });
+        for (name, (blob, _)) in files {
+            let data = self.blob(blob)?;
+            let path = dir.join(name);
+            let mut f = File::create(&path)?;
+            f.write_all(&data)?;
+            rustix::fs::fchmod(&f, mode).map_err(std::io::Error::from)?;
+        }
+        Ok(())
+    }
+
     pub fn create_pool(&self, name: &str) -> Result<()> {
         self.with(|st| {
             st.datasets.entry(name.to_string()).or_insert_with(|| Ds::new(DsType::Filesystem));
+            std::fs::create_dir_all(self.ds_files_dir(name))?;
             Ok(())
         })
     }
@@ -304,23 +361,6 @@ impl Fake {
             Ok(if name.contains('@') { st.snap(name)?.objects.clone() } else { st.ds(name)?.objects.clone() })
         })?;
         objs.iter().map(|(k, o)| Ok((*k, self.blob(&o.blob)?))).collect()
-    }
-
-    /// `zfs clone`, which zfsd never runs; tests use it to build clone trees.
-    pub fn clone_snapshot(&self, snap: &str, ds: &str) -> Result<()> {
-        self.with(|st| {
-            let s = st.snap(snap)?.clone();
-            let kind = st.ds(snap.split_once('@').unwrap().0)?.kind;
-            if st.datasets.contains_key(ds) {
-                return Err(ZfsError::Exists(ds.into()));
-            }
-            let mut d = Ds::new(kind);
-            d.objects = s.objects;
-            d.tombs = s.tombs;
-            d.origin = Some(snap.to_string());
-            st.datasets.insert(ds.to_string(), d);
-            Ok(())
-        })
     }
 
     pub fn has_partial(&self, ds: &str) -> Result<bool> {
@@ -665,9 +705,13 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
             creation: now(),
             objects,
             tombs,
+            files: BTreeMap::new(),
             holds: BTreeSet::new(),
             props: BTreeMap::new(),
         });
+        if kind == DsType::Filesystem {
+            std::fs::create_dir_all(fake.ds_files_dir(&ds))?;
+        }
         Ok(())
     })
 }
@@ -704,7 +748,8 @@ impl Zfs for Fake {
                     guid: s.guid,
                     createtxg: s.createtxg,
                     creation: s.creation,
-                    used: s.objects.values().map(|o| o.len).sum(),
+                    used: s.objects.values().map(|o| o.len).sum::<u64>()
+                        + s.files.values().map(|(_, len)| *len).sum::<u64>(),
                     userrefs: s.holds.len() as u64,
                     has_clones: st.has_clones(&format!("{ds}@{}", s.name)),
                     props: s
@@ -809,6 +854,7 @@ impl Zfs for Fake {
             let mountpoint = d.props.get("mountpoint").map(String::as_str).or_else(|| inherited("mountpoint"));
             d.mounted = !matches!(canmount, Some("off" | "noauto")) && mountpoint != Some("none");
             st.datasets.insert(ds.to_string(), d);
+            std::fs::create_dir_all(self.ds_files_dir(ds))?;
             Ok(())
         })
     }
@@ -825,6 +871,7 @@ impl Zfs for Fake {
             for s in snaps {
                 let (ds, name) = s.split_once('@').unwrap();
                 let guid = st.new_guid();
+                let files = self.snapshot_dir_files(ds)?;
                 let d = st.ds_mut(ds)?;
                 let snap = FSnap {
                     name: name.to_string(),
@@ -833,6 +880,7 @@ impl Zfs for Fake {
                     creation: now(),
                     objects: d.objects.clone(),
                     tombs: d.tombs.clone(),
+                    files,
                     holds: BTreeSet::new(),
                     props: props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
                 };
@@ -966,7 +1014,16 @@ impl Zfs for Fake {
                 st.datasets.keys().filter(|k| *k == from || k.starts_with(&prefix)).cloned().collect();
             for n in names {
                 let d = st.datasets.remove(&n).unwrap();
-                st.datasets.insert(format!("{to}{}", &n[from.len()..]), d);
+                let new_name = format!("{to}{}", &n[from.len()..]);
+                let old_dir = self.ds_files_dir(&n);
+                let new_dir = self.ds_files_dir(&new_name);
+                if old_dir.exists() {
+                    if let Some(p) = new_dir.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::rename(&old_dir, &new_dir)?;
+                }
+                st.datasets.insert(new_name, d);
             }
             let snap_prefix = format!("{from}@");
             for d in st.datasets.values_mut() {
@@ -1030,6 +1087,7 @@ impl Zfs for Fake {
                 return Err(ZfsError::Exists(format!("{ds} has children")));
             }
             st.datasets.remove(ds);
+            let _ = std::fs::remove_dir_all(self.ds_files_dir(ds));
             Ok(())
         })
     }
@@ -1084,7 +1142,11 @@ impl Zfs for Fake {
                     }
                 }
             }
+            let removed: Vec<String> = st.datasets.keys().filter(|k| in_subtree(k)).cloned().collect();
             st.datasets.retain(|k, _| !in_subtree(k));
+            for name in removed {
+                let _ = std::fs::remove_dir_all(self.ds_files_dir(&name));
+            }
             Ok(())
         })
     }
@@ -1109,6 +1171,79 @@ impl Zfs for Fake {
             st.ds_mut(ds)?.apply_delegation(deleg);
             Ok(())
         })
+    }
+
+    fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> Result<()> {
+        self.with(|st| {
+            if st.datasets.contains_key(target_ds) {
+                return Err(ZfsError::Exists(target_ds.into()));
+            }
+            let parent = target_ds
+                .rsplit_once('/')
+                .map(|x| x.0)
+                .ok_or_else(|| ZfsError::Failed(format!("{target_ds}: no pool")))?;
+            st.ds(parent)?;
+            let s = st.snap(origin_snap)?.clone();
+            let orig_ds = origin_snap.split_once('@').unwrap().0;
+            let kind = st.ds(orig_ds)?.kind;
+
+            let mut d = Ds::new(kind);
+            d.objects = s.objects;
+            d.tombs = s.tombs;
+            d.origin = Some(origin_snap.to_string());
+            for (k, v) in props {
+                d.props.insert(k.to_string(), v.to_string());
+            }
+            let inherited = |prop: &str| {
+                let mut cur = parent.to_string();
+                loop {
+                    if let Some(v) = st.datasets.get(&cur).and_then(|x| x.props.get(prop)) {
+                        return Some(v.as_str());
+                    }
+                    match cur.rsplit_once('/') {
+                        Some((p, _)) => cur = p.to_string(),
+                        None => return None,
+                    }
+                }
+            };
+            let canmount = d.props.get("canmount").map(String::as_str).or_else(|| inherited("canmount"));
+            let mountpoint = d.props.get("mountpoint").map(String::as_str).or_else(|| inherited("mountpoint"));
+            let readonly = d.props.get("readonly").map(String::as_str).or_else(|| inherited("readonly")) == Some("on");
+            d.mounted =
+                kind == DsType::Filesystem && !matches!(canmount, Some("off" | "noauto")) && mountpoint != Some("none");
+            if kind == DsType::Filesystem {
+                self.restore_dir_files(target_ds, &s.files, readonly)?;
+            }
+            st.datasets.insert(target_ds.to_string(), d);
+            Ok(())
+        })
+    }
+
+    fn rollback(&self, ds: &str) -> Result<()> {
+        self.with(|st| {
+            let d = st.ds_mut(ds)?;
+            let last = d
+                .snaps
+                .last()
+                .ok_or_else(|| ZfsError::NotFound(format!("{ds}: no snapshots to roll back to")))?
+                .clone();
+            d.objects = last.objects;
+            d.tombs = last.tombs;
+            if d.kind == DsType::Filesystem {
+                self.restore_dir_files(ds, &last.files, false)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn dataset_dir(&self, ds: &str) -> Option<PathBuf> {
+        let is_fs = self.with(|st| Ok(st.datasets.get(ds).is_some_and(|d| d.kind == DsType::Filesystem))).ok()?;
+        if !is_fs {
+            return None;
+        }
+        let dir = self.ds_files_dir(ds);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
     }
 }
 
@@ -1196,7 +1331,7 @@ mod tests {
         for n in ["1", "2", "3"] {
             z.snapshot(&[format!("p/a@{n}")], &[]).unwrap();
         }
-        z.clone_snapshot("p/a@2", "p/b").unwrap();
+        z.clone_snapshot("p/a@2", "p/b", &[]).unwrap();
         z.snapshot(&["p/b@4".into()], &[]).unwrap();
         assert!(z.destroy_snapshots(&["p/a@2".into()]).unwrap().len() == 1, "origin can't go");
         z.promote("p/b").unwrap();
@@ -1222,5 +1357,45 @@ mod tests {
         let errs = a.destroy_snapshots(&["p/d@1".into(), "p/d@2".into()]).unwrap();
         assert_eq!(errs.len(), 1);
         assert_eq!(a.snapshots("p/d", &["strata:gen"]).unwrap()[0].props["strata:gen"], "1");
+    }
+
+    #[test]
+    fn clone_snapshot_and_rollback_restore_backing_files() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/_clones", &[("canmount", "off"), ("readonly", "on")]).unwrap();
+        z.create("tank/blk", &[]).unwrap();
+        assert!(matches!(z.rollback("tank/blk"), Err(ZfsError::NotFound(_))));
+
+        let dir = z.dataset_dir("tank/blk").unwrap();
+        std::fs::write(dir.join("data"), b"gen1-data").unwrap();
+        std::fs::write(dir.join("hashes"), b"gen1-hashes").unwrap();
+        z.snapshot(&["tank/blk@s1".into()], &[]).unwrap();
+
+        std::fs::write(dir.join("data"), b"gen2-data").unwrap();
+        std::fs::write(dir.join("extra"), b"temp").unwrap();
+        z.snapshot(&["tank/blk@s2".into()], &[]).unwrap();
+
+        // Dirty uncommitted working-file mutation after s2.
+        std::fs::write(dir.join("data"), b"dirty-uncommitted").unwrap();
+        std::fs::write(dir.join("uncommitted"), b"trash").unwrap();
+
+        // RO clone of s1 exposes s1's exact files without disturbing tank/blk.
+        z.clone_snapshot("tank/blk@s1", "tank/_clones/c1", &[("canmount", "noauto"), ("readonly", "on")]).unwrap();
+        let cdir = z.dataset_dir("tank/_clones/c1").unwrap();
+        assert_eq!(std::fs::read(cdir.join("data")).unwrap(), b"gen1-data");
+        assert!(!cdir.join("extra").exists());
+        assert!(z.snapshots("tank/blk", &[]).unwrap()[0].has_clones);
+        z.destroy("tank/_clones/c1").unwrap();
+        assert!(!cdir.exists());
+
+        // Rollback discards uncommitted edits back to s2 and preserves all snapshots.
+        z.rollback("tank/blk").unwrap();
+        assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"gen2-data");
+        assert!(dir.join("extra").exists());
+        assert!(!dir.join("uncommitted").exists());
+        let names: Vec<String> = z.snapshots("tank/blk", &[]).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["s1", "s2"]);
     }
 }

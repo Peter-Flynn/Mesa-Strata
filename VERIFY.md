@@ -9,7 +9,7 @@ nix build -L .#checks.x86_64-linux.{fmt,clippy,package,vm-backup-restore,vm-cras
 ```
 
 Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + Windows cross-check):
-`cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check -p strata-proto --target x86_64-pc-windows-gnu`, `cargo check --manifest-path fuzz/Cargo.toml`.
+`cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check -p strata-proto -p strata-blockio --target x86_64-pc-windows-gnu`, `cargo check --manifest-path fuzz/Cargo.toml`.
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 

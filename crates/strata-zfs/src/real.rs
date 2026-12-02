@@ -366,6 +366,45 @@ impl Zfs for Real {
             }
         }
     }
+
+    fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> Result<()> {
+        match lzc::clone(target_ds, origin_snap) {
+            Ok(()) => {
+                if !props.is_empty()
+                    && let Err(e) = self.set_props(target_ds, props)
+                {
+                    let _ = self.destroy(target_ds);
+                    return Err(e);
+                }
+                Ok(())
+            }
+            Err(ZfsError::Unsupported) => {
+                let kv: Vec<String> = props.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let mut args = vec!["clone"];
+                for p in &kv {
+                    args.extend(["-o", p.as_str()]);
+                }
+                args.push(origin_snap);
+                args.push(target_ds);
+                self.run(&args).map(drop)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn rollback(&self, ds: &str) -> Result<()> {
+        match lzc::rollback(ds) {
+            Ok(()) => Ok(()),
+            Err(ZfsError::Unsupported) => {
+                let snaps = self.snapshots(ds, &[])?;
+                let latest =
+                    snaps.last().ok_or_else(|| ZfsError::NotFound(format!("{ds}: no snapshots to roll back to")))?;
+                // Never pass `-r`: rollback must only discard uncommitted working-file writes.
+                self.run(&["rollback", &format!("{ds}@{}", latest.name)]).map(drop)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Parses `zfs allow <ds>` output (under `LC_ALL=C`), extracting only delegations attached

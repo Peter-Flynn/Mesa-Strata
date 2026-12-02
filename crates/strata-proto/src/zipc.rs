@@ -1,16 +1,22 @@
-//! netd ↔ zfsd and admin ↔ zfsd messages encoded as fixed-size local IPC frames (see `local`).
+//! netd <-> zfsd, admin <-> zfsd, and zfsd <-> mountd messages encoded as fixed-size local IPC
+//! frames (see `local`).
 //!
-//! File descriptors travel with two responses: `ReceiveReady` carries the write end of the
-//! `strata-zvalidate` stdin pipe, and `RestoreReady` carries the read end of the restore send pipe.
+//! File descriptors travel with responses: `ReceiveReady` carries the write end of the
+//! `strata-zvalidate` stdin pipe, `RestoreReady` carries the read end of the restore send pipe,
+//! `BlockWriteReady` carries the write end of the block writer pipe, `BlockRestoreReady` carries
+//! the read end of the block reader pipe, and `MountResp::Ok` (for `MountOpen`) carries `dir_fd`.
 
 use crate::crypto::{Role, TLS13_VERIFY_MAX_LEN, TlsEkm};
 use crate::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed};
-use crate::msg::{ErrorCode, RejectReason, ResumePoint, SnapshotInfo, SourceKind};
+use crate::msg::{BlockGeometry, ErrorCode, RejectReason, ResumePoint, SnapshotInfo, SourceKind};
 
 pub const NAME_MAX: usize = crate::names::MAX_NAME;
 /// ZFS limits a full dataset name, snapshot part included, to 255 bytes.
 pub const SNAP_MAX: usize = 255;
+pub const DS_MAX: usize = SNAP_MAX;
 pub const TEXT_MAX: usize = 512;
+// 120 * 16 = 1920 bytes, leaving room for tag and count inside LOCAL_MSG (2048 B).
+pub const HASH_CHUNK_MAX: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZReq {
@@ -20,7 +26,7 @@ pub enum ZReq {
     VerifyClient { version: u16, client: String, tls_ekm: TlsEkm, pubkey: [u8; 32], sig: [u8; 64] },
     ListSources,
     ListSnapshots { source: String },
-    BeginBackup { source: String, kind: SourceKind, raw: bool },
+    BeginBackup { source: String, kind: SourceKind, raw: bool, geometry: Option<BlockGeometry>, base_gen: Option<u64> },
     DiscardResume,
     StartReceive,
     Commit { generation: u64, interval_secs: Option<u64> },
@@ -30,6 +36,9 @@ pub enum ZReq {
     Rebase { source: String, snapshot: String },
     RegisterRestoreToken { client: String, pubkey: [u8; 32], ttl_secs: u64 },
     RevokeRestoreTokens { client: String },
+    StartBlockWrite,
+    BlockCheckpoint { seq: u64 },
+    HashRange { source: Option<String>, snapshot: Option<String>, level: u8, start_index: u64, count: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,12 +52,29 @@ pub enum ZResp {
     Source { name: String, kind: SourceKind, snapshots: u32, newest: Option<SnapshotInfo> },
     Snapshot(SnapshotInfo),
     ListEnd,
-    Ready { server_gen: u64, head: Option<(String, u64)>, resume: Option<ResumePoint> },
+    Ready { server_gen: u64, head: Option<(String, u64)>, resume: Option<ResumePoint>, in_progress: bool },
     Busy { retry_after_ms: u32 },
     ReceiveReady,
     Committed { snapshot: String },
     RestoreReady { raw: bool },
     Error { code: ErrorCode, message: String },
+    BlockWriteReady,
+    CheckpointAck { seq: u64 },
+    HashChunk { hashes: Vec<[u8; 16]> },
+    BlockRestoreReady { size_bytes: u64, block_size: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountReq {
+    MountOpen { dataset: String, readonly: bool },
+    Unmount { dataset: String },
+    SweepClones,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountResp {
+    Ok,
+    Err(String),
 }
 
 pub fn role_to(r: Role) -> u8 {
@@ -70,6 +96,7 @@ pub fn kind_to(k: SourceKind) -> u8 {
     match k {
         SourceKind::Dataset => 0,
         SourceKind::Zvol => 1,
+        SourceKind::Block => 2,
     }
 }
 
@@ -77,6 +104,7 @@ pub fn kind_from(v: u8) -> Result<SourceKind, Malformed> {
     match v {
         0 => Ok(SourceKind::Dataset),
         1 => Ok(SourceKind::Zvol),
+        2 => Ok(SourceKind::Block),
         _ => Err(Malformed("bad source kind")),
     }
 }
@@ -115,6 +143,18 @@ fn reason_from(v: u8) -> Result<RejectReason, Malformed> {
     REASONS.get(v as usize).copied().ok_or(Malformed("bad reject reason"))
 }
 
+fn sanitize_text(message: impl Into<String>) -> String {
+    let mut message: String = message.into();
+    if message.len() > TEXT_MAX {
+        let mut cut = TEXT_MAX;
+        while !message.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        message.truncate(cut);
+    }
+    message.replace('\0', " ")
+}
+
 pub fn put_snapshot(e: &mut Enc, s: &SnapshotInfo) {
     e.str(&s.name, SNAP_MAX).u64(s.guid).u64(s.generation).i64(s.unix_time).u64(s.used_bytes);
 }
@@ -130,6 +170,7 @@ pub fn get_snapshot(d: &mut Dec) -> Result<SnapshotInfo, Malformed> {
 }
 
 const EMPTY_RESUME: ResumePoint = ResumePoint { fromguid: 0, toguid: 0, object: 0, offset: 0, raw: false };
+const EMPTY_GEOM: BlockGeometry = BlockGeometry { size_bytes: 0, block_size: 0 };
 
 pub fn empty_snapshot() -> SnapshotInfo {
     SnapshotInfo { name: String::new(), guid: 0, generation: 0, unix_time: 0, used_bytes: 0 }
@@ -170,6 +211,20 @@ fn get_opt_u64(d: &mut Dec) -> Result<Option<u64>, Malformed> {
     Ok(p.then_some(v))
 }
 
+fn put_opt_geometry(e: &mut Enc, g: Option<BlockGeometry>) {
+    let (present, g) = g.map(|g| (true, g)).unwrap_or((false, EMPTY_GEOM));
+    e.bool(present).u64(g.size_bytes).u32(g.block_size);
+}
+
+fn get_opt_geometry(d: &mut Dec) -> Result<Option<BlockGeometry>, Malformed> {
+    let present = d.bool()?;
+    let g = BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? };
+    if !present && g != EMPTY_GEOM {
+        return Err(Malformed("absent geometry with content"));
+    }
+    Ok(present.then_some(g))
+}
+
 impl ZReq {
     pub fn encode(&self) -> Result<LocalBuf, Malformed> {
         match self {
@@ -181,8 +236,12 @@ impl ZReq {
             }
             ZReq::ListSources => Enc::new(5).finish(),
             ZReq::ListSnapshots { source } => Enc::new(6).str(source, NAME_MAX).finish(),
-            ZReq::BeginBackup { source, kind, raw } => {
-                Enc::new(7).str(source, NAME_MAX).u8(kind_to(*kind)).bool(*raw).finish()
+            ZReq::BeginBackup { source, kind, raw, geometry, base_gen } => {
+                let mut e = Enc::new(7);
+                e.str(source, NAME_MAX).u8(kind_to(*kind)).bool(*raw);
+                put_opt_geometry(&mut e, *geometry);
+                put_opt_u64(&mut e, *base_gen);
+                e.finish()
             }
             ZReq::DiscardResume => Enc::new(8).finish(),
             ZReq::StartReceive => Enc::new(9).finish(),
@@ -202,6 +261,15 @@ impl ZReq {
                 Enc::new(15).str(client, NAME_MAX).bytes(pubkey).u64(*ttl_secs).finish()
             }
             ZReq::RevokeRestoreTokens { client } => Enc::new(16).str(client, NAME_MAX).finish(),
+            ZReq::StartBlockWrite => Enc::new(17).finish(),
+            ZReq::BlockCheckpoint { seq } => Enc::new(18).u64(*seq).finish(),
+            ZReq::HashRange { source, snapshot, level, start_index, count } => Enc::new(19)
+                .opt_str(source.as_deref(), NAME_MAX)
+                .opt_str(snapshot.as_deref(), SNAP_MAX)
+                .u8(*level)
+                .u64(*start_index)
+                .u32(*count)
+                .finish(),
         }
     }
 
@@ -220,7 +288,13 @@ impl ZReq {
             },
             5 => ZReq::ListSources,
             6 => ZReq::ListSnapshots { source: d.str(NAME_MAX)? },
-            7 => ZReq::BeginBackup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)?, raw: d.bool()? },
+            7 => ZReq::BeginBackup {
+                source: d.str(NAME_MAX)?,
+                kind: kind_from(d.u8()?)?,
+                raw: d.bool()?,
+                geometry: get_opt_geometry(&mut d)?,
+                base_gen: get_opt_u64(&mut d)?,
+            },
             8 => ZReq::DiscardResume,
             9 => ZReq::StartReceive,
             10 => ZReq::Commit { generation: d.u64()?, interval_secs: get_opt_u64(&mut d)? },
@@ -232,6 +306,15 @@ impl ZReq {
             14 => ZReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
             15 => ZReq::RegisterRestoreToken { client: d.str(NAME_MAX)?, pubkey: d.array()?, ttl_secs: d.u64()? },
             16 => ZReq::RevokeRestoreTokens { client: d.str(NAME_MAX)? },
+            17 => ZReq::StartBlockWrite,
+            18 => ZReq::BlockCheckpoint { seq: d.u64()? },
+            19 => ZReq::HashRange {
+                source: d.opt_str(NAME_MAX)?,
+                snapshot: d.opt_str(SNAP_MAX)?,
+                level: d.u8()?,
+                start_index: d.u64()?,
+                count: d.u32()?,
+            },
             _ => return Err(Malformed("unknown request tag")),
         };
         d.finish()?;
@@ -241,15 +324,7 @@ impl ZReq {
 
 impl ZResp {
     pub fn error(code: ErrorCode, message: impl Into<String>) -> ZResp {
-        let mut message: String = message.into();
-        if message.len() > TEXT_MAX {
-            let mut cut = TEXT_MAX;
-            while !message.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            message.truncate(cut);
-        }
-        ZResp::Error { code, message: message.replace('\0', " ") }
+        ZResp::Error { code, message: sanitize_text(message) }
     }
 
     pub fn encode(&self) -> Result<LocalBuf, Malformed> {
@@ -272,12 +347,13 @@ impl ZResp {
                 e.finish()
             }
             ZResp::ListEnd => Enc::new(9).finish(),
-            ZResp::Ready { server_gen, head, resume } => {
+            ZResp::Ready { server_gen, head, resume, in_progress } => {
                 let mut e = Enc::new(10);
                 e.u64(*server_gen)
                     .opt_str(head.as_ref().map(|h| h.0.as_str()), SNAP_MAX)
                     .u64(head.as_ref().map_or(0, |h| h.1));
                 put_resume(&mut e, resume.as_ref());
+                e.bool(*in_progress);
                 e.finish()
             }
             ZResp::Busy { retry_after_ms } => Enc::new(11).u32(*retry_after_ms).finish(),
@@ -285,6 +361,17 @@ impl ZResp {
             ZResp::Committed { snapshot } => Enc::new(13).str(snapshot, SNAP_MAX).finish(),
             ZResp::RestoreReady { raw } => Enc::new(14).bool(*raw).finish(),
             ZResp::Error { code, message } => Enc::new(15).u8(code_to(*code)).str(message, TEXT_MAX).finish(),
+            ZResp::BlockWriteReady => Enc::new(16).finish(),
+            ZResp::CheckpointAck { seq } => Enc::new(17).u64(*seq).finish(),
+            ZResp::HashChunk { hashes } => {
+                if hashes.len() > HASH_CHUNK_MAX {
+                    return Err(Malformed("hash chunk exceeds HASH_CHUNK_MAX"));
+                }
+                Enc::new(18).var_bytes(hashes.as_flattened(), HASH_CHUNK_MAX * 16).finish()
+            }
+            ZResp::BlockRestoreReady { size_bytes, block_size } => {
+                Enc::new(19).u64(*size_bytes).u32(*block_size).finish()
+            }
         }
     }
 
@@ -314,14 +401,71 @@ impl ZResp {
                     return Err(Malformed("absent head with a guid"));
                 }
                 let resume = get_resume(&mut d)?;
-                ZResp::Ready { server_gen, head: name.map(|n| (n, guid)), resume }
+                let in_progress = d.bool()?;
+                ZResp::Ready { server_gen, head: name.map(|n| (n, guid)), resume, in_progress }
             }
             11 => ZResp::Busy { retry_after_ms: d.u32()? },
             12 => ZResp::ReceiveReady,
             13 => ZResp::Committed { snapshot: d.str(SNAP_MAX)? },
             14 => ZResp::RestoreReady { raw: d.bool()? },
             15 => ZResp::Error { code: code_from(d.u8()?)?, message: d.str(TEXT_MAX)? },
+            16 => ZResp::BlockWriteReady,
+            17 => ZResp::CheckpointAck { seq: d.u64()? },
+            18 => {
+                let raw = d.var_bytes(HASH_CHUNK_MAX * 16)?;
+                if !raw.len().is_multiple_of(16) {
+                    return Err(Malformed("hash chunk byte length not a multiple of 16"));
+                }
+                ZResp::HashChunk { hashes: raw.as_chunks::<16>().0.to_vec() }
+            }
+            19 => ZResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
             _ => return Err(Malformed("unknown response tag")),
+        };
+        d.finish()?;
+        Ok(r)
+    }
+}
+
+impl MountReq {
+    pub fn encode(&self) -> Result<LocalBuf, Malformed> {
+        match self {
+            MountReq::MountOpen { dataset, readonly } => Enc::new(1).str(dataset, DS_MAX).bool(*readonly).finish(),
+            MountReq::Unmount { dataset } => Enc::new(2).str(dataset, DS_MAX).finish(),
+            MountReq::SweepClones => Enc::new(3).finish(),
+        }
+    }
+
+    pub fn decode(buf: &[u8; LOCAL_MSG]) -> Result<MountReq, Malformed> {
+        let mut d = Dec::new(buf);
+        let r = match d.u16()? {
+            1 => MountReq::MountOpen { dataset: d.str(DS_MAX)?, readonly: d.bool()? },
+            2 => MountReq::Unmount { dataset: d.str(DS_MAX)? },
+            3 => MountReq::SweepClones,
+            _ => return Err(Malformed("unknown mount request tag")),
+        };
+        d.finish()?;
+        Ok(r)
+    }
+}
+
+impl MountResp {
+    pub fn err(message: impl Into<String>) -> MountResp {
+        MountResp::Err(sanitize_text(message))
+    }
+
+    pub fn encode(&self) -> Result<LocalBuf, Malformed> {
+        match self {
+            MountResp::Ok => Enc::new(1).finish(),
+            MountResp::Err(msg) => Enc::new(2).str(msg, TEXT_MAX).finish(),
+        }
+    }
+
+    pub fn decode(buf: &[u8; LOCAL_MSG]) -> Result<MountResp, Malformed> {
+        let mut d = Dec::new(buf);
+        let r = match d.u16()? {
+            1 => MountResp::Ok,
+            2 => MountResp::Err(d.str(TEXT_MAX)?),
+            _ => return Err(Malformed("unknown mount response tag")),
         };
         d.finish()?;
         Ok(r)
@@ -347,7 +491,20 @@ mod tests {
                 sig: [5; 64],
             },
             ZReq::ListSnapshots { source: "home".into() },
-            ZReq::BeginBackup { source: "home".into(), kind: SourceKind::Zvol, raw: true },
+            ZReq::BeginBackup {
+                source: "home".into(),
+                kind: SourceKind::Zvol,
+                raw: true,
+                geometry: None,
+                base_gen: None,
+            },
+            ZReq::BeginBackup {
+                source: "vm1".into(),
+                kind: SourceKind::Block,
+                raw: false,
+                geometry: Some(BlockGeometry { size_bytes: 1 << 30, block_size: 65_536 }),
+                base_gen: Some(5),
+            },
             ZReq::Commit { generation: 4, interval_secs: Some(3600) },
             ZReq::Commit { generation: 4, interval_secs: None },
             ZReq::BeginRestore { source: "home".into(), snapshot: "s".into(), from: Some("t".into()) },
@@ -355,6 +512,16 @@ mod tests {
             ZReq::Rebase { source: "home".into(), snapshot: "strata-x-g2".into() },
             ZReq::RegisterRestoreToken { client: "nas".into(), pubkey: [9; 32], ttl_secs: 1800 },
             ZReq::RevokeRestoreTokens { client: "nas".into() },
+            ZReq::StartBlockWrite,
+            ZReq::BlockCheckpoint { seq: 11 },
+            ZReq::HashRange {
+                source: Some("vm1".into()),
+                snapshot: Some("strata-x-g1".into()),
+                level: 1,
+                start_index: 64,
+                count: 16,
+            },
+            ZReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 16 },
         ];
         for r in reqs {
             assert_eq!(ZReq::decode(&r.encode().unwrap()).unwrap(), r);
@@ -366,21 +533,39 @@ mod tests {
             ZResp::Authenticated { version: 1, role: Role::RestoreOnly },
             ZResp::Reject { reason: RejectReason::AuthFailed },
             ZResp::Source { name: "home".into(), kind: SourceKind::Dataset, snapshots: 3, newest: Some(snap.clone()) },
-            ZResp::Source { name: "home".into(), kind: SourceKind::Dataset, snapshots: 0, newest: None },
+            ZResp::Source { name: "vm1".into(), kind: SourceKind::Block, snapshots: 0, newest: None },
             ZResp::Snapshot(snap),
             ZResp::Ready {
                 server_gen: 3,
                 head: Some(("strata-x-g3".into(), 77)),
                 resume: Some(ResumePoint { fromguid: 1, toguid: 2, object: 3, offset: 4, raw: true }),
+                in_progress: true,
             },
-            ZResp::Ready { server_gen: 0, head: None, resume: None },
+            ZResp::Ready { server_gen: 0, head: None, resume: None, in_progress: false },
             ZResp::ReceiveReady,
             ZResp::Committed { snapshot: "strata-x-g4".into() },
             ZResp::RestoreReady { raw: true },
             ZResp::error(ErrorCode::Forbidden, "restore\0only"),
+            ZResp::BlockWriteReady,
+            ZResp::CheckpointAck { seq: 11 },
+            ZResp::HashChunk { hashes: vec![[0xAA; 16]; HASH_CHUNK_MAX] },
+            ZResp::BlockRestoreReady { size_bytes: 1 << 24, block_size: 65_536 },
         ];
         for r in resps {
             assert_eq!(ZResp::decode(&r.encode().unwrap()).unwrap(), r);
+        }
+
+        let mreqs = vec![
+            MountReq::MountOpen { dataset: "tank/strata/nas/blk/vm1".into(), readonly: false },
+            MountReq::MountOpen { dataset: "tank/strata/_clones/1".into(), readonly: true },
+            MountReq::Unmount { dataset: "tank/strata/_clones/1".into() },
+            MountReq::SweepClones,
+        ];
+        for r in mreqs {
+            assert_eq!(MountReq::decode(&r.encode().unwrap()).unwrap(), r);
+        }
+        for r in [MountResp::Ok, MountResp::err("mount\0failed")] {
+            assert_eq!(MountResp::decode(&r.encode().unwrap()).unwrap(), r);
         }
     }
 }

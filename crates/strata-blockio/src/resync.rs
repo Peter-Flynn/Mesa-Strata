@@ -1,0 +1,368 @@
+//! Client-side single-pass two-step checksum resync engine.
+//!
+//! Scans the source once in LBA order using a bounded forward window (default 8 MiB):
+//! 1. Reads each window once and hashes all local blocks (L0) and 16-block groups (L1).
+//! 2. Fetches remote L1 group hashes for the window; matching groups are skipped without
+//!    querying L0 or transferring data.
+//! 3. Fetches remote L0 block hashes only for differing non-zero groups, batching adjacent
+//!    changed non-zero blocks into `Extent` (`<= 512 KiB`) and adjacent freed/zero blocks into
+//!    `Discard`, emitting `Checkpoint` every `checkpoint_bytes` (default 256 MiB).
+
+use crate::hash::{
+    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, MAX_EXTENT_BYTES, block_count, canonical_hash, group_count,
+    group_hash, valid_block_size,
+};
+use crate::{Error, Result};
+
+pub const DEFAULT_WINDOW_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResyncConfig {
+    pub logical_size: u64,
+    pub block_size: u32,
+    pub group_blocks: u32,
+    pub window_bytes: usize,
+    pub checkpoint_bytes: u64,
+    pub server_has_data: bool,
+}
+
+impl ResyncConfig {
+    pub fn new(logical_size: u64) -> Self {
+        Self {
+            logical_size,
+            block_size: DEFAULT_BLOCK_SIZE,
+            group_blocks: GROUP_BLOCKS,
+            window_bytes: DEFAULT_WINDOW_BYTES,
+            checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
+            server_has_data: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResyncStats {
+    pub total_blocks: u64,
+    pub groups_compared: u64,
+    pub groups_matched: u64,
+    pub l0_queries: u64,
+    pub blocks_sent: u64,
+    pub blocks_discarded: u64,
+    pub blocks_unchanged: u64,
+    pub bytes_sent: u64,
+    pub checkpoints: u64,
+}
+
+pub trait ResyncSource {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()>;
+}
+
+pub trait ResyncSink {
+    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> Result<Vec<[u8; 16]>>;
+    fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> Result<()>;
+    fn discard(&mut self, offset: u64, len: u64) -> Result<()>;
+    fn checkpoint(&mut self, seq: u64) -> Result<()>;
+}
+
+enum Pending {
+    None,
+    Extent { start_offset: u64, win_start: usize, win_end: usize, hashes: Vec<[u8; 16]> },
+    Discard { start_offset: u64, len: u64 },
+}
+
+pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &ResyncConfig) -> Result<ResyncStats> {
+    if !valid_block_size(cfg.block_size) {
+        return Err(Error::InvalidGeometry(format!("invalid block_size {}", cfg.block_size)));
+    }
+    if cfg.group_blocks == 0 {
+        return Err(Error::InvalidGeometry("group_blocks must be non-zero".into()));
+    }
+    let mut stats = ResyncStats::default();
+    if cfg.logical_size == 0 {
+        return Ok(stats);
+    }
+
+    let bs = cfg.block_size as u64;
+    let bs_usize = cfg.block_size as usize;
+    let gb = cfg.group_blocks as u64;
+    let group_bytes = bs_usize * cfg.group_blocks as usize;
+    let win_groups = (cfg.window_bytes / group_bytes).max(1) as u64;
+    let win_bytes_max = (win_groups as usize * group_bytes).min(cfg.logical_size as usize);
+
+    let n_blocks = block_count(cfg.logical_size, cfg.block_size);
+    let n_groups = group_count(n_blocks, cfg.group_blocks);
+    stats.total_blocks = n_blocks;
+
+    let mut window = vec![0u8; win_bytes_max];
+    let mut local_l0: Vec<[u8; 16]> = Vec::new();
+    let mut local_l1: Vec<[u8; 16]> = Vec::new();
+    let mut bytes_since_cp = 0u64;
+    let mut cp_seq = 0u64;
+
+    let flush_pending = |pending: &mut Pending,
+                         window: &[u8],
+                         sink: &mut dyn ResyncSink,
+                         bytes_since_cp: &mut u64,
+                         cp_seq: &mut u64,
+                         stats: &mut ResyncStats|
+     -> Result<()> {
+        match std::mem::replace(pending, Pending::None) {
+            Pending::None => {}
+            Pending::Extent { start_offset, win_start, win_end, hashes } => {
+                let slice = &window[win_start..win_end];
+                sink.write_extent(start_offset, slice, &hashes)?;
+                stats.blocks_sent += hashes.len() as u64;
+                stats.bytes_sent += slice.len() as u64;
+                *bytes_since_cp += slice.len() as u64;
+            }
+            Pending::Discard { start_offset, len } => {
+                sink.discard(start_offset, len)?;
+                stats.blocks_discarded += len.div_ceil(bs);
+                *bytes_since_cp += len;
+            }
+        }
+        if cfg.checkpoint_bytes > 0 && *bytes_since_cp >= cfg.checkpoint_bytes {
+            *cp_seq += 1;
+            sink.checkpoint(*cp_seq)?;
+            stats.checkpoints += 1;
+            *bytes_since_cp = 0;
+        }
+        Ok(())
+    };
+
+    let mut win_start_g = 0u64;
+    while win_start_g < n_groups {
+        let win_end_g = (win_start_g + win_groups).min(n_groups);
+        let win_start_b = win_start_g * gb;
+        let win_end_b = (win_end_g * gb).min(n_blocks);
+        let win_start_off = win_start_b * bs;
+        let win_end_off = (win_end_b * bs).min(cfg.logical_size);
+        let win_len = (win_end_off - win_start_off) as usize;
+
+        src.read_at(win_start_off, &mut window[..win_len])?;
+
+        local_l0.clear();
+        local_l0.reserve((win_end_b - win_start_b) as usize);
+        for b in win_start_b..win_end_b {
+            let rel_start = ((b - win_start_b) as usize) * bs_usize;
+            let rel_end = (rel_start + bs_usize).min(win_len);
+            local_l0.push(canonical_hash(&window[rel_start..rel_end]));
+        }
+
+        local_l1.clear();
+        let g_count = (win_end_g - win_start_g) as usize;
+        local_l1.reserve(g_count);
+        for gi in 0..g_count {
+            let b_start = gi * cfg.group_blocks as usize;
+            let b_end = (b_start + cfg.group_blocks as usize).min(local_l0.len());
+            local_l1.push(group_hash(&local_l0[b_start..b_end]));
+        }
+
+        let remote_l1 = if cfg.server_has_data { sink.hash_range(1, win_start_g, g_count as u32)? } else { Vec::new() };
+
+        let mut pending = Pending::None;
+        for (gi, &l_l1) in local_l1.iter().enumerate() {
+            stats.groups_compared += 1;
+            let b_rel_start = gi * cfg.group_blocks as usize;
+            let b_rel_end = (b_rel_start + cfg.group_blocks as usize).min(local_l0.len());
+            let b_count = b_rel_end - b_rel_start;
+            let r_l1 = remote_l1.get(gi).copied().unwrap_or(HASH_ZERO);
+
+            if l_l1 == r_l1 {
+                flush_pending(&mut pending, &window, sink, &mut bytes_since_cp, &mut cp_seq, &mut stats)?;
+                stats.groups_matched += 1;
+                stats.blocks_unchanged += b_count as u64;
+                continue;
+            }
+
+            // When remote L1 is HASH_ZERO, every remote block in this group is HASH_ZERO; when
+            // local L1 is HASH_ZERO, every local block is zero so the group can be discarded
+            // without an extra L0 round trip.
+            let remote_l0: Option<Vec<[u8; 16]>> = if r_l1 != HASH_ZERO && l_l1 != HASH_ZERO {
+                stats.l0_queries += 1;
+                Some(sink.hash_range(0, win_start_b + b_rel_start as u64, b_count as u32)?)
+            } else {
+                None
+            };
+
+            for bi in 0..b_count {
+                let rel_idx = b_rel_start + bi;
+                let block_idx = win_start_b + rel_idx as u64;
+                let block_off = block_idx * bs;
+                let win_pos = rel_idx * bs_usize;
+                let blk_len = (win_pos + bs_usize).min(win_len) - win_pos;
+                let l_h = local_l0[rel_idx];
+                let r_h = match &remote_l0 {
+                    Some(v) => v.get(bi).copied().unwrap_or(HASH_ZERO),
+                    None if r_l1 == HASH_ZERO => HASH_ZERO,
+                    // Local group is all zero while remote group is non-zero; discard the group.
+                    None => [1; 16],
+                };
+
+                if l_h == r_h {
+                    flush_pending(&mut pending, &window, sink, &mut bytes_since_cp, &mut cp_seq, &mut stats)?;
+                    stats.blocks_unchanged += 1;
+                } else if l_h == HASH_ZERO {
+                    match &mut pending {
+                        Pending::Discard { start_offset, len } if *start_offset + *len == block_off => {
+                            *len += blk_len as u64;
+                        }
+                        _ => {
+                            flush_pending(&mut pending, &window, sink, &mut bytes_since_cp, &mut cp_seq, &mut stats)?;
+                            pending = Pending::Discard { start_offset: block_off, len: blk_len as u64 };
+                        }
+                    }
+                } else {
+                    let can_extend = matches!(
+                        &pending,
+                        Pending::Extent { win_start, win_end, .. }
+                            if *win_end == win_pos && (*win_end - *win_start + blk_len) <= MAX_EXTENT_BYTES
+                    );
+                    if can_extend {
+                        if let Pending::Extent { win_end, hashes, .. } = &mut pending {
+                            *win_end += blk_len;
+                            hashes.push(l_h);
+                        }
+                    } else {
+                        flush_pending(&mut pending, &window, sink, &mut bytes_since_cp, &mut cp_seq, &mut stats)?;
+                        pending = Pending::Extent {
+                            start_offset: block_off,
+                            win_start: win_pos,
+                            win_end: win_pos + blk_len,
+                            hashes: vec![l_h],
+                        };
+                    }
+                }
+            }
+        }
+        flush_pending(&mut pending, &window, sink, &mut bytes_since_cp, &mut cp_seq, &mut stats)?;
+        win_start_g = win_end_g;
+    }
+
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::MIN_BLOCK_SIZE;
+    use crate::store::BlockStore;
+
+    struct SliceSource<'a> {
+        data: &'a [u8],
+        reads: usize,
+    }
+
+    impl ResyncSource for SliceSource<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            let off = offset as usize;
+            buf.copy_from_slice(&self.data[off..off + buf.len()]);
+            Ok(())
+        }
+    }
+
+    struct StoreSink<'a> {
+        store: &'a mut BlockStore,
+        l1_calls: usize,
+        l0_calls: usize,
+        extents: usize,
+        discards: usize,
+        checkpoints: Vec<u64>,
+    }
+
+    impl ResyncSink for StoreSink<'_> {
+        fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> Result<Vec<[u8; 16]>> {
+            if level == 1 {
+                self.l1_calls += 1;
+            } else {
+                self.l0_calls += 1;
+            }
+            self.store.read_hash_range(level, start_index, count)
+        }
+
+        fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> Result<()> {
+            self.extents += 1;
+            self.store.write_extent(offset, data, hashes)
+        }
+
+        fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+            self.discards += 1;
+            self.store.discard(offset, len)
+        }
+
+        fn checkpoint(&mut self, seq: u64) -> Result<()> {
+            self.checkpoints.push(seq);
+            self.store.checkpoint()
+        }
+    }
+
+    #[test]
+    fn resync_skips_unchanged_groups_and_syncs_changes_and_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        // 3 groups + partial tail block (48 full blocks + 700 bytes).
+        let size = bs_u * 48 + 700;
+        let mut image = vec![0u8; size];
+        for b in 0..48 {
+            if b % 4 == 0 {
+                image[b * bs_u..(b + 1) * bs_u].fill((b as u8) + 1);
+            }
+        }
+        image[48 * bs_u..].fill(0xEE);
+
+        let mut store = BlockStore::open_path(dir.path(), false, Some((size as u64, bs))).unwrap();
+        let cfg = ResyncConfig {
+            logical_size: size as u64,
+            block_size: bs,
+            group_blocks: GROUP_BLOCKS,
+            window_bytes: bs_u * 32,
+            checkpoint_bytes: (bs_u * 6) as u64,
+            server_has_data: true,
+        };
+
+        // Initial resync populates all non-zero blocks and triggers checkpoints.
+        let mut src = SliceSource { data: &image, reads: 0 };
+        let mut sink =
+            StoreSink { store: &mut store, l1_calls: 0, l0_calls: 0, extents: 0, discards: 0, checkpoints: vec![] };
+        let st1 = resync(&mut src, &mut sink, &cfg).unwrap();
+        sink.store.checkpoint().unwrap();
+        assert_eq!(st1.blocks_sent, 13); // 12 full blocks + tail block
+        assert_eq!(st1.l0_queries, 0, "empty remote groups need zero L0 queries");
+        assert!(!sink.checkpoints.is_empty());
+
+        // Mutate only group 1: modify blocks 17 & 18, zero out block 16 (which was non-zero).
+        // Groups 0, 2, and 3 remain untouched.
+        image[16 * bs_u..17 * bs_u].fill(0);
+        image[17 * bs_u..18 * bs_u].fill(0x7A);
+        image[18 * bs_u..19 * bs_u].fill(0x7B);
+
+        let mut src2 = SliceSource { data: &image, reads: 0 };
+        let mut sink2 =
+            StoreSink { store: &mut store, l1_calls: 0, l0_calls: 0, extents: 0, discards: 0, checkpoints: vec![] };
+        let st2 = resync(&mut src2, &mut sink2, &cfg).unwrap();
+        sink2.store.checkpoint().unwrap();
+
+        assert_eq!(st2.groups_matched, 3);
+        assert_eq!(sink2.l0_calls, 1, "only the 1 differing group queries L0");
+        assert_eq!(st2.blocks_sent, 2);
+        assert_eq!(st2.blocks_discarded, 1);
+        assert_eq!(sink2.extents, 1, "adjacent changed blocks batch into one Extent");
+        assert_eq!(sink2.discards, 1);
+
+        // Verify store matches mutated image block for block.
+        let mut out = Vec::new();
+        for b in 0..49u64 {
+            let start = (b as usize) * bs_u;
+            let end = (start + bs_u).min(size);
+            let h = store.read_block(b, &mut out).unwrap();
+            assert_eq!(h, canonical_hash(&image[start..end]));
+            if h == HASH_ZERO {
+                assert!(out.is_empty());
+            } else {
+                assert_eq!(out, &image[start..end]);
+            }
+        }
+    }
+}

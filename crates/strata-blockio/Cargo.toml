@@ -1,0 +1,20 @@
+[package]
+name = "strata-blockio"
+description = "Aligned block storage, two-level XXH3-128 hash manifests, checksum resync, and block pipe codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+xxhash-rust.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

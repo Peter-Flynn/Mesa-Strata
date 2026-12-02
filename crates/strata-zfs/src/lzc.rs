@@ -38,6 +38,8 @@ mod ffi {
         pub fn lzc_bookmark(bookmarks: *mut nvlist_t, errlist: *mut *mut nvlist_t) -> c_int;
         pub fn lzc_destroy_bookmarks(bookmarks: *mut nvlist_t, errlist: *mut *mut nvlist_t) -> c_int;
         pub fn lzc_destroy(fsname: *const c_char) -> c_int;
+        pub fn lzc_clone(fsname: *const c_char, origin: *const c_char, props: *mut nvlist_t) -> c_int;
+        pub fn lzc_rollback(fsname: *const c_char, snapnamebuf: *mut c_char, snapnamelen: c_int) -> c_int;
         pub fn lzc_send_resume(
             snapname: *const c_char,
             from: *const c_char,
@@ -294,6 +296,33 @@ mod imp {
         Ok(())
     }
 
+    pub fn clone(target_ds: &str, origin_snap: &str) -> Result<(), ZfsError> {
+        init()?;
+        let fs = cstr(target_ds)?;
+        let orig = cstr(origin_snap)?;
+        // SAFETY: `fs` and `orig` are NUL-terminated and outlive the call; OpenZFS `lzc_clone`
+        // accepts NULL for `props` when no kernel-typed nvlist properties are passed.
+        let rc = unsafe { lzc_clone(fs.as_ptr(), orig.as_ptr(), std::ptr::null_mut()) };
+        if rc != 0 {
+            return Err(errno_err(target_ds, rc));
+        }
+        Ok(())
+    }
+
+    pub fn rollback(ds: &str) -> Result<(), ZfsError> {
+        init()?;
+        let fs = cstr(ds)?;
+        // ZFS_MAX_DATASET_NAME_LEN is 256 bytes (including NUL).
+        let mut snapbuf = [0 as std::ffi::c_char; 256];
+        // SAFETY: `fs` is NUL-terminated and outlives the call; `snapbuf` is a writable buffer
+        // of length `snapbuf.len()` valid for the call's duration.
+        let rc = unsafe { lzc_rollback(fs.as_ptr(), snapbuf.as_mut_ptr(), snapbuf.len() as c_int) };
+        if rc != 0 {
+            return Err(errno_err(ds, rc));
+        }
+        Ok(())
+    }
+
     pub fn send(
         snap: &str,
         from: Option<&str>,
@@ -364,6 +393,12 @@ mod imp {
         Err(ZfsError::Unsupported)
     }
     pub fn destroy(_: &str) -> Result<(), ZfsError> {
+        Err(ZfsError::Unsupported)
+    }
+    pub fn clone(_: &str, _: &str) -> Result<(), ZfsError> {
+        Err(ZfsError::Unsupported)
+    }
+    pub fn rollback(_: &str) -> Result<(), ZfsError> {
         Err(ZfsError::Unsupported)
     }
     pub fn send(_: &str, _: Option<&str>, _: SendFlags, _: Option<(u64, u64)>, _: &OwnedFd) -> Result<(), ZfsError> {

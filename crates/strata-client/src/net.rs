@@ -174,7 +174,8 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                     CReq::Backup { source, kind, raw } => {
                         // Unconditionally disable wire compression for raw encrypted ZFS streams.
                         s.writer.set_compression(if raw { Compression::Off } else { st.compression });
-                        let r = remote(s.call(&Msg::BeginBackup { source, kind, raw }))?;
+                        let r =
+                            remote(s.call(&Msg::BeginBackup { source, kind, raw, geometry: None, base_gen: None }))?;
                         if let Msg::Ready { server_gen: g, .. } = &r {
                             server_gen = *g;
                         }
@@ -250,7 +251,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
 
 fn ready(r: Msg) -> CResp {
     match r {
-        Msg::Ready { server_gen, head, resume } => {
+        Msg::Ready { server_gen, head, resume, .. } => {
             CResp::Ready { server_gen, head: head.map(|h| (h.name, h.guid)), resume }
         }
         other => msg_to_resp(other),

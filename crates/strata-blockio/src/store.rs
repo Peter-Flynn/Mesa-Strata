@@ -1,0 +1,1199 @@
+//! Aligned block storage backed by three files in one dataset directory: `data` (raw sparse
+//! image), `hashes` (L0 per-block XXH3-128 manifest), and `hashes.l1` (L1 per-group manifest).
+//!
+//! On Unix, all three files are opened strictly via `openat(dir_fd, ..., O_NOFOLLOW | O_CLOEXEC)`
+//! with `O_DIRECT` on `data` (paired with ZFS `direct=disabled` for `DMU_UNCACHEDIO`) and
+//! buffered I/O on `hashes` and `hashes.l1`. On filesystems that reject `O_DIRECT` (`tmpfs`),
+//! `open_at` retries buffered; on non-ZFS filesystems that reject unaligned `O_DIRECT` tail-block
+//! I/O with `EINVAL`, the single unaligned op falls back to buffered `pread`/`pwrite`.
+//!
+//! Durability ordering in `checkpoint()` is strictly:
+//! `fdatasync(data)` -> write staged L0 entries + L0 header -> `fdatasync(hashes)`
+//! -> recompute affected L1 groups + L1 header -> `fdatasync(hashes.l1)`.
+
+use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::ops::{Deref, DerefMut};
+use std::path::Path;
+use std::ptr::NonNull;
+
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use crate::hash::{
+    GROUP_BLOCKS, HASH_LEN, HASH_ZERO, HEADER_LEN, MAGIC_L0, MAGIC_L1, MAX_EXTENT_BYTES, ManifestHeader, block_count,
+    block_len, canonical_hash, group_count, group_hash, valid_block_size,
+};
+use crate::{Error, Result};
+
+// 4 KiB matches Linux O_DIRECT buffer/sector alignment and ZFS ashift=12.
+pub const DIRECT_ALIGN: usize = 4096;
+const REBUILD_CHUNK_GROUPS: u64 = 4096;
+
+pub struct AlignedBuf {
+    ptr: NonNull<u8>,
+    layout: Layout,
+    len: usize,
+}
+
+// SAFETY: `AlignedBuf` uniquely owns its heap allocation with no interior mutability or
+// thread-local state, identical to `Box<[u8]>`.
+unsafe impl Send for AlignedBuf {}
+// SAFETY: Shared references only allow immutable reads of the owned byte slice.
+unsafe impl Sync for AlignedBuf {}
+
+impl AlignedBuf {
+    pub fn new_zeroed(len: usize) -> Self {
+        let cap = len.next_multiple_of(DIRECT_ALIGN);
+        if cap == 0 {
+            let layout = Layout::from_size_align(0, DIRECT_ALIGN).unwrap();
+            return Self { ptr: NonNull::dangling(), layout, len: 0 };
+        }
+        let layout = Layout::from_size_align(cap, DIRECT_ALIGN).expect("aligned layout");
+        // SAFETY: `layout.size() == cap > 0` and alignment is a power of two (`DIRECT_ALIGN`).
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
+        Self { ptr, layout, len }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.layout.size()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` is valid for `self.len <= self.layout.size()` initialized bytes (or
+        // dangling when `self.len == 0`, which `from_raw_parts` allows).
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` is uniquely owned and valid for `self.len <= self.layout.size()` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    pub fn ensure_len(&mut self, len: usize) {
+        if len > self.layout.size() {
+            *self = Self::new_zeroed(len);
+        } else {
+            self.len = len;
+        }
+    }
+}
+
+impl Deref for AlignedBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for AlignedBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.layout.size() > 0 {
+            // SAFETY: `ptr` was allocated by `alloc_zeroed` with `self.layout` and is freed once.
+            unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        }
+    }
+}
+
+pub struct BlockStore {
+    data: File,
+    hashes: File,
+    hashes_l1: File,
+    readonly: bool,
+    direct_io: bool,
+    logical_size: u64,
+    block_size: u32,
+    group_blocks: u32,
+    dirty_l0: BTreeMap<u64, [u8; 16]>,
+    dirty_l1_groups: BTreeSet<u64>,
+    header_dirty: bool,
+    io_buf: AlignedBuf,
+}
+
+impl BlockStore {
+    #[cfg(unix)]
+    pub fn open_at(dir_fd: BorrowedFd<'_>, readonly: bool, create_if_missing: Option<(u64, u32)>) -> Result<Self> {
+        use rustix::io::Errno;
+
+        if readonly && create_if_missing.is_some() {
+            return Err(Error::InvalidGeometry("cannot create a readonly BlockStore".into()));
+        }
+        match open_file_at(dir_fd, "hashes", readonly, false, false) {
+            Ok((hashes, _)) => {
+                let (data, direct_io) = open_file_at(dir_fd, "data", readonly, false, true)?;
+                let (hashes_l1, _) = open_file_at(dir_fd, "hashes.l1", readonly, !readonly, false)?;
+                Self::open_existing(data, hashes, hashes_l1, readonly, direct_io)
+            }
+            Err(e) if e.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => {
+                let Some((logical_size, block_size)) = create_if_missing else {
+                    return Err(Error::Io(e));
+                };
+                if !valid_block_size(block_size) {
+                    return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
+                }
+                let (data, direct_io) = open_file_at(dir_fd, "data", false, true, true)?;
+                let (hashes, _) = open_file_at(dir_fd, "hashes", false, true, false)?;
+                let (hashes_l1, _) = open_file_at(dir_fd, "hashes.l1", false, true, false)?;
+                Self::init_new(data, hashes, hashes_l1, direct_io, logical_size, block_size)
+            }
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    pub fn open_path(dir: &Path, readonly: bool, create_if_missing: Option<(u64, u32)>) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let dir_fd = rustix::fs::open(
+                dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            Self::open_at(dir_fd.as_fd(), readonly, create_if_missing)
+        }
+        #[cfg(not(unix))]
+        {
+            if readonly && create_if_missing.is_some() {
+                return Err(Error::InvalidGeometry("cannot create a readonly BlockStore".into()));
+            }
+            let hashes_path = dir.join("hashes");
+            let data_path = dir.join("data");
+            let l1_path = dir.join("hashes.l1");
+            if hashes_path.exists() {
+                let data = std::fs::OpenOptions::new().read(true).write(!readonly).open(&data_path)?;
+                let hashes = std::fs::OpenOptions::new().read(true).write(!readonly).open(&hashes_path)?;
+                let hashes_l1 =
+                    std::fs::OpenOptions::new().read(true).write(!readonly).create(!readonly).open(&l1_path)?;
+                Self::open_existing(data, hashes, hashes_l1, readonly, false)
+            } else {
+                let Some((logical_size, block_size)) = create_if_missing else {
+                    return Err(Error::Io(io::Error::new(ErrorKind::NotFound, "hashes manifest not found")));
+                };
+                if !valid_block_size(block_size) {
+                    return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
+                }
+                let data = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&data_path)?;
+                let hashes = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&hashes_path)?;
+                let hashes_l1 = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&l1_path)?;
+                Self::init_new(data, hashes, hashes_l1, false, logical_size, block_size)
+            }
+        }
+    }
+
+    fn init_new(
+        data: File,
+        hashes: File,
+        hashes_l1: File,
+        direct_io: bool,
+        logical_size: u64,
+        block_size: u32,
+    ) -> Result<Self> {
+        let l0_hdr = ManifestHeader::new_l0(block_size, GROUP_BLOCKS, logical_size);
+        let l1_hdr = ManifestHeader::new_l1(block_size, GROUP_BLOCKS, logical_size);
+        let l0_len = l0_hdr.expected_file_len()?;
+        let l1_len = l1_hdr.expected_file_len()?;
+
+        file_truncate(&data, logical_size)?;
+        file_truncate(&hashes, l0_len)?;
+        pwrite_all(&hashes, 0, &l0_hdr.encode())?;
+        file_truncate(&hashes_l1, l1_len)?;
+        pwrite_all(&hashes_l1, 0, &l1_hdr.encode())?;
+
+        file_datasync(&data)?;
+        file_datasync(&hashes)?;
+        file_datasync(&hashes_l1)?;
+
+        Ok(Self {
+            data,
+            hashes,
+            hashes_l1,
+            readonly: false,
+            direct_io,
+            logical_size,
+            block_size,
+            group_blocks: GROUP_BLOCKS,
+            dirty_l0: BTreeMap::new(),
+            dirty_l1_groups: BTreeSet::new(),
+            header_dirty: false,
+            io_buf: AlignedBuf::new_zeroed(MAX_EXTENT_BYTES),
+        })
+    }
+
+    fn open_existing(data: File, hashes: File, hashes_l1: File, readonly: bool, direct_io: bool) -> Result<Self> {
+        let mut raw = [0u8; HEADER_LEN];
+        pread_exact(&hashes, 0, &mut raw).map_err(|e| Error::Corrupt(format!("reading hashes header: {e}")))?;
+        let l0_hdr = ManifestHeader::decode(&raw)?;
+        l0_hdr.validate(MAGIC_L0)?;
+        let expected_l0 = l0_hdr.expected_file_len()?;
+        let actual_l0 = file_len(&hashes)?;
+        if actual_l0 != expected_l0 {
+            return Err(Error::Corrupt(format!("hashes length {actual_l0} != expected {expected_l0}")));
+        }
+
+        if readonly {
+            let mut raw_l1 = [0u8; HEADER_LEN];
+            pread_exact(&hashes_l1, 0, &mut raw_l1)
+                .map_err(|e| Error::Corrupt(format!("reading hashes.l1 header: {e}")))?;
+            let l1_hdr = ManifestHeader::decode(&raw_l1)?;
+            l1_hdr.validate(MAGIC_L1)?;
+            if l1_hdr.block_size != l0_hdr.block_size
+                || l1_hdr.group_blocks != l0_hdr.group_blocks
+                || l1_hdr.logical_size != l0_hdr.logical_size
+            {
+                return Err(Error::Corrupt("hashes.l1 header geometry disagrees with hashes".into()));
+            }
+            let expected_l1 = l1_hdr.expected_file_len()?;
+            let actual_l1 = file_len(&hashes_l1)?;
+            if actual_l1 != expected_l1 {
+                return Err(Error::Corrupt(format!("hashes.l1 length {actual_l1} != expected {expected_l1}")));
+            }
+            let actual_data = file_len(&data)?;
+            if actual_data != l0_hdr.logical_size {
+                return Err(Error::Corrupt(format!(
+                    "data length {actual_data} != logical_size {}",
+                    l0_hdr.logical_size
+                )));
+            }
+        }
+
+        Ok(Self {
+            data,
+            hashes,
+            hashes_l1,
+            readonly,
+            direct_io,
+            logical_size: l0_hdr.logical_size,
+            block_size: l0_hdr.block_size,
+            group_blocks: l0_hdr.group_blocks,
+            dirty_l0: BTreeMap::new(),
+            dirty_l1_groups: BTreeSet::new(),
+            header_dirty: false,
+            io_buf: AlignedBuf::new_zeroed(MAX_EXTENT_BYTES),
+        })
+    }
+
+    pub fn logical_size(&self) -> u64 {
+        self.logical_size
+    }
+
+    pub fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    pub fn group_blocks(&self) -> u32 {
+        self.group_blocks
+    }
+
+    pub fn block_count(&self) -> u64 {
+        block_count(self.logical_size, self.block_size)
+    }
+
+    pub fn group_count(&self) -> u64 {
+        group_count(self.block_count(), self.group_blocks)
+    }
+
+    pub fn direct_io(&self) -> bool {
+        self.direct_io
+    }
+
+    pub fn set_writable(&self, writable: bool) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let mode = rustix::fs::Mode::from_raw_mode(if writable { 0o600 } else { 0o400 });
+            rustix::fs::fchmod(&self.data, mode).map_err(io::Error::from)?;
+            rustix::fs::fchmod(&self.hashes, mode).map_err(io::Error::from)?;
+            rustix::fs::fchmod(&self.hashes_l1, mode).map_err(io::Error::from)?;
+        }
+        #[cfg(not(unix))]
+        let _ = writable;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, new_logical_size: u64) -> Result<()> {
+        self.require_writable()?;
+        let old_size = self.logical_size;
+        if new_logical_size == old_size {
+            return Ok(());
+        }
+        let bs = self.block_size as u64;
+        let gb = self.group_blocks as u64;
+        let old_blocks = block_count(old_size, self.block_size);
+        let new_blocks = block_count(new_logical_size, self.block_size);
+        let new_groups = group_count(new_blocks, self.group_blocks);
+
+        let l0_hdr = ManifestHeader::new_l0(self.block_size, self.group_blocks, new_logical_size);
+        let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, new_logical_size);
+        let l0_len = l0_hdr.expected_file_len()?;
+        let l1_len = l1_hdr.expected_file_len()?;
+
+        file_truncate(&self.data, new_logical_size)?;
+        file_truncate(&self.hashes, l0_len)?;
+        // Persist the updated L0 header length immediately so a crash before checkpoint()
+        // leaves `hashes` length matching its header for `rebuild_l1_from_l0()`.
+        pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
+        file_truncate(&self.hashes_l1, l1_len)?;
+
+        self.logical_size = new_logical_size;
+        self.header_dirty = true;
+
+        if new_logical_size < old_size {
+            self.dirty_l0.retain(|&idx, _| idx < new_blocks);
+            self.dirty_l1_groups.retain(|&g| g < new_groups);
+            if !new_logical_size.is_multiple_of(bs) {
+                let last_idx = new_blocks - 1;
+                let len = block_len(new_logical_size, self.block_size, last_idx);
+                self.pread_data(last_idx * bs, len)?;
+                let h = canonical_hash(&self.io_buf[..len]);
+                self.dirty_l0.insert(last_idx, h);
+            }
+            if new_blocks > 0 {
+                self.dirty_l1_groups.insert((new_blocks - 1) / gb);
+            }
+        } else {
+            if !old_size.is_multiple_of(bs) {
+                let tail_idx = old_blocks - 1;
+                let len = block_len(new_logical_size, self.block_size, tail_idx);
+                self.pread_data(tail_idx * bs, len)?;
+                let h = canonical_hash(&self.io_buf[..len]);
+                self.dirty_l0.insert(tail_idx, h);
+            }
+            if old_blocks > 0 {
+                self.dirty_l1_groups.insert((old_blocks - 1) / gb);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_extent(&mut self, offset: u64, data: &[u8], expected_hashes: &[[u8; 16]]) -> Result<()> {
+        self.require_writable()?;
+        let bs = self.block_size as u64;
+        if !offset.is_multiple_of(bs) {
+            return Err(Error::InvalidGeometry(format!("offset {offset} not aligned to block_size {bs}")));
+        }
+        if data.len() > MAX_EXTENT_BYTES {
+            return Err(Error::InvalidGeometry(format!("extent length {} exceeds {MAX_EXTENT_BYTES}", data.len())));
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::InvalidGeometry("extent offset overflow".into()))?;
+        if end > self.logical_size {
+            return Err(Error::InvalidGeometry(format!("extent end {end} exceeds logical_size {}", self.logical_size)));
+        }
+        if data.is_empty() {
+            if !expected_hashes.is_empty() {
+                return Err(Error::InvalidGeometry("empty extent with non-empty hashes".into()));
+            }
+            return Ok(());
+        }
+        if !(data.len() as u64).is_multiple_of(bs) && end != self.logical_size {
+            return Err(Error::InvalidGeometry(format!(
+                "unaligned extent length {} does not reach logical_size {}",
+                data.len(),
+                self.logical_size
+            )));
+        }
+        let n_blocks = (data.len() as u64).div_ceil(bs) as usize;
+        if expected_hashes.len() != n_blocks {
+            return Err(Error::InvalidGeometry(format!(
+                "expected {n_blocks} hashes for {} bytes, got {}",
+                data.len(),
+                expected_hashes.len()
+            )));
+        }
+        let first_block = offset / bs;
+        let bs_usize = self.block_size as usize;
+
+        // Verify all block hashes before modifying `data` so a mismatch leaves no partial write.
+        for (i, &expected) in expected_hashes.iter().enumerate() {
+            let start = i * bs_usize;
+            let end_slice = (start + bs_usize).min(data.len());
+            let actual = canonical_hash(&data[start..end_slice]);
+            if actual != expected {
+                return Err(Error::HashMismatch { block: first_block + i as u64 });
+            }
+        }
+
+        let mut i = 0usize;
+        while i < n_blocks {
+            if expected_hashes[i] == HASH_ZERO {
+                let run_start = i;
+                while i < n_blocks && expected_hashes[i] == HASH_ZERO {
+                    i += 1;
+                }
+                let byte_start = run_start * bs_usize;
+                let byte_end = (i * bs_usize).min(data.len());
+                self.punch_or_zero(offset + byte_start as u64, (byte_end - byte_start) as u64)?;
+            } else {
+                let run_start = i;
+                while i < n_blocks && expected_hashes[i] != HASH_ZERO {
+                    i += 1;
+                }
+                let byte_start = run_start * bs_usize;
+                let byte_end = (i * bs_usize).min(data.len());
+                let slice = &data[byte_start..byte_end];
+                self.pwrite_data(offset + byte_start as u64, slice)?;
+            }
+        }
+
+        for (i, &h) in expected_hashes.iter().enumerate() {
+            self.dirty_l0.insert(first_block + i as u64, h);
+        }
+        Ok(())
+    }
+
+    pub fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.require_writable()?;
+        let bs = self.block_size as u64;
+        if !offset.is_multiple_of(bs) {
+            return Err(Error::InvalidGeometry(format!("discard offset {offset} not aligned to {bs}")));
+        }
+        let end = offset.checked_add(len).ok_or_else(|| Error::InvalidGeometry("discard range overflow".into()))?;
+        if end > self.logical_size {
+            return Err(Error::InvalidGeometry(format!(
+                "discard end {end} exceeds logical_size {}",
+                self.logical_size
+            )));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if !len.is_multiple_of(bs) && end != self.logical_size {
+            return Err(Error::InvalidGeometry(format!(
+                "unaligned discard length {len} does not reach logical_size {}",
+                self.logical_size
+            )));
+        }
+        self.punch_or_zero(offset, len)?;
+        let first_block = offset / bs;
+        let n_blocks = len.div_ceil(bs);
+        for i in 0..n_blocks {
+            self.dirty_l0.insert(first_block + i, HASH_ZERO);
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.require_writable()?;
+        if self.dirty_l0.is_empty() && self.dirty_l1_groups.is_empty() && !self.header_dirty {
+            return Ok(());
+        }
+
+        // Strict crash-safety order: data -> L0 hashes -> L1 group hashes.
+        file_datasync(&self.data)?;
+
+        let gb = self.group_blocks as u64;
+        let mut affected_groups = std::mem::take(&mut self.dirty_l1_groups);
+        for &idx in self.dirty_l0.keys() {
+            affected_groups.insert(idx / gb);
+        }
+
+        let mut run_start: Option<u64> = None;
+        let mut run_bytes: Vec<u8> = Vec::new();
+        for (&idx, &h) in &self.dirty_l0 {
+            match run_start {
+                Some(s) if s + (run_bytes.len() / HASH_LEN) as u64 == idx => {
+                    run_bytes.extend_from_slice(&h);
+                }
+                Some(s) => {
+                    pwrite_all(&self.hashes, HEADER_LEN as u64 + s * HASH_LEN as u64, &run_bytes)?;
+                    run_bytes.clear();
+                    run_start = Some(idx);
+                    run_bytes.extend_from_slice(&h);
+                }
+                None => {
+                    run_start = Some(idx);
+                    run_bytes.extend_from_slice(&h);
+                }
+            }
+        }
+        if let Some(s) = run_start {
+            pwrite_all(&self.hashes, HEADER_LEN as u64 + s * HASH_LEN as u64, &run_bytes)?;
+        }
+        let l0_hdr = ManifestHeader::new_l0(self.block_size, self.group_blocks, self.logical_size);
+        pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
+        file_datasync(&self.hashes)?;
+
+        let n_blocks = self.block_count();
+        let mut grp_buf = vec![0u8; self.group_blocks as usize * HASH_LEN];
+        let mut l1_run_start: Option<u64> = None;
+        let mut l1_run_bytes: Vec<u8> = Vec::new();
+        for g in affected_groups {
+            let start_b = g * gb;
+            if start_b >= n_blocks {
+                continue;
+            }
+            let count = (n_blocks - start_b).min(gb) as usize;
+            let byte_len = count * HASH_LEN;
+            pread_exact(&self.hashes, HEADER_LEN as u64 + start_b * HASH_LEN as u64, &mut grp_buf[..byte_len])?;
+            let gh = group_hash(grp_buf[..byte_len].as_chunks::<HASH_LEN>().0);
+            match l1_run_start {
+                Some(s) if s + (l1_run_bytes.len() / HASH_LEN) as u64 == g => {
+                    l1_run_bytes.extend_from_slice(&gh);
+                }
+                Some(s) => {
+                    pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + s * HASH_LEN as u64, &l1_run_bytes)?;
+                    l1_run_bytes.clear();
+                    l1_run_start = Some(g);
+                    l1_run_bytes.extend_from_slice(&gh);
+                }
+                None => {
+                    l1_run_start = Some(g);
+                    l1_run_bytes.extend_from_slice(&gh);
+                }
+            }
+        }
+        if let Some(s) = l1_run_start {
+            pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + s * HASH_LEN as u64, &l1_run_bytes)?;
+        }
+        let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
+        pwrite_all(&self.hashes_l1, 0, &l1_hdr.encode())?;
+        file_datasync(&self.hashes_l1)?;
+
+        self.dirty_l0.clear();
+        self.header_dirty = false;
+        Ok(())
+    }
+
+    pub fn rebuild_l1_from_l0(&mut self) -> Result<()> {
+        self.require_writable()?;
+        let mut raw = [0u8; HEADER_LEN];
+        pread_exact(&self.hashes, 0, &mut raw)
+            .map_err(|e| Error::Corrupt(format!("reading hashes header during L1 rebuild: {e}")))?;
+        let l0_hdr = ManifestHeader::decode(&raw)?;
+        l0_hdr.validate(MAGIC_L0)?;
+        let expected_l0 = l0_hdr.expected_file_len()?;
+        let actual_l0 = file_len(&self.hashes)?;
+        if actual_l0 != expected_l0 {
+            return Err(Error::Corrupt(format!("hashes length {actual_l0} != expected {expected_l0}")));
+        }
+
+        self.logical_size = l0_hdr.logical_size;
+        self.block_size = l0_hdr.block_size;
+        self.group_blocks = l0_hdr.group_blocks;
+        self.dirty_l0.clear();
+        self.dirty_l1_groups.clear();
+        self.header_dirty = false;
+
+        let n_blocks = block_count(self.logical_size, self.block_size);
+        let n_groups = group_count(n_blocks, self.group_blocks);
+        let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
+        let l1_len = l1_hdr.expected_file_len()?;
+        file_truncate(&self.hashes_l1, l1_len)?;
+
+        let gb = self.group_blocks as u64;
+        let mut l0_chunk = Vec::new();
+        let mut l1_chunk = Vec::new();
+
+        let mut g = 0u64;
+        while g < n_groups {
+            let chunk_groups = (n_groups - g).min(REBUILD_CHUNK_GROUPS);
+            let start_b = g * gb;
+            let end_b = ((g + chunk_groups) * gb).min(n_blocks);
+            let block_bytes = (end_b - start_b) as usize * HASH_LEN;
+            l0_chunk.resize(block_bytes, 0);
+            pread_exact(&self.hashes, HEADER_LEN as u64 + start_b * HASH_LEN as u64, &mut l0_chunk)?;
+
+            let l0_hashes = l0_chunk.as_chunks::<HASH_LEN>().0;
+            l1_chunk.clear();
+            l1_chunk.reserve(chunk_groups as usize * HASH_LEN);
+            for gi in 0..chunk_groups {
+                let rel_start = (gi * gb) as usize;
+                let rel_end = ((gi + 1) * gb).min(end_b - start_b) as usize;
+                l1_chunk.extend_from_slice(&group_hash(&l0_hashes[rel_start..rel_end]));
+            }
+            pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + g * HASH_LEN as u64, &l1_chunk)?;
+            g += chunk_groups;
+        }
+
+        pwrite_all(&self.hashes_l1, 0, &l1_hdr.encode())?;
+        file_datasync(&self.hashes_l1)?;
+        Ok(())
+    }
+
+    pub fn read_hash_range(&self, level: u8, start_index: u64, count: u32) -> Result<Vec<[u8; 16]>> {
+        if level > 1 {
+            return Err(Error::InvalidGeometry(format!("invalid hash level {level}")));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let n_blocks = self.block_count();
+        let n_groups = group_count(n_blocks, self.group_blocks);
+        let total = if level == 0 { n_blocks } else { n_groups };
+        if start_index >= total {
+            return Ok(Vec::new());
+        }
+        let actual = (total - start_index).min(count as u64) as usize;
+
+        if level == 0 {
+            let mut raw = vec![0u8; actual * HASH_LEN];
+            pread_exact(&self.hashes, HEADER_LEN as u64 + start_index * HASH_LEN as u64, &mut raw)?;
+            let mut out = raw.as_chunks::<HASH_LEN>().0.to_vec();
+            for (&idx, &h) in self.dirty_l0.range(start_index..start_index + actual as u64) {
+                out[(idx - start_index) as usize] = h;
+            }
+            Ok(out)
+        } else {
+            let mut raw = vec![0u8; actual * HASH_LEN];
+            pread_exact(&self.hashes_l1, HEADER_LEN as u64 + start_index * HASH_LEN as u64, &mut raw)?;
+            let mut out = raw.as_chunks::<HASH_LEN>().0.to_vec();
+            let gb = self.group_blocks as u64;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let g = start_index + i as u64;
+                let g_start = g * gb;
+                let g_end = (g_start + gb).min(n_blocks);
+                let dirty = self.dirty_l1_groups.contains(&g) || self.dirty_l0.range(g_start..g_end).next().is_some();
+                if dirty {
+                    let l0 = self.read_hash_range(0, g_start, (g_end - g_start) as u32)?;
+                    *slot = group_hash(&l0);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// Reads block `block_idx` into `out` and verifies its canonical XXH3-128 hash. When the
+    /// manifest records `HASH_ZERO`, leaves `out` empty without reading `data`.
+    pub fn read_block(&mut self, block_idx: u64, out: &mut Vec<u8>) -> Result<[u8; 16]> {
+        let n_blocks = self.block_count();
+        if block_idx >= n_blocks {
+            return Err(Error::InvalidGeometry(format!("block_idx {block_idx} out of range (count {n_blocks})")));
+        }
+        let expected = match self.dirty_l0.get(&block_idx) {
+            Some(&h) => h,
+            None => {
+                let mut raw = [0u8; HASH_LEN];
+                pread_exact(&self.hashes, HEADER_LEN as u64 + block_idx * HASH_LEN as u64, &mut raw)?;
+                raw
+            }
+        };
+        if expected == HASH_ZERO {
+            out.clear();
+            return Ok(HASH_ZERO);
+        }
+        let len = block_len(self.logical_size, self.block_size, block_idx);
+        let offset = block_idx * self.block_size as u64;
+        self.pread_data(offset, len)?;
+        let actual = canonical_hash(&self.io_buf[..len]);
+        if actual != expected {
+            return Err(Error::HashMismatch { block: block_idx });
+        }
+        out.clear();
+        out.extend_from_slice(&self.io_buf[..len]);
+        Ok(actual)
+    }
+
+    pub fn copy_to(&mut self, dst: &mut BlockStore) -> Result<()> {
+        if self.block_size != dst.block_size {
+            return Err(Error::InvalidGeometry(format!(
+                "copy_to block_size mismatch: src {} vs dst {}",
+                self.block_size, dst.block_size
+            )));
+        }
+        if dst.logical_size != self.logical_size {
+            dst.resize(self.logical_size)?;
+        }
+        let n_blocks = self.block_count();
+        let n_groups = self.group_count();
+        let bs = self.block_size as u64;
+        let gb = self.group_blocks as u64;
+        let max_batch_blocks = (MAX_EXTENT_BYTES / self.block_size as usize).max(1);
+
+        let mut block_buf = Vec::with_capacity(self.block_size as usize);
+        let mut batch_data = Vec::with_capacity(MAX_EXTENT_BYTES);
+        let mut batch_hashes = Vec::with_capacity(max_batch_blocks);
+        let mut batch_start_block: Option<u64> = None;
+
+        let flush = |dst: &mut BlockStore,
+                     start: &mut Option<u64>,
+                     data: &mut Vec<u8>,
+                     hashes: &mut Vec<[u8; 16]>|
+         -> Result<()> {
+            if let Some(sb) = start.take() {
+                dst.write_extent(sb * bs, data, hashes)?;
+                data.clear();
+                hashes.clear();
+            }
+            Ok(())
+        };
+
+        let mut g = 0u64;
+        while g < n_groups {
+            let chunk = (n_groups - g).min(256) as u32;
+            let src_l1 = self.read_hash_range(1, g, chunk)?;
+            let dst_l1 = dst.read_hash_range(1, g, chunk)?;
+            for (gi, (&sh, &dh)) in src_l1.iter().zip(dst_l1.iter()).enumerate() {
+                let grp = g + gi as u64;
+                if sh == HASH_ZERO && dh == HASH_ZERO {
+                    flush(dst, &mut batch_start_block, &mut batch_data, &mut batch_hashes)?;
+                    continue;
+                }
+                let start_b = grp * gb;
+                let end_b = (start_b + gb).min(n_blocks);
+                for b in start_b..end_b {
+                    let h = self.read_block(b, &mut block_buf)?;
+                    if h == HASH_ZERO {
+                        flush(dst, &mut batch_start_block, &mut batch_data, &mut batch_hashes)?;
+                        if dh != HASH_ZERO {
+                            let len = block_len(self.logical_size, self.block_size, b) as u64;
+                            dst.discard(b * bs, len)?;
+                        }
+                        continue;
+                    }
+                    let contiguous = batch_start_block.is_some_and(|sb| sb + batch_hashes.len() as u64 == b)
+                        && batch_data.len() + block_buf.len() <= MAX_EXTENT_BYTES;
+                    if !contiguous {
+                        flush(dst, &mut batch_start_block, &mut batch_data, &mut batch_hashes)?;
+                        batch_start_block = Some(b);
+                    }
+                    batch_data.extend_from_slice(&block_buf);
+                    batch_hashes.push(h);
+                }
+            }
+            g += chunk as u64;
+        }
+        flush(dst, &mut batch_start_block, &mut batch_data, &mut batch_hashes)?;
+        dst.checkpoint()
+    }
+
+    fn require_writable(&self) -> Result<()> {
+        if self.readonly {
+            return Err(Error::InvalidGeometry("BlockStore is opened read-only".into()));
+        }
+        Ok(())
+    }
+
+    fn pread_data(&mut self, offset: u64, len: usize) -> Result<()> {
+        self.io_buf.ensure_len(len);
+        #[cfg(unix)]
+        {
+            match pread_exact_errno(&self.data, offset, &mut self.io_buf[..len]) {
+                Ok(()) => Ok(()),
+                // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
+                Err(rustix::io::Errno::INVAL) if self.direct_io && !len.is_multiple_of(DIRECT_ALIGN) => {
+                    with_direct_disabled(&self.data, || pread_exact(&self.data, offset, &mut self.io_buf[..len]))
+                        .map_err(Error::Io)
+                }
+                Err(e) => Err(Error::Io(e.into())),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            pread_exact(&self.data, offset, &mut self.io_buf[..len]).map_err(Error::Io)
+        }
+    }
+
+    fn pwrite_data(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.io_buf.ensure_len(data.len());
+        self.io_buf[..data.len()].copy_from_slice(data);
+        #[cfg(unix)]
+        {
+            match pwrite_all_errno(&self.data, offset, &self.io_buf[..data.len()]) {
+                Ok(()) => Ok(()),
+                // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
+                Err(rustix::io::Errno::INVAL) if self.direct_io && !data.len().is_multiple_of(DIRECT_ALIGN) => {
+                    with_direct_disabled(&self.data, || pwrite_all(&self.data, offset, &self.io_buf[..data.len()]))
+                        .map_err(Error::Io)
+                }
+                Err(e) => Err(Error::Io(e.into())),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            pwrite_all(&self.data, offset, &self.io_buf[..data.len()]).map_err(Error::Io)
+        }
+    }
+
+    fn punch_or_zero(&mut self, offset: u64, len: u64) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::FallocateFlags;
+            use rustix::io::Errno;
+            match rustix::fs::fallocate(&self.data, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len)
+            {
+                Ok(()) => return Ok(()),
+                Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {}
+                Err(e) => return Err(Error::Io(e.into())),
+            }
+        }
+        let mut pos = offset;
+        let mut rem = len;
+        let chunk_max = MAX_EXTENT_BYTES as u64;
+        let zeros = AlignedBuf::new_zeroed(chunk_max.min(len) as usize);
+        while rem > 0 {
+            let n = rem.min(chunk_max) as usize;
+            self.pwrite_data(pos, &zeros[..n])?;
+            pos += n as u64;
+            rem -= n as u64;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn open_file_at(
+    dir_fd: BorrowedFd<'_>,
+    name: &str,
+    readonly: bool,
+    create: bool,
+    want_direct: bool,
+) -> io::Result<(File, bool)> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    let mode = Mode::from_raw_mode(0o600);
+    let base = OFlags::NOFOLLOW
+        | OFlags::CLOEXEC
+        | if readonly { OFlags::RDONLY } else { OFlags::RDWR }
+        | if create { OFlags::CREATE } else { OFlags::empty() };
+
+    let try_open = |flags: OFlags| -> rustix::io::Result<OwnedFd> {
+        match rustix::fs::openat(dir_fd, name, flags, mode) {
+            Ok(fd) => Ok(fd),
+            Err(Errno::ACCESS) if !readonly => {
+                // Files rest at 0400 between sessions; raise owner write bit on the O_NOFOLLOW fd.
+                let ro = rustix::fs::openat(
+                    dir_fd,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                rustix::fs::fchmod(&ro, mode)?;
+                drop(ro);
+                rustix::fs::openat(dir_fd, name, flags, mode)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    if want_direct {
+        match try_open(base | OFlags::DIRECT) {
+            Ok(fd) => return Ok((File::from(fd), true)),
+            Err(Errno::INVAL) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let fd = try_open(base).map_err(io::Error::from)?;
+    Ok((File::from(fd), false))
+}
+
+#[cfg(unix)]
+fn with_direct_disabled<T>(f: &File, op: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    use rustix::fs::OFlags;
+    let fl = rustix::fs::fcntl_getfl(f).map_err(io::Error::from)?;
+    rustix::fs::fcntl_setfl(f, fl - OFlags::DIRECT).map_err(io::Error::from)?;
+    let res = op();
+    let restore = rustix::fs::fcntl_setfl(f, fl).map_err(io::Error::from);
+    res.and_then(|v| restore.map(|()| v))
+}
+
+#[cfg(unix)]
+fn pread_exact_errno(f: &File, mut offset: u64, mut buf: &mut [u8]) -> rustix::io::Result<()> {
+    use rustix::io::Errno;
+    while !buf.is_empty() {
+        match rustix::io::pread(f, &mut *buf, offset) {
+            Ok(0) => return Err(Errno::IO),
+            Ok(n) => {
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn pwrite_all_errno(f: &File, mut offset: u64, mut buf: &[u8]) -> rustix::io::Result<()> {
+    use rustix::io::Errno;
+    while !buf.is_empty() {
+        match rustix::io::pwrite(f, buf, offset) {
+            Ok(0) => return Err(Errno::IO),
+            Ok(n) => {
+                offset += n as u64;
+                buf = &buf[n..];
+            }
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn pread_exact(f: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        while !buf.is_empty() {
+            match rustix::io::pread(f, &mut *buf, offset) {
+                Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "unexpected EOF on pread")),
+                Ok(n) => {
+                    offset += n as u64;
+                    buf = &mut buf[n..];
+                }
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            match f.seek_read(buf, offset) {
+                Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "unexpected EOF on seek_read")),
+                Ok(n) => {
+                    offset += n as u64;
+                    buf = &mut buf[n..];
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn pwrite_all(f: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        while !buf.is_empty() {
+            match rustix::io::pwrite(f, buf, offset) {
+                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "zero-byte pwrite")),
+                Ok(n) => {
+                    offset += n as u64;
+                    buf = &buf[n..];
+                }
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            match f.seek_write(buf, offset) {
+                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "zero-byte seek_write")),
+                Ok(n) => {
+                    offset += n as u64;
+                    buf = &buf[n..];
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn file_truncate(f: &File, len: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        rustix::fs::ftruncate(f, len).map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        f.set_len(len)
+    }
+}
+
+fn file_datasync(f: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        rustix::fs::fdatasync(f).map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        f.sync_data()
+    }
+}
+
+fn file_len(f: &File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        Ok(rustix::fs::fstat(f).map_err(io::Error::from)?.st_size as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(f.metadata()?.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::MIN_BLOCK_SIZE;
+
+    #[test]
+    fn write_discard_resize_checkpoint_and_hash_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let init_size = bs as u64 * 2 + 1234;
+        let mut st = BlockStore::open_path(dir.path(), false, Some((init_size, bs))).unwrap();
+
+        let b0 = vec![0x11u8; bs as usize];
+        let b1 = vec![0x22u8; bs as usize];
+        let tail = vec![0x33u8; 1234];
+        let h0 = canonical_hash(&b0);
+        let h1 = canonical_hash(&b1);
+        let h_tail = canonical_hash(&tail);
+
+        // Wrong expected hash is rejected without mutating data or hashes.
+        let bad_res = st.write_extent(0, &b0, &[[0xFF; 16]]);
+        assert!(matches!(bad_res, Err(Error::HashMismatch { block: 0 })));
+        let mut out = Vec::new();
+        assert_eq!(st.read_block(0, &mut out).unwrap(), HASH_ZERO);
+        assert!(out.is_empty());
+
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&b0);
+        ext.extend_from_slice(&b1);
+        ext.extend_from_slice(&tail);
+        st.write_extent(0, &ext, &[h0, h1, h_tail]).unwrap();
+
+        // Staged hashes are visible in RAM via read_hash_range, but NOT persisted until checkpoint().
+        assert_eq!(st.read_hash_range(0, 0, 3).unwrap(), vec![h0, h1, h_tail]);
+        let raw_on_disk = std::fs::read(dir.path().join("hashes")).unwrap();
+        assert_eq!(&raw_on_disk[HEADER_LEN..HEADER_LEN + HASH_LEN], &HASH_ZERO);
+
+        st.checkpoint().unwrap();
+        let raw_on_disk = std::fs::read(dir.path().join("hashes")).unwrap();
+        assert_eq!(&raw_on_disk[HEADER_LEN..HEADER_LEN + HASH_LEN], &h0);
+
+        // Discard middle block and verify fast zero read.
+        st.discard(bs as u64, bs as u64).unwrap();
+        st.checkpoint().unwrap();
+        assert_eq!(st.read_block(1, &mut out).unwrap(), HASH_ZERO);
+        assert!(out.is_empty());
+        assert_eq!(st.read_block(2, &mut out).unwrap(), h_tail);
+        assert_eq!(out, tail);
+
+        // Grow past existing partial tail block: block 2 gains zero bytes and must rehash.
+        st.resize(bs as u64 * 3).unwrap();
+        let mut grown_b2 = tail.clone();
+        grown_b2.resize(bs as usize, 0);
+        let h_grown = canonical_hash(&grown_b2);
+        assert_eq!(st.read_hash_range(0, 2, 1).unwrap(), vec![h_grown]);
+        st.checkpoint().unwrap();
+
+        // Shrink into the middle of block 0: block 0 must rehash to the truncated prefix.
+        st.resize(500).unwrap();
+        let h_shrunk = canonical_hash(&b0[..500]);
+        assert_eq!(st.read_hash_range(0, 0, 1).unwrap(), vec![h_shrunk]);
+        st.checkpoint().unwrap();
+        assert_eq!(st.read_block(0, &mut out).unwrap(), h_shrunk);
+        assert_eq!(out, &b0[..500]);
+
+        // Mode 0400 between sessions reopens cleanly for read-only and read-write.
+        st.set_writable(false).unwrap();
+        drop(st);
+        let mut ro = BlockStore::open_path(dir.path(), true, None).unwrap();
+        assert_eq!(ro.read_block(0, &mut out).unwrap(), h_shrunk);
+        drop(ro);
+        let mut rw = BlockStore::open_path(dir.path(), false, None).unwrap();
+        assert_eq!(rw.read_block(0, &mut out).unwrap(), h_shrunk);
+    }
+
+    #[test]
+    fn crash_resume_stale_l1_rebuilt_from_l0() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let size = bs as u64 * 20;
+        let mut st = BlockStore::open_path(dir.path(), false, Some((size, bs))).unwrap();
+
+        let orig = vec![0xAAu8; bs as usize];
+        let h_orig = canonical_hash(&orig);
+        st.write_extent(0, &orig, &[h_orig]).unwrap();
+        st.checkpoint().unwrap();
+        let l1_orig = st.read_hash_range(1, 0, 2).unwrap();
+
+        // Simulate a crash after updating data + L0 hashes (e.g. block 0 changed to B),
+        // while hashes.l1 stayed stale (still claiming l1_orig[0]).
+        let updated = vec![0xBBu8; bs as usize];
+        let h_updated = canonical_hash(&updated);
+        st.write_extent(0, &updated, &[h_updated]).unwrap();
+        st.checkpoint().unwrap();
+        let l1_updated = st.read_hash_range(1, 0, 2).unwrap();
+        assert_ne!(l1_updated[0], l1_orig[0]);
+        drop(st);
+
+        // Corrupt hashes.l1 group 0 back to stale l1_orig[0] to mimic power loss between
+        // fdatasync(hashes) and fdatasync(hashes.l1).
+        let l1_path = dir.path().join("hashes.l1");
+        let mut l1_raw = std::fs::read(&l1_path).unwrap();
+        l1_raw[HEADER_LEN..HEADER_LEN + HASH_LEN].copy_from_slice(&l1_orig[0]);
+        std::fs::write(&l1_path, &l1_raw).unwrap();
+
+        let mut resumed = BlockStore::open_path(dir.path(), false, None).unwrap();
+        assert_eq!(resumed.read_hash_range(1, 0, 1).unwrap()[0], l1_orig[0]);
+
+        // Rebuilding L1 from L0 eliminates the stale L1 entry so resync sees the true L0 state.
+        resumed.rebuild_l1_from_l0().unwrap();
+        assert_eq!(resumed.read_hash_range(1, 0, 2).unwrap(), l1_updated);
+    }
+
+    #[test]
+    fn copy_to_preserves_data_and_detects_bitrot() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let size = bs as u64 * 18 + 777;
+
+        let mut src = BlockStore::open_path(src_dir.path(), false, Some((size, bs))).unwrap();
+        let b0 = vec![0x42u8; bs as usize];
+        let b17 = vec![0x99u8; bs as usize];
+        let tail = vec![0x77u8; 777];
+        src.write_extent(0, &b0, &[canonical_hash(&b0)]).unwrap();
+        src.write_extent(bs as u64 * 17, &b17, &[canonical_hash(&b17)]).unwrap();
+        src.write_extent(bs as u64 * 18, &tail, &[canonical_hash(&tail)]).unwrap();
+        src.checkpoint().unwrap();
+        src.set_writable(false).unwrap();
+        drop(src);
+
+        let mut ro_src = BlockStore::open_path(src_dir.path(), true, None).unwrap();
+        let mut dst = BlockStore::open_path(dst_dir.path(), false, Some((0, bs))).unwrap();
+        ro_src.copy_to(&mut dst).unwrap();
+
+        assert_eq!(dst.logical_size(), size);
+        assert_eq!(dst.read_hash_range(0, 0, 19).unwrap(), ro_src.read_hash_range(0, 0, 19).unwrap());
+        assert_eq!(dst.read_hash_range(1, 0, 2).unwrap(), ro_src.read_hash_range(1, 0, 2).unwrap());
+        let mut out = Vec::new();
+        assert_eq!(dst.read_block(18, &mut out).unwrap(), canonical_hash(&tail));
+        assert_eq!(out, tail);
+        assert_eq!(dst.read_block(5, &mut out).unwrap(), HASH_ZERO);
+        assert!(out.is_empty());
+
+        // Inject 1-byte bit-rot into dst/data and verify read_block catches it.
+        drop(dst);
+        let data_path = dst_dir.path().join("data");
+        let mut raw = std::fs::read(&data_path).unwrap();
+        raw[0] ^= 0x01;
+        std::fs::write(&data_path, &raw).unwrap();
+        let mut ro_dst = BlockStore::open_path(dst_dir.path(), true, None).unwrap();
+        assert!(matches!(ro_dst.read_block(0, &mut out), Err(Error::HashMismatch { block: 0 })));
+    }
+}

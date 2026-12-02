@@ -14,6 +14,12 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(r) = strata_proto::zipc::ZResp::decode(&buf) {
         assert_eq!(*r.encode().unwrap(), buf);
     }
+    if let Ok(r) = strata_proto::zipc::MountReq::decode(&buf) {
+        assert_eq!(*r.encode().unwrap(), buf);
+    }
+    if let Ok(r) = strata_proto::zipc::MountResp::decode(&buf) {
+        assert_eq!(*r.encode().unwrap(), buf);
+    }
     if let Ok(r) = strata_client::ipc::CReq::decode(&buf) {
         assert_eq!(*r.encode().unwrap(), buf);
     }

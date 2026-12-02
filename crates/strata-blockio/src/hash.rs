@@ -1,0 +1,202 @@
+//! Canonical XXH3-128 block/group hashing and 64-byte on-disk manifest header layout.
+//!
+//! Header layout (64 bytes, little-endian):
+//! - `0..8`:   magic (`STRATAH0` for L0 `hashes`, `STRATAL1` for L1 `hashes.l1`)
+//! - `8..10`:  version (`1`)
+//! - `10..12`: flags (`0`)
+//! - `12..16`: block_size (power of 2 in `4096..=131072`, default `65536`)
+//! - `16..20`: group_blocks (`16`)
+//! - `20..24`: reserved (`0`)
+//! - `24..32`: logical_size (bytes)
+//! - `32..64`: reserved (`0`)
+//!
+//! `HASH_ZERO` (`[0u8; 16]`) is reserved exclusively for holes and all-zero blocks/groups; a
+//! non-zero input whose XXH3-128 collides with `[0u8; 16]` maps to `[1, 0, ..., 0]`.
+
+use crate::{Error, Result};
+
+pub const MIN_BLOCK_SIZE: u32 = 4_096;
+pub const DEFAULT_BLOCK_SIZE: u32 = 65_536;
+pub const MAX_BLOCK_SIZE: u32 = 131_072;
+pub const GROUP_BLOCKS: u32 = 16;
+// Kept <= 512 KiB so an Extent frame (payload + per-block hashes + framing) fits inside MAX_MSG (1 MiB).
+pub const MAX_EXTENT_BYTES: usize = 512 * 1024;
+pub const HEADER_LEN: usize = 64;
+pub const HASH_LEN: usize = 16;
+pub const MAGIC_L0: [u8; 8] = *b"STRATAH0";
+pub const MAGIC_L1: [u8; 8] = *b"STRATAL1";
+pub const MANIFEST_VERSION: u16 = 1;
+pub const HASH_ZERO: [u8; 16] = [0u8; 16];
+const HASH_ZERO_COLLISION: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+pub fn valid_block_size(block_size: u32) -> bool {
+    block_size.is_power_of_two() && (MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size)
+}
+
+pub fn is_all_zero(buf: &[u8]) -> bool {
+    let (chunks, rem) = buf.as_chunks::<16>();
+    chunks.iter().all(|c| u128::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
+}
+
+fn non_zero_xxh3(data: &[u8]) -> [u8; 16] {
+    let h = xxhash_rust::xxh3::xxh3_128(data).to_le_bytes();
+    if h == HASH_ZERO { HASH_ZERO_COLLISION } else { h }
+}
+
+pub fn canonical_hash(data: &[u8]) -> [u8; 16] {
+    if is_all_zero(data) {
+        return HASH_ZERO;
+    }
+    non_zero_xxh3(data)
+}
+
+pub fn group_hash(block_hashes: &[[u8; 16]]) -> [u8; 16] {
+    if block_hashes.iter().all(|h| *h == HASH_ZERO) {
+        return HASH_ZERO;
+    }
+    non_zero_xxh3(block_hashes.as_flattened())
+}
+
+pub fn block_count(logical_size: u64, block_size: u32) -> u64 {
+    logical_size.div_ceil(block_size as u64)
+}
+
+pub fn group_count(n_blocks: u64, group_blocks: u32) -> u64 {
+    n_blocks.div_ceil(group_blocks as u64)
+}
+
+pub fn block_len(logical_size: u64, block_size: u32, idx: u64) -> usize {
+    let bs = block_size as u64;
+    let start = idx.saturating_mul(bs);
+    if start >= logical_size {
+        return 0;
+    }
+    (logical_size - start).min(bs) as usize
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManifestHeader {
+    pub magic: [u8; 8],
+    pub version: u16,
+    pub flags: u16,
+    pub block_size: u32,
+    pub group_blocks: u32,
+    pub logical_size: u64,
+}
+
+impl ManifestHeader {
+    pub fn new_l0(block_size: u32, group_blocks: u32, logical_size: u64) -> Self {
+        Self { magic: MAGIC_L0, version: MANIFEST_VERSION, flags: 0, block_size, group_blocks, logical_size }
+    }
+
+    pub fn new_l1(block_size: u32, group_blocks: u32, logical_size: u64) -> Self {
+        Self { magic: MAGIC_L1, version: MANIFEST_VERSION, flags: 0, block_size, group_blocks, logical_size }
+    }
+
+    pub fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut out = [0u8; HEADER_LEN];
+        out[0..8].copy_from_slice(&self.magic);
+        out[8..10].copy_from_slice(&self.version.to_le_bytes());
+        out[10..12].copy_from_slice(&self.flags.to_le_bytes());
+        out[12..16].copy_from_slice(&self.block_size.to_le_bytes());
+        out[16..20].copy_from_slice(&self.group_blocks.to_le_bytes());
+        out[24..32].copy_from_slice(&self.logical_size.to_le_bytes());
+        out
+    }
+
+    pub fn decode(buf: &[u8; HEADER_LEN]) -> Result<Self> {
+        if !is_all_zero(&buf[20..24]) || !is_all_zero(&buf[32..64]) {
+            return Err(Error::InvalidHeader("non-zero reserved header bytes"));
+        }
+        Ok(Self {
+            magic: buf[0..8].try_into().unwrap(),
+            version: u16::from_le_bytes(buf[8..10].try_into().unwrap()),
+            flags: u16::from_le_bytes(buf[10..12].try_into().unwrap()),
+            block_size: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+            group_blocks: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
+            logical_size: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+        })
+    }
+
+    pub fn validate(&self, expected_magic: [u8; 8]) -> Result<()> {
+        if self.magic != expected_magic {
+            return Err(Error::InvalidHeader("unexpected manifest magic"));
+        }
+        if self.version != MANIFEST_VERSION {
+            return Err(Error::InvalidHeader("unsupported manifest version"));
+        }
+        if self.flags != 0 {
+            return Err(Error::InvalidHeader("unsupported manifest flags"));
+        }
+        if !valid_block_size(self.block_size) {
+            return Err(Error::InvalidHeader("invalid block_size"));
+        }
+        if self.group_blocks != GROUP_BLOCKS {
+            return Err(Error::InvalidHeader("unsupported group_blocks"));
+        }
+        Ok(())
+    }
+
+    pub fn expected_file_len(&self) -> Result<u64> {
+        let n_blocks = block_count(self.logical_size, self.block_size);
+        let entries = if self.magic == MAGIC_L0 {
+            n_blocks
+        } else if self.magic == MAGIC_L1 {
+            group_count(n_blocks, self.group_blocks)
+        } else {
+            return Err(Error::InvalidHeader("unexpected manifest magic"));
+        };
+        entries
+            .checked_mul(HASH_LEN as u64)
+            .and_then(|n| n.checked_add(HEADER_LEN as u64))
+            .ok_or(Error::InvalidHeader("manifest size overflow"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_roundtrip_and_rejection() {
+        let hdr = ManifestHeader::new_l0(DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, 70_000);
+        let raw = hdr.encode();
+        let dec = ManifestHeader::decode(&raw).unwrap();
+        assert_eq!(dec, hdr);
+        dec.validate(MAGIC_L0).unwrap();
+        assert!(dec.validate(MAGIC_L1).is_err());
+        assert_eq!(dec.expected_file_len().unwrap(), HEADER_LEN as u64 + 2 * HASH_LEN as u64);
+
+        let mut bad = raw;
+        bad[20] = 1;
+        assert!(ManifestHeader::decode(&bad).is_err());
+
+        let mut bad_bs = hdr;
+        bad_bs.block_size = 12_345;
+        assert!(bad_bs.validate(MAGIC_L0).is_err());
+    }
+
+    #[test]
+    fn zero_hash_tail_len_and_group_hash() {
+        assert_eq!(canonical_hash(&[0u8; DEFAULT_BLOCK_SIZE as usize]), HASH_ZERO);
+        assert_eq!(canonical_hash(&[]), HASH_ZERO);
+
+        let tail_len = block_len(70_000, DEFAULT_BLOCK_SIZE, 1);
+        assert_eq!(tail_len, 4_464);
+        assert_eq!(block_len(70_000, DEFAULT_BLOCK_SIZE, 0), DEFAULT_BLOCK_SIZE as usize);
+        assert_eq!(block_len(70_000, DEFAULT_BLOCK_SIZE, 2), 0);
+
+        let mut tail = vec![0u8; tail_len];
+        tail[tail_len - 1] = 0x5A;
+        let h_tail = canonical_hash(&tail);
+        assert_ne!(h_tail, HASH_ZERO);
+
+        // Appending zero padding changes the hashed byte length, distinguishing a partial tail from a full block.
+        let mut padded = tail.clone();
+        padded.resize(DEFAULT_BLOCK_SIZE as usize, 0);
+        assert_ne!(canonical_hash(&padded), h_tail);
+
+        assert_eq!(group_hash(&[HASH_ZERO; 16]), HASH_ZERO);
+        assert_ne!(group_hash(&[HASH_ZERO, h_tail]), HASH_ZERO);
+    }
+}

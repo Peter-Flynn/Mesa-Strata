@@ -5,6 +5,7 @@ pub mod zvalidate;
 
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -217,6 +218,12 @@ pub trait Zfs: Send + Sync {
     /// Delegations attached directly to `ds` (excluding ancestor-inherited ones).
     fn local_allows(&self, ds: &str) -> Result<Vec<Delegation>>;
     fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> Result<()>;
+    fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> Result<()>;
+    /// Rolls `ds` back to its most recent snapshot without destroying any snapshots.
+    fn rollback(&self, ds: &str) -> Result<()>;
+    fn dataset_dir(&self, _ds: &str) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// A close-on-exec pipe for a send stream. 1 MiB is the default

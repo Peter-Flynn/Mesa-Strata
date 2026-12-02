@@ -423,7 +423,7 @@ impl Conn {
             }
             ZReq::ListSources => self.list_sources(),
             ZReq::ListSnapshots { source } => self.list_snapshots(&source),
-            ZReq::BeginBackup { source, kind, raw } => self.begin_backup(source, kind, raw),
+            ZReq::BeginBackup { source, kind, raw, .. } => self.begin_backup(source, kind, raw),
             ZReq::DiscardResume => self.discard_resume(),
             ZReq::StartReceive => self.start_receive(),
             ZReq::Commit { generation, interval_secs } => self.commit(generation, interval_secs),
@@ -444,6 +444,10 @@ impl Conn {
                     Ok(()) => one(ZResp::Ok),
                     Err(e) => err(ErrorCode::Internal, format!("send failed: {e}")),
                 }
+            }
+            ZReq::StartBlockWrite | ZReq::BlockCheckpoint { .. } | ZReq::HashRange { .. } => {
+                let _ = self.authed()?;
+                err(ErrorCode::BadRequest, "block operations not yet enabled")
             }
         }
     }
@@ -625,6 +629,7 @@ impl Conn {
             server_gen: set.generation(),
             head: shown.map(|(_, s)| (s.name.clone(), s.guid)),
             resume: b.resume.as_ref().map(|(_, r)| *r),
+            in_progress: false,
         })
     }
 
@@ -633,6 +638,9 @@ impl Conn {
             Ok(c) => c,
             Err(r) => return Ok(r),
         };
+        if kind == SourceKind::Block {
+            return err(ErrorCode::BadRequest, "block backups not yet enabled");
+        }
         let set = match self.source_set(&source)? {
             Ok(s) => s,
             Err(r) => return Ok(r),
@@ -973,7 +981,16 @@ mod tests {
         );
         assert_eq!(resp, ZResp::Authenticated { version: 1, role: Role::RestoreOnly });
         assert_eq!(rpc(&a, &ZReq::ListSources), ZResp::ListEnd);
-        let denied = rpc(&a, &ZReq::BeginBackup { source: "home".into(), kind: SourceKind::Dataset, raw: false });
+        let denied = rpc(
+            &a,
+            &ZReq::BeginBackup {
+                source: "home".into(),
+                kind: SourceKind::Dataset,
+                raw: false,
+                geometry: None,
+                base_gen: None,
+            },
+        );
         assert!(matches!(denied, ZResp::Error { code: ErrorCode::Forbidden, .. }), "{denied:?}");
         let denied_rb = rpc(&a, &ZReq::Rebase { source: "home".into(), snapshot: "s1".into() });
         assert!(matches!(denied_rb, ZResp::Error { code: ErrorCode::Forbidden, .. }), "{denied_rb:?}");

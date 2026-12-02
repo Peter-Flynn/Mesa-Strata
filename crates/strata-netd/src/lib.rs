@@ -99,11 +99,12 @@ struct Backup {
 
 fn ready(s: &mut Session, r: ZResp) -> anyhow::Result<Option<Backup>> {
     match r {
-        ZResp::Ready { server_gen, head, resume } => {
+        ZResp::Ready { server_gen, head, resume, in_progress } => {
             s.writer.send_now(&Msg::Ready {
                 server_gen,
                 head: head.map(|(name, guid)| HeadRef { name, guid }),
                 resume,
+                in_progress,
             })?;
             Ok(Some(Backup { rx: None }))
         }
@@ -163,7 +164,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 };
                 s.writer.send_now(&reply)?;
             }
-            Msg::BeginBackup { source, kind, raw } => {
+            Msg::BeginBackup { source, kind, raw, geometry, base_gen } => {
                 if backup.is_some() {
                     bail!("BeginBackup during a backup");
                 }
@@ -173,7 +174,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     continue;
                 }
                 log::info!("{client}: backup of {source} requested");
-                let r = z.call(&ZReq::BeginBackup { source, kind, raw })?;
+                let r = z.call(&ZReq::BeginBackup { source, kind, raw, geometry, base_gen })?;
                 backup = ready(&mut s, r)?;
             }
             Msg::DiscardResume => {
