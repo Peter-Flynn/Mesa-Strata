@@ -1,20 +1,18 @@
-//! A source on the server is a set of datasets under `<pool>/strata/<client>/ds`: the
-//! original `<source>` and a sibling `<source>.g<N>` for every dataset rebase, N being the
-//! first generation received into it. Generations count up across the whole set; the head
-//! is the snapshot with the highest generation, wherever it lives.
+//! A source on the server is a set of independent datasets under `<pool>/strata/<client>/ds`:
+//! the original `<source>` and a sibling `<source>.g<N>` for each dataset rebase, N being the
+//! first generation received into it. Generations count up across the whole set; the head is
+//! the snapshot with the highest generation, wherever it lives.
 //!
 //! Dataset rebase, after a client restored snapshot S and replaced its data with it:
-//! 1. `Rebase` holds S (`strata-rebase`) and records `<S guid>:<generation at the time>`
-//!    in the user property `strata:rebase:<source>` on `<client>/ds` (a member can be
-//!    destroyed later, so no member holds it). While it is set, `Ready` reports S as the
-//!    head, so the client's cursor check passes.
-//! 2. The next backup's stream is received as a clone of S into a new sibling.
-//! 3. Once the set's generation exceeds the recorded one, the receive has landed:
-//!    `finalize_rebase` promotes the head's dataset until it is no longer a clone (moving
-//!    S and everything before it into the new sibling), releases S and clears the property.
-//!    Every step is idempotent, and `Begin` runs it too, so a crash anywhere converges.
-//! 4. The old dataset keeps only the abandoned branch (the snapshots after S). Retention
-//!    prunes those like any others, and a member left with no snapshots is destroyed.
+//! 1. `set_rebase` aborts any partial `receive_resume_token` on current members and records
+//!    the set's generation at that moment in `strata:rebase:<source>` on `<client>/ds` (a
+//!    rebase onto the current head only clears any pending marker).
+//! 2. While the marker is active (`set.generation() <= recorded`), `Ready` reports `head: None`
+//!    so the client sends one full stream into a new independent sibling `<source>.g<N>` — no
+//!    clone, no `zfs promote`, and no `zfs rollback`.
+//! 3. Once the first snapshot on `<source>.g<N>` commits (`set.generation() > recorded`),
+//!    `finalize_rebase` clears `strata:rebase:<source>`. Subsequent backups increment normally
+//!    on `<source>.g<N>`, and retention prunes and destroys older members once empty.
 
 use strata_proto::fault;
 use strata_proto::msg::{ResumePoint, SnapshotInfo, SourceKind};
@@ -26,7 +24,6 @@ use crate::config::Retention;
 use crate::retention::{Candidate, plan};
 
 pub const BASE_HOLD: &str = "strata-base";
-pub const REBASE_HOLD: &str = "strata-rebase";
 pub const USER_PROPS: [&str; 4] = ["strata:gen", "strata:time", "strata:source", "strata:interval"];
 
 pub fn kind_matches(kind: SourceKind, t: DsType) -> bool {
@@ -113,10 +110,6 @@ impl SourceSet {
         self.snaps.iter().find(|(_, s)| s.name == name)
     }
 
-    pub fn find_guid(&self, guid: u64) -> Option<&(String, Snap)> {
-        self.snaps.iter().find(|(_, s)| s.guid == guid)
-    }
-
     pub fn kind(&self, zfs: &dyn Zfs) -> Result<Option<DsType>, ZfsError> {
         match self.members.first() {
             Some(m) => Ok(Some(zfs.dataset_type(m)?)),
@@ -151,68 +144,43 @@ fn marker_prop(source: &str) -> String {
     format!("strata:rebase:{source}")
 }
 
-/// The pending rebase: S's GUID and the set's generation when `Rebase` arrived.
-pub fn read_marker(zfs: &dyn Zfs, client_ds: &str, source: &str) -> Result<Option<(u64, u64)>, ZfsError> {
+/// The generation recorded when `Rebase` arrived, if a rebase is still pending.
+pub fn read_marker(zfs: &dyn Zfs, client_ds: &str, source: &str) -> Result<Option<u64>, ZfsError> {
     let Some(v) = zfs.get_prop(client_ds, &marker_prop(source))? else { return Ok(None) };
-    Ok(v.split_once(':').and_then(|(g, n)| Some((g.parse().ok()?, n.parse().ok()?))))
+    Ok(v.parse().ok())
 }
 
-fn release_if_held(zfs: &dyn Zfs, snap: &str, tag: &str) -> Result<(), ZfsError> {
-    if zfs.holds(snap)?.iter().any(|h| h == tag) {
-        zfs.release(snap, tag)?;
-    }
-    Ok(())
-}
-
-/// Records a rebase onto `name`; a rebase onto the head only cancels a pending one.
+/// Records a pending independent-sibling rebase onto `name`, aborting any pre-existing
+/// partial receive token so a stale resume cannot bypass the rebase. A rebase onto the
+/// current head clears any pending marker.
 pub fn set_rebase(zfs: &dyn Zfs, set: &SourceSet, name: &str) -> anyhow::Result<()> {
-    let (ds, s) = set.find(name).ok_or_else(|| anyhow::anyhow!("no snapshot {name} of {}", set.source))?;
-    let prop = marker_prop(&set.source);
-    if let Some((old, _)) = read_marker(zfs, &set.client_ds, &set.source)?
-        && let Some((ods, os)) = set.find_guid(old)
-    {
-        release_if_held(zfs, &full(ods, &os.name), REBASE_HOLD)?;
+    let (_, s) = set.find(name).ok_or_else(|| anyhow::anyhow!("no snapshot {name} of {}", set.source))?;
+    for m in &set.members {
+        if zfs.get_prop(m, "receive_resume_token")?.is_some() {
+            zfs.receive_abort(m)?;
+        }
     }
+    let prop = marker_prop(&set.source);
     if set.head().is_some_and(|(_, h)| h.guid == s.guid) {
         zfs.inherit(&set.client_ds, &prop)?;
         return Ok(());
     }
-    let snap = full(ds, &s.name);
-    if !zfs.holds(&snap)?.iter().any(|h| h == REBASE_HOLD) {
-        zfs.hold(&snap, REBASE_HOLD)?;
-    }
-    zfs.set_props(&set.client_ds, &[(prop.as_str(), format!("{}:{}", s.guid, set.generation()).as_str())])?;
+    let gen_s = set.generation().to_string();
+    zfs.set_props(&set.client_ds, &[(prop.as_str(), gen_s.as_str())])?;
     Ok(())
 }
 
-/// Completes a rebase whose clone receive has landed (see the module header). Returns the
-/// pending rebase base, if one is still waiting for its receive.
-pub fn finalize_rebase(zfs: &dyn Zfs, client_ds: &str, source: &str) -> anyhow::Result<Option<(String, Snap)>> {
-    let Some((guid, recorded)) = read_marker(zfs, client_ds, source)? else { return Ok(None) };
+/// Clears `strata:rebase:<source>` once the first snapshot on `<source>.g<N>` has committed.
+/// Returns `true` while the rebase is still waiting for its full receive to commit.
+pub fn finalize_rebase(zfs: &dyn Zfs, client_ds: &str, source: &str) -> anyhow::Result<bool> {
+    let Some(recorded) = read_marker(zfs, client_ds, source)? else { return Ok(false) };
     let set = SourceSet::load(zfs, client_ds, source)?;
     if set.generation() <= recorded {
-        if let Some(base) = set.find_guid(guid) {
-            return Ok(Some(base.clone()));
-        }
-        log::warn!("{client_ds}/{source}: rebase base {guid:#x} is gone; cancelling the rebase");
-    } else if let Some((head_ds, _)) = set.head() {
-        // When S lives in a dataset that is itself a clone (an older abandoned branch),
-        // one promotion leaves the new sibling a clone of S's grand-origin; promoting
-        // until no origin is left gives it the whole history.
-        for _ in 0..64 {
-            if zfs.get_prop(head_ds, "origin")?.is_none() {
-                break;
-            }
-            zfs.promote(head_ds)?;
-            fault::point("zfsd.rebase.promoted");
-        }
-    }
-    if let Some((ds, s)) = SourceSet::load(zfs, client_ds, source)?.find_guid(guid) {
-        release_if_held(zfs, &full(ds, &s.name), REBASE_HOLD)?;
+        return Ok(true);
     }
     zfs.inherit(client_ds, &marker_prop(source))?;
     fault::point("zfsd.rebase.cleared");
-    Ok(None)
+    Ok(false)
 }
 
 /// Puts the `strata-base` hold on the newest snapshot and takes it off every other one.
@@ -220,21 +188,19 @@ pub fn finalize_rebase(zfs: &dyn Zfs, client_ds: &str, source: &str) -> anyhow::
 pub fn finalize_head(zfs: &dyn Zfs, set: &SourceSet) -> anyhow::Result<()> {
     let Some((head_ds, head)) = set.head() else { return Ok(()) };
     let head_full = full(head_ds, &head.name);
-    if !zfs.holds(&head_full)?.iter().any(|h| h == BASE_HOLD) {
-        zfs.hold(&head_full, BASE_HOLD)?;
-    }
+    zfs.hold(&head_full, BASE_HOLD)?;
     fault::point("zfsd.finalize.held");
     for (ds, s) in &set.snaps[..set.snaps.len() - 1] {
         if s.userrefs > 0 {
-            release_if_held(zfs, &full(ds, &s.name), BASE_HOLD)?;
+            zfs.release(&full(ds, &s.name), BASE_HOLD)?;
         }
     }
     Ok(())
 }
 
 /// Applies retention across the set, then destroys members left with no snapshots at all
-/// (an abandoned branch whose snapshots were all pruned). Clone origins and snapshots
-/// other tools hold are skipped. Returns what was destroyed.
+/// (an abandoned sibling whose snapshots were all pruned). Snapshots with external clones or
+/// holds are skipped. Returns what was destroyed.
 pub fn prune(zfs: &dyn Zfs, set: &SourceSet, policy: Retention, now: i64) -> anyhow::Result<Vec<String>> {
     let cands: Vec<Candidate> = set
         .snaps
@@ -268,22 +234,10 @@ pub fn prune(zfs: &dyn Zfs, set: &SourceSet, policy: Retention, now: i64) -> any
     Ok(gone)
 }
 
-/// Whether `from_guid` is an earlier snapshot in `to`'s history: its own dataset before
-/// it, or, through clone origins, the origin and anything before that.
-pub fn is_ancestor(zfs: &dyn Zfs, to_ds: &str, to_txg: u64, from_guid: u64) -> Result<bool, ZfsError> {
-    let (mut ds, mut upto) = (to_ds.to_string(), to_txg);
-    let mut inclusive = false;
-    for _ in 0..64 {
-        let snaps = zfs.snapshots(&ds, &[])?;
-        if snaps.iter().any(|s| s.guid == from_guid && (s.createtxg < upto || (inclusive && s.createtxg == upto))) {
-            return Ok(true);
-        }
-        let Some(origin) = zfs.get_prop(&ds, "origin")? else { return Ok(false) };
-        let Some((od, on)) = origin.split_once('@') else { return Ok(false) };
-        let Some(o) = zfs.snapshots(od, &[])?.into_iter().find(|s| s.name == on) else { return Ok(false) };
-        (ds, upto, inclusive) = (od.to_string(), o.createtxg, true);
-    }
-    Ok(false)
+/// Server siblings are independent datasets (never clones), so `from` is an incremental
+/// ancestor of `to` iff both live in the same member dataset and `from` precedes `to`.
+pub fn is_ancestor(to_ds: &str, to_txg: u64, from_ds: &str, from_txg: u64) -> bool {
+    from_ds == to_ds && from_txg < to_txg
 }
 
 #[cfg(test)]
@@ -321,27 +275,9 @@ mod tests {
     }
 
     #[test]
-    fn ancestry_follows_origins() {
-        let t = tempfile::tempdir().unwrap();
-        let z = Fake::open(t.path()).unwrap();
-        z.create_pool("p").unwrap();
-        z.create("p/a", &[]).unwrap();
-        for n in ["1", "2", "3"] {
-            z.snapshot(&[format!("p/a@{n}")], &[]).unwrap();
-        }
-        z.clone_snapshot("p/a@2", "p/b").unwrap();
-        z.snapshot(&["p/b@4".into()], &[]).unwrap();
-        let g = |f: &str| {
-            z.snapshots(f.split('@').next().unwrap(), &[])
-                .unwrap()
-                .into_iter()
-                .find(|s| f.ends_with(&format!("@{}", s.name)))
-                .unwrap()
-        };
-        let b4 = g("p/b@4");
-        assert!(is_ancestor(&z, "p/b", b4.createtxg, g("p/a@2").guid).unwrap());
-        assert!(is_ancestor(&z, "p/b", b4.createtxg, g("p/a@1").guid).unwrap());
-        assert!(!is_ancestor(&z, "p/b", b4.createtxg, g("p/a@3").guid).unwrap());
-        assert!(!is_ancestor(&z, "p/a", g("p/a@2").createtxg, g("p/a@3").guid).unwrap());
+    fn ancestry_is_same_sibling_only() {
+        assert!(is_ancestor("p/ds/home.g5", 10, "p/ds/home.g5", 8));
+        assert!(!is_ancestor("p/ds/home.g5", 10, "p/ds/home.g5", 10));
+        assert!(!is_ancestor("p/ds/home.g5", 10, "p/ds/home", 5));
     }
 }

@@ -1,4 +1,4 @@
-//! libzfs_core bindings for the hot-path operations: snapshot, hold, release, send,
+//! libzfs_core bindings for the hot-path operations: snapshot, hold, release, holds, send,
 //! destroy, bookmark. Linked only with the `lzc` feature.
 
 #[cfg(feature = "lzc")]
@@ -33,6 +33,7 @@ mod ffi {
         pub fn lzc_snapshot(snaps: *mut nvlist_t, props: *mut nvlist_t, errlist: *mut *mut nvlist_t) -> c_int;
         pub fn lzc_hold(holds: *mut nvlist_t, cleanup_fd: c_int, errlist: *mut *mut nvlist_t) -> c_int;
         pub fn lzc_release(holds: *mut nvlist_t, errlist: *mut *mut nvlist_t) -> c_int;
+        pub fn lzc_get_holds(snapname: *const c_char, holdsp: *mut *mut nvlist_t) -> c_int;
         pub fn lzc_destroy_snaps(snaps: *mut nvlist_t, defer: c_int, errlist: *mut *mut nvlist_t) -> c_int;
         pub fn lzc_bookmark(bookmarks: *mut nvlist_t, errlist: *mut *mut nvlist_t) -> c_int;
         pub fn lzc_destroy_bookmarks(bookmarks: *mut nvlist_t, errlist: *mut *mut nvlist_t) -> c_int;
@@ -59,16 +60,26 @@ mod imp {
     use crate::{SendFlags, ZfsError};
     use std::ffi::{CStr, CString, c_int};
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::sync::OnceLock;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     pub fn init() -> Result<(), ZfsError> {
-        static RC: OnceLock<c_int> = OnceLock::new();
-        // SAFETY: libzfs_core_init has no preconditions; it opens /dev/zfs and refcounts
-        // itself, and OnceLock runs it once per process.
-        let rc = *RC.get_or_init(|| unsafe { libzfs_core_init() });
+        static READY: AtomicBool = AtomicBool::new(false);
+        static INIT_LOCK: Mutex<()> = Mutex::new(());
+        if READY.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if READY.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // SAFETY: libzfs_core_init has no preconditions; INIT_LOCK serializes retries so a
+        // transient /dev/zfs failure at startup can recover without double-initializing.
+        let rc = unsafe { libzfs_core_init() };
         if rc != 0 {
             return Err(ZfsError::Failed(format!("libzfs_core_init: {}", std::io::Error::from_raw_os_error(rc))));
         }
+        READY.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -142,10 +153,18 @@ mod imp {
                 // string owned by the pair, copied before errlist is freed.
                 let name = unsafe { CStr::from_ptr(nvpair_name(p)) }.to_string_lossy().into_owned();
                 let mut v: i32 = 0;
-                // SAFETY: p is a live pair; v is a valid out-pointer. lzc error lists hold
-                // int32 errnos; a pair of another type leaves v at 0.
-                unsafe { nvpair_value_int32(p, &mut v) };
-                errs.push((name.clone(), errno_err(&name, v)));
+                // SAFETY: p is a live pair; v is a valid out-pointer.
+                let pv_rc = unsafe { nvpair_value_int32(p, &mut v) };
+                let err = if pv_rc == 0 && v != 0 {
+                    errno_err(&name, v)
+                } else if rc != 0 {
+                    errno_err(&name, rc)
+                } else {
+                    ZfsError::Failed(format!(
+                        "{name}: unexpected errlist entry (nvpair_value_int32 rc={pv_rc}, val={v})"
+                    ))
+                };
+                errs.push((name, err));
             }
             // SAFETY: errlist was allocated by libzfs_core for the caller to free.
             unsafe { nvlist_free(errlist) };
@@ -184,7 +203,10 @@ mod imp {
         let mut h = Nv::new();
         h.add_string(snap, tag)?;
         // SAFETY: h is live for the call; cleanup_fd -1 makes the hold permanent.
-        first_error(with_errlist(snap, |e| unsafe { lzc_hold(h.0, -1, e) }))
+        match first_error(with_errlist(snap, |e| unsafe { lzc_hold(h.0, -1, e) })) {
+            Ok(()) | Err(ZfsError::Exists(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn release(snap: &str, tag: &str) -> Result<(), ZfsError> {
@@ -194,7 +216,43 @@ mod imp {
         let mut h = Nv::new();
         h.add_list(snap, &tags)?;
         // SAFETY: h is live for the call.
-        first_error(with_errlist(snap, |e| unsafe { lzc_release(h.0, e) }))
+        match first_error(with_errlist(snap, |e| unsafe { lzc_release(h.0, e) })) {
+            Ok(()) | Err(ZfsError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn get_holds(snap: &str) -> Result<Vec<String>, ZfsError> {
+        init()?;
+        let s = cstr(snap)?;
+        let mut nvl: *mut nvlist_t = std::ptr::null_mut();
+        // SAFETY: s is NUL-terminated and outlives the call; nvl is a valid out-pointer.
+        let rc = unsafe { lzc_get_holds(s.as_ptr(), &mut nvl) };
+        if rc != 0 {
+            if !nvl.is_null() {
+                // SAFETY: nvl was allocated by libzfs_core.
+                unsafe { nvlist_free(nvl) };
+            }
+            return Err(errno_err(snap, rc));
+        }
+        let mut out = Vec::new();
+        if !nvl.is_null() {
+            let mut p: *mut nvpair_t = std::ptr::null_mut();
+            loop {
+                // SAFETY: nvl is a live nvlist returned by lzc_get_holds; p is null or
+                // the previous pair returned by nvlist_next_nvpair.
+                p = unsafe { nvlist_next_nvpair(nvl, p) };
+                if p.is_null() {
+                    break;
+                }
+                // SAFETY: p is a live pair of nvl; nvpair_name returns a NUL-terminated
+                // string owned by the pair, copied before nvl is freed.
+                out.push(unsafe { CStr::from_ptr(nvpair_name(p)) }.to_string_lossy().into_owned());
+            }
+            // SAFETY: nvl was allocated by lzc_get_holds for the caller to free.
+            unsafe { nvlist_free(nvl) };
+        }
+        Ok(out)
     }
 
     pub fn destroy_snaps(snaps: &[String]) -> Result<Vec<(String, ZfsError)>, ZfsError> {
@@ -291,6 +349,9 @@ mod imp {
         Err(ZfsError::Unsupported)
     }
     pub fn release(_: &str, _: &str) -> Result<(), ZfsError> {
+        Err(ZfsError::Unsupported)
+    }
+    pub fn get_holds(_: &str) -> Result<Vec<String>, ZfsError> {
         Err(ZfsError::Unsupported)
     }
     pub fn destroy_snaps(_: &[String]) -> Result<Vec<(String, ZfsError)>, ZfsError> {

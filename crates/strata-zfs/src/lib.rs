@@ -144,6 +144,27 @@ pub struct Receiving {
     pub job: Job,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum AllowScope {
+    Local,
+    Descendent,
+    LocalDescendent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum AllowTarget {
+    User(String),
+    Group(String),
+    Everyone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum Delegation {
+    Set { name: String, perms: String },
+    CreateTime { perms: String },
+    Grant { scope: AllowScope, target: AllowTarget, perms: String },
+}
+
 pub trait Zfs: Send + Sync {
     fn exists(&self, ds: &str) -> Result<bool>;
     fn dataset_type(&self, ds: &str) -> Result<DsType>;
@@ -193,6 +214,9 @@ pub trait Zfs: Send + Sync {
     fn local_props(&self, ds: &str) -> Result<Vec<(String, String)>>;
     fn destroy_recursive(&self, ds: &str) -> Result<()>;
     fn allow(&self, user: &str, perms: &str, ds: &str) -> Result<()>;
+    /// Delegations attached directly to `ds` (excluding ancestor-inherited ones).
+    fn local_allows(&self, ds: &str) -> Result<Vec<Delegation>>;
+    fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> Result<()>;
 }
 
 /// A close-on-exec pipe for a send stream. 1 MiB is the default

@@ -2,6 +2,8 @@
 //! of the last `dailies` UTC days counting today. Times are the server's own `creation`
 //! property, so a client can't backdate anything. The newest snapshot always survives.
 
+use std::collections::HashSet;
+
 use crate::config::Retention;
 
 const DAY: i64 = 86_400;
@@ -23,14 +25,17 @@ pub fn plan(snaps: &[Candidate], policy: Retention, now: i64) -> Vec<String> {
     for k in kept.iter_mut().skip(n - keep) {
         *k = true;
     }
-    let today = now.div_euclid(DAY);
-    let first_day = today - policy.dailies as i64 + 1;
-    let mut seen_day = None;
-    for i in (0..n).rev() {
-        let day = v[i].creation.div_euclid(DAY);
-        if policy.dailies > 0 && day >= first_day && day <= today && seen_day.is_none_or(|d| day < d) {
-            kept[i] = true;
-            seen_day = Some(day);
+    if policy.dailies > 0 {
+        let now_day = now.div_euclid(DAY);
+        let max_snap_day = v.iter().map(|c| c.creation.div_euclid(DAY)).max().unwrap_or(now_day);
+        let today = now_day.max(max_snap_day);
+        let first_day = today - i64::from(policy.dailies) + 1;
+        let mut seen_days = HashSet::new();
+        for i in (0..n).rev() {
+            let day = v[i].creation.div_euclid(DAY);
+            if day >= first_day && day <= today && seen_days.insert(day) {
+                kept[i] = true;
+            }
         }
     }
     v.iter().zip(kept).filter(|(_, k)| !k).map(|(c, _)| c.name.clone()).collect()
@@ -76,5 +81,14 @@ mod tests {
         let s = snaps(&[DAY + 10, DAY + 20, 2 * DAY + 5, 2 * DAY + 6, 3 * DAY]);
         let doomed = plan(&s, Retention { keep: 1, dailies: 3 }, 3 * DAY + 100);
         assert_eq!(doomed, vec!["s0", "s2"]);
+    }
+
+    #[test]
+    fn backward_clock_step_and_non_monotonic_creation_preserve_daily_anchors() {
+        // Snapshots at days 100, 101, 102, then NTP steps clock back to day 101 for s3/s4 and `now`.
+        let s = snaps(&[100 * DAY + 10, 101 * DAY + 10, 102 * DAY + 10, 101 * DAY + 20, 101 * DAY + 30]);
+        let doomed = plan(&s, Retention { keep: 1, dailies: 3 }, 101 * DAY + 40);
+        // Day 100 (s0), day 102 (s2), and newest of day 101 (s4) all keep daily protection.
+        assert_eq!(doomed, vec!["s1", "s3"]);
     }
 }

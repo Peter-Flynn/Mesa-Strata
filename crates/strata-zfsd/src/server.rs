@@ -258,7 +258,7 @@ struct Backup {
     raw: bool,
     generation: u64,
     base_guid: u64,
-    rebase_base: Option<String>,
+    rebase_pending: bool,
     head_ds: Option<String>,
     resume: Option<(String, ResumePoint)>,
     recv: Option<ActiveRecv>,
@@ -596,12 +596,12 @@ impl Conn {
         let b = self.backup.as_mut().unwrap();
         let zfs = &*self.srv.zfs;
         let loaded = (|| -> anyhow::Result<_> {
-            let pending = finalize_rebase(zfs, &client_ds, &b.source)?;
+            let rebase_pending = finalize_rebase(zfs, &client_ds, &b.source)?;
             let set = SourceSet::load(zfs, &client_ds, &b.source)?;
             let resume = set.resume(zfs)?;
-            Ok((pending, set, resume))
+            Ok((rebase_pending, set, resume))
         })();
-        let (pending, set, resume) = match loaded {
+        let (rebase_pending, set, resume) = match loaded {
             Ok(x) => x,
             Err(e) => {
                 self.backup = None;
@@ -612,10 +612,12 @@ impl Conn {
             log::warn!("{client_ds}/{}: repairing holds: {e}", b.source);
         }
         let head = set.head();
-        let shown = pending.as_ref().or(head);
+        // While a rebase is pending, report `head: None` so the client performs one full send
+        // into the new independent sibling `<source>.g<N>`.
+        let shown = if rebase_pending { None } else { head };
         b.generation = set.generation();
         b.base_guid = shown.map_or(0, |(_, s)| s.guid);
-        b.rebase_base = pending.as_ref().map(|(ds, s)| full(ds, &s.name));
+        b.rebase_pending = rebase_pending;
         b.head_ds = head.map(|(ds, _)| ds.clone());
         b.resume = resume;
         one(ZResp::Ready {
@@ -666,7 +668,7 @@ impl Conn {
             raw,
             generation: 0,
             base_guid: 0,
-            rebase_base: None,
+            rebase_pending: false,
             head_ds: None,
             resume: None,
             recv: None,
@@ -702,22 +704,20 @@ impl Conn {
         }
         let generation = b.generation + 1;
         let snap = server_snapshot_name(now(), generation);
-        let mut opts =
+        let opts =
             RecvOpts { resumable: true, no_mount: true, props: vec![("readonly".into(), "on".into())], origin: None };
         let had_resume = b.resume.is_some();
-        let (target_ds, expected_fromguid, expected_toguid, allow_raw) = match (&b.resume, &b.rebase_base, &b.head_ds) {
+        let (target_ds, expected_fromguid, expected_toguid, allow_raw) = match (&b.resume, b.rebase_pending, &b.head_ds)
+        {
             (Some((ds, r)), _, _) => {
                 if r.raw && (!b.raw || !self.srv.cfg.allows_raw(&client, &b.source)) {
                     return err(ErrorCode::BadRequest, format!("raw streams are not allowed for source {}", b.source));
                 }
                 (ds.clone(), r.fromguid, Some(r.toguid), r.raw && b.raw)
             }
-            (None, Some(base), _) => {
-                opts.origin = Some(base.clone());
-                (sibling(&client_ds, &b.source, generation), b.base_guid, None, b.raw)
-            }
-            (None, None, Some(head)) => (head.clone(), b.base_guid, None, b.raw),
-            (None, None, None) => (format!("{client_ds}/{}", b.source), 0, None, b.raw),
+            (None, true, _) => (sibling(&client_ds, &b.source, generation), 0, None, b.raw),
+            (None, false, Some(head)) => (head.clone(), b.base_guid, None, b.raw),
+            (None, false, None) => (format!("{client_ds}/{}", b.source), 0, None, b.raw),
         };
         let target = full(&target_ds, &snap);
         let rx = match self.srv.zfs.receive(&target, &opts) {
@@ -875,11 +875,8 @@ impl Conn {
         let from_snap = match from {
             None => None,
             Some(f) => match set.find(f) {
-                Some((fds, fs)) => match is_ancestor(zfs, to_ds, to.createtxg, fs.guid) {
-                    Ok(true) => Some((fds, fs)),
-                    Ok(false) => return err(ErrorCode::Conflict, format!("{f} is not an ancestor of {snapshot}")),
-                    Err(e) => return err(ErrorCode::Internal, e.to_string()),
-                },
+                Some((fds, fs)) if is_ancestor(to_ds, to.createtxg, fds, fs.createtxg) => Some((fds, fs)),
+                Some(_) => return err(ErrorCode::Conflict, format!("{f} is not an ancestor of {snapshot}")),
                 None => return err(ErrorCode::NotFound, format!("no snapshot {f} of {source}")),
             },
         };

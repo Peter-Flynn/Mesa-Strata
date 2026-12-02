@@ -224,11 +224,13 @@ fn rebase(zfs: &dyn Zfs, net: &NetClient, source: &str, src: &SourceConfig, s: &
     Ok(())
 }
 
-/// Properties that can't be set after creation, or that the restored stream already
-/// fixed (`volsize`): carrying them over would fail or undo the restore.
+/// Properties that cannot be set after creation, fail `zfs set` when an encryption key is
+/// unloaded or the target is not an encryption root (`keylocation`), or are fixed by the
+/// restored stream (`volsize`).
 const NOT_CARRIED: &[&str] = &[
     "encryption",
     "keyformat",
+    "keylocation",
     "pbkdf2iters",
     "pbkdf2salt",
     "casesensitivity",
@@ -238,12 +240,12 @@ const NOT_CARRIED: &[&str] = &[
     "volsize",
 ];
 
-/// Swaps the restored `target` into `ds`'s place. Order: read `ds`'s local properties,
-/// unmount `ds` (a busy dataset stops everything here, before any change), set it
-/// `canmount=noauto` so it never mounts over the restored copy at boot, rename it aside,
-/// rename `target` into place, then carry the local properties over (received streams
-/// carry none, so without this a local `mountpoint` would be lost). A failed rename puts
-/// the original back. Returns the properties that could not be carried over.
+/// Swaps the restored `target` into `ds`'s place. Order: snapshot `ds`'s local properties and
+/// `zfs allow` delegations, unmount `ds` only if currently mounted (a busy dataset aborts
+/// here before any mutation), mark `ds` `canmount=noauto`, rename `ds` aside to `old`, rename
+/// `target` into `ds`, promote `ds` if `target` was an incremental clone of `ds` (so `ds`
+/// owns shared history and `zfs destroy -r <old>` succeeds), re-apply `zfs allow` delegations
+/// onto `ds` (rolling back cleanly on failure), then carry local properties over.
 fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool) -> anyhow::Result<Vec<String>> {
     if !zfs.exists(ds)? {
         zfs.rename(target, ds)?;
@@ -260,33 +262,58 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool) -> anyhow::Result<V
         confirm(&format!("Replace {ds} with the restored copy? {ds} itself is kept as {old}."), ds)?;
     }
     let props = zfs.local_props(ds)?;
+    let delegations = zfs.local_allows(ds)?;
     let is_fs = zfs.dataset_type(ds)? == DsType::Filesystem;
-    if is_fs {
+    let was_mounted = is_fs && zfs.get_prop(ds, "mounted")?.as_deref() == Some("yes");
+    let ds_snap_prefix = format!("{ds}@");
+    let clone_of_ds = zfs.get_prop(target, "origin")?.is_some_and(|o| o.starts_with(&ds_snap_prefix));
+    if was_mounted {
         zfs.unmount(ds).map_err(|e| {
             anyhow::anyhow!("{ds} can't be unmounted ({e}); nothing was changed. The restored copy is at {target}")
         })?;
     }
-    let undo = |renamed: bool| {
-        if renamed {
+    let undo = |renamed_old: bool, renamed_target: bool, promoted: bool| {
+        if promoted {
+            let _ = zfs.promote(&old);
+        }
+        if renamed_target {
+            let _ = zfs.rename(ds, target);
+        }
+        if renamed_old {
             let _ = zfs.rename(&old, ds);
         }
         if is_fs {
-            let canmount = props.iter().find(|(k, _)| k == "canmount").map_or("on", |(_, v)| v.as_str());
-            let _ = zfs.set_props(ds, &[("canmount", canmount)]);
-            let _ = zfs.mount(ds);
+            if let Some((_, canmount)) = props.iter().find(|(k, _)| k == "canmount") {
+                let _ = zfs.set_props(ds, &[("canmount", canmount)]);
+            } else {
+                let _ = zfs.inherit(ds, "canmount");
+            }
+            if was_mounted {
+                let _ = zfs.mount(ds);
+            }
         }
     };
     if is_fs && let Err(e) = zfs.set_props(ds, &[("canmount", "noauto")]) {
-        undo(false);
+        undo(false, false, false);
         bail!("setting canmount=noauto on {ds}: {e}; nothing was changed");
     }
     if let Err(e) = zfs.rename(ds, &old) {
-        undo(false);
+        undo(false, false, false);
         bail!("renaming {ds} to {old}: {e}; nothing was changed");
     }
     if let Err(e) = zfs.rename(target, ds) {
-        undo(true);
+        undo(true, false, false);
         bail!("renaming {target} to {ds}: {e}; {ds} was put back");
+    }
+    if clone_of_ds && let Err(e) = zfs.promote(ds) {
+        undo(true, true, false);
+        bail!("promoting {ds} over {old}: {e}; {ds} was put back");
+    }
+    for d in &delegations {
+        if let Err(e) = zfs.apply_delegation(ds, d) {
+            undo(true, true, clone_of_ds);
+            bail!("re-applying zfs allow delegations on {ds}: {e}; {ds} was put back");
+        }
     }
     let mut failed = Vec::new();
     for (k, v) in props.iter().filter(|(k, _)| !NOT_CARRIED.contains(&k.as_str())) {

@@ -9,11 +9,31 @@ use strata_proto::names::check_name;
 use strata_proto::session::Compression;
 use zeroize::Zeroizing;
 
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum DurationSpec {
+    Secs(u64),
+    Text(String),
+}
+
+impl DurationSpec {
+    pub fn secs(&self) -> Option<u64> {
+        match self {
+            DurationSpec::Secs(n) => Some(*n),
+            DurationSpec::Text(s) => crate::interval::parse_duration_secs(s),
+        }
+    }
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SourceConfig {
     pub dataset: String,
     pub interval: Option<String>,
+    #[serde(default)]
+    pub randomized_delay_sec: Option<DurationSpec>,
+    #[serde(default)]
+    pub stale_after: Option<DurationSpec>,
     #[serde(default = "yes")]
     pub create_snapshots: bool,
     pub snapshot_pattern: Option<String>,
@@ -64,8 +84,22 @@ impl ClientConfig {
             if s.dataset.is_empty() || s.dataset.contains('@') || s.dataset.contains('#') {
                 bail!("source {name}: invalid dataset {:?}", s.dataset);
             }
-            if !s.create_snapshots && s.snapshot_pattern.is_none() {
-                bail!("source {name}: createSnapshots = false needs a snapshotPattern");
+            if s.create_snapshots {
+                if s.snapshot_pattern.is_some() {
+                    bail!("source {name}: snapshotPattern cannot be set when createSnapshots = true");
+                }
+            } else if s.snapshot_pattern.as_deref().is_none_or(str::is_empty) {
+                bail!("source {name}: createSnapshots = false needs a non-empty snapshotPattern");
+            }
+            if let Some(d) = &s.randomized_delay_sec
+                && d.secs().is_none()
+            {
+                bail!("source {name}: invalid randomizedDelaySec {d:?}");
+            }
+            if let Some(sa) = &s.stale_after
+                && sa.secs().is_none_or(|v| v == 0)
+            {
+                bail!("source {name}: invalid staleAfter {sa:?}");
             }
         }
         Ok(())
@@ -185,6 +219,32 @@ mod tests {
             }))
             .is_err(),
             "insecure mode must be rejected"
+        );
+
+        let check_src = |src: serde_json::Value| {
+            serde_json::from_value::<ClientConfig>(serde_json::json!({
+                "server": "b:7420",
+                "serverPublicKey": spk,
+                "name": "nas2",
+                "sources": {"home": src}
+            }))
+            .unwrap()
+            .validate()
+        };
+        assert!(check_src(serde_json::json!({"dataset": "rpool/home", "snapshotPattern": "a*"})).is_err());
+        assert!(
+            check_src(serde_json::json!({"dataset": "rpool/home", "createSnapshots": false, "snapshotPattern": ""}))
+                .is_err()
+        );
+        assert!(
+            check_src(serde_json::json!({
+                "dataset": "rpool/home",
+                "createSnapshots": false,
+                "snapshotPattern": "autosnap_*",
+                "randomizedDelaySec": "5min",
+                "staleAfter": "12h"
+            }))
+            .is_ok()
         );
     }
 }

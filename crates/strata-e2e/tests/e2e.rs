@@ -43,7 +43,13 @@ fn role_main(role: &str) -> anyhow::Result<()> {
 }
 
 fn spawn_net(cfg: &ClientConfig, seed: &Ed25519Seed) -> anyhow::Result<(strata_client::net::NetClient, Child)> {
-    strata_client::spawn::spawn_net_child(&std::env::current_exe()?, &["net-child"], cfg, seed)
+    let mut extra = Vec::new();
+    for k in ["RUST_LOG", "STRATA_FAULT", "STRATA_FAULT_TRACE"] {
+        if let Ok(v) = std::env::var(k) {
+            extra.push((k.to_string(), v));
+        }
+    }
+    strata_client::spawn::spawn_net_child_for_test(&std::env::current_exe()?, &["net-child"], cfg, seed, &extra)
 }
 
 fn client_role() -> anyhow::Result<()> {
@@ -533,7 +539,12 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
     ensure!(out.trim() == "rpool/home-restore-g1", "{out}");
     ensure!(w.client.content("rpool/home-restore-g1")? == before);
 
-    w.client.set_props("rpool/home", &[("mountpoint", "/srv/home"), ("com.example:tag", "kept")])?;
+    w.client.allow("strata", "snapshot,send,bookmark,hold,release,destroy,mount", "rpool/home")?;
+    let expected_allows = w.client.local_allows("rpool/home")?;
+    w.client.set_props(
+        "rpool/home",
+        &[("mountpoint", "/srv/home"), ("com.example:tag", "kept"), ("keylocation", "prompt")],
+    )?;
     w.client.create("rpool/home/child", &[])?;
     let (st, _, err) =
         w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home2", "--replace"])?;
@@ -559,10 +570,57 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
         w.client.get_prop("rpool/home", "com.example:tag")?.as_deref() == Some("kept"),
         "user property carried over"
     );
+    ensure!(w.client.get_prop("rpool/home", "keylocation")?.is_none(), "keylocation must not be carried over");
+    ensure!(w.client.local_allows("rpool/home")? == expected_allows, "zfs allow delegations lost across --replace");
     let olds: Vec<String> = w.client.children("rpool")?.into_iter().filter(|c| c.contains("-strata-old-")).collect();
     ensure!(olds.len() == 1, "old copy kept: {olds:?}");
     ensure!(w.client.get_prop(&olds[0], "canmount")?.as_deref() == Some("noauto"), "old copy can't automount");
     ensure!(w.client.content(&olds[0])?[&1] == b"oops", "old copy holds the previous data");
+    w.client.destroy_recursive(&olds[0])?;
+
+    // Replacing an already-unmounted dataset must skip `zfs unmount` and preserve delegations.
+    w.client.unmount("rpool/home")?;
+    ensure!(w.client.get_prop("rpool/home", "mounted")?.as_deref() == Some("no"));
+    let (st, _, err) =
+        w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home-unmounted", "--replace"])?;
+    ensure!(st.success(), "replace on unmounted dataset failed: {err}");
+    ensure!(w.client.local_allows("rpool/home")? == expected_allows, "delegations preserved on unmounted replace");
+    Ok(())
+}
+
+fn t_replace_incremental_clone_promotes_and_preserves_allows() -> anyhow::Result<()> {
+    let w = World::new()?;
+    w.write_client_cfg(
+        "pat.json",
+        "nas",
+        w.server_pubkey,
+        Some(w.path("nas.key")),
+        serde_json::json!({"home": {"dataset": "rpool/home", "createSnapshots": false, "snapshotPattern": "autosnap_*_hourly"}}),
+    )?;
+    w.client.allow("strata", "snapshot,send,bookmark,hold,release,destroy,mount", "rpool/home")?;
+    let expected_allows = w.client.local_allows("rpool/home")?;
+
+    fill(&w.client, "rpool/home", 4, 2, 1000)?;
+    w.client.snapshot(&["rpool/home@autosnap_1_hourly".into()], &[])?;
+    w.backup_as("pat.json", "home")?;
+    w.client.write_object("rpool/home", 9, b"v2")?;
+    w.client.snapshot(&["rpool/home@autosnap_2_hourly".into()], &[])?;
+    let g2 = w.backup_as("pat.json", "home")?;
+    let expected_data = w.client.content("rpool/home@autosnap_2_hourly")?;
+    w.client.write_object("rpool/home", 9, b"corrupted")?;
+
+    // Restoring g2 finds local @autosnap_1_hourly and receives incrementally as a clone.
+    let (st, _, err) =
+        w.client_cmd("pat.json", &["restore", "home", &g2, "--target", "rpool/home-inc", "--replace"])?;
+    ensure!(st.success(), "incremental clone replace failed: {err}");
+    ensure!(w.client.content("rpool/home")? == expected_data);
+    ensure!(w.client.get_prop("rpool/home", "origin")?.is_none(), "replaced clone must be promoted");
+    ensure!(w.client.local_allows("rpool/home")? == expected_allows, "delegations preserved across clone replace");
+
+    let olds: Vec<String> = w.client.children("rpool")?.into_iter().filter(|c| c.contains("-strata-old-")).collect();
+    ensure!(olds.len() == 1, "expected one old dataset: {olds:?}");
+    // Succeeds only because `rpool/home` was promoted and `old` has no dependent clones.
+    w.client.destroy_recursive(&olds[0])?;
     Ok(())
 }
 
@@ -713,7 +771,7 @@ fn t_crash_inside_replace() -> anyhow::Result<()> {
 }
 
 fn t_rebase_after_replace() -> anyhow::Result<()> {
-    let w = World::with(|c| {
+    let mut w = World::with(|c| {
         c["defaults"]["keep"] = serde_json::json!(3);
         c["defaults"]["dailies"] = serde_json::json!(0);
     })?;
@@ -722,33 +780,59 @@ fn t_rebase_after_replace() -> anyhow::Result<()> {
         w.client.write_object("rpool/home", 1, &[i; 1000])?;
         names.push(w.backup()?);
     }
+
+    // Leave a stale partial receive token on `home` before rebasing; `set_rebase` must clear it.
+    fill(&w.client, "rpool/home", 9, 20, 150_000)?;
+    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")])?;
+    let (st, _, _) = w.client_cmd("nas.json", &["backup", "home"])?;
+    ensure!(!st.success(), "pre-rebase backup should have been cut off");
+    w.reap_netds();
+    w.set_env(&[])?;
+    let t = Instant::now();
+    while !w.server.has_partial("tank/strata/nas/ds/home")? {
+        ensure!(t.elapsed() < Duration::from_secs(10), "expected partial state on home");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     w.replace_with(&names[1], "rpool/rb")?;
     ensure!(w.client.content("rpool/home")?[&1] == vec![2u8; 1000], "replaced with g2's data");
+    ensure!(!w.server.has_partial("tank/strata/nas/ds/home")?, "set_rebase must clear stale receive_resume_token");
+    ensure!(w.server.get_prop("tank/strata/nas/ds", "strata:rebase:home")?.is_some(), "rebase marker must be set");
     let s = w.server_set()?.find(&names[1]).context("S missing")?.clone();
-    let cursors = w.client.bookmarks("rpool/home")?;
-    ensure!(cursors.len() == 1 && cursors[0].guid == s.1.guid, "cursor at S: {cursors:?}");
-    ensure!(w.client.snapshots("rpool/home", &[])?.is_empty(), "local S destroyed");
-    ensure!(w.server.holds(&format!("{}@{}", s.0, s.1.name))?.contains(&"strata-rebase".to_string()));
+    ensure!(w.server.holds(&format!("{}@{}", s.0, s.1.name))?.is_empty(), "no strata-rebase hold on S");
 
-    w.client.write_object("rpool/home", 2, b"after the rebase")?;
-    let g5 = w.backup()?;
-    ensure!(g5.ends_with("-g5"), "{g5}");
+    // Interrupt the full rebase stream mid-way into `home.g5`: marker must remain set until commit.
+    fill(&w.client, "rpool/home", 12, 20, 150_000)?;
+    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")])?;
+    let (st, _, _) = w.client_cmd("nas.json", &["backup", "home"])?;
+    ensure!(!st.success(), "rebase full send should have been cut off");
+    w.reap_netds();
+    w.set_env(&[])?;
+    let t = Instant::now();
+    while !w.server.has_partial("tank/strata/nas/ds/home.g5")? {
+        ensure!(t.elapsed() < Duration::from_secs(10), "expected partial state on home.g5");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ensure!(
+        w.server.get_prop("tank/strata/nas/ds", "strata:rebase:home")?.is_some(),
+        "rebase marker must stay set across interrupted full receive"
+    );
+
+    // Next backup resumes `home.g5` (committing g5 & clearing the marker) and sends incremental g6.
+    w.client.write_object("rpool/home", 99, b"written during rebase outage")?;
+    let out = w.backup()?;
+    let parts: Vec<&str> = out.split_whitespace().collect();
+    ensure!(parts.len() == 2 && parts[0].ends_with("-g5") && parts[1].ends_with("-g6"), "{out}");
     w.check_converged()?;
-    ensure!(w.server.exists("tank/strata/nas/ds/home.g5")?, "rebased into a sibling");
-    let origin = w.server.get_prop("tank/strata/nas/ds/home", "origin")?;
-    ensure!(origin == Some(format!("tank/strata/nas/ds/home.g5@{}", names[1])), "promoted; old origin {origin:?}");
-    ensure!(w.server.holds(&format!("tank/strata/nas/ds/home.g5@{}", names[1]))?.is_empty(), "S released");
+    ensure!(w.server.exists("tank/strata/nas/ds/home.g5")?, "rebased into independent sibling");
+    ensure!(w.server.get_prop("tank/strata/nas/ds/home.g5", "origin")?.is_none(), "sibling must not be a clone");
+    ensure!(w.server.get_prop("tank/strata/nas/ds/home", "origin")?.is_none(), "old member must not be a clone");
+    ensure!(w.server.exists("tank/strata/nas/ds/home")?, "old member still holds g4");
 
-    w.client.write_object("rpool/home", 3, b"g6")?;
-    w.backup()?;
-    ensure!(w.server.exists("tank/strata/nas/ds/home")?, "abandoned branch still holds g4");
     w.client.write_object("rpool/home", 3, b"g7")?;
     w.backup()?;
     w.check_converged()?;
-    ensure!(
-        !w.server.exists("tank/strata/nas/ds/home")?,
-        "abandoned branch's dataset destroyed once its snapshots were pruned"
-    );
+    ensure!(!w.server.exists("tank/strata/nas/ds/home")?, "abandoned sibling destroyed once its snapshots were pruned");
     let (st, out, err) = w.client_cmd("nas.json", &["sources"])?;
     ensure!(st.success() && out.matches("home").count() == 1, "sources: {out}{err}");
     let latest = w.server_snaps()?.last().unwrap().name.clone();
@@ -877,6 +961,10 @@ fn main() {
         ("retention", t_retention),
         ("snapshot_pattern", t_snapshot_pattern),
         ("restore_full_and_replace", t_restore_full_and_replace),
+        (
+            "replace_incremental_clone_promotes_and_preserves_allows",
+            t_replace_incremental_clone_promotes_and_preserves_allows,
+        ),
         ("restore_errors", t_restore_errors),
         ("resume_after_interrupted_stream", t_resume_after_interrupted_stream),
         ("zvalidate_rejection_and_allow_raw", t_zvalidate_rejection_and_allow_raw),

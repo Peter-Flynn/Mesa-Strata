@@ -19,7 +19,7 @@ use anyhow::{Context, bail};
 use strata_proto::fault;
 use strata_proto::msg::{ResumePoint, SourceKind};
 use strata_proto::names::{parse_server_snapshot_name, utc_compact};
-use strata_zfs::{Bookmark, DsType, SendFlags, Snap, Zfs};
+use strata_zfs::{Bookmark, DsType, SendFlags, Snap, Zfs, ZfsError};
 
 use crate::config::{SourceConfig, glob};
 use crate::ipc::{CReq, CResp};
@@ -165,9 +165,10 @@ impl Ctx<'_> {
             if Some(s.guid) == keep_guid {
                 continue;
             }
-            // A server-named snapshot here is what a restore received; once its cursor
-            // exists, it is as disposable as the client's own snapshots.
-            let restored = parse_server_snapshot_name(&s.name).is_some() && Some(s.guid) == base.map(|b| b.guid);
+            // A server-named snapshot here is what a restore received; once its cursor exists
+            // or the server requests a full rebase backup (`base.is_none()`), it is disposable.
+            let restored = parse_server_snapshot_name(&s.name).is_some()
+                && (base.is_none() || Some(s.guid) == base.map(|b| b.guid));
             if restored || (self.src.create_snapshots && is_own_snapshot(self.source, &s.name)) {
                 doomed.push(full);
             } else if s.userrefs > 0 && self.zfs.holds(&full)?.contains(&tag) {
@@ -278,17 +279,30 @@ pub fn backup(
         } else {
             let base_txg = base.as_ref().map_or(0, |b| b.createtxg);
             let head_guid = ready.head.as_ref().map(|h| h.1);
-            let Some(t) = cx
-                .snaps()?
-                .into_iter()
-                .rfind(|s| cx.eligible(s) && s.createtxg > base_txg && Some(s.guid) != head_guid)
-            else {
-                log::info!("{source}: no new snapshot matches {:?}; nothing to do", src.snapshot_pattern);
-                net.call(&CReq::Abort)?;
-                return Ok(out);
-            };
-            zfs.hold(&format!("{ds}@{}", t.name), &hold_tag(source))?;
-            t
+            let mut held = None;
+            for attempt in 0..2 {
+                let Some(t) = cx
+                    .snaps()?
+                    .into_iter()
+                    .rfind(|s| cx.eligible(s) && s.createtxg > base_txg && Some(s.guid) != head_guid)
+                else {
+                    log::info!("{source}: no new snapshot matches {:?}; nothing to do", src.snapshot_pattern);
+                    net.call(&CReq::Abort)?;
+                    return Ok(out);
+                };
+                match zfs.hold(&format!("{ds}@{}", t.name), &hold_tag(source)) {
+                    Ok(()) => {
+                        held = Some(t);
+                        break;
+                    }
+                    Err(ZfsError::NotFound(_)) if attempt == 0 => {
+                        log::info!("{source}: {}@{} vanished before hold; re-listing snapshots", ds, t.name);
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            held.context("snapshot vanished before hold")?
         };
         let committed = cx.stream(&target, base.as_ref(), None)?;
         fault::point("client.committed");
@@ -345,6 +359,8 @@ mod tests {
         let src = SourceConfig {
             dataset: "rpool/home".into(),
             interval: None,
+            randomized_delay_sec: None,
+            stale_after: None,
             create_snapshots: true,
             snapshot_pattern: None,
             raw: false,

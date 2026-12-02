@@ -28,7 +28,10 @@ use strata_zstream::token::ResumeToken;
 use strata_zstream::writer::{Begin, StreamWriter};
 use strata_zstream::{Expect, Validator};
 
-use crate::{Bookmark, DsType, Job, Receiving, RecvOpts, Result, SendFlags, Snap, Zfs, ZfsError};
+use crate::{
+    AllowScope, AllowTarget, Bookmark, Delegation, DsType, Job, Receiving, RecvOpts, Result, SendFlags, Snap, Zfs,
+    ZfsError,
+};
 
 const CHUNK: usize = 128 * 1024;
 const CHECKPOINT_RECORDS: usize = 16;
@@ -83,10 +86,19 @@ struct Partial {
     raw: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AllowKey {
+    Set(String),
+    CreateTime,
+    Grant(AllowScope, AllowTarget),
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Ds {
     kind: DsType,
     props: BTreeMap<String, String>,
+    allows: BTreeMap<AllowKey, BTreeSet<String>>,
+    mounted: bool,
     objects: Content,
     tombs: BTreeMap<u64, u64>,
     snaps: Vec<FSnap>,
@@ -101,6 +113,8 @@ impl Ds {
         Ds {
             kind,
             props: BTreeMap::new(),
+            allows: BTreeMap::new(),
+            mounted: kind == DsType::Filesystem,
             objects: Content::new(),
             tombs: BTreeMap::new(),
             snaps: Vec::new(),
@@ -109,6 +123,34 @@ impl Ds {
             origin: None,
             created_by_partial: false,
         }
+    }
+
+    fn apply_delegation(&mut self, deleg: &Delegation) {
+        let (key, perms) = match deleg {
+            Delegation::Set { name, perms } => (AllowKey::Set(name.clone()), perms.as_str()),
+            Delegation::CreateTime { perms } => (AllowKey::CreateTime, perms.as_str()),
+            Delegation::Grant { scope, target, perms } => (AllowKey::Grant(*scope, target.clone()), perms.as_str()),
+        };
+        let entry = self.allows.entry(key).or_default();
+        for p in perms.split(',').filter(|p| !p.is_empty()) {
+            entry.insert(p.to_string());
+        }
+    }
+
+    fn delegations(&self) -> Vec<Delegation> {
+        self.allows
+            .iter()
+            .map(|(k, perms)| {
+                let perms = perms.iter().cloned().collect::<Vec<_>>().join(",");
+                match k {
+                    AllowKey::Set(name) => Delegation::Set { name: name.clone(), perms },
+                    AllowKey::CreateTime => Delegation::CreateTime { perms },
+                    AllowKey::Grant(scope, target) => {
+                        Delegation::Grant { scope: *scope, target: target.clone(), perms }
+                    }
+                }
+            })
+            .collect()
     }
 }
 
@@ -530,6 +572,7 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
             let exists = st.datasets.contains_key(&ds);
             let d = st.datasets.entry(ds.clone()).or_insert_with(|| {
                 let mut d = Ds::new(kind);
+                d.mounted = kind == DsType::Filesystem && !opts.no_mount;
                 d.created_by_partial = true;
                 d
             });
@@ -589,7 +632,11 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
     fake.with(|st| {
         let txg = st.next_txg();
         let exists = st.datasets.contains_key(&ds);
-        let d = st.datasets.entry(ds.clone()).or_insert_with(|| Ds::new(kind));
+        let d = st.datasets.entry(ds.clone()).or_insert_with(|| {
+            let mut d = Ds::new(kind);
+            d.mounted = kind == DsType::Filesystem && !opts.no_mount;
+            d
+        });
         if !exists {
             d.origin = opts.origin.clone();
         }
@@ -705,6 +752,7 @@ impl Zfs for Fake {
                     .encode()
                 }),
                 "type" => Some(if d.kind == DsType::Volume { "volume" } else { "filesystem" }.to_string()),
+                "mounted" => (d.kind == DsType::Filesystem).then(|| if d.mounted { "yes" } else { "no" }.into()),
                 "origin" => d.origin.clone(),
                 "encryption" => Some(d.props.get("encryption").cloned().unwrap_or_else(|| "off".into())),
                 _ => {
@@ -745,6 +793,21 @@ impl Zfs for Fake {
             for (k, v) in props {
                 d.props.insert(k.to_string(), v.to_string());
             }
+            let inherited = |prop: &str| {
+                let mut cur = parent.to_string();
+                loop {
+                    if let Some(v) = st.datasets.get(&cur).and_then(|x| x.props.get(prop)) {
+                        return Some(v.as_str());
+                    }
+                    match cur.rsplit_once('/') {
+                        Some((p, _)) => cur = p.to_string(),
+                        None => return None,
+                    }
+                }
+            };
+            let canmount = d.props.get("canmount").map(String::as_str).or_else(|| inherited("canmount"));
+            let mountpoint = d.props.get("mountpoint").map(String::as_str).or_else(|| inherited("mountpoint"));
+            d.mounted = !matches!(canmount, Some("off" | "noauto")) && mountpoint != Some("none");
             st.datasets.insert(ds.to_string(), d);
             Ok(())
         })
@@ -781,17 +844,15 @@ impl Zfs for Fake {
 
     fn hold(&self, snap: &str, tag: &str) -> Result<()> {
         self.with(|st| {
-            if !st.snap_mut(snap)?.holds.insert(tag.to_string()) {
-                return Err(ZfsError::Exists(format!("{snap}: hold {tag}")));
-            }
+            st.snap_mut(snap)?.holds.insert(tag.to_string());
             Ok(())
         })
     }
 
     fn release(&self, snap: &str, tag: &str) -> Result<()> {
         self.with(|st| {
-            if !st.snap_mut(snap)?.holds.remove(tag) {
-                return Err(ZfsError::NotFound(format!("{snap}: hold {tag}")));
+            if let Ok(s) = st.snap_mut(snap) {
+                s.holds.remove(tag);
             }
             Ok(())
         })
@@ -920,7 +981,10 @@ impl Zfs for Fake {
     }
 
     fn mount(&self, ds: &str) -> Result<()> {
-        self.with(|st| st.ds(ds).map(drop))
+        self.with(|st| {
+            st.ds_mut(ds)?.mounted = true;
+            Ok(())
+        })
     }
 
     fn promote(&self, ds: &str) -> Result<()> {
@@ -970,13 +1034,18 @@ impl Zfs for Fake {
         })
     }
 
-    /// The fake has no mounts; a dataset with the test property `fake:busy=on` fails to
-    /// unmount, standing in for one with open files.
+    /// A dataset with `fake:busy=on` fails to unmount, standing in for open files; unmounting
+    /// an already unmounted dataset fails just like real `zfs unmount`.
     fn unmount(&self, ds: &str) -> Result<()> {
         self.with(|st| {
-            if st.ds(ds)?.props.get("fake:busy").is_some_and(|v| v == "on") {
+            let d = st.ds_mut(ds)?;
+            if d.props.get("fake:busy").is_some_and(|v| v == "on") {
                 return Err(ZfsError::Busy(format!("cannot unmount {ds}: target is busy")));
             }
+            if !d.mounted {
+                return Err(ZfsError::Failed(format!("cannot unmount {ds}: not currently mounted")));
+            }
+            d.mounted = false;
             Ok(())
         })
     }
@@ -997,13 +1066,49 @@ impl Zfs for Fake {
         self.with(|st| {
             st.ds(ds)?;
             let prefix = format!("{ds}/");
-            st.datasets.retain(|k, _| k != ds && !k.starts_with(&prefix));
+            let in_subtree = |k: &str| k == ds || k.starts_with(&prefix);
+            for (name, d) in &st.datasets {
+                if let Some(origin) = &d.origin
+                    && let Some((od, _)) = origin.split_once('@')
+                    && in_subtree(od)
+                {
+                    return Err(ZfsError::Exists(format!("cannot destroy {ds}: {origin} has dependent clone {name}")));
+                }
+            }
+            for (name, d) in &st.datasets {
+                if in_subtree(name) {
+                    for s in &d.snaps {
+                        if !s.holds.is_empty() {
+                            return Err(ZfsError::Busy(format!("cannot destroy {name}@{}: dataset is busy", s.name)));
+                        }
+                    }
+                }
+            }
+            st.datasets.retain(|k, _| !in_subtree(k));
             Ok(())
         })
     }
 
-    fn allow(&self, _user: &str, _perms: &str, ds: &str) -> Result<()> {
-        self.with(|st| st.ds(ds).map(drop))
+    fn allow(&self, user: &str, perms: &str, ds: &str) -> Result<()> {
+        self.apply_delegation(
+            ds,
+            &Delegation::Grant {
+                scope: AllowScope::LocalDescendent,
+                target: AllowTarget::User(user.into()),
+                perms: perms.into(),
+            },
+        )
+    }
+
+    fn local_allows(&self, ds: &str) -> Result<Vec<Delegation>> {
+        self.with(|st| Ok(st.ds(ds)?.delegations()))
+    }
+
+    fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> Result<()> {
+        self.with(|st| {
+            st.ds_mut(ds)?.apply_delegation(deleg);
+            Ok(())
+        })
     }
 }
 

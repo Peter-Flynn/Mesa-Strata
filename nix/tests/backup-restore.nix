@@ -224,6 +224,7 @@ in
         old = client.succeed("zfs list -H -o name | grep '^rpool/home-strata-old-'").strip()
         assert client.succeed(f"zfs get -H -o value canmount {old}").strip() == "noauto"
         assert client.succeed("zfs get -H -o value com.example:tag rpool/home").strip() == "kept"
+        assert "user strata" in client.succeed("zfs allow rpool/home")
 
     with subtest("server status and hardened non-root stale check"):
         out = server.succeed("strata-server status")
@@ -240,7 +241,7 @@ in
         head = client.succeed("strata snapshots home | awk 'END {print $1}'").strip()
         sib = "tank/strata/client/ds/home.g" + head.rsplit("-g", 1)[1]
         assert server.succeed(f"zfs get -H -o value origin {sib}").strip() == "-"
-        assert server.succeed("zfs get -H -o value origin tank/strata/client/ds/home").strip() == f"{sib}@{s}"
+        assert server.succeed("zfs get -H -o value origin tank/strata/client/ds/home").strip() == "-"
         assert server.succeed("zfs get -H -o value strata:rebase:home tank/strata/client/ds").strip() == "-"
         client.succeed("strata restore home latest --target rpool/home-check", "diff -r /rpool/home /rpool/home-check")
         for i in range(3):

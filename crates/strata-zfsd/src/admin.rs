@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::auth::MAX_RESTORE_TOKEN_TTL_SECS;
 use crate::config::ServerConfig;
-use crate::ops::{BASE_HOLD, REBASE_HOLD, SourceSet, member_source};
+use crate::ops::{BASE_HOLD, SourceSet, member_source};
 
 pub struct SourceStatus {
     pub client: String,
@@ -29,6 +29,9 @@ pub struct SourceStatus {
 
 impl SourceStatus {
     pub fn stale(&self, now: i64) -> bool {
+        if !self.configured && self.snapshots > 0 {
+            return true;
+        }
         match (&self.newest, self.interval) {
             (Some((_, t)), Some(i)) => now - t > 2 * i as i64,
             _ => false,
@@ -82,12 +85,11 @@ pub fn status_table(st: &[SourceStatus], now: i64) -> String {
     let _ = writeln!(s, "{:<16} {:<16} {:>5} {:<22} {:>12}  STATE", "CLIENT", "SOURCE", "SNAPS", "NEWEST", "USED");
     for x in st {
         let newest = x.newest.as_ref().map(|(_, t)| utc_readable(*t)).unwrap_or_else(|| "-".into());
-        let state = if !x.configured {
-            "unconfigured"
-        } else if x.stale(now) {
-            "STALE"
-        } else {
-            "ok"
+        let state = match (x.configured, x.stale(now)) {
+            (true, false) => "ok",
+            (true, true) => "STALE",
+            (false, false) => "unconfigured",
+            (false, true) => "STALE (unconfigured)",
         };
         let _ =
             writeln!(s, "{:<16} {:<16} {:>5} {:<22} {:>12}  {state}", x.client, x.source, x.snapshots, newest, x.used);
@@ -133,14 +135,16 @@ pub fn check_stale(cfg: &ServerConfig, zfs: &dyn Zfs, textfile_path: Option<&Pat
     let st = collect(cfg, zfs)?;
     let t = strata_proto::names::unix_now();
     let mut any = false;
-    for x in st.iter().filter(|x| x.configured && x.stale(t)) {
+    for x in st.iter().filter(|x| x.stale(t)) {
         any = true;
         let newest = x.newest.as_ref().map(|(_, t)| utc_readable(*t)).unwrap_or_default();
-        eprintln!("<4>{}/{} is stale: newest snapshot from {newest}", x.client, x.source);
+        let note = if x.configured { "" } else { " (unconfigured)" };
+        eprintln!("<4>{}/{}{} is stale: newest snapshot from {newest}", x.client, x.source, note);
     }
     if let Some(p) = textfile_path {
         let tmp = p.with_extension("tmp");
         std::fs::write(&tmp, textfile(&st, t))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
         std::fs::rename(&tmp, p)?;
     }
     Ok(any)
@@ -255,21 +259,57 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
     }
     for (ds, s) in &set.snaps {
         let full = format!("{ds}@{}", s.name);
-        for h in zfs.holds(&full)? {
-            if h == BASE_HOLD || h == REBASE_HOLD {
-                zfs.release(&full, &h)?;
-            }
-        }
+        zfs.release(&full, BASE_HOLD)?;
     }
     let _ = zfs.inherit(&client_ds, &format!("strata:rebase:{source}"));
-    // Clones go before their origins; a pass that destroys nothing ends the loop.
-    let mut left = set.members.clone();
-    while !left.is_empty() {
-        let before = left.len();
-        left.retain(|m| zfs.destroy_recursive(m).is_err());
-        if left.len() == before {
-            bail!("could not destroy {}", left.join(", "));
-        }
+    for m in &set.members {
+        zfs.destroy_recursive(m)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_zfs::Fake;
+
+    #[test]
+    fn unconfigured_client_staleness_is_consistent_and_textfile_is_0644() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path().join("zfs")).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/retired", &[]).unwrap();
+        z.create("tank/strata/retired/ds", &[]).unwrap();
+        z.create("tank/strata/retired/ds/home", &[]).unwrap();
+        z.snapshot(&["tank/strata/retired/ds/home@strata-20260101T000000Z-g1".into()], &[("strata:interval", "3600")])
+            .unwrap();
+
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": t.path().join("server"),
+            "clients": {}
+        }))
+        .unwrap();
+
+        let st = collect(&cfg, &z).unwrap();
+        assert_eq!(st.len(), 1);
+        assert!(!st[0].configured);
+        let now = strata_proto::names::unix_now();
+        assert!(st[0].stale(now));
+        let table = status_table(&st, now);
+        assert!(table.contains("STALE (unconfigured)"), "{table}");
+        let prom = textfile(&st, now);
+        assert!(prom.contains("strata_source_stale{client=\"retired\",source=\"home\"} 1"), "{prom}");
+
+        let prom_path = t.path().join("strata.prom");
+        assert!(check_stale(&cfg, &z, Some(&prom_path)).unwrap());
+        let mode = std::fs::metadata(&prom_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        assert!(
+            std::fs::read_to_string(&prom_path)
+                .unwrap()
+                .contains("strata_source_stale{client=\"retired\",source=\"home\"} 1")
+        );
+    }
 }

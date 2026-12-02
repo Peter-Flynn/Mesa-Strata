@@ -1,5 +1,5 @@
-//! Real pools: libzfs_core for snapshot, hold, release, send, destroy and bookmark; the
-//! `zfs` command (`-Hp` where it prints) for receive and everything else.
+//! Real pools: libzfs_core for snapshot, hold, release, holds, send, destroy and bookmark;
+//! the `zfs` command (`-Hp` where it prints) for receive and everything else.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -7,7 +7,10 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use crate::{Bookmark, DsType, Job, Receiving, RecvOpts, Result, SendFlags, Snap, Zfs, ZfsError, lzc};
+use crate::{
+    AllowScope, AllowTarget, Bookmark, Delegation, DsType, Job, Receiving, RecvOpts, Result, SendFlags, Snap, Zfs,
+    ZfsError, lzc,
+};
 
 pub struct Real {
     zfs: PathBuf,
@@ -183,8 +186,7 @@ impl Zfs for Real {
     }
 
     fn holds(&self, snap: &str) -> Result<Vec<String>> {
-        let out = self.run(&["holds", "-H", snap])?;
-        Ok(out.lines().filter_map(|l| l.split('\t').nth(1)).map(str::to_string).collect())
+        lzc::get_holds(snap)
     }
 
     fn destroy_snapshots(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
@@ -313,7 +315,12 @@ impl Zfs for Real {
     }
 
     fn destroy(&self, ds: &str) -> Result<()> {
-        lzc::destroy(ds)
+        match lzc::destroy(ds) {
+            // lzc_destroy does not unmount mounted filesystems and returns EBUSY; fall back
+            // to `zfs destroy` so mounted empty datasets unmount cleanly.
+            Err(ZfsError::Busy(_)) => self.run(&["destroy", ds]).map(drop),
+            other => other,
+        }
     }
 
     fn unmount(&self, ds: &str) -> Result<()> {
@@ -331,5 +338,176 @@ impl Zfs for Real {
 
     fn allow(&self, user: &str, perms: &str, ds: &str) -> Result<()> {
         self.run(&["allow", "-u", user, perms, ds]).map(drop)
+    }
+
+    fn local_allows(&self, ds: &str) -> Result<Vec<Delegation>> {
+        let out = self.run(&["allow", ds])?;
+        Ok(parse_local_allows(ds, &out))
+    }
+
+    fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> Result<()> {
+        match deleg {
+            Delegation::Set { name, perms } => self.run(&["allow", "-s", name, perms, ds]).map(drop),
+            Delegation::CreateTime { perms } => self.run(&["allow", "-c", perms, ds]).map(drop),
+            Delegation::Grant { scope, target, perms } => {
+                let mut args = vec!["allow"];
+                match scope {
+                    AllowScope::Local => args.push("-l"),
+                    AllowScope::Descendent => args.push("-d"),
+                    AllowScope::LocalDescendent => {}
+                }
+                match target {
+                    AllowTarget::User(u) => args.extend(["-u", u.as_str()]),
+                    AllowTarget::Group(g) => args.extend(["-g", g.as_str()]),
+                    AllowTarget::Everyone => args.push("-e"),
+                }
+                args.extend([perms.as_str(), ds]);
+                self.run(&args).map(drop)
+            }
+        }
+    }
+}
+
+/// Parses `zfs allow <ds>` output (under `LC_ALL=C`), extracting only delegations attached
+/// directly to `ds` and ignoring inherited ancestor sections. Permission sets come first so
+/// re-applying entries in order defines `@set` names before grants reference them.
+pub fn parse_local_allows(ds: &str, out: &str) -> Vec<Delegation> {
+    enum Section {
+        Set,
+        CreateTime,
+        Grant(AllowScope),
+    }
+    let mut in_target = false;
+    let mut section = None;
+    let mut sets = Vec::new();
+    let mut create_time = Vec::new();
+    let mut grants = Vec::new();
+
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("---- Permissions on ") {
+            let target = rest.split_whitespace().next().unwrap_or("");
+            in_target = target == ds;
+            section = None;
+            continue;
+        }
+        if !in_target {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.bytes().all(|b| b == b'-') {
+            continue;
+        }
+        match trimmed {
+            "Permission sets:" => {
+                section = Some(Section::Set);
+                continue;
+            }
+            "Create time permissions:" => {
+                section = Some(Section::CreateTime);
+                continue;
+            }
+            "Local permissions:" => {
+                section = Some(Section::Grant(AllowScope::Local));
+                continue;
+            }
+            "Descendent permissions:" => {
+                section = Some(Section::Grant(AllowScope::Descendent));
+                continue;
+            }
+            "Local+Descendent permissions:" => {
+                section = Some(Section::Grant(AllowScope::LocalDescendent));
+                continue;
+            }
+            _ => {}
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        match section {
+            Some(Section::Set) => match parts.as_slice() {
+                [name, perms] if name.starts_with('@') => {
+                    sets.push(Delegation::Set { name: (*name).into(), perms: (*perms).into() });
+                }
+                [perms] => create_time.push(Delegation::CreateTime { perms: (*perms).into() }),
+                _ => {}
+            },
+            Some(Section::CreateTime) => {
+                if let [perms] = parts.as_slice() {
+                    create_time.push(Delegation::CreateTime { perms: (*perms).into() });
+                }
+            }
+            Some(Section::Grant(scope)) => match parts.as_slice() {
+                ["user", who, perms] => grants.push(Delegation::Grant {
+                    scope,
+                    target: AllowTarget::User((*who).into()),
+                    perms: (*perms).into(),
+                }),
+                ["group", who, perms] => grants.push(Delegation::Grant {
+                    scope,
+                    target: AllowTarget::Group((*who).into()),
+                    perms: (*perms).into(),
+                }),
+                ["everyone", perms] => {
+                    grants.push(Delegation::Grant { scope, target: AllowTarget::Everyone, perms: (*perms).into() })
+                }
+                _ => {}
+            },
+            None => {}
+        }
+    }
+    sets.extend(create_time);
+    sets.extend(grants);
+    sets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_local_delegations_and_skips_inherited() {
+        let sample = "\
+---- Permissions on rpool/home ---------------------------------------
+Permission sets:
+\t@backup bookmark,hold,release,send
+Create time permissions:
+\tdestroy,mount
+Local permissions:
+\tuser alice snapshot
+Descendent permissions:
+\tgroup wheel receive
+Local+Descendent permissions:
+\tuser strata @backup,destroy,mount,snapshot
+\teveryone hold
+----------------------------------------------------------------------
+---- Permissions on rpool --------------------------------------------
+Local+Descendent permissions:
+\tuser parentonly send
+";
+        assert_eq!(
+            parse_local_allows("rpool/home", sample),
+            vec![
+                Delegation::Set { name: "@backup".into(), perms: "bookmark,hold,release,send".into() },
+                Delegation::CreateTime { perms: "destroy,mount".into() },
+                Delegation::Grant {
+                    scope: AllowScope::Local,
+                    target: AllowTarget::User("alice".into()),
+                    perms: "snapshot".into(),
+                },
+                Delegation::Grant {
+                    scope: AllowScope::Descendent,
+                    target: AllowTarget::Group("wheel".into()),
+                    perms: "receive".into(),
+                },
+                Delegation::Grant {
+                    scope: AllowScope::LocalDescendent,
+                    target: AllowTarget::User("strata".into()),
+                    perms: "@backup,destroy,mount,snapshot".into(),
+                },
+                Delegation::Grant {
+                    scope: AllowScope::LocalDescendent,
+                    target: AllowTarget::Everyone,
+                    perms: "hold".into(),
+                },
+            ]
+        );
     }
 }
