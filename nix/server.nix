@@ -21,6 +21,7 @@ let
     && lib.versionAtLeast baseZfsMod.version "2.4.4"
     && lib.versionOlder baseZfsMod.version "2.4.5";
   port = lib.toInt (lib.last (lib.splitString ":" cfg.listen));
+  mountdSocket = "/run/strata/mountd.sock";
 
   serverJson = pkgs.writeText "strata-server.json" (
     builtins.toJSON (
@@ -32,6 +33,7 @@ let
           quota
           serverKeyFile
           ;
+        inherit mountdSocket;
         clients = lib.mapAttrs (
           _: c:
           lib.filterAttrs (_: v: v != null) {
@@ -43,6 +45,15 @@ let
               dailies
               allowRaw
               ;
+            blockSources = lib.mapAttrs (
+              _: b:
+              lib.filterAttrs (_: v: v != null) {
+                inherit (b)
+                  recordsize
+                  dedup
+                  ;
+              }
+            ) c.blockSources;
           }
         ) cfg.clients;
       }
@@ -62,6 +73,26 @@ let
     ProtectKernelModules = true;
     ProtectKernelLogs = true;
     RestrictNamespaces = true;
+  };
+
+  blockSourceModule = {
+    options = {
+      recordsize = mkOption {
+        type = types.nullOr (
+          types.enum [
+            65536
+            131072
+          ]
+        );
+        default = null;
+        description = "ZFS recordsize in bytes for this block source dataset (65536 default, or 131072 for wide RAIDZ2/3).";
+      };
+      dedup = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Opt into ZFS deduplication on this block source dataset.";
+      };
+    };
   };
 
   clientModule = {
@@ -96,6 +127,11 @@ let
         default = [ ];
         example = [ "secret" ];
         description = "Source names permitted to send raw encrypted ZFS streams (`zfs send -w`).";
+      };
+      blockSources = mkOption {
+        type = types.attrsOf (types.submodule blockSourceModule);
+        default = { };
+        description = "Per-block-source ZFS dataset overrides (recordsize, dedup).";
       };
     };
   };
@@ -248,17 +284,61 @@ in
       };
     };
 
+    systemd.sockets.strata-mountd = {
+      description = "Strata ZFS mount helper socket";
+      wantedBy = [ "sockets.target" ];
+      socketConfig = {
+        ListenSequentialPacket = mountdSocket;
+        SocketUser = "root";
+        SocketGroup = "strata-zfs";
+        SocketMode = "0660";
+        DirectoryMode = "0755";
+      };
+    };
+
+    # Omit mount-namespace directives (ProtectSystem, ProtectHome, PrivateMounts, PrivateTmp)
+    # because systemd downgrades propagation to MS_SLAVE in any mount namespace, which would
+    # hide `zfs mount` results from the host namespace and break host tools / forget unmounts.
+    systemd.services.strata-mountd = {
+      description = "Strata ZFS mount helper for block datasets and RO snapshot clones";
+      requires = [ "strata-mountd.socket" ];
+      after = [
+        "strata-mountd.socket"
+        "zfs-import.target"
+      ];
+      path = [ zfsPkg ];
+      serviceConfig = {
+        ExecStart = utils.escapeSystemdExecArgs [
+          "${cfg.package}/bin/strata-mountd"
+          "--pool"
+          cfg.pool
+          "--zfs-user"
+          "strata-zfs"
+        ];
+        PrivateNetwork = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
+        RestrictNamespaces = true;
+        RuntimeDirectory = "strata-mountd";
+        RuntimeDirectoryMode = "0700";
+        Restart = "on-failure";
+      };
+    };
+
     systemd.services.strata-zfsd = {
       description = "Strata ZFS helper and Ed25519 key custodian";
       requires = [
         "strata-init.service"
         "strata-zfsd.socket"
         "strata-admin.socket"
+        "strata-mountd.socket"
       ];
       after = [
         "strata-init.service"
         "strata-zfsd.socket"
         "strata-admin.socket"
+        "strata-mountd.socket"
       ];
       restartTriggers = [ serverJson ];
       path = [ zfsPkg ];
@@ -270,7 +350,6 @@ in
         DevicePolicy = "closed";
         RestrictAddressFamilies = [ "AF_UNIX" ];
         ReadWritePaths = [
-          "-/var/lib/strata/blk"
           "-/var/lib/strata/server"
         ];
         Restart = "on-failure";

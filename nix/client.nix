@@ -15,6 +15,11 @@ let
   cfg = config.services.strata.client;
   zfsPkg = config.boot.zfs.package;
   netSocket = "/run/strata/client-net.sock";
+  openHelperSocket = "/run/strata/open.sock";
+  stateDir = "/var/lib/strata-client";
+  datasetSources = lib.filter (s: s.dataset != null) (lib.attrValues cfg.sources);
+  hasDatasetSources = datasetSources != [ ];
+  hasBlockSources = lib.any (s: s.file != null || s.device != null) (lib.attrValues cfg.sources);
   # zfs-allow(8) requires `mount` alongside `snapshot` and `destroy`; the strata user still
   # can't mount anything, because Linux doesn't let non-root users mount.
   delegation = "snapshot,send,bookmark,hold,release,destroy,mount";
@@ -29,12 +34,15 @@ let
           keyFile
           compression
           ;
-        inherit netSocket;
+        inherit netSocket stateDir;
+        openHelperSocket = if hasBlockSources then openHelperSocket else null;
         sources = lib.mapAttrs (
           _: s:
           lib.filterAttrs (_: v: v != null) {
             inherit (s)
               dataset
+              file
+              device
               interval
               randomizedDelaySec
               staleAfter
@@ -66,9 +74,22 @@ let
   sourceModule = {
     options = {
       dataset = mkOption {
-        type = types.str;
+        type = types.nullOr types.str;
+        default = null;
         example = "rpool/home";
         description = "ZFS filesystem or volume to back up.";
+      };
+      file = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/vms/win11.img";
+        description = "Absolute path to a regular file to back up as a block source.";
+      };
+      device = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/dev/disk/by-partlabel/ESP";
+        description = "Absolute path to a raw block device to back up as a block source.";
       };
       interval = mkOption {
         type = types.str;
@@ -153,16 +174,50 @@ in
 
   config = mkIf cfg.enable {
     assertions = lib.concatLists (
-      lib.mapAttrsToList (n: s: [
-        {
-          assertion = s.createSnapshots || (s.snapshotPattern != null && s.snapshotPattern != "");
-          message = "services.strata.client.sources.${n}: createSnapshots = false needs a non-empty snapshotPattern.";
-        }
-        {
-          assertion = !s.createSnapshots || s.snapshotPattern == null;
-          message = "services.strata.client.sources.${n}: snapshotPattern cannot be set when createSnapshots = true.";
-        }
-      ]) cfg.sources
+      lib.mapAttrsToList (
+        n: s:
+        let
+          targetCount =
+            (if s.dataset != null then 1 else 0)
+            + (if s.file != null then 1 else 0)
+            + (if s.device != null then 1 else 0);
+          isBlock = s.file != null || s.device != null;
+        in
+        [
+          {
+            assertion = targetCount == 1;
+            message = "services.strata.client.sources.${n}: must set exactly one of dataset, file, or device.";
+          }
+          {
+            assertion = s.file == null || lib.hasPrefix "/" s.file;
+            message = "services.strata.client.sources.${n}: file must be an absolute path.";
+          }
+          {
+            assertion = s.device == null || lib.hasPrefix "/" s.device;
+            message = "services.strata.client.sources.${n}: device must be an absolute path.";
+          }
+          {
+            assertion = isBlock || s.createSnapshots || (s.snapshotPattern != null && s.snapshotPattern != "");
+            message = "services.strata.client.sources.${n}: createSnapshots = false needs a non-empty snapshotPattern.";
+          }
+          {
+            assertion = isBlock || !s.createSnapshots || s.snapshotPattern == null;
+            message = "services.strata.client.sources.${n}: snapshotPattern cannot be set when createSnapshots = true.";
+          }
+          {
+            assertion = !isBlock || !s.raw;
+            message = "services.strata.client.sources.${n}: raw = true is only valid for dataset sources.";
+          }
+          {
+            assertion = !isBlock || s.createSnapshots;
+            message = "services.strata.client.sources.${n}: createSnapshots = false is only valid for dataset sources.";
+          }
+          {
+            assertion = !isBlock || s.snapshotPattern == null;
+            message = "services.strata.client.sources.${n}: snapshotPattern is only valid for dataset sources.";
+          }
+        ]
+      ) cfg.sources
     );
 
     environment.etc."strata/client.json".source = clientJson;
@@ -174,7 +229,7 @@ in
     };
     users.groups.strata = { };
 
-    systemd.services.strata-client-init = {
+    systemd.services.strata-client-init = mkIf hasDatasetSources {
       description = "Strata client delegation";
       wantedBy = [ "multi-user.target" ];
       requires = [ "zfs-import.target" ];
@@ -187,7 +242,42 @@ in
       };
       script = lib.concatMapStringsSep "\n" (
         s: "zfs allow -u strata ${delegation} ${lib.escapeShellArg s.dataset}"
-      ) (lib.attrValues cfg.sources);
+      ) datasetSources;
+    };
+
+    systemd.sockets.strata-open = mkIf hasBlockSources {
+      description = "Strata client root opener helper socket";
+      wantedBy = [ "sockets.target" ];
+      socketConfig = {
+        ListenSequentialPacket = openHelperSocket;
+        SocketUser = "root";
+        SocketGroup = "strata";
+        SocketMode = "0660";
+        DirectoryMode = "0755";
+      };
+    };
+
+    # Runs in the host mount namespace so temporary ZFS/LVM/btrfs snapshot mounts and FIFREEZE
+    # operate on host filesystems without systemd MS_SLAVE mount-namespace isolation.
+    systemd.services.strata-open = mkIf hasBlockSources {
+      description = "Strata client root opener helper for file and block-device sources";
+      requires = [ "strata-open.socket" ];
+      after = [ "strata-open.socket" ];
+      path = [
+        zfsPkg
+        pkgs.util-linux
+        pkgs.lvm2
+        pkgs.btrfs-progs
+      ];
+      serviceConfig = {
+        ExecStart = "${cfg.package}/bin/strata-open --config /etc/strata/client.json --client-user strata";
+        PrivateNetwork = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
+        RestrictNamespaces = true;
+        Restart = "on-failure";
+      };
     };
 
     systemd.sockets.strata-client-net = {
@@ -219,26 +309,25 @@ in
 
     systemd.services."strata-backup@" = {
       description = "Strata backup of %i";
-      requires = [ "strata-client-init.service" ];
-      after = [
-        "strata-client-init.service"
-        "network-online.target"
-      ];
-      wants = [ "network-online.target" ];
-      path = [
-        zfsPkg
-        config.systemd.package
-      ];
+      requires = lib.optionals hasDatasetSources [ "strata-client-init.service" ];
+      after =
+        [ "network-online.target" ]
+        ++ lib.optionals hasDatasetSources [ "strata-client-init.service" ]
+        ++ lib.optionals hasBlockSources [ "strata-open.socket" ];
+      wants = [ "network-online.target" ] ++ lib.optionals hasBlockSources [ "strata-open.socket" ];
+      path = [ config.systemd.package ] ++ lib.optional hasDatasetSources zfsPkg;
       serviceConfig = hardening // {
         Type = "oneshot";
         ExecStart = "${cfg.package}/bin/strata --config /etc/strata/client.json backup %i";
         User = "strata";
         Group = "strata";
+        StateDirectory = "strata-client";
+        StateDirectoryMode = "0700";
         LoadCredential = [ "key:${cfg.keyFile}" ];
         Nice = cfg.nice;
         IOSchedulingClass = "best-effort";
         IOSchedulingPriority = cfg.ioSchedulingPriority;
-        DeviceAllow = [ "/dev/zfs rw" ];
+        DeviceAllow = lib.optional hasDatasetSources "/dev/zfs rw";
         DevicePolicy = "closed";
         RestrictAddressFamilies = [ "AF_UNIX" ];
         IPAddressDeny = "any";

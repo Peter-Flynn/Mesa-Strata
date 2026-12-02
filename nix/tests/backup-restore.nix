@@ -1,7 +1,8 @@
-# Real ZFS end to end: Option C TLS 1.3 Server-RPK + Ed25519 auth, dataset and zvol backups,
-# incrementals, holds, retention, server isolation properties, raw encrypted full/incremental/
-# resumed sends, strata-zvalidate stream rejection, listing, restore, incremental clone replace
-# with promote + delegation preservation, independent-sibling rebase, non-root stale check,
+# Real ZFS end to end: Option C TLS 1.3 Server-RPK + Ed25519 auth, dataset/zvol/file/device
+# backups, strata-mountd dir_fd + strata-open tiered capture, incrementals, holds, retention,
+# server isolation properties, raw encrypted full/incremental/resumed sends, strata-zvalidate
+# stream rejection, listing, full + delta restore, incremental clone replace with promote +
+# delegation preservation, independent-sibling dataset & block rebase, non-root stale check,
 # key rotation, wrong key / wrong server pin rejection without lockout, and Role::RestoreOnly.
 self:
 { lib, ... }:
@@ -10,7 +11,7 @@ let
   serverPriv = "ed25519-priv:38722772d13334c0161c211d1716b07f8629c1c24d10b5e02b2668a75fb54b63";
   serverPub = "ed25519:eaf45236c9cda0a5f189980351a8a5d4055dd36e02e88f9084f5a33724fe157a";
   clientPriv1 = "ed25519-priv:0a5a13da17f6a431a26f334606ad9da8f8feed62eac9d28dde2dace0865c2a13";
-  clientPub1 = "ed25519:f6962a47ca48fa841d1bdcda057c7d2fb26e18c08e4a9662ea4bd2c60e85e5d";
+  clientPub1 = "ed25519:f6962a47ca48fa841d1bdcda057c7d2fb26e18c08e4a9662ea4bd2c60e85e5d6";
   clientPriv2 = "ed25519-priv:771df8ff4292bb4c0f1c84f413ef55079f58ec5f942faf4bad4a1802d852ebdb";
   clientPub2 = "ed25519:71d7c9a32ef63a3c218ffe2dbcbb28dc3127a138a12877b77bf083d52a32a795";
   recoveryPriv = "ed25519-priv:02ef534835e7d6bcfc8c5e954bda61bd9785d18f34e2ac7adc47f45ceffbee48";
@@ -60,18 +61,24 @@ in
             ];
             recoveryPublicKeys = [ recoveryPub ];
             allowRaw = [ "secret" ];
+            blockSources.rawdev.recordsize = 131072;
           };
         };
       };
 
     client =
-      { ... }:
+      { pkgs, ... }:
       {
         imports = [
           self.nixosModules.client
           zfsNode
         ];
         networking.hostId = "5e1f0002";
+        boot.kernelModules = [ "loop" ];
+        environment.systemPackages = [
+          pkgs.dosfstools
+          pkgs.e2fsprogs
+        ];
         environment.etc."strata-client1.key" = {
           text = "${clientPriv1}\n";
           mode = "0400";
@@ -109,6 +116,16 @@ in
               createSnapshots = false;
               snapshotPattern = "autosnap_*_hourly";
             };
+            vmimg = {
+              file = "/rpool/files/vm.img";
+              interval = "hourly";
+            };
+            rawdev = {
+              device = "/dev/loop0";
+            };
+            espdev = {
+              device = "/dev/loop1";
+            };
           };
         };
       };
@@ -133,21 +150,41 @@ in
     server.succeed("systemctl restart strata-init")
 
     with subtest("tree and isolation properties"):
-        server.succeed("zfs list tank/strata/_server tank/strata/client/ds")
+        server.succeed("zfs list tank/strata/_server tank/strata/_clones tank/strata/client/ds tank/strata/client/blk")
         assert server.succeed("zfs get -H -o value volmode tank/strata").strip() == "none"
         assert server.succeed("zfs get -H -o value canmount tank/strata").strip() == "off"
         assert server.succeed("zfs get -H -o value checksum tank/strata").strip() == "blake3"
         assert server.succeed("zfs get -H -o value logbias tank/strata/client/ds").strip() == "latency"
+        assert server.succeed("zfs get -H -o value logbias tank/strata/client/blk").strip() == "throughput"
         assert server.succeed("cat /var/lib/strata/server/server.pub").strip() == "${serverPub}"
         assert server.succeed("strata-server pubkey --server").strip() == "${serverPub}"
         perms = server.succeed("zfs allow tank/strata")
-        for p in ["create", "destroy", "mount", "receive", "send", "snapshot", "hold", "release", "userprop", "readonly"]:
+        for p in [
+            "create",
+            "destroy",
+            "mount",
+            "receive",
+            "send",
+            "snapshot",
+            "rollback",
+            "clone",
+            "hold",
+            "release",
+            "userprop",
+            "readonly",
+            "recordsize",
+            "compression",
+            "checksum",
+            "dedup",
+            "direct",
+        ]:
             assert p in perms, f"{p} not delegated: {perms}"
 
     client.succeed(
         "zpool create rpool /dev/vdb",
         "zfs create rpool/home",
         "zfs create rpool/snaps",
+        "zfs create rpool/files",
         "zfs create -V 64M rpool/vol",
         "echo strata-test-passphrase | zfs create -o encryption=on -o keyformat=passphrase -o keylocation=prompt rpool/secret",
         "echo classified > /rpool/secret/f",
@@ -155,6 +192,24 @@ in
         "dd if=/dev/urandom of=/rpool/home/a bs=1M count=20",
         "echo hello > /rpool/home/b",
         "dd if=/dev/urandom of=/dev/zvol/rpool/vol bs=1M count=16 conv=fsync",
+        "dd if=/dev/urandom of=/rpool/files/vm.img bs=1M count=2 status=none",
+        "dd if=/dev/urandom of=/rpool/files/vm.img bs=1M seek=4 count=4 conv=notrunc status=none",
+        "chmod 0600 /rpool/files/vm.img",
+        "touch -d '10 seconds ago' /rpool/files/vm.img",
+        "truncate -s 32M /var/tmp/raw-ext4.img",
+        "losetup /dev/loop0 /var/tmp/raw-ext4.img",
+        "mkfs.ext4 -q -F /dev/loop0",
+        "mkdir -p /mnt/ext4-test /mnt/ext4-check",
+        "mount /dev/loop0 /mnt/ext4-test",
+        "echo hello-ext4 > /mnt/ext4-test/data.txt",
+        "dd if=/dev/urandom of=/mnt/ext4-test/blob bs=1M count=2 status=none",
+        "truncate -s 16M /var/tmp/raw-vfat.img",
+        "losetup /dev/loop1 /var/tmp/raw-vfat.img",
+        "mkfs.vfat /dev/loop1",
+        "mkdir -p /mnt/esp-test /mnt/esp-check",
+        "mount /dev/loop1 /mnt/esp-test",
+        "dd if=/dev/urandom of=/mnt/esp-test/boot.efi bs=1M count=1 status=none",
+        "sync",
         "systemctl restart strata-client-init",
     )
 
@@ -314,13 +369,129 @@ in
             "systemctl start strata-backup@snaps.service",
         )
 
+    with subtest("block file source: mountd dir_fd, ZFS properties, stat skip, incremental resync, full and delta restore"):
+        client.succeed("systemctl start strata-backup@vmimg.service")
+        vsnaps = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/blk/vmimg").split()
+        assert len(vsnaps) == 1 and vsnaps[0].endswith("-g1"), vsnaps
+        assert server.succeed("zfs get -Hp -o value recordsize tank/strata/client/blk/vmimg").strip() == "65536"
+        assert server.succeed("zfs get -H -o value direct tank/strata/client/blk/vmimg").strip() == "disabled"
+        assert server.succeed("zfs get -H -o value compression tank/strata/client/blk/vmimg").strip() == "zstd-3"
+        assert server.succeed("zfs get -H -o value checksum tank/strata/client/blk/vmimg").strip() == "blake3"
+        assert server.succeed("zfs get -H -o value dedup tank/strata/client/blk/vmimg").strip() == "off"
+        assert server.succeed("zfs get -H -o value logbias tank/strata/client/blk/vmimg").strip() == "throughput"
+        assert server.succeed("zfs get -H -o value strata:in_progress tank/strata/client/blk/vmimg").strip() == "-"
+        assert server.succeed(f"zfs get -H -o value strata:interval {vsnaps[0]}").strip() == "3900"
+        for fname in ("data", "hashes", "hashes.l1"):
+            st = server.succeed(f"stat -c '%U:%G %a' /var/lib/strata/blk/client/vmimg/{fname}").strip()
+            assert st == "strata-zfs:strata-zfs 400", f"{fname}: {st}"
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+        assert client.succeed("zfs list -H -t snapshot -o name rpool/files").strip() == ""
+        assert "ZFS snapshot capture of" not in client.succeed("journalctl -u strata-open.service --no-pager")
+        # Unchanged file (mtime > 1 tick in the past) skips without creating a new snapshot.
+        client.succeed("systemctl start strata-backup@vmimg.service")
+        client.succeed("journalctl -u strata-backup@vmimg.service --no-pager | grep -q 'unchanged since gen 1; skipping backup'")
+        assert len(server.succeed("zfs list -H -t snapshot -o name tank/strata/client/blk/vmimg").split()) == 1
+        # Modify block 1, punch a 1 MiB hole at 4 MiB, and grow to an unaligned 9 MiB + 12345 byte size.
+        client.succeed(
+            "dd if=/dev/urandom of=/rpool/files/vm.img bs=64K seek=1 count=1 conv=notrunc status=none",
+            "fallocate -p -o 4194304 -l 1048576 /rpool/files/vm.img",
+            "dd if=/dev/urandom of=/rpool/files/vm.img bs=1M seek=8 count=1 conv=notrunc status=none",
+            "dd if=/dev/urandom of=/rpool/files/vm.img bs=12345 count=1 seek=9437184 oflag=seek_bytes conv=notrunc status=none",
+        )
+        client.succeed("systemctl start strata-backup@vmimg.service")
+        vsnaps = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/blk/vmimg").split()
+        assert len(vsnaps) == 2 and vsnaps[-1].endswith("-g2"), vsnaps
+        b_log = client.succeed("journalctl -u strata-backup@vmimg.service --no-pager")
+        assert "18 blocks sent, 16 discarded, 111 unchanged" in b_log, b_log
+        for fname in ("data", "hashes", "hashes.l1"):
+            assert server.succeed(f"stat -c %a /var/lib/strata/blk/client/vmimg/{fname}").strip() == "400"
+        # Full restore and Role::RestoreOnly --delta restore (repairing 2 corrupted blocks).
+        client.succeed("strata restore vmimg latest --to /tmp/vmimg-full.img")
+        client.succeed("cmp /rpool/files/vm.img /tmp/vmimg-full.img")
+        client.succeed(
+            "dd if=/dev/urandom of=/tmp/vmimg-full.img bs=64K count=1 conv=notrunc status=none",
+            "dd if=/dev/urandom of=/tmp/vmimg-full.img bs=64K seek=16 count=1 conv=notrunc status=none",
+        )
+        btok = server.succeed("strata-server restore-token client --ttl 10m").strip()
+        delta_out = client.succeed(f"strata --restore-token '{btok}' restore vmimg latest --to /tmp/vmimg-full.img --delta 2>&1")
+        assert "2 written, 0 discarded, 143 unchanged" in delta_out, delta_out
+        client.succeed("cmp /rpool/files/vm.img /tmp/vmimg-full.img")
+        rep_err = client.fail(f"strata --restore-token '{btok}' restore vmimg latest --replace --yes 2>&1")
+        assert "ReadWrite" in rep_err or "Forbidden" in rep_err, rep_err
+        server.succeed("strata-server restore-token revoke client")
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+        client.succeed("rm -f /tmp/vmimg-full.img")
+
+    with subtest("raw block devices via strata-open: ext4 FIFREEZE, vfat syncfs live read, and blockSources override"):
+        client.succeed("systemctl start strata-backup@rawdev.service")
+        open_log = client.succeed("journalctl -u strata-open.service --no-pager")
+        assert "crash-consistent only" not in open_log, open_log
+        assert server.succeed("zfs get -Hp -o value recordsize tank/strata/client/blk/rawdev").strip() == "131072"
+        assert server.succeed("zfs get -H -o value direct tank/strata/client/blk/rawdev").strip() == "disabled"
+        client.succeed("strata restore rawdev latest --to /tmp/rawdev-restored.img")
+        client.succeed(
+            "mount -o loop,ro,noload /tmp/rawdev-restored.img /mnt/ext4-check",
+            "cmp /mnt/ext4-test/blob /mnt/ext4-check/blob",
+            "cmp /mnt/ext4-test/data.txt /mnt/ext4-check/data.txt",
+            "umount /mnt/ext4-check",
+        )
+        rc, fsck_out = client.execute("e2fsck -p /tmp/rawdev-restored.img 2>&1")
+        assert rc in (0, 1), f"e2fsck -p rc={rc}: {fsck_out}"
+        client.succeed("e2fsck -fn /tmp/rawdev-restored.img")
+        # Confirm ext4 mountpoint was thawed immediately after FIFREEZE copy.
+        client.succeed("echo thawed > /mnt/ext4-test/thaw.txt")
+        # vfat ESP exercises Tier 4 syncfs + live raw read.
+        client.succeed("systemctl start strata-backup@espdev.service")
+        open_log = client.succeed("journalctl -u strata-open.service --no-pager")
+        assert "/dev/loop1" in open_log and "crash-consistent only" in open_log, open_log
+        client.succeed(
+            "strata restore espdev latest --to /tmp/espdev-restored.img",
+            "mount -o loop,ro /tmp/espdev-restored.img /mnt/esp-check",
+            "cmp /mnt/esp-test/boot.efi /mnt/esp-check/boot.efi",
+            "umount /mnt/esp-check",
+            "rm -f /tmp/rawdev-restored.img /tmp/espdev-restored.img",
+        )
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+
+    with subtest("block --replace and independent-sibling block rebase"):
+        vnames = client.succeed("strata snapshots vmimg | awk 'NR > 1 {print $1}'").split()
+        g1 = vnames[0]
+        client.succeed(f"strata restore vmimg {g1} --to /tmp/vmimg-g1.img")
+        client.succeed(f"strata restore vmimg {g1} --replace --yes")
+        client.succeed("cmp /rpool/files/vm.img /tmp/vmimg-g1.img")
+        assert server.succeed("zfs get -H -o value strata:rebase:vmimg tank/strata/client/blk").strip() != "-"
+        client.succeed(
+            "dd if=/dev/urandom of=/rpool/files/vm.img bs=64K count=1 conv=notrunc status=none",
+            "systemctl start strata-backup@vmimg.service",
+        )
+        vhead = client.succeed("strata snapshots vmimg | awk 'END {print $1}'").strip()
+        vsib = "tank/strata/client/blk/vmimg.g" + vhead.rsplit("-g", 1)[1]
+        assert vsib.endswith(".g3"), vsib
+        assert server.succeed(f"zfs get -H -o value origin {vsib}").strip() == "-"
+        assert server.succeed("zfs get -H -o value origin tank/strata/client/blk/vmimg").strip() == "-"
+        assert server.succeed("zfs get -H -o value strata:rebase:vmimg tank/strata/client/blk").strip() == "-"
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+        client.succeed("strata restore vmimg latest --to /tmp/vmimg-g3.img", "cmp /rpool/files/vm.img /tmp/vmimg-g3.img")
+        for _ in range(3):
+            client.succeed(
+                "dd if=/dev/urandom of=/rpool/files/vm.img bs=64K count=1 conv=notrunc status=none",
+                "systemctl start strata-backup@vmimg.service",
+            )
+        server.fail("zfs list tank/strata/client/blk/vmimg")
+        out = client.succeed("strata sources")
+        assert out.count("vmimg") == 1, out
+        client.succeed("rm -f /tmp/vmimg-g1.img /tmp/vmimg-g3.img")
+
     with subtest("server status and hardened non-root stale check"):
         out = server.succeed("strata-server status")
-        assert "home" in out and "ok" in out, out
+        for src in ("home", "vmimg", "rawdev", "espdev"):
+            assert src in out, out
+        assert "ok" in out, out
         server.succeed("systemctl start strata-stale.service")
         assert server.succeed("systemctl show -p User --value strata-stale.service").strip() == "strata-zfs"
         prom = server.succeed("cat /var/lib/strata-metrics/strata.prom")
         assert 'strata_source_stale{client="client",source="home"} 0' in prom, prom
+        assert 'strata_source_stale{client="client",source="vmimg"} 0' in prom, prom
         assert server.succeed("stat -c %a /var/lib/strata-metrics/strata.prom").strip() == "644"
 
     with subtest("rebase onto an older snapshot, then the abandoned branch goes"):
@@ -344,7 +515,12 @@ in
     with subtest("privilege split"):
         assert server.succeed("systemctl show -p User --value strata-zfsd").strip() == "strata-zfs"
         assert server.succeed("systemctl show -p DynamicUser --value strata-netd.service").strip() == "yes"
+        rwp = server.succeed("systemctl show -p ReadWritePaths --value strata-zfsd.service").strip()
+        assert "/var/lib/strata/blk" not in rwp and "/var/lib/strata/server" in rwp, rwp
+        assert server.succeed("systemctl show -p PrivateNetwork --value strata-mountd.service").strip() == "yes"
         assert client.succeed("systemctl show -p User --value strata-backup@home").strip() == "strata"
+        assert client.succeed("systemctl show -p StateDirectory --value strata-backup@vmimg").strip() == "strata-client"
+        assert client.succeed("systemctl show -p PrivateNetwork --value strata-open.service").strip() == "yes"
         assert client.succeed("systemctl show -p LoadCredential --value strata-client-net@0.service").strip() == ""
 
     with subtest("wrong key and wrong server pin fail without lockout, rotation works, RestoreOnly enforced"):
