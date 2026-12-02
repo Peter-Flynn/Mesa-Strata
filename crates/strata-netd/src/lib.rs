@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use strata_blockio::hash::MAX_EXTENT_BYTES;
+use strata_blockio::hash::{MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES};
 use strata_blockio::pipe::{MAX_EXTENT_HASHES, ReadOp, WriteOp};
 use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::fault;
@@ -228,6 +228,16 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: "invalid source name".into() })?;
                     continue;
                 }
+                if kind == SourceKind::Block
+                    && let Some(geom) = geometry
+                    && geom.size_bytes > MAX_BLOCK_SIZE_BYTES
+                {
+                    s.writer.send_now(&Msg::Error {
+                        code: ErrorCode::BadRequest,
+                        message: format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geom.size_bytes),
+                    })?;
+                    continue;
+                }
                 log::info!("{client}: backup of {source} ({kind:?}) requested");
                 let is_block = kind == SourceKind::Block;
                 let r = z.call(&ZReq::BeginBackup { source, kind, raw, geometry, base_gen })?;
@@ -308,9 +318,19 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 }
             }
             Msg::Discard { offset, len } => {
-                let Some(Backup::Block { pipe }) = backup.as_mut() else {
+                if !matches!(backup, Some(Backup::Block { .. })) {
                     bail!("Discard outside a block backup");
-                };
+                }
+                if len > MAX_DISCARD_BYTES {
+                    drop(backup.take());
+                    let _ = z.call(&ZReq::Abort)?;
+                    s.writer.send_now(&Msg::Error {
+                        code: ErrorCode::BadRequest,
+                        message: format!("discard length {len} exceeds {MAX_DISCARD_BYTES}"),
+                    })?;
+                    return Ok(());
+                }
+                let Some(Backup::Block { pipe }) = backup.as_mut() else { unreachable!() };
                 let p = match ensure_block_pipe(z, pipe)? {
                     Ok(p) => p,
                     Err(m) => {

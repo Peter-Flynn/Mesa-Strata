@@ -438,9 +438,24 @@ in
         rc, fsck_out = client.execute("e2fsck -p /tmp/rawdev-restored.img 2>&1")
         assert rc in (0, 1), f"e2fsck -p rc={rc}: {fsck_out}"
         client.succeed("e2fsck -fn /tmp/rawdev-restored.img")
-        # Confirm ext4 mountpoint was thawed immediately after FIFREEZE copy.
-        client.succeed("echo thawed > /mnt/ext4-test/thaw.txt")
-        # vfat ESP exercises Tier 4 syncfs + live raw read.
+        # Confirm ext4 mountpoint thawed and backup #2 captures post-mutation writes without stale bdev cache.
+        client.succeed(
+            "echo thawed > /mnt/ext4-test/thaw.txt",
+            "echo updated-ext4-v2 > /mnt/ext4-test/data.txt",
+            "dd if=/dev/urandom of=/mnt/ext4-test/blob2 bs=1M count=1 status=none",
+            "systemctl start strata-backup@rawdev.service",
+            "strata restore rawdev latest --to /tmp/rawdev-restored-v2.img",
+            "mount -o loop,ro,noload /tmp/rawdev-restored-v2.img /mnt/ext4-check",
+            "cmp /mnt/ext4-test/thaw.txt /mnt/ext4-check/thaw.txt",
+            "cmp /mnt/ext4-test/data.txt /mnt/ext4-check/data.txt",
+            "cmp /mnt/ext4-test/blob /mnt/ext4-check/blob",
+            "cmp /mnt/ext4-test/blob2 /mnt/ext4-check/blob2",
+            "umount /mnt/ext4-check",
+        )
+        rc, fsck_out = client.execute("e2fsck -p /tmp/rawdev-restored-v2.img 2>&1")
+        assert rc in (0, 1), f"e2fsck -p v2 rc={rc}: {fsck_out}"
+        client.succeed("e2fsck -fn /tmp/rawdev-restored-v2.img")
+        # vfat ESP exercises Tier 4 syncfs + BLKFLSBUF + live raw read across backup #1 and post-mutation backup #2.
         client.succeed("systemctl start strata-backup@espdev.service")
         open_log = client.succeed("journalctl -u strata-open.service --no-pager")
         assert "/dev/loop1" in open_log and "crash-consistent only" in open_log, open_log
@@ -449,7 +464,15 @@ in
             "mount -o loop,ro /tmp/espdev-restored.img /mnt/esp-check",
             "cmp /mnt/esp-test/boot.efi /mnt/esp-check/boot.efi",
             "umount /mnt/esp-check",
-            "rm -f /tmp/rawdev-restored.img /tmp/espdev-restored.img",
+            "dd if=/dev/urandom of=/mnt/esp-test/boot.efi bs=1M count=1 status=none",
+            "echo esp-v2 > /mnt/esp-test/v2.txt",
+            "systemctl start strata-backup@espdev.service",
+            "strata restore espdev latest --to /tmp/espdev-restored-v2.img",
+            "mount -o loop,ro /tmp/espdev-restored-v2.img /mnt/esp-check",
+            "cmp /mnt/esp-test/boot.efi /mnt/esp-check/boot.efi",
+            "cmp /mnt/esp-test/v2.txt /mnt/esp-check/v2.txt",
+            "umount /mnt/esp-check",
+            "rm -f /tmp/rawdev-restored.img /tmp/rawdev-restored-v2.img /tmp/espdev-restored.img /tmp/espdev-restored-v2.img",
         )
         assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
 
@@ -518,9 +541,13 @@ in
         rwp = server.succeed("systemctl show -p ReadWritePaths --value strata-zfsd.service").strip()
         assert "/var/lib/strata/blk" not in rwp and "/var/lib/strata/server" in rwp, rwp
         assert server.succeed("systemctl show -p PrivateNetwork --value strata-mountd.service").strip() == "yes"
+        assert server.succeed("systemctl show -p RuntimeDirectoryPreserve --value strata-mountd.service").strip() == "yes"
         assert client.succeed("systemctl show -p User --value strata-backup@home").strip() == "strata"
         assert client.succeed("systemctl show -p StateDirectory --value strata-backup@vmimg").strip() == "strata-client"
         assert client.succeed("systemctl show -p PrivateNetwork --value strata-open.service").strip() == "yes"
+        assert client.succeed("systemctl show -p RuntimeDirectory --value strata-open.service").strip() == "strata-open"
+        assert client.succeed("systemctl show -p RuntimeDirectoryPreserve --value strata-open.service").strip() == "yes"
+        assert client.succeed("stat -c '%U:%G %a' /run/strata-open").strip() == "root:root 700"
         assert client.succeed("systemctl show -p LoadCredential --value strata-client-net@0.service").strip() == ""
 
     with subtest("wrong key and wrong server pin fail without lockout, rotation works, RestoreOnly enforced"):

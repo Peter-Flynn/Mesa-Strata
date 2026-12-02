@@ -458,33 +458,53 @@ pub fn open_block_write(
 
     if let Some(ip_ds) = in_progress_ds {
         let dir_fd = mount.mount_open(zfs, &ip_ds, false)?;
-        let mut store = BlockStore::open_at(dir_fd.as_fd(), false, Some((geom.size_bytes, geom.block_size)))?;
-        if store.block_size() != geom.block_size {
-            return Err(BlockOpenError::Conflict(format!(
-                "source {source} uses block_size {}, got {}",
-                store.block_size(),
-                geom.block_size
-            )));
+        let opened_ip = match BlockStore::open_at(dir_fd.as_fd(), false, Some((geom.size_bytes, geom.block_size))) {
+            Ok(mut store) => {
+                if store.block_size() != geom.block_size {
+                    return Err(BlockOpenError::Conflict(format!(
+                        "source {source} uses block_size {}, got {}",
+                        store.block_size(),
+                        geom.block_size
+                    )));
+                }
+                // Unconditionally rebuild L1 from L0 after a crash so stale L1 entries can never hide
+                // blocks written between fdatasync(hashes) and fdatasync(hashes.l1).
+                match store.rebuild_l1_from_l0() {
+                    Ok(()) => Ok(store),
+                    Err(e @ (strata_blockio::Error::Corrupt(_) | strata_blockio::Error::InvalidHeader(_))) => Err(e),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(e @ (strata_blockio::Error::Corrupt(_) | strata_blockio::Error::InvalidHeader(_))) => Err(e),
+            Err(e) => return Err(e.into()),
+        };
+        match opened_ip {
+            Ok(mut store) => {
+                if store.logical_size() != geom.size_bytes {
+                    store.resize(geom.size_bytes)?;
+                }
+                let rebase_pending = rebase_target.is_some();
+                let rebase_head = rebase_target.as_deref().and_then(|orig| {
+                    set.snaps.iter().find(|(m, s)| full(m, &s.name) == orig).map(|(_, s)| (s.name.clone(), s.guid))
+                });
+                return Ok(OpenedBlockWrite {
+                    target_ds: ip_ds,
+                    generation: server_gen,
+                    head: if rebase_pending { rebase_head } else { head_ref },
+                    in_progress: true,
+                    rebase_pending,
+                    dir_fd,
+                    store,
+                });
+            }
+            Err(e) => {
+                // Crash mid-init_new or mid-resize left incomplete manifest files; drop dir_fd
+                // before rolling back to head (or destroying a 0-snapshot member) and reopening.
+                log::warn!("{ip_ds}: corrupt in-progress block store ({e}); recovering via rollback");
+                drop(dir_fd);
+                rollback_block_member(zfs, mount, &ip_ds, true)?;
+            }
         }
-        // Unconditionally rebuild L1 from L0 after a crash so stale L1 entries can never hide
-        // blocks written between fdatasync(hashes) and fdatasync(hashes.l1).
-        store.rebuild_l1_from_l0()?;
-        if store.logical_size() != geom.size_bytes {
-            store.resize(geom.size_bytes)?;
-        }
-        let rebase_pending = rebase_target.is_some();
-        let rebase_head = rebase_target.as_deref().and_then(|orig| {
-            set.snaps.iter().find(|(m, s)| full(m, &s.name) == orig).map(|(_, s)| (s.name.clone(), s.guid))
-        });
-        return Ok(OpenedBlockWrite {
-            target_ds: ip_ds,
-            generation: server_gen,
-            head: if rebase_pending { rebase_head } else { head_ref },
-            in_progress: true,
-            rebase_pending,
-            dir_fd,
-            store,
-        });
     }
 
     if let Some(origin_snap) = rebase_target {
@@ -735,5 +755,48 @@ mod tests {
         assert!(is_ancestor("p/ds/home.g5", 10, "p/ds/home.g5", 8));
         assert!(!is_ancestor("p/ds/home.g5", 10, "p/ds/home.g5", 10));
         assert!(!is_ancestor("p/ds/home.g5", 10, "p/ds/home", 5));
+    }
+
+    #[test]
+    fn open_block_write_recovers_corrupt_in_progress() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/nas", &[]).unwrap();
+        z.create("tank/strata/nas/blk", &[]).unwrap();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "clients": {"nas": {"publicKeys": [strata_proto::crypto::Ed25519Seed::generate().public_key().encode()]}}
+        }))
+        .unwrap();
+        let mount = MountClient::Direct;
+        let geom = BlockGeometry { size_bytes: 8192, block_size: 4096 };
+
+        // 0-snapshot crash mid-init_new leaving 0-byte `hashes` with strata:in_progress set.
+        z.create("tank/strata/nas/blk/vm1", &[]).unwrap();
+        z.set_props("tank/strata/nas/blk/vm1", &[(IN_PROGRESS_PROP, "1")]).unwrap();
+        let ds_dir = z.dataset_dir("tank/strata/nas/blk/vm1").unwrap();
+        std::fs::write(ds_dir.join("hashes"), b"").unwrap();
+        let mut opened = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
+        assert!(!opened.in_progress);
+        let b0 = vec![0x42u8; 4096];
+        let h0 = strata_blockio::hash::canonical_hash(&b0);
+        opened.store.write_extent(0, &b0, &[h0]).unwrap();
+        opened.store.checkpoint().unwrap();
+        drop(opened);
+        z.inherit("tank/strata/nas/blk/vm1", IN_PROGRESS_PROP).unwrap();
+        z.snapshot(&["tank/strata/nas/blk/vm1@strata-20260101T000000Z-g1".into()], &[]).unwrap();
+
+        // Crash on gen 2 leaving truncated `hashes` on a committed member rolls back to g1 cleanly.
+        z.set_props("tank/strata/nas/blk/vm1", &[(IN_PROGRESS_PROP, "2")]).unwrap();
+        let ds_dir = z.dataset_dir("tank/strata/nas/blk/vm1").unwrap();
+        std::fs::write(ds_dir.join("hashes"), b"bad").unwrap();
+        let mut reopened = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
+        assert!(!reopened.in_progress);
+        assert_eq!(reopened.generation, 1);
+        let mut out = Vec::new();
+        assert_eq!(reopened.store.read_block(0, &mut out).unwrap(), h0);
+        assert_eq!(out, b0);
     }
 }

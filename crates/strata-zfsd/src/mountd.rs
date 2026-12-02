@@ -94,8 +94,13 @@ impl Mountd {
     }
 
     pub fn serve(&self, listener: LocalListener) -> anyhow::Result<()> {
+        const RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         loop {
             let sock = listener.accept()?;
+            if let Err(e) = sock.set_recv_timeout(Some(RECV_TIMEOUT)) {
+                log::warn!("strata-mountd setting recv timeout failed: {e}");
+                continue;
+            }
             let peer_uid = match sock.peer_uid() {
                 Ok(uid) => uid,
                 Err(e) => {
@@ -143,12 +148,12 @@ impl Mountd {
     }
 
     fn run_zfs(&self, args: &[&str]) -> Result<String, String> {
-        let out = Command::new(&self.zfs)
-            .env("LC_ALL", "C")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("running zfs {}: {e}", args.join(" ")))?;
+        let mut cmd = Command::new(&self.zfs);
+        cmd.env_clear().env("LC_ALL", "C").current_dir("/").stdin(Stdio::null()).args(args);
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        let out = cmd.output().map_err(|e| format!("running zfs {}: {e}", args.join(" ")))?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }

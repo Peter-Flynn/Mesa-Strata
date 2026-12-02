@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags};
 use rustix::fs::OFlags;
 use rustix::pipe::PipeFlags;
-use strata_blockio::hash::{HASH_ZERO, MAX_EXTENT_BYTES, block_len, valid_block_size};
+use strata_blockio::hash::{
+    HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, block_len, valid_block_size,
+};
 use strata_blockio::pipe::{ReadOp, WriteOp};
 use strata_blockio::store::BlockStore;
 use strata_proto::crypto::{
@@ -584,16 +586,26 @@ impl ExtentBatcher {
         Ok(())
     }
 
-    fn push_discard(&mut self, offset: u64, len: u64) -> Result<(), BlockError> {
+    fn push_discard(&mut self, mut offset: u64, mut len: u64) -> Result<(), BlockError> {
         if len == 0 {
             return Ok(());
         }
         self.flush_extent()?;
-        match &mut self.pending_disc {
-            Some((start, cur_len)) if *start + *cur_len == offset => *cur_len += len,
-            _ => {
-                self.flush_discard()?;
-                self.pending_disc = Some((offset, len));
+        while len > 0 {
+            match &mut self.pending_disc {
+                Some((start, cur_len)) if *start + *cur_len == offset && *cur_len < MAX_DISCARD_BYTES => {
+                    let take = len.min(MAX_DISCARD_BYTES - *cur_len);
+                    *cur_len += take;
+                    offset += take;
+                    len -= take;
+                }
+                _ => {
+                    self.flush_discard()?;
+                    let take = len.min(MAX_DISCARD_BYTES);
+                    self.pending_disc = Some((offset, take));
+                    offset += take;
+                    len -= take;
+                }
             }
         }
         Ok(())
@@ -1333,6 +1345,12 @@ impl Conn {
             };
             if !valid_block_size(geom.block_size) {
                 return err(ErrorCode::BadRequest, format!("invalid block_size {}", geom.block_size));
+            }
+            if geom.size_bytes > MAX_BLOCK_SIZE_BYTES {
+                return err(
+                    ErrorCode::BadRequest,
+                    format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geom.size_bytes),
+                );
             }
             if matches!(loc, LocatedSource::Dataset(_)) {
                 return err(

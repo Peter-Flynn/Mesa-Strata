@@ -322,6 +322,7 @@ in
         RestrictNamespaces = true;
         RuntimeDirectory = "strata-mountd";
         RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = "yes";
         Restart = "on-failure";
       };
     };

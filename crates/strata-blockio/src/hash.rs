@@ -21,6 +21,10 @@ pub const MAX_BLOCK_SIZE: u32 = 131_072;
 pub const GROUP_BLOCKS: u32 = 16;
 // Kept <= 512 KiB so an Extent frame (payload + per-block hashes + framing) fits inside MAX_MSG (1 MiB).
 pub const MAX_EXTENT_BYTES: usize = 512 * 1024;
+// Caps per-message Discard span so a single frame cannot stall hole-punching or inflate dirty_l0.
+pub const MAX_DISCARD_BYTES: u64 = 64 * 1024 * 1024;
+// 64 PiB stays well below i64::MAX so off_t lengths and manifest sizes never overflow.
+pub const MAX_BLOCK_SIZE_BYTES: u64 = 1u64 << 56;
 pub const HEADER_LEN: usize = 64;
 pub const HASH_LEN: usize = 16;
 pub const MAGIC_L0: [u8; 8] = *b"STRATAH0";
@@ -133,6 +137,9 @@ impl ManifestHeader {
         }
         if self.group_blocks != GROUP_BLOCKS {
             return Err(Error::InvalidHeader("unsupported group_blocks"));
+        }
+        if self.logical_size > MAX_BLOCK_SIZE_BYTES {
+            return Err(Error::InvalidHeader("logical_size exceeds maximum"));
         }
         Ok(())
     }

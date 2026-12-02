@@ -276,6 +276,9 @@ in
         MemoryDenyWriteExecute = true;
         SystemCallArchitectures = "native";
         RestrictNamespaces = true;
+        RuntimeDirectory = "strata-open";
+        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = "yes";
         Restart = "on-failure";
       };
     };

@@ -181,7 +181,7 @@ impl ServerConfig {
     }
 
     pub fn resolved_mountd_socket(&self) -> PathBuf {
-        self.mountd_socket.clone().unwrap_or_else(|| PathBuf::from("/run/strata/strata-mountd.sock"))
+        self.mountd_socket.clone().unwrap_or_else(|| PathBuf::from("/run/strata/mountd.sock"))
     }
 
     pub fn read_server_key(&self) -> anyhow::Result<Ed25519Seed> {
@@ -225,6 +225,7 @@ mod tests {
         .unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.retention("nas"), Retention { keep: 30, dailies: 14 });
+        assert_eq!(cfg.resolved_mountd_socket(), Path::new("/run/strata/mountd.sock"));
 
         let no_keys: ServerConfig = serde_json::from_str(r#"{"pool":"tank","clients":{"nas":{}}}"#).unwrap();
         assert!(no_keys.validate().is_err());

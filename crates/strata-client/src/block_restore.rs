@@ -9,9 +9,10 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use rustix::fs::{FallocateFlags, FileType, Mode, OFlags};
@@ -30,6 +31,10 @@ use crate::ipc::{BlockRestoreMode, CReq, CResp};
 use crate::net::NetClient;
 use crate::open_helper::block_device_size;
 use crate::restore::list_snapshots;
+
+// Linux `<linux/fs.h>` `BLKZEROOUT` = `_IO(0x12, 127)` = `0x127f`, takes `[u64; 2]` (`[offset, len]`).
+const BLKZEROOUT_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 127);
+const MAX_RESTORE_BUSY_RETRIES: u32 = 20;
 
 pub struct BlockRestoreOpts {
     pub source: String,
@@ -95,22 +100,43 @@ fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn ioctl_blkzeroout(fd: BorrowedFd<'_>, offset: u64, len: u64) -> rustix::io::Result<()> {
+    let range: [u64; 2] = [offset, len];
+    // SAFETY: Linux `BLKZEROOUT` (`0x127f`) reads a `[u64; 2]` (`[offset, len]`) pair from the
+    // pointer argument on a writable block device fd without writing back to userspace memory.
+    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Setter::<BLKZEROOUT_OPCODE, [u64; 2]>::new(range)) }
+}
+
 fn punch_or_zero(file: &File, is_device: bool, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
-    if !is_device {
+    if is_device {
+        if offset.is_multiple_of(512) && len.is_multiple_of(512) {
+            match ioctl_blkzeroout(file.as_fd(), offset, len) {
+                Ok(()) => return Ok(()),
+                Err(
+                    rustix::io::Errno::OPNOTSUPP
+                    | rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::INVAL
+                    | rustix::io::Errno::NOTTY,
+                ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    } else {
         match rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len) {
             Ok(()) => return Ok(()),
             Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {}
             Err(e) => return Err(e.into()),
         }
     }
-    let zeros = vec![0u8; (len as usize).min(MAX_EXTENT_BYTES)];
+    let buf_len = usize::try_from(len.min(MAX_EXTENT_BYTES as u64)).unwrap_or(MAX_EXTENT_BYTES);
+    let zeros = vec![0u8; buf_len];
     let mut pos = offset;
     let mut rem = len;
     while rem > 0 {
-        let n = (rem as usize).min(zeros.len());
+        let n = usize::try_from(rem.min(zeros.len() as u64)).unwrap_or(zeros.len());
         pwrite_all(file, pos, &zeros[..n])?;
         pos += n as u64;
         rem -= n as u64;
@@ -236,15 +262,28 @@ fn start_restore_stream(
     mode: BlockRestoreMode,
 ) -> anyhow::Result<(u64, u32, OwnedFd)> {
     let req = CReq::StartBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
-    match net.call_with_fd(&req, None)? {
-        (CResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
-            ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
-            Ok((size_bytes, block_size, fd))
+    for attempt in 0..=MAX_RESTORE_BUSY_RETRIES {
+        match net.call_with_fd(&req, None)? {
+            (CResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
+                ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
+                return Ok((size_bytes, block_size, fd));
+            }
+            (CResp::BlockRestoreReady { .. }, None) => {
+                bail!("network half returned BlockRestoreReady without pipe fd")
+            }
+            (CResp::Busy { retry_after_ms }, _) if attempt < MAX_RESTORE_BUSY_RETRIES => {
+                let base_ms = (250u64 << attempt.min(5)).min(5_000).min(u64::from(retry_after_ms.max(50)));
+                let jitter = strata_proto::crypto::random32()[0] as f64 / 255.0 * 0.25;
+                let wait = Duration::from_secs_f64(base_ms as f64 / 1000.0 * (1.0 + jitter));
+                log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, attempt + 1);
+                std::thread::sleep(wait);
+            }
+            (CResp::Busy { .. }, _) => bail!("server stayed busy during restore"),
+            (CResp::Error { code, message }, _) => bail!("server: {code:?}: {message}"),
+            (other, _) => bail!("unexpected reply to StartBlockRestore: {other:?}"),
         }
-        (CResp::BlockRestoreReady { .. }, None) => bail!("network half returned BlockRestoreReady without pipe fd"),
-        (CResp::Error { code, message }, _) => bail!("server: {code:?}: {message}"),
-        (other, _) => bail!("unexpected reply to StartBlockRestore: {other:?}"),
     }
+    unreachable!()
 }
 
 fn finish_restore_stream(net: &NetClient, pipe: File, saw_done: bool) -> anyhow::Result<()> {
@@ -370,6 +409,59 @@ fn restore_full(
     Ok(stats)
 }
 
+fn fetch_delta_ranges(
+    net: &NetClient,
+    source: &str,
+    snapshot: &str,
+    writer: &TargetWriter<'_>,
+    diff_ranges: &mut Vec<(u64, u32)>,
+    expected_blocks: &mut BTreeMap<u64, [u8; 16]>,
+    stats: &mut BlockRestoreStats,
+) -> anyhow::Result<()> {
+    if diff_ranges.is_empty() {
+        ensure!(expected_blocks.is_empty(), "expected_blocks non-empty with no diff ranges");
+        return Ok(());
+    }
+    for chunk in diff_ranges.chunks(BLOCK_RANGES_MAX) {
+        let (got_sz, got_bs, pipe_r) =
+            start_restore_stream(net, source, snapshot, BlockRestoreMode::Ranges { ranges: chunk.to_vec() })?;
+        ensure!(
+            got_sz == writer.size_bytes && got_bs == writer.block_size,
+            "snapshot geometry changed mid-restore ({got_sz}/{got_bs} vs {}/{})",
+            writer.size_bytes,
+            writer.block_size
+        );
+        let mut pipe = File::from(pipe_r);
+        let mut saw_done = false;
+        loop {
+            match ReadOp::read_from(&mut pipe)? {
+                Some(ReadOp::Extent { offset, hashes, data }) => {
+                    let n = writer.write_extent(offset, &data, &hashes, Some(expected_blocks))?;
+                    stats.blocks_written += n;
+                    stats.extents_received += 1;
+                }
+                Some(ReadOp::Discard { offset, len }) => {
+                    let n = writer.apply_discard(offset, len, Some(expected_blocks))?;
+                    stats.blocks_discarded += n;
+                }
+                Some(ReadOp::Done) => {
+                    saw_done = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        finish_restore_stream(net, pipe, saw_done)?;
+    }
+    ensure!(
+        expected_blocks.is_empty(),
+        "server omitted {} requested block(s) during delta restore",
+        expected_blocks.len()
+    );
+    diff_ranges.clear();
+    Ok(())
+}
+
 fn restore_delta(
     net: &NetClient,
     source: &str,
@@ -408,6 +500,7 @@ fn restore_delta(
         rustix::fs::ftruncate(&file, size_bytes).map_err(io::Error::from)?;
     }
 
+    let writer = TargetWriter { file: &file, is_device, size_bytes, block_size };
     let mut stats = BlockRestoreStats { size_bytes, block_size, ..Default::default() };
     let bs = block_size as u64;
     let bs_u = block_size as usize;
@@ -421,7 +514,8 @@ fn restore_delta(
 
     if size_bytes > 0 {
         let win_groups = (DEFAULT_WINDOW_BYTES / group_bytes).max(1) as u64;
-        let win_bytes_max = (win_groups as usize * group_bytes).min(size_bytes as usize);
+        let win_bytes_max =
+            usize::try_from(win_groups.saturating_mul(group_bytes as u64).min(size_bytes)).unwrap_or(usize::MAX);
         let mut window = vec![0u8; win_bytes_max];
         let mut local_l0: Vec<[u8; 16]> = Vec::new();
         let mut local_l1: Vec<[u8; 16]> = Vec::new();
@@ -455,12 +549,17 @@ fn restore_delta(
             }
 
             let remote_l1 = net.hash_range(Some(source), Some(snapshot), 1, win_start_g, g_count as u32)?;
+            ensure!(
+                remote_l1.len() == g_count,
+                "truncated L1 HashRangeReply from server: expected {g_count} entries, got {}",
+                remote_l1.len()
+            );
             for (gi, &l_l1) in local_l1.iter().enumerate() {
                 let b_rel_start = gi * GROUP_BLOCKS as usize;
                 let b_rel_end = (b_rel_start + GROUP_BLOCKS as usize).min(local_l0.len());
                 let b_count = b_rel_end - b_rel_start;
                 let group_start_b = win_start_b + b_rel_start as u64;
-                let r_l1 = remote_l1.get(gi).copied().unwrap_or(HASH_ZERO);
+                let r_l1 = remote_l1[gi];
 
                 if l_l1 == r_l1 {
                     stats.blocks_unchanged += b_count as u64;
@@ -476,10 +575,15 @@ fn restore_delta(
                 }
 
                 let remote_l0 = net.hash_range(Some(source), Some(snapshot), 0, group_start_b, b_count as u32)?;
+                ensure!(
+                    remote_l0.len() == b_count,
+                    "truncated L0 HashRangeReply from server: expected {b_count} entries, got {}",
+                    remote_l0.len()
+                );
                 for bi in 0..b_count {
                     let b = group_start_b + bi as u64;
                     let l_h = local_l0[b_rel_start + bi];
-                    let r_h = remote_l0.get(bi).copied().unwrap_or(HASH_ZERO);
+                    let r_h = remote_l0[bi];
                     if l_h == r_h {
                         stats.blocks_unchanged += 1;
                     } else if r_h == HASH_ZERO {
@@ -487,6 +591,21 @@ fn restore_delta(
                         punch_or_zero(&file, is_device, b * bs, len)?;
                         stats.blocks_discarded += 1;
                     } else {
+                        let coalesced = matches!(
+                            diff_ranges.last(),
+                            Some(&(start, cnt)) if start + cnt as u64 == b && cnt < u32::MAX
+                        );
+                        if !coalesced && diff_ranges.len() >= BLOCK_RANGES_MAX {
+                            fetch_delta_ranges(
+                                net,
+                                source,
+                                snapshot,
+                                &writer,
+                                &mut diff_ranges,
+                                &mut expected_blocks,
+                                &mut stats,
+                            )?;
+                        }
                         expected_blocks.insert(b, r_h);
                         match diff_ranges.last_mut() {
                             Some((start, cnt)) if *start + *cnt as u64 == b && *cnt < u32::MAX => *cnt += 1,
@@ -495,46 +614,10 @@ fn restore_delta(
                     }
                 }
             }
+            fetch_delta_ranges(net, source, snapshot, &writer, &mut diff_ranges, &mut expected_blocks, &mut stats)?;
             win_start_g = win_end_g;
         }
     }
-
-    let writer = TargetWriter { file: &file, is_device, size_bytes, block_size };
-    for chunk in diff_ranges.chunks(BLOCK_RANGES_MAX) {
-        let (got_sz, got_bs, pipe_r) =
-            start_restore_stream(net, source, snapshot, BlockRestoreMode::Ranges { ranges: chunk.to_vec() })?;
-        ensure!(
-            got_sz == size_bytes && got_bs == block_size,
-            "snapshot geometry changed mid-restore ({got_sz}/{got_bs} vs {size_bytes}/{block_size})"
-        );
-        let mut pipe = File::from(pipe_r);
-        let mut saw_done = false;
-        loop {
-            match ReadOp::read_from(&mut pipe)? {
-                Some(ReadOp::Extent { offset, hashes, data }) => {
-                    let n = writer.write_extent(offset, &data, &hashes, Some(&mut expected_blocks))?;
-                    stats.blocks_written += n;
-                    stats.extents_received += 1;
-                }
-                Some(ReadOp::Discard { offset, len }) => {
-                    let n = writer.apply_discard(offset, len, Some(&mut expected_blocks))?;
-                    stats.blocks_discarded += n;
-                }
-                Some(ReadOp::Done) => {
-                    saw_done = true;
-                    break;
-                }
-                None => break,
-            }
-        }
-        finish_restore_stream(net, pipe, saw_done)?;
-    }
-
-    ensure!(
-        expected_blocks.is_empty(),
-        "server omitted {} requested block(s) during delta restore",
-        expected_blocks.len()
-    );
 
     if !is_device {
         rustix::fs::ftruncate(&file, size_bytes).map_err(io::Error::from)?;
@@ -651,5 +734,47 @@ mod tests {
         let err = writer.write_extent(0, &data, &hashes, None).expect_err("corrupted block must be rejected");
         assert!(err.to_string().contains("hash mismatch"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), orig, "target was mutated despite hash mismatch");
+    }
+
+    #[test]
+    fn delta_restore_retries_busy_and_rejects_truncated_hash_range() {
+        use strata_proto::local::LocalSock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delta.img");
+        let orig = vec![0x42u8; 4096 * 32];
+        std::fs::write(&path, &orig).unwrap();
+
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            // 1. Reply Busy once to the probe StartBlockRestore, then succeed.
+            let _ = peer_sock.recv().unwrap().unwrap();
+            peer_sock.send(&CResp::Busy { retry_after_ms: 50 }.encode().unwrap(), &[]).unwrap();
+
+            let _ = peer_sock.recv().unwrap().unwrap();
+            let (r, w) = strata_zfs::pipe().unwrap();
+            peer_sock
+                .send(
+                    &CResp::BlockRestoreReady { size_bytes: 4096 * 32, block_size: 4096 }.encode().unwrap(),
+                    &[r.as_fd()],
+                )
+                .unwrap();
+            drop(r);
+            let mut wf = File::from(w);
+            ReadOp::Done.write_to(&mut wf).unwrap();
+            drop(wf);
+            peer_sock.send(&CResp::Restored.encode().unwrap(), &[]).unwrap();
+
+            // 2. Reply only 1 L1 hash when 2 groups were requested.
+            let _ = peer_sock.recv().unwrap().unwrap();
+            peer_sock.send(&CResp::HashChunk { hashes: vec![[0xAA; 16]] }.encode().unwrap(), &[]).unwrap();
+            peer_sock.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();
+        });
+
+        let net = NetClient::new(client_sock);
+        let err = restore_delta(&net, "vm1", "s1", &path, false).expect_err("truncated L1 reply must fail");
+        assert!(err.to_string().contains("truncated L1 HashRangeReply"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), orig, "target mutated despite truncated HashRangeReply");
+        peer.join().unwrap();
     }
 }

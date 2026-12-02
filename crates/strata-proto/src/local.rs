@@ -273,6 +273,11 @@ impl LocalSock {
         Ok(cred.uid.as_raw())
     }
 
+    pub fn set_recv_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        sockopt::set_socket_timeout(&self.fd, sockopt::Timeout::Recv, timeout)?;
+        Ok(())
+    }
+
     pub fn send(&self, msg: &[u8; LOCAL_MSG], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         assert!(fds.len() <= MAX_FDS);
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];

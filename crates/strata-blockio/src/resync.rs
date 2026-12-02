@@ -9,8 +9,8 @@
 //!    `Discard`, emitting `Checkpoint` every `checkpoint_bytes` (default 256 MiB).
 
 use crate::hash::{
-    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, MAX_EXTENT_BYTES, block_count, canonical_hash, group_count,
-    group_hash, valid_block_size,
+    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, block_count, canonical_hash,
+    group_count, group_hash, valid_block_size,
 };
 use crate::{Error, Result};
 
@@ -87,7 +87,8 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
     let gb = cfg.group_blocks as u64;
     let group_bytes = bs_usize * cfg.group_blocks as usize;
     let win_groups = (cfg.window_bytes / group_bytes).max(1) as u64;
-    let win_bytes_max = (win_groups as usize * group_bytes).min(cfg.logical_size as usize);
+    let win_bytes_max =
+        usize::try_from(win_groups.saturating_mul(group_bytes as u64).min(cfg.logical_size)).unwrap_or(usize::MAX);
 
     let n_blocks = block_count(cfg.logical_size, cfg.block_size);
     let n_groups = group_count(n_blocks, cfg.group_blocks);
@@ -158,7 +159,18 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
             local_l1.push(group_hash(&local_l0[b_start..b_end]));
         }
 
-        let remote_l1 = if cfg.server_has_data { sink.hash_range(1, win_start_g, g_count as u32)? } else { Vec::new() };
+        let remote_l1 = if cfg.server_has_data {
+            let v = sink.hash_range(1, win_start_g, g_count as u32)?;
+            if v.len() != g_count {
+                return Err(Error::Transport(format!(
+                    "truncated L1 HashRangeReply: expected {g_count} entries, got {}",
+                    v.len()
+                )));
+            }
+            Some(v)
+        } else {
+            None
+        };
 
         let mut pending = Pending::None;
         for (gi, &l_l1) in local_l1.iter().enumerate() {
@@ -166,7 +178,7 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
             let b_rel_start = gi * cfg.group_blocks as usize;
             let b_rel_end = (b_rel_start + cfg.group_blocks as usize).min(local_l0.len());
             let b_count = b_rel_end - b_rel_start;
-            let r_l1 = remote_l1.get(gi).copied().unwrap_or(HASH_ZERO);
+            let r_l1 = remote_l1.as_ref().map_or(HASH_ZERO, |v| v[gi]);
 
             if l_l1 == r_l1 {
                 flush_pending(&mut pending, &window, sink, &mut bytes_since_cp, &mut cp_seq, &mut stats)?;
@@ -180,7 +192,14 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
             // without an extra L0 round trip.
             let remote_l0: Option<Vec<[u8; 16]>> = if r_l1 != HASH_ZERO && l_l1 != HASH_ZERO {
                 stats.l0_queries += 1;
-                Some(sink.hash_range(0, win_start_b + b_rel_start as u64, b_count as u32)?)
+                let v = sink.hash_range(0, win_start_b + b_rel_start as u64, b_count as u32)?;
+                if v.len() != b_count {
+                    return Err(Error::Transport(format!(
+                        "truncated L0 HashRangeReply: expected {b_count} entries, got {}",
+                        v.len()
+                    )));
+                }
+                Some(v)
             } else {
                 None
             };
@@ -193,7 +212,7 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
                 let blk_len = (win_pos + bs_usize).min(win_len) - win_pos;
                 let l_h = local_l0[rel_idx];
                 let r_h = match &remote_l0 {
-                    Some(v) => v.get(bi).copied().unwrap_or(HASH_ZERO),
+                    Some(v) => v[bi],
                     None if r_l1 == HASH_ZERO => HASH_ZERO,
                     // Local group is all zero while remote group is non-zero; discard the group.
                     None => [1; 16],
@@ -204,7 +223,9 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
                     stats.blocks_unchanged += 1;
                 } else if l_h == HASH_ZERO {
                     match &mut pending {
-                        Pending::Discard { start_offset, len } if *start_offset + *len == block_off => {
+                        Pending::Discard { start_offset, len }
+                            if *start_offset + *len == block_off && *len + blk_len as u64 <= MAX_DISCARD_BYTES =>
+                        {
                             *len += blk_len as u64;
                         }
                         _ => {
@@ -363,6 +384,47 @@ mod tests {
             } else {
                 assert_eq!(out, &image[start..end]);
             }
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_hash_range_reply() {
+        struct ShortHashSink {
+            truncate_level: u8,
+        }
+
+        impl ResyncSink for ShortHashSink {
+            fn hash_range(&mut self, level: u8, _start_index: u64, count: u32) -> Result<Vec<[u8; 16]>> {
+                let n = if level == self.truncate_level { (count as usize).saturating_sub(1) } else { count as usize };
+                Ok(vec![[0xAA; 16]; n])
+            }
+            fn write_extent(&mut self, _offset: u64, _data: &[u8], _hashes: &[[u8; 16]]) -> Result<()> {
+                Ok(())
+            }
+            fn discard(&mut self, _offset: u64, _len: u64) -> Result<()> {
+                Ok(())
+            }
+            fn checkpoint(&mut self, _seq: u64) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let bs = MIN_BLOCK_SIZE;
+        let image = vec![0x55u8; bs as usize * 32];
+        let cfg = ResyncConfig {
+            logical_size: image.len() as u64,
+            block_size: bs,
+            group_blocks: GROUP_BLOCKS,
+            window_bytes: image.len(),
+            checkpoint_bytes: 0,
+            server_has_data: true,
+        };
+
+        for level in [1u8, 0u8] {
+            let mut src = SliceSource { data: &image, reads: 0 };
+            let mut sink = ShortHashSink { truncate_level: level };
+            let err = resync(&mut src, &mut sink, &cfg).expect_err("truncated HashRangeReply must fail");
+            assert!(matches!(err, Error::Transport(_)), "level {level}: expected Transport error, got {err:?}");
         }
     }
 }

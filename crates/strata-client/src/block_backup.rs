@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+use rustix::fs::{Advice, FileType};
 use serde::{Deserialize, Serialize};
 use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, GROUP_BLOCKS};
 use strata_blockio::pipe::WriteOp;
 use strata_blockio::resync::{
     DEFAULT_CHECKPOINT_BYTES, DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, resync,
 };
+use strata_proto::crypto::Role;
 use strata_proto::fault;
 use strata_proto::msg::BlockGeometry;
 use strata_proto::names::parse_server_snapshot_name;
@@ -26,6 +28,7 @@ use crate::config::{DEFAULT_STATE_DIR, SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp};
 use crate::net::NetClient;
 use crate::open_helper::{FileStatMeta, OpenClient};
+use crate::restore::list_snapshots;
 
 const MAX_BUSY_RETRIES: u32 = 40;
 const MAX_LIVE_FILE_RETRIES: usize = 3;
@@ -129,16 +132,24 @@ fn begin_block(
 struct FileResyncSource<'a> {
     file: &'a File,
     allow_short_eof: bool,
+    is_block_dev: bool,
 }
 
 impl ResyncSource for FileResyncSource<'_> {
     fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> strata_blockio::Result<()> {
+        let start = offset;
+        let advise_len = self.is_block_dev.then(|| std::num::NonZeroU64::new(buf.len() as u64)).flatten();
+        if let Some(len) = advise_len {
+            // Drop any clean bdev page-cache pages before reading so live mounted devices
+            // never serve stale pages left over from an earlier backup.
+            let _ = rustix::fs::fadvise(self.file, start, Some(len), Advice::DontNeed);
+        }
         while !buf.is_empty() {
             match rustix::io::pread(self.file, &mut *buf, offset) {
                 Ok(0) => {
                     if self.allow_short_eof {
                         buf.fill(0);
-                        return Ok(());
+                        break;
                     }
                     return Err(strata_blockio::Error::Io(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -152,6 +163,9 @@ impl ResyncSource for FileResyncSource<'_> {
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => return Err(strata_blockio::Error::Io(e.into())),
             }
+        }
+        if let Some(len) = advise_len {
+            let _ = rustix::fs::fadvise(self.file, start, Some(len), Advice::DontNeed);
         }
         Ok(())
     }
@@ -213,13 +227,37 @@ pub fn backup_block(
         SourceTarget::Dataset(_) => bail!("source {source} is a dataset source, not a block source"),
     };
 
-    let opened = open_client.open(source, src)?;
     let cached = if is_file { load_stat_cache(&opts.state_dir, source) } else { None };
+
+    // Read-only pre-check: skip unchanged regular files before taking any temporary snapshot in
+    // `strata-open` or opening a mutating `BeginBackup` session on the server (zero ZFS TXGs).
+    if is_file
+        && net.role() != Some(Role::RestoreOnly)
+        && let Some(cache) = &cached
+        && cache.server_gen > 0
+        && let Ok((force_resync, meta)) = open_client.stat_file(source, src)
+        && !force_resync
+        && meta == cache.meta
+        && mtime_older_than_one_tick(&meta, SystemTime::now())
+        && let Ok(snaps) = list_snapshots(net, source)
+        && snaps.last().is_some_and(|s| s.generation == cache.server_gen)
+    {
+        log::info!("{source}: unchanged since gen {}; skipping backup", cache.server_gen);
+        return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
+    }
+
+    let opened = open_client.open(source, src)?;
+    // Drop cached stat before opening a mutating server session so a crash while
+    // `strata:in_progress` is set can never trigger a false pre-check skip on restart.
+    if is_file && cached.is_some() {
+        remove_stat_cache(&opts.state_dir, source);
+    }
+
     let geom = BlockGeometry { size_bytes: opened.size_bytes, block_size: opts.block_size };
     let (server_gen, in_progress) =
         begin_block(net, source, geom, cached.as_ref().map(|c| c.server_gen), opts.busy_retry_scale)?;
 
-    // Unchanged-file metadata skip: requires matching server_gen + stat tuple and 1-tick mtime guard.
+    // Fallback unchanged-file guard when pre-check did not run (e.g. stat_file unavailable).
     if is_file
         && !opened.force_resync
         && !in_progress
@@ -231,6 +269,7 @@ pub fn backup_block(
         && mtime_older_than_one_tick(&meta, SystemTime::now())
     {
         log::info!("{source}: unchanged since gen {server_gen}; skipping backup");
+        let _ = save_stat_cache(&opts.state_dir, source, cache);
         let _ = net.call(&CReq::Abort);
         return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
     }
@@ -254,6 +293,8 @@ pub fn backup_block(
         server_has_data: server_gen > 0 || in_progress,
     };
 
+    let is_block_dev =
+        rustix::fs::fstat(&opened.file).is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice);
     let mut total_stats = ResyncStats::default();
     let mut consistent_meta = opened.stat_meta;
 
@@ -261,7 +302,7 @@ pub fn backup_block(
         let mut pre_stat = FileStatMeta::from_fd(opened.file.as_fd())?;
         let mut clean = false;
         for attempt in 0..=MAX_LIVE_FILE_RETRIES {
-            let mut rsrc = FileResyncSource { file: &opened.file, allow_short_eof: true };
+            let mut rsrc = FileResyncSource { file: &opened.file, allow_short_eof: true, is_block_dev };
             let st = resync(&mut rsrc, &mut sink, &cfg)?;
             total_stats.total_blocks = st.total_blocks;
             total_stats.groups_compared += st.groups_compared;
@@ -307,7 +348,7 @@ pub fn backup_block(
             consistent_meta = None;
         }
     } else {
-        let mut rsrc = FileResyncSource { file: &opened.file, allow_short_eof: false };
+        let mut rsrc = FileResyncSource { file: &opened.file, allow_short_eof: false, is_block_dev };
         total_stats = resync(&mut rsrc, &mut sink, &cfg)?;
     }
 

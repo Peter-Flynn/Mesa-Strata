@@ -13,7 +13,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 
-use crate::hash::{HASH_LEN, MAX_EXTENT_BYTES, MIN_BLOCK_SIZE};
+use crate::hash::{HASH_LEN, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MIN_BLOCK_SIZE};
 use crate::{Error, Result};
 
 pub const MAX_EXTENT_HASHES: usize = MAX_EXTENT_BYTES / MIN_BLOCK_SIZE as usize + 1;
@@ -76,6 +76,9 @@ fn write_extent_frame(tag: u8, offset: u64, hashes: &[[u8; 16]], data: &[u8], w:
 }
 
 fn write_discard_frame(tag: u8, offset: u64, len: u64, w: &mut impl Write) -> Result<()> {
+    if len > MAX_DISCARD_BYTES {
+        return Err(Error::Pipe(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
+    }
     let mut hdr = [0u8; 4 + 1 + DISCARD_BODY_LEN];
     hdr[0..4].copy_from_slice(&((1 + DISCARD_BODY_LEN) as u32).to_le_bytes());
     hdr[4] = tag;
@@ -145,6 +148,9 @@ fn decode_discard_body(body: &[u8]) -> Result<(u64, u64)> {
     }
     let offset = u64::from_le_bytes(body[0..8].try_into().unwrap());
     let len = u64::from_le_bytes(body[8..16].try_into().unwrap());
+    if len > MAX_DISCARD_BYTES {
+        return Err(Error::Pipe(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
+    }
     Ok((offset, len))
 }
 
@@ -285,6 +291,14 @@ mod tests {
 
         let big_hashes = WriteOp::Extent { offset: 0, hashes: vec![[1; 16]; MAX_EXTENT_HASHES + 1], data: vec![] };
         assert!(matches!(big_hashes.write_to(&mut out), Err(Error::Pipe(_))));
+
+        let big_discard = WriteOp::Discard { offset: 0, len: MAX_DISCARD_BYTES + 1 };
+        assert!(matches!(big_discard.write_to(&mut out), Err(Error::Pipe(_))));
+
+        let mut bad_disc = vec![TAG_WRITE_DISCARD];
+        bad_disc.extend_from_slice(&0u64.to_le_bytes());
+        bad_disc.extend_from_slice(&(MAX_DISCARD_BYTES + 1).to_le_bytes());
+        assert!(matches!(WriteOp::decode_body(&bad_disc), Err(Error::Pipe(_))));
 
         // Craft raw frame claiming excessive data_len and hash_count on decode.
         let mut bad = vec![TAG_WRITE_EXTENT];

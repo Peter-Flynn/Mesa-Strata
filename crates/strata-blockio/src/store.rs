@@ -23,14 +23,17 @@ use std::ptr::NonNull;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use crate::hash::{
-    GROUP_BLOCKS, HASH_LEN, HASH_ZERO, HEADER_LEN, MAGIC_L0, MAGIC_L1, MAX_EXTENT_BYTES, ManifestHeader, block_count,
-    block_len, canonical_hash, group_count, group_hash, valid_block_size,
+    GROUP_BLOCKS, HASH_LEN, HASH_ZERO, HEADER_LEN, MAGIC_L0, MAGIC_L1, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES,
+    MAX_EXTENT_BYTES, ManifestHeader, block_count, block_len, canonical_hash, group_count, group_hash,
+    valid_block_size,
 };
 use crate::{Error, Result};
 
 // 4 KiB matches Linux O_DIRECT buffer/sector alignment and ZFS ashift=12.
 pub const DIRECT_ALIGN: usize = 4096;
 const REBUILD_CHUNK_GROUPS: u64 = 4096;
+// Auto-checkpoints dirty_l0 at ~3 MiB RAM even on multi-TiB rebases or checkpoint-less clients.
+const MAX_DIRTY_L0: usize = 65_536;
 
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
@@ -138,8 +141,20 @@ impl BlockStore {
         }
         match open_file_at(dir_fd, "hashes", readonly, false, false) {
             Ok((hashes, _)) => {
-                let (data, direct_io) = open_file_at(dir_fd, "data", readonly, false, true)?;
-                let (hashes_l1, _) = open_file_at(dir_fd, "hashes.l1", readonly, !readonly, false)?;
+                let (data, direct_io) = match open_file_at(dir_fd, "data", readonly, false, true) {
+                    Ok(v) => v,
+                    Err(e) if e.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => {
+                        return Err(Error::Corrupt("missing data file alongside hashes".into()));
+                    }
+                    Err(e) => return Err(Error::Io(e)),
+                };
+                let (hashes_l1, _) = match open_file_at(dir_fd, "hashes.l1", readonly, !readonly, false) {
+                    Ok(v) => v,
+                    Err(e) if e.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => {
+                        return Err(Error::Corrupt("missing hashes.l1 alongside hashes".into()));
+                    }
+                    Err(e) => return Err(Error::Io(e)),
+                };
                 Self::open_existing(data, hashes, hashes_l1, readonly, direct_io)
             }
             Err(e) if e.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => {
@@ -148,6 +163,11 @@ impl BlockStore {
                 };
                 if !valid_block_size(block_size) {
                     return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
+                }
+                if logical_size > MAX_BLOCK_SIZE_BYTES {
+                    return Err(Error::InvalidGeometry(format!(
+                        "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}"
+                    )));
                 }
                 let (data, direct_io) = open_file_at(dir_fd, "data", false, true, true)?;
                 let (hashes, _) = open_file_at(dir_fd, "hashes", false, true, false)?;
@@ -179,10 +199,22 @@ impl BlockStore {
             let data_path = dir.join("data");
             let l1_path = dir.join("hashes.l1");
             if hashes_path.exists() {
-                let data = std::fs::OpenOptions::new().read(true).write(!readonly).open(&data_path)?;
+                let data = match std::fs::OpenOptions::new().read(true).write(!readonly).open(&data_path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        return Err(Error::Corrupt("missing data file alongside hashes".into()));
+                    }
+                    Err(e) => return Err(Error::Io(e)),
+                };
                 let hashes = std::fs::OpenOptions::new().read(true).write(!readonly).open(&hashes_path)?;
                 let hashes_l1 =
-                    std::fs::OpenOptions::new().read(true).write(!readonly).create(!readonly).open(&l1_path)?;
+                    match std::fs::OpenOptions::new().read(true).write(!readonly).create(!readonly).open(&l1_path) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            return Err(Error::Corrupt("missing hashes.l1 alongside hashes".into()));
+                        }
+                        Err(e) => return Err(Error::Io(e)),
+                    };
                 Self::open_existing(data, hashes, hashes_l1, readonly, false)
             } else {
                 let Some((logical_size, block_size)) = create_if_missing else {
@@ -190,6 +222,11 @@ impl BlockStore {
                 };
                 if !valid_block_size(block_size) {
                     return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
+                }
+                if logical_size > MAX_BLOCK_SIZE_BYTES {
+                    return Err(Error::InvalidGeometry(format!(
+                        "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}"
+                    )));
                 }
                 let data = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&data_path)?;
                 let hashes = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&hashes_path)?;
@@ -207,19 +244,23 @@ impl BlockStore {
         logical_size: u64,
         block_size: u32,
     ) -> Result<Self> {
+        if logical_size > MAX_BLOCK_SIZE_BYTES {
+            return Err(Error::InvalidGeometry(format!(
+                "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}"
+            )));
+        }
         let l0_hdr = ManifestHeader::new_l0(block_size, GROUP_BLOCKS, logical_size);
         let l1_hdr = ManifestHeader::new_l1(block_size, GROUP_BLOCKS, logical_size);
         let l0_len = l0_hdr.expected_file_len()?;
         let l1_len = l1_hdr.expected_file_len()?;
 
         file_truncate(&data, logical_size)?;
+        file_datasync(&data)?;
         file_truncate(&hashes, l0_len)?;
         pwrite_all(&hashes, 0, &l0_hdr.encode())?;
+        file_datasync(&hashes)?;
         file_truncate(&hashes_l1, l1_len)?;
         pwrite_all(&hashes_l1, 0, &l1_hdr.encode())?;
-
-        file_datasync(&data)?;
-        file_datasync(&hashes)?;
         file_datasync(&hashes_l1)?;
 
         Ok(Self {
@@ -330,10 +371,18 @@ impl BlockStore {
 
     pub fn resize(&mut self, new_logical_size: u64) -> Result<()> {
         self.require_writable()?;
+        if new_logical_size > MAX_BLOCK_SIZE_BYTES {
+            return Err(Error::InvalidGeometry(format!(
+                "logical_size {new_logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}"
+            )));
+        }
         let old_size = self.logical_size;
         if new_logical_size == old_size {
             return Ok(());
         }
+        // Flush any staged writes before resizing so boundary rehashing reads durable `data`.
+        self.checkpoint()?;
+
         let bs = self.block_size as u64;
         let gb = self.group_blocks as u64;
         let old_blocks = block_count(old_size, self.block_size);
@@ -345,40 +394,60 @@ impl BlockStore {
         let l0_len = l0_hdr.expected_file_len()?;
         let l1_len = l1_hdr.expected_file_len()?;
 
-        file_truncate(&self.data, new_logical_size)?;
-        file_truncate(&self.hashes, l0_len)?;
-        // Persist the updated L0 header length immediately so a crash before checkpoint()
-        // leaves `hashes` length matching its header for `rebuild_l1_from_l0()`.
-        pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
-        file_truncate(&self.hashes_l1, l1_len)?;
+        if new_logical_size > old_size {
+            // Grow order: data -> fdatasync(data) -> hashes + header -> fdatasync(hashes) -> L1 checkpoint.
+            file_truncate(&self.data, new_logical_size)?;
+            file_datasync(&self.data)?;
 
-        self.logical_size = new_logical_size;
-        self.header_dirty = true;
-
-        if new_logical_size < old_size {
-            self.dirty_l0.retain(|&idx, _| idx < new_blocks);
-            self.dirty_l1_groups.retain(|&g| g < new_groups);
-            if !new_logical_size.is_multiple_of(bs) {
-                let last_idx = new_blocks - 1;
-                let len = block_len(new_logical_size, self.block_size, last_idx);
-                self.pread_data(last_idx * bs, len)?;
-                let h = canonical_hash(&self.io_buf[..len]);
-                self.dirty_l0.insert(last_idx, h);
-            }
-            if new_blocks > 0 {
-                self.dirty_l1_groups.insert((new_blocks - 1) / gb);
-            }
-        } else {
+            file_truncate(&self.hashes, l0_len)?;
             if !old_size.is_multiple_of(bs) {
                 let tail_idx = old_blocks - 1;
                 let len = block_len(new_logical_size, self.block_size, tail_idx);
                 self.pread_data(tail_idx * bs, len)?;
                 let h = canonical_hash(&self.io_buf[..len]);
-                self.dirty_l0.insert(tail_idx, h);
+                pwrite_all(&self.hashes, HEADER_LEN as u64 + tail_idx * HASH_LEN as u64, &h)?;
             }
+            pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
+            file_datasync(&self.hashes)?;
+
+            self.logical_size = new_logical_size;
+            file_truncate(&self.hashes_l1, l1_len)?;
             if old_blocks > 0 {
                 self.dirty_l1_groups.insert((old_blocks - 1) / gb);
             }
+            self.header_dirty = true;
+            self.checkpoint()?;
+        } else {
+            // Shrink order: rehash new partial tail + truncate hashes + header -> fdatasync(hashes)
+            // -> L1 checkpoint -> truncate data -> fdatasync(data).
+            let new_tail = if !new_logical_size.is_multiple_of(bs) {
+                let last_idx = new_blocks - 1;
+                let len = block_len(new_logical_size, self.block_size, last_idx);
+                self.pread_data(last_idx * bs, len)?;
+                Some((last_idx, canonical_hash(&self.io_buf[..len])))
+            } else {
+                None
+            };
+
+            file_truncate(&self.hashes, l0_len)?;
+            if let Some((last_idx, h)) = new_tail {
+                pwrite_all(&self.hashes, HEADER_LEN as u64 + last_idx * HASH_LEN as u64, &h)?;
+            }
+            pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
+            file_datasync(&self.hashes)?;
+
+            self.logical_size = new_logical_size;
+            self.dirty_l0.retain(|&idx, _| idx < new_blocks);
+            self.dirty_l1_groups.retain(|&g| g < new_groups);
+            file_truncate(&self.hashes_l1, l1_len)?;
+            if new_blocks > 0 {
+                self.dirty_l1_groups.insert((new_blocks - 1) / gb);
+            }
+            self.header_dirty = true;
+            self.checkpoint()?;
+
+            file_truncate(&self.data, new_logical_size)?;
+            file_datasync(&self.data)?;
         }
         Ok(())
     }
@@ -457,11 +526,17 @@ impl BlockStore {
         for (i, &h) in expected_hashes.iter().enumerate() {
             self.dirty_l0.insert(first_block + i as u64, h);
         }
+        if self.dirty_l0.len() >= MAX_DIRTY_L0 {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
     pub fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
         self.require_writable()?;
+        if len > MAX_DISCARD_BYTES {
+            return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
+        }
         let bs = self.block_size as u64;
         if !offset.is_multiple_of(bs) {
             return Err(Error::InvalidGeometry(format!("discard offset {offset} not aligned to {bs}")));
@@ -488,6 +563,9 @@ impl BlockStore {
         for i in 0..n_blocks {
             self.dirty_l0.insert(first_block + i, HASH_ZERO);
         }
+        if self.dirty_l0.len() >= MAX_DIRTY_L0 {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
@@ -501,7 +579,7 @@ impl BlockStore {
         file_datasync(&self.data)?;
 
         let gb = self.group_blocks as u64;
-        let mut affected_groups = std::mem::take(&mut self.dirty_l1_groups);
+        let mut affected_groups = self.dirty_l1_groups.clone();
         for &idx in self.dirty_l0.keys() {
             affected_groups.insert(idx / gb);
         }
@@ -569,6 +647,7 @@ impl BlockStore {
         file_datasync(&self.hashes_l1)?;
 
         self.dirty_l0.clear();
+        self.dirty_l1_groups.clear();
         self.header_dirty = false;
         Ok(())
     }
@@ -593,7 +672,38 @@ impl BlockStore {
         self.dirty_l1_groups.clear();
         self.header_dirty = false;
 
+        let bs = self.block_size as u64;
         let n_blocks = block_count(self.logical_size, self.block_size);
+        let actual_data = file_len(&self.data)?;
+        if actual_data > self.logical_size {
+            file_truncate(&self.data, self.logical_size)?;
+            file_datasync(&self.data)?;
+        } else if actual_data < self.logical_size {
+            file_truncate(&self.data, self.logical_size)?;
+            file_datasync(&self.data)?;
+
+            // Rehash any partial boundary block and zero L0 entries past the old `data` EOF.
+            let mut first_zero_block = actual_data / bs;
+            if !actual_data.is_multiple_of(bs) {
+                let blen = block_len(self.logical_size, self.block_size, first_zero_block);
+                self.pread_data(first_zero_block * bs, blen)?;
+                let h = canonical_hash(&self.io_buf[..blen]);
+                pwrite_all(&self.hashes, HEADER_LEN as u64 + first_zero_block * HASH_LEN as u64, &h)?;
+                first_zero_block += 1;
+            }
+            if first_zero_block < n_blocks {
+                let zero_buf = vec![0u8; (REBUILD_CHUNK_GROUPS as usize * HASH_LEN).min(64 * 1024)];
+                let chunk_cap = (zero_buf.len() / HASH_LEN) as u64;
+                let mut b = first_zero_block;
+                while b < n_blocks {
+                    let take = (n_blocks - b).min(chunk_cap) as usize;
+                    pwrite_all(&self.hashes, HEADER_LEN as u64 + b * HASH_LEN as u64, &zero_buf[..take * HASH_LEN])?;
+                    b += take as u64;
+                }
+            }
+            file_datasync(&self.hashes)?;
+        }
+
         let n_groups = group_count(n_blocks, self.group_blocks);
         let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
         let l1_len = l1_hdr.expected_file_len()?;
@@ -1195,5 +1305,51 @@ mod tests {
         std::fs::write(&data_path, &raw).unwrap();
         let mut ro_dst = BlockStore::open_path(dst_dir.path(), true, None).unwrap();
         assert!(matches!(ro_dst.read_block(0, &mut out), Err(Error::HashMismatch { block: 0 })));
+    }
+
+    #[test]
+    fn rebuild_l1_reconciles_data_length_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        assert!(matches!(
+            BlockStore::open_path(dir.path(), false, Some((MAX_BLOCK_SIZE_BYTES + 1, bs))),
+            Err(Error::InvalidGeometry(_))
+        ));
+
+        let size = bs as u64 * 3;
+        let mut st = BlockStore::open_path(dir.path(), false, Some((size, bs))).unwrap();
+        assert!(matches!(st.resize(MAX_BLOCK_SIZE_BYTES + 1), Err(Error::InvalidGeometry(_))));
+        assert!(matches!(st.discard(0, MAX_DISCARD_BYTES + bs as u64), Err(Error::InvalidGeometry(_))));
+
+        let b0 = vec![0x11u8; bs as usize];
+        let b1 = vec![0x22u8; bs as usize];
+        let b2 = vec![0x33u8; bs as usize];
+        let mut all = Vec::new();
+        all.extend_from_slice(&b0);
+        all.extend_from_slice(&b1);
+        all.extend_from_slice(&b2);
+        st.write_extent(0, &all, &[canonical_hash(&b0), canonical_hash(&b1), canonical_hash(&b2)]).unwrap();
+        st.checkpoint().unwrap();
+        drop(st);
+
+        // Crash leaving `data` shorter than `l0_hdr.logical_size` mid-block 1.
+        let data_path = dir.path().join("data");
+        std::fs::OpenOptions::new().write(true).open(&data_path).unwrap().set_len(bs as u64 + 700).unwrap();
+        let mut resumed = BlockStore::open_path(dir.path(), false, None).unwrap();
+        resumed.rebuild_l1_from_l0().unwrap();
+        assert_eq!(std::fs::metadata(&data_path).unwrap().len(), size);
+        let mut expect_b1 = vec![0u8; bs as usize];
+        expect_b1[..700].fill(0x22);
+        let mut out = Vec::new();
+        assert_eq!(resumed.read_block(0, &mut out).unwrap(), canonical_hash(&b0));
+        assert_eq!(resumed.read_block(1, &mut out).unwrap(), canonical_hash(&expect_b1));
+        assert_eq!(resumed.read_block(2, &mut out).unwrap(), HASH_ZERO);
+        drop(resumed);
+
+        // Crash leaving `data` longer than `l0_hdr.logical_size` (e.g. mid-shrink before data truncate).
+        std::fs::OpenOptions::new().write(true).open(&data_path).unwrap().set_len(size + bs as u64).unwrap();
+        let mut resumed2 = BlockStore::open_path(dir.path(), false, None).unwrap();
+        resumed2.rebuild_l1_from_l0().unwrap();
+        assert_eq!(std::fs::metadata(&data_path).unwrap().len(), size);
     }
 }
