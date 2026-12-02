@@ -21,14 +21,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use strata_blockio::hash::MAX_EXTENT_BYTES;
+use strata_blockio::pipe::{MAX_EXTENT_HASHES, ReadOp, WriteOp};
 use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::fault;
 use strata_proto::hs::server_handshake;
 use strata_proto::local::LocalSock;
-use strata_proto::msg::{ErrorCode, HeadRef, Msg, RestoreMode, SourceInfo, ZFS_CHUNK};
+use strata_proto::msg::{ErrorCode, HeadRef, Msg, RestoreMode, SourceInfo, SourceKind, ZFS_CHUNK};
 use strata_proto::names::valid_name;
 use strata_proto::session::{Compression, Session};
-use strata_proto::zipc::{ZReq, ZResp};
+use strata_proto::zipc::{BLOCK_RANGES_MAX, ZReq, ZResp};
 
 use crate::limit::{PreAuthPermit, RateLimiter};
 
@@ -36,6 +38,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const COMPRESS_THREADS: usize = 2;
 /// Forwarded-byte count at which the `netd.receive.midstream` fault point fires.
 const MIDSTREAM: u64 = 1 << 20;
+// 96 * 16 = 1536 bytes fits well within LOCAL_MSG (2048 B) and HASH_CHUNK_MAX (120).
+const HASH_RANGE_IPC_CHUNK: u32 = 96;
+// 4096 * 16 = 64 KiB stays well within MAX_MSG (1 MiB).
+const MAX_CLIENT_HASH_RANGE: u32 = 4096;
+const MAX_CLIENT_BLOCK_RANGES: usize = 4096;
 
 pub fn init_logging() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).format_timestamp(None).init();
@@ -93,11 +100,12 @@ struct Receiving {
     forwarded: u64,
 }
 
-struct Backup {
-    rx: Option<Receiving>,
+enum Backup {
+    Dataset { rx: Option<Receiving> },
+    Block { pipe: Option<File> },
 }
 
-fn ready(s: &mut Session, r: ZResp) -> anyhow::Result<Option<Backup>> {
+fn ready(s: &mut Session, r: ZResp, is_block: bool) -> anyhow::Result<Option<Backup>> {
     match r {
         ZResp::Ready { server_gen, head, resume, in_progress } => {
             s.writer.send_now(&Msg::Ready {
@@ -106,7 +114,7 @@ fn ready(s: &mut Session, r: ZResp) -> anyhow::Result<Option<Backup>> {
                 resume,
                 in_progress,
             })?;
-            Ok(Some(Backup { rx: None }))
+            Ok(Some(if is_block { Backup::Block { pipe: None } } else { Backup::Dataset { rx: None } }))
         }
         other => {
             s.writer.send_now(&zresp_to_msg(other))?;
@@ -121,6 +129,53 @@ fn zresp_to_msg(r: ZResp) -> Msg {
         ZResp::Busy { retry_after_ms } => Msg::Busy { retry_after_ms },
         other => Msg::Error { code: ErrorCode::Internal, message: format!("unexpected zfsd reply {other:?}") },
     }
+}
+
+fn ensure_block_pipe<'a>(z: &Zfsd, pipe: &'a mut Option<File>) -> anyhow::Result<Result<&'a mut File, Msg>> {
+    if pipe.is_none() {
+        let (resp, fd) = z.call_fd(&ZReq::StartBlockWrite, None)?;
+        match (resp, fd) {
+            (ZResp::BlockWriteReady, Some(fd)) => *pipe = Some(File::from(fd)),
+            (other, _) => return Ok(Err(zresp_to_msg(other))),
+        }
+    }
+    Ok(Ok(pipe.as_mut().unwrap()))
+}
+
+fn abort_after_pipe_err(
+    s: &mut Session,
+    z: &Zfsd,
+    client: &str,
+    what: &str,
+    e: impl std::fmt::Display,
+) -> anyhow::Result<()> {
+    let reply = match z.call(&ZReq::Abort)? {
+        ZResp::Error { code, message } => Msg::Error { code, message },
+        _ => Msg::Error { code: ErrorCode::Internal, message: format!("{what}: {e}") },
+    };
+    log::warn!("{client}: {what} refused: {reply:?}");
+    s.writer.send_now(&reply)?;
+    Ok(())
+}
+
+fn forward_block_restore_pipe(s: &mut Session, fd: OwnedFd) -> anyhow::Result<()> {
+    let mut pipe = File::from(fd);
+    loop {
+        match ReadOp::read_from(&mut pipe) {
+            Ok(Some(ReadOp::Extent { offset, hashes, data })) => {
+                s.writer.send(&Msg::Extent { offset, data, hashes })?;
+            }
+            Ok(Some(ReadOp::Discard { offset, len })) => {
+                s.writer.send(&Msg::Discard { offset, len })?;
+            }
+            Ok(Some(ReadOp::Done)) | Ok(None) => break,
+            Err(e) => {
+                log::warn!("block restore pipe read error: {e}");
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
@@ -173,25 +228,30 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: "invalid source name".into() })?;
                     continue;
                 }
-                log::info!("{client}: backup of {source} requested");
+                log::info!("{client}: backup of {source} ({kind:?}) requested");
+                let is_block = kind == SourceKind::Block;
                 let r = z.call(&ZReq::BeginBackup { source, kind, raw, geometry, base_gen })?;
-                backup = ready(&mut s, r)?;
+                backup = ready(&mut s, r, is_block)?;
             }
             Msg::DiscardResume => {
-                if backup.as_ref().is_none_or(|b| b.rx.is_some()) {
-                    bail!("DiscardResume outside a backup that hasn't started streaming");
-                }
+                let is_block = match &backup {
+                    Some(Backup::Dataset { rx: None }) => false,
+                    Some(Backup::Block { pipe: None }) => true,
+                    _ => bail!("DiscardResume outside a backup that hasn't started streaming"),
+                };
                 let r = z.call(&ZReq::DiscardResume)?;
-                backup = ready(&mut s, r)?;
+                backup = ready(&mut s, r, is_block)?;
             }
             Msg::ZfsChunk(data) => {
-                let Some(b) = backup.as_mut() else { bail!("ZfsChunk outside a backup") };
-                if b.rx.is_none() {
+                let Some(Backup::Dataset { rx }) = backup.as_mut() else {
+                    bail!("ZfsChunk outside a dataset backup");
+                };
+                if rx.is_none() {
                     let (resp, fd) = z.call_fd(&ZReq::StartReceive, None)?;
                     match (resp, fd) {
                         (ZResp::ReceiveReady, Some(fd)) => {
                             fault::point("netd.receive.started");
-                            b.rx = Some(Receiving { pipe: File::from(fd), forwarded: 0 });
+                            *rx = Some(Receiving { pipe: File::from(fd), forwarded: 0 });
                         }
                         (other, _) => {
                             s.writer.send_now(&zresp_to_msg(other))?;
@@ -200,7 +260,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         }
                     }
                 }
-                let rx = b.rx.as_mut().unwrap();
+                let rx = rx.as_mut().unwrap();
                 let res = rx.pipe.write_all(&data);
                 let before = rx.forwarded;
                 rx.forwarded += data.len() as u64;
@@ -211,21 +271,166 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     // Close pipe1.w before Abort so zfsd can reap strata-zvalidate and recover
                     // any validation diagnostic.
                     drop(backup.take());
-                    let reply = match z.call(&ZReq::Abort)? {
-                        ZResp::Error { code, message } => Msg::Error { code, message },
-                        _ => Msg::Error { code: ErrorCode::Internal, message: format!("receive pipe closed: {e}") },
-                    };
-                    log::warn!("{client}: backup stream refused: {reply:?}");
-                    s.writer.send_now(&reply)?;
+                    abort_after_pipe_err(&mut s, z, client, "receive pipe closed", e)?;
                     return Ok(());
                 }
             }
+            Msg::Extent { offset, data, hashes } => {
+                if !matches!(backup, Some(Backup::Block { .. })) {
+                    bail!("Extent outside a block backup");
+                }
+                if data.len() > MAX_EXTENT_BYTES || hashes.len() > MAX_EXTENT_HASHES {
+                    drop(backup.take());
+                    let _ = z.call(&ZReq::Abort)?;
+                    s.writer.send_now(&Msg::Error {
+                        code: ErrorCode::BadRequest,
+                        message: format!(
+                            "extent exceeds bounds (data {} > {MAX_EXTENT_BYTES} or hashes {} > {MAX_EXTENT_HASHES})",
+                            data.len(),
+                            hashes.len()
+                        ),
+                    })?;
+                    return Ok(());
+                }
+                let Some(Backup::Block { pipe }) = backup.as_mut() else { unreachable!() };
+                let p = match ensure_block_pipe(z, pipe)? {
+                    Ok(p) => p,
+                    Err(m) => {
+                        backup = None;
+                        s.writer.send_now(&m)?;
+                        continue;
+                    }
+                };
+                if let Err(e) = (WriteOp::Extent { offset, hashes, data }).write_to(p) {
+                    drop(backup.take());
+                    abort_after_pipe_err(&mut s, z, client, "block write pipe closed", e)?;
+                    return Ok(());
+                }
+            }
+            Msg::Discard { offset, len } => {
+                let Some(Backup::Block { pipe }) = backup.as_mut() else {
+                    bail!("Discard outside a block backup");
+                };
+                let p = match ensure_block_pipe(z, pipe)? {
+                    Ok(p) => p,
+                    Err(m) => {
+                        backup = None;
+                        s.writer.send_now(&m)?;
+                        continue;
+                    }
+                };
+                if let Err(e) = (WriteOp::Discard { offset, len }).write_to(p) {
+                    drop(backup.take());
+                    abort_after_pipe_err(&mut s, z, client, "block write pipe closed", e)?;
+                    return Ok(());
+                }
+            }
+            Msg::Checkpoint { seq } => {
+                let Some(Backup::Block { pipe }) = backup.as_mut() else {
+                    bail!("Checkpoint outside a block backup");
+                };
+                let p = match ensure_block_pipe(z, pipe)? {
+                    Ok(p) => p,
+                    Err(m) => {
+                        backup = None;
+                        s.writer.send_now(&m)?;
+                        continue;
+                    }
+                };
+                if let Err(e) = (WriteOp::Checkpoint { seq }).write_to(p) {
+                    drop(backup.take());
+                    abort_after_pipe_err(&mut s, z, client, "block write pipe closed", e)?;
+                    return Ok(());
+                }
+                match z.call(&ZReq::BlockCheckpoint { seq })? {
+                    ZResp::CheckpointAck { seq } => s.writer.send_now(&Msg::CheckpointAck { seq })?,
+                    other => {
+                        drop(backup.take());
+                        s.writer.send_now(&zresp_to_msg(other))?;
+                    }
+                }
+            }
+            Msg::HashRange { source, snapshot, level, start_index, count } => {
+                if level > 1 {
+                    s.writer.send_now(&Msg::Error {
+                        code: ErrorCode::BadRequest,
+                        message: format!("invalid hash level {level}"),
+                    })?;
+                    continue;
+                }
+                if count > MAX_CLIENT_HASH_RANGE {
+                    s.writer.send_now(&Msg::Error {
+                        code: ErrorCode::BadRequest,
+                        message: format!("hash range count {count} exceeds {MAX_CLIENT_HASH_RANGE}"),
+                    })?;
+                    continue;
+                }
+                if snapshot.is_none() && !matches!(backup, Some(Backup::Block { .. })) {
+                    s.writer.send_now(&Msg::Error {
+                        code: ErrorCode::BadRequest,
+                        message: "HashRange without snapshot requires an active block backup".into(),
+                    })?;
+                    continue;
+                }
+                let mut all = Vec::with_capacity(count as usize);
+                let mut cur = start_index;
+                let mut rem = count;
+                let mut err_msg: Option<Msg> = None;
+                let mut first = true;
+                while first || rem > 0 {
+                    first = false;
+                    let chunk = rem.min(HASH_RANGE_IPC_CHUNK);
+                    match z.call(&ZReq::HashRange {
+                        source: source.clone(),
+                        snapshot: snapshot.clone(),
+                        level,
+                        start_index: cur,
+                        count: chunk,
+                    })? {
+                        ZResp::HashChunk { hashes } => {
+                            let got = hashes.len() as u32;
+                            all.extend(hashes);
+                            cur = cur.saturating_add(got as u64);
+                            rem = rem.saturating_sub(got);
+                            if got < chunk {
+                                break;
+                            }
+                        }
+                        other => {
+                            if snapshot.is_none()
+                                && matches!(
+                                    other,
+                                    ZResp::Error { code: ErrorCode::Validation | ErrorCode::Internal, .. }
+                                )
+                            {
+                                drop(backup.take());
+                            }
+                            err_msg = Some(zresp_to_msg(other));
+                            break;
+                        }
+                    }
+                }
+                match err_msg {
+                    Some(m) => s.writer.send_now(&m)?,
+                    None => s.writer.send_now(&Msg::HashRangeReply { hashes: all })?,
+                }
+            }
             Msg::Commit { generation, meta } => {
-                let Some(mut b) = backup.take() else { bail!("Commit outside a backup") };
-                let Some(rx) = b.rx.take() else { bail!("Commit before any stream data") };
-                // Close pipe1.w before Commit so strata-zvalidate sees EOF after DRR_END.
-                drop(rx.pipe);
-                fault::point("netd.commit.sent");
+                let Some(b) = backup.take() else { bail!("Commit outside a backup") };
+                match b {
+                    Backup::Dataset { rx } => {
+                        let Some(rx) = rx else { bail!("Commit before any stream data") };
+                        // Close pipe1.w before Commit so strata-zvalidate sees EOF after DRR_END.
+                        drop(rx.pipe);
+                        fault::point("netd.commit.sent");
+                    }
+                    Backup::Block { pipe } => {
+                        if let Some(mut p) = pipe {
+                            let _ = WriteOp::Finish.write_to(&mut p);
+                            drop(p);
+                        }
+                    }
+                }
                 match z.call(&ZReq::Commit { generation, interval_secs: meta.interval_secs })? {
                     ZResp::Committed { snapshot } => {
                         log::info!("{client}: committed {snapshot}");
@@ -254,36 +459,104 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if backup.is_some() {
                     bail!("BeginRestore during a backup");
                 }
-                let from = match mode {
-                    RestoreMode::Full => None,
-                    RestoreMode::Delta { from } => Some(from),
-                };
                 log::info!("{client}: restore of {source}@{snapshot} requested");
-                match z.call_fd(&ZReq::BeginRestore { source, snapshot, from }, None)? {
-                    (ZResp::RestoreReady { raw }, Some(fd)) => {
-                        if raw {
-                            s.writer.set_compression(Compression::Off);
-                        }
-                        let mut pipe = File::from(fd);
-                        let mut buf = vec![0u8; ZFS_CHUNK];
-                        loop {
-                            let n = pipe.read(&mut buf)?;
-                            if n == 0 {
-                                break;
-                            }
-                            s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec()))?;
-                        }
-                        s.writer.flush()?;
-                        if raw {
-                            s.writer.set_compression(Compression::Fast);
-                        }
-                        let reply = match z.call(&ZReq::RestoreStatus)? {
-                            ZResp::Ok => Msg::RestoreDone,
-                            other => zresp_to_msg(other),
+                match mode {
+                    RestoreMode::Full | RestoreMode::Delta { .. } => {
+                        let from = match mode {
+                            RestoreMode::Full => None,
+                            RestoreMode::Delta { from } => Some(from),
+                            RestoreMode::Ranges { .. } => unreachable!(),
                         };
-                        s.writer.send_now(&reply)?;
+                        match z.call_fd(&ZReq::BeginRestore { source, snapshot, from }, None)? {
+                            (ZResp::RestoreReady { raw }, Some(fd)) => {
+                                if raw {
+                                    s.writer.set_compression(Compression::Off);
+                                }
+                                let mut pipe = File::from(fd);
+                                let mut buf = vec![0u8; ZFS_CHUNK];
+                                loop {
+                                    let n = pipe.read(&mut buf)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec()))?;
+                                }
+                                s.writer.flush()?;
+                                if raw {
+                                    s.writer.set_compression(Compression::Fast);
+                                }
+                                let reply = match z.call(&ZReq::RestoreStatus)? {
+                                    ZResp::Ok => Msg::RestoreDone,
+                                    other => zresp_to_msg(other),
+                                };
+                                s.writer.send_now(&reply)?;
+                            }
+                            (ZResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
+                                s.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size })?;
+                                forward_block_restore_pipe(&mut s, fd)?;
+                                s.writer.flush()?;
+                                let reply = match z.call(&ZReq::RestoreStatus)? {
+                                    ZResp::Ok => Msg::RestoreDone,
+                                    other => zresp_to_msg(other),
+                                };
+                                s.writer.send_now(&reply)?;
+                            }
+                            (other, _) => s.writer.send_now(&zresp_to_msg(other))?,
+                        }
                     }
-                    (other, _) => s.writer.send_now(&zresp_to_msg(other))?,
+                    RestoreMode::Ranges { ranges } => {
+                        if ranges.len() > MAX_CLIENT_BLOCK_RANGES {
+                            s.writer.send_now(&Msg::Error {
+                                code: ErrorCode::BadRequest,
+                                message: format!(
+                                    "block ranges count {} exceeds {MAX_CLIENT_BLOCK_RANGES}",
+                                    ranges.len()
+                                ),
+                            })?;
+                            continue;
+                        }
+                        let chunks: Vec<&[(u64, u32)]> =
+                            if ranges.is_empty() { vec![&[][..]] } else { ranges.chunks(BLOCK_RANGES_MAX).collect() };
+                        let mut sent_ready = false;
+                        let mut failed = false;
+                        for chunk in chunks {
+                            match z.call_fd(
+                                &ZReq::BeginBlockRanges {
+                                    source: source.clone(),
+                                    snapshot: snapshot.clone(),
+                                    ranges: chunk.to_vec(),
+                                },
+                                None,
+                            )? {
+                                (ZResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
+                                    if !sent_ready {
+                                        s.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size })?;
+                                        sent_ready = true;
+                                    }
+                                    forward_block_restore_pipe(&mut s, fd)?;
+                                    match z.call(&ZReq::RestoreStatus)? {
+                                        ZResp::Ok => {}
+                                        other => {
+                                            s.writer.flush()?;
+                                            s.writer.send_now(&zresp_to_msg(other))?;
+                                            failed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                (other, _) => {
+                                    s.writer.flush()?;
+                                    s.writer.send_now(&zresp_to_msg(other))?;
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !failed {
+                            s.writer.flush()?;
+                            s.writer.send_now(&Msg::RestoreDone)?;
+                        }
+                    }
                 }
             }
             other => bail!("unexpected message {other:?}"),

@@ -13,13 +13,13 @@ Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + Windows cr
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 
-Verifies pure offline Nix builds (`aws-lc-sys`, `zstd-sys`, `libzfs_core`/`libnvpair`), all six binaries installed in `$out/bin/` (`strata`, `strata-init`, `strata-netd`, `strata-server`, `strata-zfsd`, `strata-zvalidate`), `fmt`, and `clippy` with and without `strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc`. The dev sandbox has no Nix daemon.
+Verifies pure offline Nix builds (`aws-lc-sys`, `zstd-sys`, `libzfs_core`/`libnvpair`), all seven binaries installed in `$out/bin/` (`strata`, `strata-init`, `strata-mountd`, `strata-netd`, `strata-server`, `strata-zfsd`, `strata-zvalidate`), `fmt`, and `clippy` with and without `strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc`. The dev sandbox has no Nix daemon.
 
 ```sh
 nix build -L .#checks.x86_64-linux.{fmt,clippy,package}
 ```
 
-Expected: exit status 0 for all three checks; `$out/bin/` of `package` contains all six executables.
+Expected: exit status 0 for all three checks; `$out/bin/` of `package` contains all seven executables.
 
 Latest result: not run yet.
 
@@ -34,6 +34,12 @@ nix build -L .#checks.x86_64-linux.vm-backup-restore
 Expected: exit status 0 with every subtest passing: tree and isolation properties (including `logbias=latency` on `ds`), first backup full, incrementals/holds/retention (`strata:interval == 3900`), zvol source (`staleAfter` -> `21600`, no `/dev/zvol`), raw encrypted full/incremental/resumed sends, `strata-zvalidate` stream rejection, `snapshotPattern` mode, list and restore, replace (busy refusal, `home` replace + post-replace backup, incremental clone `snaps` replace + `promote` + `zfs destroy -r <old>` + post-replace backup), server status and non-root `strata-stale.service` textfile (`0644`), independent-sibling rebase and old-branch removal, privilege split, and wrong key / wrong server pin / key rotation / `Role::RestoreOnly` enforcement.
 
 Latest result: not run yet.
+
+## Real-ZFS `strata-mountd` & Model B block storage (pending NixOS VM wiring in M2 Step 4)
+
+Verifies on a real OpenZFS 2.4.4 kernel module: `strata-mountd` socket activation (`SO_PEERCRED` rejecting non-`strata-zfs`/non-root callers, strict dataset allowlist for `<pool>/strata/<client>/blk/<source>[.g<N>]` and `<pool>/strata/_clones/<id>`, `fstatfs` `ZFS_SUPER_MAGIC = 0x2fc12fc1` check, `fchown`/`fchmod(0700)` on `dir_fd`, `SCM_RIGHTS` fd passing, `Unmount`, `SweepClones`), non-root `strata-zfs` creating `<client>/blk/<source>` (`zfs create -u` with delegated `recordsize=64K/128K`, `direct=disabled`, `compression=zstd-3`, `checksum=blake3`, `dedup=off/on`), root-owned `strata-mountd` setting `canmount=noauto,readonly=on,mountpoint=/run/strata-mountd/<id>` for `_clones/*`, `O_DIRECT` + `direct=disabled` (`DMU_UNCACHEDIO`) writes and `FALLOC_FL_PUNCH_HOLE` discards via `BlockStore::open_at(dir_fd)`, `0400` read-only file modes between sessions, crash-resume `rebuild_l1_from_l0()`, and independent-sibling block rebase via RO clone + `copy_to()`. The sandbox has no real OpenZFS kernel module or root mount privilege.
+
+Latest result: pending NixOS server module + KVM test wiring (M2 Step 4).
 
 ## Power cuts and resume on real ZFS
 

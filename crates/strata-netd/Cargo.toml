@@ -15,6 +15,7 @@ clap.workspace = true
 env_logger.workspace = true
 log.workspace = true
 rustix.workspace = true
+strata-blockio.workspace = true
 strata-proto.workspace = true
 
 [lints]

@@ -1,29 +1,37 @@
-//! A source on the server is a set of independent datasets under `<pool>/strata/<client>/ds`:
-//! the original `<source>` and a sibling `<source>.g<N>` for each dataset rebase, N being the
-//! first generation received into it. Generations count up across the whole set; the head is
-//! the snapshot with the highest generation, wherever it lives.
+//! A source on the server is a set of independent datasets under either
+//! `<pool>/strata/<client>/ds` (ZFS datasets/zvols) or `<pool>/strata/<client>/blk` (raw sparse
+//! block stores): the original `<source>` and a sibling `<source>.g<N>` for each rebase, N being
+//! the first generation committed into it. Source names are strictly disjoint across `ds/` and
+//! `blk/`. Generations count up across the whole set; the head is the snapshot with the highest
+//! generation, wherever it lives.
 //!
-//! Dataset rebase, after a client restored snapshot S and replaced its data with it:
-//! 1. `set_rebase` aborts any partial `receive_resume_token` on current members and records
-//!    the set's generation at that moment in `strata:rebase:<source>` on `<client>/ds` (a
-//!    rebase onto the current head only clears any pending marker).
-//! 2. While the marker is active (`set.generation() <= recorded`), `Ready` reports `head: None`
-//!    so the client sends one full stream into a new independent sibling `<source>.g<N>` — no
-//!    clone, no `zfs promote`, and no `zfs rollback`.
-//! 3. Once the first snapshot on `<source>.g<N>` commits (`set.generation() > recorded`),
-//!    `finalize_rebase` clears `strata:rebase:<source>`. Subsequent backups increment normally
-//!    on `<source>.g<N>`, and retention prunes and destroys older members once empty.
+//! Dataset rebase (`ds/`): records the current generation in `strata:rebase:<source>` on
+//! `<client>/ds`. While active (`set.generation() <= recorded`), `Ready` reports `head: None` so
+//! the client sends one full stream into `<source>.g<N>`; commit clears the marker.
+//!
+//! Block rebase (`blk/`): records `<recorded_gen> <member>@<snap>` in `strata:rebase:<source>` on
+//! `<client>/blk`. While active (`set.generation() <= recorded_gen`), the next backup creates
+//! `<source>.g<N>`, mounts a short-lived RO clone of `<member>@<snap>` under
+//! `<pool>/strata/_clones/<id>`, copies `data`/`hashes`/`hashes.l1` via `BlockStore::copy_to`
+//! (no BRT, no permanent clones, no `zfs promote`), tears down the RO clone immediately, and
+//! clears `strata:rebase:<source>` once the first snapshot on `<source>.g<N>` commits.
 
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use rustix::fs::{Mode, OFlags};
+use strata_blockio::store::BlockStore;
 use strata_proto::fault;
-use strata_proto::msg::{ResumePoint, SnapshotInfo, SourceKind};
+use strata_proto::msg::{BlockGeometry, ResumePoint, SnapshotInfo, SourceKind};
 use strata_proto::names::{parse_server_snapshot_name, valid_name};
 use strata_zfs::{DsType, Snap, Zfs, ZfsError};
 use strata_zstream::token::ResumeToken;
 
-use crate::config::Retention;
+use crate::config::{Retention, ServerConfig};
+use crate::mountd::MountClient;
 use crate::retention::{Candidate, plan};
 
 pub const BASE_HOLD: &str = "strata-base";
+pub const IN_PROGRESS_PROP: &str = "strata:in_progress";
 pub const USER_PROPS: [&str; 4] = ["strata:gen", "strata:time", "strata:source", "strata:interval"];
 
 pub fn kind_matches(kind: SourceKind, t: DsType) -> bool {
@@ -38,12 +46,16 @@ pub fn kind_of(t: DsType) -> SourceKind {
 }
 
 /// The source a member dataset's last name component belongs to: `<source>` or
-/// `<source>.g<N>`.
+/// `<source>.g<N>` (with positive decimal `N`).
 pub fn member_source(leaf: &str) -> Option<&str> {
     let source = match leaf.split_once('.') {
         Some((s, g)) => {
             let n = g.strip_prefix('g')?;
-            if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+            if n.is_empty()
+                || n.starts_with('0')
+                || !n.bytes().all(|c| c.is_ascii_digit())
+                || !n.parse::<u64>().ok().is_some_and(|v| v > 0)
+            {
                 return None;
             }
             s
@@ -53,8 +65,8 @@ pub fn member_source(leaf: &str) -> Option<&str> {
     valid_name(source).then_some(source)
 }
 
-pub fn sibling(client_ds: &str, source: &str, generation: u64) -> String {
-    format!("{client_ds}/{source}.g{generation}")
+pub fn sibling(client_parent: &str, source: &str, generation: u64) -> String {
+    format!("{client_parent}/{source}.g{generation}")
 }
 
 pub fn snapshot_info(s: &Snap) -> SnapshotInfo {
@@ -136,6 +148,29 @@ impl SourceSet {
     }
 }
 
+pub enum LocatedSource {
+    None,
+    Dataset(SourceSet),
+    Block(SourceSet),
+    Collision { ds: SourceSet, blk: SourceSet },
+}
+
+pub fn locate_source(
+    zfs: &dyn Zfs,
+    client_ds: &str,
+    client_blk: &str,
+    source: &str,
+) -> Result<LocatedSource, ZfsError> {
+    let ds = SourceSet::load(zfs, client_ds, source)?;
+    let blk = SourceSet::load(zfs, client_blk, source)?;
+    Ok(match (!ds.members.is_empty(), !blk.members.is_empty()) {
+        (true, true) => LocatedSource::Collision { ds, blk },
+        (true, false) => LocatedSource::Dataset(ds),
+        (false, true) => LocatedSource::Block(blk),
+        (false, false) => LocatedSource::None,
+    })
+}
+
 pub fn full(ds: &str, snap: &str) -> String {
     format!("{ds}@{snap}")
 }
@@ -144,15 +179,26 @@ fn marker_prop(source: &str) -> String {
     format!("strata:rebase:{source}")
 }
 
-/// The generation recorded when `Rebase` arrived, if a rebase is still pending.
+/// The generation recorded when `Rebase` arrived on `ds/`, if a rebase is still pending.
 pub fn read_marker(zfs: &dyn Zfs, client_ds: &str, source: &str) -> Result<Option<u64>, ZfsError> {
     let Some(v) = zfs.get_prop(client_ds, &marker_prop(source))? else { return Ok(None) };
     Ok(v.parse().ok())
 }
 
-/// Records a pending independent-sibling rebase onto `name`, aborting any pre-existing
-/// partial receive token so a stale resume cannot bypass the rebase. A rebase onto the
-/// current head clears any pending marker.
+/// Parses `strata:rebase:<source>` on `<client>/blk`, stored as `<recorded_gen> <member>@<snap>`.
+pub fn read_block_rebase(zfs: &dyn Zfs, client_blk: &str, source: &str) -> Result<Option<(u64, String)>, ZfsError> {
+    if !zfs.exists(client_blk)? {
+        return Ok(None);
+    }
+    let Some(v) = zfs.get_prop(client_blk, &marker_prop(source))? else { return Ok(None) };
+    let Some((gen_s, target)) = v.split_once(' ') else { return Ok(None) };
+    let Ok(recorded) = gen_s.parse::<u64>() else { return Ok(None) };
+    Ok(Some((recorded, target.to_string())))
+}
+
+/// Records a pending independent-sibling rebase onto `name` for a `ds/` source, aborting any
+/// pre-existing partial receive token so a stale resume cannot bypass the rebase. A rebase onto
+/// the current head clears any pending marker.
 pub fn set_rebase(zfs: &dyn Zfs, set: &SourceSet, name: &str) -> anyhow::Result<()> {
     let (_, s) = set.find(name).ok_or_else(|| anyhow::anyhow!("no snapshot {name} of {}", set.source))?;
     for m in &set.members {
@@ -170,7 +216,7 @@ pub fn set_rebase(zfs: &dyn Zfs, set: &SourceSet, name: &str) -> anyhow::Result<
     Ok(())
 }
 
-/// Clears `strata:rebase:<source>` once the first snapshot on `<source>.g<N>` has committed.
+/// Clears `strata:rebase:<source>` on `ds/` once the first snapshot on `<source>.g<N>` commits.
 /// Returns `true` while the rebase is still waiting for its full receive to commit.
 pub fn finalize_rebase(zfs: &dyn Zfs, client_ds: &str, source: &str) -> anyhow::Result<bool> {
     let Some(recorded) = read_marker(zfs, client_ds, source)? else { return Ok(false) };
@@ -181,6 +227,367 @@ pub fn finalize_rebase(zfs: &dyn Zfs, client_ds: &str, source: &str) -> anyhow::
     zfs.inherit(client_ds, &marker_prop(source))?;
     fault::point("zfsd.rebase.cleared");
     Ok(false)
+}
+
+/// Records a pending independent-sibling block rebase onto `name` (`<recorded_gen> <member>@<snap>`)
+/// on `<client>/blk`, rolling back any uncommitted `strata:in_progress` member first. A rebase
+/// onto the current head clears any pending marker.
+pub fn set_block_rebase(zfs: &dyn Zfs, mount: &MountClient, set: &SourceSet, name: &str) -> anyhow::Result<()> {
+    let (member_ds, s) = set.find(name).ok_or_else(|| anyhow::anyhow!("no snapshot {name} of {}", set.source))?;
+    let target_full = full(member_ds, &s.name);
+    let target_guid = s.guid;
+    let is_head = set.head().is_some_and(|(_, h)| h.guid == target_guid);
+
+    for m in &set.members {
+        if zfs.get_prop(m, IN_PROGRESS_PROP)?.is_some() {
+            rollback_block_member(zfs, mount, m, true)?;
+        }
+    }
+
+    let prop = marker_prop(&set.source);
+    if is_head {
+        zfs.inherit(&set.client_ds, &prop)?;
+        return Ok(());
+    }
+    let marker_val = format!("{} {target_full}", set.generation());
+    zfs.set_props(&set.client_ds, &[(prop.as_str(), marker_val.as_str())])?;
+    Ok(())
+}
+
+/// Clears `strata:rebase:<source>` on `blk/` once a generation newer than the recorded rebase
+/// generation has committed. Returns `Some(origin_snap)` while the rebase is still pending.
+pub fn finalize_block_rebase(zfs: &dyn Zfs, client_blk: &str, source: &str) -> anyhow::Result<Option<String>> {
+    let Some((recorded, target)) = read_block_rebase(zfs, client_blk, source)? else { return Ok(None) };
+    let set = SourceSet::load(zfs, client_blk, source)?;
+    if set.generation() <= recorded {
+        return Ok(Some(target));
+    }
+    zfs.inherit(client_blk, &marker_prop(source))?;
+    Ok(None)
+}
+
+pub fn sweep_clones(zfs: &dyn Zfs, mount: &MountClient, clones_root: &str) -> anyhow::Result<usize> {
+    if !zfs.exists(clones_root)? {
+        return Ok(0);
+    }
+    let children = zfs.children(clones_root)?;
+    if let Err(e) = mount.sweep_clones(zfs, clones_root) {
+        if children.is_empty() {
+            log::debug!("startup clone sweep skipped ({clones_root} is empty): {e}");
+            return Ok(0);
+        }
+        log::warn!("startup mountd sweep_clones failed: {e}");
+    }
+    let mut destroyed = 0usize;
+    for child in children {
+        match zfs.destroy(&child) {
+            Ok(()) => {
+                destroyed += 1;
+                log::info!("swept leftover RO clone {child}");
+            }
+            Err(e) => log::warn!("could not destroy leftover RO clone {child}: {e}"),
+        }
+    }
+    Ok(destroyed)
+}
+
+pub struct RoClone {
+    pub clone_ds: String,
+    pub dir_fd: OwnedFd,
+}
+
+impl RoClone {
+    pub fn create(zfs: &dyn Zfs, mount: &MountClient, clones_root: &str, origin_snap: &str) -> anyhow::Result<Self> {
+        let r = strata_proto::crypto::random32();
+        let id = u64::from_le_bytes(r[..8].try_into().unwrap());
+        let clone_ds = format!("{clones_root}/c-{id:016x}");
+        // Clone inherits mountpoint=none and readonly=on from _clones; root strata-mountd
+        // applies canmount=noauto,readonly=on,mountpoint=/run/strata-mountd/<id> on MountOpen.
+        zfs.clone_snapshot(origin_snap, &clone_ds, &[("readonly", "on")])?;
+        match mount.mount_open(zfs, &clone_ds, true) {
+            Ok(dir_fd) => Ok(Self { clone_ds, dir_fd }),
+            Err(e) => {
+                let _ = mount.unmount(zfs, &clone_ds);
+                let _ = zfs.destroy(&clone_ds);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn close(self, zfs: &dyn Zfs, mount: &MountClient) {
+        let clone_ds = self.clone_ds;
+        // Drop dir_fd before unmounting so the mountpoint is never EBUSY.
+        drop(self.dir_fd);
+        if let Err(e) = mount.unmount(zfs, &clone_ds) {
+            log::warn!("unmounting RO clone {clone_ds}: {e}");
+        }
+        if let Err(e) = zfs.destroy(&clone_ds) {
+            log::warn!("destroying RO clone {clone_ds}: {e}");
+        }
+    }
+}
+
+pub fn set_files_readonly(dir_fd: BorrowedFd<'_>) -> anyhow::Result<()> {
+    let mode = Mode::from_raw_mode(0o400);
+    for name in ["data", "hashes", "hashes.l1"] {
+        match rustix::fs::openat(dir_fd, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => rustix::fs::fchmod(&fd, mode).map_err(std::io::Error::from)?,
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        }
+    }
+    Ok(())
+}
+
+/// Cleans up an aborted or discarded block write session. Committed members roll back to head,
+/// clear `strata:in_progress`, and return to mode `0400`; 0-snapshot members are unmounted and
+/// destroyed when `destroy_if_empty` is true.
+pub fn rollback_block_member(
+    zfs: &dyn Zfs,
+    mount: &MountClient,
+    ds: &str,
+    destroy_if_empty: bool,
+) -> anyhow::Result<()> {
+    if !zfs.exists(ds)? {
+        return Ok(());
+    }
+    if !zfs.snapshots(ds, &[])?.is_empty() {
+        zfs.rollback(ds)?;
+        zfs.inherit(ds, IN_PROGRESS_PROP)?;
+        let dir_fd = mount.mount_open(zfs, ds, false)?;
+        set_files_readonly(dir_fd.as_fd())?;
+        drop(dir_fd);
+    } else if destroy_if_empty {
+        mount.unmount(zfs, ds)?;
+        zfs.destroy(ds)?;
+    } else if let Ok(dir_fd) = mount.mount_open(zfs, ds, false) {
+        let _ = set_files_readonly(dir_fd.as_fd());
+    }
+    Ok(())
+}
+
+fn ensure_block_dataset(
+    zfs: &dyn Zfs,
+    cfg: &ServerConfig,
+    client: &str,
+    source: &str,
+    ds: &str,
+) -> Result<(), ZfsError> {
+    if zfs.exists(ds)? {
+        return Ok(());
+    }
+    let opts = cfg.block_source_opts(client, source);
+    let dedup = if opts.dedup { "on" } else { "off" };
+    // Non-delegated properties (atime/exec/setuid/devices/volmode/sync/primarycache/logbias)
+    // are inherited from <pool>/strata and <client>/blk; canmount defaults to on for new children.
+    let props = [
+        ("recordsize", opts.zfs_recordsize()),
+        ("direct", "disabled"),
+        ("compression", "zstd-3"),
+        ("checksum", "blake3"),
+        ("dedup", dedup),
+    ];
+    zfs.create(ds, &props)
+}
+
+pub enum BlockOpenError {
+    Conflict(String),
+    NotFound(String),
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for BlockOpenError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Internal(e)
+    }
+}
+
+impl From<ZfsError> for BlockOpenError {
+    fn from(e: ZfsError) -> Self {
+        Self::Internal(e.into())
+    }
+}
+
+impl From<strata_blockio::Error> for BlockOpenError {
+    fn from(e: strata_blockio::Error) -> Self {
+        Self::Internal(e.into())
+    }
+}
+
+pub struct OpenedBlockWrite {
+    pub target_ds: String,
+    pub generation: u64,
+    pub head: Option<(String, u64)>,
+    pub in_progress: bool,
+    pub rebase_pending: bool,
+    pub dir_fd: OwnedFd,
+    pub store: BlockStore,
+}
+
+pub fn open_block_write(
+    zfs: &dyn Zfs,
+    mount: &MountClient,
+    cfg: &ServerConfig,
+    client: &str,
+    source: &str,
+    geom: BlockGeometry,
+) -> Result<OpenedBlockWrite, BlockOpenError> {
+    let client_blk = cfg.client_blk(client);
+    if !zfs.exists(&client_blk)? {
+        return Err(BlockOpenError::NotFound(format!(
+            "no block dataset tree for client {client}; strata-init creates it"
+        )));
+    }
+    let rebase_target = finalize_block_rebase(zfs, &client_blk, source)?;
+    let set = SourceSet::load(zfs, &client_blk, source)?;
+    if let Err(e) = finalize_head(zfs, &set) {
+        log::warn!("{client_blk}/{source}: repairing holds: {e}");
+    }
+    let server_gen = set.generation();
+    let next_gen = server_gen + 1;
+    let next_gen_s = next_gen.to_string();
+    let head_ref = set.head().map(|(_, s)| (s.name.clone(), s.guid));
+
+    let mut in_progress_ds = None;
+    for m in &set.members {
+        if zfs.get_prop(m, IN_PROGRESS_PROP)?.is_some() {
+            in_progress_ds = Some(m.clone());
+            break;
+        }
+    }
+
+    if let Some(ip_ds) = in_progress_ds {
+        let dir_fd = mount.mount_open(zfs, &ip_ds, false)?;
+        let mut store = BlockStore::open_at(dir_fd.as_fd(), false, Some((geom.size_bytes, geom.block_size)))?;
+        if store.block_size() != geom.block_size {
+            return Err(BlockOpenError::Conflict(format!(
+                "source {source} uses block_size {}, got {}",
+                store.block_size(),
+                geom.block_size
+            )));
+        }
+        // Unconditionally rebuild L1 from L0 after a crash so stale L1 entries can never hide
+        // blocks written between fdatasync(hashes) and fdatasync(hashes.l1).
+        store.rebuild_l1_from_l0()?;
+        if store.logical_size() != geom.size_bytes {
+            store.resize(geom.size_bytes)?;
+        }
+        let rebase_pending = rebase_target.is_some();
+        let rebase_head = rebase_target.as_deref().and_then(|orig| {
+            set.snaps.iter().find(|(m, s)| full(m, &s.name) == orig).map(|(_, s)| (s.name.clone(), s.guid))
+        });
+        return Ok(OpenedBlockWrite {
+            target_ds: ip_ds,
+            generation: server_gen,
+            head: if rebase_pending { rebase_head } else { head_ref },
+            in_progress: true,
+            rebase_pending,
+            dir_fd,
+            store,
+        });
+    }
+
+    if let Some(origin_snap) = rebase_target {
+        let Some((_, origin_s)) = set.snaps.iter().find(|(m, s)| full(m, &s.name) == origin_snap) else {
+            return Err(BlockOpenError::NotFound(format!("rebase target {origin_snap} no longer exists")));
+        };
+        let rebase_head = (origin_s.name.clone(), origin_s.guid);
+        let target_ds = sibling(&client_blk, source, next_gen);
+        if zfs.exists(&target_ds)? {
+            // Leftover sibling from a crash during copy_to before strata:in_progress was set.
+            if !zfs.snapshots(&target_ds, &[])?.is_empty() {
+                return Err(BlockOpenError::Internal(anyhow::anyhow!(
+                    "rebase sibling {target_ds} already exists with snapshots"
+                )));
+            }
+            mount.unmount(zfs, &target_ds)?;
+            zfs.destroy(&target_ds)?;
+        }
+        ensure_block_dataset(zfs, cfg, client, source, &target_ds)?;
+        let ro = RoClone::create(zfs, mount, &cfg.clones_root(), &origin_snap)?;
+        let copy_res = (|| -> Result<(OwnedFd, BlockStore), BlockOpenError> {
+            let mut src_store = BlockStore::open_at(ro.dir_fd.as_fd(), true, None)?;
+            if src_store.block_size() != geom.block_size {
+                return Err(BlockOpenError::Conflict(format!(
+                    "source {source} uses block_size {}, got {}",
+                    src_store.block_size(),
+                    geom.block_size
+                )));
+            }
+            let dst_dir_fd = mount.mount_open(zfs, &target_ds, false)?;
+            let mut dst_store = BlockStore::open_at(
+                dst_dir_fd.as_fd(),
+                false,
+                Some((src_store.logical_size(), src_store.block_size())),
+            )?;
+            src_store.copy_to(&mut dst_store)?;
+            Ok((dst_dir_fd, dst_store))
+        })();
+        ro.close(zfs, mount);
+        let (dst_dir_fd, mut dst_store) = match copy_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = mount.unmount(zfs, &target_ds);
+                let _ = zfs.destroy(&target_ds);
+                return Err(e);
+            }
+        };
+        // Set strata:in_progress only after copy_to completes so a crash mid-copy cleanly re-copies.
+        zfs.set_props(&target_ds, &[(IN_PROGRESS_PROP, next_gen_s.as_str())])?;
+        if dst_store.logical_size() != geom.size_bytes {
+            dst_store.resize(geom.size_bytes)?;
+        }
+        return Ok(OpenedBlockWrite {
+            target_ds,
+            generation: server_gen,
+            head: Some(rebase_head),
+            in_progress: false,
+            rebase_pending: true,
+            dir_fd: dst_dir_fd,
+            store: dst_store,
+        });
+    }
+
+    let (target_ds, is_existing_head) = match set.head() {
+        Some((head_ds, _)) => (head_ds.clone(), true),
+        None => (format!("{client_blk}/{source}"), false),
+    };
+    if !is_existing_head {
+        ensure_block_dataset(zfs, cfg, client, source, &target_ds)?;
+    }
+    let dir_fd = mount.mount_open(zfs, &target_ds, false)?;
+    // Mark strata:in_progress before modifying any backing file so a crash always triggers rebuild_l1_from_l0().
+    zfs.set_props(&target_ds, &[(IN_PROGRESS_PROP, next_gen_s.as_str())])?;
+    let mut store = match BlockStore::open_at(dir_fd.as_fd(), false, Some((geom.size_bytes, geom.block_size))) {
+        Ok(s) => s,
+        Err(e) => {
+            drop(dir_fd);
+            let _ = rollback_block_member(zfs, mount, &target_ds, !is_existing_head);
+            return Err(e.into());
+        }
+    };
+    if store.block_size() != geom.block_size {
+        let actual = store.block_size();
+        drop(store);
+        drop(dir_fd);
+        let _ = rollback_block_member(zfs, mount, &target_ds, !is_existing_head);
+        return Err(BlockOpenError::Conflict(format!(
+            "source {source} uses block_size {actual}, got {}",
+            geom.block_size
+        )));
+    }
+    if store.logical_size() != geom.size_bytes {
+        store.resize(geom.size_bytes)?;
+    }
+    Ok(OpenedBlockWrite {
+        target_ds,
+        generation: server_gen,
+        head: head_ref,
+        in_progress: false,
+        rebase_pending: false,
+        dir_fd,
+        store,
+    })
 }
 
 /// Puts the `strata-base` hold on the newest snapshot and takes it off every other one.
@@ -199,9 +606,15 @@ pub fn finalize_head(zfs: &dyn Zfs, set: &SourceSet) -> anyhow::Result<()> {
 }
 
 /// Applies retention across the set, then destroys members left with no snapshots at all
-/// (an abandoned sibling whose snapshots were all pruned). Snapshots with external clones or
-/// holds are skipped. Returns what was destroyed.
-pub fn prune(zfs: &dyn Zfs, set: &SourceSet, policy: Retention, now: i64) -> anyhow::Result<Vec<String>> {
+/// (an abandoned sibling whose snapshots were all pruned). For block sources (`mount.is_some()`),
+/// unmounts empty siblings via `MountClient` before destroying. Returns what was destroyed.
+pub fn prune(
+    zfs: &dyn Zfs,
+    mount: Option<&MountClient>,
+    set: &SourceSet,
+    policy: Retention,
+    now: i64,
+) -> anyhow::Result<Vec<String>> {
     let cands: Vec<Candidate> = set
         .snaps
         .iter()
@@ -223,7 +636,14 @@ pub fn prune(zfs: &dyn Zfs, set: &SourceSet, policy: Retention, now: i64) -> any
         if Some(m.as_str()) == head_ds
             || !zfs.snapshots(m, &[])?.is_empty()
             || zfs.get_prop(m, "receive_resume_token")?.is_some()
+            || zfs.get_prop(m, IN_PROGRESS_PROP)?.is_some()
         {
+            continue;
+        }
+        if let Some(mc) = mount
+            && let Err(e) = mc.unmount(zfs, m)
+        {
+            log::info!("kept empty block member {m}: unmount failed: {e}");
             continue;
         }
         match zfs.destroy(m) {
@@ -249,9 +669,44 @@ mod tests {
     fn member_names() {
         assert_eq!(member_source("home"), Some("home"));
         assert_eq!(member_source("home.g12"), Some("home"));
+        assert_eq!(member_source("home.g0"), None);
+        assert_eq!(member_source("home.g01"), None);
         assert_eq!(member_source("home.g"), None);
         assert_eq!(member_source("home.x1"), None);
         assert_eq!(member_source("_server"), None);
+    }
+
+    #[test]
+    fn locate_source_enforces_ds_blk_disjointness() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/nas", &[]).unwrap();
+        z.create("tank/strata/nas/ds", &[]).unwrap();
+        z.create("tank/strata/nas/blk", &[]).unwrap();
+        z.create("tank/strata/nas/ds/home", &[]).unwrap();
+        z.create("tank/strata/nas/blk/vm1", &[]).unwrap();
+
+        assert!(matches!(
+            locate_source(&z, "tank/strata/nas/ds", "tank/strata/nas/blk", "home").unwrap(),
+            LocatedSource::Dataset(_)
+        ));
+        assert!(matches!(
+            locate_source(&z, "tank/strata/nas/ds", "tank/strata/nas/blk", "vm1").unwrap(),
+            LocatedSource::Block(_)
+        ));
+        assert!(matches!(
+            locate_source(&z, "tank/strata/nas/ds", "tank/strata/nas/blk", "missing").unwrap(),
+            LocatedSource::None
+        ));
+
+        // Same source name in both ds/ and blk/ must report Collision.
+        z.create("tank/strata/nas/blk/home", &[]).unwrap();
+        assert!(matches!(
+            locate_source(&z, "tank/strata/nas/ds", "tank/strata/nas/blk", "home").unwrap(),
+            LocatedSource::Collision { .. }
+        ));
     }
 
     #[test]
@@ -269,7 +724,8 @@ mod tests {
         finalize_head(&z, &set).unwrap();
         assert!(z.holds("p/ds/d@strata-20260101T000000Z-g1").unwrap().is_empty());
         assert_eq!(z.holds("p/ds/d@strata-20260101T000001Z-g2").unwrap(), vec![BASE_HOLD]);
-        let destroyed = prune(&z, &set, Retention { keep: 1, dailies: 0 }, strata_proto::names::unix_now()).unwrap();
+        let destroyed =
+            prune(&z, None, &set, Retention { keep: 1, dailies: 0 }, strata_proto::names::unix_now()).unwrap();
         assert_eq!(destroyed, vec!["p/ds/d@strata-20260101T000000Z-g1"]);
         assert_eq!(z.snapshots("p/ds/d", &[]).unwrap().len(), 2, "foreign snapshot untouched");
     }

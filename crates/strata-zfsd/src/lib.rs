@@ -2,6 +2,7 @@ pub mod admin;
 pub mod auth;
 pub mod config;
 pub mod init;
+pub mod mountd;
 pub mod ops;
 pub mod retention;
 pub mod server;

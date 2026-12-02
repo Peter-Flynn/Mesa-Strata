@@ -7,36 +7,50 @@
 //!       -> Challenge (5s TTL, single-use) -> VerifyClient -> Authenticated(client, Role)
 //! ```
 //!
-//! `Role::RestoreOnly` permits only `ListSources`, `ListSnapshots`, `BeginRestore`,
-//! `RestoreStatus`, and `Abort`; all mutating operations require `Role::ReadWrite`.
+//! `Role::RestoreOnly` permits only `ListSources`, `ListSnapshots`, `HashRange` (snapshot),
+//! `BeginRestore`, `BeginBlockRanges`, `RestoreStatus`, and `Abort`; all mutating operations
+//! require `Role::ReadWrite`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::File;
+use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags};
+use rustix::fs::OFlags;
+use rustix::pipe::PipeFlags;
+use strata_blockio::hash::{HASH_ZERO, MAX_EXTENT_BYTES, block_len, valid_block_size};
+use strata_blockio::pipe::{ReadOp, WriteOp};
+use strata_blockio::store::BlockStore;
 use strata_proto::crypto::{
     Ed25519PublicKey, Ed25519Seed, Role, TlsEkm, client_auth_message, is_valid_tls13_server_verify,
 };
 use strata_proto::fault;
 use strata_proto::local::{LocalListener, LocalSock};
-use strata_proto::msg::{ErrorCode, RejectReason, ResumePoint, SUPPORTED_VERSIONS, SourceKind};
+use strata_proto::msg::{BlockGeometry, ErrorCode, RejectReason, ResumePoint, SUPPORTED_VERSIONS, SourceKind};
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
-use strata_proto::zipc::{ZReq, ZResp};
+use strata_proto::zipc::{HASH_CHUNK_MAX, ZReq, ZResp};
 use strata_zfs::{Job, RecvOpts, SendFlags, ZValidate, ZValidateOpts, ZValidateStatus, Zfs, ZfsError};
 
 use crate::auth::{AuthStore, MAX_RESTORE_TOKEN_TTL_SECS};
 use crate::config::{ClientKeys, ServerConfig};
+use crate::mountd::MountClient;
 use crate::ops::{
-    SourceSet, finalize_head, finalize_rebase, full, is_ancestor, kind_matches, kind_of, member_source, prune,
-    set_rebase, sibling, snapshot_info,
+    BlockOpenError, IN_PROGRESS_PROP, LocatedSource, RoClone, SourceSet, finalize_block_rebase, finalize_head,
+    finalize_rebase, full, is_ancestor, kind_matches, kind_of, locate_source, member_source, open_block_write, prune,
+    rollback_block_member, set_block_rebase, set_rebase, sibling, snapshot_info, sweep_clones,
 };
 
 const BUSY_RETRY_MS: u32 = 30_000;
 // Allows busy HDD pools to finish syncing the final TXG and persist receive_resume_token before SIGKILL.
 const GRACEFUL_WAIT: Duration = Duration::from_secs(20);
 pub const MAX_IPC_CONNS: usize = 64;
+const MAX_CACHED_CLONES: usize = 2;
 
 struct IpcSemaphore {
     active: Mutex<usize>,
@@ -72,6 +86,7 @@ impl Drop for IpcPermit {
 pub struct Server {
     pub cfg: ServerConfig,
     pub zfs: Arc<dyn Zfs>,
+    pub mount: MountClient,
     server_seed: Ed25519Seed,
     server_pubkey: Ed25519PublicKey,
     client_keys: BTreeMap<String, ClientKeys>,
@@ -109,10 +124,15 @@ impl Server {
         client_keys: BTreeMap<String, ClientKeys>,
         max_ipc_conns: usize,
     ) -> Arc<Server> {
+        let mount = MountClient::for_config(&cfg, &*zfs);
+        if let Err(e) = sweep_clones(&*zfs, &mount, &cfg.clones_root()) {
+            log::warn!("startup clone sweep failed: {e}");
+        }
         let server_pubkey = server_seed.public_key();
         Arc::new(Server {
             cfg,
             zfs,
+            mount,
             server_seed,
             server_pubkey,
             client_keys,
@@ -245,6 +265,485 @@ fn handle_admin_conn(srv: &Server, sock: &LocalSock) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct BlockError {
+    code: ErrorCode,
+    message: String,
+}
+
+impl BlockError {
+    fn from_blockio(e: &strata_blockio::Error) -> Self {
+        let code = match e {
+            strata_blockio::Error::HashMismatch { .. }
+            | strata_blockio::Error::InvalidGeometry(_)
+            | strata_blockio::Error::Pipe(_) => ErrorCode::Validation,
+            _ => ErrorCode::Internal,
+        };
+        Self { code, message: e.to_string() }
+    }
+}
+
+struct HashRangeCtrl {
+    level: u8,
+    start_index: u64,
+    count: u32,
+    reply: SyncSender<Result<Vec<[u8; 16]>, BlockError>>,
+}
+
+struct BlockWriterHandle {
+    ctrl_tx: Option<Sender<HashRangeCtrl>>,
+    wake_w: Option<OwnedFd>,
+    cp_rx: Receiver<(u64, Result<(), BlockError>)>,
+    thread: Option<JoinHandle<Result<(), BlockError>>>,
+}
+
+impl BlockWriterHandle {
+    fn spawn(dir_fd: OwnedFd, store: BlockStore) -> anyhow::Result<(Self, OwnedFd)> {
+        let (pipe_r, pipe_w) = strata_zfs::pipe()?;
+        let (wake_r, wake_w) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+        let (ctrl_tx, ctrl_rx) = mpsc::channel();
+        let (cp_tx, cp_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || block_writer_thread(dir_fd, store, pipe_r, wake_r, ctrl_rx, cp_tx));
+        Ok((Self { ctrl_tx: Some(ctrl_tx), wake_w: Some(wake_w), cp_rx, thread: Some(thread) }, pipe_w))
+    }
+
+    fn hash_range(&self, level: u8, start_index: u64, count: u32) -> Result<Vec<[u8; 16]>, Option<BlockError>> {
+        let Some(tx) = &self.ctrl_tx else {
+            return Err(None);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx.send(HashRangeCtrl { level, start_index, count, reply: reply_tx }).is_err() {
+            return Err(None);
+        }
+        if let Some(w) = &self.wake_w {
+            let _ = rustix::io::write(w, &[1u8]);
+        }
+        match reply_rx.recv() {
+            Ok(Ok(hashes)) => Ok(hashes),
+            Ok(Err(e)) => Err(Some(e)),
+            Err(_) => Err(None),
+        }
+    }
+
+    fn wait_checkpoint(&self, seq: u64) -> Result<(), Option<BlockError>> {
+        match self.cp_rx.recv() {
+            Ok((got_seq, Ok(()))) if got_seq == seq => Ok(()),
+            Ok((got_seq, Ok(()))) => Err(Some(BlockError {
+                code: ErrorCode::Validation,
+                message: format!("checkpoint sequence mismatch: expected {seq}, got {got_seq}"),
+            })),
+            Ok((_, Err(e))) => Err(Some(e)),
+            Err(_) => Err(None),
+        }
+    }
+
+    fn join_commit(mut self) -> Result<(), BlockError> {
+        // Keep ctrl_tx/wake_w alive until the thread finishes draining pipe_r + WriteOp::Finish.
+        let res = match self.thread.take() {
+            Some(t) => t.join().unwrap_or_else(|_| {
+                Err(BlockError { code: ErrorCode::Internal, message: "block writer thread panicked".into() })
+            }),
+            None => Ok(()),
+        };
+        self.ctrl_tx.take();
+        self.wake_w.take();
+        res
+    }
+
+    fn abort_and_join(mut self) -> Result<(), BlockError> {
+        self.ctrl_tx.take();
+        self.wake_w.take();
+        match self.thread.take() {
+            Some(t) => t.join().unwrap_or_else(|_| {
+                Err(BlockError { code: ErrorCode::Internal, message: "block writer thread panicked".into() })
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+fn block_writer_thread(
+    _dir_fd: OwnedFd,
+    mut store: BlockStore,
+    pipe_r: OwnedFd,
+    wake_r: OwnedFd,
+    ctrl_rx: Receiver<HashRangeCtrl>,
+    cp_tx: Sender<(u64, Result<(), BlockError>)>,
+) -> Result<(), BlockError> {
+    let mut pipe_file = File::from(pipe_r);
+    let mut scratch = [0u8; 64];
+    loop {
+        let mut fds = [PollFd::new(&pipe_file, PollFlags::IN), PollFd::new(&wake_r, PollFlags::IN)];
+        loop {
+            match rustix::event::poll(&mut fds, None) {
+                Ok(_) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(BlockError { code: ErrorCode::Internal, message: format!("poll failed: {e}") }),
+            }
+        }
+        // Drain data pipe before control requests so HashRange reflects all already-queued writes.
+        if fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+            match WriteOp::read_from(&mut pipe_file) {
+                Ok(Some(WriteOp::Extent { offset, hashes, data })) => {
+                    store.write_extent(offset, &data, &hashes).map_err(|e| BlockError::from_blockio(&e))?;
+                }
+                Ok(Some(WriteOp::Discard { offset, len })) => {
+                    store.discard(offset, len).map_err(|e| BlockError::from_blockio(&e))?;
+                }
+                Ok(Some(WriteOp::Checkpoint { seq })) => match store.checkpoint() {
+                    Ok(()) => {
+                        let _ = cp_tx.send((seq, Ok(())));
+                    }
+                    Err(e) => {
+                        let be = BlockError::from_blockio(&e);
+                        let _ = cp_tx.send((seq, Err(be.clone())));
+                        return Err(be);
+                    }
+                },
+                Ok(Some(WriteOp::Finish)) => {
+                    store.checkpoint().map_err(|e| BlockError::from_blockio(&e))?;
+                    store.set_writable(false).map_err(|e| BlockError::from_blockio(&e))?;
+                    return Ok(());
+                }
+                Ok(None) => {
+                    return Err(BlockError {
+                        code: ErrorCode::Validation,
+                        message: "block write stream closed before Finish".into(),
+                    });
+                }
+                Err(e) => return Err(BlockError::from_blockio(&e)),
+            }
+            continue;
+        }
+        if fds[1].revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+            loop {
+                match rustix::io::read(&wake_r, &mut scratch) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            loop {
+                match ctrl_rx.try_recv() {
+                    Ok(req) => {
+                        let res = store
+                            .read_hash_range(req.level, req.start_index, req.count)
+                            .map_err(|e| BlockError::from_blockio(&e));
+                        let _ = req.reply.send(res);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(BlockError { code: ErrorCode::Validation, message: "block writer aborted".into() });
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct CancelPipeWriter {
+    pipe_w: OwnedFd,
+    cancel_r: OwnedFd,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl io::Write for CancelPipeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "block restore aborted"));
+            }
+            match rustix::io::write(&self.pipe_w, buf) {
+                Ok(n) => return Ok(n),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::AGAIN) => {
+                    let mut fds =
+                        [PollFd::new(&self.pipe_w, PollFlags::OUT), PollFd::new(&self.cancel_r, PollFlags::IN)];
+                    match rustix::event::poll(&mut fds, None) {
+                        Ok(_) => {}
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                    if fds[1].revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+                        || self.cancelled.load(Ordering::Relaxed)
+                    {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "block restore aborted"));
+                    }
+                    if fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+                        return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BlockReaderHandle {
+    cancelled: Arc<AtomicBool>,
+    cancel_w: Option<OwnedFd>,
+    thread: Option<JoinHandle<Result<(), BlockError>>>,
+}
+
+impl BlockReaderHandle {
+    fn spawn(store: BlockStore, plan: BlockReadPlan) -> anyhow::Result<(Self, OwnedFd)> {
+        let (pipe_r, pipe_w) = strata_zfs::pipe()?;
+        // Set O_NONBLOCK on the write end only (distinct open file description from pipe_r) so
+        // CancelPipeWriter can poll pipe_w alongside cancel_r when the pipe buffer fills.
+        let fl = rustix::fs::fcntl_getfl(&pipe_w)?;
+        rustix::fs::fcntl_setfl(&pipe_w, fl | OFlags::NONBLOCK)?;
+        let (cancel_r, cancel_w) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = cancelled.clone();
+        let thread = std::thread::spawn(move || {
+            let writer = CancelPipeWriter { pipe_w, cancel_r, cancelled: cancel_flag.clone() };
+            block_reader_thread(store, plan, writer, &cancel_flag)
+        });
+        Ok((Self { cancelled, cancel_w: Some(cancel_w), thread: Some(thread) }, pipe_r))
+    }
+
+    fn join_finish(mut self) -> Result<(), BlockError> {
+        let res = match self.thread.take() {
+            Some(t) => t.join().unwrap_or_else(|_| {
+                Err(BlockError { code: ErrorCode::Internal, message: "block reader thread panicked".into() })
+            }),
+            None => Ok(()),
+        };
+        self.cancel_w.take();
+        res
+    }
+
+    fn abort_and_join(mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        // Dropping cancel_w triggers POLLHUP on cancel_r immediately even if pipe_r stays open.
+        self.cancel_w.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct ExtentBatcher {
+    pipe: CancelPipeWriter,
+    pending_ext_off: Option<u64>,
+    pending_ext_data: Vec<u8>,
+    pending_ext_hashes: Vec<[u8; 16]>,
+    pending_disc: Option<(u64, u64)>,
+}
+
+impl ExtentBatcher {
+    fn new(pipe: CancelPipeWriter) -> Self {
+        Self {
+            pipe,
+            pending_ext_off: None,
+            pending_ext_data: Vec::with_capacity(MAX_EXTENT_BYTES),
+            pending_ext_hashes: Vec::new(),
+            pending_disc: None,
+        }
+    }
+
+    fn flush_extent(&mut self) -> Result<(), BlockError> {
+        if let Some(offset) = self.pending_ext_off.take() {
+            let op = ReadOp::Extent {
+                offset,
+                hashes: std::mem::take(&mut self.pending_ext_hashes),
+                data: std::mem::take(&mut self.pending_ext_data),
+            };
+            op.write_to(&mut self.pipe).map_err(|e| BlockError::from_blockio(&e))?;
+        }
+        Ok(())
+    }
+
+    fn flush_discard(&mut self) -> Result<(), BlockError> {
+        if let Some((offset, len)) = self.pending_disc.take() {
+            ReadOp::Discard { offset, len }.write_to(&mut self.pipe).map_err(|e| BlockError::from_blockio(&e))?;
+        }
+        Ok(())
+    }
+
+    fn flush_all(&mut self) -> Result<(), BlockError> {
+        self.flush_extent()?;
+        self.flush_discard()
+    }
+
+    fn push_block(&mut self, offset: u64, hash: [u8; 16], data: &[u8]) -> Result<(), BlockError> {
+        self.flush_discard()?;
+        let can_extend = self.pending_ext_off.is_some_and(|start| {
+            start + self.pending_ext_data.len() as u64 == offset
+                && self.pending_ext_data.len() + data.len() <= MAX_EXTENT_BYTES
+        });
+        if !can_extend {
+            self.flush_extent()?;
+            self.pending_ext_off = Some(offset);
+        }
+        self.pending_ext_data.extend_from_slice(data);
+        self.pending_ext_hashes.push(hash);
+        Ok(())
+    }
+
+    fn push_discard(&mut self, offset: u64, len: u64) -> Result<(), BlockError> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.flush_extent()?;
+        match &mut self.pending_disc {
+            Some((start, cur_len)) if *start + *cur_len == offset => *cur_len += len,
+            _ => {
+                self.flush_discard()?;
+                self.pending_disc = Some((offset, len));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), BlockError> {
+        self.flush_all()?;
+        ReadOp::Done.write_to(&mut self.pipe).map_err(|e| BlockError::from_blockio(&e))?;
+        Ok(())
+    }
+}
+
+enum BlockReadPlan {
+    Full,
+    Delta(BlockStore),
+    Ranges(Vec<(u64, u32)>),
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), BlockError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(BlockError { code: ErrorCode::Internal, message: "block restore aborted".into() });
+    }
+    Ok(())
+}
+
+fn block_reader_thread(
+    mut store: BlockStore,
+    plan: BlockReadPlan,
+    pipe: CancelPipeWriter,
+    cancelled: &AtomicBool,
+) -> Result<(), BlockError> {
+    let mut batcher = ExtentBatcher::new(pipe);
+    let logical_size = store.logical_size();
+    let bs = store.block_size();
+    let bs_u64 = bs as u64;
+    let gb = store.group_blocks() as u64;
+    let n_blocks = store.block_count();
+    let n_groups = store.group_count();
+    let mut blk_buf = Vec::with_capacity(bs as usize);
+
+    match plan {
+        BlockReadPlan::Full => {
+            let mut g = 0u64;
+            while g < n_groups {
+                check_cancelled(cancelled)?;
+                let chunk = (n_groups - g).min(256) as u32;
+                let l1 = store.read_hash_range(1, g, chunk).map_err(|e| BlockError::from_blockio(&e))?;
+                for (gi, &gh) in l1.iter().enumerate() {
+                    let grp = g + gi as u64;
+                    let start_b = grp * gb;
+                    let end_b = (start_b + gb).min(n_blocks);
+                    if gh == HASH_ZERO {
+                        let start_off = start_b * bs_u64;
+                        let end_off = (end_b * bs_u64).min(logical_size);
+                        batcher.push_discard(start_off, end_off - start_off)?;
+                        continue;
+                    }
+                    for b in start_b..end_b {
+                        check_cancelled(cancelled)?;
+                        let h = store.read_block(b, &mut blk_buf).map_err(|e| BlockError::from_blockio(&e))?;
+                        let off = b * bs_u64;
+                        if h == HASH_ZERO {
+                            let len = block_len(logical_size, bs, b) as u64;
+                            batcher.push_discard(off, len)?;
+                        } else {
+                            batcher.push_block(off, h, &blk_buf)?;
+                        }
+                    }
+                }
+                g += chunk as u64;
+            }
+        }
+        BlockReadPlan::Delta(from_store) => {
+            let same_bs = from_store.block_size() == bs && from_store.group_blocks() == store.group_blocks();
+            let from_size = from_store.logical_size();
+            let from_blocks = from_store.block_count();
+            let from_boundary = (from_size != logical_size && from_blocks > 0).then(|| from_blocks - 1);
+            let to_boundary = (from_size != logical_size && n_blocks > 0).then(|| n_blocks - 1);
+
+            let mut g = 0u64;
+            while g < n_groups {
+                check_cancelled(cancelled)?;
+                let chunk = (n_groups - g).min(256) as u32;
+                let s_l1 = store.read_hash_range(1, g, chunk).map_err(|e| BlockError::from_blockio(&e))?;
+                let f_l1 = if same_bs {
+                    from_store.read_hash_range(1, g, chunk).map_err(|e| BlockError::from_blockio(&e))?
+                } else {
+                    Vec::new()
+                };
+                for (gi, &sh) in s_l1.iter().enumerate() {
+                    let grp = g + gi as u64;
+                    let fh = f_l1.get(gi).copied().unwrap_or(HASH_ZERO);
+                    let is_boundary_grp =
+                        from_boundary.is_some_and(|b| b / gb == grp) || to_boundary.is_some_and(|b| b / gb == grp);
+                    if same_bs && sh == fh && !is_boundary_grp {
+                        batcher.flush_all()?;
+                        continue;
+                    }
+                    let start_b = grp * gb;
+                    let end_b = (start_b + gb).min(n_blocks);
+                    let cnt = (end_b - start_b) as u32;
+                    let s_l0 = store.read_hash_range(0, start_b, cnt).map_err(|e| BlockError::from_blockio(&e))?;
+                    let f_l0 = if same_bs {
+                        from_store.read_hash_range(0, start_b, cnt).map_err(|e| BlockError::from_blockio(&e))?
+                    } else {
+                        Vec::new()
+                    };
+                    for (bi, &sb) in s_l0.iter().enumerate() {
+                        check_cancelled(cancelled)?;
+                        let b = start_b + bi as u64;
+                        let fb = f_l0.get(bi).copied().unwrap_or(HASH_ZERO);
+                        let force_send = !same_bs || from_boundary == Some(b) || to_boundary == Some(b);
+                        if !force_send && sb == fb {
+                            batcher.flush_all()?;
+                            continue;
+                        }
+                        let off = b * bs_u64;
+                        if sb == HASH_ZERO {
+                            let len = block_len(logical_size, bs, b) as u64;
+                            batcher.push_discard(off, len)?;
+                        } else {
+                            let h = store.read_block(b, &mut blk_buf).map_err(|e| BlockError::from_blockio(&e))?;
+                            batcher.push_block(off, h, &blk_buf)?;
+                        }
+                    }
+                }
+                g += chunk as u64;
+            }
+        }
+        BlockReadPlan::Ranges(ranges) => {
+            for (start_block, count) in ranges {
+                batcher.flush_all()?;
+                for i in 0..count as u64 {
+                    check_cancelled(cancelled)?;
+                    let b = start_block + i;
+                    let h = store.read_block(b, &mut blk_buf).map_err(|e| BlockError::from_blockio(&e))?;
+                    let off = b * bs_u64;
+                    if h == HASH_ZERO {
+                        let len = block_len(logical_size, bs, b) as u64;
+                        batcher.push_discard(off, len)?;
+                    } else {
+                        batcher.push_block(off, h, &blk_buf)?;
+                    }
+                }
+            }
+        }
+    }
+    batcher.finish()
+}
+
 struct ActiveRecv {
     zval: ZValidate,
     job: Job,
@@ -253,7 +752,7 @@ struct ActiveRecv {
     had_resume: bool,
 }
 
-struct Backup {
+struct DatasetBackup {
     _slot: Slot,
     source: String,
     raw: bool,
@@ -265,9 +764,41 @@ struct Backup {
     recv: Option<ActiveRecv>,
 }
 
+enum BlockWriteState {
+    Idle { dir_fd: OwnedFd, store: BlockStore },
+    Running(BlockWriterHandle),
+}
+
+struct BlockBackup {
+    _slot: Slot,
+    source: String,
+    target_ds: String,
+    generation: u64,
+    geom: BlockGeometry,
+    had_in_progress: bool,
+    rebase_pending: bool,
+    state: BlockWriteState,
+}
+
+enum Backup {
+    Dataset(DatasetBackup),
+    Block(BlockBackup),
+}
+
+enum RestoreJob {
+    Zfs(Job),
+    Block(BlockReaderHandle),
+}
+
 struct Restore {
     _slot: Slot,
-    job: Job,
+    job: RestoreJob,
+}
+
+struct CachedRoClone {
+    clone: RoClone,
+    store: BlockStore,
+    last_used: u64,
 }
 
 struct Conn {
@@ -280,6 +811,8 @@ struct Conn {
     authed: Option<(String, Role)>,
     backup: Option<Backup>,
     restore: Option<Restore>,
+    ro_clones: BTreeMap<String, CachedRoClone>,
+    ro_use_seq: u64,
 }
 
 type Reply = Vec<(ZResp, Option<OwnedFd>)>;
@@ -305,6 +838,8 @@ impl Conn {
             authed: None,
             backup: None,
             restore: None,
+            ro_clones: BTreeMap::new(),
+            ro_use_seq: 0,
         }
     }
 
@@ -342,54 +877,139 @@ impl Conn {
         }
     }
 
-    fn abort_backup(&mut self) -> Option<String> {
-        let mut b = self.backup.take()?;
-        let mut r = b.recv.take()?;
-        match r.zval.wait_graceful(GRACEFUL_WAIT) {
-            Ok(ZValidateStatus::Truncated) => {
-                // Keep zfs receive -s resume state by letting zfs receive flush and exit cleanly.
-                let _ = r.job.wait_graceful(GRACEFUL_WAIT);
-                log::info!("{}: backup into {} interrupted; resume state preserved", b.source, r.target_snap);
-                None
+    fn clear_ro_clones(&mut self) {
+        let clones = std::mem::take(&mut self.ro_clones);
+        for (_, cached) in clones {
+            // Drop BlockStore fds before RoClone::close drops dir_fd and unmounts/destroys.
+            drop(cached.store);
+            cached.clone.close(&*self.srv.zfs, &self.srv.mount);
+        }
+    }
+
+    fn ensure_ro_clone(&mut self, origin_snap: &str) -> Result<&CachedRoClone, String> {
+        self.ro_use_seq += 1;
+        let seq = self.ro_use_seq;
+        if let Some(c) = self.ro_clones.get_mut(origin_snap) {
+            c.last_used = seq;
+            return Ok(self.ro_clones.get(origin_snap).unwrap());
+        }
+        while self.ro_clones.len() >= MAX_CACHED_CLONES {
+            let oldest = self.ro_clones.iter().min_by_key(|(_, c)| c.last_used).map(|(k, _)| k.clone()).unwrap();
+            if let Some(evicted) = self.ro_clones.remove(&oldest) {
+                drop(evicted.store);
+                evicted.clone.close(&*self.srv.zfs, &self.srv.mount);
             }
-            Ok(ZValidateStatus::Invalid(msg)) => {
-                r.job.kill();
-                let _ = r.job.wait();
-                if !r.had_resume {
-                    self.abort_fresh_partial(&r.target_ds);
-                }
-                log::warn!("{}: backup stream into {} rejected: {msg}", b.source, r.target_snap);
-                Some(msg)
-            }
-            Ok(ZValidateStatus::Ok) => {
-                r.job.kill();
-                let _ = r.job.wait();
-                if !r.had_resume {
-                    self.abort_fresh_partial(&r.target_ds);
-                }
-                log::info!("{}: backup into {} aborted", b.source, r.target_snap);
-                None
-            }
+        }
+        let clone = RoClone::create(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg.clones_root(), origin_snap)
+            .map_err(|e| e.to_string())?;
+        let store = match BlockStore::open_at(clone.dir_fd.as_fd(), true, None) {
+            Ok(s) => s,
             Err(e) => {
-                r.job.kill();
-                let _ = r.job.wait();
-                log::warn!("{}: reaping validator for {}: {e}", b.source, r.target_snap);
-                Some(format!("validator failed: {e}"))
+                clone.close(&*self.srv.zfs, &self.srv.mount);
+                return Err(e.to_string());
+            }
+        };
+        self.ro_clones.insert(origin_snap.to_string(), CachedRoClone { clone, store, last_used: seq });
+        Ok(self.ro_clones.get(origin_snap).unwrap())
+    }
+
+    fn cleanup_failed_block_backup(&self, target_ds: &str, destroy_if_empty: bool) {
+        if let Err(e) = rollback_block_member(&*self.srv.zfs, &self.srv.mount, target_ds, destroy_if_empty) {
+            log::warn!("{target_ds}: block backup cleanup failed: {e}");
+        }
+    }
+
+    /// Aborts any active backup. `explicit` is true for `ZReq::Abort` (rolls back committed block
+    /// members or destroys fresh 0-snapshot ones) and false on unclean disconnect (preserves
+    /// `strata:in_progress` for crash-resume).
+    fn abort_backup(&mut self, explicit: bool) -> Option<(ErrorCode, String)> {
+        let b = self.backup.take()?;
+        match b {
+            Backup::Dataset(mut db) => {
+                let mut r = db.recv.take()?;
+                match r.zval.wait_graceful(GRACEFUL_WAIT) {
+                    Ok(ZValidateStatus::Truncated) => {
+                        // Keep zfs receive -s resume state by letting zfs receive flush and exit cleanly.
+                        let _ = r.job.wait_graceful(GRACEFUL_WAIT);
+                        log::info!("{}: backup into {} interrupted; resume state preserved", db.source, r.target_snap);
+                        None
+                    }
+                    Ok(ZValidateStatus::Invalid(msg)) => {
+                        r.job.kill();
+                        let _ = r.job.wait();
+                        if !r.had_resume {
+                            self.abort_fresh_partial(&r.target_ds);
+                        }
+                        log::warn!("{}: backup stream into {} rejected: {msg}", db.source, r.target_snap);
+                        Some((ErrorCode::Validation, msg))
+                    }
+                    Ok(ZValidateStatus::Ok) => {
+                        r.job.kill();
+                        let _ = r.job.wait();
+                        if !r.had_resume {
+                            self.abort_fresh_partial(&r.target_ds);
+                        }
+                        log::info!("{}: backup into {} aborted", db.source, r.target_snap);
+                        None
+                    }
+                    Err(e) => {
+                        r.job.kill();
+                        let _ = r.job.wait();
+                        log::warn!("{}: reaping validator for {}: {e}", db.source, r.target_snap);
+                        Some((ErrorCode::Validation, format!("validator failed: {e}")))
+                    }
+                }
+            }
+            Backup::Block(bb) => {
+                let writer_err = match bb.state {
+                    BlockWriteState::Idle { dir_fd, store } => {
+                        drop(store);
+                        drop(dir_fd);
+                        None
+                    }
+                    BlockWriteState::Running(writer) => writer.abort_and_join().err(),
+                };
+                if explicit {
+                    self.cleanup_failed_block_backup(&bb.target_ds, !bb.had_in_progress);
+                    if let Some(we) = writer_err {
+                        // Report real writer validation/IO errors (e.g. HashMismatch), not our own abort notice.
+                        if we.message != "block writer aborted"
+                            && we.message != "block write stream closed before Finish"
+                        {
+                            return Some((we.code, we.message));
+                        }
+                    }
+                    log::info!("{}: block backup into {} aborted", bb.source, bb.target_ds);
+                } else {
+                    log::info!(
+                        "{}: block backup into {} disconnected; strata:in_progress preserved",
+                        bb.source,
+                        bb.target_ds
+                    );
+                }
+                None
             }
         }
     }
 
     fn abort_restore(&mut self) {
-        if let Some(mut r) = self.restore.take() {
-            r.job.kill();
-            let _ = r.job.wait();
+        if let Some(r) = self.restore.take() {
+            match r.job {
+                RestoreJob::Zfs(mut j) => {
+                    j.kill();
+                    let _ = j.wait();
+                }
+                RestoreJob::Block(h) => h.abort_and_join(),
+            }
         }
     }
 
     fn cleanup(&mut self) {
         self.srv.auth.lock().unwrap().drop_challenge(self.conn_id);
-        let _ = self.abort_backup();
+        let _ = self.abort_backup(false);
         self.abort_restore();
+        // Only tear down RO clones after backup/restore threads have exited and dropped all fds.
+        self.clear_ro_clones();
     }
 
     fn authed(&self) -> Result<(&str, Role), String> {
@@ -423,31 +1043,43 @@ impl Conn {
             }
             ZReq::ListSources => self.list_sources(),
             ZReq::ListSnapshots { source } => self.list_snapshots(&source),
-            ZReq::BeginBackup { source, kind, raw, .. } => self.begin_backup(source, kind, raw),
+            ZReq::BeginBackup { source, kind, raw, geometry, base_gen } => {
+                self.begin_backup(source, kind, raw, geometry, base_gen)
+            }
             ZReq::DiscardResume => self.discard_resume(),
             ZReq::StartReceive => self.start_receive(),
+            ZReq::StartBlockWrite => self.start_block_write(),
+            ZReq::BlockCheckpoint { seq } => self.block_checkpoint(seq),
+            ZReq::HashRange { source, snapshot, level, start_index, count } => {
+                self.hash_range(source, snapshot, level, start_index, count)
+            }
             ZReq::Commit { generation, interval_secs } => self.commit(generation, interval_secs),
             ZReq::Abort => {
                 let _ = self.authed()?;
                 self.abort_restore();
-                match self.abort_backup() {
-                    Some(msg) => err(ErrorCode::Validation, msg),
+                let res = self.abort_backup(true);
+                self.clear_ro_clones();
+                match res {
+                    Some((code, msg)) => err(code, msg),
                     None => one(ZResp::Ok),
                 }
             }
             ZReq::BeginRestore { source, snapshot, from } => self.begin_restore(&source, &snapshot, from.as_deref()),
+            ZReq::BeginBlockRanges { source, snapshot, ranges } => self.begin_block_ranges(&source, &snapshot, ranges),
             ZReq::Rebase { source, snapshot } => self.rebase(&source, &snapshot),
             ZReq::RestoreStatus => {
                 let _ = self.authed()?;
                 let r = self.restore.take().ok_or("no restore running")?;
-                match r.job.wait() {
-                    Ok(()) => one(ZResp::Ok),
-                    Err(e) => err(ErrorCode::Internal, format!("send failed: {e}")),
+                match r.job {
+                    RestoreJob::Zfs(j) => match j.wait() {
+                        Ok(()) => one(ZResp::Ok),
+                        Err(e) => err(ErrorCode::Internal, format!("send failed: {e}")),
+                    },
+                    RestoreJob::Block(h) => match h.join_finish() {
+                        Ok(()) => one(ZResp::Ok),
+                        Err(be) => err(be.code, be.message),
+                    },
                 }
-            }
-            ZReq::StartBlockWrite | ZReq::BlockCheckpoint { .. } | ZReq::HashRange { .. } => {
-                let _ = self.authed()?;
-                err(ErrorCode::BadRequest, "block operations not yet enabled")
             }
         }
     }
@@ -538,67 +1170,104 @@ impl Conn {
         one(ZResp::Authenticated { version: chosen, role })
     }
 
-    fn source_set(&self, source: &str) -> Result<Result<SourceSet, Reply>, String> {
+    fn locate(&self, source: &str) -> Result<Result<LocatedSource, Reply>, String> {
         let (client, _) = self.authed()?;
         if !valid_name(source) {
             return Err(format!("invalid source name {source:?}"));
         }
-        Ok(SourceSet::load(&*self.srv.zfs, &self.srv.cfg.client_ds(client), source)
-            .map_err(|e| vec![(ZResp::error(ErrorCode::Internal, e.to_string()), None)]))
+        let client_ds = self.srv.cfg.client_ds(client);
+        let client_blk = self.srv.cfg.client_blk(client);
+        match locate_source(&*self.srv.zfs, &client_ds, &client_blk, source) {
+            Ok(LocatedSource::Collision { .. }) => Ok(Err(vec![(
+                ZResp::error(ErrorCode::Conflict, format!("source {source} exists under both ds/ and blk/")),
+                None,
+            )])),
+            Ok(loc) => Ok(Ok(loc)),
+            Err(e) => Ok(Err(vec![(ZResp::error(ErrorCode::Internal, e.to_string()), None)])),
+        }
     }
 
     fn list_sources(&self) -> Result<Reply, String> {
         let (client, _) = self.authed()?;
         let zfs = &*self.srv.zfs;
-        let parent = self.srv.cfg.client_ds(client);
-        let children = match zfs.exists(&parent) {
-            Ok(true) => zfs.children(&parent).map_err(|e| e.to_string()),
-            Ok(false) => Ok(Vec::new()),
-            Err(e) => Err(e.to_string()),
+        let ds_parent = self.srv.cfg.client_ds(client);
+        let blk_parent = self.srv.cfg.client_blk(client);
+
+        let collect_names = |parent: &str| -> Result<BTreeSet<String>, String> {
+            let children = match zfs.exists(parent) {
+                Ok(true) => zfs.children(parent).map_err(|e| e.to_string())?,
+                Ok(false) => Vec::new(),
+                Err(e) => return Err(e.to_string()),
+            };
+            Ok(children
+                .iter()
+                .filter_map(|c| member_source(c.rsplit('/').next().unwrap_or_default()).map(str::to_string))
+                .collect())
         };
-        let children = match children {
-            Ok(c) => c,
+        let ds_names = match collect_names(&ds_parent) {
+            Ok(n) => n,
             Err(e) => return err(ErrorCode::Internal, e),
         };
-        let names: std::collections::BTreeSet<String> = children
-            .iter()
-            .filter_map(|c| member_source(c.rsplit('/').next().unwrap_or_default()).map(str::to_string))
-            .collect();
-        let mut out = Vec::new();
-        for name in names {
-            let Ok(set) = SourceSet::load(zfs, &parent, &name) else { continue };
+        let blk_names = match collect_names(&blk_parent) {
+            Ok(n) => n,
+            Err(e) => return err(ErrorCode::Internal, e),
+        };
+        if let Some(dup) = ds_names.intersection(&blk_names).next() {
+            return err(ErrorCode::Conflict, format!("source {dup} exists under both ds/ and blk/"));
+        }
+
+        let mut entries: BTreeMap<String, ZResp> = BTreeMap::new();
+        for name in ds_names {
+            let Ok(set) = SourceSet::load(zfs, &ds_parent, &name) else { continue };
             let Ok(Some(t)) = set.kind(zfs) else { continue };
-            out.push((
+            entries.insert(
+                name.clone(),
                 ZResp::Source {
                     kind: kind_of(t),
                     snapshots: set.snaps.len() as u32,
                     newest: set.head().map(|(_, s)| snapshot_info(s)),
                     name,
                 },
-                None,
-            ));
+            );
         }
+        for name in blk_names {
+            let Ok(set) = SourceSet::load(zfs, &blk_parent, &name) else { continue };
+            entries.insert(
+                name.clone(),
+                ZResp::Source {
+                    kind: SourceKind::Block,
+                    snapshots: set.snaps.len() as u32,
+                    newest: set.head().map(|(_, s)| snapshot_info(s)),
+                    name,
+                },
+            );
+        }
+        let mut out: Reply = entries.into_values().map(|r| (r, None)).collect();
         out.push((ZResp::ListEnd, None));
         Ok(out)
     }
 
     fn list_snapshots(&self, source: &str) -> Result<Reply, String> {
-        let set = match self.source_set(source)? {
-            Ok(s) => s,
+        let loc = match self.locate(source)? {
+            Ok(l) => l,
             Err(r) => return Ok(r),
         };
-        if set.members.is_empty() {
-            return err(ErrorCode::NotFound, format!("no source {source}"));
-        }
+        let set = match loc {
+            LocatedSource::Dataset(s) | LocatedSource::Block(s) => s,
+            LocatedSource::None => return err(ErrorCode::NotFound, format!("no source {source}")),
+            LocatedSource::Collision { .. } => unreachable!(),
+        };
         let mut out: Reply = set.snaps.iter().map(|(_, s)| (ZResp::Snapshot(snapshot_info(s)), None)).collect();
         out.push((ZResp::ListEnd, None));
         Ok(out)
     }
 
-    fn ready(&mut self) -> Result<Reply, String> {
+    fn ready_dataset(&mut self) -> Result<Reply, String> {
         let client = self.authed()?.0.to_string();
         let client_ds = self.srv.cfg.client_ds(&client);
-        let b = self.backup.as_mut().unwrap();
+        let Some(Backup::Dataset(b)) = self.backup.as_mut() else {
+            return Err("no dataset backup session".into());
+        };
         let zfs = &*self.srv.zfs;
         let loaded = (|| -> anyhow::Result<_> {
             let rebase_pending = finalize_rebase(zfs, &client_ds, &b.source)?;
@@ -633,26 +1302,86 @@ impl Conn {
         })
     }
 
-    fn begin_backup(&mut self, source: String, kind: SourceKind, raw: bool) -> Result<Reply, String> {
+    fn begin_backup(
+        &mut self,
+        source: String,
+        kind: SourceKind,
+        raw: bool,
+        geometry: Option<BlockGeometry>,
+        _base_gen: Option<u64>,
+    ) -> Result<Reply, String> {
         let client = match self.require_read_write()? {
             Ok(c) => c,
-            Err(r) => return Ok(r),
-        };
-        if kind == SourceKind::Block {
-            return err(ErrorCode::BadRequest, "block backups not yet enabled");
-        }
-        let set = match self.source_set(&source)? {
-            Ok(s) => s,
             Err(r) => return Ok(r),
         };
         if self.backup.is_some() || self.restore.is_some() {
             return Err("a session is already open".into());
         }
+        // Release any connection-cached RO clones so snapshots can prune freely on commit.
+        self.clear_ro_clones();
+
+        let loc = match self.locate(&source)? {
+            Ok(l) => l,
+            Err(r) => return Ok(r),
+        };
+        if kind == SourceKind::Block {
+            if raw {
+                return err(ErrorCode::BadRequest, "raw streams are not valid for block sources");
+            }
+            let Some(geom) = geometry else {
+                return err(ErrorCode::BadRequest, "block backup requires geometry");
+            };
+            if !valid_block_size(geom.block_size) {
+                return err(ErrorCode::BadRequest, format!("invalid block_size {}", geom.block_size));
+            }
+            if matches!(loc, LocatedSource::Dataset(_)) {
+                return err(
+                    ErrorCode::Conflict,
+                    format!("source {source} already exists as a dataset source; names must be disjoint"),
+                );
+            }
+            let Some(slot) = self.srv.acquire(&client, &source) else {
+                return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
+            };
+            fault::point("zfsd.begin");
+            let opened = match open_block_write(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, &client, &source, geom)
+            {
+                Ok(o) => o,
+                Err(BlockOpenError::Conflict(m)) => return err(ErrorCode::Conflict, m),
+                Err(BlockOpenError::NotFound(m)) => return err(ErrorCode::NotFound, m),
+                Err(BlockOpenError::Internal(e)) => return err(ErrorCode::Internal, e.to_string()),
+            };
+            let reply = ZResp::Ready {
+                server_gen: opened.generation,
+                head: opened.head,
+                resume: None,
+                in_progress: opened.in_progress,
+            };
+            self.backup = Some(Backup::Block(BlockBackup {
+                _slot: slot,
+                source,
+                target_ds: opened.target_ds,
+                generation: opened.generation,
+                geom,
+                had_in_progress: opened.in_progress,
+                rebase_pending: opened.rebase_pending,
+                state: BlockWriteState::Idle { dir_fd: opened.dir_fd, store: opened.store },
+            }));
+            return one(reply);
+        }
+
+        if matches!(loc, LocatedSource::Block(_)) {
+            return err(
+                ErrorCode::Conflict,
+                format!("source {source} already exists as a block source; names must be disjoint"),
+            );
+        }
         if raw && !self.srv.cfg.allows_raw(&client, &source) {
             return err(ErrorCode::BadRequest, format!("raw streams are not allowed for source {source}"));
         }
         let zfs = &*self.srv.zfs;
-        match zfs.exists(&set.client_ds) {
+        let client_ds = self.srv.cfg.client_ds(&client);
+        match zfs.exists(&client_ds) {
             Ok(true) => {}
             Ok(false) => {
                 return err(
@@ -662,7 +1391,8 @@ impl Conn {
             }
             Err(e) => return err(ErrorCode::Internal, e.to_string()),
         }
-        if let Ok(Some(t)) = set.kind(zfs)
+        if let LocatedSource::Dataset(set) = loc
+            && let Ok(Some(t)) = set.kind(zfs)
             && !kind_matches(kind, t)
         {
             return err(ErrorCode::Conflict, format!("source {source} is stored as a {t:?}, not a {kind:?}"));
@@ -671,7 +1401,7 @@ impl Conn {
             return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
         };
         fault::point("zfsd.begin");
-        self.backup = Some(Backup {
+        self.backup = Some(Backup::Dataset(DatasetBackup {
             _slot: slot,
             source,
             raw,
@@ -681,24 +1411,72 @@ impl Conn {
             head_ds: None,
             resume: None,
             recv: None,
-        });
-        self.ready()
+        }));
+        self.ready_dataset()
     }
 
     fn discard_resume(&mut self) -> Result<Reply, String> {
-        if let Err(r) = self.require_read_write()? {
-            return Ok(r);
+        let client = match self.require_read_write()? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        match self.backup.as_ref() {
+            None => Err("no backup session".into()),
+            Some(Backup::Dataset(b)) => {
+                if b.recv.is_some() {
+                    return Err("receive already started".into());
+                }
+                if let Some((ds, _)) = &b.resume
+                    && let Err(e) = self.srv.zfs.receive_abort(ds)
+                {
+                    return err(ErrorCode::Internal, e.to_string());
+                }
+                self.ready_dataset()
+            }
+            Some(Backup::Block(bb)) => {
+                if !matches!(bb.state, BlockWriteState::Idle { .. }) {
+                    return Err("block write already started".into());
+                }
+                let Some(Backup::Block(bb)) = self.backup.take() else { unreachable!() };
+                let BlockWriteState::Idle { dir_fd, store } = bb.state else { unreachable!() };
+                // Drop store + dir_fd before rolling back or destroying the dataset.
+                drop(store);
+                drop(dir_fd);
+                if let Err(e) = rollback_block_member(&*self.srv.zfs, &self.srv.mount, &bb.target_ds, true) {
+                    return err(ErrorCode::Internal, e.to_string());
+                }
+                let opened = match open_block_write(
+                    &*self.srv.zfs,
+                    &self.srv.mount,
+                    &self.srv.cfg,
+                    &client,
+                    &bb.source,
+                    bb.geom,
+                ) {
+                    Ok(o) => o,
+                    Err(BlockOpenError::Conflict(m)) => return err(ErrorCode::Conflict, m),
+                    Err(BlockOpenError::NotFound(m)) => return err(ErrorCode::NotFound, m),
+                    Err(BlockOpenError::Internal(e)) => return err(ErrorCode::Internal, e.to_string()),
+                };
+                let reply = ZResp::Ready {
+                    server_gen: opened.generation,
+                    head: opened.head,
+                    resume: None,
+                    in_progress: opened.in_progress,
+                };
+                self.backup = Some(Backup::Block(BlockBackup {
+                    _slot: bb._slot,
+                    source: bb.source,
+                    target_ds: opened.target_ds,
+                    generation: opened.generation,
+                    geom: bb.geom,
+                    had_in_progress: opened.in_progress,
+                    rebase_pending: opened.rebase_pending,
+                    state: BlockWriteState::Idle { dir_fd: opened.dir_fd, store: opened.store },
+                }));
+                one(reply)
+            }
         }
-        let b = self.backup.as_ref().ok_or("no backup session")?;
-        if b.recv.is_some() {
-            return Err("receive already started".into());
-        }
-        if let Some((ds, _)) = &b.resume
-            && let Err(e) = self.srv.zfs.receive_abort(ds)
-        {
-            return err(ErrorCode::Internal, e.to_string());
-        }
-        self.ready()
     }
 
     fn start_receive(&mut self) -> Result<Reply, String> {
@@ -707,7 +1485,9 @@ impl Conn {
             Err(r) => return Ok(r),
         };
         let client_ds = self.srv.cfg.client_ds(&client);
-        let b = self.backup.as_mut().ok_or("no backup session")?;
+        let Some(Backup::Dataset(b)) = self.backup.as_mut() else {
+            return Err("no dataset backup session".into());
+        };
         if b.recv.is_some() {
             return Err("receive already started".into());
         }
@@ -760,12 +1540,175 @@ impl Conn {
         Ok(vec![(ZResp::ReceiveReady, Some(pipe1_w))])
     }
 
+    fn start_block_write(&mut self) -> Result<Reply, String> {
+        if let Err(r) = self.require_read_write()? {
+            return Ok(r);
+        }
+        let Some(Backup::Block(bb)) = self.backup.as_ref() else {
+            return Err("no block backup session".into());
+        };
+        if !matches!(bb.state, BlockWriteState::Idle { .. }) {
+            return Err("block write already started".into());
+        }
+        let Some(Backup::Block(bb)) = self.backup.take() else { unreachable!() };
+        let BlockWriteState::Idle { dir_fd, store } = bb.state else { unreachable!() };
+        let (handle, pipe_w) = match BlockWriterHandle::spawn(dir_fd, store) {
+            Ok(v) => v,
+            Err(e) => {
+                self.cleanup_failed_block_backup(&bb.target_ds, !bb.had_in_progress);
+                return err(ErrorCode::Internal, format!("starting block writer: {e}"));
+            }
+        };
+        self.backup = Some(Backup::Block(BlockBackup { state: BlockWriteState::Running(handle), ..bb }));
+        // zfsd keeps no copy of pipe_w: once netd closes it, the writer thread sees EOF.
+        Ok(vec![(ZResp::BlockWriteReady, Some(pipe_w))])
+    }
+
+    fn block_checkpoint(&mut self, seq: u64) -> Result<Reply, String> {
+        if let Err(r) = self.require_read_write()? {
+            return Ok(r);
+        }
+        let wait_res = match self.backup.as_ref() {
+            Some(Backup::Block(bb)) => match &bb.state {
+                BlockWriteState::Running(w) => w.wait_checkpoint(seq),
+                BlockWriteState::Idle { .. } => return Err("block write not started".into()),
+            },
+            _ => return Err("no block backup session".into()),
+        };
+        match wait_res {
+            Ok(()) => one(ZResp::CheckpointAck { seq }),
+            Err(opt_err) => {
+                let Some(Backup::Block(bb)) = self.backup.take() else { unreachable!() };
+                let join_err = match bb.state {
+                    BlockWriteState::Running(w) => w.abort_and_join().err(),
+                    BlockWriteState::Idle { dir_fd, store } => {
+                        drop(store);
+                        drop(dir_fd);
+                        None
+                    }
+                };
+                self.cleanup_failed_block_backup(&bb.target_ds, !bb.had_in_progress);
+                let be = opt_err.or(join_err).unwrap_or(BlockError {
+                    code: ErrorCode::Internal,
+                    message: "block writer stopped unexpectedly".into(),
+                });
+                err(be.code, be.message)
+            }
+        }
+    }
+
+    fn hash_range(
+        &mut self,
+        source: Option<String>,
+        snapshot: Option<String>,
+        level: u8,
+        start_index: u64,
+        count: u32,
+    ) -> Result<Reply, String> {
+        let _ = self.authed()?;
+        if level > 1 {
+            return err(ErrorCode::BadRequest, format!("invalid hash level {level}"));
+        }
+        if count as usize > HASH_CHUNK_MAX {
+            return err(ErrorCode::BadRequest, format!("hash count {count} exceeds {HASH_CHUNK_MAX}"));
+        }
+        if let Some(snap_name) = snapshot {
+            if self.restore.is_some() {
+                return Err("restore already running".into());
+            }
+            let Some(src) = source else {
+                return err(ErrorCode::BadRequest, "snapshot HashRange requires source");
+            };
+            let loc = match self.locate(&src)? {
+                Ok(l) => l,
+                Err(r) => return Ok(r),
+            };
+            let LocatedSource::Block(set) = loc else {
+                return err(ErrorCode::NotFound, format!("no block source {src}"));
+            };
+            let Some((member_ds, snap)) = set.find(&snap_name) else {
+                return err(ErrorCode::NotFound, format!("no snapshot {snap_name} of {src}"));
+            };
+            let origin = full(member_ds, &snap.name);
+            let cached = match self.ensure_ro_clone(&origin) {
+                Ok(c) => c,
+                Err(e) => return err(ErrorCode::Internal, e),
+            };
+            return match cached.store.read_hash_range(level, start_index, count) {
+                Ok(hashes) => one(ZResp::HashChunk { hashes }),
+                Err(e) => {
+                    let be = BlockError::from_blockio(&e);
+                    err(be.code, be.message)
+                }
+            };
+        }
+
+        let query_res = match self.backup.as_ref() {
+            Some(Backup::Block(bb)) => {
+                if let Some(ref src) = source
+                    && src != &bb.source
+                {
+                    return err(
+                        ErrorCode::BadRequest,
+                        format!("HashRange source {src} != active backup {}", bb.source),
+                    );
+                }
+                match &bb.state {
+                    BlockWriteState::Idle { store, .. } => {
+                        return match store.read_hash_range(level, start_index, count) {
+                            Ok(hashes) => one(ZResp::HashChunk { hashes }),
+                            Err(e) => {
+                                let be = BlockError::from_blockio(&e);
+                                err(be.code, be.message)
+                            }
+                        };
+                    }
+                    BlockWriteState::Running(w) => w.hash_range(level, start_index, count),
+                }
+            }
+            _ => return err(ErrorCode::BadRequest, "HashRange without snapshot requires an active block backup"),
+        };
+        match query_res {
+            Ok(hashes) => one(ZResp::HashChunk { hashes }),
+            Err(opt_err) => {
+                let Some(Backup::Block(bb)) = self.backup.take() else { unreachable!() };
+                let join_err = match bb.state {
+                    BlockWriteState::Running(w) => w.abort_and_join().err(),
+                    BlockWriteState::Idle { dir_fd, store } => {
+                        drop(store);
+                        drop(dir_fd);
+                        None
+                    }
+                };
+                self.cleanup_failed_block_backup(&bb.target_ds, !bb.had_in_progress);
+                let be = opt_err.or(join_err).unwrap_or(BlockError {
+                    code: ErrorCode::Internal,
+                    message: "block writer stopped unexpectedly".into(),
+                });
+                err(be.code, be.message)
+            }
+        }
+    }
+
     fn commit(&mut self, generation: u64, interval: Option<u64>) -> Result<Reply, String> {
         let client = match self.require_read_write()? {
             Ok(c) => c,
             Err(r) => return Ok(r),
         };
-        let mut b = self.backup.take().ok_or("no backup session")?;
+        let b = self.backup.take().ok_or("no backup session")?;
+        match b {
+            Backup::Dataset(db) => self.commit_dataset(&client, db, generation, interval),
+            Backup::Block(bb) => self.commit_block(&client, bb, generation, interval),
+        }
+    }
+
+    fn commit_dataset(
+        &mut self,
+        client: &str,
+        mut b: DatasetBackup,
+        generation: u64,
+        interval: Option<u64>,
+    ) -> Result<Reply, String> {
         let mut r = b.recv.take().ok_or("nothing was received")?;
         match r.zval.wait() {
             Ok(ZValidateStatus::Ok) => {}
@@ -798,7 +1741,7 @@ impl Conn {
         if generation != b.generation + 1 {
             log::warn!("{target}: client committed generation {generation}, server assigned {}", b.generation + 1);
         }
-        let client_ds = self.srv.cfg.client_ds(&client);
+        let client_ds = self.srv.cfg.client_ds(client);
         let zfs = &*self.srv.zfs;
         let gen_s = (b.generation + 1).to_string();
         let time_s = now().to_string();
@@ -826,7 +1769,7 @@ impl Conn {
             log::warn!("{client_ds}/{}: holds: {e}", b.source);
         }
         fault::point("zfsd.commit.held");
-        match prune(zfs, &set, self.srv.cfg.retention(&client), now()) {
+        match prune(zfs, None, &set, self.srv.cfg.retention(client), now()) {
             Ok(gone) if !gone.is_empty() => {
                 log::info!("{client_ds}/{}: retention destroyed {}", b.source, gone.join(" "))
             }
@@ -839,72 +1782,261 @@ impl Conn {
         one(ZResp::Committed { snapshot: snap })
     }
 
+    fn commit_block(
+        &mut self,
+        client: &str,
+        bb: BlockBackup,
+        generation: u64,
+        interval: Option<u64>,
+    ) -> Result<Reply, String> {
+        let flush_res = match bb.state {
+            BlockWriteState::Idle { dir_fd, mut store } => {
+                let r = store
+                    .checkpoint()
+                    .and_then(|()| store.set_writable(false))
+                    .map_err(|e| BlockError::from_blockio(&e));
+                drop(store);
+                drop(dir_fd);
+                r
+            }
+            BlockWriteState::Running(writer) => writer.join_commit(),
+        };
+        if let Err(be) = flush_res {
+            self.cleanup_failed_block_backup(&bb.target_ds, !bb.had_in_progress);
+            return err(be.code, be.message);
+        }
+
+        let zfs = &*self.srv.zfs;
+        let client_blk = self.srv.cfg.client_blk(client);
+        let next_gen = bb.generation + 1;
+        if generation != next_gen {
+            log::warn!("{}: client committed generation {generation}, server assigned {next_gen}", bb.target_ds);
+        }
+        if let Err(e) = zfs.inherit(&bb.target_ds, IN_PROGRESS_PROP) {
+            return err(ErrorCode::Internal, format!("clearing {IN_PROGRESS_PROP} on {}: {e}", bb.target_ds));
+        }
+
+        let snap_name = server_snapshot_name(now(), next_gen);
+        let target_snap = full(&bb.target_ds, &snap_name);
+        let gen_s = next_gen.to_string();
+        let time_s = now().to_string();
+        let interval_s = interval.map(|i| i.to_string());
+        let mut props = vec![
+            ("strata:gen", gen_s.as_str()),
+            ("strata:time", time_s.as_str()),
+            ("strata:source", bb.source.as_str()),
+        ];
+        if let Some(i) = &interval_s {
+            props.push(("strata:interval", i));
+        }
+        if let Err(e) = zfs.snapshot(std::slice::from_ref(&target_snap), &props) {
+            let _ = zfs.set_props(&bb.target_ds, &[(IN_PROGRESS_PROP, gen_s.as_str())]);
+            return err(ErrorCode::Internal, format!("creating snapshot {target_snap}: {e}"));
+        }
+        if bb.rebase_pending
+            && let Err(e) = finalize_block_rebase(zfs, &client_blk, &bb.source)
+        {
+            log::warn!("{client_blk}/{}: clearing block rebase marker: {e}", bb.source);
+        }
+        let set = match SourceSet::load(zfs, &client_blk, &bb.source) {
+            Ok(s) => s,
+            Err(e) => return err(ErrorCode::Internal, e.to_string()),
+        };
+        if let Err(e) = finalize_head(zfs, &set) {
+            log::warn!("{client_blk}/{}: holds: {e}", bb.source);
+        }
+        match prune(zfs, Some(&self.srv.mount), &set, self.srv.cfg.retention(client), now()) {
+            Ok(gone) if !gone.is_empty() => {
+                log::info!("{client_blk}/{}: retention destroyed {}", bb.source, gone.join(" "))
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("{client_blk}/{}: retention: {e}", bb.source),
+        }
+        log::info!("{target_snap}: committed");
+        one(ZResp::Committed { snapshot: snap_name })
+    }
+
     fn rebase(&mut self, source: &str, snapshot: &str) -> Result<Reply, String> {
         let client = match self.require_read_write()? {
             Ok(c) => c,
             Err(r) => return Ok(r),
         };
-        let set = match self.source_set(source)? {
-            Ok(s) => s,
-            Err(r) => return Ok(r),
-        };
         if self.backup.is_some() || self.restore.is_some() {
             return Err("a session is already open".into());
         }
+        self.clear_ro_clones();
+        let loc = match self.locate(source)? {
+            Ok(l) => l,
+            Err(r) => return Ok(r),
+        };
         let Some(_slot) = self.srv.acquire(&client, source) else {
             return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
         };
-        if set.find(snapshot).is_none() {
-            return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
-        }
-        match set_rebase(&*self.srv.zfs, &set, snapshot) {
-            Ok(()) => {
-                log::info!("{client}/{source}: next backup rebases onto {snapshot}");
-                one(ZResp::Ok)
+        match loc {
+            LocatedSource::None => err(ErrorCode::NotFound, format!("no source {source}")),
+            LocatedSource::Dataset(set) => {
+                if set.find(snapshot).is_none() {
+                    return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
+                }
+                match set_rebase(&*self.srv.zfs, &set, snapshot) {
+                    Ok(()) => {
+                        log::info!("{client}/{source}: next backup rebases onto {snapshot}");
+                        one(ZResp::Ok)
+                    }
+                    Err(e) => err(ErrorCode::Internal, e.to_string()),
+                }
             }
-            Err(e) => err(ErrorCode::Internal, e.to_string()),
+            LocatedSource::Block(set) => {
+                if set.find(snapshot).is_none() {
+                    return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
+                }
+                match set_block_rebase(&*self.srv.zfs, &self.srv.mount, &set, snapshot) {
+                    Ok(()) => {
+                        log::info!("{client}/{source}: next block backup rebases onto {snapshot}");
+                        one(ZResp::Ok)
+                    }
+                    Err(e) => err(ErrorCode::Internal, e.to_string()),
+                }
+            }
+            LocatedSource::Collision { .. } => unreachable!(),
         }
     }
 
     fn begin_restore(&mut self, source: &str, snapshot: &str, from: Option<&str>) -> Result<Reply, String> {
-        let set = match self.source_set(source)? {
-            Ok(s) => s,
+        let loc = match self.locate(source)? {
+            Ok(l) => l,
             Err(r) => return Ok(r),
         };
         if self.backup.is_some() || self.restore.is_some() {
             return Err("a session is already open".into());
         }
-        let zfs = &*self.srv.zfs;
-        if set.members.is_empty() {
-            return err(ErrorCode::NotFound, format!("no source {source}"));
+        let client = self.authed()?.0.to_string();
+        match loc {
+            LocatedSource::None => err(ErrorCode::NotFound, format!("no source {source}")),
+            LocatedSource::Dataset(set) => {
+                let zfs = &*self.srv.zfs;
+                let Some((to_ds, to)) = set.find(snapshot) else {
+                    return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
+                };
+                let from_snap = match from {
+                    None => None,
+                    Some(f) => match set.find(f) {
+                        Some((fds, fs)) if is_ancestor(to_ds, to.createtxg, fds, fs.createtxg) => Some((fds, fs)),
+                        Some(_) => return err(ErrorCode::Conflict, format!("{f} is not an ancestor of {snapshot}")),
+                        None => return err(ErrorCode::NotFound, format!("no snapshot {f} of {source}")),
+                    },
+                };
+                let Some(slot) = self.srv.acquire(&client, source) else {
+                    return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
+                };
+                let raw = zfs.get_prop(to_ds, "encryption").ok().flatten().is_some_and(|e| e != "off");
+                let (r, w) = match strata_zfs::pipe() {
+                    Ok(p) => p,
+                    Err(e) => return err(ErrorCode::Internal, e.to_string()),
+                };
+                let from_full = from_snap.map(|(d, s)| full(d, &s.name));
+                let job =
+                    match zfs.send(&full(to_ds, snapshot), from_full.as_deref(), SendFlags::standard(raw), None, w) {
+                        Ok(j) => j,
+                        Err(e) => return err(ErrorCode::Internal, e.to_string()),
+                    };
+                self.restore = Some(Restore { _slot: slot, job: RestoreJob::Zfs(job) });
+                Ok(vec![(ZResp::RestoreReady { raw }, Some(r))])
+            }
+            LocatedSource::Block(set) => {
+                let Some((to_ds, to_snap)) = set.find(snapshot) else {
+                    return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
+                };
+                let origin_to = full(to_ds, &to_snap.name);
+                let origin_from = match from {
+                    None => None,
+                    Some(f) => match set.find(f) {
+                        Some((fds, fs)) => Some(full(fds, &fs.name)),
+                        None => return err(ErrorCode::NotFound, format!("no snapshot {f} of {source}")),
+                    },
+                };
+                let Some(slot) = self.srv.acquire(&client, source) else {
+                    return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
+                };
+                let to_store = match self
+                    .ensure_ro_clone(&origin_to)
+                    .and_then(|c| BlockStore::open_at(c.clone.dir_fd.as_fd(), true, None).map_err(|e| e.to_string()))
+                {
+                    Ok(s) => s,
+                    Err(e) => return err(ErrorCode::Internal, e),
+                };
+                let plan = match origin_from {
+                    None => BlockReadPlan::Full,
+                    Some(ref of) => {
+                        let from_store = match self.ensure_ro_clone(of).and_then(|c| {
+                            BlockStore::open_at(c.clone.dir_fd.as_fd(), true, None).map_err(|e| e.to_string())
+                        }) {
+                            Ok(s) => s,
+                            Err(e) => return err(ErrorCode::Internal, e),
+                        };
+                        BlockReadPlan::Delta(from_store)
+                    }
+                };
+                let size_bytes = to_store.logical_size();
+                let block_size = to_store.block_size();
+                let (handle, pipe_r) = match BlockReaderHandle::spawn(to_store, plan) {
+                    Ok(v) => v,
+                    Err(e) => return err(ErrorCode::Internal, e.to_string()),
+                };
+                self.restore = Some(Restore { _slot: slot, job: RestoreJob::Block(handle) });
+                Ok(vec![(ZResp::BlockRestoreReady { size_bytes, block_size }, Some(pipe_r))])
+            }
+            LocatedSource::Collision { .. } => unreachable!(),
         }
-        let Some((to_ds, to)) = set.find(snapshot) else {
-            return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
+    }
+
+    fn begin_block_ranges(&mut self, source: &str, snapshot: &str, ranges: Vec<(u64, u32)>) -> Result<Reply, String> {
+        let loc = match self.locate(source)? {
+            Ok(l) => l,
+            Err(r) => return Ok(r),
         };
-        let from_snap = match from {
-            None => None,
-            Some(f) => match set.find(f) {
-                Some((fds, fs)) if is_ancestor(to_ds, to.createtxg, fds, fs.createtxg) => Some((fds, fs)),
-                Some(_) => return err(ErrorCode::Conflict, format!("{f} is not an ancestor of {snapshot}")),
-                None => return err(ErrorCode::NotFound, format!("no snapshot {f} of {source}")),
-            },
+        if self.backup.is_some() || self.restore.is_some() {
+            return Err("a session is already open".into());
+        }
+        let LocatedSource::Block(set) = loc else {
+            return match loc {
+                LocatedSource::Dataset(_) => err(ErrorCode::BadRequest, format!("{source} is not a block source")),
+                LocatedSource::None => err(ErrorCode::NotFound, format!("no source {source}")),
+                _ => unreachable!(),
+            };
+        };
+        let Some((to_ds, to_snap)) = set.find(snapshot) else {
+            return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
         };
         let client = self.authed()?.0.to_string();
         let Some(slot) = self.srv.acquire(&client, source) else {
             return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
         };
-        let raw = zfs.get_prop(to_ds, "encryption").ok().flatten().is_some_and(|e| e != "off");
-        let (r, w) = match strata_zfs::pipe() {
-            Ok(p) => p,
+        let origin_to = full(to_ds, &to_snap.name);
+        let to_store = match self
+            .ensure_ro_clone(&origin_to)
+            .and_then(|c| BlockStore::open_at(c.clone.dir_fd.as_fd(), true, None).map_err(|e| e.to_string()))
+        {
+            Ok(s) => s,
+            Err(e) => return err(ErrorCode::Internal, e),
+        };
+        let n_blocks = to_store.block_count();
+        for &(start, count) in &ranges {
+            let Some(end) = start.checked_add(count as u64) else {
+                return err(ErrorCode::BadRequest, "block range overflow");
+            };
+            if end > n_blocks {
+                return err(ErrorCode::BadRequest, format!("block range {start}..{end} exceeds {n_blocks} blocks"));
+            }
+        }
+        let size_bytes = to_store.logical_size();
+        let block_size = to_store.block_size();
+        let (handle, pipe_r) = match BlockReaderHandle::spawn(to_store, BlockReadPlan::Ranges(ranges)) {
+            Ok(v) => v,
             Err(e) => return err(ErrorCode::Internal, e.to_string()),
         };
-        let from_full = from_snap.map(|(d, s)| full(d, &s.name));
-        let job = match zfs.send(&full(to_ds, snapshot), from_full.as_deref(), SendFlags::standard(raw), None, w) {
-            Ok(j) => j,
-            Err(e) => return err(ErrorCode::Internal, e.to_string()),
-        };
-        self.restore = Some(Restore { _slot: slot, job });
-        Ok(vec![(ZResp::RestoreReady { raw }, Some(r))])
+        self.restore = Some(Restore { _slot: slot, job: RestoreJob::Block(handle) });
+        Ok(vec![(ZResp::BlockRestoreReady { size_bytes, block_size }, Some(pipe_r))])
     }
 }
 
@@ -992,6 +2124,17 @@ mod tests {
             },
         );
         assert!(matches!(denied, ZResp::Error { code: ErrorCode::Forbidden, .. }), "{denied:?}");
+        let denied_blk = rpc(
+            &a,
+            &ZReq::BeginBackup {
+                source: "vm1".into(),
+                kind: SourceKind::Block,
+                raw: false,
+                geometry: Some(BlockGeometry { size_bytes: 65_536, block_size: 65_536 }),
+                base_gen: None,
+            },
+        );
+        assert!(matches!(denied_blk, ZResp::Error { code: ErrorCode::Forbidden, .. }), "{denied_blk:?}");
         let denied_rb = rpc(&a, &ZReq::Rebase { source: "home".into(), snapshot: "s1".into() });
         assert!(matches!(denied_rb, ZResp::Error { code: ErrorCode::Forbidden, .. }), "{denied_rb:?}");
         drop(a);

@@ -53,7 +53,7 @@ rustPlatform.buildRustPackage {
   cargoTestFlags = [ "--workspace" ];
 
   postInstall = ''
-    for bin in strata strata-init strata-netd strata-server strata-zfsd strata-zvalidate; do
+    for bin in strata strata-init strata-mountd strata-netd strata-server strata-zfsd strata-zvalidate; do
       test -x "$out/bin/$bin"
     done
   '';

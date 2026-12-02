@@ -18,6 +18,7 @@ license = "CC0-1.0"
 rust-version = "1.90"
 
 [workspace.dependencies]
+strata-blockio = { path = "crates/strata-blockio" }
 strata-proto = { path = "crates/strata-proto" }
 strata-zstream = { path = "crates/strata-zstream" }
 strata-zfs = { path = "crates/strata-zfs" }
@@ -34,7 +35,7 @@ getrandom = "0.3"
 hex = "0.4"
 log = "0.4"
 postcard = { version = "1", features = ["alloc"] }
-rustix = { version = "1", features = ["net", "fs", "pipe", "process", "param", "stdio", "system", "termios", "thread"] }
+rustix = { version = "1", features = ["event", "net", "fs", "pipe", "process", "param", "stdio", "system", "termios", "thread"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"

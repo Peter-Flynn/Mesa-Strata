@@ -165,7 +165,8 @@ impl Zfs for Real {
 
     fn create(&self, ds: &str, props: &[(&str, &str)]) -> Result<()> {
         let kv: Vec<String> = props.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        let mut args = vec!["create"];
+        // Skip post-create auto-mount; strata-init mounts _server explicitly and strata-mountd mounts block datasets.
+        let mut args = vec!["create", "-u"];
         for p in &kv {
             args.extend(["-o", p.as_str()]);
         }

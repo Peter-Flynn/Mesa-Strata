@@ -54,6 +54,8 @@ mod linux {
     const AUDIT_ARCH: u32 = 0xC000_003E;
     #[cfg(target_arch = "x86_64")]
     const DENIED_SYSCALLS: &[u32] = &[
+        17,  // pread64
+        18,  // pwrite64
         41,  // socket
         42,  // connect
         43,  // accept
@@ -61,7 +63,11 @@ mod linux {
         50,  // listen
         53,  // socketpair
         59,  // execve
+        77,  // ftruncate
         85,  // creat
+        91,  // fchmod
+        93,  // fchown
+        285, // fallocate
         288, // accept4
         304, // open_by_handle_at
         322, // execveat
@@ -78,6 +84,12 @@ mod linux {
     const AUDIT_ARCH: u32 = 0xC000_00B7;
     #[cfg(target_arch = "aarch64")]
     const DENIED_SYSCALLS: &[u32] = &[
+        46,  // ftruncate
+        47,  // fallocate
+        52,  // fchmod
+        55,  // fchown
+        67,  // pread64
+        68,  // pwrite64
         198, // socket
         199, // socketpair
         200, // bind

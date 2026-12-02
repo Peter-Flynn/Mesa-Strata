@@ -951,6 +951,625 @@ fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
     Ok(())
 }
 
+// --- Model B block pipeline end-to-end tests ---
+
+struct MemImage(Vec<u8>);
+
+impl strata_blockio::resync::ResyncSource for MemImage {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        let start = offset as usize;
+        let end = start + buf.len();
+        if end > self.0.len() {
+            return Err(strata_blockio::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("read_at {offset}+{} > {}", buf.len(), self.0.len()),
+            )));
+        }
+        buf.copy_from_slice(&self.0[start..end]);
+        Ok(())
+    }
+}
+
+struct WireSink<'a> {
+    session: &'a mut strata_proto::session::Session,
+}
+
+impl strata_blockio::resync::ResyncSink for WireSink<'_> {
+    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
+        self.session
+            .writer
+            .send_now(&strata_proto::msg::Msg::HashRange { source: None, snapshot: None, level, start_index, count })
+            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))?;
+        match self.session.reader.recv().map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))? {
+            strata_proto::msg::Msg::HashRangeReply { hashes } => Ok(hashes),
+            other => Err(strata_blockio::Error::Io(std::io::Error::other(format!("HashRange failed: {other:?}")))),
+        }
+    }
+
+    fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
+        self.session
+            .writer
+            .send(&strata_proto::msg::Msg::Extent { offset, data: data.to_vec(), hashes: hashes.to_vec() })
+            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))
+    }
+
+    fn discard(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        self.session
+            .writer
+            .send(&strata_proto::msg::Msg::Discard { offset, len })
+            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))
+    }
+
+    fn checkpoint(&mut self, seq: u64) -> strata_blockio::Result<()> {
+        self.session
+            .writer
+            .send_now(&strata_proto::msg::Msg::Checkpoint { seq })
+            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))?;
+        match self.session.reader.recv().map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))? {
+            strata_proto::msg::Msg::CheckpointAck { seq: got } if got == seq => Ok(()),
+            other => Err(strata_blockio::Error::Io(std::io::Error::other(format!("Checkpoint failed: {other:?}")))),
+        }
+    }
+}
+
+fn connect_block_session(
+    w: &World,
+    client_name: &str,
+    seed: &Ed25519Seed,
+) -> anyhow::Result<(strata_proto::session::Session, strata_proto::crypto::Role)> {
+    let tcp = TcpStream::connect(("127.0.0.1", w.port))?;
+    let server_pk = w.server_pubkey;
+    let (sess, role) = strata_proto::hs::client_handshake(
+        tcp,
+        server_pk,
+        client_name,
+        strata_proto::session::Compression::Fast,
+        2,
+        Some(Duration::from_secs(15)),
+        |ekm, nonce| {
+            let msg = strata_proto::crypto::client_auth_message(&server_pk, ekm, nonce);
+            let sig = seed.sign(&*msg);
+            Ok((seed.public_key().0, sig))
+        },
+    )?;
+    Ok((sess, role))
+}
+
+fn load_seed(path: &Path) -> anyhow::Result<Ed25519Seed> {
+    let text = std::fs::read_to_string(path)?;
+    Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)
+}
+
+fn make_block_image(size: usize, bs: usize, seed_byte: u8) -> Vec<u8> {
+    let mut img = vec![0u8; size];
+    let n_blocks = size.div_ceil(bs);
+    for b in 0..n_blocks {
+        // Leave every 5th block zero to exercise sparse holes alongside populated blocks.
+        if b % 5 == 0 {
+            continue;
+        }
+        let start = b * bs;
+        let end = (start + bs).min(size);
+        for (i, byte) in img[start..end].iter_mut().enumerate() {
+            *byte = seed_byte.wrapping_add((b as u8).wrapping_mul(31)).wrapping_add((i % 251) as u8);
+        }
+    }
+    img
+}
+
+fn block_backup_image(
+    sess: &mut strata_proto::session::Session,
+    source: &str,
+    image: &[u8],
+    bs: u32,
+    checkpoint_bytes: u64,
+) -> anyhow::Result<(String, bool, strata_blockio::resync::ResyncStats)> {
+    use strata_proto::msg::{BlockGeometry, CommitMeta, Msg, SourceKind};
+    sess.writer.send_now(&Msg::BeginBackup {
+        source: source.into(),
+        kind: SourceKind::Block,
+        base_gen: None,
+        raw: false,
+        geometry: Some(BlockGeometry { size_bytes: image.len() as u64, block_size: bs }),
+    })?;
+    let (server_gen, head, in_progress) = match sess.reader.recv()? {
+        Msg::Ready { server_gen, head, in_progress, .. } => (server_gen, head, in_progress),
+        other => bail!("expected Ready for block backup, got {other:?}"),
+    };
+    let mut cfg = strata_blockio::resync::ResyncConfig::new(image.len() as u64);
+    cfg.block_size = bs;
+    cfg.window_bytes = (bs as usize) * 32;
+    cfg.checkpoint_bytes = checkpoint_bytes;
+    cfg.server_has_data = head.is_some() || in_progress;
+    let mut src = MemImage(image.to_vec());
+    let mut sink = WireSink { session: sess };
+    let stats = strata_blockio::resync::resync(&mut src, &mut sink, &cfg)?;
+    let generation = server_gen + 1;
+    sess.writer.send_now(&Msg::Commit { generation, meta: CommitMeta { interval_secs: Some(3600) } })?;
+    let snap = match sess.reader.recv()? {
+        Msg::Committed { snapshot } => snapshot,
+        other => bail!("expected Committed, got {other:?}"),
+    };
+    Ok((snap, in_progress, stats))
+}
+
+fn block_restore_into(
+    sess: &mut strata_proto::session::Session,
+    source: &str,
+    snapshot: &str,
+    mode: strata_proto::msg::RestoreMode,
+    mut buf: Vec<u8>,
+) -> anyhow::Result<(Vec<u8>, u32, usize, usize)> {
+    use strata_proto::msg::Msg;
+    sess.writer.send_now(&Msg::BeginRestore { source: source.into(), snapshot: snapshot.into(), mode })?;
+    let (size_bytes, block_size) = match sess.reader.recv()? {
+        Msg::BlockRestoreReady { size_bytes, block_size } => (size_bytes, block_size),
+        other => bail!("expected BlockRestoreReady, got {other:?}"),
+    };
+    buf.resize(size_bytes as usize, 0);
+    let mut extents = 0usize;
+    let mut discards = 0usize;
+    loop {
+        match sess.reader.recv()? {
+            Msg::Extent { offset, data, hashes } => {
+                let off = offset as usize;
+                let end = off + data.len();
+                ensure!(end <= buf.len(), "restore Extent out of bounds: {end} > {}", buf.len());
+                // Verify per-block XXH3-128 hashes just as a real restore client must.
+                let bs = block_size as usize;
+                let mut pos = 0usize;
+                for &want in &hashes {
+                    let take = (data.len() - pos).min(bs);
+                    let got = strata_blockio::hash::canonical_hash(&data[pos..pos + take]);
+                    ensure!(got == want, "restore Extent hash mismatch at offset {}", offset + pos as u64);
+                    pos += take;
+                }
+                ensure!(pos == data.len(), "restore Extent hashes did not cover payload");
+                buf[off..end].copy_from_slice(&data);
+                extents += 1;
+            }
+            Msg::Discard { offset, len } => {
+                let off = offset as usize;
+                let end = off + len as usize;
+                ensure!(end <= buf.len(), "restore Discard out of bounds: {end} > {}", buf.len());
+                buf[off..end].fill(0);
+                discards += 1;
+            }
+            Msg::RestoreDone => return Ok((buf, block_size, extents, discards)),
+            other => bail!("unexpected message during block restore: {other:?}"),
+        }
+    }
+}
+
+fn check_block_files_mode(w: &World, ds: &str, want_mode: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = w.server.dataset_dir(ds).with_context(|| format!("missing dataset dir for {ds}"))?;
+    for name in ["data", "hashes", "hashes.l1"] {
+        let mode = std::fs::metadata(dir.join(name))?.permissions().mode() & 0o777;
+        ensure!(mode == want_mode, "{ds}/{name}: expected mode {want_mode:04o}, got {mode:04o}");
+    }
+    Ok(())
+}
+
+fn t_block_backup_hashrange_incremental_resize_and_restore() -> anyhow::Result<()> {
+    use strata_proto::msg::{BlockGeometry, ErrorCode, Msg, RestoreMode, SourceKind};
+    let w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 4096u32;
+
+    let img1 = make_block_image(200_000, bs as usize, 0x11);
+    let (mut sess, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (s1, in_prog1, stats1) = block_backup_image(&mut sess, "disk0", &img1, bs, 64 * 1024)?;
+    ensure!(!in_prog1, "initial backup should not report in_progress");
+    ensure!(stats1.blocks_sent > 0 && stats1.checkpoints > 0, "expected blocks + checkpoints: {stats1:?}");
+    check_block_files_mode(&w, "tank/strata/nas/blk/disk0", 0o400)?;
+    ensure!(
+        w.server.get_prop("tank/strata/nas/blk/disk0", "strata:in_progress")?.is_none(),
+        "strata:in_progress left set after Commit"
+    );
+    ensure!(
+        w.server.holds(&format!("tank/strata/nas/blk/disk0@{s1}"))? == vec!["strata-base".to_string()],
+        "strata-base hold missing on {s1}"
+    );
+
+    sess.writer.send_now(&Msg::BeginBackup {
+        source: "disk0".into(),
+        kind: SourceKind::Dataset,
+        base_gen: None,
+        raw: false,
+        geometry: None,
+    })?;
+    match sess.reader.recv()? {
+        Msg::Error { code: ErrorCode::Conflict, .. } => {}
+        other => bail!("expected Conflict for Dataset on blk/ source, got {other:?}"),
+    }
+
+    fill(&w.client, "rpool/home", 1, 2, 1024)?;
+    w.backup()?;
+    sess.writer.send_now(&Msg::BeginBackup {
+        source: "home".into(),
+        kind: SourceKind::Block,
+        base_gen: None,
+        raw: false,
+        geometry: Some(BlockGeometry { size_bytes: 8192, block_size: bs }),
+    })?;
+    match sess.reader.recv()? {
+        Msg::Error { code: ErrorCode::Conflict, .. } => {}
+        other => bail!("expected Conflict for Block on ds/ source, got {other:?}"),
+    }
+
+    sess.writer.send_now(&Msg::ListSources)?;
+    let Msg::Sources(sources) = sess.reader.recv()? else { bail!("expected Sources") };
+    ensure!(sources.iter().any(|s| s.name == "disk0" && s.kind == SourceKind::Block && s.snapshots == 1));
+    ensure!(sources.iter().any(|s| s.name == "home" && s.kind == SourceKind::Dataset && s.snapshots == 1));
+
+    sess.writer.send_now(&Msg::ListSnapshots { source: "disk0".into() })?;
+    let Msg::Snapshots(snaps) = sess.reader.recv()? else { bail!("expected Snapshots") };
+    ensure!(snaps.len() == 1 && snaps[0].name == s1);
+
+    let scfg = ServerConfig::load(&w.path("server.json"))?;
+    let statuses = admin::collect(&scfg, &w.server)?;
+    ensure!(statuses.iter().any(|s| s.client == "nas" && s.source == "disk0"));
+    ensure!(statuses.iter().any(|s| s.client == "nas" && s.source == "home"));
+
+    let mut img2 = img1.clone();
+    img2.resize(260_000, 0);
+    img2[2 * 4096..3 * 4096].fill(0xAA);
+    img2[3 * 4096..4 * 4096].fill(0);
+    img2[52 * 4096..53 * 4096].fill(0x55);
+    img2[258_048..260_000].fill(0x77);
+    let (s2, _, stats2) = block_backup_image(&mut sess, "disk0", &img2, bs, 256 * 1024)?;
+    ensure!(stats2.groups_matched >= 2, "expected unchanged L1 groups skipped, got {stats2:?}");
+    ensure!(stats2.blocks_discarded >= 1, "expected punched block discard, got {stats2:?}");
+    check_block_files_mode(&w, "tank/strata/nas/blk/disk0", 0o400)?;
+
+    let mut img3 = img2[..150_000].to_vec();
+    img3[147_456..150_000].fill(0xCC);
+    let (s3, _, _) = block_backup_image(&mut sess, "disk0", &img3, bs, 256 * 1024)?;
+    check_block_files_mode(&w, "tank/strata/nas/blk/disk0", 0o400)?;
+
+    let (r1, got_bs, _, _) = block_restore_into(&mut sess, "disk0", &s1, RestoreMode::Full, Vec::new())?;
+    ensure!(got_bs == bs && r1 == img1, "Full restore of S1 mismatch");
+    let (r2, _, _, _) = block_restore_into(&mut sess, "disk0", &s2, RestoreMode::Full, Vec::new())?;
+    ensure!(r2 == img2, "Full restore of S2 mismatch");
+    let (r3, _, _, _) = block_restore_into(&mut sess, "disk0", &s3, RestoreMode::Full, Vec::new())?;
+    ensure!(r3 == img3, "Full restore of S3 mismatch");
+
+    let (d2, _, d2_ext, d2_disc) =
+        block_restore_into(&mut sess, "disk0", &s2, RestoreMode::Delta { from: s1.clone() }, img1.clone())?;
+    ensure!(d2 == img2, "Delta S1->S2 mismatch");
+    ensure!(d2_ext < 10 && d2_disc >= 1, "Delta S1->S2 should stream only diffs: ext={d2_ext}, disc={d2_disc}");
+    let (d3, _, _, _) =
+        block_restore_into(&mut sess, "disk0", &s3, RestoreMode::Delta { from: s2.clone() }, img2.clone())?;
+    ensure!(d3 == img3, "Delta S2->S3 (shrink) mismatch");
+
+    let mut local = img3.clone();
+    local[4096..2 * 4096].fill(0xEE);
+    local[5 * 4096..6 * 4096].fill(0xDD);
+    let n_blocks = strata_blockio::hash::block_count(img3.len() as u64, bs);
+    sess.writer.send_now(&Msg::HashRange {
+        source: Some("disk0".into()),
+        snapshot: Some(s3.clone()),
+        level: 0,
+        start_index: 0,
+        count: n_blocks as u32,
+    })?;
+    let Msg::HashRangeReply { hashes: remote_l0 } = sess.reader.recv()? else { bail!("expected HashRangeReply") };
+    ensure!(remote_l0.len() == n_blocks as usize);
+    let mut ranges = Vec::new();
+    for (b, &rh) in remote_l0.iter().enumerate() {
+        let off = b * bs as usize;
+        let end = (off + bs as usize).min(local.len());
+        if strata_blockio::hash::canonical_hash(&local[off..end]) != rh {
+            ranges.push((b as u64, 1u32));
+        }
+    }
+    ensure!(ranges == vec![(1, 1), (5, 1)], "expected exactly blocks 1 and 5 to differ, got {ranges:?}");
+    let (repaired, _, r_ext, r_disc) =
+        block_restore_into(&mut sess, "disk0", &s3, RestoreMode::Ranges { ranges }, local)?;
+    ensure!(repaired == img3, "Ranges restore mismatch");
+    ensure!(r_ext == 1 && r_disc == 1, "expected 1 extent and 1 discard for Ranges restore");
+    drop(sess);
+    w.reap_netds();
+
+    admin::forget(&scfg, &w.server, "nas/disk0", true)?;
+    ensure!(!w.server.exists("tank/strata/nas/blk/disk0")?, "admin::forget left blk/disk0 behind");
+    admin::forget(&scfg, &w.server, "nas/home", true)?;
+    ensure!(!w.server.exists("tank/strata/nas/ds/home")?, "admin::forget left ds/home behind");
+    Ok(())
+}
+
+fn t_block_restore_only_enforcement() -> anyhow::Result<()> {
+    use strata_proto::crypto::{RestoreToken, Role};
+    use strata_proto::msg::{BlockGeometry, ErrorCode, Msg, RestoreMode, SourceKind};
+    let w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rec_seed = load_seed(&w.path("nas-recovery.key"))?;
+    let bs = 4096u32;
+
+    let img1 = make_block_image(64 * 1024, bs as usize, 0x21);
+    let mut img2 = img1.clone();
+    img2[4096..8192].fill(0x99);
+    let (mut rw, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (s1, _, _) = block_backup_image(&mut rw, "disk0", &img1, bs, 256 * 1024)?;
+    let (s2, _, _) = block_backup_image(&mut rw, "disk0", &img2, bs, 256 * 1024)?;
+    drop(rw);
+
+    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let tok_seed = RestoreToken::parse(&token).map_err(anyhow::Error::msg)?.derive_seed();
+
+    for (label, seed) in [("offline recovery key", rec_seed), ("ephemeral restore token", tok_seed)] {
+        let (mut s, role) = connect_block_session(&w, "nas", &seed)?;
+        ensure!(role == Role::RestoreOnly, "{label}: expected RestoreOnly, got {role:?}");
+
+        s.writer.send_now(&Msg::HashRange {
+            source: Some("disk0".into()),
+            snapshot: Some(s2.clone()),
+            level: 1,
+            start_index: 0,
+            count: 1,
+        })?;
+        match s.reader.recv()? {
+            Msg::HashRangeReply { hashes } if hashes.len() == 1 => {}
+            other => bail!("{label}: snapshot HashRange failed: {other:?}"),
+        }
+        let (full, _, _, _) = block_restore_into(&mut s, "disk0", &s2, RestoreMode::Full, Vec::new())?;
+        ensure!(full == img2, "{label}: Full restore mismatch");
+        let (delta, _, _, _) =
+            block_restore_into(&mut s, "disk0", &s2, RestoreMode::Delta { from: s1.clone() }, img1.clone())?;
+        ensure!(delta == img2, "{label}: Delta restore mismatch");
+        let mut drifted = img2.clone();
+        drifted[4096..8192].fill(0x01);
+        let (ranged, _, _, _) =
+            block_restore_into(&mut s, "disk0", &s2, RestoreMode::Ranges { ranges: vec![(1, 1)] }, drifted)?;
+        ensure!(ranged == img2, "{label}: Ranges restore mismatch");
+
+        s.writer.send_now(&Msg::BeginBackup {
+            source: "disk0".into(),
+            kind: SourceKind::Block,
+            base_gen: None,
+            raw: false,
+            geometry: Some(BlockGeometry { size_bytes: img2.len() as u64, block_size: bs }),
+        })?;
+        match s.reader.recv()? {
+            Msg::Error { code: ErrorCode::Forbidden, .. } => {}
+            other => bail!("{label}: expected Forbidden on BeginBackup, got {other:?}"),
+        }
+        s.writer.send_now(&Msg::Rebase { source: "disk0".into(), snapshot: s1.clone() })?;
+        match s.reader.recv()? {
+            Msg::Error { code: ErrorCode::Forbidden, .. } => {}
+            other => bail!("{label}: expected Forbidden on Rebase, got {other:?}"),
+        }
+        s.writer.send_now(&Msg::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 1 })?;
+        match s.reader.recv()? {
+            Msg::Error { code: ErrorCode::BadRequest, .. } => {}
+            other => bail!("{label}: expected BadRequest on snapshot-less HashRange, got {other:?}"),
+        }
+    }
+    Ok(())
+}
+
+fn t_block_hash_mismatch_aborts_without_commit() -> anyhow::Result<()> {
+    use strata_proto::msg::{BlockGeometry, ErrorCode, Msg, RestoreMode, SourceKind};
+    let w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 4096u32;
+
+    {
+        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        s.writer.send_now(&Msg::BeginBackup {
+            source: "badblk".into(),
+            kind: SourceKind::Block,
+            base_gen: None,
+            raw: false,
+            geometry: Some(BlockGeometry { size_bytes: 16 * 1024, block_size: bs }),
+        })?;
+        ensure!(matches!(s.reader.recv()?, Msg::Ready { head: None, in_progress: false, .. }));
+        s.writer.send(&Msg::Extent { offset: 0, data: vec![0x42; bs as usize], hashes: vec![[0xFF; 16]] })?;
+        s.writer.send_now(&Msg::Checkpoint { seq: 1 })?;
+        match s.reader.recv()? {
+            Msg::Error { code: ErrorCode::Validation, .. } => {}
+            other => bail!("expected Validation for bad hash on fresh source, got {other:?}"),
+        }
+    }
+    w.reap_netds();
+    ensure!(!w.server.exists("tank/strata/nas/blk/badblk")?, "fresh failed block backup left dataset behind");
+
+    let img1 = make_block_image(32 * 1024, bs as usize, 0x33);
+    let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (s1, _, _) = block_backup_image(&mut s, "disk0", &img1, bs, 256 * 1024)?;
+    s.writer.send_now(&Msg::BeginBackup {
+        source: "disk0".into(),
+        kind: SourceKind::Block,
+        base_gen: None,
+        raw: false,
+        geometry: Some(BlockGeometry { size_bytes: img1.len() as u64, block_size: bs }),
+    })?;
+    ensure!(matches!(s.reader.recv()?, Msg::Ready { in_progress: false, .. }));
+    let good = vec![0x77; bs as usize];
+    let good_h = strata_blockio::hash::canonical_hash(&good);
+    s.writer.send(&Msg::Extent { offset: 0, data: good, hashes: vec![good_h] })?;
+    s.writer.send_now(&Msg::Checkpoint { seq: 1 })?;
+    ensure!(matches!(s.reader.recv()?, Msg::CheckpointAck { seq: 1 }));
+    s.writer.send(&Msg::Extent { offset: bs as u64, data: vec![0x88; bs as usize], hashes: vec![[0x01; 16]] })?;
+    s.writer.send_now(&Msg::Checkpoint { seq: 2 })?;
+    match s.reader.recv()? {
+        Msg::Error { code: ErrorCode::Validation, .. } => {}
+        other => bail!("expected Validation for bad hash on existing source, got {other:?}"),
+    }
+    drop(s);
+    w.reap_netds();
+
+    ensure!(
+        w.server.get_prop("tank/strata/nas/blk/disk0", "strata:in_progress")?.is_none(),
+        "strata:in_progress not cleared after Validation failure"
+    );
+    check_block_files_mode(&w, "tank/strata/nas/blk/disk0", 0o400)?;
+    let (mut s2, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (restored, _, _, _) = block_restore_into(&mut s2, "disk0", &s1, RestoreMode::Full, Vec::new())?;
+    ensure!(restored == img1, "S1 corrupted after failed second backup");
+    Ok(())
+}
+
+fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()> {
+    use strata_proto::msg::{BlockGeometry, Msg, RestoreMode, SourceKind};
+    let mut w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 4096u32;
+
+    let img1 = make_block_image(40 * 4096, bs as usize, 0x41);
+    let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (s1, _, _) = block_backup_image(&mut s, "disk0", &img1, bs, 256 * 1024)?;
+
+    let ds_dir = w.server.dataset_dir("tank/strata/nas/blk/disk0").context("missing disk0 dir")?;
+    let stale_l1 = std::fs::read(ds_dir.join("hashes.l1"))?;
+
+    s.writer.send_now(&Msg::BeginBackup {
+        source: "disk0".into(),
+        kind: SourceKind::Block,
+        base_gen: None,
+        raw: false,
+        geometry: Some(BlockGeometry { size_bytes: img1.len() as u64, block_size: bs }),
+    })?;
+    ensure!(matches!(s.reader.recv()?, Msg::Ready { in_progress: false, .. }));
+    let blk1_b = vec![0xBB; bs as usize];
+    let blk1_b_h = strata_blockio::hash::canonical_hash(&blk1_b);
+    s.writer.send(&Msg::Extent { offset: bs as u64, data: blk1_b, hashes: vec![blk1_b_h] })?;
+    s.writer.send_now(&Msg::Checkpoint { seq: 1 })?;
+    ensure!(matches!(s.reader.recv()?, Msg::CheckpointAck { seq: 1 }));
+
+    w.power_cut();
+    drop(s);
+    ensure!(
+        w.server.get_prop("tank/strata/nas/blk/disk0", "strata:in_progress")?.is_some(),
+        "power cut should leave strata:in_progress set"
+    );
+
+    // Overwrite hashes.l1 with S1's stale L1 while block 1 in data/hashes holds B; if reopen
+    // failed to rebuild L1 from L0, resync would match group 0 against reverted A and leave B.
+    std::fs::write(ds_dir.join("hashes.l1"), &stale_l1)?;
+    w.server.clone_snapshot(&format!("tank/strata/nas/blk/disk0@{s1}"), "tank/strata/_clones/stray1", &[])?;
+    ensure!(w.server.exists("tank/strata/_clones/stray1")?);
+
+    w.start_zfsd()?;
+    ensure!(!w.server.exists("tank/strata/_clones/stray1")?, "startup sweep_clones did not destroy stray clone");
+
+    let mut img2 = img1.clone();
+    img2[20 * 4096..21 * 4096].fill(0xDD);
+    let (mut s2, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (s2_snap, was_in_progress, stats) = block_backup_image(&mut s2, "disk0", &img2, bs, 256 * 1024)?;
+    ensure!(was_in_progress, "resumed backup should report in_progress=true");
+    ensure!(stats.blocks_sent == 2, "expected block 1 (repaired via rebuilt L1) + block 20, got {stats:?}");
+
+    let (restored, _, _, _) = block_restore_into(&mut s2, "disk0", &s2_snap, RestoreMode::Full, Vec::new())?;
+    ensure!(restored == img2, "resumed backup image corrupted (L1 rebuild missed reverted block 1)");
+    drop(s2);
+
+    let (mut s3, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    s3.writer.send_now(&Msg::BeginBackup {
+        source: "disk0".into(),
+        kind: SourceKind::Block,
+        base_gen: None,
+        raw: false,
+        geometry: Some(BlockGeometry { size_bytes: img2.len() as u64, block_size: bs }),
+    })?;
+    ensure!(matches!(s3.reader.recv()?, Msg::Ready { in_progress: false, .. }));
+    let dirty = vec![0x99; bs as usize];
+    let dirty_h = strata_blockio::hash::canonical_hash(&dirty);
+    s3.writer.send(&Msg::Extent { offset: 0, data: dirty, hashes: vec![dirty_h] })?;
+    s3.writer.send_now(&Msg::Checkpoint { seq: 1 })?;
+    ensure!(matches!(s3.reader.recv()?, Msg::CheckpointAck { seq: 1 }));
+    w.power_cut();
+    drop(s3);
+    w.start_zfsd()?;
+
+    let (mut s4, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    s4.writer.send_now(&Msg::BeginBackup {
+        source: "disk0".into(),
+        kind: SourceKind::Block,
+        base_gen: None,
+        raw: false,
+        geometry: Some(BlockGeometry { size_bytes: img2.len() as u64, block_size: bs }),
+    })?;
+    ensure!(matches!(s4.reader.recv()?, Msg::Ready { in_progress: true, .. }));
+    s4.writer.send_now(&Msg::DiscardResume)?;
+    ensure!(matches!(s4.reader.recv()?, Msg::Ready { in_progress: false, .. }));
+    s4.writer.send_now(&Msg::Abort)?;
+    drop(s4);
+    w.reap_netds();
+    ensure!(w.server.get_prop("tank/strata/nas/blk/disk0", "strata:in_progress")?.is_none());
+    check_block_files_mode(&w, "tank/strata/nas/blk/disk0", 0o400)?;
+    Ok(())
+}
+
+fn t_block_independent_sibling_rebase() -> anyhow::Result<()> {
+    use strata_proto::msg::{Msg, RestoreMode};
+    let w = World::with(|cfg| {
+        cfg["defaults"] = serde_json::json!({"keep": 3, "dailies": 0});
+    })?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 4096u32;
+
+    let img1 = make_block_image(48 * 4096, bs as usize, 0x51);
+    let mut img2 = img1.clone();
+    img2[2 * 4096..4 * 4096].fill(0x62);
+    let mut img3 = img2.clone();
+    img3[10 * 4096..12 * 4096].fill(0x73);
+
+    let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (s1, _, _) = block_backup_image(&mut s, "disk0", &img1, bs, 256 * 1024)?;
+    let (_s2, _, _) = block_backup_image(&mut s, "disk0", &img2, bs, 256 * 1024)?;
+    let (s3, _, _) = block_backup_image(&mut s, "disk0", &img3, bs, 256 * 1024)?;
+
+    s.writer.send_now(&Msg::Rebase { source: "disk0".into(), snapshot: s3 })?;
+    ensure!(matches!(s.reader.recv()?, Msg::Rebased));
+    ensure!(w.server.get_prop("tank/strata/nas/blk", "strata:rebase:disk0")?.is_none());
+
+    s.writer.send_now(&Msg::Rebase { source: "disk0".into(), snapshot: s1.clone() })?;
+    ensure!(matches!(s.reader.recv()?, Msg::Rebased));
+    let expected_marker = format!("3 tank/strata/nas/blk/disk0@{s1}");
+    ensure!(
+        w.server.get_prop("tank/strata/nas/blk", "strata:rebase:disk0")?.as_deref() == Some(expected_marker.as_str())
+    );
+
+    let mut img4 = img1.clone();
+    img4[6 * 4096..8 * 4096].fill(0x84);
+    let (s4, _, stats4) = block_backup_image(&mut s, "disk0", &img4, bs, 256 * 1024)?;
+    ensure!(stats4.blocks_sent == 2, "rebased backup should send only 2 changed blocks, got {stats4:?}");
+    ensure!(w.server.exists("tank/strata/nas/blk/disk0.g4")?, "expected sibling disk0.g4");
+    ensure!(w.server.get_prop("tank/strata/nas/blk/disk0.g4", "origin")?.is_none(), "disk0.g4 must not be a clone");
+    ensure!(w.server.children("tank/strata/_clones")?.is_empty(), "short-lived RO clone left behind");
+    ensure!(
+        w.server.get_prop("tank/strata/nas/blk", "strata:rebase:disk0")?.is_none(),
+        "rebase marker not cleared on commit"
+    );
+    let (r4, _, _, _) = block_restore_into(&mut s, "disk0", &s4, RestoreMode::Full, Vec::new())?;
+    ensure!(r4 == img4, "rebased S4 restore mismatch");
+
+    // Simulate a crash between S4 snapshot creation and clearing strata:rebase:disk0; S5 must
+    // auto-clear the stale gen-3 marker and stay on disk0.g4 rather than creating disk0.g5.
+    w.server.set_props("tank/strata/nas/blk", &[("strata:rebase:disk0", &expected_marker)])?;
+    let mut img5 = img4.clone();
+    img5[4096..2 * 4096].fill(0x95);
+    let (_s5, _, stats5) = block_backup_image(&mut s, "disk0", &img5, bs, 256 * 1024)?;
+    ensure!(stats5.blocks_sent == 1, "expected 1 block sent on S5, got {stats5:?}");
+    ensure!(
+        !w.server.exists("tank/strata/nas/blk/disk0.g5")?,
+        "stale rebase marker spawned duplicate sibling disk0.g5"
+    );
+    ensure!(w.server.get_prop("tank/strata/nas/blk", "strata:rebase:disk0")?.is_none());
+
+    let mut img6 = img5.clone();
+    img6[3 * 4096..4 * 4096].fill(0xA6);
+    let (s6, _, _) = block_backup_image(&mut s, "disk0", &img6, bs, 256 * 1024)?;
+
+    ensure!(!w.server.exists("tank/strata/nas/blk/disk0")?, "empty old sibling disk0 was not destroyed by retention");
+    ensure!(w.server.exists("tank/strata/nas/blk/disk0.g4")?);
+    let (r6, _, _, _) = block_restore_into(&mut s, "disk0", &s6, RestoreMode::Full, Vec::new())?;
+    ensure!(r6 == img6, "post-prune S6 restore mismatch");
+    Ok(())
+}
+
 fn parse_worker_fds() -> anyhow::Result<(std::os::fd::RawFd, std::os::fd::RawFd)> {
     let mut tcp = None;
     let mut zfsd = None;
@@ -1004,6 +1623,17 @@ fn main() {
         ("crash_inside_replace", t_crash_inside_replace),
         ("crash_at_every_point", t_crash_at_every_point),
         ("crash_during_rebase", t_crash_during_rebase),
+        (
+            "block_backup_hashrange_incremental_resize_and_restore",
+            t_block_backup_hashrange_incremental_resize_and_restore,
+        ),
+        ("block_restore_only_enforcement", t_block_restore_only_enforcement),
+        ("block_hash_mismatch_aborts_without_commit", t_block_hash_mismatch_aborts_without_commit),
+        (
+            "block_crash_after_checkpoint_resumes_and_rebuilds_l1",
+            t_block_crash_after_checkpoint_resumes_and_rebuilds_l1,
+        ),
+        ("block_independent_sibling_rebase", t_block_independent_sibling_rebase),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let mut failed = 0;

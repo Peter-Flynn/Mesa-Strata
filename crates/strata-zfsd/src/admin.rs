@@ -15,7 +15,8 @@ use zeroize::Zeroizing;
 
 use crate::auth::MAX_RESTORE_TOKEN_TTL_SECS;
 use crate::config::ServerConfig;
-use crate::ops::{BASE_HOLD, SourceSet, member_source};
+use crate::mountd::MountClient;
+use crate::ops::{BASE_HOLD, LocatedSource, SourceSet, locate_source, member_source};
 
 pub struct SourceStatus {
     pub client: String,
@@ -39,6 +40,17 @@ impl SourceStatus {
     }
 }
 
+fn tree_source_names(zfs: &dyn Zfs, parent: &str) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    if !zfs.exists(parent)? {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    Ok(zfs
+        .children(parent)?
+        .iter()
+        .filter_map(|c| member_source(c.rsplit('/').next().unwrap_or_default()).map(str::to_string))
+        .collect())
+}
+
 pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceStatus>> {
     let root = cfg.root();
     let mut out = Vec::new();
@@ -50,17 +62,24 @@ pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceSt
         if !valid_name(&client) {
             continue;
         }
-        let parent = cfg.client_ds(&client);
-        if !zfs.exists(&parent)? {
-            continue;
+        let ds_parent = cfg.client_ds(&client);
+        let blk_parent = cfg.client_blk(&client);
+        let ds_names = tree_source_names(zfs, &ds_parent)?;
+        let blk_names = tree_source_names(zfs, &blk_parent)?;
+        if let Some(dup) = ds_names.intersection(&blk_names).next() {
+            bail!("client {client}: source {dup} exists under both ds/ and blk/");
         }
-        let names: std::collections::BTreeSet<String> = zfs
-            .children(&parent)?
-            .iter()
-            .filter_map(|c| member_source(c.rsplit('/').next().unwrap_or_default()).map(str::to_string))
-            .collect();
-        for source in names {
-            let set = SourceSet::load(zfs, &parent, &source)?;
+        let mut sources: Vec<(String, &str)> = Vec::with_capacity(ds_names.len() + blk_names.len());
+        for s in ds_names {
+            sources.push((s, &ds_parent));
+        }
+        for s in blk_names {
+            sources.push((s, &blk_parent));
+        }
+        sources.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (source, parent) in sources {
+            let set = SourceSet::load(zfs, parent, &source)?;
             let newest = set.head().map(|(_, s)| s);
             let mut used = 0;
             for m in &set.members {
@@ -240,10 +259,15 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
         bail!("invalid name {target:?}");
     }
     let client_ds = cfg.client_ds(client);
-    let set = SourceSet::load(zfs, &client_ds, source)?;
-    if set.members.is_empty() {
-        bail!("{client_ds}/{source} does not exist");
-    }
+    let client_blk = cfg.client_blk(client);
+    let (set, is_block) = match locate_source(zfs, &client_ds, &client_blk, source)? {
+        LocatedSource::Dataset(s) => (s, false),
+        LocatedSource::Block(s) => (s, true),
+        LocatedSource::Collision { .. } => {
+            bail!("{client}/{source} exists under both ds/ and blk/; resolve collision manually")
+        }
+        LocatedSource::None => bail!("{client}/{source} does not exist"),
+    };
     if !yes {
         eprint!(
             "Destroy {} and all {} of its snapshots? Type the source name to confirm: ",
@@ -261,8 +285,22 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
         let full = format!("{ds}@{}", s.name);
         zfs.release(&full, BASE_HOLD)?;
     }
-    let _ = zfs.inherit(&client_ds, &format!("strata:rebase:{source}"));
+    let _ = zfs.inherit(&set.client_ds, &format!("strata:rebase:{source}"));
+    let mount = is_block.then(|| MountClient::for_config(cfg, zfs));
     for m in &set.members {
+        if let Some(mc) = &mount
+            && let Err(e) = mc.unmount(zfs, m)
+        {
+            if rustix::process::geteuid().is_root() {
+                match zfs.unmount(m) {
+                    Ok(()) | Err(strata_zfs::ZfsError::NotFound(_)) => {}
+                    Err(strata_zfs::ZfsError::Failed(msg)) if msg.contains("not currently mounted") => {}
+                    Err(_) => return Err(e),
+                }
+            } else {
+                return Err(e);
+            }
+        }
         zfs.destroy_recursive(m)?;
     }
     Ok(())

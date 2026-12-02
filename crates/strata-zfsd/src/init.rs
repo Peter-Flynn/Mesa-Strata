@@ -23,7 +23,7 @@ fn ensure(zfs: &dyn Zfs, ds: &str, create_props: &[(&str, &str)]) -> anyhow::Res
     Ok(())
 }
 
-fn lookup_user(name: &str) -> Option<(u32, u32)> {
+pub fn lookup_user(name: &str) -> Option<(u32, u32)> {
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     passwd.lines().find_map(|line| {
         let f: Vec<&str> = line.split(':').collect();
@@ -65,11 +65,30 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
     }
     let pubkey = ensure_server_key(&cfg.server_key_path(), &cfg.server_pub_path(), zfsd_user)?;
 
+    let clones_ds = cfg.clones_root();
+    let clones_props = [("canmount", "off"), ("mountpoint", "none"), ("readonly", "on")];
+    ensure(zfs, &clones_ds, &clones_props)?;
+    zfs.set_props(&clones_ds, &clones_props).with_context(|| format!("setting properties on {clones_ds}"))?;
+
     for (name, c) in &cfg.clients {
         let cds = format!("{root}/{name}");
         ensure(zfs, &cds, &[("canmount", "off")])?;
         zfs.set_props(&cds, &[("quota", c.quota.as_deref().unwrap_or("none"))])?;
         ensure(zfs, &cfg.client_ds(name), &[("mountpoint", "none")])?;
+
+        let blk_ds = cfg.client_blk(name);
+        let blk_mp = format!("{}/{name}", crate::mountd::BLK_MOUNT_PREFIX);
+        // Set sync/primarycache/logbias on <client>/blk so child block datasets inherit them
+        // without delegating those properties to non-root strata-zfs.
+        let blk_props = [
+            ("canmount", "off"),
+            ("mountpoint", blk_mp.as_str()),
+            ("logbias", "throughput"),
+            ("sync", "standard"),
+            ("primarycache", "all"),
+        ];
+        ensure(zfs, &blk_ds, &blk_props)?;
+        zfs.set_props(&blk_ds, &blk_props).with_context(|| format!("setting properties on {blk_ds}"))?;
     }
 
     zfs.allow(zfsd_user, ZFSD_PERMISSIONS, &root).context("delegating to the zfsd user")?;
@@ -146,8 +165,20 @@ mod tests {
         let mode = std::fs::metadata(cfg.server_key_path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read_to_string(cfg.server_pub_path()).unwrap().trim(), pk1.encode());
+        assert!(z.exists("tank/strata/_clones").unwrap());
+        assert_eq!(z.get_prop("tank/strata/_clones", "canmount").unwrap().as_deref(), Some("off"));
+        assert_eq!(z.get_prop("tank/strata/_clones", "mountpoint").unwrap().as_deref(), Some("none"));
+        assert_eq!(z.get_prop("tank/strata/_clones", "readonly").unwrap().as_deref(), Some("on"));
         assert!(z.exists("tank/strata/nas/ds").unwrap());
         assert_eq!(z.get_prop("tank/strata/nas/ds", "volmode").unwrap().as_deref(), Some("none"));
+        assert_eq!(z.get_prop("tank/strata/nas/ds", "logbias").unwrap(), None);
+        assert!(z.exists("tank/strata/nas/blk").unwrap());
+        assert_eq!(z.get_prop("tank/strata/nas/blk", "canmount").unwrap().as_deref(), Some("off"));
+        assert_eq!(
+            z.get_prop("tank/strata/nas/blk", "mountpoint").unwrap().as_deref(),
+            Some("/var/lib/strata/blk/nas")
+        );
+        assert_eq!(z.get_prop("tank/strata/nas/blk", "logbias").unwrap().as_deref(), Some("throughput"));
         assert_eq!(z.get_prop("tank/strata/nas", "quota").unwrap().as_deref(), Some("1T"));
     }
 }

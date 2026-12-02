@@ -20,6 +20,27 @@ impl Default for Retention {
     }
 }
 
+#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BlockSourceOpts {
+    pub recordsize: Option<u32>,
+    #[serde(default)]
+    pub dedup: bool,
+}
+
+impl BlockSourceOpts {
+    pub fn resolved_recordsize(&self) -> u32 {
+        self.recordsize.unwrap_or(65_536)
+    }
+
+    pub fn zfs_recordsize(&self) -> &'static str {
+        match self.resolved_recordsize() {
+            131_072 => "128K",
+            _ => "64K",
+        }
+    }
+}
+
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ClientConfig {
@@ -32,6 +53,8 @@ pub struct ClientConfig {
     pub dailies: Option<u32>,
     #[serde(default)]
     pub allow_raw: Vec<String>,
+    #[serde(default)]
+    pub block_sources: BTreeMap<String, BlockSourceOpts>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +87,7 @@ pub struct ServerConfig {
     pub server_key_file: Option<PathBuf>,
     pub socket: Option<PathBuf>,
     pub admin_socket: Option<PathBuf>,
+    pub mountd_socket: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -75,7 +99,7 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.pool.is_empty() || self.pool.contains('@') || self.pool.contains('#') {
+        if self.pool.is_empty() || self.pool.contains('/') || self.pool.contains('@') || self.pool.contains('#') {
             bail!("invalid pool {:?}", self.pool);
         }
         if self.max_sessions == 0 {
@@ -96,6 +120,15 @@ impl ServerConfig {
             for s in &c.allow_raw {
                 check_name("source", s).map_err(anyhow::Error::msg)?;
             }
+            for (s, opts) in &c.block_sources {
+                check_name("source", s).map_err(anyhow::Error::msg)?;
+                if let Some(rs) = opts.recordsize
+                    && rs != 65_536
+                    && rs != 131_072
+                {
+                    bail!("client {name}: blockSources.{s}.recordsize must be 65536 or 131072, got {rs}");
+                }
+            }
         }
         Ok(())
     }
@@ -104,12 +137,24 @@ impl ServerConfig {
         self.clients.get(client).is_some_and(|c| c.allow_raw.iter().any(|s| s == source))
     }
 
+    pub fn block_source_opts(&self, client: &str, source: &str) -> BlockSourceOpts {
+        self.clients.get(client).and_then(|c| c.block_sources.get(source)).cloned().unwrap_or_default()
+    }
+
     pub fn root(&self) -> String {
         format!("{}/strata", self.pool)
     }
 
+    pub fn clones_root(&self) -> String {
+        format!("{}/strata/_clones", self.pool)
+    }
+
     pub fn client_ds(&self, client: &str) -> String {
         format!("{}/strata/{client}/ds", self.pool)
+    }
+
+    pub fn client_blk(&self, client: &str) -> String {
+        format!("{}/strata/{client}/blk", self.pool)
     }
 
     pub fn retention(&self, client: &str) -> Retention {
@@ -133,6 +178,10 @@ impl ServerConfig {
             .clone()
             .or_else(|| self.socket.as_ref().map(|s| s.with_file_name("admin.sock")))
             .unwrap_or_else(|| PathBuf::from("/run/strata/admin.sock"))
+    }
+
+    pub fn resolved_mountd_socket(&self) -> PathBuf {
+        self.mountd_socket.clone().unwrap_or_else(|| PathBuf::from("/run/strata/strata-mountd.sock"))
     }
 
     pub fn read_server_key(&self) -> anyhow::Result<Ed25519Seed> {
@@ -192,5 +241,34 @@ mod tests {
             .is_err(),
             "insecure/allowFrom fields must be rejected"
         );
+
+        let with_blk: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "clients": {"nas": {
+                "publicKeys": [pk],
+                "blockSources": {
+                    "win-c": {"recordsize": 131072, "dedup": true}
+                }
+            }}
+        }))
+        .unwrap();
+        with_blk.validate().unwrap();
+        assert_eq!(
+            with_blk.block_source_opts("nas", "win-c"),
+            BlockSourceOpts { recordsize: Some(131072), dedup: true }
+        );
+        assert_eq!(with_blk.block_source_opts("nas", "win-c").zfs_recordsize(), "128K");
+        assert_eq!(with_blk.block_source_opts("nas", "other").resolved_recordsize(), 65536);
+        assert_eq!(with_blk.block_source_opts("nas", "other").zfs_recordsize(), "64K");
+
+        let bad_rs: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "clients": {"nas": {
+                "publicKeys": [pk],
+                "blockSources": {"win-c": {"recordsize": 4096}}
+            }}
+        }))
+        .unwrap();
+        assert!(bad_rs.validate().is_err());
     }
 }

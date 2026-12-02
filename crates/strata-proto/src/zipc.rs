@@ -17,6 +17,8 @@ pub const DS_MAX: usize = SNAP_MAX;
 pub const TEXT_MAX: usize = 512;
 // 120 * 16 = 1920 bytes, leaving room for tag and count inside LOCAL_MSG (2048 B).
 pub const HASH_CHUNK_MAX: usize = 120;
+// 128 * 12 = 1536 bytes plus source (64 B) and snapshot (255 B) fits inside LOCAL_MSG (2048 B).
+pub const BLOCK_RANGES_MAX: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZReq {
@@ -39,6 +41,7 @@ pub enum ZReq {
     StartBlockWrite,
     BlockCheckpoint { seq: u64 },
     HashRange { source: Option<String>, snapshot: Option<String>, level: u8, start_index: u64, count: u32 },
+    BeginBlockRanges { source: String, snapshot: String, ranges: Vec<(u64, u32)> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +273,21 @@ impl ZReq {
                 .u64(*start_index)
                 .u32(*count)
                 .finish(),
+            ZReq::BeginBlockRanges { source, snapshot, ranges } => {
+                if ranges.len() > BLOCK_RANGES_MAX {
+                    return Err(Malformed("block ranges exceed BLOCK_RANGES_MAX"));
+                }
+                let mut raw = Vec::with_capacity(ranges.len() * 12);
+                for &(start, count) in ranges {
+                    raw.extend_from_slice(&start.to_le_bytes());
+                    raw.extend_from_slice(&count.to_le_bytes());
+                }
+                Enc::new(20)
+                    .str(source, NAME_MAX)
+                    .str(snapshot, SNAP_MAX)
+                    .var_bytes(&raw, BLOCK_RANGES_MAX * 12)
+                    .finish()
+            }
         }
     }
 
@@ -315,6 +333,25 @@ impl ZReq {
                 start_index: d.u64()?,
                 count: d.u32()?,
             },
+            20 => {
+                let source = d.str(NAME_MAX)?;
+                let snapshot = d.str(SNAP_MAX)?;
+                let raw = d.var_bytes(BLOCK_RANGES_MAX * 12)?;
+                if !raw.len().is_multiple_of(12) {
+                    return Err(Malformed("block ranges byte length not a multiple of 12"));
+                }
+                let ranges = raw
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .map(|c| {
+                        let start = u64::from_le_bytes(c[0..8].try_into().unwrap());
+                        let count = u32::from_le_bytes(c[8..12].try_into().unwrap());
+                        (start, count)
+                    })
+                    .collect();
+                ZReq::BeginBlockRanges { source, snapshot, ranges }
+            }
             _ => return Err(Malformed("unknown request tag")),
         };
         d.finish()?;
@@ -522,6 +559,11 @@ mod tests {
                 count: 16,
             },
             ZReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 16 },
+            ZReq::BeginBlockRanges {
+                source: "vm1".into(),
+                snapshot: "strata-x-g1".into(),
+                ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect(),
+            },
         ];
         for r in reqs {
             assert_eq!(ZReq::decode(&r.encode().unwrap()).unwrap(), r);

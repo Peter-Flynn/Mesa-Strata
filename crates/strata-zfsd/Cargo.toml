@@ -18,6 +18,7 @@ log.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+strata-blockio.workspace = true
 strata-proto.workspace = true
 strata-zfs.workspace = true
 strata-zstream.workspace = true

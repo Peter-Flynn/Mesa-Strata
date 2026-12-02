@@ -94,6 +94,7 @@ pub struct CommitMeta {
 pub enum RestoreMode {
     Full,
     Delta { from: String },
+    Ranges { ranges: Vec<(u64, u32)> },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +260,11 @@ mod tests {
             Msg::HashRangeReply { hashes: vec![[0; 16], [5; 16]] },
             Msg::Checkpoint { seq: 3 },
             Msg::CheckpointAck { seq: 3 },
+            Msg::BeginRestore {
+                source: "vm1".into(),
+                snapshot: "strata-20260101T000000Z-g1".into(),
+                mode: RestoreMode::Ranges { ranges: vec![(0, 4), (16, 2)] },
+            },
             Msg::BlockRestoreReady { size_bytes: 1 << 20, block_size: 65_536 },
             Msg::Ready {
                 server_gen: 7,
