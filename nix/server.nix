@@ -3,6 +3,7 @@ self:
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 let
@@ -14,6 +15,11 @@ let
     ;
   cfg = config.services.strata.server;
   zfsPkg = config.boot.zfs.package;
+  baseZfsMod = config.boot.kernelPackages.${zfsPkg.kernelModuleAttribute};
+  apply18861 =
+    cfg.patchOpenZfs18861
+    && lib.versionAtLeast baseZfsMod.version "2.4.4"
+    && lib.versionOlder baseZfsMod.version "2.4.5";
   port = lib.toInt (lib.last (lib.splitString ":" cfg.listen));
 
   serverJson = pkgs.writeText "strata-server.json" (
@@ -142,6 +148,11 @@ in
       default = false;
     };
     bbr = mkEnableOption "BBR congestion control with the fq qdisc for WAN clients (changes host-wide settings)";
+    patchOpenZfs18861 = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Patch the OpenZFS kernel module with upstream PR #18861 (receive_spill OOB fix, commit 1ff8fc14aa) when running OpenZFS 2.4.4 (< 2.4.5).";
+    };
     staleCheck = {
       onCalendar = mkOption {
         type = types.str;
@@ -151,7 +162,7 @@ in
         type = types.nullOr types.str;
         default = null;
         example = "/var/lib/prometheus-node-exporter-text-files/strata.prom";
-        description = "Where to write node_exporter textfile metrics.";
+        description = "Absolute path where strata-stale.service (running as strata-zfs) writes node_exporter textfile metrics.";
       };
     };
   };
@@ -162,11 +173,25 @@ in
         assertion = lib.versionAtLeast zfsPkg.version "2.4.4";
         message = "services.strata.server needs OpenZFS 2.4.4 or newer (CVE-2026-79619); boot.zfs.package is ${zfsPkg.version}.";
       }
+      {
+        assertion = cfg.staleCheck.textfile == null || lib.hasPrefix "/" cfg.staleCheck.textfile;
+        message = "services.strata.server.staleCheck.textfile must be an absolute path.";
+      }
     ]
     ++ lib.mapAttrsToList (n: c: {
       assertion = c.publicKeys != [ ] || c.recoveryPublicKeys != [ ];
       message = "services.strata.server.clients.${n} needs at least one publicKeys or recoveryPublicKeys entry.";
     }) cfg.clients;
+
+    # Patch boot.zfs.modulePackage (zfs.ko) rather than boot.zfs.package so the kernel
+    # receive_spill path gets PR #18861 without recursing on config.boot.zfs.package.
+    boot.zfs.modulePackage = mkIf apply18861 (
+      lib.mkDefault (
+        baseZfsMod.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [ ./patches/openzfs-18861-receive-spill-oob.patch ];
+        })
+      )
+    );
 
     environment.etc."strata/server.json".source = serverJson;
     environment.systemPackages = [ cfg.package ];
@@ -281,6 +306,10 @@ in
 
     systemd.services.strata-stale = {
       description = "Strata staleness check";
+      after = [
+        "zfs-import.target"
+        "strata-init.service"
+      ];
       path = [ zfsPkg ];
       serviceConfig = hardening // {
         Type = "oneshot";
@@ -289,10 +318,21 @@ in
         DeviceAllow = [ "/dev/zfs rw" ];
         DevicePolicy = "closed";
         RestrictAddressFamilies = [ "AF_UNIX" ];
-        ReadWritePaths = lib.optional (cfg.staleCheck.textfile != null) (builtins.dirOf cfg.staleCheck.textfile);
-        ExecStart =
-          "${cfg.package}/bin/strata-server --config /etc/strata/server.json check-stale"
-          + lib.optionalString (cfg.staleCheck.textfile != null) " --textfile ${cfg.staleCheck.textfile}";
+        ReadWritePaths = lib.optional (cfg.staleCheck.textfile != null) (
+          builtins.dirOf cfg.staleCheck.textfile
+        );
+        ExecStart = utils.escapeSystemdExecArgs (
+          [
+            "${cfg.package}/bin/strata-server"
+            "--config"
+            "/etc/strata/server.json"
+            "check-stale"
+          ]
+          ++ lib.optionals (cfg.staleCheck.textfile != null) [
+            "--textfile"
+            cfg.staleCheck.textfile
+          ]
+        );
       };
     };
     systemd.timers.strata-stale = {

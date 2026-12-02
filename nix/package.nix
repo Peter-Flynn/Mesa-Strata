@@ -52,6 +52,12 @@ rustPlatform.buildRustPackage {
   checkFeatures = [ ];
   cargoTestFlags = [ "--workspace" ];
 
+  postInstall = ''
+    for bin in strata strata-init strata-netd strata-server strata-zfsd strata-zvalidate; do
+      test -x "$out/bin/$bin"
+    done
+  '';
+
   meta = {
     description = "Block-level backups to a NixOS/ZFS server";
     license = lib.licenses.cc0;

@@ -36,6 +36,8 @@ let
             inherit (s)
               dataset
               interval
+              randomizedDelaySec
+              staleAfter
               createSnapshots
               snapshotPattern
               raw
@@ -88,8 +90,15 @@ let
         description = "Send a natively encrypted dataset raw (zfs send -w).";
       };
       randomizedDelaySec = mkOption {
-        type = types.str;
+        type = types.either types.ints.unsigned types.str;
         default = "5min";
+        description = "Timer jitter (duration string like \"5min\" or seconds), also added to the interval reported for staleness checks.";
+      };
+      staleAfter = mkOption {
+        type = types.nullOr (types.either types.ints.positive types.str);
+        default = null;
+        example = "12h";
+        description = "Optional override for the staleness threshold reported to the server (duration string like \"12h\" or seconds).";
       };
     };
   };
@@ -143,10 +152,18 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions = lib.mapAttrsToList (n: s: {
-      assertion = s.createSnapshots || s.snapshotPattern != null;
-      message = "services.strata.client.sources.${n}: createSnapshots = false needs a snapshotPattern.";
-    }) cfg.sources;
+    assertions = lib.concatLists (
+      lib.mapAttrsToList (n: s: [
+        {
+          assertion = s.createSnapshots || (s.snapshotPattern != null && s.snapshotPattern != "");
+          message = "services.strata.client.sources.${n}: createSnapshots = false needs a non-empty snapshotPattern.";
+        }
+        {
+          assertion = !s.createSnapshots || s.snapshotPattern == null;
+          message = "services.strata.client.sources.${n}: snapshotPattern cannot be set when createSnapshots = true.";
+        }
+      ]) cfg.sources
+    );
 
     environment.etc."strata/client.json".source = clientJson;
     environment.systemPackages = [ cfg.package ];
@@ -235,7 +252,7 @@ in
         timerConfig = {
           OnCalendar = s.interval;
           Persistent = true;
-          RandomizedDelaySec = s.randomizedDelaySec;
+          RandomizedDelaySec = toString s.randomizedDelaySec;
         };
       }
     ) cfg.sources;

@@ -13,12 +13,15 @@ let
   zfsNode =
     { pkgs, ... }:
     {
-      virtualisation.emptyDiskImages = [ 4096 ];
+      virtualisation.emptyDiskImages = [ 1024 ];
       virtualisation.memorySize = 2048;
       boot.supportedFilesystems = [ "zfs" ];
       boot.zfs.devNodes = "/dev/disk/by-uuid";
       boot.zfs.forceImportRoot = false;
-      environment.systemPackages = [ pkgs.diffutils ];
+      environment.systemPackages = [
+        pkgs.diffutils
+        pkgs.iproute2
+      ];
     };
 in
 {
@@ -33,7 +36,6 @@ in
           zfsNode
         ];
         networking.hostId = "5e1f0011";
-        boot.zfs.extraPools = [ "tank" ];
         services.strata.server = {
           enable = true;
           pool = "tank";
@@ -50,7 +52,7 @@ in
           zfsNode
         ];
         networking.hostId = "5e1f0012";
-        boot.zfs.extraPools = [ "rpool" ];
+        boot.kernelModules = [ "sch_tbf" ];
         environment.etc."strata-client.key" = {
           text = "${clientPriv}\n";
           mode = "0400";
@@ -67,18 +69,24 @@ in
   };
 
   testScript = ''
-    import time
+    import datetime as dt
+
+    MIB = 1024 * 1024
 
     def receive_token():
-        return server.succeed("zfs get -H -o value receive_resume_token tank/strata/client/ds/big || echo -").strip()
+        return server.succeed(
+            "zfs get -H -o value receive_resume_token tank/strata/client/ds/big 2>/dev/null || echo -"
+        ).strip()
 
-    def wait_for_receive_progress():
-        server.wait_until_succeeds("zfs list tank/strata/client/ds/big", timeout=120)
-        time.sleep(8)
+    def received_bytes():
+        rc, out = server.execute("zfs get -Hp -o value used tank/strata/client/ds/big 2>/dev/null")
+        val = out.strip()
+        return int(val) if rc == 0 and val.isdigit() else 0
 
     start_all()
     server.wait_for_unit("multi-user.target")
     client.wait_for_unit("multi-user.target")
+
     server.succeed(
         "zpool create tank /dev/vdb",
         "install -d -m 0755 /var/lib/strata-test",
@@ -86,32 +94,59 @@ in
         "chown strata-zfs:strata-zfs /var/lib/strata-test/server.key",
         "chmod 0600 /var/lib/strata-test/server.key",
         "systemctl restart strata-init",
+        "sync",
     )
 
     client.succeed(
         "zpool create rpool /dev/vdb",
         "zfs create -o compression=off rpool/big",
-        "for i in $(seq 1 12); do dd if=/dev/urandom of=/rpool/big/f$i bs=1M count=100 status=none; done",
+        "for i in 1 2 3 4; do dd if=/dev/urandom of=/rpool/big/f$i bs=1M count=40 status=none; done",
         "systemctl restart strata-client-init",
+        "tc qdisc replace dev eth1 root tbf rate 40mbit burst 256k latency 50ms",
+        "sync",
     )
 
     with subtest("server power cut mid-stream leaves resumable state"):
         client.succeed("systemctl start --no-block strata-backup@big.service")
-        wait_for_receive_progress()
+        retry(lambda _: received_bytes() >= 20 * MIB, timeout=dt.timedelta(seconds=120))
         server.crash()
         server.start()
         server.wait_for_unit("multi-user.target")
-        assert receive_token() != "-", "no resume token after the server crash"
-        client.wait_until_fails("systemctl is-active strata-backup@big.service", timeout=600)
+        server.succeed(
+            "udevadm settle",
+            "zpool import -d /dev/disk/by-uuid tank",
+            "systemctl restart strata-init",
+        )
+        tok1 = receive_token()
+        assert tok1 != "-", "no resume token after the server crash"
+        used1 = received_bytes()
+        assert 0 < used1 < 140 * MIB, f"unexpected received bytes after server crash: {used1}"
+        client.wait_until_fails(
+            "systemctl is-active strata-backup@big.service",
+            timeout=dt.timedelta(seconds=180),
+        )
 
-    with subtest("client power cut during the resumed run"):
+    with subtest("client power cut during the resumed run advances the resume token"):
         client.succeed("systemctl start --no-block strata-backup@big.service")
-        client.wait_until_succeeds("journalctl -u strata-backup@big.service | grep -q resuming", timeout=120)
-        time.sleep(5)
+        client.wait_until_succeeds(
+            "journalctl -u strata-backup@big.service | grep -q resuming",
+            timeout=dt.timedelta(seconds=120),
+        )
+        retry(lambda _: received_bytes() >= used1 + 20 * MIB, timeout=dt.timedelta(seconds=120))
         client.crash()
         client.start()
         client.wait_for_unit("multi-user.target")
-        assert receive_token() != "-", "no resume token after the client crash"
+        client.succeed(
+            "udevadm settle",
+            "zpool import -d /dev/disk/by-uuid rpool",
+            "systemctl restart strata-client-init",
+        )
+        server.wait_until_succeeds(
+            "journalctl -b -u strata-zfsd.service | grep -q 'resume state preserved'",
+            timeout=dt.timedelta(seconds=240),
+        )
+        tok2 = receive_token()
+        assert tok2 != "-" and tok2 != tok1, f"resume token did not advance: {tok1!r} -> {tok2!r}"
 
     with subtest("next run resumes and completes"):
         client.succeed("systemctl start strata-backup@big.service")

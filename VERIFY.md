@@ -1,27 +1,48 @@
 # VERIFY
 
-Checks the dev sandbox can't run. Each entry lists what it checks and why the sandbox can't, the exact commands, the expected results and the latest result. Run commands from the repository root on `staging`.
+Checks the dev sandbox cannot run (no Nix daemon, no KVM, no real OpenZFS kernel module). Run commands from the repository root on `staging`.
 
-## Real-ZFS backup, restore and isolation
+Quick full NixOS KVM suite:
 
-Checks the whole dataset path on real OpenZFS 2.4.4: Option C TLS 1.3 Server-RPK (`X25519MLKEM768` + AES-256-GCM) with prefix-locked `SignTlsServerVerify` IPC and `zfsd`-enforced Ed25519 auth (key rotation, zero per-client lockout, `Role::RestoreOnly` via offline `recoveryPublicKeys` and `strata-server restore-token` / `revoke` over `admin.sock`), libzfs_core calls (including `lzc_get_holds`, retryable init, and retention destroying the rest when another tool holds one of its snapshots), killable `Job::Child` restore `zfs send`, `zfs allow` delegation (including preservation across `restore --replace`), systemd hardening and socket activation of `strata-zfsd` (`zfsd.sock` + `admin.sock`), `strata-netd` front-door acceptor + seccomp-sandboxed `--worker` split, hardened non-root `strata-stale.service`, ZFS-side client signing (`strata-client-net@` holding zero keys), the standalone seccomp-sandboxed `strata-zvalidate` child process (and dropped to `nobody` during `strata restore`), real `zfs send` streams through `strata-zvalidate` (including raw encrypted OpenZFS 2.4.4 `NV_ENCODE_NATIVE` `DRR_BEGIN` streams gated by `allowRaw` with wire zstd disabled), and `volmode=none` (no `/dev/zvol` nodes for received zvols). The sandbox has no KVM and no ZFS kernel module, so it runs these paths only against the fake ZFS.
+```sh
+nix build -L .#checks.x86_64-linux.{fmt,clippy,package,vm-backup-restore,vm-crash-resume}
+```
+
+Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + Windows cross-check):
+`cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check -p strata-proto --target x86_64-pc-windows-gnu`, `cargo check --manifest-path fuzz/Cargo.toml`.
+
+## Nix package, clippy (with `lzc`) and pure offline build
+
+Verifies pure offline Nix builds (`aws-lc-sys`, `zstd-sys`, `libzfs_core`/`libnvpair`), all six binaries installed in `$out/bin/` (`strata`, `strata-init`, `strata-netd`, `strata-server`, `strata-zfsd`, `strata-zvalidate`), `fmt`, and `clippy` with and without `strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc`. The dev sandbox has no Nix daemon.
+
+```sh
+nix build -L .#checks.x86_64-linux.{fmt,clippy,package}
+```
+
+Expected: exit status 0 for all three checks; `$out/bin/` of `package` contains all six executables.
+
+Latest result: not run yet.
+
+## Real-ZFS backup, restore, PR `#18861` overlay and isolation
+
+Verifies the full dataset path on real OpenZFS 2.4.4 with the `nix/patches/openzfs-18861-receive-spill-oob.patch` kernel module overlay (`boot.zfs.modulePackage`): Option C TLS 1.3 Server-RPK (`X25519MLKEM768` + AES-256-GCM) with prefix-locked `SignTlsServerVerify` IPC, `zfsd`-enforced Ed25519 auth (key rotation, wrong key and wrong server pin rejection without lockout, `Role::RestoreOnly` via offline `recoveryPublicKeys` and `strata-server restore-token` / `revoke` over `admin.sock`), `libzfs_core` calls (`lzc_get_holds`, retryable init, partial-failure retention destroy), killable `Job::Child` restore `zfs send`, `zfs allow` delegation preservation and local `zfs promote` on incremental clone `restore --replace`, systemd hardening of `strata-zfsd`, `strata-netd` (+ `--worker` seccomp), `strata-backup@`, `strata-client-net@` (zero keys), and non-root `strata-stale.service` (textfile metrics with `utils.escapeSystemdExecArgs`), `randomizedDelaySec` / `staleAfter` / `TZ=UTC` interval reporting, full + incremental + resumed raw encrypted OpenZFS 2.4.4 `NV_ENCODE_NATIVE` streams, `strata-zvalidate` exit codes (`0`/`1`/`2`) and malformed-stream rejection leaving zero `%recv` state, independent-sibling `<source>.g<N>` rebase (`origin == "-"`), and `volmode=none` (no `/dev/zvol` nodes). The sandbox has no KVM and no ZFS kernel module.
 
 ```sh
 nix build -L .#checks.x86_64-linux.vm-backup-restore
 ```
 
-Expected: exit status 0, and the log shows every subtest finishing: tree and isolation properties (`server.pub` / `strata-server pubkey --server`), first backup is full, incrementals/holds/retention (the backup interval read from real `systemd-analyze` output under `TZ=UTC`), zvol source, raw send (`NV_ENCODE_NATIVE` `crypt_keydata` validated through `strata-zvalidate` on backup and restore), snapshotPattern mode, list and restore, replace (busy original refused, properties and `zfs allow` delegations carried, original kept with `canmount=noauto`), server status and non-root `strata-stale.service`, rebase onto an older snapshot (independent `home.g<N>` sibling with zero server clones/promotes, abandoned dataset destroyed after pruning), privilege split (`strata-zfsd`, `strata-netd`, `strata-backup@`, zero `LoadCredential` on `strata-client-net@`), wrong key fails without lockout, key rotation, and `Role::RestoreOnly` enforcement for offline recovery keys and ephemeral `restore-token` (including immediate revocation).
+Expected: exit status 0 with every subtest passing: tree and isolation properties (including `logbias=latency` on `ds`), first backup full, incrementals/holds/retention (`strata:interval == 3900`), zvol source (`staleAfter` -> `21600`, no `/dev/zvol`), raw encrypted full/incremental/resumed sends, `strata-zvalidate` stream rejection, `snapshotPattern` mode, list and restore, replace (busy refusal, `home` replace + post-replace backup, incremental clone `snaps` replace + `promote` + `zfs destroy -r <old>` + post-replace backup), server status and non-root `strata-stale.service` textfile (`0644`), independent-sibling rebase and old-branch removal, privilege split, and wrong key / wrong server pin / key rotation / `Role::RestoreOnly` enforcement.
 
 Latest result: not run yet.
 
 ## Power cuts and resume on real ZFS
 
-Checks that real `receive_resume_token` state survives a server power cut and a client power cut mid-stream, that the client decodes and resumes it with `lzc_send_resume`, and that the result restores byte for byte. The sandbox can't crash a kernel holding a real pool; the fake ZFS only approximates resumable receives.
+Verifies that real `receive_resume_token` state survives a server power cut and a client power cut mid-stream (160 MiB transfer shaped at 40 mbit via `tc tbf`, polling `zfs get used` instead of sleeps, with clean post-crash `zpool import` and zero 60s boot stall), that the resume token advances (`tok2 != tok1`) after server cleanup, that `lzc_send_resume` completes the transfer, and that the restored dataset matches byte for byte. The sandbox cannot crash a kernel holding a real pool.
 
 ```sh
 nix build -L .#checks.x86_64-linux.vm-crash-resume
 ```
 
-Expected: exit status 0; subtests "server power cut mid-stream leaves resumable state", "client power cut during the resumed run", "next run resumes and completes" and "restored data matches" all finish. The third run may wait up to about two minutes for TCP keepalive to close the half-open connection the client's power cut left on the server.
+Expected: exit status 0; subtests "server power cut mid-stream leaves resumable state", "client power cut during the resumed run advances the resume token", "next run resumes and completes", and "restored data matches" all pass.
 
 Latest result: not run yet.

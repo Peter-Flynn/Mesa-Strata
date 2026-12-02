@@ -4,6 +4,7 @@
   clippy,
   cmake,
   pkg-config,
+  zfs,
   zstd,
 }:
 let
@@ -27,10 +28,14 @@ rustPlatform.buildRustPackage {
     pkg-config
   ];
   dontUseCmakeConfigure = true;
-  buildInputs = [ zstd ];
+  buildInputs = [
+    zfs
+    zstd
+  ];
   buildPhase = ''
     runHook preBuild
     cargo clippy --offline --workspace --all-targets -- -D warnings
+    cargo clippy --offline --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings
     runHook postBuild
   '';
   doCheck = false;
