@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::io::BufRead;
 
 use anyhow::{Context, bail};
+use strata_proto::crypto::Role;
 use strata_proto::msg::{ErrorCode, SnapshotInfo};
 use strata_proto::names::{unix_now, utc_compact, utc_readable};
 use strata_zfs::{DsType, RecvOpts, Zfs};
@@ -70,6 +71,12 @@ fn confirm(prompt: &str, expected: &str) -> anyhow::Result<()> {
 /// snapshot the server also has, when one exists); with `replace`, swaps it into the
 /// original's place and keeps the original under a `-strata-old-<UTC>` name.
 pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOpts) -> anyhow::Result<String> {
+    if o.replace && net.role() == Some(Role::RestoreOnly) {
+        bail!(
+            "--replace requires a ReadWrite key to rebase server history; \
+             restore to a new --target dataset instead or authenticate with a ReadWrite key"
+        );
+    }
     let ds = src.dataset.as_str();
     let snaps = list_snapshots(net, &o.source)?;
     let want = o.snapshot.as_deref().unwrap_or("latest");
@@ -99,10 +106,13 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOp
             .filter_map(|x| local.iter().find(|l| l.guid == x.guid).map(|l| (x, format!("{ds}@{}", l.name))))
             .last();
     }
-    let mut result = receive(zfs, net, &o.source, src, &target, s, base)?;
+    // Keep target unmounted during --replace so it never mounts before local_props (canmount,
+    // mountpoint) are re-applied onto `ds`; raw streams also arrive with keys unloaded.
+    let no_mount = o.replace || src.raw;
+    let mut result = receive(zfs, net, &o.source, src, &target, s, base, no_mount)?;
     if let Err(Refused::NotAncestor) = result {
         log::info!("the shared snapshot is not an ancestor of {}; restoring the full snapshot", s.name);
-        result = receive(zfs, net, &o.source, src, &target, s, None)?;
+        result = receive(zfs, net, &o.source, src, &target, s, None, no_mount)?;
     }
     match result {
         Ok(()) => {}
@@ -110,17 +120,20 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOp
         Err(Refused::Other(e)) => bail!("restore failed: {e}"),
     }
     eprintln!("restored {}@{} into {target}", o.source, s.name);
-    if src.raw {
-        eprintln!("{target} is encrypted: run `zfs load-key {target}` and `zfs mount {target}`");
-    }
     if o.replace {
-        let not_carried = replace(zfs, ds, &target, o.yes)?;
+        let not_carried = replace(zfs, ds, &target, o.yes, src.raw)?;
         eprintln!("{ds} now holds {}@{}", o.source, s.name);
+        if src.raw {
+            eprintln!("{ds} is encrypted: run `zfs load-key {ds}` and `zfs mount {ds}`");
+        }
         rebase(zfs, net, &o.source, src, s)?;
         if !not_carried.is_empty() {
             bail!("{ds} was replaced, but these properties could not be carried over: {}", not_carried.join(", "));
         }
         return Ok(ds.to_string());
+    }
+    if src.raw {
+        eprintln!("{target} is encrypted: run `zfs load-key {target}` and `zfs mount {target}`");
     }
     Ok(target)
 }
@@ -133,6 +146,7 @@ enum Refused {
 /// One receive of `s` into `target`, incrementally as a clone of `base`'s local copy when
 /// given. The outer error is a local failure; the inner one is the server's or the
 /// stream's refusal.
+#[allow(clippy::too_many_arguments)]
 fn receive(
     zfs: &dyn Zfs,
     net: &NetClient,
@@ -141,13 +155,12 @@ fn receive(
     target: &str,
     s: &SnapshotInfo,
     base: Option<(&SnapshotInfo, String)>,
+    no_mount: bool,
 ) -> anyhow::Result<Result<(), Refused>> {
     if let Some((srv, loc)) = &base {
         log::info!("restoring incrementally from {loc} (= server {})", srv.name);
     }
-    // A raw stream arrives encrypted with its key unloaded, so it can't be mounted yet.
-    let opts =
-        RecvOpts { resumable: false, no_mount: src.raw, props: Vec::new(), origin: base.as_ref().map(|b| b.1.clone()) };
+    let opts = RecvOpts { resumable: false, no_mount, props: Vec::new(), origin: base.as_ref().map(|b| b.1.clone()) };
     let rx = zfs.receive(target, &opts)?;
     let (pipe1_r, pipe1_w) = strata_zfs::pipe()?;
     let zopts = strata_zfs::ZValidateOpts {
@@ -240,15 +253,32 @@ const NOT_CARRIED: &[&str] = &[
     "volsize",
 ];
 
+fn mount_if_mountable(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<()> {
+    if zfs.get_prop(ds, "mounted")?.as_deref() == Some("yes") {
+        return Ok(());
+    }
+    if matches!(zfs.get_prop(ds, "mountpoint")?.as_deref(), Some("legacy" | "none")) {
+        return Ok(());
+    }
+    if zfs.get_prop(ds, "canmount")?.as_deref() == Some("off") {
+        return Ok(());
+    }
+    zfs.mount(ds).with_context(|| format!("mounting {ds} after replace"))
+}
+
 /// Swaps the restored `target` into `ds`'s place. Order: snapshot `ds`'s local properties and
 /// `zfs allow` delegations, unmount `ds` only if currently mounted (a busy dataset aborts
 /// here before any mutation), mark `ds` `canmount=noauto`, rename `ds` aside to `old`, rename
 /// `target` into `ds`, promote `ds` if `target` was an incremental clone of `ds` (so `ds`
 /// owns shared history and `zfs destroy -r <old>` succeeds), re-apply `zfs allow` delegations
-/// onto `ds` (rolling back cleanly on failure), then carry local properties over.
-fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool) -> anyhow::Result<Vec<String>> {
+/// onto `ds` (rolling back cleanly on failure), carry local properties over (applying
+/// `canmount` before `mountpoint`), then mount `ds` only if it was previously mounted.
+fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyhow::Result<Vec<String>> {
     if !zfs.exists(ds)? {
         zfs.rename(target, ds)?;
+        if !raw && zfs.dataset_type(ds)? == DsType::Filesystem {
+            mount_if_mountable(zfs, ds)?;
+        }
         return Ok(Vec::new());
     }
     let stamp = utc_compact(unix_now());
@@ -316,10 +346,20 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool) -> anyhow::Result<V
         }
     }
     let mut failed = Vec::new();
-    for (k, v) in props.iter().filter(|(k, _)| !NOT_CARRIED.contains(&k.as_str())) {
+    // Apply `canmount` before `mountpoint` so a `noauto`/`off` dataset is not mounted while
+    // re-applying properties.
+    for (k, v) in props.iter().filter(|(k, _)| k == "canmount") {
         if let Err(e) = zfs.set_props(ds, &[(k, v)]) {
             failed.push(format!("{k}={v} ({e})"));
         }
+    }
+    for (k, v) in props.iter().filter(|(k, _)| k != "canmount" && !NOT_CARRIED.contains(&k.as_str())) {
+        if let Err(e) = zfs.set_props(ds, &[(k, v)]) {
+            failed.push(format!("{k}={v} ({e})"));
+        }
+    }
+    if was_mounted && !raw {
+        mount_if_mountable(zfs, ds)?;
     }
     eprintln!(
         "the previous contents of {ds} are in {old} (canmount=noauto); delete it with `zfs destroy -r {old}` once you no longer need it"

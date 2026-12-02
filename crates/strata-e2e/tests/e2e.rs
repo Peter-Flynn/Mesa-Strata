@@ -455,6 +455,12 @@ fn t_restore_only_offline_and_ephemeral_token() -> anyhow::Result<()> {
         w.client_cmd("nas.json", &["--key-file", rec_str, "restore", "home", &snap, "--target", "rpool/rec-offline"])?;
     ensure!(st.success(), "recovery restore failed: {err}");
     ensure!(w.client.content("rpool/rec-offline")? == expected);
+    let (st, _, err) = w.client_cmd(
+        "nas.json",
+        &["--key-file", rec_str, "restore", "home", &snap, "--target", "rpool/rec-rep", "--replace"],
+    )?;
+    ensure!(!st.success() && err.contains("ReadWrite"), "recovery --replace must be refused: {err}");
+    ensure!(!w.client.exists("rpool/rec-rep")?, "recovery --replace must not create target");
 
     // Ephemeral restore-token issued over admin.sock: succeeds on restore, Forbidden on backup.
     let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
@@ -467,6 +473,12 @@ fn t_restore_only_offline_and_ephemeral_token() -> anyhow::Result<()> {
         w.client_cmd("tok.json", &["--restore-token", &token, "restore", "home", &snap, "--target", "rpool/rec-tok"])?;
     ensure!(st.success(), "token restore failed: {err}");
     ensure!(w.client.content("rpool/rec-tok")? == expected);
+    let (st, _, err) = w.client_cmd(
+        "tok.json",
+        &["--restore-token", &token, "restore", "home", &snap, "--target", "rpool/tok-rep", "--replace"],
+    )?;
+    ensure!(!st.success() && err.contains("ReadWrite"), "token --replace must be refused: {err}");
+    ensure!(!w.client.exists("rpool/tok-rep")?, "token --replace must not create target");
 
     // Revoking immediately invalidates the ephemeral token.
     admin::revoke_restore_tokens(&w.path("admin.sock"), "nas")?;
@@ -565,6 +577,7 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
         w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home2", "--replace"])?;
     ensure!(st.success(), "replace: {err}");
     ensure!(w.client.content("rpool/home")? == before);
+    ensure!(w.client.get_prop("rpool/home", "mounted")?.as_deref() == Some("yes"), "mounted dataset remounted");
     ensure!(w.client.get_prop("rpool/home", "mountpoint")?.as_deref() == Some("/srv/home"), "mountpoint carried over");
     ensure!(
         w.client.get_prop("rpool/home", "com.example:tag")?.as_deref() == Some("kept"),
@@ -578,12 +591,13 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
     ensure!(w.client.content(&olds[0])?[&1] == b"oops", "old copy holds the previous data");
     w.client.destroy_recursive(&olds[0])?;
 
-    // Replacing an already-unmounted dataset must skip `zfs unmount` and preserve delegations.
+    // Replacing an already-unmounted dataset must skip `zfs unmount`, stay unmounted, and preserve delegations.
     w.client.unmount("rpool/home")?;
     ensure!(w.client.get_prop("rpool/home", "mounted")?.as_deref() == Some("no"));
     let (st, _, err) =
         w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home-unmounted", "--replace"])?;
     ensure!(st.success(), "replace on unmounted dataset failed: {err}");
+    ensure!(w.client.get_prop("rpool/home", "mounted")?.as_deref() == Some("no"), "unmounted dataset stays unmounted");
     ensure!(w.client.local_allows("rpool/home")? == expected_allows, "delegations preserved on unmounted replace");
     Ok(())
 }
@@ -893,7 +907,7 @@ fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
         put_u64(&mut spill, 8, 1);
         put_u64(&mut spill, 16, 512);
         put_u64(&mut spill, 24, toguid);
-        put_u64(&mut spill, 32, 512);
+        put_u64(&mut spill, 40, 512);
         sw.raw_record(spill, &[0u8; 512])?;
         Ok(sw.end()?)
     };
@@ -906,7 +920,10 @@ fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
     ensure!(matches!(r, CResp::Error { code: ErrorCode::BadRequest, .. }), "expected BadRequest for raw: {r:?}");
 
     let r = send_stream(&cfg, &seed, "home", false, bad_spill_stream(0x1111)?)?;
-    ensure!(matches!(r, CResp::Error { code: ErrorCode::Validation, .. }), "expected Validation: {r:?}");
+    ensure!(
+        matches!(&r, CResp::Error { code: ErrorCode::Validation, message } if message.contains("compressed_size")),
+        "expected non-raw compressed_size Validation error: {r:?}"
+    );
     w.reap_netds();
     ensure!(!w.server.exists(w.server_ds())?, "fresh rejected receive left a dataset behind");
 
@@ -934,6 +951,20 @@ fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn parse_worker_fds() -> anyhow::Result<(std::os::fd::RawFd, std::os::fd::RawFd)> {
+    let mut tcp = None;
+    let mut zfsd = None;
+    let mut it = std::env::args().skip(2);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--tcp-fd" => tcp = Some(it.next().context("missing --tcp-fd")?.parse()?),
+            "--zfsd-fd" => zfsd = Some(it.next().context("missing --zfsd-fd")?.parse()?),
+            other => bail!("unexpected netd-worker arg {other:?}"),
+        }
+    }
+    Ok((tcp.context("missing --tcp-fd")?, zfsd.context("missing --zfsd-fd")?))
+}
+
 type TestFn = fn() -> anyhow::Result<()>;
 
 fn main() {
@@ -944,7 +975,7 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("netd-worker") {
         strata_netd::init_logging();
-        let r = strata_netd::run_worker();
+        let r = parse_worker_fds().and_then(|(tcp_fd, zfsd_fd)| strata_netd::run_worker(tcp_fd, zfsd_fd));
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
     if let Ok(role) = std::env::var(ROLE) {

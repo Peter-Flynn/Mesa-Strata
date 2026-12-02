@@ -1,26 +1,27 @@
 //! Worker fd plumbing and kernel sandbox for isolated `strata-netd --worker` processes.
 //!
-//! Each worker inherits ONLY:
-//! - fd 0: `/dev/null`
-//! - fd 1: 1-byte auth-done notification pipe to the parent acceptor
-//! - fd 2: stderr (logging)
-//! - fd 3 (`WORKER_TCP_FD`): accepted client TCP socket
-//! - fd 4 (`WORKER_ZFSD_FD`): single pre-connected Unix socket to `strata-zfsd`
+//! In `pre_exec`, the parent acceptor ONLY clears `FD_CLOEXEC` on the accepted TCP fd and
+//! the pre-connected `zfsd` IPC fd (never modifying other fds, leaving Rust's internal
+//! exec-error pipe intact) and passes their numbers via `--tcp-fd` and `--zfsd-fd`.
 //!
-//! Before reading a single byte from the network, the worker closes all fds >= 5, sets
-//! `PR_SET_NO_NEW_PRIVS`, and installs a seccomp-BPF filter denying `socket`/`connect`/
-//! `bind`/`listen`/`accept`/`accept4`/`execve`/`execveat` (and `open`/`openat`/`openat2`
-//! outside `fault-injection` builds) with `EPERM`, so a compromised worker cannot open new
-//! connections to `zfsd.sock` or open files on disk.
+//! Post-`exec`, before reading any network bytes, `--worker` relocates those two descriptors
+//! onto fds 3 and 4 (`FD_CLOEXEC`), closes every descriptor >= 5, warms up `aws-lc-rs` RNG
+//! and hybrid PQ key exchange, sets `PR_SET_NO_NEW_PRIVS`, and installs a seccomp-BPF filter
+//! denying socket/exec/io_uring/file-open syscalls with `EPERM`.
 
+use std::ffi::c_int;
 use std::io;
 use std::net::TcpStream;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use strata_proto::local::LocalSock;
 
-pub const WORKER_TCP_FD: RawFd = 3;
-pub const WORKER_ZFSD_FD: RawFd = 4;
+const WORKER_TCP_FD: RawFd = 3;
+const WORKER_ZFSD_FD: RawFd = 4;
+
+unsafe extern "C" {
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -60,8 +61,11 @@ mod linux {
         50,  // listen
         53,  // socketpair
         59,  // execve
+        85,  // creat
         288, // accept4
+        304, // open_by_handle_at
         322, // execveat
+        425, // io_uring_setup
         #[cfg(not(feature = "fault-injection"))]
         2, // open
         #[cfg(not(feature = "fault-injection"))]
@@ -82,7 +86,9 @@ mod linux {
         203, // connect
         221, // execve
         242, // accept4
+        265, // open_by_handle_at
         281, // execveat
+        425, // io_uring_setup
         #[cfg(not(feature = "fault-injection"))]
         56, // openat
         #[cfg(not(feature = "fault-injection"))]
@@ -109,8 +115,6 @@ mod linux {
         fn prctl(option: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
         fn sysconf(name: c_int) -> c_long;
-        fn dup(oldfd: c_int) -> c_int;
-        fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     }
 
     pub fn close_fds_from(first: u32) -> io::Result<()> {
@@ -134,58 +138,6 @@ mod linux {
             }
         }
         Ok(())
-    }
-
-    /// Moves `tcp_raw` to fd 3 and `zfsd_raw` to fd 4 (clearing `FD_CLOEXEC` via `dup2`) and
-    /// closes every descriptor >= 5. Intended to run in `CommandExt::pre_exec` (async-signal-safe).
-    ///
-    /// # Safety
-    /// Both `tcp_raw` and `zfsd_raw` must be valid, distinct open file descriptors owned by
-    /// the parent process across `fork`, and this must be called in a single-threaded post-fork child.
-    pub unsafe fn setup_worker_fds(mut tcp_raw: c_int, mut zfsd_raw: c_int) -> io::Result<()> {
-        // Relocate any fd colliding with target slots 3 or 4 before installing into 3 and 4.
-        if tcp_raw == super::WORKER_ZFSD_FD {
-            // SAFETY: caller guarantees tcp_raw is a valid open fd.
-            let moved = unsafe { dup(tcp_raw) };
-            if moved < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            tcp_raw = moved;
-        }
-        if zfsd_raw == super::WORKER_TCP_FD {
-            // SAFETY: caller guarantees zfsd_raw is a valid open fd.
-            let moved = unsafe { dup(zfsd_raw) };
-            if moved < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            zfsd_raw = moved;
-        }
-        if tcp_raw == super::WORKER_TCP_FD {
-            // dup2(fd, fd) does not clear FD_CLOEXEC; dup to a temp slot first.
-            // SAFETY: tcp_raw is a valid open fd.
-            let tmp = unsafe { dup(tcp_raw) };
-            if tmp < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            tcp_raw = tmp;
-        }
-        // SAFETY: tcp_raw is distinct from WORKER_TCP_FD, so dup2 installs it without FD_CLOEXEC.
-        if unsafe { dup2(tcp_raw, super::WORKER_TCP_FD) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if zfsd_raw == super::WORKER_ZFSD_FD {
-            // SAFETY: zfsd_raw is a valid open fd.
-            let tmp = unsafe { dup(zfsd_raw) };
-            if tmp < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            zfsd_raw = tmp;
-        }
-        // SAFETY: zfsd_raw is distinct from WORKER_ZFSD_FD, so dup2 installs it without FD_CLOEXEC.
-        if unsafe { dup2(zfsd_raw, super::WORKER_ZFSD_FD) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        close_fds_from(5)
     }
 
     pub fn install_worker_seccomp() -> io::Result<()> {
@@ -216,31 +168,72 @@ mod linux {
     }
 }
 
+/// Clears `FD_CLOEXEC` on each descriptor in `fds` without touching any other descriptor.
+///
 /// # Safety
-/// Must be called only inside `CommandExt::pre_exec` with valid distinct descriptors `tcp_raw`
-/// and `zfsd_raw` owned by the parent.
-#[cfg(target_os = "linux")]
-pub unsafe fn setup_worker_fds(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Result<()> {
-    // SAFETY: Caller upholds pre_exec and descriptor validity invariants.
-    unsafe { linux::setup_worker_fds(tcp_raw, zfsd_raw) }
+/// Must be called only inside `CommandExt::pre_exec` with valid open descriptors owned by
+/// the parent across `fork`.
+pub unsafe fn clear_cloexec(fds: &[RawFd]) -> io::Result<()> {
+    for &fd in fds {
+        // SAFETY: caller guarantees `fd` is a valid open descriptor inherited across `fork`.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        rustix::io::fcntl_setfd(borrowed, rustix::io::FdFlags::empty()).map_err(io::Error::from)?;
+    }
+    Ok(())
 }
 
-/// Takes fds 3 (TCP) and 4 (pre-connected zfsd IPC), closes all fds >= 5, warms up the TLS
-/// crypto provider, sets `PR_SET_NO_NEW_PRIVS`, and installs the worker seccomp-BPF filter.
-pub fn take_worker_fds_and_sandbox() -> io::Result<(TcpStream, LocalSock)> {
-    // SAFETY: Parent acceptor installed the accepted TCP socket on fd 3 and the pre-connected
-    // zfsd IPC socket on fd 4 exclusively for this worker process.
-    let tcp_fd = unsafe { OwnedFd::from_raw_fd(WORKER_TCP_FD) };
+fn relocate_to_slot(src: &OwnedFd, target: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `src` is an open OwnedFd >= 5 distinct from `target` (3 or 4), and this runs
+    // single-threaded at worker startup before any other code accesses `target`.
+    if unsafe { dup2(src.as_raw_fd(), target) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup2` just installed a fresh open descriptor at `target` owned solely here.
+    let fd = unsafe { OwnedFd::from_raw_fd(target) };
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).map_err(io::Error::from)?;
+    Ok(fd)
+}
+
+/// Adopts the inherited `tcp_raw` and `zfsd_raw` descriptors passed via argv, relocates them
+/// onto fds 3 and 4 (`FD_CLOEXEC`), closes all other fds >= 5, warms up `aws-lc-rs` RNG and
+/// key exchange, sets `PR_SET_NO_NEW_PRIVS`, and installs the worker seccomp-BPF filter.
+pub fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Result<(TcpStream, LocalSock)> {
+    if tcp_raw < 3 || zfsd_raw < 3 || tcp_raw == zfsd_raw {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid worker descriptors (tcp={tcp_raw}, zfsd={zfsd_raw})"),
+        ));
+    }
+    // Dup both inherited fds to temporary slots >= 5 first so relocating onto 3 and 4 never
+    // collides regardless of incoming numbering (e.g. tcp=4, zfsd=3).
+    // SAFETY: `tcp_raw` and `zfsd_raw` are distinct fds >= 3 passed by the parent acceptor;
+    // `fcntl(F_DUPFD_CLOEXEC)` returns EBADF cleanly if either is closed.
+    let tcp_tmp =
+        rustix::io::fcntl_dupfd_cloexec(unsafe { BorrowedFd::borrow_raw(tcp_raw) }, 5).map_err(io::Error::from)?;
     // SAFETY: See above.
-    let zfsd_fd = unsafe { OwnedFd::from_raw_fd(WORKER_ZFSD_FD) };
-    let _ = rustix::io::fcntl_setfd(&tcp_fd, rustix::io::FdFlags::CLOEXEC);
-    let _ = rustix::io::fcntl_setfd(&zfsd_fd, rustix::io::FdFlags::CLOEXEC);
+    let zfsd_tmp =
+        rustix::io::fcntl_dupfd_cloexec(unsafe { BorrowedFd::borrow_raw(zfsd_raw) }, 5).map_err(io::Error::from)?;
+
+    let tcp_fd = relocate_to_slot(&tcp_tmp, WORKER_TCP_FD)?;
+    let zfsd_fd = relocate_to_slot(&zfsd_tmp, WORKER_ZFSD_FD)?;
+    drop(tcp_tmp);
+    drop(zfsd_tmp);
     #[cfg(target_os = "linux")]
     {
         linux::close_fds_from(5)?;
     }
-    // Warm up aws-lc-rs provider initialization before blocking syscalls.
-    let _ = strata_proto::crypto::default_crypto_provider();
+
+    // Exercise aws-lc-rs RNG and X25519MLKEM768 keygen before installing seccomp so lazy CPU
+    // feature detection or /dev/urandom / /proc initialization never triggers post-sandbox.
+    let provider = strata_proto::crypto::default_crypto_provider();
+    provider
+        .secure_random
+        .fill(&mut [0u8; 32])
+        .map_err(|e| io::Error::other(format!("crypto RNG warmup failed: {e:?}")))?;
+    for g in &provider.kx_groups {
+        let _ = g.start().map_err(|e| io::Error::other(format!("kx group warmup failed: {e}")))?;
+    }
+
     #[cfg(target_os = "linux")]
     {
         linux::install_worker_seccomp()?;

@@ -14,14 +14,20 @@ struct Args {
     listen: Option<String>,
     #[arg(long, hide = true)]
     worker: bool,
+    #[arg(long, hide = true)]
+    tcp_fd: Option<i32>,
+    #[arg(long, hide = true)]
+    zfsd_fd: Option<i32>,
 }
 
 fn main() -> anyhow::Result<()> {
-    let fds = strata_proto::sd::listen_fds();
-    strata_netd::init_logging();
     let args = Args::parse();
+    let fds = if args.worker { Vec::new() } else { strata_proto::sd::listen_fds() };
+    strata_netd::init_logging();
     if args.worker {
-        return strata_netd::run_worker();
+        let tcp_fd = args.tcp_fd.context("--worker requires --tcp-fd")?;
+        let zfsd_fd = args.zfsd_fd.context("--worker requires --zfsd-fd")?;
+        return strata_netd::run_worker(tcp_fd, zfsd_fd);
     }
     let listener = match (fds.into_iter().next(), args.listen) {
         (Some(fd), _) => TcpListener::from(fd),

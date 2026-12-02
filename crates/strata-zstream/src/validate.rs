@@ -137,6 +137,22 @@ impl Validator {
         self.state == State::Done
     }
 
+    fn check_begin_prefix(&self) -> Result<(), StreamError> {
+        if self.cur.len() >= 4 && u32_at(&self.cur, 0) != DRR_BEGIN {
+            return invalid("stream does not start with BEGIN");
+        }
+        if self.cur.len() >= 16 {
+            let magic = u64_at(&self.cur, 8);
+            if magic == DMU_BACKUP_MAGIC.swap_bytes() {
+                return invalid("byte-swapped (big-endian) streams are not supported");
+            }
+            if magic != DMU_BACKUP_MAGIC {
+                return invalid("not a ZFS send stream (bad magic)");
+            }
+        }
+        Ok(())
+    }
+
     fn check_begin(&mut self, h: &[u8]) -> Result<usize, StreamError> {
         let magic = u64_at(h, 8);
         if magic == DMU_BACKUP_MAGIC.swap_bytes() {
@@ -146,6 +162,9 @@ impl Validator {
             return invalid("not a ZFS send stream (bad magic)");
         }
         let vi = u64_at(h, 16);
+        if vi >> 58 != 0 {
+            return invalid(format!("stream has reserved versioninfo bits {:#x}", vi >> 58));
+        }
         if hdrtype(vi) != DMU_SUBSTREAM {
             return invalid("replication (-R) and other compound streams are refused");
         }
@@ -614,6 +633,9 @@ impl Validator {
                     let n = (HEADER - self.cur.len()).min(input.len());
                     self.cur.extend_from_slice(&input[..n]);
                     input = &input[n..];
+                    if self.summary.is_none() {
+                        self.check_begin_prefix()?;
+                    }
                     if self.cur.len() == HEADER {
                         self.header(&mut emit)?;
                     }
@@ -899,5 +921,12 @@ mod tests {
         b.hdrtype = 2;
         let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
         assert!(run(&s, ex(0), 64).is_err());
+
+        let mut reserved = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap().end().unwrap();
+        let vi = u64_at(&reserved, 16) | (1u64 << 58);
+        put_u64(&mut reserved, 16, vi);
+        assert!(
+            matches!(run(&reserved, ex(0), 64), Err(StreamError::Invalid(m)) if m.contains("reserved versioninfo"))
+        );
     }
 }

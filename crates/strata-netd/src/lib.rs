@@ -291,8 +291,8 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
 }
 
 /// Serves one already-accepted TCP connection over its single pre-connected `zfsd` IPC socket.
-/// When `notify_stdout` is true (isolated `--worker`), writes 1 byte to stdout and drops stdout
-/// once authentication completes so the parent acceptor releases the pre-auth slot.
+/// When `notify_stdout` is true (isolated `--worker`), writes 1 byte to stdout once
+/// authentication completes so the parent acceptor releases the pre-auth slot.
 pub fn serve_connected(tcp: TcpStream, zfsd_sock: LocalSock, notify_stdout: bool) -> anyhow::Result<()> {
     let peer = tcp.peer_addr().ok();
     let z = Arc::new(Zfsd { sock: Mutex::new(zfsd_sock) });
@@ -346,8 +346,8 @@ pub fn serve_connected(tcp: TcpStream, zfsd_sock: LocalSock, notify_stdout: bool
     session(authed.session, &z, &authed.client)
 }
 
-pub fn run_worker() -> anyhow::Result<()> {
-    let (tcp, zfsd_sock) = sandbox::take_worker_fds_and_sandbox().context("worker sandbox setup")?;
+pub fn run_worker(tcp_fd: std::os::fd::RawFd, zfsd_fd: std::os::fd::RawFd) -> anyhow::Result<()> {
+    let (tcp, zfsd_sock) = sandbox::take_worker_fds_and_sandbox(tcp_fd, zfsd_fd).context("worker sandbox setup")?;
     serve_connected(tcp, zfsd_sock, true)
 }
 
@@ -359,20 +359,29 @@ pub fn spawn_worker(
     extra_env: &[(String, String)],
 ) -> anyhow::Result<Child> {
     let (tcp_raw, zfsd_raw) = sandbox::raw_fds(tcp, zfsd_sock);
+    if tcp_raw < 3 || zfsd_raw < 3 || tcp_raw == zfsd_raw {
+        bail!("invalid worker descriptors (tcp={tcp_raw}, zfsd={zfsd_raw})");
+    }
+    let tcp_arg = tcp_raw.to_string();
+    let zfsd_arg = zfsd_raw.to_string();
     let mut cmd = Command::new(worker_exe);
-    cmd.args(worker_args).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    cmd.args(worker_args)
+        .args(["--tcp-fd", &tcp_arg, "--zfsd-fd", &zfsd_arg])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
     if let Ok(rl) = std::env::var("RUST_LOG") {
         cmd.env("RUST_LOG", rl);
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    // SAFETY: `setup_worker_fds` performs only async-signal-safe dup/dup2/close_range syscalls
-    // on the distinct open descriptors `tcp_raw` and `zfsd_raw` owned by this function until
-    // `cmd.spawn()` returns.
-    #[cfg(target_os = "linux")]
+    // SAFETY: `clear_cloexec` runs only async-signal-safe `fcntl(F_SETFD, 0)` on the two open
+    // descriptors owned by this function until `cmd.spawn()` returns, leaving all other fds
+    // (including Rust's exec-error pipe) untouched.
     unsafe {
-        cmd.pre_exec(move || sandbox::setup_worker_fds(tcp_raw, zfsd_raw));
+        cmd.pre_exec(move || sandbox::clear_cloexec(&[tcp_raw, zfsd_raw]));
     }
     cmd.spawn().with_context(|| format!("spawning worker {}", worker_exe.display()))
 }

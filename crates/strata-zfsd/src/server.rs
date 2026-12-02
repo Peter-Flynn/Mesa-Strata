@@ -34,7 +34,8 @@ use crate::ops::{
 };
 
 const BUSY_RETRY_MS: u32 = 30_000;
-const GRACEFUL_WAIT: Duration = Duration::from_secs(5);
+// Allows busy HDD pools to finish syncing the final TXG and persist receive_resume_token before SIGKILL.
+const GRACEFUL_WAIT: Duration = Duration::from_secs(20);
 pub const MAX_IPC_CONNS: usize = 64;
 
 struct IpcSemaphore {
@@ -523,7 +524,7 @@ impl Conn {
         };
         let pk = Ed25519PublicKey(pubkey);
         let msg = client_auth_message(&self.srv.server_pubkey, &tls_ekm, &nonce);
-        if pk.verify(&msg, &sig).is_err() {
+        if pk.verify(msg.as_slice(), &sig).is_err() {
             log::warn!("client {client} failed authentication: invalid signature");
             return one(ZResp::Reject { reason: RejectReason::AuthFailed });
         }
@@ -965,7 +966,7 @@ mod tests {
         let ZResp::Challenge { nonce } = rpc(&a, &ZReq::Challenge) else { panic!("Challenge") };
         let ekm = TlsEkm([0x55; 32]);
         let msg = client_auth_message(&Ed25519PublicKey(spk), &ekm, &nonce);
-        let sig = ro_seed.sign(&msg);
+        let sig = ro_seed.sign(msg.as_slice());
         let resp = rpc(
             &a,
             &ZReq::VerifyClient { version: 1, client: "nas".into(), tls_ekm: ekm, pubkey: ro_seed.public_key().0, sig },

@@ -243,6 +243,8 @@ pub(crate) struct TlsPreAuth {
     stream: TcpStream,
 }
 
+const MAX_PREAUTH_FRAME: usize = 4096;
+
 impl TlsPreAuth {
     pub(crate) fn new(stream: TcpStream, conn: rustls::Connection) -> io::Result<Self> {
         let read_tcp = stream.try_clone()?;
@@ -269,7 +271,8 @@ impl TlsPreAuth {
     }
 
     pub(crate) fn send_msg(&mut self, msg: &Msg) -> Result<()> {
-        let mut buf = new_batch_buf();
+        let mut buf = Vec::with_capacity(256);
+        buf.resize(BATCH_HEADER, 0);
         msg::encode(msg, &mut buf);
         let raw_len = (buf.len() - BATCH_HEADER) as u32;
         write_batch_header(&mut buf[..BATCH_HEADER], 0, raw_len, raw_len);
@@ -284,6 +287,9 @@ impl TlsPreAuth {
         if kind != 0 || enc_len != raw_len {
             return Err(Error::Protocol("pre-auth message must be uncompressed".into()));
         }
+        if raw_len > MAX_PREAUTH_FRAME {
+            return Err(Error::Protocol(format!("pre-auth frame too large: {raw_len}")));
+        }
         let mut body = vec![0u8; raw_len];
         self.read.read_exact(&mut body)?;
         decode_single_msg(&body)
@@ -296,10 +302,11 @@ impl TlsPreAuth {
         read_timeout: Option<Duration>,
     ) -> io::Result<Session> {
         configure_session_socket(&self.stream, read_timeout)?;
-        let shutdown_sock = self.stream.try_clone()?;
+        let reader_shutdown = self.stream.try_clone()?;
+        let writer_shutdown = self.stream.try_clone()?;
         Ok(Session {
-            reader: MsgReader::parallel(self.read, shutdown_sock, threads),
-            writer: MsgWriter::new(self.write, compression, threads),
+            reader: MsgReader::parallel(self.read, reader_shutdown, threads),
+            writer: MsgWriter::new(self.write, writer_shutdown, compression, threads),
             core: self.core,
             stream: self.stream,
         })
@@ -438,12 +445,14 @@ pub struct MsgWriter {
     next_seq: u64,
     max_inflight: u64,
     shared: Arc<WShared>,
+    shutdown_sock: TcpStream,
+    clean_close: bool,
     jobs: Option<SyncSender<WriteJob>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl MsgWriter {
-    fn new(tw: TlsWriteHalf, compression: Compression, threads: usize) -> MsgWriter {
+    fn new(tw: TlsWriteHalf, shutdown_sock: TcpStream, compression: Compression, threads: usize) -> MsgWriter {
         let threads = threads.max(1);
         let shared = Arc::new(WShared {
             state: Mutex::new(WState { written: 0, error: None }),
@@ -482,6 +491,8 @@ impl MsgWriter {
             next_seq: 0,
             max_inflight: threads as u64 * 2 + 2,
             shared,
+            shutdown_sock,
+            clean_close: false,
             jobs: Some(job_tx),
             threads: handles,
         }
@@ -547,6 +558,10 @@ impl MsgWriter {
 
 impl Drop for MsgWriter {
     fn drop(&mut self) {
+        if !self.clean_close {
+            // Unblock writer_thread immediately if a stalled peer filled the send buffer.
+            let _ = self.shutdown_sock.shutdown(Shutdown::Both);
+        }
         self.jobs.take();
         for h in self.threads.drain(..) {
             let _ = h.join();
@@ -613,6 +628,7 @@ struct ParallelReader {
     res_rx: Receiver<(u64, Result<Vec<u8>>)>,
     shared: Arc<RShared>,
     shutdown_sock: TcpStream,
+    clean_close: bool,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -689,8 +705,10 @@ impl Drop for ParallelReader {
             st.closed = true;
             self.shared.cv.notify_all();
         }
-        // Wake tls_reader_thread if it is blocked in TCP read().
-        let _ = self.shutdown_sock.shutdown(Shutdown::Read);
+        // On abnormal drop, shut down both directions so tls_reader_thread wakes whether
+        // blocked in TCP read() or in flush_tls_out() write() (e.g. TLS 1.3 KeyUpdate).
+        let how = if self.clean_close { Shutdown::Read } else { Shutdown::Both };
+        let _ = self.shutdown_sock.shutdown(how);
         for h in self.threads.drain(..) {
             let _ = h.join();
         }
@@ -757,10 +775,17 @@ impl MsgReader {
                 res_rx,
                 shared,
                 shutdown_sock,
+                clean_close: false,
                 threads: handles,
             }),
             batch: Vec::new(),
             pos: 0,
+        }
+    }
+
+    fn mark_clean_close(&mut self) {
+        if let ReaderBackend::Parallel(pr) = &mut self.backend {
+            pr.clean_close = true;
         }
     }
 
@@ -814,6 +839,8 @@ impl Session {
         self.writer.flush()?;
         let _ = self.core.send_close_notify();
         self.stream.shutdown(Shutdown::Write).ok();
+        self.writer.clean_close = true;
+        self.reader.mark_clean_close();
         Ok(())
     }
 
@@ -918,5 +945,39 @@ mod tests {
         shared.compression.store(Compression::Off.to_u8(), Ordering::Relaxed);
         let zeros_off = encode_batch(WriteJob { seq: 71, buf: vec![0u8; BATCH_HEADER + 100_000] }, &shared, &mut z);
         assert_eq!(zeros_off[0], 0, "Compression::Off never compresses");
+    }
+
+    #[test]
+    fn preauth_rejects_oversized_frame() {
+        let srv_seed = Ed25519Seed::generate();
+        let srv_pk = srv_seed.public_key();
+        let scfg = server_tls_config(srv_pk, move |m| Ok(srv_seed.sign(m)));
+        let ccfg = client_tls_config(srv_pk);
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let st = std::thread::spawn(move || {
+            let (mut tcp, _) = l.accept().unwrap();
+            let mut conn = Connection::Server(ServerConnection::new(scfg).unwrap());
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            let mut pre = TlsPreAuth::new(tcp, conn).unwrap();
+            pre.recv_msg()
+        });
+        let mut ctcp = TcpStream::connect(addr).unwrap();
+        let mut cconn =
+            Connection::Client(ClientConnection::new(ccfg, ServerName::try_from("strata.local").unwrap()).unwrap());
+        while cconn.is_handshaking() {
+            cconn.complete_io(&mut ctcp).unwrap();
+        }
+        let mut pre = TlsPreAuth::new(ctcp, cconn).unwrap();
+        let mut hdr = [0u8; BATCH_HEADER];
+        let over = (MAX_PREAUTH_FRAME + 1) as u32;
+        write_batch_header(&mut hdr, 0, over, over);
+        pre.write.write_all_and_flush(&hdr, true).unwrap();
+
+        let err = st.join().unwrap().unwrap_err();
+        assert!(matches!(err, Error::Protocol(m) if m.contains("too large")));
     }
 }

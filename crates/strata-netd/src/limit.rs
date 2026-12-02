@@ -78,12 +78,19 @@ impl RateLimiter {
     }
 
     fn evict_one(&mut self) {
-        while let Some((stamp, key)) = self.lru.pop_front() {
-            let removable = self.entries.get(&key).is_some_and(|e| e.stamp == stamp && e.preauth == 0);
-            if removable {
+        let scan = self.lru.len();
+        for _ in 0..scan {
+            let Some((stamp, key)) = self.lru.pop_front() else { break };
+            let Some(e) = self.entries.get(&key) else { continue };
+            if e.stamp != stamp {
+                continue;
+            }
+            if e.preauth == 0 {
                 self.entries.remove(&key);
                 return;
             }
+            // Keep active pre-auth entries tracked so they remain evictable once released.
+            self.lru.push_back((stamp, key));
         }
         // Fallback if every entry has active preauth (only possible if max_entries <= max_global_preauth).
         if let Some((&k, _)) = self.entries.iter().min_by_key(|(_, e)| e.stamp) {
@@ -215,5 +222,20 @@ mod tests {
             rl.release_preauth(k);
         }
         assert!(rl.entries.len() <= 4);
+
+        // An entry with active preauth skipped during eviction must remain in LRU once released.
+        let mut rl = RateLimiter::new(2, 10.0, 1.0, 4, 4);
+        let pinned = rl.try_admit("10.0.1.1".parse().unwrap(), t0).unwrap();
+        let idle = rl.try_admit("10.0.1.2".parse().unwrap(), t0).unwrap();
+        rl.release_preauth(idle);
+        let third = rl.try_admit("10.0.1.3".parse().unwrap(), t0).unwrap();
+        rl.release_preauth(third);
+        assert!(rl.entries.contains_key(&pinned) && !rl.entries.contains_key(&idle));
+        rl.release_preauth(pinned);
+        let fourth = rl.try_admit("10.0.1.4".parse().unwrap(), t0).unwrap();
+        rl.release_preauth(fourth);
+        let fifth = rl.try_admit("10.0.1.5".parse().unwrap(), t0).unwrap();
+        rl.release_preauth(fifth);
+        assert!(!rl.entries.contains_key(&pinned), "released entry must remain evictable via LRU");
     }
 }

@@ -44,7 +44,7 @@ fn sandboxed_netd_worker_completes_option_c_session() {
                     if version == PROTOCOL_VERSION
                         && client == "nas"
                         && pubkey == cli_pk.0
-                        && cli_pk.verify(&msg, &sig).is_ok()
+                        && cli_pk.verify(msg.as_slice(), &sig).is_ok()
                     {
                         ZResp::Authenticated { version: PROTOCOL_VERSION, role: Role::ReadWrite }
                     } else {
@@ -69,7 +69,7 @@ fn sandboxed_netd_worker_completes_option_c_session() {
 
     let (mut sess, role) = client_handshake(c_tcp, srv_pk, "nas", Compression::Fast, 2, None, |ekm, nonce| {
         let msg = client_auth_message(&srv_pk, ekm, nonce);
-        Ok((cli_pk.0, cli_seed.sign(&msg)))
+        Ok((cli_pk.0, cli_seed.sign(msg.as_slice())))
     })
     .unwrap();
     assert_eq!(role, Role::ReadWrite);
@@ -86,4 +86,12 @@ fn sandboxed_netd_worker_completes_option_c_session() {
     assert!(status.success(), "worker exited with {status}");
     zfsd_t.join().unwrap();
     let _ = Ed25519PublicKey(srv_pk.0);
+
+    // Nonexistent worker binary must fail spawn() cleanly (Rust's exec-error pipe intact).
+    let (a, b) = LocalSock::pair().unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _c2 = TcpStream::connect(l2.local_addr().unwrap()).unwrap();
+    let (s2, _) = l2.accept().unwrap();
+    assert!(strata_netd::spawn_worker(Path::new("/nonexistent/strata-netd"), &["--worker"], &s2, &b, &[]).is_err());
+    drop((a, b, s2));
 }

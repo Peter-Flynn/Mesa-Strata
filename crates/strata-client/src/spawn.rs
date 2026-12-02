@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::os::fd::OwnedFd;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -10,20 +9,6 @@ use strata_proto::local::LocalSock;
 use crate::config::ClientConfig;
 use crate::ipc::{CReq, CResp};
 use crate::net::NetClient;
-
-/// Fallback UID/GID of `nobody`/`nogroup` (65534 on NixOS and most distributions).
-const NOBODY: u32 = 65534;
-
-fn nobody() -> (u32, u32) {
-    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    passwd
-        .lines()
-        .find_map(|l| {
-            let f: Vec<&str> = l.split(':').collect();
-            (f.len() > 3 && f[0] == "nobody").then(|| Some((f[2].parse().ok()?, f[3].parse().ok()?)))?
-        })
-        .unwrap_or((NOBODY, NOBODY))
-}
 
 fn kill_and_wait(net: NetClient, mut child: Child) {
     drop(net);
@@ -46,8 +31,7 @@ fn spawn_net_child_inner(
         cmd.env(k, v);
     }
     if rustix::process::geteuid().is_root() {
-        let (uid, gid) = nobody();
-        cmd.uid(uid).gid(gid);
+        strata_zfs::zvalidate::drop_to_nobody(&mut cmd);
     } else if require_priv_drop {
         anyhow::bail!(
             "cannot drop privileges to nobody for net-child when running as uid {} \

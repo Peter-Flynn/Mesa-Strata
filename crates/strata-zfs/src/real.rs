@@ -385,7 +385,7 @@ pub fn parse_local_allows(ds: &str, out: &str) -> Vec<Delegation> {
 
     for line in out.lines() {
         if let Some(rest) = line.strip_prefix("---- Permissions on ") {
-            let target = rest.split_whitespace().next().unwrap_or("");
+            let target = rest.trim_end_matches('-').trim_end();
             in_target = target == ds;
             section = None;
             continue;
@@ -508,6 +508,20 @@ Local+Descendent permissions:
                     perms: "hold".into(),
                 },
             ]
+        );
+
+        let spaced = "\
+---- Permissions on rpool/my home ------------------------------------
+Local+Descendent permissions:
+\tuser strata send
+";
+        assert_eq!(
+            parse_local_allows("rpool/my home", spaced),
+            vec![Delegation::Grant {
+                scope: AllowScope::LocalDescendent,
+                target: AllowTarget::User("strata".into()),
+                perms: "send".into(),
+            }]
         );
     }
 }

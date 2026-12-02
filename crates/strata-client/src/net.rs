@@ -6,10 +6,11 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, client_auth_message};
+use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, Role, client_auth_message};
 use strata_proto::fault;
 use strata_proto::hs::client_handshake;
 use strata_proto::local::LocalSock;
@@ -28,7 +29,7 @@ pub struct Settings {
     pub compression: Compression,
 }
 
-fn connect_and_auth(st: &Settings, local: &LocalSock) -> anyhow::Result<Session> {
+fn connect_and_auth(st: &Settings, local: &LocalSock) -> anyhow::Result<(Session, Role)> {
     use std::net::ToSocketAddrs;
     let addrs: Vec<_> = st.server.to_socket_addrs().with_context(|| format!("resolving {}", st.server))?.collect();
     let mut last = None;
@@ -48,7 +49,7 @@ fn connect_and_auth(st: &Settings, local: &LocalSock) -> anyhow::Result<Session>
             .unwrap_or_else(|| anyhow::anyhow!("{} resolved to no address", st.server)));
     };
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let (sess, _role) = client_handshake(
+    let (sess, role) = client_handshake(
         tcp,
         st.server_pubkey,
         &st.client,
@@ -72,7 +73,7 @@ fn connect_and_auth(st: &Settings, local: &LocalSock) -> anyhow::Result<Session>
             }
         },
     )?;
-    Ok(sess)
+    Ok((sess, role))
 }
 
 fn reply(local: &LocalSock, r: CResp) -> anyhow::Result<()> {
@@ -125,9 +126,9 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                 }
                 let st = settings.as_ref().context("Init must come first")?;
                 match connect_and_auth(st, &local) {
-                    Ok(s) => {
+                    Ok((s, role)) => {
                         sess = Some(s);
-                        reply(&local, CResp::Ok)?;
+                        reply(&local, CResp::Authenticated { role })?;
                     }
                     Err(e) => {
                         reply(
@@ -288,11 +289,16 @@ fn restore(
 
 pub struct NetClient {
     sock: LocalSock,
+    role: OnceLock<Role>,
 }
 
 impl NetClient {
     pub fn new(sock: LocalSock) -> NetClient {
-        NetClient { sock }
+        NetClient { sock, role: OnceLock::new() }
+    }
+
+    pub fn role(&self) -> Option<Role> {
+        self.role.get().copied()
     }
 
     pub fn send(&self, req: &CReq, fd: Option<&OwnedFd>) -> anyhow::Result<()> {
@@ -320,14 +326,17 @@ impl NetClient {
     /// Runs the Option C authentication RPC: the network half connects via TLS 1.3 RPK and
     /// forwards `(tls_ekm, nonce_zfsd)` here, so the Ed25519 signing seed stays exclusively
     /// in the privileged/ZFS process.
-    pub fn authenticate(&self, server_pk: Ed25519PublicKey, seed: &Ed25519Seed) -> anyhow::Result<()> {
+    pub fn authenticate(&self, server_pk: Ed25519PublicKey, seed: &Ed25519Seed) -> anyhow::Result<Role> {
         match self.call(&CReq::Authenticate)? {
             CResp::SignChallenge { tls_ekm, nonce } => {
                 let msg = client_auth_message(&server_pk, &tls_ekm, &nonce);
-                let sig = seed.sign(&msg);
+                let sig = seed.sign(msg.as_slice());
                 let pubkey = seed.public_key().0;
                 match self.call(&CReq::AuthSignature { pubkey, sig })? {
-                    CResp::Ok => Ok(()),
+                    CResp::Authenticated { role } => {
+                        let _ = self.role.set(role);
+                        Ok(role)
+                    }
                     CResp::Error { code, message } => bail!("{code:?}: {message}"),
                     other => bail!("unexpected reply after AuthSignature: {other:?}"),
                 }

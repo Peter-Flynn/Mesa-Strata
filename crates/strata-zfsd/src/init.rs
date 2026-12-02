@@ -56,6 +56,13 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
     if zfs.get_prop(&server_ds, "mounted")?.as_deref() == Some("no") {
         zfs.mount(&server_ds)?;
     }
+    if rustix::process::geteuid().is_root()
+        && let Some((uid, gid)) = lookup_user(zfsd_user)
+    {
+        let u = Some(rustix::process::Uid::from_raw(uid));
+        let g = Some(rustix::process::Gid::from_raw(gid));
+        rustix::fs::chown(&cfg.server_dir, u, g).with_context(|| format!("chown {}", cfg.server_dir.display()))?;
+    }
     let pubkey = ensure_server_key(&cfg.server_key_path(), &cfg.server_pub_path(), zfsd_user)?;
 
     for (name, c) in &cfg.clients {
@@ -97,10 +104,7 @@ pub fn ensure_server_key(key_path: &Path, pub_path: &Path, zfsd_user: &str) -> a
         {
             let u = Some(rustix::process::Uid::from_raw(uid));
             let g = Some(rustix::process::Gid::from_raw(gid));
-            let _ = rustix::fs::chown(&tmp, u, g);
-            if let Some(dir) = key_path.parent() {
-                let _ = rustix::fs::chown(dir, u, g);
-            }
+            rustix::fs::chown(&tmp, u, g).with_context(|| format!("chown {}", tmp.display()))?;
         }
         std::fs::rename(&tmp, key_path)?;
         log::info!("created server keypair at {}; public key: {}", key_path.display(), seed.public_key());

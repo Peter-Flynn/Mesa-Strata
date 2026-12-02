@@ -4,13 +4,13 @@
 //! `Authenticate`, the network half returns `SignChallenge { tls_ekm, nonce }`, and the
 //! privileged ZFS half signs over its own pinned `server_pk` and replies with `AuthSignature`.
 
-use strata_proto::crypto::TlsEkm;
+use strata_proto::crypto::{Role, TlsEkm};
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed};
 use strata_proto::msg::{ErrorCode, ResumePoint, SnapshotInfo, SourceKind};
 use strata_proto::session::Compression;
 use strata_proto::zipc::{
     NAME_MAX, SNAP_MAX, TEXT_MAX, code_from, code_to, empty_snapshot, get_opt_snapshot, get_resume, get_snapshot,
-    kind_from, kind_to, put_resume, put_snapshot,
+    kind_from, kind_to, put_resume, put_snapshot, role_from, role_to,
 };
 
 pub const ADDR_MAX: usize = 255;
@@ -35,6 +35,7 @@ pub enum CReq {
 pub enum CResp {
     Ok,
     SignChallenge { tls_ekm: TlsEkm, nonce: [u8; 32] },
+    Authenticated { role: Role },
     Ready { server_gen: u64, head: Option<(String, u64)>, resume: Option<ResumePoint> },
     Busy { retry_after_ms: u32 },
     Source { name: String, kind: SourceKind, snapshots: u32, newest: Option<SnapshotInfo> },
@@ -167,6 +168,7 @@ impl CResp {
             CResp::Committed { snapshot } => Enc::new(8).str(snapshot, SNAP_MAX).finish(),
             CResp::Restored => Enc::new(9).finish(),
             CResp::Error { code, message } => Enc::new(10).u8(code_to(*code)).str(message, TEXT_MAX).finish(),
+            CResp::Authenticated { role } => Enc::new(11).u8(role_to(*role)).finish(),
         }
     }
 
@@ -197,6 +199,7 @@ impl CResp {
             8 => CResp::Committed { snapshot: d.str(SNAP_MAX)? },
             9 => CResp::Restored,
             10 => CResp::Error { code: code_from(d.u8()?)?, message: d.str(TEXT_MAX)? },
+            11 => CResp::Authenticated { role: role_from(d.u8()?)? },
             _ => return Err(Malformed("unknown response tag")),
         };
         d.finish()?;
@@ -228,6 +231,7 @@ mod tests {
         }
         let resps = vec![
             CResp::SignChallenge { tls_ekm: TlsEkm([3; 32]), nonce: [4; 32] },
+            CResp::Authenticated { role: Role::RestoreOnly },
             CResp::Ready { server_gen: 1, head: Some(("x".into(), 2)), resume: None },
             CResp::Busy { retry_after_ms: 5 },
             CResp::Committed { snapshot: "s".into() },

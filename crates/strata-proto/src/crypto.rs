@@ -138,7 +138,13 @@ impl Ed25519Seed {
     }
 
     pub fn encode(&self) -> Zeroizing<String> {
-        Zeroizing::new(format!("ed25519-priv:{}", hex::encode(self.0)))
+        use std::fmt::Write as _;
+        let mut out = Zeroizing::new(String::with_capacity(13 + 64));
+        out.push_str("ed25519-priv:");
+        for &b in &self.0 {
+            let _ = write!(&mut *out, "{b:02x}");
+        }
+        out
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -184,16 +190,16 @@ impl fmt::Debug for RestoreToken {
     }
 }
 
-// CRC-5 with irreducible polynomial x^5 + x^2 + 1 (0x05, period 31 > 26 symbols): detects all
-// single-symbol errors and all adjacent symbol transpositions while fitting into one 5-bit
-// Crockford Base32 character.
+// Augmented CRC-5 with primitive polynomial x^5 + x^2 + 1 (0x05, period 31 > 27 symbols):
+// detects all single-symbol errors and all 26 adjacent symbol transpositions (including the
+// final data/check pair) while fitting into one 5-bit Crockford Base32 character.
 fn crc5_symbols(syms: &[u8; 26]) -> u8 {
     let mut crc = 0u8;
     for &s in syms {
         for bit in (0..5).rev() {
             let b = (s >> bit) & 1;
-            let top = (crc >> 4) & 1;
-            crc = ((crc << 1) & 0x1f) ^ b;
+            let top = ((crc >> 4) & 1) ^ b;
+            crc = (crc << 1) & 0x1f;
             if top != 0 {
                 crc ^= 0x05;
             }
@@ -357,8 +363,8 @@ pub fn client_auth_message(
     server_pk: &Ed25519PublicKey,
     tls_ekm: &TlsEkm,
     nonce_zfsd: &[u8; 32],
-) -> [u8; CLIENT_AUTH_MSG_LEN] {
-    let mut out = [0u8; CLIENT_AUTH_MSG_LEN];
+) -> Zeroizing<[u8; CLIENT_AUTH_MSG_LEN]> {
+    let mut out = Zeroizing::new([0u8; CLIENT_AUTH_MSG_LEN]);
     out[..22].copy_from_slice(CLIENT_AUTH_DOMAIN);
     out[22..54].copy_from_slice(&server_pk.0);
     out[54..86].copy_from_slice(&tls_ekm.0);
@@ -372,7 +378,11 @@ pub fn export_tls_ekm(conn: &Connection) -> Result<TlsEkm, rustls::Error> {
 }
 
 pub fn default_crypto_provider() -> CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    CryptoProvider {
+        cipher_suites: vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
 }
 
 pub struct RemoteEd25519SigningKey<F> {
@@ -555,13 +565,45 @@ mod tests {
         bad[0] = if bad[0] == b'A' { b'B' } else { b'A' };
         assert!(RestoreToken::parse(std::str::from_utf8(&bad).unwrap()).is_err());
 
-        // Adjacent transposition must fail CRC-5 check.
-        let mut swapped = enc.as_bytes().to_vec();
-        let i = (0..4).find(|&i| swapped[i] != swapped[i + 1]).unwrap_or(0);
-        if swapped[i] != swapped[i + 1] {
-            swapped.swap(i, i + 1);
-            assert!(RestoreToken::parse(std::str::from_utf8(&swapped).unwrap()).is_err());
+        // Verify adjacent transposition detection across all 26 adjacent pairs including (25, 26).
+        let mut syms = [0u8; 26];
+        for (i, slot) in syms[..25].iter_mut().enumerate() {
+            *slot = ((i % 7) + 1) as u8;
         }
+        syms[25] = 8;
+        if crc5_symbols(&syms) == syms[25] {
+            syms[25] = 12;
+        }
+        let mut raw = [0u8; 16];
+        let (mut acc, mut bits, mut out_idx) = (0u32, 0u32, 0usize);
+        for s in syms {
+            acc = (acc << 5) | u32::from(s);
+            bits += 5;
+            if bits >= 8 && out_idx < 16 {
+                bits -= 8;
+                raw[out_idx] = (acc >> bits) as u8;
+                out_idx += 1;
+            }
+        }
+        let det = RestoreToken::from_bytes(raw);
+        let chars: Vec<u8> = det.encode().bytes().filter(|&b| b != b'-').collect();
+        assert_eq!(chars.len(), 27);
+        for i in 0..26 {
+            assert_ne!(chars[i], chars[i + 1], "test vector adjacent pair ({i}, {}) must differ", i + 1);
+            let mut swapped = chars.clone();
+            swapped.swap(i, i + 1);
+            let err = RestoreToken::parse(std::str::from_utf8(&swapped).unwrap()).unwrap_err();
+            assert!(err.contains("check character mismatch"), "pair ({i}, {}): {err}", i + 1);
+        }
+    }
+
+    #[test]
+    fn default_provider_pins_aes256_and_x25519mlkem768() {
+        let p = default_crypto_provider();
+        assert_eq!(p.cipher_suites.len(), 1);
+        assert_eq!(p.cipher_suites[0].suite(), rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
+        assert_eq!(p.kx_groups.len(), 1);
+        assert_eq!(p.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
     }
 
     #[test]
@@ -584,6 +626,6 @@ mod tests {
         assert!(!is_valid_tls13_server_verify(&client_ctx));
 
         let auth_msg = client_auth_message(&Ed25519PublicKey([1; 32]), &TlsEkm([2; 32]), &[3; 32]);
-        assert!(!is_valid_tls13_server_verify(&auth_msg));
+        assert!(!is_valid_tls13_server_verify(auth_msg.as_slice()));
     }
 }

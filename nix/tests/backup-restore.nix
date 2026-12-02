@@ -248,6 +248,9 @@ in
         rc, _ = server.execute("printf 'not-a-zfs-stream' | strata-zvalidate --fromguid 0 > /tmp/bad.out")
         assert rc == 1, f"expected malformed header exit 1, got {rc}"
         server.succeed("test ! -s /tmp/bad.out")
+        rc, _ = server.execute("dd if=/dev/zero bs=312 count=1 status=none | strata-zvalidate --fromguid 0 > /tmp/bad.out")
+        assert rc == 1, f"expected malformed 312-byte header exit 1, got {rc}"
+        server.succeed("test ! -s /tmp/bad.out")
         server.fail(
             "printf 'not-a-zfs-stream' | strata-zvalidate --fromguid 0 | zfs receive -s -u -o readonly=on tank/strata/client/ds/badrecv@g1"
         )

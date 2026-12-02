@@ -181,7 +181,7 @@ mod tests {
                     if ver == PROTOCOL_VERSION
                         && client == "nas"
                         && pk == cli_pk.0
-                        && cli_pk.verify(&expected, &sig).is_ok()
+                        && cli_pk.verify(expected.as_slice(), &sig).is_ok()
                     {
                         Ok(Ok((PROTOCOL_VERSION, Role::ReadWrite)))
                     } else {
@@ -198,7 +198,7 @@ mod tests {
         let ctcp = TcpStream::connect(addr).unwrap();
         let (mut cs, role) = client_handshake(ctcp, srv_pk, "nas", Compression::Fast, 1, None, |ekm, nonce| {
             let msg = client_auth_message(&srv_pk, ekm, nonce);
-            Ok((cli_pk.0, cli_seed.sign(&msg)))
+            Ok((cli_pk.0, cli_seed.sign(msg.as_slice())))
         })
         .unwrap();
         assert_eq!(role, Role::ReadWrite);
@@ -230,7 +230,7 @@ mod tests {
         let ctcp2 = TcpStream::connect(addr).unwrap();
         let res = client_handshake(ctcp2, wrong_pk, "nas", Compression::Fast, 1, None, |ekm, nonce| {
             let msg = client_auth_message(&wrong_pk, ekm, nonce);
-            Ok((cli_pk.0, cli_seed.sign(&msg)))
+            Ok((cli_pk.0, cli_seed.sign(msg.as_slice())))
         });
         assert!(res.is_err(), "wrong pinned server pubkey must be rejected");
         srv_t2.join().unwrap();
@@ -248,7 +248,7 @@ mod tests {
                 || Ok(nonce),
                 |_, _, ekm, pk, sig| {
                     let expected = client_auth_message(&srv_pk, &ekm, &nonce);
-                    if pk == cli_pk.0 && cli_pk.verify(&expected, &sig).is_ok() {
+                    if pk == cli_pk.0 && cli_pk.verify(expected.as_slice(), &sig).is_ok() {
                         Ok(Ok((PROTOCOL_VERSION, Role::ReadWrite)))
                     } else {
                         Ok(Err(RejectReason::AuthFailed))
@@ -265,7 +265,7 @@ mod tests {
             let mut tampered = ekm.clone();
             tampered.0[0] ^= 1;
             let msg = client_auth_message(&srv_pk, &tampered, nonce);
-            Ok((cli_pk.0, cli_seed.sign(&msg)))
+            Ok((cli_pk.0, cli_seed.sign(msg.as_slice())))
         });
         assert!(matches!(res3, Err(Error::Rejected(RejectReason::AuthFailed))));
         assert!(srv_t3.join().unwrap().is_none());

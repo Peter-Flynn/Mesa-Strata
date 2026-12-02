@@ -45,8 +45,22 @@ fn exit_codes_under_seccomp() {
     assert_eq!(code, Some(1));
     assert!(stderr.contains("strata-zvalidate:"), "stderr: {stderr}");
 
-    let mut trailing = s;
+    let mut trailing = s.clone();
     trailing.extend_from_slice(&[0; 8]);
     let (code, _, _) = run_zvalidate(&["--fromguid", "0"], &trailing);
     assert_eq!(code, Some(1));
+
+    let (code, stdout, stderr) = run_zvalidate(&["--fromguid", "0"], b"not-a-zfs-stream");
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stdout.is_empty());
+
+    let mut swapped = [0u8; 16];
+    swapped[8..16].copy_from_slice(&strata_zstream::record::DMU_BACKUP_MAGIC.swap_bytes().to_le_bytes());
+    let (code, stdout, stderr) = run_zvalidate(&["--fromguid", "0"], &swapped);
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("byte-swapped"), "stderr: {stderr}");
+    assert!(stdout.is_empty());
+
+    let (code, _, _) = run_zvalidate(&["--fromguid", "0"], &s[..16]);
+    assert_eq!(code, Some(2));
 }

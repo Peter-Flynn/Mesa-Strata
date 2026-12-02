@@ -21,6 +21,39 @@ fn nobody() -> (u32, u32) {
         .unwrap_or((NOBODY, NOBODY))
 }
 
+fn drop_creds(uid: u32, gid: u32) -> io::Result<()> {
+    unsafe extern "C" {
+        fn setgroups(size: usize, list: *const u32) -> std::ffi::c_int;
+        fn setgid(gid: u32) -> std::ffi::c_int;
+        fn setuid(uid: u32) -> std::ffi::c_int;
+    }
+    // SAFETY: size=0 with null pointer clears all supplementary groups per Linux ABI.
+    if unsafe { setgroups(0, std::ptr::null()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: setting primary GID before dropping UID while still root.
+    if unsafe { setgid(gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: permanently dropping UID to nobody.
+    if unsafe { setuid(uid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Configures `cmd` to drop supplementary groups, GID, and UID to `nobody` in `pre_exec`.
+/// Uses `pre_exec` rather than `CommandExt::uid`/`gid` because `CommandExt::groups` is still
+/// unstable (`#90747`) and `std` runs `setuid` before `pre_exec`, which would drop `CAP_SETGID`.
+pub fn drop_to_nobody(cmd: &mut Command) {
+    let (uid, gid) = nobody();
+    // SAFETY: runs single-threaded post-fork before exec while still root; setgroups, setgid,
+    // and setuid are async-signal-safe and ordered so CAP_SETGID is held during setgroups.
+    unsafe {
+        cmd.pre_exec(move || drop_creds(uid, gid));
+    }
+}
+
 pub fn find_binary() -> PathBuf {
     if let Some(p) = std::env::var_os("STRATA_ZVALIDATE")
         && !p.is_empty()
@@ -88,8 +121,7 @@ impl ZValidate {
         }
         cmd.env_clear().current_dir("/").stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout)).stderr(Stdio::piped());
         if opts.drop_to_nobody && rustix::process::geteuid().is_root() {
-            let (uid, gid) = nobody();
-            cmd.uid(uid).gid(gid);
+            drop_to_nobody(&mut cmd);
         }
         let mut child = cmd.spawn()?;
         let stderr = child.stderr.take();
