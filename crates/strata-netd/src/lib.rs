@@ -1,24 +1,37 @@
-//! strata-netd: serves one client connection. It holds no ZFS rights and no secrets: the
-//! handshake's CPace half runs in zfsd, and everything netd writes goes into descriptors
-//! zfsd hands it, already scoped to the authenticated client.
+//! strata-netd: front-door rate-limiting TCP acceptor and isolated per-connection `--worker`.
+//!
+//! The parent acceptor enforces bounded LRU per-IP (`/32` v4, `/64` v6) token buckets and
+//! global pre-auth caps, opens one Unix connection to `zfsd.sock` per accepted TCP connection,
+//! and spawns `strata-netd --worker` inheriting only the accepted TCP fd and that single
+//! pre-connected `zfsd` IPC fd. Workers hold no ZFS rights, no long-term keys, and cannot
+//! open new `zfsd.sock` connections.
+
+pub mod limit;
+pub mod sandbox;
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::fault;
-use strata_proto::hs::{HelloResult, Hs, RejectReason, ServerHello, noise_builder, prologue, recv_hs, send_hs};
+use strata_proto::hs::server_handshake;
 use strata_proto::local::LocalSock;
-use strata_proto::msg::{AuthMode, ErrorCode, HeadRef, Msg, PROTOCOL_VERSION, RestoreMode, SourceInfo, ZFS_CHUNK};
+use strata_proto::msg::{ErrorCode, HeadRef, Msg, RestoreMode, SourceInfo, ZFS_CHUNK};
 use strata_proto::names::valid_name;
-use strata_proto::session::Session;
+use strata_proto::session::{Compression, Session};
 use strata_proto::zipc::{ZReq, ZResp};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+use crate::limit::{PreAuthPermit, RateLimiter};
+
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const COMPRESS_THREADS: usize = 2;
 /// Forwarded-byte count at which the `netd.receive.midstream` fault point fires.
@@ -29,17 +42,18 @@ pub fn init_logging() {
 }
 
 struct Zfsd {
-    sock: LocalSock,
+    sock: Mutex<LocalSock>,
 }
 
 impl Zfsd {
     fn call_fd(&self, req: &ZReq, fd: Option<&OwnedFd>) -> anyhow::Result<(ZResp, Option<OwnedFd>)> {
+        let sock = self.sock.lock().unwrap();
         let msg = req.encode()?;
         match fd {
-            Some(f) => self.sock.send(&msg, &[f.as_fd()])?,
-            None => self.sock.send(&msg, &[])?,
+            Some(f) => sock.send(&msg, &[f.as_fd()])?,
+            None => sock.send(&msg, &[])?,
         }
-        let r = self.sock.recv()?.context("zfsd closed the connection")?;
+        let r = sock.recv()?.context("zfsd closed the connection")?;
         let resp = ZResp::decode(&r.msg)?;
         let mut fds = r.fds;
         if fds.len() > 1 {
@@ -57,87 +71,21 @@ impl Zfsd {
     }
 
     fn list(&self, req: &ZReq) -> anyhow::Result<Result<Vec<ZResp>, Msg>> {
+        let sock = self.sock.lock().unwrap();
+        let msg = req.encode()?;
+        sock.send(&msg, &[])?;
         let mut out = Vec::new();
-        let mut resp = self.call(req)?;
         loop {
+            let r = sock.recv()?.context("zfsd closed the connection")?;
+            let resp = ZResp::decode(&r.msg)?;
             match resp {
                 ZResp::ListEnd => return Ok(Ok(out)),
                 ZResp::Error { code, message } => return Ok(Err(Msg::Error { code, message })),
                 ZResp::Source { .. } | ZResp::Snapshot(_) => out.push(resp),
                 other => bail!("unexpected zfsd reply in a list: {other:?}"),
             }
-            let r = self.sock.recv()?.context("zfsd closed the connection")?;
-            resp = ZResp::decode(&r.msg)?;
         }
     }
-}
-
-fn fail(stream: &TcpStream, reason: RejectReason) {
-    let _ = send_hs(&mut &*stream, &Hs::Fail(reason));
-}
-
-fn handshake(tcp: TcpStream, z: &Zfsd) -> anyhow::Result<Option<(Session, String)>> {
-    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    tcp.set_nodelay(true)?;
-    let mut s = &tcp;
-    let (hello, hello_bytes) = recv_hs(&mut s)?;
-    let Hs::Hello(h) = hello else { bail!("expected Hello") };
-    let reject = |reason, retry_after_ms| -> anyhow::Result<Option<(Session, String)>> {
-        let sh = ServerHello {
-            version: PROTOCOL_VERSION,
-            server_id: [0; 16],
-            nonce: [0; 16],
-            result: HelloResult::Reject { reason, retry_after_ms },
-        };
-        send_hs(&mut &tcp, &Hs::ServerHello(sh))?;
-        Ok(None)
-    };
-    if !valid_name(&h.client) {
-        return reject(RejectReason::UnknownClient, 0);
-    }
-    let (version, server_id, nonce, insecure) =
-        match z.call(&ZReq::Hello { version: h.version, client: h.client.clone(), auth: h.auth, nonce: h.nonce })? {
-            ZResp::HelloOk { version, server_id, nonce, insecure } => (version, server_id, nonce, insecure),
-            ZResp::Reject { reason, retry_after_ms } => return reject(reason, retry_after_ms),
-            other => bail!("unexpected zfsd reply to Hello: {other:?}"),
-        };
-    let sh = ServerHello { version, server_id, nonce, result: HelloResult::Proceed };
-    let sh_bytes = send_hs(&mut s, &Hs::ServerHello(sh))?;
-    if insecure {
-        if h.auth != AuthMode::None {
-            bail!("zfsd admitted a psk client without CPace");
-        }
-        return Ok(Some((Session::plain(tcp, COMPRESS_THREADS)?, h.client)));
-    }
-    let Hs::CpaceA { ya } = recv_hs(&mut s)?.0 else { bail!("expected CpaceA") };
-    match z.call(&ZReq::CpaceA { ya })? {
-        ZResp::CpaceB { yb, tb } => {
-            send_hs(&mut s, &Hs::CpaceB { yb, tb })?;
-        }
-        ZResp::Reject { reason, .. } => {
-            fail(&tcp, reason);
-            return Ok(None);
-        }
-        other => bail!("unexpected zfsd reply to CpaceA: {other:?}"),
-    }
-    let Hs::Confirm { ta } = recv_hs(&mut s)?.0 else { bail!("expected Confirm") };
-    let psk = match z.call(&ZReq::Confirm { ta })? {
-        ZResp::Authenticated { psk } => psk,
-        ZResp::Reject { reason, .. } => {
-            fail(&tcp, reason);
-            return Ok(None);
-        }
-        other => bail!("unexpected zfsd reply to Confirm: {other:?}"),
-    };
-    let prologue = prologue(&hello_bytes, &sh_bytes);
-    let mut noise = noise_builder(&prologue, &psk).build_responder()?;
-    let Hs::Noise(m1) = recv_hs(&mut s)?.0 else { bail!("expected Noise message 1") };
-    let mut buf = vec![0u8; 1024];
-    noise.read_message(&m1, &mut buf)?;
-    let n = noise.write_message(&[], &mut buf)?;
-    send_hs(&mut s, &Hs::Noise(buf[..n].to_vec()))?;
-    let t = noise.into_stateless_transport_mode()?;
-    Ok(Some((Session::noise(tcp, t, COMPRESS_THREADS)?, h.client)))
 }
 
 struct Receiving {
@@ -175,7 +123,6 @@ fn zresp_to_msg(r: ZResp) -> Msg {
 }
 
 fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
-    s.set_read_timeout(Some(IDLE_TIMEOUT))?;
     let mut backup: Option<Backup> = None;
     loop {
         let msg = match s.reader.recv() {
@@ -216,7 +163,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 };
                 s.writer.send_now(&reply)?;
             }
-            Msg::BeginBackup { source, kind, raw, .. } => {
+            Msg::BeginBackup { source, kind, raw } => {
                 if backup.is_some() {
                     bail!("BeginBackup during a backup");
                 }
@@ -312,7 +259,10 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 };
                 log::info!("{client}: restore of {source}@{snapshot} requested");
                 match z.call_fd(&ZReq::BeginRestore { source, snapshot, from }, None)? {
-                    (ZResp::RestoreReady { .. }, Some(fd)) => {
+                    (ZResp::RestoreReady { raw }, Some(fd)) => {
+                        if raw {
+                            s.writer.set_compression(Compression::Off);
+                        }
                         let mut pipe = File::from(fd);
                         let mut buf = vec![0u8; ZFS_CHUNK];
                         loop {
@@ -321,6 +271,10 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                                 break;
                             }
                             s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec()))?;
+                        }
+                        s.writer.flush()?;
+                        if raw {
+                            s.writer.set_compression(Compression::Fast);
                         }
                         let reply = match z.call(&ZReq::RestoreStatus)? {
                             ZResp::Ok => Msg::RestoreDone,
@@ -336,23 +290,146 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Serves one accepted connection. The TCP socket goes to zfsd before netd reads a byte
-/// from it, so zfsd learns the peer address from the kernel while this process is still
-/// in a state no client input has touched.
-pub fn serve(tcp: TcpStream, zfsd_socket: &Path) -> anyhow::Result<()> {
+/// Serves one already-accepted TCP connection over its single pre-connected `zfsd` IPC socket.
+/// When `notify_stdout` is true (isolated `--worker`), writes 1 byte to stdout and drops stdout
+/// once authentication completes so the parent acceptor releases the pre-auth slot.
+pub fn serve_connected(tcp: TcpStream, zfsd_sock: LocalSock, notify_stdout: bool) -> anyhow::Result<()> {
     let peer = tcp.peer_addr().ok();
-    let z = Zfsd {
-        sock: LocalSock::connect(zfsd_socket).with_context(|| format!("connecting to {}", zfsd_socket.display()))?,
+    let z = Arc::new(Zfsd { sock: Mutex::new(zfsd_sock) });
+    let server_pk = match z.call(&ZReq::GetServerKey)? {
+        ZResp::ServerKey { pubkey } => Ed25519PublicKey(pubkey),
+        other => bail!("unexpected zfsd reply to GetServerKey: {other:?}"),
     };
-    let tcp_fd = OwnedFd::from(tcp.try_clone()?);
-    match z.call_fd(&ZReq::Connect, Some(&tcp_fd))?.0 {
-        ZResp::Ok => {}
-        other => bail!("zfsd refused the connection: {other:?}"),
-    }
-    drop(tcp_fd);
-    let Some((sess, client)) = handshake(tcp, &z)? else {
+    let z_sign = z.clone();
+    let authed = server_handshake(
+        tcp,
+        server_pk,
+        move |payload| match z_sign.call(&ZReq::SignTlsServerVerify { payload: payload.to_vec() }) {
+            Ok(ZResp::Signed { sig }) => Ok(sig),
+            Ok(ZResp::Reject { reason }) => Err(format!("zfsd rejected sign: {reason:?}")),
+            Ok(other) => Err(format!("unexpected zfsd reply to SignTlsServerVerify: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        },
+        || match z.call(&ZReq::Challenge) {
+            Ok(ZResp::Challenge { nonce }) => Ok(nonce),
+            Ok(ZResp::Reject { reason }) => Err(strata_proto::Error::Rejected(reason)),
+            Ok(other) => Err(strata_proto::Error::Protocol(format!("unexpected zfsd reply to Challenge: {other:?}"))),
+            Err(e) => Err(strata_proto::Error::Protocol(e.to_string())),
+        },
+        |version, client, tls_ekm, pubkey, sig| match z.call(&ZReq::VerifyClient {
+            version,
+            client,
+            tls_ekm,
+            pubkey,
+            sig,
+        }) {
+            Ok(ZResp::Authenticated { version, role }) => Ok(Ok((version, role))),
+            Ok(ZResp::Reject { reason }) => Ok(Err(reason)),
+            Ok(other) => {
+                Err(strata_proto::Error::Protocol(format!("unexpected zfsd reply to VerifyClient: {other:?}")))
+            }
+            Err(e) => Err(strata_proto::Error::Protocol(e.to_string())),
+        },
+        Compression::Fast,
+        COMPRESS_THREADS,
+        Some(IDLE_TIMEOUT),
+    )?;
+    let Some(authed) = authed else {
         log::info!("{peer:?}: handshake rejected");
         return Ok(());
     };
-    session(sess, &z, &client)
+    if notify_stdout {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(b"A");
+        let _ = out.flush();
+    }
+    session(authed.session, &z, &authed.client)
+}
+
+pub fn run_worker() -> anyhow::Result<()> {
+    let (tcp, zfsd_sock) = sandbox::take_worker_fds_and_sandbox().context("worker sandbox setup")?;
+    serve_connected(tcp, zfsd_sock, true)
+}
+
+pub fn spawn_worker(
+    worker_exe: &Path,
+    worker_args: &[&str],
+    tcp: &TcpStream,
+    zfsd_sock: &LocalSock,
+    extra_env: &[(String, String)],
+) -> anyhow::Result<Child> {
+    let (tcp_raw, zfsd_raw) = sandbox::raw_fds(tcp, zfsd_sock);
+    let mut cmd = Command::new(worker_exe);
+    cmd.args(worker_args).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    if let Ok(rl) = std::env::var("RUST_LOG") {
+        cmd.env("RUST_LOG", rl);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    // SAFETY: `setup_worker_fds` performs only async-signal-safe dup/dup2/close_range syscalls
+    // on the distinct open descriptors `tcp_raw` and `zfsd_raw` owned by this function until
+    // `cmd.spawn()` returns.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(move || sandbox::setup_worker_fds(tcp_raw, zfsd_raw));
+    }
+    cmd.spawn().with_context(|| format!("spawning worker {}", worker_exe.display()))
+}
+
+pub fn accept_loop(
+    listener: TcpListener,
+    zfsd_socket: &Path,
+    worker_exe: &Path,
+    worker_args: &[&str],
+    limiter: Arc<Mutex<RateLimiter>>,
+    stop: Option<Arc<AtomicBool>>,
+) -> anyhow::Result<()> {
+    for conn in listener.incoming() {
+        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
+        let tcp = match conn {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("accept failed: {e}");
+                continue;
+            }
+        };
+        let Ok(peer) = tcp.peer_addr() else {
+            continue;
+        };
+        let Some(permit) = PreAuthPermit::acquire(&limiter, peer.ip(), Instant::now()) else {
+            log::warn!("{peer}: dropped by pre-auth rate limit");
+            continue;
+        };
+        let zfsd_sock = match LocalSock::connect(zfsd_socket) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("{peer}: connecting to zfsd at {}: {e}", zfsd_socket.display());
+                continue;
+            }
+        };
+        let mut child = match spawn_worker(worker_exe, worker_args, &tcp, &zfsd_sock, &[]) {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("{peer}: spawning worker failed: {e}");
+                continue;
+            }
+        };
+        // Parent drops its copies of TCP and zfsd IPC sockets immediately so only the worker holds them.
+        drop(tcp);
+        drop(zfsd_sock);
+        let mut auth_pipe = child.stdout.take();
+        std::thread::spawn(move || {
+            if let Some(mut r) = auth_pipe.take() {
+                let mut b = [0u8; 1];
+                let _ = r.read(&mut b);
+            }
+            // Auth either succeeded (1 byte written) or worker exited/failed; release pre-auth slot.
+            drop(permit);
+            let _ = child.wait();
+        });
+    }
+    Ok(())
 }

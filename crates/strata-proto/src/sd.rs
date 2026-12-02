@@ -2,14 +2,14 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 const SD_LISTEN_FDS_START: i32 = 3;
 
-/// Takes the sockets systemd passed under the socket-activation protocol (`LISTEN_PID`,
-/// `LISTEN_FDS`, descriptors from 3 upward) and clears those variables so children don't
-/// inherit them. systemd passes the descriptors without close-on-exec; like
-/// `sd_listen_fds`, this sets it, so `zfs` commands that zfsd runs don't inherit them.
-pub fn listen_fds() -> Vec<OwnedFd> {
+/// Takes systemd socket-activation descriptors (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`)
+/// with `FD_CLOEXEC` set and clears the variables before threads or children are spawned.
+pub fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
     let pid_ok =
         std::env::var("LISTEN_PID").ok().and_then(|p| p.parse::<u32>().ok()).is_some_and(|p| p == std::process::id());
     let n = std::env::var("LISTEN_FDS").ok().and_then(|n| n.parse::<i32>().ok()).unwrap_or(0);
+    let names: Vec<String> =
+        std::env::var("LISTEN_FDNAMES").ok().map(|s| s.split(':').map(str::to_string).collect()).unwrap_or_default();
     // SAFETY: remove_var is unsound only while another thread reads the environment; this
     // runs at the top of main, before any thread is spawned.
     unsafe {
@@ -27,7 +27,12 @@ pub fn listen_fds() -> Vec<OwnedFd> {
             // has wrapped them yet because this is the only place that reads LISTEN_FDS.
             let fd = unsafe { OwnedFd::from_raw_fd(SD_LISTEN_FDS_START + i) };
             let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
-            fd
+            let name = names.get(i as usize).filter(|s| !s.is_empty()).cloned();
+            (name, fd)
         })
         .collect()
+}
+
+pub fn listen_fds() -> Vec<OwnedFd> {
+    listen_fds_named().into_iter().map(|(_, fd)| fd).collect()
 }

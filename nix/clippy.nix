@@ -2,6 +2,7 @@
   lib,
   rustPlatform,
   clippy,
+  cmake,
   pkg-config,
   zstd,
 }:
@@ -22,8 +23,10 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
   nativeBuildInputs = [
     clippy
+    cmake
     pkg-config
   ];
+  dontUseCmakeConfigure = true;
   buildInputs = [ zstd ];
   buildPhase = ''
     runHook preBuild

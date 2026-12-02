@@ -25,26 +25,23 @@ strata-netd = { path = "crates/strata-netd" }
 strata-client = { path = "crates/strata-client" }
 
 anyhow = "1"
-argon2 = "0.5"
+aws-lc-rs = "1"
 clap = { version = "4", features = ["derive"] }
-curve25519-dalek = "4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 flate2 = "1"
 getrandom = "0.3"
 hex = "0.4"
-hmac = "0.12"
-libc = "0.2"
 log = "0.4"
 postcard = { version = "1", features = ["alloc"] }
 rustix = { version = "1", features = ["net", "fs", "pipe", "process", "param", "system", "termios", "thread"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1"
 sha2 = "0.10"
-snow = { version = "0.10", features = ["ring-accelerated"] }
-subtle = "2"
 tempfile = "3"
 thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
 zstd = "0.13"
 
 [workspace.lints.rust]

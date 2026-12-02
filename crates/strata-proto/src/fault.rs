@@ -18,9 +18,16 @@ pub fn point(name: &'static str) {
         let _ = writeln!(f, "{name}");
     }
     if target.as_deref() == Some(name) {
-        let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
-        loop {
-            std::thread::park();
+        #[cfg(unix)]
+        {
+            let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+            loop {
+                std::thread::park();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::process::abort();
         }
     }
 }

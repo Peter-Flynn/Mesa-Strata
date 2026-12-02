@@ -15,32 +15,34 @@ let
   cfg = config.services.strata.server;
   zfsPkg = config.boot.zfs.package;
   port = lib.toInt (lib.last (lib.splitString ":" cfg.listen));
-  secureClients = lib.filterAttrs (_: c: !c.insecure) cfg.clients;
 
   serverJson = pkgs.writeText "strata-server.json" (
-    builtins.toJSON {
-      inherit (cfg) pool maxSessions defaults;
-      listenPort = port;
-      quota = cfg.quota;
-      clients = lib.mapAttrs (
-        name: c:
-        lib.filterAttrs (_: v: v != null) {
-          # Relative: zfsd reads it from $CREDENTIALS_DIRECTORY (LoadCredential below).
-          keyFile = if c.insecure then null else "client-${name}";
-          inherit (c)
-            quota
-            keep
-            dailies
-            insecure
-            allowFrom
-            allowRaw
-            ;
-        }
-      ) cfg.clients;
-    }
+    builtins.toJSON (
+      lib.filterAttrs (_: v: v != null) {
+        inherit (cfg)
+          pool
+          maxSessions
+          defaults
+          quota
+          serverKeyFile
+          ;
+        clients = lib.mapAttrs (
+          _: c:
+          lib.filterAttrs (_: v: v != null) {
+            inherit (c)
+              publicKeys
+              recoveryPublicKeys
+              quota
+              keep
+              dailies
+              allowRaw
+              ;
+          }
+        ) cfg.clients;
+      }
+    )
   );
 
-  # The hardening the plan requires for both daemons.
   hardening = {
     ProtectSystem = "strict";
     ProtectHome = true;
@@ -56,46 +58,41 @@ let
     RestrictNamespaces = true;
   };
 
-  clientModule =
-    { name, ... }:
-    {
-      options = {
-        keyFile = mkOption {
-          type = types.nullOr types.str;
-          default = null;
-          description = "File with the client's derived key, as printed by `strata-server derive-key ${name}`.";
-        };
-        quota = mkOption {
-          type = types.nullOr types.str;
-          default = null;
-          example = "4T";
-        };
-        keep = mkOption {
-          type = types.nullOr types.ints.positive;
-          default = null;
-        };
-        dailies = mkOption {
-          type = types.nullOr types.ints.unsigned;
-          default = null;
-        };
-        insecure = mkOption {
-          type = types.bool;
-          default = false;
-          description = "Accept this client without authentication or encryption, only from `allowFrom`.";
-        };
-        allowFrom = mkOption {
-          type = types.listOf types.str;
-          default = [ ];
-          example = [ "192.168.1.20" ];
-        };
-        allowRaw = mkOption {
-          type = types.listOf types.str;
-          default = [ ];
-          example = [ "secret" ];
-          description = "Source names permitted to send raw encrypted ZFS streams (`zfs send -w`).";
-        };
+  clientModule = {
+    options = {
+      publicKeys = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "ed25519:..." ];
+        description = "Client Ed25519 public keys with ReadWrite backup/restore access (supports [ old new ] rotation).";
+      };
+      recoveryPublicKeys = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "ed25519:..." ];
+        description = "Offline Ed25519 public keys restricted to Role::RestoreOnly.";
+      };
+      quota = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "4T";
+      };
+      keep = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+      };
+      dailies = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+      };
+      allowRaw = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "secret" ];
+        description = "Source names permitted to send raw encrypted ZFS streams (`zfs send -w`).";
       };
     };
+  };
 in
 {
   options.services.strata.server = {
@@ -112,17 +109,14 @@ in
       type = types.str;
       default = "0.0.0.0:7420";
     };
+    serverKeyFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional path to the server Ed25519 private key (defaults to /var/lib/strata/server/server.key).";
+    };
     maxSessions = mkOption {
       type = types.ints.positive;
       default = 4;
-    };
-    maxConnections = mkOption {
-      type = types.ints.positive;
-      default = 64;
-    };
-    maxConnectionsPerSource = mkOption {
-      type = types.ints.positive;
-      default = 8;
     };
     defaults = {
       keep = mkOption {
@@ -170,12 +164,8 @@ in
       }
     ]
     ++ lib.mapAttrsToList (n: c: {
-      assertion = c.insecure -> c.allowFrom != [ ];
-      message = "services.strata.server.clients.${n} is insecure, so it needs allowFrom.";
-    }) cfg.clients
-    ++ lib.mapAttrsToList (n: c: {
-      assertion = !c.insecure -> c.keyFile != null;
-      message = "services.strata.server.clients.${n} needs a keyFile.";
+      assertion = c.publicKeys != [ ] || c.recoveryPublicKeys != [ ];
+      message = "services.strata.server.clients.${n} needs at least one publicKeys or recoveryPublicKeys entry.";
     }) cfg.clients;
 
     environment.etc."strata/server.json".source = serverJson;
@@ -189,7 +179,7 @@ in
     users.groups.strata-net = { };
 
     systemd.services.strata-init = {
-      description = "Strata dataset tree and delegation";
+      description = "Strata dataset tree, server keypair, and delegation";
       wantedBy = [ "multi-user.target" ];
       requires = [ "zfs-import.target" ];
       after = [
@@ -207,9 +197,10 @@ in
     };
 
     systemd.sockets.strata-zfsd = {
-      description = "Strata zfsd socket";
+      description = "Strata zfsd data socket";
       wantedBy = [ "sockets.target" ];
       socketConfig = {
+        FileDescriptorName = "zfsd";
         ListenSequentialPacket = "/run/strata/zfsd.sock";
         SocketUser = "strata-zfs";
         SocketGroup = "strata-net";
@@ -218,38 +209,62 @@ in
       };
     };
 
+    systemd.sockets.strata-admin = {
+      description = "Strata zfsd admin socket";
+      wantedBy = [ "sockets.target" ];
+      socketConfig = {
+        FileDescriptorName = "admin";
+        ListenSequentialPacket = "/run/strata/admin.sock";
+        Service = "strata-zfsd.service";
+        SocketUser = "strata-zfs";
+        SocketGroup = "strata-zfs";
+        SocketMode = "0600";
+        DirectoryMode = "0755";
+      };
+    };
+
     systemd.services.strata-zfsd = {
-      description = "Strata ZFS helper";
-      requires = [ "strata-init.service" ];
-      after = [ "strata-init.service" ];
+      description = "Strata ZFS helper and Ed25519 key custodian";
+      requires = [
+        "strata-init.service"
+        "strata-zfsd.socket"
+        "strata-admin.socket"
+      ];
+      after = [
+        "strata-init.service"
+        "strata-zfsd.socket"
+        "strata-admin.socket"
+      ];
       restartTriggers = [ serverJson ];
       path = [ zfsPkg ];
       serviceConfig = hardening // {
         ExecStart = "${cfg.package}/bin/strata-zfsd --config /etc/strata/server.json";
         User = "strata-zfs";
         Group = "strata-zfs";
-        LoadCredential = lib.mapAttrsToList (n: c: "client-${n}:${c.keyFile}") secureClients;
         DeviceAllow = [ "/dev/zfs rw" ];
         DevicePolicy = "closed";
         RestrictAddressFamilies = [ "AF_UNIX" ];
-        ReadWritePaths = [ "-/var/lib/strata/blk" ];
+        ReadWritePaths = [
+          "-/var/lib/strata/blk"
+          "-/var/lib/strata/server"
+        ];
         Restart = "on-failure";
       };
     };
 
     systemd.sockets.strata-netd = {
-      description = "Strata listener";
+      description = "Strata TCP listener";
       wantedBy = [ "sockets.target" ];
       socketConfig = {
         ListenStream = cfg.listen;
-        Accept = true;
-        MaxConnections = cfg.maxConnections;
-        MaxConnectionsPerSource = cfg.maxConnectionsPerSource;
+        Accept = false;
       };
     };
 
-    systemd.services."strata-netd@" = {
-      description = "Strata network daemon (one connection)";
+    systemd.services.strata-netd = {
+      description = "Strata network front-door acceptor and isolated connection workers";
+      requires = [ "strata-netd.socket" ];
+      after = [ "strata-netd.socket" ];
       serviceConfig = hardening // {
         ExecStart = "${cfg.package}/bin/strata-netd --zfsd-socket /run/strata/zfsd.sock";
         DynamicUser = true;
@@ -260,14 +275,21 @@ in
           "AF_INET6"
           "AF_UNIX"
         ];
+        Restart = "on-failure";
       };
     };
 
     systemd.services.strata-stale = {
       description = "Strata staleness check";
       path = [ zfsPkg ];
-      serviceConfig = {
+      serviceConfig = hardening // {
         Type = "oneshot";
+        User = "strata-zfs";
+        Group = "strata-zfs";
+        DeviceAllow = [ "/dev/zfs rw" ];
+        DevicePolicy = "closed";
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        ReadWritePaths = lib.optional (cfg.staleCheck.textfile != null) (builtins.dirOf cfg.staleCheck.textfile);
         ExecStart =
           "${cfg.package}/bin/strata-server --config /etc/strata/server.json check-stale"
           + lib.optionalString (cfg.staleCheck.textfile != null) " --textfile ${cfg.staleCheck.textfile}";

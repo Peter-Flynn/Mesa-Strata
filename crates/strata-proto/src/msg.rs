@@ -1,14 +1,41 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::crypto::Role;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Versions this build accepts from a peer. From version 2 on it lists the previous version
 /// too, so servers and clients upgrade independently.
 pub const SUPPORTED_VERSIONS: &[u16] = &[PROTOCOL_VERSION];
 
+mod sig64 {
+    use super::*;
+    use serde::de::{Error, Visitor};
+
+    pub fn serialize<S: Serializer>(sig: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(sig)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = [u8; 64];
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("64-byte signature")
+            }
+            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
+            }
+        }
+        d.deserialize_bytes(V)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthMode {
-    Psk,
-    None,
+pub enum RejectReason {
+    UnsupportedVersion,
+    AuthFailed,
+    Overloaded,
+    Internal,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,9 +61,8 @@ pub struct SourceInfo {
     pub newest: Option<SnapshotInfo>,
 }
 
-/// Where an interrupted `zfs receive -s` stopped, decoded by zfsd from the dataset's own
-/// `receive_resume_token`. The client feeds these numbers to `lzc_send_resume`, so neither
-/// client half ever parses a token string from the server.
+/// Decoded by zfsd from the dataset's `receive_resume_token` and passed as plain numbers so
+/// neither client half parses a server-supplied token string.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResumePoint {
     pub fromguid: u64,
@@ -66,6 +92,7 @@ pub enum RestoreMode {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     BadRequest,
+    Forbidden,
     NotFound,
     Conflict,
     Validation,
@@ -74,6 +101,24 @@ pub enum ErrorCode {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Msg {
+    AuthChallenge {
+        version: u16,
+        nonce: [u8; 32],
+    },
+    AuthResponse {
+        version: u16,
+        client: String,
+        pubkey: [u8; 32],
+        #[serde(with = "sig64")]
+        sig: [u8; 64],
+    },
+    AuthOk {
+        version: u16,
+        role: Role,
+    },
+    AuthReject {
+        reason: RejectReason,
+    },
     ListSources,
     Sources(Vec<SourceInfo>),
     ListSnapshots {
@@ -83,7 +128,6 @@ pub enum Msg {
     BeginBackup {
         source: String,
         kind: SourceKind,
-        base_gen: u64,
         raw: bool,
     },
     Ready {
@@ -94,8 +138,6 @@ pub enum Msg {
     Busy {
         retry_after_ms: u32,
     },
-    /// The client can't continue the server's partial receive; the server aborts it
-    /// (`zfs receive -A`) and replies with a fresh `Ready`.
     DiscardResume,
     ZfsChunk(#[serde(with = "serde_bytes")] Vec<u8>),
     Checkpoint,
@@ -118,8 +160,6 @@ pub enum Msg {
         code: ErrorCode,
         message: String,
     },
-    /// After a restore: the client's data is now `snapshot`, and its next backup is based
-    /// on it.
     Rebase {
         source: String,
         snapshot: String,
@@ -151,7 +191,10 @@ mod tests {
     #[test]
     fn roundtrip() {
         let msgs = vec![
-            Msg::BeginBackup { source: "home".into(), kind: SourceKind::Dataset, base_gen: 3, raw: false },
+            Msg::AuthChallenge { version: PROTOCOL_VERSION, nonce: [7; 32] },
+            Msg::AuthResponse { version: PROTOCOL_VERSION, client: "nas".into(), pubkey: [1; 32], sig: [2; 64] },
+            Msg::AuthOk { version: PROTOCOL_VERSION, role: Role::RestoreOnly },
+            Msg::BeginBackup { source: "home".into(), kind: SourceKind::Dataset, raw: false },
             Msg::ZfsChunk(vec![1, 2, 3]),
             Msg::Ready {
                 server_gen: 7,

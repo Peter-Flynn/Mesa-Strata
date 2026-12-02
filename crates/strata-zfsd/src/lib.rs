@@ -6,6 +6,7 @@ pub mod ops;
 pub mod retention;
 pub mod server;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,15 +20,36 @@ pub fn init_logging() {
 
 pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>) -> anyhow::Result<()> {
     let cfg = config::ServerConfig::load(cfg_path)?;
-    let listener = match strata_proto::sd::listen_fds().into_iter().next() {
-        Some(fd) => LocalListener::from_fd(fd),
+    let mut data_listener = None;
+    let mut admin_listener = None;
+    for (name, fd) in strata_proto::sd::listen_fds_named() {
+        match name.as_deref() {
+            Some("admin") => admin_listener = Some(LocalListener::from_fd(fd)),
+            _ if data_listener.is_none() => data_listener = Some(LocalListener::from_fd(fd)),
+            _ if admin_listener.is_none() => admin_listener = Some(LocalListener::from_fd(fd)),
+            _ => {}
+        }
+    }
+    let listener = match data_listener {
+        Some(l) => l,
         None => {
             let path = cfg.socket.as_ref().context("no socket passed by systemd and no \"socket\" in the config")?;
             LocalListener::bind(path)?
         }
     };
-    let keys = cfg.read_keys()?;
-    let server_id = cfg.read_server_id()?;
-    log::info!("strata-zfsd serving {} client(s) on pool {}", cfg.clients.len(), cfg.pool);
-    server::serve(server::Server::new(cfg, zfs, keys, server_id), listener)
+    if admin_listener.is_none() && (cfg.admin_socket.is_some() || cfg.socket.is_some()) {
+        let admin_path = cfg.resolved_admin_socket();
+        let l = LocalListener::bind(&admin_path)?;
+        let _ = std::fs::set_permissions(&admin_path, std::fs::Permissions::from_mode(0o600));
+        admin_listener = Some(l);
+    }
+    let server_seed = cfg.read_server_key()?;
+    let client_keys = cfg.client_keys()?;
+    log::info!(
+        "strata-zfsd serving {} client(s) on pool {} (pubkey {})",
+        cfg.clients.len(),
+        cfg.pool,
+        server_seed.public_key()
+    );
+    server::serve_with_admin(server::Server::new(cfg, zfs, server_seed, client_keys), listener, admin_listener)
 }

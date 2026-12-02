@@ -3,7 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use strata_proto::hs::ClientAuth;
+use strata_proto::crypto::Ed25519Seed;
 use strata_proto::local::LocalSock;
 
 use crate::config::ClientConfig;
@@ -24,10 +24,16 @@ fn nobody() -> (u32, u32) {
         .unwrap_or((NOBODY, NOBODY))
 }
 
-/// Starts the network half as a child process talking over its stdin (`exe args...` must
-/// run `net_child_socket` and `net::serve`) and hands it the server address and secret.
-/// Run as root, the child drops to `nobody` with no supplementary groups before it executes.
-pub fn spawn_net_child(exe: &Path, args: &[&str], cfg: &ClientConfig) -> anyhow::Result<(NetClient, Child)> {
+/// Spawns the unprivileged network-half child talking over stdin, passes only public config
+/// via `Init`, and authenticates by signing the server's challenge in the parent process.
+/// Run as root, the child drops to `nobody` with no supplementary groups before exec.
+pub fn spawn_net_child(
+    exe: &Path,
+    args: &[&str],
+    cfg: &ClientConfig,
+    seed: &Ed25519Seed,
+) -> anyhow::Result<(NetClient, Child)> {
+    let server_pk = cfg.server_pubkey()?;
     let (ours, theirs) = LocalSock::pair()?;
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null());
@@ -35,16 +41,35 @@ pub fn spawn_net_child(exe: &Path, args: &[&str], cfg: &ClientConfig) -> anyhow:
         let (uid, gid) = nobody();
         cmd.uid(uid).gid(gid);
     }
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     let net = NetClient::new(ours);
-    let auth = ClientAuth { client: cfg.name.clone(), mode: cfg.mode(), secret: cfg.read_secret(None)? };
-    match net.call(&CReq::Init { server: cfg.server.clone(), auth })? {
-        CResp::Ok => Ok((net, child)),
-        other => anyhow::bail!("network half refused Init: {other:?}"),
+    let init = CReq::Init {
+        server: cfg.server.clone(),
+        server_pubkey: server_pk.0,
+        client: cfg.name.clone(),
+        compression: cfg.compression,
+    };
+    match net.call(&init) {
+        Ok(CResp::Ok) => {}
+        Ok(other) => {
+            drop(net);
+            let _ = child.wait();
+            anyhow::bail!("network half refused Init: {other:?}");
+        }
+        Err(e) => {
+            drop(net);
+            let _ = child.wait();
+            return Err(e);
+        }
     }
+    if let Err(e) = net.authenticate(server_pk, seed) {
+        drop(net);
+        let _ = child.wait();
+        return Err(e);
+    }
+    Ok((net, child))
 }
 
-/// In the child: takes the socket from stdin and forbids regaining privileges.
 pub fn net_child_socket() -> anyhow::Result<LocalSock> {
     rustix::thread::set_no_new_privs(true)?;
     let fd = rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3)?;

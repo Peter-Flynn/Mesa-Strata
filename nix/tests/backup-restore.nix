@@ -1,9 +1,19 @@
-# Real ZFS end to end: dataset and zvol backups, incrementals, holds, retention, server
-# isolation properties, listing, restore, the snapshotPattern mode, auth failures and an
-# insecure client.
+# Real ZFS end to end: Option C TLS 1.3 Server-RPK + Ed25519 auth, dataset and zvol backups,
+# incrementals, holds, retention, server isolation properties, listing, restore, snapshotPattern,
+# key rotation, no lockout, and Role::RestoreOnly (offline recovery key + ephemeral restore-token).
 self:
 { lib, ... }:
 let
+  # Test-only Ed25519 keypairs for the NixOS KVM VM test.
+  serverPriv = "ed25519-priv:38722772d13334c0161c211d1716b07f8629c1c24d10b5e02b2668a75fb54b63";
+  serverPub = "ed25519:eaf45236c9cda0a5f189980351a8a5d4055dd36e02e88f9084f5a33724fe157a";
+  clientPriv1 = "ed25519-priv:0a5a13da17f6a431a26f334606ad9da8f8feed62eac9d28dde2dace0865c2a13";
+  clientPub1 = "ed25519:f6962a47ca48fa841d1bdcda057c7d2fb26e18c08e4a9662ea4bd2c60e85e5d";
+  clientPriv2 = "ed25519-priv:771df8ff4292bb4c0f1c84f413ef55079f58ec5f942faf4bad4a1802d852ebdb";
+  clientPub2 = "ed25519:71d7c9a32ef63a3c218ffe2dbcbb28dc3127a138a12877b77bf083d52a32a795";
+  recoveryPriv = "ed25519-priv:02ef534835e7d6bcfc8c5e954bda61bd9785d18f34e2ac7adc47f45ceffbee48";
+  recoveryPub = "ed25519:20ee230cf837dbe7e9c453b690d7ca95121e4f6e4bc45e7e92ee915881b695db";
+
   zfsNode =
     { pkgs, ... }:
     {
@@ -23,7 +33,7 @@ in
 
   nodes = {
     server =
-      { nodes, ... }:
+      { ... }:
       {
         imports = [
           self.nixosModules.server
@@ -34,17 +44,18 @@ in
           enable = true;
           pool = "tank";
           openFirewall = true;
+          serverKeyFile = "/var/lib/strata-test/server.key";
           defaults = {
             keep = 3;
             dailies = 0;
           };
           clients.client = {
-            keyFile = "/var/lib/strata-test/client.key";
+            publicKeys = [
+              clientPub1
+              clientPub2
+            ];
+            recoveryPublicKeys = [ recoveryPub ];
             allowRaw = [ "secret" ];
-          };
-          clients.lab = {
-            insecure = true;
-            allowFrom = [ nodes.lab.networking.primaryIPAddress ];
           };
         };
       };
@@ -57,12 +68,25 @@ in
           zfsNode
         ];
         networking.hostId = "5e1f0002";
-        environment.etc."strata-password".text = "hunter2";
+        environment.etc."strata-client1.key" = {
+          text = "${clientPriv1}\n";
+          mode = "0400";
+        };
+        environment.etc."strata-client2.key" = {
+          text = "${clientPriv2}\n";
+          mode = "0400";
+        };
+        environment.etc."strata-recovery.key" = {
+          text = "${recoveryPriv}\n";
+          mode = "0400";
+        };
         services.strata.client = {
           enable = true;
           server = "server:7420";
+          serverPublicKey = serverPub;
           name = "client";
-          passwordFile = "/etc/strata-password";
+          keyFile = "/etc/strata-client1.key";
+          compression = "fast";
           sources = {
             home = {
               dataset = "rpool/home";
@@ -81,41 +105,29 @@ in
           };
         };
       };
-
-    lab =
-      { ... }:
-      {
-        imports = [
-          self.nixosModules.client
-          zfsNode
-        ];
-        networking.hostId = "5e1f0003";
-        services.strata.client = {
-          enable = true;
-          server = "server:7420";
-          name = "lab";
-          insecure = true;
-          sources.data.dataset = "lpool/data";
-        };
-      };
   };
 
   testScript = ''
     start_all()
-    for m in (server, client, lab):
+    for m in (server, client):
         m.wait_for_unit("multi-user.target")
 
     server.succeed("zpool create -o feature@blake3=enabled tank /dev/vdb")
+    server.succeed(
+        "install -d -m 0755 /var/lib/strata-test",
+        "printf '%s\n' '${serverPriv}' > /var/lib/strata-test/server.key",
+        "chown strata-zfs:strata-zfs /var/lib/strata-test/server.key",
+        "chmod 0600 /var/lib/strata-test/server.key",
+    )
     server.succeed("systemctl restart strata-init")
-    server.succeed("echo hunter2 | strata-server derive-key client > /tmp/client.key")
-    server.succeed("install -D -m 0400 /tmp/client.key /var/lib/strata-test/client.key")
 
     with subtest("tree and isolation properties"):
-        server.succeed("zfs list tank/strata/_server tank/strata/client/ds tank/strata/lab/ds")
+        server.succeed("zfs list tank/strata/_server tank/strata/client/ds")
         assert server.succeed("zfs get -H -o value volmode tank/strata").strip() == "none"
         assert server.succeed("zfs get -H -o value canmount tank/strata").strip() == "off"
         assert server.succeed("zfs get -H -o value checksum tank/strata").strip() == "blake3"
-        server.succeed("test -s /var/lib/strata/server/server-id")
+        assert server.succeed("cat /var/lib/strata/server/server.pub").strip() == "${serverPub}"
+        assert server.succeed("strata-server pubkey --server").strip() == "${serverPub}"
         perms = server.succeed("zfs allow tank/strata")
         for p in ["create", "destroy", "mount", "receive", "send", "snapshot", "hold", "release", "userprop", "readonly"]:
             assert p in perms, f"{p} not delegated: {perms}"
@@ -141,7 +153,6 @@ in
         server.succeed("zfs list -t snapshot tank/strata/client/ds/home")
         assert server.succeed("zfs get -H -o value readonly tank/strata/client/ds/home").strip() == "on"
         assert server.succeed("zfs get -H -o value mounted tank/strata/client/ds/home").strip() == "no"
-        # The client keeps no snapshot between runs, only its cursor bookmark.
         assert client.succeed("zfs list -H -t snapshot -o name rpool/home").strip() == ""
         assert "#strata_home_G_" in client.succeed("zfs list -H -t bookmark -o name rpool/home")
 
@@ -156,7 +167,6 @@ in
         assert held.count("strata-base") == 1 and snaps[-1] in held, held
         assert server.succeed(f"zfs get -H -o value strata:gen {snaps[-1]}").strip() == "5"
         assert server.succeed(f"zfs get -H -o value strata:interval {snaps[-1]}").strip() == "3600"
-        # A snapshot another tool holds outlives retention without stopping the rest of it.
         server.succeed(f"zfs hold other {snaps[0]}")
         for i in range(2):
             client.succeed(f"echo held{i} >> /rpool/home/b", "systemctl start strata-backup@home.service")
@@ -215,10 +225,11 @@ in
         assert client.succeed(f"zfs get -H -o value canmount {old}").strip() == "noauto"
         assert client.succeed("zfs get -H -o value com.example:tag rpool/home").strip() == "kept"
 
-    with subtest("server status"):
+    with subtest("server status and hardened non-root stale check"):
         out = server.succeed("strata-server status")
         assert "home" in out and "ok" in out, out
-        server.succeed("strata-server check-stale")
+        server.succeed("systemctl start strata-stale.service")
+        assert server.succeed("systemctl show -p User --value strata-stale.service").strip() == "strata-zfs"
 
     with subtest("rebase onto an older snapshot, then the abandoned branch goes"):
         names = client.succeed("strata snapshots home | awk 'NR > 1 {print $1}'").split()
@@ -232,7 +243,6 @@ in
         assert server.succeed("zfs get -H -o value origin tank/strata/client/ds/home").strip() == f"{sib}@{s}"
         assert server.succeed("zfs get -H -o value strata:rebase:home tank/strata/client/ds").strip() == "-"
         client.succeed("strata restore home latest --target rpool/home-check", "diff -r /rpool/home /rpool/home-check")
-        # keep = 3: the next backups prune the abandoned branch's snapshot, and then its dataset.
         for i in range(3):
             client.succeed(f"echo {i} >> /rpool/home/c", "systemctl start strata-backup@home.service")
         server.fail("zfs list tank/strata/client/ds/home")
@@ -241,22 +251,28 @@ in
 
     with subtest("privilege split"):
         assert server.succeed("systemctl show -p User --value strata-zfsd").strip() == "strata-zfs"
-        server.succeed("systemctl show -p DynamicUser --value strata-netd@0.service | grep -q yes")
-        client.succeed("systemctl show -p User --value strata-backup@home | grep -q strata")
+        assert server.succeed("systemctl show -p DynamicUser --value strata-netd.service").strip() == "yes"
+        assert client.succeed("systemctl show -p User --value strata-backup@home").strip() == "strata"
+        assert client.succeed("systemctl show -p LoadCredential --value strata-client-net@0.service").strip() == ""
 
-    with subtest("wrong password fails and backs off"):
-        client.succeed("echo wrong > /tmp/bad && jq '.passwordFile = \"/tmp/bad\"' /etc/strata/client.json > /tmp/bad.json")
-        client.fail("strata --config /tmp/bad.json sources")
-        server.succeed("journalctl -u strata-zfsd | grep -q 'client client failed authentication'")
-        out = client.fail("strata --config /tmp/bad.json sources 2>&1")
-        assert "BackingOff" in out or "authentication failed" in out, out
-
-    with subtest("insecure client from its allowed address"):
-        lab.succeed("zpool create lpool /dev/vdb", "zfs create lpool/data", "echo lab > /lpool/data/f", "systemctl restart strata-client-init")
-        lab.succeed("systemctl start strata-backup@data.service")
-        server.succeed("zfs list tank/strata/lab/ds/data")
-        client.succeed("jq '.name = \"lab\" | del(.passwordFile) | .insecure = true' /etc/strata/client.json > /tmp/lab.json")
-        out = client.fail("strata --config /tmp/lab.json sources 2>&1")
-        assert "AddressNotAllowed" in out, out
+    with subtest("wrong key fails without lockout, rotation works, RestoreOnly enforced"):
+        client.succeed("strata-server keygen --out /tmp/bad.key")
+        out = client.fail("strata --key-file /tmp/bad.key sources 2>&1")
+        assert "AuthFailed" in out, out
+        # No per-client lockout: legitimate key and rotated key2 succeed immediately.
+        client.succeed("strata sources")
+        client.succeed("strata --key-file /etc/strata-client2.key sources")
+        # Offline recoveryPublicKeys: restore succeeds, backup is Forbidden.
+        client.succeed("strata --key-file /etc/strata-recovery.key restore home latest --target rpool/rec-offline")
+        out = client.fail("strata --key-file /etc/strata-recovery.key backup home --spawn-net 2>&1")
+        assert "Forbidden" in out, out
+        # Ephemeral restore-token: restore succeeds, backup Forbidden, revoke invalidates immediately.
+        tok = server.succeed("strata-server restore-token client --ttl 10m").strip()
+        client.succeed(f"strata --restore-token '{tok}' restore home latest --target rpool/rec-tok")
+        out = client.fail(f"strata --restore-token '{tok}' backup home --spawn-net 2>&1")
+        assert "Forbidden" in out, out
+        server.succeed("strata-server restore-token revoke client")
+        out = client.fail(f"strata --restore-token '{tok}' sources 2>&1")
+        assert "AuthFailed" in out, out
   '';
 }

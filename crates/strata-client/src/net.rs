@@ -1,5 +1,6 @@
-//! The client's network half: holds no ZFS rights, talks to the server, and moves stream
-//! bytes between the server and the descriptors the ZFS half (or root CLI) hands it.
+//! The client's unprivileged network half: holds zero ZFS rights and zero private keys.
+//! During `Authenticate`, it delegates Ed25519 challenge signing back to the privileged ZFS
+//! half over `LocalSock`.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -8,11 +9,12 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, client_auth_message};
 use strata_proto::fault;
-use strata_proto::hs::{ClientAuth, client_handshake};
+use strata_proto::hs::client_handshake;
 use strata_proto::local::LocalSock;
 use strata_proto::msg::{CommitMeta, ErrorCode, Msg, RestoreMode, ZFS_CHUNK};
-use strata_proto::session::Session;
+use strata_proto::session::{Compression, Session};
 
 use crate::ipc::{CReq, CResp};
 
@@ -21,24 +23,56 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 pub struct Settings {
     pub server: String,
-    pub auth: ClientAuth,
+    pub server_pubkey: Ed25519PublicKey,
+    pub client: String,
+    pub compression: Compression,
 }
 
-fn connect(st: &Settings) -> anyhow::Result<Session> {
+fn connect_and_auth(st: &Settings, local: &LocalSock) -> anyhow::Result<Session> {
     use std::net::ToSocketAddrs;
     let addrs: Vec<_> = st.server.to_socket_addrs().with_context(|| format!("resolving {}", st.server))?.collect();
     let mut last = None;
+    let mut tcp = None;
     for a in addrs {
         match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
-            Ok(tcp) => {
-                tcp.set_read_timeout(Some(IDLE_TIMEOUT))?;
-                let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
-                return client_handshake(tcp, &st.auth, threads).map_err(anyhow::Error::from);
+            Ok(s) => {
+                tcp = Some(s);
+                break;
             }
             Err(e) => last = Some(e),
         }
     }
-    Err(last.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("{} resolved to no address", st.server)))
+    let Some(tcp) = tcp else {
+        return Err(last
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("{} resolved to no address", st.server)));
+    };
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let (sess, _role) = client_handshake(
+        tcp,
+        st.server_pubkey,
+        &st.client,
+        st.compression,
+        threads,
+        Some(IDLE_TIMEOUT),
+        |tls_ekm, nonce| {
+            let msg = CResp::SignChallenge { tls_ekm: tls_ekm.clone(), nonce: *nonce }
+                .encode()
+                .map_err(|e| strata_proto::Error::Protocol(e.to_string()))?;
+            local.send(&msg, &[])?;
+            let r = local
+                .recv()?
+                .ok_or_else(|| strata_proto::Error::Protocol("ZFS half closed during auth signing".into()))?;
+            if !r.fds.is_empty() {
+                return Err(strata_proto::Error::Protocol("unexpected descriptor during auth signing".into()));
+            }
+            match CReq::decode(&r.msg).map_err(|e| strata_proto::Error::Protocol(e.to_string()))? {
+                CReq::AuthSignature { pubkey, sig } => Ok((pubkey, sig)),
+                other => Err(strata_proto::Error::Protocol(format!("expected AuthSignature, got {other:?}"))),
+            }
+        },
+    )?;
+    Ok(sess)
 }
 
 fn reply(local: &LocalSock, r: CResp) -> anyhow::Result<()> {
@@ -64,7 +98,7 @@ fn remote(r: strata_proto::Result<Msg>) -> anyhow::Result<Msg> {
 }
 
 /// Serves requests from one local connection until it closes. Without `settings`, the
-/// first message must be `Init`.
+/// first message must be `Init`, followed by `Authenticate`.
 pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()> {
     let mut settings = settings;
     let mut sess: Option<Session> = None;
@@ -75,109 +109,135 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
         if !matches!(req, CReq::Stream | CReq::Restore { .. }) && !fds.is_empty() {
             bail!("unexpected descriptor");
         }
-        if let CReq::Init { server, auth } = req {
-            if settings.is_some() {
-                bail!("Init sent twice");
-            }
-            settings = Some(Settings { server, auth });
-            reply(&local, CResp::Ok)?;
-            continue;
-        }
-        let st = settings.as_ref().context("Init must come first")?;
-        if sess.is_none() {
-            match connect(st) {
-                Ok(s) => sess = Some(s),
-                Err(e) => {
-                    reply(&local, CResp::error(ErrorCode::Internal, format!("connecting to {}: {e:#}", st.server)))?;
-                    continue;
-                }
-            }
-        }
-        let s = sess.as_mut().unwrap();
         match req {
-            CReq::Init { .. } => unreachable!(),
-            CReq::ListSources => match remote(s.call(&Msg::ListSources))? {
-                Msg::Sources(v) => {
-                    for i in v {
+            CReq::Init { server, server_pubkey, client, compression } => {
+                if settings.is_some() {
+                    bail!("Init sent twice");
+                }
+                settings =
+                    Some(Settings { server, server_pubkey: Ed25519PublicKey(server_pubkey), client, compression });
+                reply(&local, CResp::Ok)?;
+                continue;
+            }
+            CReq::Authenticate => {
+                if sess.is_some() {
+                    bail!("Authenticate sent twice");
+                }
+                let st = settings.as_ref().context("Init must come first")?;
+                match connect_and_auth(st, &local) {
+                    Ok(s) => {
+                        sess = Some(s);
+                        reply(&local, CResp::Ok)?;
+                    }
+                    Err(e) => {
                         reply(
                             &local,
-                            CResp::Source { name: i.name, kind: i.kind, snapshots: i.snapshots, newest: i.newest },
+                            CResp::error(ErrorCode::Internal, format!("connecting to {}: {e:#}", st.server)),
                         )?;
                     }
-                    reply(&local, CResp::ListEnd)?;
                 }
-                other => reply(&local, msg_to_resp(other))?,
-            },
-            CReq::ListSnapshots { source } => match remote(s.call(&Msg::ListSnapshots { source }))? {
-                Msg::Snapshots(v) => {
-                    for i in v {
-                        reply(&local, CResp::Snapshot(i))?;
-                    }
-                    reply(&local, CResp::ListEnd)?;
-                }
-                other => reply(&local, msg_to_resp(other))?,
-            },
-            CReq::Backup { source, kind, raw } => {
-                let r = remote(s.call(&Msg::BeginBackup { source, kind, base_gen: 0, raw }))?;
-                if let Msg::Ready { server_gen: g, .. } = &r {
-                    server_gen = *g;
-                }
-                reply(&local, ready(r))?;
+                continue;
             }
-            CReq::DiscardResume => {
-                let r = remote(s.call(&Msg::DiscardResume))?;
-                if let Msg::Ready { server_gen: g, .. } = &r {
-                    server_gen = *g;
-                }
-                reply(&local, ready(r))?;
-            }
-            CReq::Stream => {
-                let fd = fds.pop().context("Stream needs a descriptor")?;
-                let mut pipe = File::from(fd);
-                let mut buf = vec![0u8; ZFS_CHUNK];
-                loop {
-                    let n = pipe.read(&mut buf)?;
-                    if n == 0 {
-                        break;
+            CReq::AuthSignature { .. } => bail!("unexpected AuthSignature outside Authenticate"),
+            other => {
+                let st = settings.as_ref().context("Init must come first")?;
+                let s = sess.as_mut().context("Authenticate must succeed first")?;
+                match other {
+                    CReq::Init { .. } | CReq::Authenticate | CReq::AuthSignature { .. } => unreachable!(),
+                    CReq::ListSources => match remote(s.call(&Msg::ListSources))? {
+                        Msg::Sources(v) => {
+                            for i in v {
+                                reply(
+                                    &local,
+                                    CResp::Source {
+                                        name: i.name,
+                                        kind: i.kind,
+                                        snapshots: i.snapshots,
+                                        newest: i.newest,
+                                    },
+                                )?;
+                            }
+                            reply(&local, CResp::ListEnd)?;
+                        }
+                        other => reply(&local, msg_to_resp(other))?,
+                    },
+                    CReq::ListSnapshots { source } => match remote(s.call(&Msg::ListSnapshots { source }))? {
+                        Msg::Snapshots(v) => {
+                            for i in v {
+                                reply(&local, CResp::Snapshot(i))?;
+                            }
+                            reply(&local, CResp::ListEnd)?;
+                        }
+                        other => reply(&local, msg_to_resp(other))?,
+                    },
+                    CReq::Backup { source, kind, raw } => {
+                        // Unconditionally disable wire compression for raw encrypted ZFS streams.
+                        s.writer.set_compression(if raw { Compression::Off } else { st.compression });
+                        let r = remote(s.call(&Msg::BeginBackup { source, kind, raw }))?;
+                        if let Msg::Ready { server_gen: g, .. } = &r {
+                            server_gen = *g;
+                        }
+                        reply(&local, ready(r))?;
                     }
-                    s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec()))?;
-                }
-                s.writer.flush()?;
-                fault::point("client.net.streamed");
-                let done = local.recv()?.context("ZFS half went away mid-backup")?;
-                match CReq::decode(&done.msg)? {
-                    CReq::StreamDone { ok: true, interval_secs } => {
-                        let commit = Msg::Commit { generation: server_gen + 1, meta: CommitMeta { interval_secs } };
-                        match remote(s.call(&commit))? {
-                            Msg::Committed { snapshot } => reply(&local, CResp::Committed { snapshot })?,
-                            other => reply(&local, msg_to_resp(other))?,
+                    CReq::DiscardResume => {
+                        let r = remote(s.call(&Msg::DiscardResume))?;
+                        if let Msg::Ready { server_gen: g, .. } = &r {
+                            server_gen = *g;
+                        }
+                        reply(&local, ready(r))?;
+                    }
+                    CReq::Stream => {
+                        let fd = fds.pop().context("Stream needs a descriptor")?;
+                        let mut pipe = File::from(fd);
+                        let mut buf = vec![0u8; ZFS_CHUNK];
+                        loop {
+                            let n = pipe.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec()))?;
+                        }
+                        s.writer.flush()?;
+                        fault::point("client.net.streamed");
+                        let done = local.recv()?.context("ZFS half went away mid-backup")?;
+                        match CReq::decode(&done.msg)? {
+                            CReq::StreamDone { ok: true, interval_secs } => {
+                                let commit =
+                                    Msg::Commit { generation: server_gen + 1, meta: CommitMeta { interval_secs } };
+                                let r = remote(s.call(&commit))?;
+                                s.writer.set_compression(st.compression);
+                                match r {
+                                    Msg::Committed { snapshot } => reply(&local, CResp::Committed { snapshot })?,
+                                    other => reply(&local, msg_to_resp(other))?,
+                                }
+                            }
+                            CReq::StreamDone { ok: false, .. } => {
+                                s.writer.send_now(&Msg::Abort)?;
+                                sess = None;
+                                reply(&local, CResp::error(ErrorCode::Internal, "zfs send failed; backup aborted"))?;
+                            }
+                            other => bail!("expected StreamDone, got {other:?}"),
                         }
                     }
-                    CReq::StreamDone { ok: false, .. } => {
-                        s.writer.send_now(&Msg::Abort)?;
+                    CReq::StreamDone { .. } => bail!("StreamDone without Stream"),
+                    CReq::Rebase { source, snapshot } => match remote(s.call(&Msg::Rebase { source, snapshot }))? {
+                        Msg::Rebased => reply(&local, CResp::Ok)?,
+                        other => reply(&local, msg_to_resp(other))?,
+                    },
+                    CReq::Abort => {
+                        let _ = s.writer.send_now(&Msg::Abort);
                         sess = None;
-                        reply(&local, CResp::error(ErrorCode::Internal, "zfs send failed; backup aborted"))?;
+                        reply(&local, CResp::Ok)?;
                     }
-                    other => bail!("expected StreamDone, got {other:?}"),
+                    CReq::Restore { source, snapshot, from } => {
+                        let fd = fds.pop().context("Restore needs a descriptor")?;
+                        let r = restore(s, fd, source, snapshot, from)?;
+                        if !matches!(r, CResp::Restored) {
+                            sess = None;
+                        }
+                        reply(&local, r)?;
+                    }
                 }
-            }
-            CReq::StreamDone { .. } => bail!("StreamDone without Stream"),
-            CReq::Rebase { source, snapshot } => match remote(s.call(&Msg::Rebase { source, snapshot }))? {
-                Msg::Rebased => reply(&local, CResp::Ok)?,
-                other => reply(&local, msg_to_resp(other))?,
-            },
-            CReq::Abort => {
-                let _ = s.writer.send_now(&Msg::Abort);
-                sess = None;
-                reply(&local, CResp::Ok)?;
-            }
-            CReq::Restore { source, snapshot, from } => {
-                let fd = fds.pop().context("Restore needs a descriptor")?;
-                let r = restore(s, fd, source, snapshot, from)?;
-                if !matches!(r, CResp::Restored) {
-                    sess = None;
-                }
-                reply(&local, r)?;
             }
         }
     }
@@ -226,7 +286,6 @@ fn restore(
     }
 }
 
-/// A connection from the ZFS half or the root CLI to a network half.
 pub struct NetClient {
     sock: LocalSock,
 }
@@ -256,6 +315,26 @@ impl NetClient {
     pub fn call(&self, req: &CReq) -> anyhow::Result<CResp> {
         self.send(req, None)?;
         self.recv()
+    }
+
+    /// Runs the Option C authentication RPC: the network half connects via TLS 1.3 RPK and
+    /// forwards `(tls_ekm, nonce_zfsd)` here, so the Ed25519 signing seed stays exclusively
+    /// in the privileged/ZFS process.
+    pub fn authenticate(&self, server_pk: Ed25519PublicKey, seed: &Ed25519Seed) -> anyhow::Result<()> {
+        match self.call(&CReq::Authenticate)? {
+            CResp::SignChallenge { tls_ekm, nonce } => {
+                let msg = client_auth_message(&server_pk, &tls_ekm, &nonce);
+                let sig = seed.sign(&msg);
+                let pubkey = seed.public_key().0;
+                match self.call(&CReq::AuthSignature { pubkey, sig })? {
+                    CResp::Ok => Ok(()),
+                    CResp::Error { code, message } => bail!("{code:?}: {message}"),
+                    other => bail!("unexpected reply after AuthSignature: {other:?}"),
+                }
+            }
+            CResp::Error { code, message } => bail!("{code:?}: {message}"),
+            other => bail!("unexpected reply to Authenticate: {other:?}"),
+        }
     }
 
     pub fn list(&self, req: &CReq) -> anyhow::Result<Vec<CResp>> {

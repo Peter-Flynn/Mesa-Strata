@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use strata_proto::hs::ClientSecret;
-use strata_proto::msg::AuthMode;
+use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::names::check_name;
+use strata_proto::session::Compression;
+use zeroize::Zeroizing;
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -31,11 +33,12 @@ fn default_net_socket() -> PathBuf {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ClientConfig {
     pub server: String,
+    #[serde(alias = "serverPubkey")]
+    pub server_public_key: String,
     pub name: String,
-    pub password_file: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
     #[serde(default)]
-    pub insecure: bool,
+    pub compression: Compression,
     #[serde(default = "default_net_socket")]
     pub net_socket: PathBuf,
     #[serde(default)]
@@ -55,12 +58,7 @@ impl ClientConfig {
         if self.server.len() > 255 {
             bail!("server address too long");
         }
-        match (self.insecure, &self.password_file, &self.key_file) {
-            (true, None, None) | (false, Some(_), None) | (false, None, Some(_)) => {}
-            (true, _, _) => bail!("an insecure client has no password or key"),
-            (false, None, None) => bail!("set passwordFile or keyFile (or insecure = true)"),
-            (false, Some(_), Some(_)) => bail!("set only one of passwordFile and keyFile"),
-        }
+        Ed25519PublicKey::parse(&self.server_public_key).map_err(|e| anyhow::anyhow!("bad serverPublicKey: {e}"))?;
         for (name, s) in &self.sources {
             check_name("source", name).map_err(anyhow::Error::msg)?;
             if s.dataset.is_empty() || s.dataset.contains('@') || s.dataset.contains('#') {
@@ -73,35 +71,50 @@ impl ClientConfig {
         Ok(())
     }
 
-    pub fn mode(&self) -> AuthMode {
-        if self.insecure { AuthMode::None } else { AuthMode::Psk }
+    pub fn server_pubkey(&self) -> anyhow::Result<Ed25519PublicKey> {
+        Ed25519PublicKey::parse(&self.server_public_key).map_err(anyhow::Error::msg)
     }
 
     pub fn source(&self, name: &str) -> anyhow::Result<&SourceConfig> {
         self.sources.get(name).with_context(|| format!("no source {name:?} in the client config"))
     }
 
-    /// Reads the secret from `dir` (systemd's credentials directory, file `secret`) when
-    /// given, otherwise from the configured path.
-    pub fn read_secret(&self, dir: Option<&Path>) -> anyhow::Result<Option<ClientSecret>> {
-        let path = match (&self.password_file, &self.key_file) {
-            (None, None) => return Ok(None),
-            (Some(p), _) | (_, Some(p)) => match dir {
-                Some(d) => d.join("secret"),
-                None => p.clone(),
-            },
-        };
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        if self.key_file.is_some() {
-            let text = std::str::from_utf8(&bytes).context("key file is not text")?;
-            Ok(Some(ClientSecret::Key(strata_proto::kdf::parse_key(text).map_err(anyhow::Error::msg)?)))
-        } else {
-            Ok(Some(ClientSecret::Password(strata_proto::kdf::password_from_file(&bytes).to_vec())))
+    /// Loads the client's Ed25519 signing seed on the privileged/ZFS half from an explicit
+    /// `--restore-token`, `--key-file`, systemd `$CREDENTIALS_DIRECTORY/key`, or `cfg.key_file`.
+    pub fn read_seed(
+        &self,
+        creds_dir: Option<&Path>,
+        key_file_override: Option<&Path>,
+        restore_token: Option<&str>,
+    ) -> anyhow::Result<Ed25519Seed> {
+        if let Some(tok) = restore_token {
+            let text = if tok == "-" {
+                let mut s = Zeroizing::new(String::new());
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                Zeroizing::new(tok.to_string())
+            };
+            let parsed = RestoreToken::parse(&text).map_err(anyhow::Error::msg)?;
+            return Ok(parsed.derive_seed());
         }
+        let path = if let Some(p) = key_file_override {
+            p.to_path_buf()
+        } else if let Some(d) = creds_dir
+            && d.join("key").exists()
+        {
+            d.join("key")
+        } else if let Some(p) = &self.key_file {
+            p.clone()
+        } else {
+            bail!("no client key provided (set keyFile, --key-file, or --restore-token)");
+        };
+        let text =
+            Zeroizing::new(std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?);
+        Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)
     }
 }
 
-/// Matches a snapshot name against a pattern where `*` stands for any run of characters.
 pub fn glob(pattern: &str, name: &str) -> bool {
     let (p, n) = (pattern.as_bytes(), name.as_bytes());
     let (mut pi, mut ni) = (0, 0);
@@ -139,15 +152,39 @@ mod tests {
 
     #[test]
     fn config_rules() {
-        let c: ClientConfig = serde_json::from_str(
-            r#"{"server":"b:7420","name":"nas2","passwordFile":"/p","sources":{"home":{"dataset":"rpool/home"}}}"#,
-        )
+        let spk = Ed25519Seed::generate().public_key().encode();
+        let c: ClientConfig = serde_json::from_value(serde_json::json!({
+            "server": "b:7420",
+            "serverPublicKey": spk,
+            "name": "nas2",
+            "keyFile": "/run/secrets/nas2.key",
+            "sources": {"home": {"dataset": "rpool/home"}}
+        }))
         .unwrap();
         c.validate().unwrap();
+        assert_eq!(c.compression, Compression::Fast);
         assert!(c.sources["home"].create_snapshots);
-        let bad: ClientConfig =
-            serde_json::from_str(r#"{"server":"b:7420","name":"nas2","sources":{"home":{"dataset":"rpool/home"}}}"#)
-                .unwrap();
-        assert!(bad.validate().is_err());
+
+        let c_alias: ClientConfig = serde_json::from_value(serde_json::json!({
+            "server": "b:7420",
+            "serverPubkey": spk,
+            "name": "nas2",
+            "compression": "wan",
+            "sources": {}
+        }))
+        .unwrap();
+        c_alias.validate().unwrap();
+        assert_eq!(c_alias.compression, Compression::Wan);
+
+        assert!(
+            serde_json::from_value::<ClientConfig>(serde_json::json!({
+                "server": "b:7420",
+                "serverPublicKey": spk,
+                "name": "nas2",
+                "insecure": true
+            }))
+            .is_err(),
+            "insecure mode must be rejected"
+        );
     }
 }

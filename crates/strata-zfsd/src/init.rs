@@ -1,11 +1,15 @@
-//! strata-init: builds the dataset tree under `<pool>/strata` and delegates zfsd's
-//! operations. Runs as root on every activation; every step is idempotent.
+//! strata-init: builds the dataset tree under `<pool>/strata`, creates the server Ed25519
+//! keypair on first run, and delegates zfsd's permissions. Runs as root on activation;
+//! every step is idempotent.
 
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::Context;
+use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed};
 use strata_zfs::Zfs;
+use zeroize::Zeroizing;
 
 use crate::config::ServerConfig;
 
@@ -19,7 +23,15 @@ fn ensure(zfs: &dyn Zfs, ds: &str, create_props: &[(&str, &str)]) -> anyhow::Res
     Ok(())
 }
 
-pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Result<()> {
+fn lookup_user(name: &str) -> Option<(u32, u32)> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        (f.len() > 3 && f[0] == name).then(|| Some((f[2].parse().ok()?, f[3].parse().ok()?)))?
+    })
+}
+
+pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Result<Ed25519PublicKey> {
     if !zfs.exists(&cfg.pool)? {
         anyhow::bail!("pool {} is not imported", cfg.pool);
     }
@@ -44,7 +56,7 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
     if zfs.get_prop(&server_ds, "mounted")?.as_deref() == Some("no") {
         zfs.mount(&server_ds)?;
     }
-    write_server_id(&cfg.server_id_path())?;
+    let pubkey = ensure_server_key(&cfg.server_key_path(), &cfg.server_pub_path(), zfsd_user)?;
 
     for (name, c) in &cfg.clients {
         let cds = format!("{root}/{name}");
@@ -54,23 +66,56 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
     }
 
     zfs.allow(zfsd_user, ZFSD_PERMISSIONS, &root).context("delegating to the zfsd user")?;
-    Ok(())
+    Ok(pubkey)
 }
 
-/// Creates the server id on first run only: every client's derived key is salted with
-/// it, so replacing it would invalidate every key.
-pub fn write_server_id(path: &Path) -> anyhow::Result<()> {
-    if path.exists() {
-        return Ok(());
+/// Generates the server's static Ed25519 keypair on first run (`0600` owned by `zfsd_user`)
+/// and writes the matching public key to `pub_path`. Never overwrites an existing key.
+pub fn ensure_server_key(key_path: &Path, pub_path: &Path, zfsd_user: &str) -> anyhow::Result<Ed25519PublicKey> {
+    let seed = if key_path.exists() {
+        let text = Zeroizing::new(
+            std::fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?,
+        );
+        Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)?
+    } else {
+        let seed = Ed25519Seed::generate();
+        let tmp = key_path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        let encoded = seed.encode();
+        writeln!(f, "{}", *encoded)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        if rustix::process::geteuid().is_root()
+            && let Some((uid, gid)) = lookup_user(zfsd_user)
+        {
+            let u = Some(rustix::process::Uid::from_raw(uid));
+            let g = Some(rustix::process::Gid::from_raw(gid));
+            let _ = rustix::fs::chown(&tmp, u, g);
+            if let Some(dir) = key_path.parent() {
+                let _ = rustix::fs::chown(dir, u, g);
+            }
+        }
+        std::fs::rename(&tmp, key_path)?;
+        log::info!("created server keypair at {}; public key: {}", key_path.display(), seed.public_key());
+        seed
+    };
+
+    let pubkey = seed.public_key();
+    let pub_text = format!("{pubkey}\n");
+    if std::fs::read_to_string(pub_path).ok().as_deref() != Some(pub_text.as_str()) {
+        let tmp = pub_path.with_extension("tmp");
+        std::fs::write(&tmp, &pub_text)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::rename(&tmp, pub_path)?;
     }
-    let id = strata_proto::hs::random16();
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    writeln!(f, "{}", strata_proto::kdf::encode_server_id(&id))?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    log::info!("created server id at {}", path.display());
-    Ok(())
+    Ok(pubkey)
 }
 
 #[cfg(test)]
@@ -79,20 +124,24 @@ mod tests {
     use strata_zfs::Fake;
 
     #[test]
-    fn idempotent_tree() {
+    fn idempotent_tree_and_keypair() {
         let t = tempfile::tempdir().unwrap();
         let z = Fake::open(t.path().join("zfs")).unwrap();
         z.create_pool("tank").unwrap();
+        let cli_pk = Ed25519Seed::generate().public_key().encode();
         let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
-            "pool": "tank", "listenPort": 7420, "serverDir": t.path().join("server"),
-            "clients": {"nas": {"keyFile": "k", "quota": "1T"}}
+            "pool": "tank",
+            "serverDir": t.path().join("server"),
+            "clients": {"nas": {"publicKeys": [cli_pk], "quota": "1T"}}
         }))
         .unwrap();
         std::fs::create_dir(t.path().join("server")).unwrap();
-        init(&cfg, &z, "strata-zfs").unwrap();
-        let id = std::fs::read_to_string(cfg.server_id_path()).unwrap();
-        init(&cfg, &z, "strata-zfs").unwrap();
-        assert_eq!(std::fs::read_to_string(cfg.server_id_path()).unwrap(), id);
+        let pk1 = init(&cfg, &z, "strata-zfs").unwrap();
+        let pk2 = init(&cfg, &z, "strata-zfs").unwrap();
+        assert_eq!(pk1, pk2);
+        let mode = std::fs::metadata(cfg.server_key_path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(cfg.server_pub_path()).unwrap().trim(), pk1.encode());
         assert!(z.exists("tank/strata/nas/ds").unwrap());
         assert_eq!(z.get_prop("tank/strata/nas/ds", "volmode").unwrap().as_deref(), Some("none"));
         assert_eq!(z.get_prop("tank/strata/nas", "quota").unwrap().as_deref(), Some("1T"));

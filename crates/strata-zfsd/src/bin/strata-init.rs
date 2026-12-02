@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(about = "Creates the Strata dataset tree and delegates zfsd's permissions (run as root)")]
+#[command(about = "Creates the Strata dataset tree, server Ed25519 keypair, and zfsd delegations (run as root)")]
 struct Args {
     #[arg(long, default_value = "/etc/strata/server.json")]
     config: PathBuf,
@@ -15,5 +15,6 @@ fn main() -> anyhow::Result<()> {
     strata_zfsd::init_logging();
     let args = Args::parse();
     let cfg = strata_zfsd::config::ServerConfig::load(&args.config)?;
-    strata_zfsd::init::init(&cfg, &strata_zfs::Real::default(), &args.zfsd_user)
+    let _ = strata_zfsd::init::init(&cfg, &strata_zfs::Real::default(), &args.zfsd_user)?;
+    Ok(())
 }

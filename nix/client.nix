@@ -15,7 +15,6 @@ let
   cfg = config.services.strata.client;
   zfsPkg = config.boot.zfs.package;
   netSocket = "/run/strata/client-net.sock";
-  secret = if cfg.passwordFile != null then cfg.passwordFile else cfg.keyFile;
   # zfs-allow(8) requires `mount` alongside `snapshot` and `destroy`; the strata user still
   # can't mount anything, because Linux doesn't let non-root users mount.
   delegation = "snapshot,send,bookmark,hold,release,destroy,mount";
@@ -25,10 +24,10 @@ let
       lib.filterAttrs (_: v: v != null) {
         inherit (cfg)
           server
+          serverPublicKey
           name
-          passwordFile
           keyFile
-          insecure
+          compression
           ;
         inherit netSocket;
         sources = lib.mapAttrs (
@@ -106,22 +105,28 @@ in
       type = types.str;
       example = "backup.lan:7420";
     };
+    serverPublicKey = mkOption {
+      type = types.str;
+      example = "ed25519:...";
+      description = "Pinned server Ed25519 public key (from /var/lib/strata/server/server.pub).";
+    };
     name = mkOption {
       type = types.str;
       example = "nas2";
     };
-    passwordFile = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-    };
     keyFile = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      description = "File with the derived key (`strata-server derive-key`), instead of a password.";
+      type = types.str;
+      example = "/run/secrets/strata-nas2.key";
+      description = "Path to this client's Ed25519 private key (loaded only by the ZFS half, never the network half).";
     };
-    insecure = mkOption {
-      type = types.bool;
-      default = false;
+    compression = mkOption {
+      type = types.enum [
+        "off"
+        "fast"
+        "wan"
+      ];
+      default = "fast";
+      description = "Wire compression profile: off, fast (zstd-1, LAN/10 GbE), or wan (zstd-3).";
     };
     sources = mkOption {
       type = types.attrsOf (types.submodule sourceModule);
@@ -138,13 +143,7 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = cfg.insecure || ((cfg.passwordFile == null) != (cfg.keyFile == null));
-        message = "services.strata.client needs exactly one of passwordFile and keyFile (or insecure = true).";
-      }
-    ]
-    ++ lib.mapAttrsToList (n: s: {
+    assertions = lib.mapAttrsToList (n: s: {
       assertion = s.createSnapshots || s.snapshotPattern != null;
       message = "services.strata.client.sources.${n}: createSnapshots = false needs a snapshotPattern.";
     }) cfg.sources;
@@ -187,12 +186,11 @@ in
     };
 
     systemd.services."strata-client-net@" = {
-      description = "Strata client network half (one backup)";
+      description = "Strata client network half (one backup, zero keys)";
       restartTriggers = [ clientJson ];
       serviceConfig = hardening // {
         ExecStart = "${cfg.package}/bin/strata --config /etc/strata/client.json net";
         DynamicUser = true;
-        LoadCredential = lib.optional (secret != null) "secret:${secret}";
         PrivateDevices = true;
         RestrictAddressFamilies = [
           "AF_INET"
@@ -219,6 +217,7 @@ in
         ExecStart = "${cfg.package}/bin/strata --config /etc/strata/client.json backup %i";
         User = "strata";
         Group = "strata";
+        LoadCredential = [ "key:${cfg.keyFile}" ];
         Nice = cfg.nice;
         IOSchedulingClass = "best-effort";
         IOSchedulingPriority = cfg.ioSchedulingPriority;

@@ -4,6 +4,12 @@
 self:
 { lib, ... }:
 let
+  # Test-only Ed25519 keypairs for the NixOS KVM VM test.
+  serverPriv = "ed25519-priv:38722772d13334c0161c211d1716b07f8629c1c24d10b5e02b2668a75fb54b63";
+  serverPub = "ed25519:eaf45236c9cda0a5f189980351a8a5d4055dd36e02e88f9084f5a33724fe157a";
+  clientPriv = "ed25519-priv:0a5a13da17f6a431a26f334606ad9da8f8feed62eac9d28dde2dace0865c2a13";
+  clientPub = "ed25519:f6962a47ca48fa841d1bdcda057c7d2fb26e18c08e4a9662ea4bd2c60e85e5d";
+
   zfsNode =
     { pkgs, ... }:
     {
@@ -32,7 +38,8 @@ in
           enable = true;
           pool = "tank";
           openFirewall = true;
-          clients.client.keyFile = "/var/lib/strata-test/client.key";
+          serverKeyFile = "/var/lib/strata-test/server.key";
+          clients.client.publicKeys = [ clientPub ];
         };
       };
     client =
@@ -44,11 +51,16 @@ in
         ];
         networking.hostId = "5e1f0012";
         boot.zfs.extraPools = [ "rpool" ];
+        environment.etc."strata-client.key" = {
+          text = "${clientPriv}\n";
+          mode = "0400";
+        };
         services.strata.client = {
           enable = true;
           server = "server:7420";
+          serverPublicKey = serverPub;
           name = "client";
-          keyFile = "/var/lib/strata-test/client.key";
+          keyFile = "/etc/strata-client.key";
           sources.big.dataset = "rpool/big";
         };
       };
@@ -67,10 +79,14 @@ in
     start_all()
     server.wait_for_unit("multi-user.target")
     client.wait_for_unit("multi-user.target")
-    server.succeed("zpool create tank /dev/vdb", "systemctl restart strata-init")
-    server.succeed("echo hunter2 | strata-server derive-key client > /tmp/k", "install -D -m 0400 /tmp/k /var/lib/strata-test/client.key")
-    key = server.succeed("cat /var/lib/strata-test/client.key").strip()
-    client.succeed(f"install -d /var/lib/strata-test && echo {key} > /var/lib/strata-test/client.key && chmod 0400 /var/lib/strata-test/client.key")
+    server.succeed(
+        "zpool create tank /dev/vdb",
+        "install -d -m 0755 /var/lib/strata-test",
+        "printf '%s\n' '${serverPriv}' > /var/lib/strata-test/server.key",
+        "chown strata-zfs:strata-zfs /var/lib/strata-test/server.key",
+        "chmod 0600 /var/lib/strata-test/server.key",
+        "systemctl restart strata-init",
+    )
 
     client.succeed(
         "zpool create rpool /dev/vdb",

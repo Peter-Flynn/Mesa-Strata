@@ -1,6 +1,7 @@
 {
   lib,
   rustPlatform,
+  cmake,
   pkg-config,
   zfs,
   zstd,
@@ -22,7 +23,11 @@ rustPlatform.buildRustPackage {
   };
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config ];
+  nativeBuildInputs = [
+    cmake
+    pkg-config
+  ];
+  dontUseCmakeConfigure = true;
   # libzfs_core and libnvpair for the `lzc` feature.
   buildInputs = [
     zfs

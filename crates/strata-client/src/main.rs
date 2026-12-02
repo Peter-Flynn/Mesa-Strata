@@ -5,7 +5,6 @@ use clap::{Parser, Subcommand};
 use strata_client::config::ClientConfig;
 use strata_client::net::{NetClient, Settings, serve};
 use strata_client::{backup, interval, restore, spawn};
-use strata_proto::hs::ClientAuth;
 use strata_proto::local::LocalSock;
 
 #[derive(Parser)]
@@ -13,6 +12,12 @@ use strata_proto::local::LocalSock;
 struct Args {
     #[arg(long, default_value = "/etc/strata/client.json")]
     config: PathBuf,
+    /// Override the client's Ed25519 private key file (e.g. an offline recovery key).
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// Authenticate with an ephemeral Crockford Base32 restore token ("-" reads from stdin).
+    #[arg(long)]
+    restore_token: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -26,7 +31,7 @@ enum Cmd {
         #[arg(long)]
         spawn_net: bool,
     },
-    /// The socket-activated network half (one connection per process).
+    /// The socket-activated network half (one connection per process, holds zero keys).
     Net,
     #[command(hide = true)]
     NetChild,
@@ -51,9 +56,13 @@ enum Cmd {
     },
 }
 
-fn spawn_child(cfg: &ClientConfig, config_path: &std::path::Path) -> anyhow::Result<(NetClient, std::process::Child)> {
+fn spawn_child(
+    cfg: &ClientConfig,
+    config_path: &std::path::Path,
+    seed: &strata_proto::crypto::Ed25519Seed,
+) -> anyhow::Result<(NetClient, std::process::Child)> {
     let path = config_path.to_string_lossy().into_owned();
-    spawn::spawn_net_child(&std::env::current_exe()?, &["--config", &path, "net-child"], cfg)
+    spawn::spawn_net_child(&std::env::current_exe()?, &["--config", &path, "net-child"], cfg, seed)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -65,24 +74,31 @@ fn main() -> anyhow::Result<()> {
         Cmd::Net => {
             let cfg = ClientConfig::load(&args.config)?;
             let fd = fds.into_iter().next().context("no connection passed by systemd (Accept=yes)")?;
-            let creds = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-            let auth =
-                ClientAuth { client: cfg.name.clone(), mode: cfg.mode(), secret: cfg.read_secret(creds.as_deref())? };
-            let settings = Settings { server: cfg.server.clone(), auth };
+            let settings = Settings {
+                server: cfg.server.clone(),
+                server_pubkey: cfg.server_pubkey()?,
+                client: cfg.name.clone(),
+                compression: cfg.compression,
+            };
             serve(LocalSock::from_fd(fd), Some(settings))
         }
         Cmd::Backup { source, spawn_net } => {
             let cfg = ClientConfig::load(&args.config)?;
             let src = cfg.source(&source)?.clone();
+            let creds = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+            let seed = cfg.read_seed(creds.as_deref(), args.key_file.as_deref(), args.restore_token.as_deref())?;
             let zfs = strata_zfs::Real::default();
             let (net, child) = if spawn_net {
-                let (n, c) = spawn_child(&cfg, &args.config)?;
+                let (n, c) = spawn_child(&cfg, &args.config, &seed)?;
                 (n, Some(c))
             } else {
                 let sock = LocalSock::connect(&cfg.net_socket)
                     .with_context(|| format!("connecting to the network half at {}", cfg.net_socket.display()))?;
-                (NetClient::new(sock), None)
+                let net = NetClient::new(sock);
+                net.authenticate(cfg.server_pubkey()?, &seed)?;
+                (net, None)
             };
+            drop(seed);
             let interval = src.interval.as_deref().and_then(interval::interval_secs);
             let out = backup::backup(&zfs, &net, &source, &src, interval, 1.0);
             drop(net);
@@ -97,24 +113,38 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Sources => {
             let cfg = ClientConfig::load(&args.config)?;
-            let (net, _child) = spawn_child(&cfg, &args.config)?;
-            print!("{}", restore::sources_table(&net)?);
+            let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
+            let (net, mut child) = spawn_child(&cfg, &args.config, &seed)?;
+            drop(seed);
+            let res = restore::sources_table(&net);
+            drop(net);
+            let _ = child.wait();
+            print!("{}", res?);
             Ok(())
         }
         Cmd::Snapshots { source } => {
             let cfg = ClientConfig::load(&args.config)?;
-            let (net, _child) = spawn_child(&cfg, &args.config)?;
-            print!("{}", restore::snapshots_table(&restore::list_snapshots(&net, &source)?));
+            let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
+            let (net, mut child) = spawn_child(&cfg, &args.config, &seed)?;
+            drop(seed);
+            let res = restore::list_snapshots(&net, &source);
+            drop(net);
+            let _ = child.wait();
+            print!("{}", restore::snapshots_table(&res?));
             Ok(())
         }
         Cmd::Restore { source, snapshot, target, replace, yes, full } => {
             let cfg = ClientConfig::load(&args.config)?;
             let src = cfg.source(&source)?.clone();
-            let (net, _child) = spawn_child(&cfg, &args.config)?;
+            let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
+            let (net, mut child) = spawn_child(&cfg, &args.config, &seed)?;
+            drop(seed);
             let zfs = strata_zfs::Real::default();
             let opts = restore::RestoreOpts { source, snapshot, target, replace, yes, full };
-            let ds = restore::restore(&zfs, &net, &src, &opts)?;
-            println!("{ds}");
+            let res = restore::restore(&zfs, &net, &src, &opts);
+            drop(net);
+            let _ = child.wait();
+            println!("{}", res?);
             Ok(())
         }
     }

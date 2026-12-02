@@ -223,13 +223,43 @@ impl Zfs for Real {
         resume: Option<(u64, u64)>,
         out: OwnedFd,
     ) -> Result<Job> {
-        let snap = snap.to_string();
-        let from = from.map(str::to_string);
-        Ok(Job::Thread(std::thread::spawn(move || {
-            let r = lzc::send(&snap, from.as_deref(), flags, resume, &out);
-            drop(out);
-            r
-        })))
+        if resume.is_some() {
+            let snap = snap.to_string();
+            let from = from.map(str::to_string);
+            return Ok(Job::Thread(std::thread::spawn(move || {
+                let r = lzc::send(&snap, from.as_deref(), flags, resume, &out);
+                drop(out);
+                r
+            })));
+        }
+        // Spawn a killable child process rather than an in-process lzc_send_resume thread so
+        // aborted or stalled server restores terminate immediately and release their session slot.
+        let mut cmd = self.command();
+        cmd.arg("send");
+        if flags.large_block {
+            cmd.arg("-L");
+        }
+        if flags.embed {
+            cmd.arg("-e");
+        }
+        if flags.compress {
+            cmd.arg("-c");
+        }
+        if flags.raw {
+            cmd.arg("-w");
+        }
+        if let Some(base) = from {
+            cmd.arg("-i").arg(base);
+        }
+        cmd.arg(snap).stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let mut err = child.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            s
+        });
+        Ok(Job::Child { child, what: format!("zfs send {snap}"), stderr: Some(stderr) })
     }
 
     fn receive(&self, target: &str, opts: &RecvOpts) -> Result<Receiving> {

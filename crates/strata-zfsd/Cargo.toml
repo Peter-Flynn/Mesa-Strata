@@ -14,7 +14,6 @@ fault-injection = ["strata-proto/fault-injection"]
 anyhow.workspace = true
 clap.workspace = true
 env_logger.workspace = true
-hex.workspace = true
 log.workspace = true
 rustix.workspace = true
 serde.workspace = true
@@ -22,6 +21,7 @@ serde_json.workspace = true
 strata-proto.workspace = true
 strata-zfs.workspace = true
 strata-zstream.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

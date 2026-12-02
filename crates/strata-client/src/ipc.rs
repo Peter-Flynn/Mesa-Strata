@@ -1,21 +1,25 @@
-//! Messages between the client's ZFS half (or the root CLI) and its network half, as
-//! fixed-size local messages. `Stream` carries the read end of the send pipe and `Restore`
-//! the write end of the `zfs receive` pipe.
+//! Fixed-size local IPC between the client's privileged ZFS half and unprivileged network half.
+//!
+//! The network half never receives the client's Ed25519 private key or restore token. During
+//! `Authenticate`, the network half returns `SignChallenge { tls_ekm, nonce }`, and the
+//! privileged ZFS half signs over its own pinned `server_pk` and replies with `AuthSignature`.
 
-use strata_proto::hs::{ClientAuth, ClientSecret};
-use strata_proto::local::{Dec, Enc, LOCAL_MSG, Malformed};
-use strata_proto::msg::{AuthMode, ErrorCode, ResumePoint, SnapshotInfo, SourceKind};
+use strata_proto::crypto::TlsEkm;
+use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed};
+use strata_proto::msg::{ErrorCode, ResumePoint, SnapshotInfo, SourceKind};
+use strata_proto::session::Compression;
 use strata_proto::zipc::{
     NAME_MAX, SNAP_MAX, TEXT_MAX, code_from, code_to, empty_snapshot, get_opt_snapshot, get_resume, get_snapshot,
     kind_from, kind_to, put_resume, put_snapshot,
 };
 
 pub const ADDR_MAX: usize = 255;
-pub const SECRET_MAX: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CReq {
-    Init { server: String, auth: ClientAuth },
+    Init { server: String, server_pubkey: [u8; 32], client: String, compression: Compression },
+    Authenticate,
+    AuthSignature { pubkey: [u8; 32], sig: [u8; 64] },
     ListSources,
     ListSnapshots { source: String },
     Backup { source: String, kind: SourceKind, raw: bool },
@@ -30,6 +34,7 @@ pub enum CReq {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CResp {
     Ok,
+    SignChallenge { tls_ekm: TlsEkm, nonce: [u8; 32] },
     Ready { server_gen: u64, head: Option<(String, u64)>, resume: Option<ResumePoint> },
     Busy { retry_after_ms: u32 },
     Source { name: String, kind: SourceKind, snapshots: u32, newest: Option<SnapshotInfo> },
@@ -40,75 +45,69 @@ pub enum CResp {
     Error { code: ErrorCode, message: String },
 }
 
+fn comp_to(c: Compression) -> u8 {
+    match c {
+        Compression::Off => 0,
+        Compression::Fast => 1,
+        Compression::Wan => 2,
+    }
+}
+
+fn comp_from(v: u8) -> Result<Compression, Malformed> {
+    match v {
+        0 => Ok(Compression::Off),
+        1 => Ok(Compression::Fast),
+        2 => Ok(Compression::Wan),
+        _ => Err(Malformed("bad compression profile")),
+    }
+}
+
 impl CReq {
-    pub fn encode(&self) -> Result<Box<[u8; LOCAL_MSG]>, Malformed> {
+    pub fn encode(&self) -> Result<LocalBuf, Malformed> {
         match self {
-            CReq::Init { server, auth } => {
-                let mut e = Enc::new(1);
-                e.str(server, ADDR_MAX).str(&auth.client, NAME_MAX).u8(matches!(auth.mode, AuthMode::None) as u8);
-                let (kind, bytes): (u8, &[u8]) = match &auth.secret {
-                    None => (0, &[]),
-                    Some(ClientSecret::Password(p)) => (1, p),
-                    Some(ClientSecret::Key(k)) => (2, k),
-                };
-                if bytes.len() > SECRET_MAX {
-                    return Err(Malformed("secret too long"));
-                }
-                e.u8(kind).u16(bytes.len() as u16).bytes(bytes).bytes(&[0; SECRET_MAX][bytes.len()..]);
-                e.finish()
-            }
-            CReq::ListSources => Enc::new(2).finish(),
-            CReq::ListSnapshots { source } => Enc::new(3).str(source, NAME_MAX).finish(),
+            CReq::Init { server, server_pubkey, client, compression } => Enc::new(1)
+                .str(server, ADDR_MAX)
+                .bytes(server_pubkey)
+                .str(client, NAME_MAX)
+                .u8(comp_to(*compression))
+                .finish(),
+            CReq::Authenticate => Enc::new(2).finish(),
+            CReq::AuthSignature { pubkey, sig } => Enc::new(3).bytes(pubkey).bytes(sig).finish(),
+            CReq::ListSources => Enc::new(4).finish(),
+            CReq::ListSnapshots { source } => Enc::new(5).str(source, NAME_MAX).finish(),
             CReq::Backup { source, kind, raw } => {
-                Enc::new(4).str(source, NAME_MAX).u8(kind_to(*kind)).bool(*raw).finish()
+                Enc::new(6).str(source, NAME_MAX).u8(kind_to(*kind)).bool(*raw).finish()
             }
-            CReq::DiscardResume => Enc::new(5).finish(),
-            CReq::Stream => Enc::new(6).finish(),
+            CReq::DiscardResume => Enc::new(7).finish(),
+            CReq::Stream => Enc::new(8).finish(),
             CReq::StreamDone { ok, interval_secs } => {
-                Enc::new(7).bool(*ok).bool(interval_secs.is_some()).u64(interval_secs.unwrap_or(0)).finish()
+                Enc::new(9).bool(*ok).bool(interval_secs.is_some()).u64(interval_secs.unwrap_or(0)).finish()
             }
             CReq::Restore { source, snapshot, from } => {
-                Enc::new(8).str(source, NAME_MAX).str(snapshot, SNAP_MAX).opt_str(from.as_deref(), SNAP_MAX).finish()
+                Enc::new(10).str(source, NAME_MAX).str(snapshot, SNAP_MAX).opt_str(from.as_deref(), SNAP_MAX).finish()
             }
-            CReq::Abort => Enc::new(9).finish(),
-            CReq::Rebase { source, snapshot } => Enc::new(10).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
+            CReq::Abort => Enc::new(11).finish(),
+            CReq::Rebase { source, snapshot } => Enc::new(12).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
         }
     }
 
     pub fn decode(buf: &[u8; LOCAL_MSG]) -> Result<CReq, Malformed> {
         let mut d = Dec::new(buf);
         let r = match d.u16()? {
-            1 => {
-                let server = d.str(ADDR_MAX)?;
-                let client = d.str(NAME_MAX)?;
-                let mode = match d.u8()? {
-                    0 => AuthMode::Psk,
-                    1 => AuthMode::None,
-                    _ => return Err(Malformed("bad mode")),
-                };
-                let kind = d.u8()?;
-                let len = d.u16()? as usize;
-                if len > SECRET_MAX {
-                    return Err(Malformed("secret too long"));
-                }
-                let field = d.bytes(SECRET_MAX)?;
-                if field[len..].iter().any(|&b| b != 0) {
-                    return Err(Malformed("nonzero secret padding"));
-                }
-                let secret = match (kind, len) {
-                    (0, 0) => None,
-                    (1, _) => Some(ClientSecret::Password(field[..len].to_vec())),
-                    (2, 32) => Some(ClientSecret::Key(field[..32].try_into().unwrap())),
-                    _ => return Err(Malformed("bad secret")),
-                };
-                CReq::Init { server, auth: ClientAuth { client, mode, secret } }
-            }
-            2 => CReq::ListSources,
-            3 => CReq::ListSnapshots { source: d.str(NAME_MAX)? },
-            4 => CReq::Backup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)?, raw: d.bool()? },
-            5 => CReq::DiscardResume,
-            6 => CReq::Stream,
-            7 => {
+            1 => CReq::Init {
+                server: d.str(ADDR_MAX)?,
+                server_pubkey: d.array()?,
+                client: d.str(NAME_MAX)?,
+                compression: comp_from(d.u8()?)?,
+            },
+            2 => CReq::Authenticate,
+            3 => CReq::AuthSignature { pubkey: d.array()?, sig: d.array()? },
+            4 => CReq::ListSources,
+            5 => CReq::ListSnapshots { source: d.str(NAME_MAX)? },
+            6 => CReq::Backup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)?, raw: d.bool()? },
+            7 => CReq::DiscardResume,
+            8 => CReq::Stream,
+            9 => {
                 let ok = d.bool()?;
                 let has = d.bool()?;
                 let v = d.u64()?;
@@ -117,9 +116,9 @@ impl CReq {
                 }
                 CReq::StreamDone { ok, interval_secs: has.then_some(v) }
             }
-            8 => CReq::Restore { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)?, from: d.opt_str(SNAP_MAX)? },
-            9 => CReq::Abort,
-            10 => CReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
+            10 => CReq::Restore { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)?, from: d.opt_str(SNAP_MAX)? },
+            11 => CReq::Abort,
+            12 => CReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
             _ => return Err(Malformed("unknown request tag")),
         };
         d.finish()?;
@@ -140,33 +139,34 @@ impl CResp {
         CResp::Error { code, message: m }
     }
 
-    pub fn encode(&self) -> Result<Box<[u8; LOCAL_MSG]>, Malformed> {
+    pub fn encode(&self) -> Result<LocalBuf, Malformed> {
         match self {
             CResp::Ok => Enc::new(1).finish(),
+            CResp::SignChallenge { tls_ekm, nonce } => Enc::new(2).bytes(&tls_ekm.0).bytes(nonce).finish(),
             CResp::Ready { server_gen, head, resume } => {
-                let mut e = Enc::new(2);
+                let mut e = Enc::new(3);
                 e.u64(*server_gen)
                     .opt_str(head.as_ref().map(|h| h.0.as_str()), SNAP_MAX)
                     .u64(head.as_ref().map_or(0, |h| h.1));
                 put_resume(&mut e, resume.as_ref());
                 e.finish()
             }
-            CResp::Busy { retry_after_ms } => Enc::new(3).u32(*retry_after_ms).finish(),
+            CResp::Busy { retry_after_ms } => Enc::new(4).u32(*retry_after_ms).finish(),
             CResp::Source { name, kind, snapshots, newest } => {
-                let mut e = Enc::new(4);
+                let mut e = Enc::new(5);
                 e.str(name, NAME_MAX).u8(kind_to(*kind)).u32(*snapshots).bool(newest.is_some());
                 put_snapshot(&mut e, newest.as_ref().unwrap_or(&empty_snapshot()));
                 e.finish()
             }
             CResp::Snapshot(s) => {
-                let mut e = Enc::new(5);
+                let mut e = Enc::new(6);
                 put_snapshot(&mut e, s);
                 e.finish()
             }
-            CResp::ListEnd => Enc::new(6).finish(),
-            CResp::Committed { snapshot } => Enc::new(7).str(snapshot, SNAP_MAX).finish(),
-            CResp::Restored => Enc::new(8).finish(),
-            CResp::Error { code, message } => Enc::new(9).u8(code_to(*code)).str(message, TEXT_MAX).finish(),
+            CResp::ListEnd => Enc::new(7).finish(),
+            CResp::Committed { snapshot } => Enc::new(8).str(snapshot, SNAP_MAX).finish(),
+            CResp::Restored => Enc::new(9).finish(),
+            CResp::Error { code, message } => Enc::new(10).u8(code_to(*code)).str(message, TEXT_MAX).finish(),
         }
     }
 
@@ -174,7 +174,8 @@ impl CResp {
         let mut d = Dec::new(buf);
         let r = match d.u16()? {
             1 => CResp::Ok,
-            2 => {
+            2 => CResp::SignChallenge { tls_ekm: TlsEkm(d.array()?), nonce: d.array()? },
+            3 => {
                 let server_gen = d.u64()?;
                 let name = d.opt_str(SNAP_MAX)?;
                 let guid = d.u64()?;
@@ -183,19 +184,19 @@ impl CResp {
                 }
                 CResp::Ready { server_gen, head: name.map(|n| (n, guid)), resume: get_resume(&mut d)? }
             }
-            3 => CResp::Busy { retry_after_ms: d.u32()? },
-            4 => {
+            4 => CResp::Busy { retry_after_ms: d.u32()? },
+            5 => {
                 let name = d.str(NAME_MAX)?;
                 let kind = kind_from(d.u8()?)?;
                 let snapshots = d.u32()?;
                 let has = d.bool()?;
                 CResp::Source { name, kind, snapshots, newest: get_opt_snapshot(&mut d, has)? }
             }
-            5 => CResp::Snapshot(get_snapshot(&mut d)?),
-            6 => CResp::ListEnd,
-            7 => CResp::Committed { snapshot: d.str(SNAP_MAX)? },
-            8 => CResp::Restored,
-            9 => CResp::Error { code: code_from(d.u8()?)?, message: d.str(TEXT_MAX)? },
+            6 => CResp::Snapshot(get_snapshot(&mut d)?),
+            7 => CResp::ListEnd,
+            8 => CResp::Committed { snapshot: d.str(SNAP_MAX)? },
+            9 => CResp::Restored,
+            10 => CResp::Error { code: code_from(d.u8()?)?, message: d.str(TEXT_MAX)? },
             _ => return Err(Malformed("unknown response tag")),
         };
         d.finish()?;
@@ -207,16 +208,17 @@ impl CResp {
 mod tests {
     use super::*;
 
-    fn init(mode: AuthMode, secret: Option<ClientSecret>) -> CReq {
-        CReq::Init { server: "b:7420".into(), auth: ClientAuth { client: "nas".into(), mode, secret } }
-    }
-
     #[test]
     fn roundtrip() {
         let reqs = vec![
-            init(AuthMode::Psk, Some(ClientSecret::Password(b"pw".to_vec()))),
-            init(AuthMode::Psk, Some(ClientSecret::Key([5; 32]))),
-            init(AuthMode::None, None),
+            CReq::Init {
+                server: "b:7420".into(),
+                server_pubkey: [9; 32],
+                client: "nas".into(),
+                compression: Compression::Wan,
+            },
+            CReq::Authenticate,
+            CReq::AuthSignature { pubkey: [1; 32], sig: [2; 64] },
             CReq::Backup { source: "home".into(), kind: SourceKind::Zvol, raw: false },
             CReq::StreamDone { ok: true, interval_secs: Some(60) },
             CReq::Restore { source: "h".into(), snapshot: "s".into(), from: None },
@@ -225,10 +227,11 @@ mod tests {
             assert_eq!(CReq::decode(&r.encode().unwrap()).unwrap(), r);
         }
         let resps = vec![
+            CResp::SignChallenge { tls_ekm: TlsEkm([3; 32]), nonce: [4; 32] },
             CResp::Ready { server_gen: 1, head: Some(("x".into(), 2)), resume: None },
             CResp::Busy { retry_after_ms: 5 },
             CResp::Committed { snapshot: "s".into() },
-            CResp::error(ErrorCode::NotFound, "nope"),
+            CResp::error(ErrorCode::Forbidden, "nope"),
         ];
         for r in resps {
             assert_eq!(CResp::decode(&r.encode().unwrap()).unwrap(), r);

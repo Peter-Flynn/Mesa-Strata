@@ -1,32 +1,33 @@
-//! zfsd's connection handler. One thread per netd connection; each connection moves through
+//! zfsd's connection handler. Bounded IPC worker pool over `zfsd.sock`, plus an isolated
+//! admin listener (`admin.sock`) for ephemeral restore token management.
 //!
+//! Each `zfsd.sock` connection moves through:
 //! ```text
-//! Start --Connect(tcp fd)--> Connected --Hello--> Authenticated            (auth none)
-//!                                         \--> Hello(psk) --CpaceA--> Cpace --Confirm--> Authenticated
+//! Start -> GetServerKey -> SignTlsServerVerify (prefix-locked, once)
+//!       -> Challenge (5s TTL, single-use) -> VerifyClient -> Authenticated(client, Role)
 //! ```
 //!
-//! and only an authenticated connection may list, back up or restore, always within its
-//! own client's `<pool>/strata/<client>/ds` tree. A connection holds at most one backup or
-//! restore session at a time; dropping the connection aborts it.
+//! `Role::RestoreOnly` permits only `ListSources`, `ListSnapshots`, `BeginRestore`,
+//! `RestoreStatus`, and `Abort`; all mutating operations require `Role::ReadWrite`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use strata_proto::cpace::{self, Keys};
+use strata_proto::crypto::{
+    Ed25519PublicKey, Ed25519Seed, Role, TlsEkm, client_auth_message, is_valid_tls13_server_verify,
+};
 use strata_proto::fault;
-use strata_proto::hs::{AD_CLIENT, AD_SERVER, PSK_LABEL, RejectReason, channel_id, random16, session_id};
-use strata_proto::kdf::{DerivedKey, ServerId};
 use strata_proto::local::{LocalListener, LocalSock};
-use strata_proto::msg::{AuthMode, ErrorCode, ResumePoint, SUPPORTED_VERSIONS, SourceKind};
+use strata_proto::msg::{ErrorCode, RejectReason, ResumePoint, SUPPORTED_VERSIONS, SourceKind};
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
 use strata_proto::zipc::{ZReq, ZResp};
 use strata_zfs::{Job, RecvOpts, SendFlags, ZValidate, ZValidateOpts, ZValidateStatus, Zfs, ZfsError};
 
-use crate::auth::{Backoff, Key, peer_of};
-use crate::config::ServerConfig;
+use crate::auth::{AuthStore, MAX_RESTORE_TOKEN_TTL_SECS};
+use crate::config::{ClientKeys, ServerConfig};
 use crate::ops::{
     SourceSet, finalize_head, finalize_rebase, full, is_ancestor, kind_matches, kind_of, member_source, prune,
     set_rebase, sibling, snapshot_info,
@@ -34,14 +35,49 @@ use crate::ops::{
 
 const BUSY_RETRY_MS: u32 = 30_000;
 const GRACEFUL_WAIT: Duration = Duration::from_secs(5);
+pub const MAX_IPC_CONNS: usize = 64;
+
+struct IpcSemaphore {
+    active: Mutex<usize>,
+    max: usize,
+}
+
+struct IpcPermit {
+    sem: Arc<IpcSemaphore>,
+}
+
+impl IpcSemaphore {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self { active: Mutex::new(0), max: max.max(1) })
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<IpcPermit> {
+        let mut active = self.active.lock().unwrap();
+        if *active >= self.max {
+            return None;
+        }
+        *active += 1;
+        Some(IpcPermit { sem: self.clone() })
+    }
+}
+
+impl Drop for IpcPermit {
+    fn drop(&mut self) {
+        let mut active = self.sem.active.lock().unwrap();
+        *active -= 1;
+    }
+}
 
 pub struct Server {
     pub cfg: ServerConfig,
     pub zfs: Arc<dyn Zfs>,
-    pub keys: BTreeMap<String, DerivedKey>,
-    pub server_id: ServerId,
+    server_seed: Ed25519Seed,
+    server_pubkey: Ed25519PublicKey,
+    client_keys: BTreeMap<String, ClientKeys>,
     slots: Mutex<HashSet<(String, String)>>,
-    backoff: Mutex<Backoff>,
+    auth: Mutex<AuthStore>,
+    next_conn_id: AtomicU64,
+    ipc_sem: Arc<IpcSemaphore>,
 }
 
 struct Slot {
@@ -59,17 +95,35 @@ impl Server {
     pub fn new(
         cfg: ServerConfig,
         zfs: Arc<dyn Zfs>,
-        keys: BTreeMap<String, DerivedKey>,
-        server_id: ServerId,
+        server_seed: Ed25519Seed,
+        client_keys: BTreeMap<String, ClientKeys>,
     ) -> Arc<Server> {
+        Self::new_with_ipc_cap(cfg, zfs, server_seed, client_keys, MAX_IPC_CONNS)
+    }
+
+    pub fn new_with_ipc_cap(
+        cfg: ServerConfig,
+        zfs: Arc<dyn Zfs>,
+        server_seed: Ed25519Seed,
+        client_keys: BTreeMap<String, ClientKeys>,
+        max_ipc_conns: usize,
+    ) -> Arc<Server> {
+        let server_pubkey = server_seed.public_key();
         Arc::new(Server {
             cfg,
             zfs,
-            keys,
-            server_id,
+            server_seed,
+            server_pubkey,
+            client_keys,
             slots: Mutex::new(HashSet::new()),
-            backoff: Mutex::new(Backoff::default()),
+            auth: Mutex::new(AuthStore::new(Instant::now())),
+            next_conn_id: AtomicU64::new(1),
+            ipc_sem: IpcSemaphore::new(max_ipc_conns),
         })
+    }
+
+    pub fn server_pubkey(&self) -> Ed25519PublicKey {
+        self.server_pubkey
     }
 
     fn acquire(self: &Arc<Server>, client: &str, source: &str) -> Option<Slot> {
@@ -84,10 +138,32 @@ impl Server {
 }
 
 pub fn serve(srv: Arc<Server>, listener: LocalListener) -> anyhow::Result<()> {
+    serve_with_admin(srv, listener, None)
+}
+
+pub fn serve_with_admin(
+    srv: Arc<Server>,
+    listener: LocalListener,
+    admin_listener: Option<LocalListener>,
+) -> anyhow::Result<()> {
+    if let Some(admin) = admin_listener {
+        let srv_admin = srv.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = serve_admin(srv_admin, admin) {
+                log::error!("admin listener stopped: {e}");
+            }
+        });
+    }
     loop {
         let sock = listener.accept()?;
+        let Some(permit) = srv.ipc_sem.try_acquire() else {
+            log::warn!("zfsd IPC connection cap ({}) reached; dropping connection", srv.ipc_sem.max);
+            drop(sock);
+            continue;
+        };
         let srv = srv.clone();
         std::thread::spawn(move || {
+            let _permit = permit;
             let mut c = Conn::new(srv, sock);
             if let Err(e) = c.run() {
                 log::warn!("connection ended: {e}");
@@ -97,10 +173,75 @@ pub fn serve(srv: Arc<Server>, listener: LocalListener) -> anyhow::Result<()> {
     }
 }
 
-struct PendingHello {
-    client: String,
-    nonce_c: [u8; 16],
-    nonce_s: [u8; 16],
+fn serve_admin(srv: Arc<Server>, listener: LocalListener) -> anyhow::Result<()> {
+    let my_uid = rustix::process::geteuid().as_raw();
+    loop {
+        let sock = listener.accept()?;
+        let peer_uid = match sock.peer_uid() {
+            Ok(uid) => uid,
+            Err(e) => {
+                log::warn!("admin socket SO_PEERCRED failed: {e}");
+                continue;
+            }
+        };
+        if peer_uid != 0 && peer_uid != my_uid {
+            log::warn!("admin socket rejected unauthorized uid {peer_uid}");
+            continue;
+        }
+        if let Err(e) = handle_admin_conn(&srv, &sock) {
+            log::warn!("admin connection error: {e}");
+        }
+    }
+}
+
+fn handle_admin_conn(srv: &Server, sock: &LocalSock) -> anyhow::Result<()> {
+    while let Some(rcv) = sock.recv()? {
+        if !rcv.fds.is_empty() {
+            let msg = ZResp::error(ErrorCode::BadRequest, "unexpected descriptor").encode()?;
+            let _ = sock.send(&msg, &[]);
+            return Ok(());
+        }
+        let req = ZReq::decode(&rcv.msg)?;
+        let resp = match req {
+            ZReq::RegisterRestoreToken { client, pubkey, ttl_secs } => {
+                if !valid_name(&client) || !srv.cfg.clients.contains_key(&client) {
+                    ZResp::error(ErrorCode::NotFound, format!("unknown client {client:?}"))
+                } else if ttl_secs == 0 || ttl_secs > MAX_RESTORE_TOKEN_TTL_SECS {
+                    ZResp::error(
+                        ErrorCode::BadRequest,
+                        format!("ttl must be between 1 and {MAX_RESTORE_TOKEN_TTL_SECS} seconds"),
+                    )
+                } else {
+                    let mut auth = srv.auth.lock().unwrap();
+                    match auth.register_restore_token(
+                        &client,
+                        Ed25519PublicKey(pubkey),
+                        Duration::from_secs(ttl_secs),
+                        Instant::now(),
+                    ) {
+                        Ok(()) => {
+                            log::info!("registered ephemeral restore token for {client} (ttl {ttl_secs}s)");
+                            ZResp::Ok
+                        }
+                        Err(msg) => ZResp::error(ErrorCode::Conflict, msg),
+                    }
+                }
+            }
+            ZReq::RevokeRestoreTokens { client } => {
+                if !valid_name(&client) || !srv.cfg.clients.contains_key(&client) {
+                    ZResp::error(ErrorCode::NotFound, format!("unknown client {client:?}"))
+                } else {
+                    srv.auth.lock().unwrap().revoke_restore_tokens(&client);
+                    log::info!("revoked ephemeral restore tokens for {client}");
+                    ZResp::Ok
+                }
+            }
+            _ => ZResp::error(ErrorCode::Forbidden, "operation not permitted on admin socket"),
+        };
+        let msg = resp.encode()?;
+        sock.send(&msg, &[])?;
+    }
+    Ok(())
 }
 
 struct ActiveRecv {
@@ -116,9 +257,7 @@ struct Backup {
     source: String,
     raw: bool,
     generation: u64,
-    /// GUID the next stream must be based on: the head's, or the rebase base's.
     base_guid: u64,
-    /// Dataset holding the base snapshot, when a pending rebase receives a clone of it.
     rebase_base: Option<String>,
     head_ds: Option<String>,
     resume: Option<(String, ResumePoint)>,
@@ -133,10 +272,11 @@ struct Restore {
 struct Conn {
     srv: Arc<Server>,
     sock: LocalSock,
-    peer: Option<IpAddr>,
-    hello: Option<PendingHello>,
-    cpace: Option<(Keys, [u8; 32])>,
-    client: Option<String>,
+    conn_id: u64,
+    tls_signed: bool,
+    challenged: bool,
+    auth_attempted: bool,
+    authed: Option<(String, Role)>,
     backup: Option<Backup>,
     restore: Option<Restore>,
 }
@@ -153,7 +293,18 @@ fn err(code: ErrorCode, msg: impl Into<String>) -> Result<Reply, String> {
 
 impl Conn {
     fn new(srv: Arc<Server>, sock: LocalSock) -> Conn {
-        Conn { srv, sock, peer: None, hello: None, cpace: None, client: None, backup: None, restore: None }
+        let conn_id = srv.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        Conn {
+            srv,
+            sock,
+            conn_id,
+            tls_signed: false,
+            challenged: false,
+            auth_attempted: false,
+            authed: None,
+            backup: None,
+            restore: None,
+        }
     }
 
     fn run(&mut self) -> anyhow::Result<()> {
@@ -227,54 +378,66 @@ impl Conn {
         }
     }
 
-    fn cleanup(&mut self) {
-        let _ = self.abort_backup();
-        if let Some(r) = self.restore.take() {
+    fn abort_restore(&mut self) {
+        if let Some(mut r) = self.restore.take() {
+            r.job.kill();
             let _ = r.job.wait();
         }
     }
 
-    fn authed(&self) -> Result<&str, String> {
-        self.client.as_deref().ok_or_else(|| "not authenticated".to_string())
+    fn cleanup(&mut self) {
+        self.srv.auth.lock().unwrap().drop_challenge(self.conn_id);
+        let _ = self.abort_backup();
+        self.abort_restore();
     }
 
-    fn reject(&self, reason: RejectReason, retry_after_ms: u32) -> Result<Reply, String> {
-        one(ZResp::Reject { reason, retry_after_ms })
+    fn authed(&self) -> Result<(&str, Role), String> {
+        self.authed.as_ref().map(|(c, r)| (c.as_str(), *r)).ok_or_else(|| "not authenticated".to_string())
     }
 
-    fn handle(&mut self, req: ZReq, mut fds: Vec<OwnedFd>) -> Result<Reply, String> {
-        let expects_fd = matches!(req, ZReq::Connect);
-        if !expects_fd && !fds.is_empty() {
+    fn require_read_write(&self) -> Result<Result<String, Reply>, String> {
+        let (client, role) = self.authed()?;
+        if role != Role::ReadWrite {
+            return Ok(Err(vec![(
+                ZResp::error(ErrorCode::Forbidden, "restore-only credentials cannot modify backups"),
+                None,
+            )]));
+        }
+        Ok(Ok(client.to_string()))
+    }
+
+    fn handle(&mut self, req: ZReq, fds: Vec<OwnedFd>) -> Result<Reply, String> {
+        if !fds.is_empty() {
             return Err("unexpected descriptor".into());
         }
-        if self.peer.is_none() && !expects_fd {
-            return Err("Connect must come first".into());
-        }
         match req {
-            ZReq::Connect => {
-                if self.peer.is_some() || fds.len() != 1 {
-                    return Err("Connect needs exactly one socket, once".into());
-                }
-                let fd = fds.pop().unwrap();
-                self.peer = Some(peer_of(&fd, self.srv.cfg.listen_port)?);
-                one(ZResp::Ok)
+            ZReq::RegisterRestoreToken { .. } | ZReq::RevokeRestoreTokens { .. } => {
+                Err("admin requests are not allowed on zfsd.sock".into())
             }
-            ZReq::Hello { version, client, auth, nonce } => self.hello(version, client, auth, nonce),
-            ZReq::CpaceA { ya } => self.cpace_a(ya),
-            ZReq::Confirm { ta } => self.confirm(ta),
+            ZReq::GetServerKey => one(ZResp::ServerKey { pubkey: self.srv.server_pubkey.0 }),
+            ZReq::SignTlsServerVerify { payload } => self.sign_tls_server_verify(&payload),
+            ZReq::Challenge => self.challenge(),
+            ZReq::VerifyClient { version, client, tls_ekm, pubkey, sig } => {
+                self.verify_client(version, client, tls_ekm, pubkey, sig)
+            }
             ZReq::ListSources => self.list_sources(),
             ZReq::ListSnapshots { source } => self.list_snapshots(&source),
             ZReq::BeginBackup { source, kind, raw } => self.begin_backup(source, kind, raw),
             ZReq::DiscardResume => self.discard_resume(),
             ZReq::StartReceive => self.start_receive(),
             ZReq::Commit { generation, interval_secs } => self.commit(generation, interval_secs),
-            ZReq::Abort => match self.abort_backup() {
-                Some(msg) => err(ErrorCode::Validation, msg),
-                None => one(ZResp::Ok),
-            },
+            ZReq::Abort => {
+                let _ = self.authed()?;
+                self.abort_restore();
+                match self.abort_backup() {
+                    Some(msg) => err(ErrorCode::Validation, msg),
+                    None => one(ZResp::Ok),
+                }
+            }
             ZReq::BeginRestore { source, snapshot, from } => self.begin_restore(&source, &snapshot, from.as_deref()),
             ZReq::Rebase { source, snapshot } => self.rebase(&source, &snapshot),
             ZReq::RestoreStatus => {
+                let _ = self.authed()?;
                 let r = self.restore.take().ok_or("no restore running")?;
                 match r.job.wait() {
                     Ok(()) => one(ZResp::Ok),
@@ -284,99 +447,94 @@ impl Conn {
         }
     }
 
-    fn hello(&mut self, version: u16, client: String, auth: AuthMode, nonce_c: [u8; 16]) -> Result<Reply, String> {
-        if self.client.is_some() || self.hello.is_some() {
-            return Err("Hello sent twice".into());
+    fn sign_tls_server_verify(&mut self, payload: &[u8]) -> Result<Reply, String> {
+        if self.authed.is_some() || self.tls_signed {
+            return Err("SignTlsServerVerify allowed only once before authentication".into());
         }
-        if !SUPPORTED_VERSIONS.contains(&version) {
-            return self.reject(RejectReason::UnsupportedVersion, 0);
+        if !is_valid_tls13_server_verify(payload) {
+            log::warn!("rejected non-TLS-1.3 SignTlsServerVerify payload (len {})", payload.len());
+            return Err("invalid TLS 1.3 server CertificateVerify payload".into());
         }
-        let peer = self.peer.unwrap();
-        let Some(ccfg) = self.srv.cfg.clients.get(&client).filter(|_| valid_name(&client)) else {
-            log::warn!("{peer}: unknown client {client:?}");
-            return self.reject(RejectReason::UnknownClient, 0);
+        if !self.srv.auth.lock().unwrap().take_op_budget(Instant::now()) {
+            return one(ZResp::Reject { reason: RejectReason::Overloaded });
+        }
+        self.tls_signed = true;
+        let sig = self.srv.server_seed.sign(payload);
+        one(ZResp::Signed { sig })
+    }
+
+    fn challenge(&mut self) -> Result<Reply, String> {
+        if self.authed.is_some() || self.challenged {
+            return Err("Challenge allowed only once before authentication".into());
+        }
+        self.challenged = true;
+        match self.srv.auth.lock().unwrap().issue_challenge(self.conn_id, Instant::now()) {
+            Ok(nonce) => one(ZResp::Challenge { nonce }),
+            Err(reason) => one(ZResp::Reject { reason }),
+        }
+    }
+
+    fn verify_client(
+        &mut self,
+        version: u16,
+        client: String,
+        tls_ekm: TlsEkm,
+        pubkey: [u8; 32],
+        sig: [u8; 64],
+    ) -> Result<Reply, String> {
+        if self.authed.is_some() || !self.challenged || self.auth_attempted {
+            return Err("VerifyClient must follow Challenge once before authentication".into());
+        }
+        self.auth_attempted = true;
+        let now = Instant::now();
+        let (nonce, budget_ok, role) = {
+            let mut auth = self.srv.auth.lock().unwrap();
+            let nonce = auth.take_challenge(self.conn_id, now);
+            let budget_ok = auth.take_op_budget(now);
+            let pk = Ed25519PublicKey(pubkey);
+            let role = if valid_name(&client) {
+                self.srv.client_keys.get(&client).and_then(|ck| {
+                    if ck.read_write.contains(&pk) {
+                        Some(Role::ReadWrite)
+                    } else if ck.recovery.contains(&pk) || auth.has_restore_token(&client, pk, now) {
+                        Some(Role::RestoreOnly)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            (nonce, budget_ok, role)
         };
-        {
-            let b = self.srv.backoff.lock().unwrap();
-            let now = Instant::now();
-            let wait = [Key::Client(client.clone()), Key::Addr(peer)].iter().filter_map(|k| b.wait(k, now)).max();
-            if let Some(w) = wait {
-                return self.reject(RejectReason::BackingOff, w.as_millis().min(u32::MAX as u128) as u32);
-            }
+        if !SUPPORTED_VERSIONS.contains(&version) {
+            return one(ZResp::Reject { reason: RejectReason::UnsupportedVersion });
         }
-        let insecure = ccfg.insecure;
-        if insecure != (auth == AuthMode::None) {
-            log::warn!("{peer}: client {client} asked for {auth:?}, configured insecure={insecure}");
-            return self.reject(RejectReason::AuthModeMismatch, 0);
+        if !budget_ok {
+            return one(ZResp::Reject { reason: RejectReason::Overloaded });
         }
-        let nonce_s = random16();
-        let version = version.min(*SUPPORTED_VERSIONS.iter().max().unwrap());
-        if insecure {
-            if !crate::config::allowed(&ccfg.allow_from, peer) {
-                log::warn!("{peer}: insecure client {client} not allowed from this address");
-                return self.reject(RejectReason::AddressNotAllowed, 0);
-            }
-            log::info!("{peer}: client {client} connected without authentication (insecure)");
-            self.client = Some(client);
-            return one(ZResp::HelloOk { version, server_id: self.srv.server_id, nonce: nonce_s, insecure: true });
+        let Some(nonce) = nonce else {
+            log::warn!("client {client:?}: challenge expired or missing");
+            return one(ZResp::Reject { reason: RejectReason::AuthFailed });
+        };
+        let Some(role) = role else {
+            log::warn!("client {client:?} failed authentication: unrecognized client or key");
+            return one(ZResp::Reject { reason: RejectReason::AuthFailed });
+        };
+        let pk = Ed25519PublicKey(pubkey);
+        let msg = client_auth_message(&self.srv.server_pubkey, &tls_ekm, &nonce);
+        if pk.verify(&msg, &sig).is_err() {
+            log::warn!("client {client} failed authentication: invalid signature");
+            return one(ZResp::Reject { reason: RejectReason::AuthFailed });
         }
-        if !self.srv.keys.contains_key(&client) {
-            return self.reject(RejectReason::Internal, 0);
-        }
-        self.hello = Some(PendingHello { client, nonce_c, nonce_s });
-        one(ZResp::HelloOk { version, server_id: self.srv.server_id, nonce: nonce_s, insecure: false })
+        let chosen = version.min(*SUPPORTED_VERSIONS.iter().max().unwrap());
+        log::info!("client {client} authenticated ({role:?})");
+        self.authed = Some((client, role));
+        one(ZResp::Authenticated { version: chosen, role })
     }
 
-    fn cpace_a(&mut self, ya: [u8; 32]) -> Result<Reply, String> {
-        if self.cpace.is_some() {
-            return Err("CpaceA sent twice".into());
-        }
-        let h = self.hello.as_ref().ok_or("CpaceA before Hello")?;
-        let peer = self.peer.unwrap();
-        {
-            // Counted as a failure until Confirm succeeds, so a guesser that hangs up
-            // after seeing Tb still pays the backoff.
-            let mut b = self.srv.backoff.lock().unwrap();
-            let now = Instant::now();
-            b.fail(Key::Client(h.client.clone()), now);
-            b.fail(Key::Addr(peer), now);
-        }
-        let prs = self.srv.keys[&h.client];
-        let ci = channel_id(&h.client, &self.srv.server_id);
-        let sid = session_id(&h.nonce_c, &h.nonce_s);
-        match cpace::respond(&prs, &ci, &sid, &ya, AD_CLIENT, AD_SERVER) {
-            Ok((yb, keys)) => {
-                let tb = keys.tag(&yb, AD_SERVER);
-                self.cpace = Some((keys, ya));
-                one(ZResp::CpaceB { yb, tb })
-            }
-            Err(_) => self.reject(RejectReason::AuthFailed, 0),
-        }
-    }
-
-    fn confirm(&mut self, ta: [u8; 64]) -> Result<Reply, String> {
-        let (keys, ya) = self.cpace.take().ok_or("Confirm before CpaceA")?;
-        let h = self.hello.take().ok_or("Confirm before Hello")?;
-        let peer = self.peer.unwrap();
-        if keys.verify(&ya, AD_CLIENT, &ta).is_err() {
-            log::warn!("{peer}: client {} failed authentication", h.client);
-            return self.reject(RejectReason::AuthFailed, 0);
-        }
-        {
-            let mut b = self.srv.backoff.lock().unwrap();
-            b.succeed(&Key::Client(h.client.clone()));
-            b.succeed(&Key::Addr(peer));
-        }
-        log::info!("{peer}: client {} authenticated", h.client);
-        let psk = keys.derive(PSK_LABEL);
-        self.client = Some(h.client);
-        one(ZResp::Authenticated { psk })
-    }
-
-    /// The outer error is a protocol violation (unauthenticated, bad name); the inner one
-    /// is a ZFS failure the client gets as an `Internal` error.
     fn source_set(&self, source: &str) -> Result<Result<SourceSet, Reply>, String> {
-        let client = self.authed()?;
+        let (client, _) = self.authed()?;
         if !valid_name(source) {
             return Err(format!("invalid source name {source:?}"));
         }
@@ -385,9 +543,9 @@ impl Conn {
     }
 
     fn list_sources(&self) -> Result<Reply, String> {
-        let client = self.authed()?.to_string();
+        let (client, _) = self.authed()?;
         let zfs = &*self.srv.zfs;
-        let parent = self.srv.cfg.client_ds(&client);
+        let parent = self.srv.cfg.client_ds(client);
         let children = match zfs.exists(&parent) {
             Ok(true) => zfs.children(&parent).map_err(|e| e.to_string()),
             Ok(false) => Ok(Vec::new()),
@@ -433,7 +591,7 @@ impl Conn {
     }
 
     fn ready(&mut self) -> Result<Reply, String> {
-        let client = self.client.clone().unwrap();
+        let client = self.authed()?.0.to_string();
         let client_ds = self.srv.cfg.client_ds(&client);
         let b = self.backup.as_mut().unwrap();
         let zfs = &*self.srv.zfs;
@@ -468,6 +626,10 @@ impl Conn {
     }
 
     fn begin_backup(&mut self, source: String, kind: SourceKind, raw: bool) -> Result<Reply, String> {
+        let client = match self.require_read_write()? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
         let set = match self.source_set(&source)? {
             Ok(s) => s,
             Err(r) => return Ok(r),
@@ -475,7 +637,6 @@ impl Conn {
         if self.backup.is_some() || self.restore.is_some() {
             return Err("a session is already open".into());
         }
-        let client = self.client.clone().unwrap();
         if raw && !self.srv.cfg.allows_raw(&client, &source) {
             return err(ErrorCode::BadRequest, format!("raw streams are not allowed for source {source}"));
         }
@@ -514,6 +675,9 @@ impl Conn {
     }
 
     fn discard_resume(&mut self) -> Result<Reply, String> {
+        if let Err(r) = self.require_read_write()? {
+            return Ok(r);
+        }
         let b = self.backup.as_ref().ok_or("no backup session")?;
         if b.recv.is_some() {
             return Err("receive already started".into());
@@ -527,7 +691,10 @@ impl Conn {
     }
 
     fn start_receive(&mut self) -> Result<Reply, String> {
-        let client = self.client.clone().unwrap();
+        let client = match self.require_read_write()? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
         let client_ds = self.srv.cfg.client_ds(&client);
         let b = self.backup.as_mut().ok_or("no backup session")?;
         if b.recv.is_some() {
@@ -585,6 +752,10 @@ impl Conn {
     }
 
     fn commit(&mut self, generation: u64, interval: Option<u64>) -> Result<Reply, String> {
+        let client = match self.require_read_write()? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
         let mut b = self.backup.take().ok_or("no backup session")?;
         let mut r = b.recv.take().ok_or("nothing was received")?;
         match r.zval.wait() {
@@ -618,7 +789,6 @@ impl Conn {
         if generation != b.generation + 1 {
             log::warn!("{target}: client committed generation {generation}, server assigned {}", b.generation + 1);
         }
-        let client = self.client.clone().unwrap();
         let client_ds = self.srv.cfg.client_ds(&client);
         let zfs = &*self.srv.zfs;
         let gen_s = (b.generation + 1).to_string();
@@ -661,6 +831,10 @@ impl Conn {
     }
 
     fn rebase(&mut self, source: &str, snapshot: &str) -> Result<Reply, String> {
+        let client = match self.require_read_write()? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
         let set = match self.source_set(source)? {
             Ok(s) => s,
             Err(r) => return Ok(r),
@@ -668,7 +842,6 @@ impl Conn {
         if self.backup.is_some() || self.restore.is_some() {
             return Err("a session is already open".into());
         }
-        let client = self.client.clone().unwrap();
         let Some(_slot) = self.srv.acquire(&client, source) else {
             return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
         };
@@ -710,7 +883,7 @@ impl Conn {
                 None => return err(ErrorCode::NotFound, format!("no snapshot {f} of {source}")),
             },
         };
-        let client = self.client.clone().unwrap();
+        let client = self.authed()?.0.to_string();
         let Some(slot) = self.srv.acquire(&client, source) else {
             return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
         };
@@ -725,6 +898,115 @@ impl Conn {
             Err(e) => return err(ErrorCode::Internal, e.to_string()),
         };
         self.restore = Some(Restore { _slot: slot, job });
-        Ok(vec![(ZResp::RestoreReady { fromguid: from_snap.map_or(0, |(_, s)| s.guid), toguid: to.guid }, Some(r))])
+        Ok(vec![(ZResp::RestoreReady { raw }, Some(r))])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_proto::crypto::TLS13_SERVER_VERIFY_PREFIX;
+    use strata_zfs::Fake;
+
+    fn test_server(cap: usize) -> (tempfile::TempDir, Arc<Server>, Ed25519Seed, Ed25519Seed) {
+        let dir = tempfile::tempdir().unwrap();
+        let z = Arc::new(Fake::open(dir.path().join("zfs")).unwrap());
+        z.create_pool("tank").unwrap();
+        let rw_seed = Ed25519Seed::generate();
+        let ro_seed = Ed25519Seed::generate();
+        let srv_seed = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": dir.path().join("server"),
+            "clients": {
+                "nas": {
+                    "publicKeys": [rw_seed.public_key().encode()],
+                    "recoveryPublicKeys": [ro_seed.public_key().encode()]
+                }
+            }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+        let srv = Server::new_with_ipc_cap(cfg, z, srv_seed, ckeys, cap);
+        (dir, srv, rw_seed, ro_seed)
+    }
+
+    fn rpc(sock: &LocalSock, req: &ZReq) -> ZResp {
+        sock.send(&req.encode().unwrap(), &[]).unwrap();
+        ZResp::decode(&sock.recv().unwrap().unwrap().msg).unwrap()
+    }
+
+    #[test]
+    fn prefix_lock_and_restore_only_role_enforcement() {
+        let (_dir, srv, _rw_seed, ro_seed) = test_server(8);
+        let (a, b) = LocalSock::pair().unwrap();
+        let s2 = srv.clone();
+        let t = std::thread::spawn(move || {
+            let mut c = Conn::new(s2, b);
+            let _ = c.run();
+            c.cleanup();
+        });
+        // Non-TLS-1.3 payload must be rejected by SignTlsServerVerify.
+        let r = rpc(&a, &ZReq::SignTlsServerVerify { payload: b"not a tls verify payload".to_vec() });
+        assert!(matches!(r, ZResp::Error { code: ErrorCode::BadRequest, .. }), "{r:?}");
+        drop(a);
+        t.join().unwrap();
+
+        // Valid TLS 1.3 prefix succeeds once, then RestoreOnly key can list but not back up.
+        let (a, b) = LocalSock::pair().unwrap();
+        let s2 = srv.clone();
+        let t = std::thread::spawn(move || {
+            let mut c = Conn::new(s2, b);
+            let _ = c.run();
+            c.cleanup();
+        });
+        let ZResp::ServerKey { pubkey: spk } = rpc(&a, &ZReq::GetServerKey) else { panic!("ServerKey") };
+        let mut valid_verify = TLS13_SERVER_VERIFY_PREFIX.to_vec();
+        valid_verify.extend_from_slice(&[0x42; 32]);
+        assert!(matches!(rpc(&a, &ZReq::SignTlsServerVerify { payload: valid_verify }), ZResp::Signed { .. }));
+
+        let ZResp::Challenge { nonce } = rpc(&a, &ZReq::Challenge) else { panic!("Challenge") };
+        let ekm = TlsEkm([0x55; 32]);
+        let msg = client_auth_message(&Ed25519PublicKey(spk), &ekm, &nonce);
+        let sig = ro_seed.sign(&msg);
+        let resp = rpc(
+            &a,
+            &ZReq::VerifyClient { version: 1, client: "nas".into(), tls_ekm: ekm, pubkey: ro_seed.public_key().0, sig },
+        );
+        assert_eq!(resp, ZResp::Authenticated { version: 1, role: Role::RestoreOnly });
+        assert_eq!(rpc(&a, &ZReq::ListSources), ZResp::ListEnd);
+        let denied = rpc(&a, &ZReq::BeginBackup { source: "home".into(), kind: SourceKind::Dataset, raw: false });
+        assert!(matches!(denied, ZResp::Error { code: ErrorCode::Forbidden, .. }), "{denied:?}");
+        let denied_rb = rpc(&a, &ZReq::Rebase { source: "home".into(), snapshot: "s1".into() });
+        assert!(matches!(denied_rb, ZResp::Error { code: ErrorCode::Forbidden, .. }), "{denied_rb:?}");
+        drop(a);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn ipc_semaphore_caps_concurrent_connections() {
+        let (dir, srv, _, _) = test_server(2);
+        let path = dir.path().join("zfsd.sock");
+        let listener = LocalListener::bind(&path).unwrap();
+        let s2 = srv.clone();
+        std::thread::spawn(move || {
+            let _ = serve(s2, listener);
+        });
+        let c1 = LocalSock::connect(&path).unwrap();
+        let c2 = LocalSock::connect(&path).unwrap();
+        assert!(matches!(rpc(&c1, &ZReq::GetServerKey), ZResp::ServerKey { .. }));
+        assert!(matches!(rpc(&c2, &ZReq::GetServerKey), ZResp::ServerKey { .. }));
+
+        // 3rd concurrent connection exceeds cap=2 and is dropped immediately.
+        let c3 = LocalSock::connect(&path).unwrap();
+        let _ = c3.send(&ZReq::GetServerKey.encode().unwrap(), &[]);
+        let got = c3.recv();
+        assert!(matches!(got, Ok(None) | Err(_)), "3rd connection must be dropped");
+
+        // Dropping c1 frees a slot for a new connection.
+        drop(c1);
+        std::thread::sleep(Duration::from_millis(50));
+        let c4 = LocalSock::connect(&path).unwrap();
+        assert!(matches!(rpc(&c4, &ZReq::GetServerKey), ZResp::ServerKey { .. }));
     }
 }

@@ -1,10 +1,9 @@
-//! Local IPC between the privilege-split halves (netd ↔ zfsd, the client's ZFS half ↔
-//! network half): `SOCK_SEQPACKET` Unix sockets carrying fixed-size messages, with file
-//! descriptors passed alongside as `SCM_RIGHTS`.
+//! Local IPC between privilege-split halves: `SOCK_SEQPACKET` Unix sockets carrying fixed-size
+//! `LOCAL_MSG`-byte messages with `SCM_RIGHTS` file descriptor passing.
 //!
-//! Every message is exactly `LOCAL_MSG` bytes: `tag u16 LE` followed by fixed-width fields.
-//! Strings are `len u16 LE || max bytes`, zero-padded, and every unused byte must be zero,
-//! so a decoder accepts exactly one byte string per message value.
+//! Every message is `tag u16 LE` followed by fixed-width fields. Variable-length strings and
+//! byte slices are encoded as `len u16 LE || max bytes` with mandatory zero padding, so every
+//! valid message value has exactly one wire encoding. Message buffers are zeroized on drop.
 
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -13,25 +12,61 @@ use std::path::Path;
 
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
+    SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType, sockopt,
 };
+use zeroize::Zeroize;
 
 pub const LOCAL_MSG: usize = 2048;
 pub const MAX_FDS: usize = 2;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalBuf(Box<[u8; LOCAL_MSG]>);
+
+impl LocalBuf {
+    pub fn zeroed() -> Self {
+        Self(Box::new([0; LOCAL_MSG]))
+    }
+}
+
+impl std::ops::Deref for LocalBuf {
+    type Target = [u8; LOCAL_MSG];
+
+    fn deref(&self) -> &[u8; LOCAL_MSG] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LocalBuf {
+    fn deref_mut(&mut self) -> &mut [u8; LOCAL_MSG] {
+        &mut self.0
+    }
+}
+
+impl Zeroize for LocalBuf {
+    fn zeroize(&mut self) {
+        self.0.as_mut_slice().zeroize();
+    }
+}
+
+impl Drop for LocalBuf {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("malformed local message: {0}")]
 pub struct Malformed(pub &'static str);
 
 pub struct Enc {
-    buf: Box<[u8; LOCAL_MSG]>,
+    buf: LocalBuf,
     pos: usize,
     err: Option<&'static str>,
 }
 
 impl Enc {
     pub fn new(tag: u16) -> Enc {
-        let mut e = Enc { buf: Box::new([0; LOCAL_MSG]), pos: 0, err: None };
+        let mut e = Enc { buf: LocalBuf::zeroed(), pos: 0, err: None };
         e.u16(tag);
         e
     }
@@ -68,6 +103,22 @@ impl Enc {
         self.put(b)
     }
 
+    pub fn var_bytes(&mut self, b: &[u8], max: usize) -> &mut Self {
+        if b.len() > max {
+            self.err.get_or_insert("byte slice too long");
+            return self;
+        }
+        self.u16(b.len() as u16);
+        self.put(b);
+        let pad = max - b.len();
+        if self.pos + pad > LOCAL_MSG {
+            self.err.get_or_insert("message overflow");
+        } else {
+            self.pos += pad;
+        }
+        self
+    }
+
     pub fn str(&mut self, s: &str, max: usize) -> &mut Self {
         if s.len() > max || s.contains('\0') {
             self.err.get_or_insert("string too long or contains NUL");
@@ -89,11 +140,12 @@ impl Enc {
         self.str(s.unwrap_or(""), max)
     }
 
-    pub fn finish(&mut self) -> Result<Box<[u8; LOCAL_MSG]>, Malformed> {
+    pub fn finish(&mut self) -> Result<LocalBuf, Malformed> {
         if let Some(e) = self.err {
+            self.buf.zeroize();
             return Err(Malformed(e));
         }
-        Ok(std::mem::replace(&mut self.buf, Box::new([0; LOCAL_MSG])))
+        Ok(std::mem::replace(&mut self.buf, LocalBuf::zeroed()))
     }
 }
 
@@ -145,6 +197,18 @@ impl<'a> Dec<'a> {
         self.take(n)
     }
 
+    pub fn var_bytes(&mut self, max: usize) -> Result<Vec<u8>, Malformed> {
+        let len = self.u16()? as usize;
+        if len > max {
+            return Err(Malformed("byte length over field size"));
+        }
+        let field = self.take(max)?;
+        if field[len..].iter().any(|&b| b != 0) {
+            return Err(Malformed("nonzero byte padding"));
+        }
+        Ok(field[..len].to_vec())
+    }
+
     pub fn str(&mut self, max: usize) -> Result<String, Malformed> {
         let len = self.u16()? as usize;
         if len > max {
@@ -184,7 +248,7 @@ pub struct LocalSock {
 }
 
 pub struct Received {
-    pub msg: Box<[u8; LOCAL_MSG]>,
+    pub msg: LocalBuf,
     pub fds: Vec<OwnedFd>,
 }
 
@@ -204,6 +268,11 @@ impl LocalSock {
         Ok((LocalSock { fd: a }, LocalSock { fd: b }))
     }
 
+    pub fn peer_uid(&self) -> io::Result<u32> {
+        let cred = sockopt::socket_peercred(&self.fd)?;
+        Ok(cred.uid.as_raw())
+    }
+
     pub fn send(&self, msg: &[u8; LOCAL_MSG], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         assert!(fds.len() <= MAX_FDS);
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
@@ -218,9 +287,8 @@ impl LocalSock {
         Ok(())
     }
 
-    /// Receives one message; `Ok(None)` when the peer has closed the socket.
     pub fn recv(&self) -> io::Result<Option<Received>> {
-        let mut msg = Box::new([0u8; LOCAL_MSG]);
+        let mut msg = LocalBuf::zeroed();
         let mut extra = [0u8; 1];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -290,22 +358,31 @@ mod tests {
 
     #[test]
     fn codec_roundtrip_and_strictness() {
-        let msg = Enc::new(7).u64(42).str("tank/strata", 64).opt_str(None, 16).bool(true).finish().unwrap();
+        let msg = Enc::new(7)
+            .u64(42)
+            .str("tank/strata", 64)
+            .opt_str(None, 16)
+            .var_bytes(b"abc", 8)
+            .bool(true)
+            .finish()
+            .unwrap();
         let mut d = Dec::new(&msg);
         assert_eq!(d.u16().unwrap(), 7);
         assert_eq!(d.u64().unwrap(), 42);
         assert_eq!(d.str(64).unwrap(), "tank/strata");
         assert_eq!(d.opt_str(16).unwrap(), None);
+        assert_eq!(d.var_bytes(8).unwrap(), b"abc");
         assert!(d.bool().unwrap());
         d.finish().unwrap();
 
-        let mut bad = msg.clone();
+        let mut bad = *msg;
         bad[LOCAL_MSG - 1] = 1;
         let mut d = Dec::new(&bad);
         d.u16().unwrap();
         d.u64().unwrap();
         d.str(64).unwrap();
         d.opt_str(16).unwrap();
+        d.var_bytes(8).unwrap();
         d.bool().unwrap();
         assert!(d.finish().is_err());
 

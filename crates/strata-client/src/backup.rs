@@ -88,7 +88,7 @@ fn begin(net: &NetClient, source: &str, kind: SourceKind, raw: bool, retry_scale
         if let Some(ready) = expect_ready(r)? {
             return Ok(ready);
         }
-        let jitter = strata_proto::hs::random16()[0] as f64 / 255.0 * 0.5;
+        let jitter = strata_proto::crypto::random32()[0] as f64 / 255.0 * 0.5;
         let wait = Duration::from_secs_f64(retry as f64 / 1000.0 * (1.0 + jitter) * retry_scale);
         log::info!("server busy; retrying in {:.0?} (attempt {})", wait, attempt + 1);
         std::thread::sleep(wait);
