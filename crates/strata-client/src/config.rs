@@ -25,10 +25,19 @@ impl DurationSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceTarget<'a> {
+    Dataset(&'a str),
+    File(&'a Path),
+    Device(&'a Path),
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SourceConfig {
-    pub dataset: String,
+    pub dataset: Option<String>,
+    pub file: Option<PathBuf>,
+    pub device: Option<PathBuf>,
     pub interval: Option<String>,
     #[serde(default)]
     pub randomized_delay_sec: Option<DurationSpec>,
@@ -41,6 +50,21 @@ pub struct SourceConfig {
     pub raw: bool,
 }
 
+impl SourceConfig {
+    pub fn target(&self) -> anyhow::Result<SourceTarget<'_>> {
+        match (self.dataset.as_deref(), self.file.as_deref(), self.device.as_deref()) {
+            (Some(ds), None, None) => Ok(SourceTarget::Dataset(ds)),
+            (None, Some(f), None) => Ok(SourceTarget::File(f)),
+            (None, None, Some(d)) => Ok(SourceTarget::Device(d)),
+            _ => bail!("source must set exactly one of dataset, file, or device"),
+        }
+    }
+
+    pub fn is_block(&self) -> bool {
+        self.file.is_some() || self.device.is_some()
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -48,6 +72,9 @@ fn yes() -> bool {
 fn default_net_socket() -> PathBuf {
     PathBuf::from("/run/strata/client-net.sock")
 }
+
+pub const DEFAULT_OPEN_SOCKET: &str = "/run/strata/open.sock";
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/strata-client";
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -62,7 +89,19 @@ pub struct ClientConfig {
     #[serde(default = "default_net_socket")]
     pub net_socket: PathBuf,
     #[serde(default)]
+    pub open_helper_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    #[serde(default)]
     pub sources: BTreeMap<String, SourceConfig>,
+}
+
+fn validate_abs_path(name: &str, kind: &str, p: &Path) -> anyhow::Result<()> {
+    let raw = p.as_os_str().as_encoded_bytes();
+    if raw.is_empty() || raw.contains(&0) || !p.is_absolute() {
+        bail!("source {name}: {kind} path {:?} must be a non-empty absolute path", p);
+    }
+    Ok(())
 }
 
 impl ClientConfig {
@@ -81,15 +120,38 @@ impl ClientConfig {
         Ed25519PublicKey::parse(&self.server_public_key).map_err(|e| anyhow::anyhow!("bad serverPublicKey: {e}"))?;
         for (name, s) in &self.sources {
             check_name("source", name).map_err(anyhow::Error::msg)?;
-            if s.dataset.is_empty() || s.dataset.contains('@') || s.dataset.contains('#') {
-                bail!("source {name}: invalid dataset {:?}", s.dataset);
+            let count =
+                usize::from(s.dataset.is_some()) + usize::from(s.file.is_some()) + usize::from(s.device.is_some());
+            if count != 1 {
+                bail!("source {name}: must set exactly one of dataset, file, or device");
             }
-            if s.create_snapshots {
-                if s.snapshot_pattern.is_some() {
-                    bail!("source {name}: snapshotPattern cannot be set when createSnapshots = true");
+            if let Some(ds) = &s.dataset {
+                if ds.is_empty() || ds.contains('@') || ds.contains('#') {
+                    bail!("source {name}: invalid dataset {ds:?}");
                 }
-            } else if s.snapshot_pattern.as_deref().is_none_or(str::is_empty) {
-                bail!("source {name}: createSnapshots = false needs a non-empty snapshotPattern");
+                if s.create_snapshots {
+                    if s.snapshot_pattern.is_some() {
+                        bail!("source {name}: snapshotPattern cannot be set when createSnapshots = true");
+                    }
+                } else if s.snapshot_pattern.as_deref().is_none_or(str::is_empty) {
+                    bail!("source {name}: createSnapshots = false needs a non-empty snapshotPattern");
+                }
+            } else {
+                if let Some(f) = &s.file {
+                    validate_abs_path(name, "file", f)?;
+                }
+                if let Some(d) = &s.device {
+                    validate_abs_path(name, "device", d)?;
+                }
+                if s.raw {
+                    bail!("source {name}: raw = true is only valid for dataset sources");
+                }
+                if !s.create_snapshots {
+                    bail!("source {name}: createSnapshots = false is only valid for dataset sources");
+                }
+                if s.snapshot_pattern.is_some() {
+                    bail!("source {name}: snapshotPattern is only valid for dataset sources");
+                }
             }
             if let Some(d) = &s.randomized_delay_sec
                 && d.secs().is_none()
@@ -103,6 +165,22 @@ impl ClientConfig {
             }
         }
         Ok(())
+    }
+
+    pub fn resolved_state_dir(&self) -> PathBuf {
+        self.state_dir.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR))
+    }
+
+    pub fn open_client(&self) -> crate::open_helper::OpenClient {
+        if let Some(p) = &self.open_helper_socket {
+            return crate::open_helper::OpenClient::Socket(p.clone());
+        }
+        let default_sock = PathBuf::from(DEFAULT_OPEN_SOCKET);
+        if default_sock.exists() {
+            crate::open_helper::OpenClient::Socket(default_sock)
+        } else {
+            crate::open_helper::OpenClient::Direct
+        }
     }
 
     pub fn server_pubkey(&self) -> anyhow::Result<Ed25519PublicKey> {
@@ -246,5 +324,16 @@ mod tests {
             }))
             .is_ok()
         );
+        // File & device sources: exactly one of dataset/file/device, absolute path, no ZFS-only flags.
+        assert!(check_src(serde_json::json!({"file": "/vms/win11.img"})).is_ok());
+        assert!(check_src(serde_json::json!({"device": "/dev/disk/by-partlabel/ESP"})).is_ok());
+        assert!(check_src(serde_json::json!({})).is_err());
+        assert!(check_src(serde_json::json!({"dataset": "rpool/home", "file": "/vms/a.img"})).is_err());
+        assert!(check_src(serde_json::json!({"file": "/vms/a.img", "device": "/dev/sda1"})).is_err());
+        assert!(check_src(serde_json::json!({"file": "relative/a.img"})).is_err());
+        assert!(check_src(serde_json::json!({"file": "/vms/a.img", "raw": true})).is_err());
+        assert!(check_src(serde_json::json!({"file": "/vms/a.img", "createSnapshots": false})).is_err());
+        assert!(check_src(serde_json::json!({"device": "/dev/sda1", "snapshotPattern": "a*"})).is_err());
+        assert!(check_src(serde_json::json!({"device": "/dev/sda1", "raw": true})).is_err());
     }
 }

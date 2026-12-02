@@ -1,0 +1,1212 @@
+//! Socket-activated root opener helper (`strata-open`) and `OpenClient` abstraction.
+//!
+//! `strata-open` verifies `SO_PEERCRED` (`client_uid` or root), reads root-owned `client.json`
+//! as its strict allowlist (clients send only `source_name`, never paths), rejects USB/SD/
+//! MemoryStick physical disks via `sysfs`, captures configured `file` or `device` sources
+//! read-only (managing temporary ZFS/LVM/btrfs snapshots or bounded 5s `FIFREEZE` -> `memfd`
+//! copies), passes 1 RO fd over `SCM_RIGHTS`, and holds the connection open until the client
+//! closes it so `CaptureGuard::drop` unconditionally unmounts and destroys temporary snapshots.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use rustix::fs::{FileType, MemfdFlags, Mode, OFlags};
+use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, LocalListener, LocalSock, Malformed};
+use strata_proto::names::valid_name;
+use strata_proto::zipc::{NAME_MAX, TEXT_MAX};
+use tempfile::TempDir;
+
+use crate::config::{ClientConfig, SourceConfig, SourceTarget};
+use crate::sysfs;
+
+// Linux `<linux/fs.h>` ioctl numbers and `<linux/magic.h>` / OpenZFS superblock magics.
+const BLKGETSIZE64_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read::<u64>(0x12, 114);
+const FIFREEZE_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read_write::<i32>(b'X', 119);
+const FITHAW_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read_write::<i32>(b'X', 120);
+
+pub const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+pub const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
+pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+pub const NFS_SUPER_MAGIC: u64 = 0x6969;
+pub const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+pub const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+
+const MAX_FIFREEZE_SIZE: u64 = 512 * 1024 * 1024;
+const LARGE_LIVE_WARN_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+const FIFREEZE_WATCHDOG: Duration = Duration::from_secs(5);
+const FIFREEZE_FORBIDDEN_MOUNTS: &[&str] = &["/", "/var", "/run", "/etc", "/usr"];
+const MAX_OPEN_CONNS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStatMeta {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+const EMPTY_STAT: FileStatMeta =
+    FileStatMeta { dev: 0, ino: 0, size: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0 };
+
+impl FileStatMeta {
+    pub fn from_stat(st: &rustix::fs::Stat) -> Self {
+        Self {
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size.max(0) as u64,
+            mtime_sec: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime_sec: st.st_ctime,
+            ctime_nsec: st.st_ctime_nsec as i64,
+        }
+    }
+
+    pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> {
+        let st = rustix::fs::fstat(fd).map_err(io::Error::from)?;
+        Ok(Self::from_stat(&st))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenReq {
+    OpenSource { source_name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenResp {
+    Opened { size_bytes: u64, snapshot_consistent: bool, force_resync: bool, stat_meta: Option<FileStatMeta> },
+    Error { message: String },
+}
+
+fn sanitize_text(message: impl Into<String>) -> String {
+    let mut m: String = message.into().replace('\0', " ");
+    if m.len() > TEXT_MAX {
+        let mut cut = TEXT_MAX;
+        while !m.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        m.truncate(cut);
+    }
+    m
+}
+
+impl OpenReq {
+    pub fn encode(&self) -> Result<LocalBuf, Malformed> {
+        match self {
+            OpenReq::OpenSource { source_name } => Enc::new(1).str(source_name, NAME_MAX).finish(),
+        }
+    }
+
+    pub fn decode(buf: &[u8; LOCAL_MSG]) -> Result<Self, Malformed> {
+        let mut d = Dec::new(buf);
+        let r = match d.u16()? {
+            1 => OpenReq::OpenSource { source_name: d.str(NAME_MAX)? },
+            _ => return Err(Malformed("unknown open request tag")),
+        };
+        d.finish()?;
+        Ok(r)
+    }
+}
+
+impl OpenResp {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::Error { message: sanitize_text(message) }
+    }
+
+    pub fn encode(&self) -> Result<LocalBuf, Malformed> {
+        match self {
+            OpenResp::Opened { size_bytes, snapshot_consistent, force_resync, stat_meta } => {
+                let m = stat_meta.unwrap_or(EMPTY_STAT);
+                Enc::new(1)
+                    .u64(*size_bytes)
+                    .bool(*snapshot_consistent)
+                    .bool(*force_resync)
+                    .bool(stat_meta.is_some())
+                    .u64(m.dev)
+                    .u64(m.ino)
+                    .u64(m.size)
+                    .i64(m.mtime_sec)
+                    .i64(m.mtime_nsec)
+                    .i64(m.ctime_sec)
+                    .i64(m.ctime_nsec)
+                    .finish()
+            }
+            OpenResp::Error { message } => Enc::new(2).str(message, TEXT_MAX).finish(),
+        }
+    }
+
+    pub fn decode(buf: &[u8; LOCAL_MSG]) -> Result<Self, Malformed> {
+        let mut d = Dec::new(buf);
+        let r = match d.u16()? {
+            1 => {
+                let size_bytes = d.u64()?;
+                let snapshot_consistent = d.bool()?;
+                let force_resync = d.bool()?;
+                let has_meta = d.bool()?;
+                let m = FileStatMeta {
+                    dev: d.u64()?,
+                    ino: d.u64()?,
+                    size: d.u64()?,
+                    mtime_sec: d.i64()?,
+                    mtime_nsec: d.i64()?,
+                    ctime_sec: d.i64()?,
+                    ctime_nsec: d.i64()?,
+                };
+                if !has_meta && m != EMPTY_STAT {
+                    return Err(Malformed("absent stat_meta with content"));
+                }
+                OpenResp::Opened { size_bytes, snapshot_consistent, force_resync, stat_meta: has_meta.then_some(m) }
+            }
+            2 => OpenResp::Error { message: d.str(TEXT_MAX)? },
+            _ => return Err(Malformed("unknown open response tag")),
+        };
+        d.finish()?;
+        Ok(r)
+    }
+}
+
+pub fn lookup_user(name: &str) -> Option<(u32, u32)> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        (f.len() > 3 && f[0] == name).then(|| Some((f[2].parse().ok()?, f[3].parse().ok()?)))?
+    })
+}
+
+pub fn block_device_size(fd: BorrowedFd<'_>) -> io::Result<u64> {
+    // SAFETY: `BLKGETSIZE64` writes a single `u64` byte size into the out pointer; `Getter`
+    // passes a properly aligned `&mut MaybeUninit<u64>` and only reads it on kernel success.
+    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Getter::<BLKGETSIZE64_OPCODE, u64>::new()) }
+        .map_err(io::Error::from)
+}
+
+fn ioctl_fifreeze(fd: BorrowedFd<'_>) -> rustix::io::Result<()> {
+    // SAFETY: `FIFREEZE` takes an ignored/zero integer argument on a mounted filesystem directory fd.
+    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Setter::<FIFREEZE_OPCODE, i32>::new(0)) }
+}
+
+fn ioctl_fithaw(fd: BorrowedFd<'_>) -> rustix::io::Result<()> {
+    // SAFETY: `FITHAW` takes an ignored/zero integer argument on a frozen filesystem directory fd.
+    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Setter::<FITHAW_OPCODE, i32>::new(0)) }
+}
+
+fn is_unreliable_mtime_fs(f_type: u64) -> bool {
+    matches!(
+        f_type,
+        MSDOS_SUPER_MAGIC
+            | EXFAT_SUPER_MAGIC
+            | FUSE_SUPER_MAGIC
+            | NFS_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+            | CIFS_SUPER_MAGIC
+    )
+}
+
+fn random_hex(bytes: usize) -> String {
+    let rnd = strata_proto::crypto::random32();
+    let n = bytes.min(rnd.len());
+    let mut s = String::with_capacity(n * 2);
+    for b in &rnd[..n] {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn run_tool(program: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.env_clear().env("LC_ALL", "C").current_dir("/").stdin(Stdio::null()).args(args);
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let out = cmd.output().map_err(|e| format!("running {program} {}: {e}", args.join(" ")))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(format!("{program} {}: {err}", args.join(" ")))
+}
+
+fn unmount_with_retry(dir: &Path) {
+    let s = dir.to_string_lossy();
+    for delay_ms in [0u64, 50, 150, 300] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match run_tool("umount", &[s.as_ref()]) {
+            Ok(_) => return,
+            Err(e) if e.contains("not mounted") => return,
+            Err(e) => {
+                if delay_ms == 300 {
+                    log::warn!("umount {} failed ({e}); falling back to lazy umount", dir.display());
+                    let _ = run_tool("umount", &["-l", s.as_ref()]);
+                }
+            }
+        }
+    }
+}
+
+enum CaptureGuard {
+    None,
+    LvmSnap { snap_lv: String },
+    LvmMountedSnap { snap_lv: String, mount_dir: Option<TempDir> },
+    ZfsSnap { snap: String, mount_dir: Option<TempDir> },
+    BtrfsSnap { snap_path: PathBuf },
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        match self {
+            CaptureGuard::None => {}
+            CaptureGuard::LvmSnap { snap_lv } => {
+                if let Err(e) = run_tool("lvremove", &["-f", snap_lv]) {
+                    log::warn!("cleaning up LVM snapshot {snap_lv}: {e}");
+                }
+            }
+            CaptureGuard::LvmMountedSnap { snap_lv, mount_dir } => {
+                if let Some(dir) = mount_dir.take() {
+                    unmount_with_retry(dir.path());
+                }
+                if let Err(e) = run_tool("lvremove", &["-f", snap_lv]) {
+                    log::warn!("cleaning up LVM snapshot {snap_lv}: {e}");
+                }
+            }
+            CaptureGuard::ZfsSnap { snap, mount_dir } => {
+                if let Some(dir) = mount_dir.take() {
+                    unmount_with_retry(dir.path());
+                }
+                if let Err(e) = run_tool("zfs", &["destroy", snap]) {
+                    log::warn!("cleaning up ZFS snapshot {snap}: {e}");
+                }
+            }
+            CaptureGuard::BtrfsSnap { snap_path } => {
+                let s = snap_path.to_string_lossy();
+                if let Err(e) = run_tool("btrfs", &["subvolume", "delete", s.as_ref()]) {
+                    log::warn!("cleaning up btrfs snapshot {}: {e}", snap_path.display());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountEntry {
+    major: u32,
+    minor: u32,
+    root: String,
+    mount_point: PathBuf,
+    fs_type: String,
+    mount_source: String,
+}
+
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            let v = ((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        let Some((maj_s, min_s)) = fields[2].split_once(':') else {
+            continue;
+        };
+        let (Ok(major), Ok(minor)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+            continue;
+        };
+        let Some(sep) = fields.iter().skip(6).position(|&f| f == "-").map(|p| p + 6) else {
+            continue;
+        };
+        if sep + 2 >= fields.len() {
+            continue;
+        }
+        entries.push(MountEntry {
+            major,
+            minor,
+            root: unescape_mountinfo(fields[3]),
+            mount_point: PathBuf::from(unescape_mountinfo(fields[4])),
+            fs_type: unescape_mountinfo(fields[sep + 1]),
+            mount_source: unescape_mountinfo(fields[sep + 2]),
+        });
+    }
+    entries
+}
+
+fn read_mountinfo() -> Vec<MountEntry> {
+    std::fs::read_to_string("/proc/self/mountinfo").map(|t| parse_mountinfo(&t)).unwrap_or_default()
+}
+
+fn find_mount_for_device<'a>(
+    entries: &'a [MountEntry],
+    major: u32,
+    minor: u32,
+    canon_dev: &Path,
+) -> Option<&'a MountEntry> {
+    if let Some(m) = entries.iter().find(|e| e.major == major && e.minor == minor) {
+        return Some(m);
+    }
+    entries.iter().find(|e| {
+        e.mount_source.starts_with('/') && std::fs::canonicalize(&e.mount_source).ok().as_deref() == Some(canon_dev)
+    })
+}
+
+fn find_mount_for_file<'a>(
+    entries: &'a [MountEntry],
+    major: u32,
+    minor: u32,
+    canon_file: &Path,
+) -> Option<&'a MountEntry> {
+    entries
+        .iter()
+        .filter(|e| e.major == major && e.minor == minor && canon_file.starts_with(&e.mount_point))
+        .max_by_key(|e| e.mount_point.as_os_str().len())
+}
+
+fn rel_path_in_mount(entry: &MountEntry, canon_file: &Path) -> Option<PathBuf> {
+    let rel = canon_file.strip_prefix(&entry.mount_point).ok()?;
+    let root_sub = entry.root.trim_start_matches('/');
+    if root_sub.is_empty() { Some(rel.to_path_buf()) } else { Some(Path::new(root_sub).join(rel)) }
+}
+
+fn parse_dm_lvm_name(dm_name: &str) -> Option<(String, String)> {
+    // Device-mapper encodes LVM `<vg>-<lv>` by doubling literal hyphens (`-` -> `--`).
+    let bytes = dm_name.as_bytes();
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                cur.push('-');
+                i += 2;
+            } else {
+                parts.push(std::mem::take(&mut cur));
+                i += 1;
+            }
+        } else {
+            cur.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    parts.push(cur);
+    if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+        Some((parts.remove(0), parts.remove(0)))
+    } else {
+        None
+    }
+}
+
+fn valid_lvm_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+}
+
+fn is_lvm_device(major: u32, minor: u32) -> bool {
+    let p = format!("/sys/dev/block/{major}:{minor}/dm/uuid");
+    std::fs::read_to_string(p).is_ok_and(|u| u.starts_with("LVM-"))
+}
+
+fn resolve_lvm_vg_lv(dev_path: &Path, major: u32, minor: u32) -> anyhow::Result<(String, String)> {
+    let dev_str = dev_path.to_string_lossy();
+    if let Ok(out) = run_tool("lvs", &["--noheadings", "--separator", "/", "-o", "vg_name,lv_name", dev_str.as_ref()])
+        && let Some((vg, lv)) = out.trim().split_once('/')
+    {
+        let (vg, lv) = (vg.trim(), lv.trim());
+        if valid_lvm_token(vg) && valid_lvm_token(lv) {
+            return Ok((vg.to_string(), lv.to_string()));
+        }
+    }
+    let dm_name = std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/dm/name"))
+        .context("reading sysfs dm/name for LVM LV")?;
+    let (vg, lv) = parse_dm_lvm_name(dm_name.trim())
+        .with_context(|| format!("cannot parse LVM VG/LV from dm/name {:?}", dm_name.trim()))?;
+    if !valid_lvm_token(&vg) || !valid_lvm_token(&lv) {
+        bail!("invalid LVM VG/LV name {vg:?}/{lv:?}");
+    }
+    Ok((vg, lv))
+}
+
+struct ThawState {
+    mount_fd: OwnedFd,
+    thawed: AtomicBool,
+    aborted: AtomicBool,
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ThawState {
+    fn thaw(&self) {
+        if !self.thawed.swap(true, Ordering::AcqRel)
+            && let Err(e) = ioctl_fithaw(self.mount_fd.as_fd())
+        {
+            log::error!("FITHAW failed: {e}");
+        }
+    }
+}
+
+struct ThawGuard {
+    state: Arc<ThawState>,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ThawGuard {
+    fn freeze(mount_fd: OwnedFd, timeout: Duration) -> Result<Self, Errno> {
+        ioctl_fifreeze(mount_fd.as_fd())?;
+        let state = Arc::new(ThawState {
+            mount_fd,
+            thawed: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        let wstate = state.clone();
+        let watchdog = std::thread::spawn(move || {
+            let deadline = Instant::now() + timeout;
+            let mut done = wstate.done.lock().unwrap();
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (guard, res) = wstate.cv.wait_timeout(done, rem).unwrap();
+                done = guard;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            if !*done {
+                wstate.aborted.store(true, Ordering::Release);
+                log::warn!("FIFREEZE copy exceeded {timeout:?} watchdog; thawing immediately");
+                wstate.thaw();
+            }
+        });
+        Ok(Self { state, watchdog: Some(watchdog) })
+    }
+
+    fn aborted(&self) -> bool {
+        self.state.aborted.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ThawGuard {
+    fn drop(&mut self) {
+        self.state.thaw();
+        {
+            let mut done = self.state.done.lock().unwrap();
+            *done = true;
+            self.state.cv.notify_all();
+        }
+        if let Some(h) = self.watchdog.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn create_anon_buffer() -> io::Result<File> {
+    match rustix::fs::memfd_create("strata-dev-snap", MemfdFlags::CLOEXEC) {
+        Ok(fd) => Ok(File::from(fd)),
+        Err(_) => tempfile::tempfile(),
+    }
+}
+
+fn copy_frozen_device(dev_path: &Path, mount_point: &Path, size_bytes: u64) -> Result<Option<OwnedFd>, anyhow::Error> {
+    let mount_fd = rustix::fs::open(mount_point, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(io::Error::from)
+        .with_context(|| format!("opening mountpoint {}", mount_point.display()))?;
+
+    let guard = match ThawGuard::freeze(mount_fd, FIFREEZE_WATCHDOG) {
+        Ok(g) => g,
+        Err(Errno::OPNOTSUPP | Errno::INVAL | Errno::NOSYS) => return Ok(None),
+        Err(e) => bail!("FIFREEZE on {}: {e}", mount_point.display()),
+    };
+
+    let copy_res = (|| -> anyhow::Result<File> {
+        let mut dev = File::from(
+            rustix::fs::open(dev_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                .map_err(io::Error::from)
+                .with_context(|| format!("opening {}", dev_path.display()))?,
+        );
+        let mut out = create_anon_buffer().context("allocating anonymous snapshot buffer")?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut copied = 0u64;
+        while copied < size_bytes {
+            if guard.aborted() {
+                bail!("FIFREEZE copy exceeded {FIFREEZE_WATCHDOG:?} watchdog; thawed and aborted");
+            }
+            let want = ((size_bytes - copied) as usize).min(buf.len());
+            let n = dev.read(&mut buf[..want])?;
+            if n == 0 {
+                bail!("unexpected EOF reading {} at offset {copied}/{size_bytes}", dev_path.display());
+            }
+            out.write_all(&buf[..n])?;
+            copied += n as u64;
+        }
+        if guard.aborted() {
+            bail!("FIFREEZE copy exceeded {FIFREEZE_WATCHDOG:?} watchdog; thawed and aborted");
+        }
+        out.seek(SeekFrom::Start(0))?;
+        Ok(out)
+    })();
+
+    // Unconditionally thaw before returning or propagating any copy error.
+    drop(guard);
+    Ok(Some(OwnedFd::from(copy_res?)))
+}
+
+struct Captured {
+    fd: OwnedFd,
+    size_bytes: u64,
+    snapshot_consistent: bool,
+    force_resync: bool,
+    stat_meta: Option<FileStatMeta>,
+    guard: CaptureGuard,
+}
+
+fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
+    let st =
+        rustix::fs::stat(dev_path).map_err(io::Error::from).with_context(|| format!("stat {}", dev_path.display()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::BlockDevice {
+        bail!("{} is not a block device", dev_path.display());
+    }
+    let rdev = st.st_rdev;
+    sysfs::check_not_removable_bus(rdev)?;
+
+    let maj = rustix::fs::major(rdev);
+    let min = rustix::fs::minor(rdev);
+    let canon_dev = std::fs::canonicalize(dev_path).unwrap_or_else(|_| dev_path.to_path_buf());
+    let mounts = read_mountinfo();
+    let mounted = find_mount_for_device(&mounts, maj, min, &canon_dev);
+
+    // Tier 1: unmounted block device — direct read-only open.
+    let Some(mount) = mounted else {
+        let fd = rustix::fs::open(dev_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+            .map_err(io::Error::from)
+            .with_context(|| format!("opening {}", dev_path.display()))?;
+        let size_bytes = block_device_size(fd.as_fd())?;
+        return Ok(Captured {
+            fd,
+            size_bytes,
+            snapshot_consistent: true,
+            force_resync: true,
+            stat_meta: None,
+            guard: CaptureGuard::None,
+        });
+    };
+
+    // Tier 2: mounted LVM LV — temporary LVM snapshot.
+    if is_lvm_device(maj, min) {
+        let (vg, lv) = resolve_lvm_vg_lv(&canon_dev, maj, min)?;
+        let snap_name = format!("strata-snap-{}", random_hex(8));
+        let origin = format!("{vg}/{lv}");
+        let snap_lv = format!("{vg}/{snap_name}");
+        run_tool("lvcreate", &["-s", "-L", "1G", "-n", &snap_name, &origin])
+            .map_err(|e| anyhow::anyhow!("creating LVM snapshot of {origin}: {e}"))?;
+        let guard = CaptureGuard::LvmSnap { snap_lv: snap_lv.clone() };
+        let snap_dev = format!("/dev/{snap_lv}");
+        let fd = rustix::fs::open(&snap_dev, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+            .map_err(io::Error::from)
+            .with_context(|| format!("opening LVM snapshot {snap_dev}"))?;
+        let size_bytes = block_device_size(fd.as_fd())?;
+        return Ok(Captured { fd, size_bytes, snapshot_consistent: true, force_resync: true, stat_meta: None, guard });
+    }
+
+    let probe_fd = rustix::fs::open(dev_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(io::Error::from)
+        .with_context(|| format!("opening {}", dev_path.display()))?;
+    let size_bytes = block_device_size(probe_fd.as_fd())?;
+
+    // Tier 3: tiny non-root ext4/xfs partition — bounded FIFREEZE -> anon buffer -> FITHAW.
+    let mp_str = mount.mount_point.to_string_lossy();
+    let freeze_allowed = matches!(mount.fs_type.as_str(), "ext4" | "xfs")
+        && size_bytes <= MAX_FIFREEZE_SIZE
+        && !FIFREEZE_FORBIDDEN_MOUNTS.contains(&mp_str.as_ref());
+    if freeze_allowed {
+        drop(probe_fd);
+        if let Some(buf_fd) = copy_frozen_device(dev_path, &mount.mount_point, size_bytes)? {
+            return Ok(Captured {
+                fd: buf_fd,
+                size_bytes,
+                snapshot_consistent: true,
+                force_resync: true,
+                stat_meta: None,
+                guard: CaptureGuard::None,
+            });
+        }
+        // FIFREEZE returned EOPNOTSUPP/EINVAL; fall through to Tier 4.
+        let fd = rustix::fs::open(dev_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+            .map_err(io::Error::from)
+            .with_context(|| format!("opening {}", dev_path.display()))?;
+        return capture_live_device(fd, size_bytes, dev_path, mount);
+    }
+
+    // Tier 4: vfat ESP or large/system live partition — syncfs + crash-consistent live read.
+    capture_live_device(probe_fd, size_bytes, dev_path, mount)
+}
+
+fn capture_live_device(fd: OwnedFd, size_bytes: u64, dev_path: &Path, mount: &MountEntry) -> anyhow::Result<Captured> {
+    if let Ok(mount_fd) =
+        rustix::fs::open(&mount.mount_point, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        && let Err(e) = rustix::fs::syncfs(&mount_fd)
+    {
+        log::warn!("syncfs({}) failed: {e}", mount.mount_point.display());
+    }
+    if size_bytes > LARGE_LIVE_WARN_SIZE {
+        log::warn!(
+            "capturing large mounted {} device {} ({} bytes, mounted at {}) live without a snapshot: \
+             backup is crash-consistent only; use ZFS or LVM for snapshot-consistent backups",
+            mount.fs_type,
+            dev_path.display(),
+            size_bytes,
+            mount.mount_point.display()
+        );
+    } else {
+        log::warn!(
+            "capturing mounted {} device {} (mounted at {}) live after syncfs: backup is crash-consistent only",
+            mount.fs_type,
+            dev_path.display(),
+            mount.mount_point.display()
+        );
+    }
+    Ok(Captured {
+        fd,
+        size_bytes,
+        snapshot_consistent: false,
+        force_resync: true,
+        stat_meta: None,
+        guard: CaptureGuard::None,
+    })
+}
+
+fn open_regular_ro_nofollow(path: &Path) -> anyhow::Result<(OwnedFd, rustix::fs::Stat)> {
+    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+        .map_err(io::Error::from)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        bail!("{} is not a regular file", path.display());
+    }
+    Ok((fd, st))
+}
+
+fn capture_file(file_path: &Path) -> anyhow::Result<Captured> {
+    let canon = std::fs::canonicalize(file_path).with_context(|| format!("resolving {}", file_path.display()))?;
+    let (live_fd, live_st) = open_regular_ro_nofollow(&canon)?;
+    sysfs::check_not_removable_bus_for_file(live_st.st_dev)?;
+
+    let pre_meta = FileStatMeta::from_stat(&live_st);
+    let fs = rustix::fs::fstatfs(&live_fd).map_err(io::Error::from)?;
+    let f_type = fs.f_type as u64;
+    let unreliable_mtime = is_unreliable_mtime_fs(f_type) || pre_meta.mtime_nsec == 0;
+
+    let maj = rustix::fs::major(live_st.st_dev);
+    let min = rustix::fs::minor(live_st.st_dev);
+    let mounts = read_mountinfo();
+    let mount = find_mount_for_file(&mounts, maj, min, &canon);
+
+    // Tier A: ZFS-hosted file — temp ZFS snapshot mounted RO at private tempdir (never .zfs/snapshot).
+    if f_type == ZFS_SUPER_MAGIC
+        && let Some(m) = mount
+        && m.fs_type == "zfs"
+        && let Some(rel) = rel_path_in_mount(m, &canon)
+    {
+        match capture_file_zfs(&m.mount_source, &rel, pre_meta, unreliable_mtime) {
+            Ok(c) => return Ok(c),
+            Err(e) => {
+                log::warn!("ZFS snapshot capture of {} failed ({e:#}); falling back to live read", canon.display())
+            }
+        }
+    }
+
+    // Tier B: btrfs-hosted file — temp read-only subvolume snapshot.
+    if f_type == BTRFS_SUPER_MAGIC
+        && let Some(m) = mount
+        && let Ok(rel) = canon.strip_prefix(&m.mount_point)
+    {
+        match capture_file_btrfs(&m.mount_point, rel, pre_meta, unreliable_mtime) {
+            Ok(c) => return Ok(c),
+            Err(e) => {
+                log::warn!("btrfs snapshot capture of {} failed ({e:#}); falling back to live read", canon.display())
+            }
+        }
+    }
+
+    // Tier C: LVM-hosted file — temp LVM snapshot + RO mount.
+    if is_lvm_device(maj, min)
+        && let Some(m) = mount
+        && let Some(rel) = rel_path_in_mount(m, &canon)
+    {
+        let dev_path = Path::new(&m.mount_source);
+        match capture_file_lvm(dev_path, maj, min, &m.fs_type, &rel, pre_meta, unreliable_mtime) {
+            Ok(c) => return Ok(c),
+            Err(e) => {
+                log::warn!("LVM snapshot capture of {} failed ({e:#}); falling back to live read", canon.display())
+            }
+        }
+    }
+
+    // Tier D: live file fallback.
+    Ok(Captured {
+        fd: live_fd,
+        size_bytes: pre_meta.size,
+        snapshot_consistent: false,
+        force_resync: unreliable_mtime,
+        stat_meta: Some(pre_meta),
+        guard: CaptureGuard::None,
+    })
+}
+
+fn capture_file_zfs(
+    dataset: &str,
+    rel: &Path,
+    pre_meta: FileStatMeta,
+    unreliable_mtime: bool,
+) -> anyhow::Result<Captured> {
+    if dataset.is_empty() || dataset.starts_with('-') || dataset.contains('@') || dataset.contains('#') {
+        bail!("invalid ZFS dataset {dataset:?}");
+    }
+    let snap = format!("{dataset}@strata-file-{}", random_hex(8));
+    run_tool("zfs", &["snapshot", &snap]).map_err(|e| anyhow::anyhow!(e))?;
+    let mut guard = CaptureGuard::ZfsSnap { snap: snap.clone(), mount_dir: None };
+    let tmp = tempfile::Builder::new().prefix("strata-file-").tempdir().context("creating private mount dir")?;
+    let mp = tmp.path().to_string_lossy().into_owned();
+    run_tool("mount", &["-t", "zfs", &snap, &mp, "-o", "ro"]).map_err(|e| anyhow::anyhow!(e))?;
+    let target = tmp.path().join(rel);
+    if let CaptureGuard::ZfsSnap { mount_dir, .. } = &mut guard {
+        *mount_dir = Some(tmp);
+    }
+    let (fd, snap_st) = open_regular_ro_nofollow(&target)?;
+    let size_bytes = snap_st.st_size.max(0) as u64;
+    let stat_meta = (size_bytes == pre_meta.size).then_some(pre_meta);
+    Ok(Captured {
+        fd,
+        size_bytes,
+        snapshot_consistent: true,
+        force_resync: unreliable_mtime || stat_meta.is_none(),
+        stat_meta,
+        guard,
+    })
+}
+
+fn capture_file_btrfs(
+    subvol_mp: &Path,
+    rel: &Path,
+    pre_meta: FileStatMeta,
+    unreliable_mtime: bool,
+) -> anyhow::Result<Captured> {
+    let snap_path = subvol_mp.join(format!(".strata-file-snap-{}", random_hex(8)));
+    let src_s = subvol_mp.to_string_lossy();
+    let dst_s = snap_path.to_string_lossy();
+    run_tool("btrfs", &["subvolume", "snapshot", "-r", src_s.as_ref(), dst_s.as_ref()])
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let guard = CaptureGuard::BtrfsSnap { snap_path: snap_path.clone() };
+    let (fd, snap_st) = open_regular_ro_nofollow(&snap_path.join(rel))?;
+    let size_bytes = snap_st.st_size.max(0) as u64;
+    let stat_meta = (size_bytes == pre_meta.size).then_some(pre_meta);
+    Ok(Captured {
+        fd,
+        size_bytes,
+        snapshot_consistent: true,
+        force_resync: unreliable_mtime || stat_meta.is_none(),
+        stat_meta,
+        guard,
+    })
+}
+
+fn capture_file_lvm(
+    dev_path: &Path,
+    maj: u32,
+    min: u32,
+    fs_type: &str,
+    rel: &Path,
+    pre_meta: FileStatMeta,
+    unreliable_mtime: bool,
+) -> anyhow::Result<Captured> {
+    let (vg, lv) = resolve_lvm_vg_lv(dev_path, maj, min)?;
+    let snap_name = format!("strata-file-{}", random_hex(8));
+    let origin = format!("{vg}/{lv}");
+    let snap_lv = format!("{vg}/{snap_name}");
+    run_tool("lvcreate", &["-s", "-L", "1G", "-n", &snap_name, &origin]).map_err(|e| anyhow::anyhow!(e))?;
+    let mut guard = CaptureGuard::LvmMountedSnap { snap_lv: snap_lv.clone(), mount_dir: None };
+    let tmp = tempfile::Builder::new().prefix("strata-lvm-").tempdir().context("creating private mount dir")?;
+    let snap_dev = format!("/dev/{snap_lv}");
+    let mp = tmp.path().to_string_lossy().into_owned();
+    // XFS refuses to mount a duplicate UUID alongside the live volume without `nouuid`.
+    let opts = if fs_type == "xfs" { "ro,nouuid" } else { "ro" };
+    run_tool("mount", &["-o", opts, &snap_dev, &mp]).map_err(|e| anyhow::anyhow!(e))?;
+    let target = tmp.path().join(rel);
+    if let CaptureGuard::LvmMountedSnap { mount_dir, .. } = &mut guard {
+        *mount_dir = Some(tmp);
+    }
+    let (fd, snap_st) = open_regular_ro_nofollow(&target)?;
+    let size_bytes = snap_st.st_size.max(0) as u64;
+    let stat_meta = (size_bytes == pre_meta.size).then_some(pre_meta);
+    Ok(Captured {
+        fd,
+        size_bytes,
+        snapshot_consistent: true,
+        force_resync: unreliable_mtime || stat_meta.is_none(),
+        stat_meta,
+        guard,
+    })
+}
+
+struct ConnSem {
+    active: Mutex<usize>,
+    max: usize,
+}
+
+struct ConnPermit {
+    sem: Arc<ConnSem>,
+}
+
+impl ConnSem {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self { active: Mutex::new(0), max: max.max(1) })
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<ConnPermit> {
+        let mut active = self.active.lock().unwrap();
+        if *active >= self.max {
+            return None;
+        }
+        *active += 1;
+        Some(ConnPermit { sem: self.clone() })
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut active = self.sem.active.lock().unwrap();
+        *active -= 1;
+    }
+}
+
+pub struct OpenServer {
+    config_path: PathBuf,
+    client_uid: u32,
+    sem: Arc<ConnSem>,
+}
+
+impl OpenServer {
+    pub fn new(config_path: PathBuf, client_uid: u32) -> Self {
+        Self { config_path, client_uid, sem: ConnSem::new(MAX_OPEN_CONNS) }
+    }
+
+    pub fn serve_listener(self: Arc<Self>, listener: LocalListener) -> anyhow::Result<()> {
+        loop {
+            let sock = listener.accept()?;
+            let Some(permit) = self.sem.try_acquire() else {
+                log::warn!("strata-open connection cap ({}) reached; dropping connection", self.sem.max);
+                drop(sock);
+                continue;
+            };
+            let srv = self.clone();
+            std::thread::spawn(move || {
+                let _permit = permit;
+                if let Err(e) = srv.serve_conn(&sock) {
+                    log::warn!("strata-open connection error: {e:#}");
+                }
+            });
+        }
+    }
+
+    pub fn serve_conn(&self, sock: &LocalSock) -> anyhow::Result<()> {
+        let peer_uid = sock.peer_uid().context("SO_PEERCRED failed")?;
+        if peer_uid != self.client_uid && peer_uid != 0 {
+            log::warn!("strata-open rejected unauthorized uid {peer_uid}");
+            return Ok(());
+        }
+        let Some(rcv) = sock.recv()? else {
+            return Ok(());
+        };
+        if !rcv.fds.is_empty() {
+            let buf = OpenResp::error("unexpected descriptor").encode()?;
+            let _ = sock.send(&buf, &[]);
+            return Ok(());
+        }
+        let req = match OpenReq::decode(&rcv.msg) {
+            Ok(r) => r,
+            Err(e) => {
+                let buf = OpenResp::error(e.to_string()).encode()?;
+                let _ = sock.send(&buf, &[]);
+                return Ok(());
+            }
+        };
+        let OpenReq::OpenSource { source_name } = req;
+        match self.open_allowed(&source_name) {
+            Ok(captured) => {
+                let Captured { fd, size_bytes, snapshot_consistent, force_resync, stat_meta, guard } = captured;
+                let resp = OpenResp::Opened { size_bytes, snapshot_consistent, force_resync, stat_meta };
+                let buf = resp.encode()?;
+                sock.send(&buf, &[fd.as_fd()])?;
+                // Drop our copy of the RO fd before waiting for disconnect so temporary mounts
+                // are not kept busy once the client closes its fd and disconnects.
+                drop(fd);
+                let _ = sock.recv();
+                drop(guard);
+            }
+            Err(e) => {
+                let buf = OpenResp::error(format!("{e:#}")).encode()?;
+                let _ = sock.send(&buf, &[]);
+            }
+        }
+        Ok(())
+    }
+
+    fn open_allowed(&self, source_name: &str) -> anyhow::Result<Captured> {
+        if !valid_name(source_name) {
+            bail!("invalid source name {source_name:?}");
+        }
+        let cfg = ClientConfig::load(&self.config_path)?;
+        let src = cfg.sources.get(source_name).with_context(|| format!("unknown source {source_name:?}"))?;
+        match src.target()? {
+            SourceTarget::File(p) => capture_file(p),
+            SourceTarget::Device(p) => capture_device(p),
+            SourceTarget::Dataset(_) => bail!("source {source_name:?} is a dataset source, not a file or device"),
+        }
+    }
+}
+
+pub struct OpenedSource {
+    pub file: File,
+    pub size_bytes: u64,
+    pub snapshot_consistent: bool,
+    pub force_resync: bool,
+    pub stat_meta: Option<FileStatMeta>,
+    // Declared after `file` so the RO descriptor closes before the socket disconnects and
+    // triggers `strata-open` to unmount/destroy any temporary snapshot.
+    _lease: Option<LocalSock>,
+}
+
+#[derive(Clone, Debug)]
+pub enum OpenClient {
+    Socket(PathBuf),
+    Direct,
+}
+
+impl OpenClient {
+    pub fn open(&self, source_name: &str, src: &SourceConfig) -> anyhow::Result<OpenedSource> {
+        match self {
+            OpenClient::Socket(path) => {
+                let sock = LocalSock::connect(path)
+                    .with_context(|| format!("connecting to strata-open at {}", path.display()))?;
+                let req = OpenReq::OpenSource { source_name: source_name.to_string() }.encode()?;
+                sock.send(&req, &[])?;
+                let mut rcv = sock.recv()?.context("strata-open closed the connection")?;
+                if rcv.fds.len() > 1 {
+                    bail!("strata-open sent more than one descriptor");
+                }
+                match (OpenResp::decode(&rcv.msg)?, rcv.fds.pop()) {
+                    (OpenResp::Opened { size_bytes, snapshot_consistent, force_resync, stat_meta }, Some(fd)) => {
+                        Ok(OpenedSource {
+                            file: File::from(fd),
+                            size_bytes,
+                            snapshot_consistent,
+                            force_resync,
+                            stat_meta,
+                            _lease: Some(sock),
+                        })
+                    }
+                    (OpenResp::Opened { .. }, None) => bail!("strata-open returned Opened without a descriptor"),
+                    (OpenResp::Error { message }, _) => bail!("strata-open refused {source_name}: {message}"),
+                }
+            }
+            OpenClient::Direct => match src.target()? {
+                SourceTarget::File(path) => {
+                    let canon = std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
+                    let (fd, st) = open_regular_ro_nofollow(&canon)?;
+                    sysfs::check_not_removable_bus_for_file(st.st_dev)?;
+                    let meta = FileStatMeta::from_stat(&st);
+                    let fs = rustix::fs::fstatfs(&fd).map_err(io::Error::from)?;
+                    let force_resync = is_unreliable_mtime_fs(fs.f_type as u64) || meta.mtime_nsec == 0;
+                    Ok(OpenedSource {
+                        file: File::from(fd),
+                        size_bytes: meta.size,
+                        snapshot_consistent: false,
+                        force_resync,
+                        stat_meta: Some(meta),
+                        _lease: None,
+                    })
+                }
+                SourceTarget::Device(path) => {
+                    let st = rustix::fs::stat(path)
+                        .map_err(io::Error::from)
+                        .with_context(|| format!("stat {}", path.display()))?;
+                    if FileType::from_raw_mode(st.st_mode) != FileType::BlockDevice {
+                        bail!("{} is not a block device", path.display());
+                    }
+                    sysfs::check_not_removable_bus(st.st_rdev)?;
+                    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                        .map_err(io::Error::from)
+                        .with_context(|| format!("opening {}", path.display()))?;
+                    let size_bytes = block_device_size(fd.as_fd())?;
+                    Ok(OpenedSource {
+                        file: File::from(fd),
+                        size_bytes,
+                        snapshot_consistent: false,
+                        force_resync: true,
+                        stat_meta: None,
+                        _lease: None,
+                    })
+                }
+                SourceTarget::Dataset(_) => bail!("source {source_name:?} is a dataset source, not a file or device"),
+            },
+        }
+    }
+}
+
+pub fn is_connected_socket(fd: BorrowedFd<'_>) -> bool {
+    rustix::net::getpeername(fd).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_proto::crypto::Ed25519Seed;
+
+    #[test]
+    fn open_ipc_canonical_roundtrip() {
+        let req = OpenReq::OpenSource { source_name: "vm1".into() };
+        assert_eq!(OpenReq::decode(&req.encode().unwrap()).unwrap(), req);
+
+        let meta = FileStatMeta {
+            dev: 1,
+            ino: 2,
+            size: 65_536,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 123_456_789,
+            ctime_sec: 1_700_000_001,
+            ctime_nsec: 987_654_321,
+        };
+        let resps = vec![
+            OpenResp::Opened {
+                size_bytes: 65_536,
+                snapshot_consistent: true,
+                force_resync: false,
+                stat_meta: Some(meta),
+            },
+            OpenResp::Opened { size_bytes: 1 << 20, snapshot_consistent: false, force_resync: true, stat_meta: None },
+            OpenResp::error("bad\0msg"),
+        ];
+        for r in resps {
+            assert_eq!(OpenResp::decode(&r.encode().unwrap()).unwrap(), r);
+        }
+
+        // Absent stat_meta with non-zero fields must be rejected for canonical encoding.
+        let mut raw =
+            *OpenResp::Opened { size_bytes: 0, snapshot_consistent: false, force_resync: false, stat_meta: None }
+                .encode()
+                .unwrap();
+        raw[20] = 1;
+        assert!(OpenResp::decode(&raw).is_err());
+    }
+
+    #[test]
+    fn mountinfo_and_dm_lvm_name_parsing() {
+        let sample = "\
+36 1 0:44 / /tank/my\\040vms rw,noatime - zfs rpool/vms rw,xattr
+42 1 253:2 /sub /mnt/data rw - ext4 /dev/mapper/vg--main-lv--vm rw
+";
+        let entries = parse_mountinfo(sample);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].mount_point, PathBuf::from("/tank/my vms"));
+        assert_eq!(entries[0].fs_type, "zfs");
+        assert_eq!(entries[0].mount_source, "rpool/vms");
+        let m = find_mount_for_file(&entries, 0, 44, Path::new("/tank/my vms/win11.img")).unwrap();
+        assert_eq!(rel_path_in_mount(m, Path::new("/tank/my vms/win11.img")), Some(PathBuf::from("win11.img")));
+
+        let m2 = find_mount_for_file(&entries, 253, 2, Path::new("/mnt/data/a/b.img")).unwrap();
+        assert_eq!(rel_path_in_mount(m2, Path::new("/mnt/data/a/b.img")), Some(PathBuf::from("sub/a/b.img")));
+
+        assert_eq!(parse_dm_lvm_name("vg--main-lv--vm"), Some(("vg-main".into(), "lv-vm".into())));
+        assert_eq!(parse_dm_lvm_name("vg0-data"), Some(("vg0".into(), "data".into())));
+        assert_eq!(parse_dm_lvm_name("invalid-too-many-parts"), None);
+    }
+
+    #[test]
+    fn open_server_enforces_allowlist_and_peercred() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_file = dir.path().join("disk.img");
+        std::fs::write(&data_file, b"hello strata-open").unwrap();
+
+        let spk = Ed25519Seed::generate().public_key().encode();
+        let cfg_path = dir.path().join("client.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec(&serde_json::json!({
+                "server": "127.0.0.1:7420",
+                "serverPublicKey": spk,
+                "name": "nas",
+                "sources": {
+                    "vm1": { "file": data_file },
+                    "home": { "dataset": "rpool/home" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let my_uid = rustix::process::geteuid().as_raw();
+        let sock_path = dir.path().join("open.sock");
+        let listener = LocalListener::bind(&sock_path).unwrap();
+        let srv = Arc::new(OpenServer::new(cfg_path.clone(), my_uid));
+        std::thread::spawn(move || {
+            let _ = srv.serve_listener(listener);
+        });
+
+        let client = OpenClient::Socket(sock_path);
+        let cfg = ClientConfig::load(&cfg_path).unwrap();
+        let mut opened = client.open("vm1", cfg.source("vm1").unwrap()).unwrap();
+        assert_eq!(opened.size_bytes, 17);
+        let mut buf = Vec::new();
+        opened.file.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"hello strata-open");
+        drop(opened);
+
+        // Dataset source and unknown source are refused.
+        assert!(client.open("home", cfg.source("home").unwrap()).is_err());
+        assert!(client.open("nope", cfg.source("vm1").unwrap()).is_err());
+
+        // Unauthorized UID must be rejected by SO_PEERCRED.
+        if my_uid != 0 {
+            let sock2 = dir.path().join("open2.sock");
+            let l2 = LocalListener::bind(&sock2).unwrap();
+            let other_uid = if my_uid == u32::MAX - 1 { my_uid - 1 } else { my_uid + 1 };
+            let srv2 = Arc::new(OpenServer::new(cfg_path, other_uid));
+            std::thread::spawn(move || {
+                let _ = srv2.serve_listener(l2);
+            });
+            let c2 = OpenClient::Socket(sock2);
+            assert!(c2.open("vm1", cfg.source("vm1").unwrap()).is_err());
+        }
+    }
+}

@@ -1,19 +1,26 @@
-//! Fixed-size local IPC between the client's privileged ZFS half and unprivileged network half.
+//! Fixed-size local IPC between the client's privileged half and unprivileged network half.
 //!
 //! The network half never receives the client's Ed25519 private key or restore token. During
 //! `Authenticate`, the network half returns `SignChallenge { tls_ekm, nonce }`, and the
-//! privileged ZFS half signs over its own pinned `server_pk` and replies with `AuthSignature`.
+//! privileged half signs over its own pinned `server_pk` and replies with `AuthSignature`.
 
 use strata_proto::crypto::{Role, TlsEkm};
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed};
-use strata_proto::msg::{ErrorCode, ResumePoint, SnapshotInfo, SourceKind};
+use strata_proto::msg::{BlockGeometry, ErrorCode, ResumePoint, SnapshotInfo, SourceKind};
 use strata_proto::session::Compression;
 use strata_proto::zipc::{
-    NAME_MAX, SNAP_MAX, TEXT_MAX, code_from, code_to, empty_snapshot, get_opt_snapshot, get_resume, get_snapshot,
-    kind_from, kind_to, put_resume, put_snapshot, role_from, role_to,
+    BLOCK_RANGES_MAX, HASH_CHUNK_MAX, NAME_MAX, SNAP_MAX, TEXT_MAX, code_from, code_to, empty_snapshot,
+    get_opt_snapshot, get_resume, get_snapshot, kind_from, kind_to, put_resume, put_snapshot, role_from, role_to,
 };
 
 pub const ADDR_MAX: usize = 255;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockRestoreMode {
+    Full,
+    Delta { from: String },
+    Ranges { ranges: Vec<(u64, u32)> },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CReq {
@@ -29,6 +36,12 @@ pub enum CReq {
     Restore { source: String, snapshot: String, from: Option<String> },
     Abort,
     Rebase { source: String, snapshot: String },
+    BeginBlockBackup { source: String, geometry: BlockGeometry, base_gen: Option<u64> },
+    HashRange { source: Option<String>, snapshot: Option<String>, level: u8, start_index: u64, count: u32 },
+    StartBlockWrite,
+    BlockCheckpoint { seq: u64 },
+    BlockCommit { generation: u64, interval_secs: Option<u64> },
+    StartBlockRestore { source: String, snapshot: String, mode: BlockRestoreMode },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +57,10 @@ pub enum CResp {
     Committed { snapshot: String },
     Restored,
     Error { code: ErrorCode, message: String },
+    BlockReady { server_gen: u64, in_progress: bool },
+    HashChunk { hashes: Vec<[u8; 16]> },
+    CheckpointAck { seq: u64 },
+    BlockRestoreReady { size_bytes: u64, block_size: u32 },
 }
 
 fn comp_to(c: Compression) -> u8 {
@@ -61,6 +78,19 @@ fn comp_from(v: u8) -> Result<Compression, Malformed> {
         2 => Ok(Compression::Wan),
         _ => Err(Malformed("bad compression profile")),
     }
+}
+
+fn put_opt_u64(e: &mut Enc, v: Option<u64>) {
+    e.bool(v.is_some()).u64(v.unwrap_or(0));
+}
+
+fn get_opt_u64(d: &mut Dec) -> Result<Option<u64>, Malformed> {
+    let has = d.bool()?;
+    let v = d.u64()?;
+    if !has && v != 0 {
+        return Err(Malformed("absent number with content"));
+    }
+    Ok(has.then_some(v))
 }
 
 impl CReq {
@@ -82,13 +112,57 @@ impl CReq {
             CReq::DiscardResume => Enc::new(7).finish(),
             CReq::Stream => Enc::new(8).finish(),
             CReq::StreamDone { ok, interval_secs } => {
-                Enc::new(9).bool(*ok).bool(interval_secs.is_some()).u64(interval_secs.unwrap_or(0)).finish()
+                let mut e = Enc::new(9);
+                e.bool(*ok);
+                put_opt_u64(&mut e, *interval_secs);
+                e.finish()
             }
             CReq::Restore { source, snapshot, from } => {
                 Enc::new(10).str(source, NAME_MAX).str(snapshot, SNAP_MAX).opt_str(from.as_deref(), SNAP_MAX).finish()
             }
             CReq::Abort => Enc::new(11).finish(),
             CReq::Rebase { source, snapshot } => Enc::new(12).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
+            CReq::BeginBlockBackup { source, geometry, base_gen } => {
+                let mut e = Enc::new(13);
+                e.str(source, NAME_MAX).u64(geometry.size_bytes).u32(geometry.block_size);
+                put_opt_u64(&mut e, *base_gen);
+                e.finish()
+            }
+            CReq::HashRange { source, snapshot, level, start_index, count } => Enc::new(14)
+                .opt_str(source.as_deref(), NAME_MAX)
+                .opt_str(snapshot.as_deref(), SNAP_MAX)
+                .u8(*level)
+                .u64(*start_index)
+                .u32(*count)
+                .finish(),
+            CReq::StartBlockWrite => Enc::new(15).finish(),
+            CReq::BlockCheckpoint { seq } => Enc::new(16).u64(*seq).finish(),
+            CReq::BlockCommit { generation, interval_secs } => {
+                let mut e = Enc::new(17);
+                e.u64(*generation);
+                put_opt_u64(&mut e, *interval_secs);
+                e.finish()
+            }
+            CReq::StartBlockRestore { source, snapshot, mode } => {
+                let mut e = Enc::new(18);
+                e.str(source, NAME_MAX).str(snapshot, SNAP_MAX);
+                match mode {
+                    BlockRestoreMode::Full => e.u8(0),
+                    BlockRestoreMode::Delta { from } => e.u8(1).str(from, SNAP_MAX),
+                    BlockRestoreMode::Ranges { ranges } => {
+                        if ranges.len() > BLOCK_RANGES_MAX {
+                            return Err(Malformed("block ranges exceed BLOCK_RANGES_MAX"));
+                        }
+                        let mut raw = Vec::with_capacity(ranges.len() * 12);
+                        for &(start, count) in ranges {
+                            raw.extend_from_slice(&start.to_le_bytes());
+                            raw.extend_from_slice(&count.to_le_bytes());
+                        }
+                        e.u8(2).var_bytes(&raw, BLOCK_RANGES_MAX * 12)
+                    }
+                };
+                e.finish()
+            }
         }
     }
 
@@ -108,18 +182,52 @@ impl CReq {
             6 => CReq::Backup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)?, raw: d.bool()? },
             7 => CReq::DiscardResume,
             8 => CReq::Stream,
-            9 => {
-                let ok = d.bool()?;
-                let has = d.bool()?;
-                let v = d.u64()?;
-                if !has && v != 0 {
-                    return Err(Malformed("absent interval with content"));
-                }
-                CReq::StreamDone { ok, interval_secs: has.then_some(v) }
-            }
+            9 => CReq::StreamDone { ok: d.bool()?, interval_secs: get_opt_u64(&mut d)? },
             10 => CReq::Restore { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)?, from: d.opt_str(SNAP_MAX)? },
             11 => CReq::Abort,
             12 => CReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
+            13 => CReq::BeginBlockBackup {
+                source: d.str(NAME_MAX)?,
+                geometry: BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? },
+                base_gen: get_opt_u64(&mut d)?,
+            },
+            14 => CReq::HashRange {
+                source: d.opt_str(NAME_MAX)?,
+                snapshot: d.opt_str(SNAP_MAX)?,
+                level: d.u8()?,
+                start_index: d.u64()?,
+                count: d.u32()?,
+            },
+            15 => CReq::StartBlockWrite,
+            16 => CReq::BlockCheckpoint { seq: d.u64()? },
+            17 => CReq::BlockCommit { generation: d.u64()?, interval_secs: get_opt_u64(&mut d)? },
+            18 => {
+                let source = d.str(NAME_MAX)?;
+                let snapshot = d.str(SNAP_MAX)?;
+                let mode = match d.u8()? {
+                    0 => BlockRestoreMode::Full,
+                    1 => BlockRestoreMode::Delta { from: d.str(SNAP_MAX)? },
+                    2 => {
+                        let raw = d.var_bytes(BLOCK_RANGES_MAX * 12)?;
+                        if !raw.len().is_multiple_of(12) {
+                            return Err(Malformed("block ranges byte length not a multiple of 12"));
+                        }
+                        let ranges = raw
+                            .as_chunks::<12>()
+                            .0
+                            .iter()
+                            .map(|c| {
+                                let start = u64::from_le_bytes(c[0..8].try_into().unwrap());
+                                let count = u32::from_le_bytes(c[8..12].try_into().unwrap());
+                                (start, count)
+                            })
+                            .collect();
+                        BlockRestoreMode::Ranges { ranges }
+                    }
+                    _ => return Err(Malformed("bad block restore mode")),
+                };
+                CReq::StartBlockRestore { source, snapshot, mode }
+            }
             _ => return Err(Malformed("unknown request tag")),
         };
         d.finish()?;
@@ -169,6 +277,17 @@ impl CResp {
             CResp::Restored => Enc::new(9).finish(),
             CResp::Error { code, message } => Enc::new(10).u8(code_to(*code)).str(message, TEXT_MAX).finish(),
             CResp::Authenticated { role } => Enc::new(11).u8(role_to(*role)).finish(),
+            CResp::BlockReady { server_gen, in_progress } => Enc::new(12).u64(*server_gen).bool(*in_progress).finish(),
+            CResp::HashChunk { hashes } => {
+                if hashes.len() > HASH_CHUNK_MAX {
+                    return Err(Malformed("hash chunk exceeds HASH_CHUNK_MAX"));
+                }
+                Enc::new(13).var_bytes(hashes.as_flattened(), HASH_CHUNK_MAX * 16).finish()
+            }
+            CResp::CheckpointAck { seq } => Enc::new(14).u64(*seq).finish(),
+            CResp::BlockRestoreReady { size_bytes, block_size } => {
+                Enc::new(15).u64(*size_bytes).u32(*block_size).finish()
+            }
         }
     }
 
@@ -200,6 +319,16 @@ impl CResp {
             9 => CResp::Restored,
             10 => CResp::Error { code: code_from(d.u8()?)?, message: d.str(TEXT_MAX)? },
             11 => CResp::Authenticated { role: role_from(d.u8()?)? },
+            12 => CResp::BlockReady { server_gen: d.u64()?, in_progress: d.bool()? },
+            13 => {
+                let raw = d.var_bytes(HASH_CHUNK_MAX * 16)?;
+                if !raw.len().is_multiple_of(16) {
+                    return Err(Malformed("hash chunk byte length not a multiple of 16"));
+                }
+                CResp::HashChunk { hashes: raw.as_chunks::<16>().0.to_vec() }
+            }
+            14 => CResp::CheckpointAck { seq: d.u64()? },
+            15 => CResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
             _ => return Err(Malformed("unknown response tag")),
         };
         d.finish()?;
@@ -225,6 +354,33 @@ mod tests {
             CReq::Backup { source: "home".into(), kind: SourceKind::Zvol, raw: false },
             CReq::StreamDone { ok: true, interval_secs: Some(60) },
             CReq::Restore { source: "h".into(), snapshot: "s".into(), from: None },
+            CReq::BeginBlockBackup {
+                source: "vm1".into(),
+                geometry: BlockGeometry { size_bytes: 1 << 30, block_size: 65_536 },
+                base_gen: Some(3),
+            },
+            CReq::HashRange {
+                source: Some("vm1".into()),
+                snapshot: Some("strata-20260101T000000Z-g1".into()),
+                level: 1,
+                start_index: 4,
+                count: 16,
+            },
+            CReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 16 },
+            CReq::StartBlockWrite,
+            CReq::BlockCheckpoint { seq: 5 },
+            CReq::BlockCommit { generation: 4, interval_secs: Some(3600) },
+            CReq::StartBlockRestore { source: "vm1".into(), snapshot: "s1".into(), mode: BlockRestoreMode::Full },
+            CReq::StartBlockRestore {
+                source: "vm1".into(),
+                snapshot: "s2".into(),
+                mode: BlockRestoreMode::Delta { from: "s1".into() },
+            },
+            CReq::StartBlockRestore {
+                source: "vm1".into(),
+                snapshot: "s2".into(),
+                mode: BlockRestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 8, 2)).collect() },
+            },
         ];
         for r in reqs {
             assert_eq!(CReq::decode(&r.encode().unwrap()).unwrap(), r);
@@ -236,6 +392,10 @@ mod tests {
             CResp::Busy { retry_after_ms: 5 },
             CResp::Committed { snapshot: "s".into() },
             CResp::error(ErrorCode::Forbidden, "nope"),
+            CResp::BlockReady { server_gen: 7, in_progress: true },
+            CResp::HashChunk { hashes: vec![[0xAB; 16]; HASH_CHUNK_MAX] },
+            CResp::CheckpointAck { seq: 5 },
+            CResp::BlockRestoreReady { size_bytes: 1 << 24, block_size: 65_536 },
         ];
         for r in resps {
             assert_eq!(CResp::decode(&r.encode().unwrap()).unwrap(), r);

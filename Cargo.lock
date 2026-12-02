@@ -813,6 +813,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "strata-blockio",
  "strata-proto",
  "strata-zfs",
  "tempfile",

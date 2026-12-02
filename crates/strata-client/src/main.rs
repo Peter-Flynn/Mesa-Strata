@@ -2,10 +2,13 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use strata_client::block_backup::{BlockBackupOpts, backup_block};
+use strata_client::block_restore::{BlockRestoreOpts, restore_block};
 use strata_client::config::ClientConfig;
 use strata_client::net::{NetClient, Settings, serve};
 use strata_client::{backup, interval, restore, spawn};
 use strata_proto::local::LocalSock;
+use strata_proto::msg::SourceKind;
 
 #[derive(Parser)]
 #[command(name = "strata", about = "Strata backup client")]
@@ -24,7 +27,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Backs up one source (the ZFS half; the timer unit runs this).
+    /// Backs up one source (dataset, file, or raw block device; the timer unit runs this).
     Backup {
         source: String,
         /// Start a network-half child instead of using the socket-activated one.
@@ -39,18 +42,21 @@ enum Cmd {
     Sources,
     /// Lists the server's snapshots of a source.
     Snapshots { source: String },
-    /// Restores a snapshot into a new dataset (or over the original with --replace).
+    /// Restores a snapshot into a new dataset/target (or over the original with --replace).
     Restore {
         source: String,
         /// Snapshot name, or "latest".
         snapshot: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "to")]
         target: Option<String>,
+        /// Fetch only blocks differing from an existing target file or device (block sources).
+        #[arg(long)]
+        delta: bool,
         #[arg(long)]
         replace: bool,
         #[arg(long)]
         yes: bool,
-        /// Always send the full snapshot, even if a local snapshot could serve as a base.
+        /// Always send the full snapshot, even if a local snapshot or file could serve as a base.
         #[arg(long)]
         full: bool,
     },
@@ -81,6 +87,25 @@ fn with_net_child<T>(
     res
 }
 
+fn run_backup(
+    cfg: &ClientConfig,
+    net: &NetClient,
+    source: &str,
+    src: &strata_client::config::SourceConfig,
+    interval_secs: Option<u64>,
+) -> anyhow::Result<bool> {
+    if src.is_block() {
+        let opts = BlockBackupOpts { state_dir: cfg.resolved_state_dir(), ..Default::default() };
+        let open_client = cfg.open_client();
+        let out = backup_block(&open_client, net, source, src, interval_secs, &opts)?;
+        Ok(out.committed.is_some())
+    } else {
+        let zfs = strata_zfs::Real::default();
+        let out = backup::backup(&zfs, net, source, src, interval_secs, 1.0)?;
+        Ok(!out.committed.is_empty())
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let fds = strata_proto::sd::listen_fds();
     strata_client::init_logging();
@@ -103,23 +128,22 @@ fn main() -> anyhow::Result<()> {
             let src = cfg.source(&source)?.clone();
             let creds = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
             let seed = cfg.read_seed(creds.as_deref(), args.key_file.as_deref(), args.restore_token.as_deref())?;
-            let zfs = strata_zfs::Real::default();
             let interval = interval::effective_interval_secs(
                 src.interval.as_deref(),
                 src.randomized_delay_sec.as_ref().and_then(|d| d.secs()),
                 src.stale_after.as_ref().and_then(|d| d.secs()),
             );
-            let out = if spawn_net {
-                with_net_child(&cfg, &args.config, seed, |net| backup::backup(&zfs, net, &source, &src, interval, 1.0))?
+            let committed_any = if spawn_net {
+                with_net_child(&cfg, &args.config, seed, |net| run_backup(&cfg, net, &source, &src, interval))?
             } else {
                 let sock = LocalSock::connect(&cfg.net_socket)
                     .with_context(|| format!("connecting to the network half at {}", cfg.net_socket.display()))?;
                 let net = NetClient::new(sock);
                 net.authenticate(cfg.server_pubkey()?, &seed)?;
                 drop(seed);
-                backup::backup(&zfs, &net, &source, &src, interval, 1.0)?
+                run_backup(&cfg, &net, &source, &src, interval)?
             };
-            if out.committed.is_empty() {
+            if !committed_any {
                 eprintln!("{source}: nothing new to back up");
             }
             Ok(())
@@ -138,14 +162,37 @@ fn main() -> anyhow::Result<()> {
             print!("{}", restore::snapshots_table(&snaps));
             Ok(())
         }
-        Cmd::Restore { source, snapshot, target, replace, yes, full } => {
+        Cmd::Restore { source, snapshot, target, delta, replace, yes, full } => {
             let cfg = ClientConfig::load(&args.config)?;
-            let src = cfg.source(&source)?.clone();
             let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
-            let zfs = strata_zfs::Real::default();
-            let opts = restore::RestoreOpts { source, snapshot, target, replace, yes, full };
-            let ds = with_net_child(&cfg, &args.config, seed, |net| restore::restore(&zfs, net, &src, &opts))?;
-            println!("{ds}");
+            let out = with_net_child(&cfg, &args.config, seed, |net| {
+                let kind = restore::source_kind(net, &source)?;
+                let is_block = match kind {
+                    Some(SourceKind::Block) => true,
+                    Some(SourceKind::Dataset | SourceKind::Zvol) => false,
+                    None => cfg.sources.get(&source).is_some_and(|s| s.is_block()),
+                };
+                if is_block {
+                    let bopts = BlockRestoreOpts {
+                        source: source.clone(),
+                        snapshot,
+                        target: target.map(PathBuf::from),
+                        delta,
+                        replace,
+                        yes,
+                        full,
+                        state_dir: Some(cfg.resolved_state_dir()),
+                    };
+                    let (path, _) = restore_block(net, cfg.sources.get(&source), &bopts)?;
+                    Ok(path.display().to_string())
+                } else {
+                    let src = cfg.source(&source)?;
+                    let zfs = strata_zfs::Real::default();
+                    let opts = restore::RestoreOpts { source, snapshot, target, replace, yes, full };
+                    restore::restore(&zfs, net, src, &opts)
+                }
+            })?;
+            println!("{out}");
             Ok(())
         }
     }

@@ -13,13 +13,13 @@ Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + Windows cr
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 
-Verifies pure offline Nix builds (`aws-lc-sys`, `zstd-sys`, `libzfs_core`/`libnvpair`), all seven binaries installed in `$out/bin/` (`strata`, `strata-init`, `strata-mountd`, `strata-netd`, `strata-server`, `strata-zfsd`, `strata-zvalidate`), `fmt`, and `clippy` with and without `strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc`. The dev sandbox has no Nix daemon.
+Verifies pure offline Nix builds (`aws-lc-sys`, `zstd-sys`, `libzfs_core`/`libnvpair`), all eight binaries installed in `$out/bin/` (`strata`, `strata-init`, `strata-mountd`, `strata-netd`, `strata-open`, `strata-server`, `strata-zfsd`, `strata-zvalidate`), `fmt`, and `clippy` with and without `strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc`. The dev sandbox has no Nix daemon.
 
 ```sh
 nix build -L .#checks.x86_64-linux.{fmt,clippy,package}
 ```
 
-Expected: exit status 0 for all three checks; `$out/bin/` of `package` contains all seven executables.
+Expected: exit status 0 for all three checks; `$out/bin/` of `package` contains all eight executables.
 
 Latest result: not run yet.
 
@@ -35,11 +35,11 @@ Expected: exit status 0 with every subtest passing: tree and isolation propertie
 
 Latest result: not run yet.
 
-## Real-ZFS `strata-mountd` & Model B block storage (pending NixOS VM wiring in M2 Step 4)
+## Real-ZFS `strata-mountd`, `strata-open` & Model B block storage (pending NixOS VM wiring in M2 Step 4)
 
-Verifies on a real OpenZFS 2.4.4 kernel module: `strata-mountd` socket activation (`SO_PEERCRED` rejecting non-`strata-zfs`/non-root callers, strict dataset allowlist for `<pool>/strata/<client>/blk/<source>[.g<N>]` and `<pool>/strata/_clones/<id>`, `fstatfs` `ZFS_SUPER_MAGIC = 0x2fc12fc1` check, `fchown`/`fchmod(0700)` on `dir_fd`, `SCM_RIGHTS` fd passing, `Unmount`, `SweepClones`), non-root `strata-zfs` creating `<client>/blk/<source>` (`zfs create -u` with delegated `recordsize=64K/128K`, `direct=disabled`, `compression=zstd-3`, `checksum=blake3`, `dedup=off/on`), root-owned `strata-mountd` setting `canmount=noauto,readonly=on,mountpoint=/run/strata-mountd/<id>` for `_clones/*`, `O_DIRECT` + `direct=disabled` (`DMU_UNCACHEDIO`) writes and `FALLOC_FL_PUNCH_HOLE` discards via `BlockStore::open_at(dir_fd)`, `0400` read-only file modes between sessions, crash-resume `rebuild_l1_from_l0()`, and independent-sibling block rebase via RO clone + `copy_to()`. The sandbox has no real OpenZFS kernel module or root mount privilege.
+Verifies on a real OpenZFS 2.4.4 kernel module and Linux KVM guest: `strata-mountd` socket activation (`SO_PEERCRED` rejecting non-`strata-zfs`/non-root callers, strict dataset allowlist for `<pool>/strata/<client>/blk/<source>[.g<N>]` and `<pool>/strata/_clones/<id>`, `fstatfs` `ZFS_SUPER_MAGIC = 0x2fc12fc1` check, `fchown`/`fchmod(0700)` on `dir_fd`, `SCM_RIGHTS` fd passing, `Unmount`, `SweepClones`), non-root `strata-zfs` creating `<client>/blk/<source>` (`zfs create -u` with delegated `recordsize=64K/128K`, `direct=disabled`, `compression=zstd-3`, `checksum=blake3`, `dedup=off/on`), root-owned `strata-mountd` setting `canmount=noauto,readonly=on,mountpoint=/run/strata-mountd/<id>` for `_clones/*`, `O_DIRECT` + `direct=disabled` (`DMU_UNCACHEDIO`) writes and `FALLOC_FL_PUNCH_HOLE` discards via `BlockStore::open_at(dir_fd)`, `0400` read-only file modes between sessions, crash-resume `rebuild_l1_from_l0()`, independent-sibling block rebase via RO clone + `copy_to()`, and `strata-open` socket activation (`SO_PEERCRED` allowing only `strata`/root, real `/sys/dev/block` removable-bus refusal, unmounted raw block device `BLKGETSIZE64`, mounted LVM `lvcreate -s` + `lvremove -f`, bounded 5s `FIFREEZE` -> `memfd` -> `FITHAW` on tiny non-root `ext4`/`xfs`, `vfat` ESP `syncfs` + live raw read, ZFS-hosted file `mount -t zfs <ds>@<snap>` RO + unconditional cleanup on client disconnect, and btrfs subvolume snapshot fallback). The sandbox has no real OpenZFS kernel module, LVM, or root mount/freeze privileges.
 
-Latest result: pending NixOS server module + KVM test wiring (M2 Step 4).
+Latest result: pending NixOS server/client module + KVM test wiring (M2 Step 4).
 
 ## Power cuts and resume on real ZFS
 

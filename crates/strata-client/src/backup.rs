@@ -233,7 +233,7 @@ pub fn backup(
     interval_secs: Option<u64>,
     busy_retry_scale: f64,
 ) -> anyhow::Result<Outcome> {
-    let ds = src.dataset.as_str();
+    let ds = src.dataset.as_deref().with_context(|| format!("source {source} is not a dataset source"))?;
     let kind = match zfs.dataset_type(ds).with_context(|| format!("source {source}: dataset {ds}"))? {
         DsType::Filesystem => SourceKind::Dataset,
         DsType::Volume => SourceKind::Zvol,
@@ -357,7 +357,9 @@ mod tests {
         z.create("rpool/home", &[]).unwrap();
         z.write_object("rpool/home", 1, b"data").unwrap();
         let src = SourceConfig {
-            dataset: "rpool/home".into(),
+            dataset: Some("rpool/home".into()),
+            file: None,
+            device: None,
             interval: None,
             randomized_delay_sec: None,
             stale_after: None,

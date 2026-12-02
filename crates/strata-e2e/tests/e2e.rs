@@ -73,8 +73,37 @@ fn client_role() -> anyhow::Result<()> {
     let r = match args[0].as_str() {
         "backup" => {
             let src = cfg.source(&args[1])?;
-            let out = strata_client::backup::backup(&zfs, &net, &args[1], src, Some(3600), 0.01)?;
-            println!("{}", out.committed.join(" "));
+            if src.is_block() {
+                let mut opts = strata_client::block_backup::BlockBackupOpts {
+                    state_dir: cfg.resolved_state_dir(),
+                    busy_retry_scale: 0.01,
+                    ..Default::default()
+                };
+                if let Ok(bs) = std::env::var("STRATA_E2E_BLOCK_SIZE") {
+                    opts.block_size = bs.parse()?;
+                }
+                if let Ok(cp) = std::env::var("STRATA_E2E_CHECKPOINT_BYTES") {
+                    opts.checkpoint_bytes = cp.parse()?;
+                }
+                let open_client = cfg.open_client();
+                let out =
+                    strata_client::block_backup::backup_block(&open_client, &net, &args[1], src, Some(3600), &opts)?;
+                eprintln!(
+                    "BSTATS sent={} discarded={} unchanged={} matched={} checkpoints={} skipped={}",
+                    out.stats.blocks_sent,
+                    out.stats.blocks_discarded,
+                    out.stats.blocks_unchanged,
+                    out.stats.groups_matched,
+                    out.stats.checkpoints,
+                    out.skipped
+                );
+                if let Some(snap) = out.committed {
+                    println!("{snap}");
+                }
+            } else {
+                let out = strata_client::backup::backup(&zfs, &net, &args[1], src, Some(3600), 0.01)?;
+                println!("{}", out.committed.join(" "));
+            }
             Ok(())
         }
         "sources" => {
@@ -89,16 +118,45 @@ fn client_role() -> anyhow::Result<()> {
             Ok(())
         }
         "restore" => {
-            let src = cfg.source(&args[1])?;
-            let opts = strata_client::restore::RestoreOpts {
-                source: args[1].clone(),
-                snapshot: Some(args[2].clone()),
-                target: args.iter().position(|a| a == "--target").map(|i| args[i + 1].clone()),
-                replace: args.iter().any(|a| a == "--replace"),
-                yes: true,
-                full: args.iter().any(|a| a == "--full"),
+            let target = args.iter().position(|a| a == "--target" || a == "--to").map(|i| args[i + 1].clone());
+            let replace = args.iter().any(|a| a == "--replace");
+            let full = args.iter().any(|a| a == "--full");
+            let delta = args.iter().any(|a| a == "--delta");
+            let kind = strata_client::restore::source_kind(&net, &args[1])?;
+            let is_block = match kind {
+                Some(strata_proto::msg::SourceKind::Block) => true,
+                Some(strata_proto::msg::SourceKind::Dataset | strata_proto::msg::SourceKind::Zvol) => false,
+                None => cfg.sources.get(&args[1]).is_some_and(|s| s.is_block()),
             };
-            println!("{}", strata_client::restore::restore(&zfs, &net, src, &opts)?);
+            if is_block {
+                let opts = strata_client::block_restore::BlockRestoreOpts {
+                    source: args[1].clone(),
+                    snapshot: Some(args[2].clone()),
+                    target: target.map(PathBuf::from),
+                    delta,
+                    replace,
+                    yes: true,
+                    full,
+                    state_dir: Some(cfg.resolved_state_dir()),
+                };
+                let (path, st) = strata_client::block_restore::restore_block(&net, cfg.sources.get(&args[1]), &opts)?;
+                eprintln!(
+                    "RSTATS written={} discarded={} unchanged={} extents={}",
+                    st.blocks_written, st.blocks_discarded, st.blocks_unchanged, st.extents_received
+                );
+                println!("{}", path.display());
+            } else {
+                let src = cfg.source(&args[1])?;
+                let opts = strata_client::restore::RestoreOpts {
+                    source: args[1].clone(),
+                    snapshot: Some(args[2].clone()),
+                    target,
+                    replace,
+                    yes: true,
+                    full,
+                };
+                println!("{}", strata_client::restore::restore(&zfs, &net, src, &opts)?);
+            }
             Ok(())
         }
         other => Err(anyhow::anyhow!("unknown client command {other}")),
@@ -1570,6 +1628,254 @@ fn t_block_independent_sibling_rebase() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn backdate_mtime(path: &Path, secs_ago: i64) -> anyhow::Result<()> {
+    let ts = rustix::fs::Timespec { tv_sec: strata_proto::names::unix_now() - secs_ago, tv_nsec: 123_456_789 };
+    let times = rustix::fs::Timestamps { last_access: ts, last_modification: ts };
+    rustix::fs::utimensat(rustix::fs::CWD, path, &times, rustix::fs::AtFlags::empty())?;
+    Ok(())
+}
+
+fn parse_stat_field(stderr: &str, prefix: &str, key: &str) -> anyhow::Result<String> {
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|l| l.starts_with(prefix))
+        .with_context(|| format!("missing {prefix} line in stderr:\n{stderr}"))?;
+    let needle = format!("{key}=");
+    line.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&needle))
+        .map(str::to_string)
+        .with_context(|| format!("missing {key} in {line:?}"))
+}
+
+fn write_file_client_cfg(w: &World, cfg_name: &str, vm_path: &Path, open_sock: Option<&Path>) -> anyhow::Result<()> {
+    let mut cfg = serde_json::json!({
+        "server": format!("127.0.0.1:{}", w.port),
+        "serverPublicKey": w.server_pubkey.encode(),
+        "name": "nas",
+        "keyFile": w.path("nas.key"),
+        "stateDir": w.path("client-state"),
+        "sources": {
+            "vm1": { "file": vm_path }
+        }
+    });
+    if let Some(s) = open_sock {
+        cfg["openHelperSocket"] = serde_json::json!(s);
+    }
+    std::fs::write(w.path(cfg_name), serde_json::to_vec_pretty(&cfg)?)?;
+    Ok(())
+}
+
+fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
+    let w = World::new()?;
+    let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
+    let vm_path = w.path("vm1.img");
+    write_file_client_cfg(&w, "blk.json", &vm_path, None)?;
+
+    // 48 full 64 KiB blocks (3 groups) + 12,345 B partial tail block (~3.01 MiB).
+    let img1 = make_block_image(48 * bs + 12_345, bs, 0x11);
+    std::fs::write(&vm_path, &img1)?;
+    backdate_mtime(&vm_path, 10)?;
+
+    // 1. Initial full backup.
+    let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
+    ensure!(st.success(), "initial file backup failed: {err}");
+    let s1 = out.trim().to_string();
+    ensure!(s1.ends_with("-g1"), "expected -g1 snapshot, got {s1:?}");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "false");
+    ensure!(parse_stat_field(&err, "BSTATS", "sent")?.parse::<u64>()? > 0);
+
+    // 2. Unchanged file with mtime older than 1 tick skips cleanly (zero snapshot, zero blocks).
+    let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
+    ensure!(st.success(), "stat-skip backup failed: {err}");
+    ensure!(out.trim().is_empty(), "expected stat skip with no snapshot, got {out:?}");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
+    ensure!(parse_stat_field(&err, "BSTATS", "sent")? == "0");
+    let snaps = strata_zfsd::ops::SourceSet::load(&w.server, "tank/strata/nas/blk", "vm1")?.snaps;
+    ensure!(snaps.len() == 1, "stat skip must not create a snapshot");
+
+    // 3. Incremental: mutate 2 blocks in group 1, zero out 1 non-zero block (18 -> hole), grow with new tail.
+    let mut img2 = img1.clone();
+    img2.resize(49 * bs + 20_000, 0);
+    img2[17 * bs..18 * bs].fill(0xAA);
+    img2[18 * bs..19 * bs].fill(0);
+    img2[19 * bs..20 * bs].fill(0xBB);
+    img2[49 * bs..].fill(0x77);
+    std::fs::write(&vm_path, &img2)?;
+    let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
+    ensure!(st.success(), "incremental file backup failed: {err}");
+    let s2 = out.trim().to_string();
+    ensure!(s2.ends_with("-g2"), "expected -g2 snapshot, got {s2:?}");
+    ensure!(
+        parse_stat_field(&err, "BSTATS", "matched")?.parse::<u64>()? >= 2,
+        "expected unchanged groups matched: {err}"
+    );
+    ensure!(parse_stat_field(&err, "BSTATS", "discarded")?.parse::<u64>()? >= 1, "expected discard: {err}");
+
+    // 4. Shrink file with modified partial tail.
+    let mut img3 = img2[..32 * bs + 5_000].to_vec();
+    img3[32 * bs..].fill(0xCC);
+    std::fs::write(&vm_path, &img3)?;
+    let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
+    ensure!(st.success(), "shrink file backup failed: {err}");
+    let s3 = out.trim().to_string();
+    ensure!(s3.ends_with("-g3"), "expected -g3 snapshot, got {s3:?}");
+
+    // 5. Full restores of s1, s2, s3 via --to match byte-for-byte.
+    for (snap, expected) in [(&s1, &img1), (&s2, &img2), (&s3, &img3)] {
+        let dst = w.path(&format!("full-{snap}.img"));
+        let (st, _, err) = w.client_cmd("blk.json", &["restore", "vm1", snap, "--to", dst.to_str().unwrap()])?;
+        ensure!(st.success(), "full restore {snap} failed: {err}");
+        ensure!(std::fs::read(&dst)? == *expected, "full restore {snap} content mismatch");
+    }
+
+    // 6. --delta restore fetches only differing non-zero blocks and punches zero blocks locally.
+    let delta_dst = w.path("delta.img");
+    let mut drifted = img3.clone();
+    drifted[bs..2 * bs].fill(0xE1); // 1 modified non-zero block (must be fetched)
+    drifted[18 * bs..19 * bs].fill(0xE2); // non-zero locally, HASH_ZERO in s3 (punched locally, not fetched)
+    drifted[26 * bs..27 * bs].fill(0xE3); // 1 modified non-zero block (must be fetched)
+    std::fs::write(&delta_dst, &drifted)?;
+    let (st, _, err) =
+        w.client_cmd("blk.json", &["restore", "vm1", &s3, "--to", delta_dst.to_str().unwrap(), "--delta"])?;
+    ensure!(st.success(), "delta restore failed: {err}");
+    ensure!(std::fs::read(&delta_dst)? == img3, "delta restore content mismatch");
+    ensure!(parse_stat_field(&err, "RSTATS", "written")? == "2", "delta should fetch exactly 2 changed blocks: {err}");
+    ensure!(parse_stat_field(&err, "RSTATS", "discarded")? == "1", "delta should punch 1 zero block locally: {err}");
+    ensure!(parse_stat_field(&err, "RSTATS", "unchanged")?.parse::<u64>()? == 30, "unexpected unchanged count: {err}");
+
+    // 7. Role::RestoreOnly (offline recovery key & ephemeral restore token) delta restore works
+    //    even without the source listed in client.json; backup is Forbidden.
+    let rec_str = w.path("nas-recovery.key").to_string_lossy().into_owned();
+    let (st, _, err) = w.client_cmd("blk.json", &["--key-file", &rec_str, "backup", "vm1"])?;
+    ensure!(!st.success() && err.contains("Forbidden"), "RestoreOnly backup must fail: {err}");
+
+    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    w.write_client_cfg("tok-blk.json", "nas", w.server_pubkey, None, serde_json::json!({}))?;
+    for (label, cfg_name, auth_args) in [
+        ("offline recovery key", "blk.json", vec!["--key-file", rec_str.as_str()]),
+        ("ephemeral token", "tok-blk.json", vec!["--restore-token", token.as_str()]),
+    ] {
+        let mut local = img3.clone();
+        local[2 * bs..3 * bs].fill(0xF9);
+        std::fs::write(&delta_dst, &local)?;
+        let mut cmd_args = auth_args;
+        cmd_args.extend(["restore", "vm1", &s3, "--to", delta_dst.to_str().unwrap(), "--delta"]);
+        let (st, _, err) = w.client_cmd(cfg_name, &cmd_args)?;
+        ensure!(st.success(), "{label} delta restore failed: {err}");
+        ensure!(std::fs::read(&delta_dst)? == img3, "{label} delta restore mismatch");
+        ensure!(parse_stat_field(&err, "RSTATS", "written")? == "1", "{label} fetched too many blocks: {err}");
+    }
+    Ok(())
+}
+
+fn t_client_block_replace_and_rebase() -> anyhow::Result<()> {
+    let w = World::new()?;
+    let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
+    let vm_path = w.path("vm-rep.img");
+    let open_sock = w.path("open.sock");
+    write_file_client_cfg(&w, "rep.json", &vm_path, Some(&open_sock))?;
+
+    // Exercise real strata-open socket path alongside client+server --replace + rebase.
+    let listener = LocalListener::bind(&open_sock)?;
+    let open_srv =
+        Arc::new(strata_client::open_helper::OpenServer::new(w.path("rep.json"), rustix::process::geteuid().as_raw()));
+    std::thread::spawn(move || {
+        let _ = open_srv.serve_listener(listener);
+    });
+
+    let img1 = make_block_image(20 * bs + 4_096, bs, 0x31);
+    let mut img2 = img1.clone();
+    img2[2 * bs..3 * bs].fill(0x42);
+    let mut img3 = img2.clone();
+    img3[5 * bs..6 * bs].fill(0x53);
+
+    std::fs::write(&vm_path, &img1)?;
+    let s1 = w.backup_as("rep.json", "vm1")?;
+    std::fs::write(&vm_path, &img2)?;
+    let _s2 = w.backup_as("rep.json", "vm1")?;
+    std::fs::write(&vm_path, &img3)?;
+    let _s3 = w.backup_as("rep.json", "vm1")?;
+
+    // Role::RestoreOnly --replace must fail BEFORE mutating the local file.
+    let rec_str = w.path("nas-recovery.key").to_string_lossy().into_owned();
+    let (st, _, err) = w.client_cmd("rep.json", &["--key-file", &rec_str, "restore", "vm1", &s1, "--replace"])?;
+    ensure!(!st.success() && err.contains("--replace requires a ReadWrite key"), "expected RestoreOnly refusal: {err}");
+    ensure!(std::fs::read(&vm_path)? == img3, "RestoreOnly --replace mutated local file!");
+
+    // ReadWrite --replace restores s1 into vm_path via delta and records server rebase.
+    let (st, _, err) = w.client_cmd("rep.json", &["restore", "vm1", &s1, "--replace"])?;
+    ensure!(st.success(), "ReadWrite --replace failed: {err}");
+    ensure!(std::fs::read(&vm_path)? == img1, "--replace did not restore s1 content");
+    ensure!(w.server.get_prop("tank/strata/nas/blk", "strata:rebase:vm1")?.is_some());
+    ensure!(!w.path("client-state/vm1.stat.json").exists(), "--replace should invalidate stat cache");
+
+    // Next backup branches independent sibling vm1.g4 with origin == None and sends only 1 block.
+    let mut img4 = img1.clone();
+    img4[8 * bs..9 * bs].fill(0x64);
+    std::fs::write(&vm_path, &img4)?;
+    let (st, out, err) = w.client_cmd("rep.json", &["backup", "vm1"])?;
+    ensure!(st.success(), "post-rebase backup failed: {err}");
+    let s4 = out.trim().to_string();
+    ensure!(s4.ends_with("-g4"), "expected -g4 after rebase, got {s4:?}");
+    ensure!(parse_stat_field(&err, "BSTATS", "sent")? == "1", "expected 1 changed block on rebase: {err}");
+    ensure!(w.server.exists("tank/strata/nas/blk/vm1.g4")?, "missing independent sibling vm1.g4");
+    ensure!(w.server.get_prop("tank/strata/nas/blk/vm1.g4", "origin")?.is_none(), "vm1.g4 must not be a clone");
+    ensure!(w.server.children("tank/strata/_clones")?.is_empty(), "stray RO clone left behind");
+    ensure!(w.server.get_prop("tank/strata/nas/blk", "strata:rebase:vm1")?.is_none(), "rebase marker left behind");
+
+    // Removing the local file and running --replace restores via atomic sibling + rename cleanly.
+    std::fs::remove_file(&vm_path)?;
+    let (st, _, err) = w.client_cmd("rep.json", &["restore", "vm1", &s4, "--replace"])?;
+    ensure!(st.success(), "missing-target --replace failed: {err}");
+    ensure!(std::fs::read(&vm_path)? == img4, "missing-target --replace mismatch");
+    Ok(())
+}
+
+fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
+    let mut w = World::new()?;
+    let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
+    let vm_path = w.path("vm-crash.img");
+    write_file_client_cfg(&w, "crash.json", &vm_path, None)?;
+
+    // 24 non-zero 64 KiB blocks (1.5 MiB) with 256 KiB checkpoint interval -> crashes after checkpoint 1.
+    let img: Vec<u8> = (0..24 * bs).map(|i| ((i / bs) as u8).wrapping_add((i % 251) as u8).wrapping_add(1)).collect();
+    std::fs::write(&vm_path, &img)?;
+
+    w.set_env(&[("STRATA_FAULT", "client.block.checkpoint"), ("STRATA_E2E_CHECKPOINT_BYTES", "262144")])?;
+    let (st, _, _) = w.client_cmd("crash.json", &["backup", "vm1"])?;
+    ensure!(!st.success(), "backup should have crashed at client.block.checkpoint");
+    w.reap_netds();
+    ensure!(
+        w.server.get_prop("tank/strata/nas/blk/vm1", "strata:in_progress")?.is_some(),
+        "mid-backup client crash should leave strata:in_progress set"
+    );
+    ensure!(w.server.snapshots("tank/strata/nas/blk/vm1", &[])?.is_empty(), "uncommitted crash created snapshot");
+
+    // Reconnect and resume cleanly: checkpointed blocks are skipped and final snapshot is byte-exact.
+    w.set_env(&[("STRATA_E2E_CHECKPOINT_BYTES", "262144")])?;
+    let (st, out, err) = w.client_cmd("crash.json", &["backup", "vm1"])?;
+    ensure!(st.success(), "resumed block backup failed: {err}");
+    let s1 = out.trim().to_string();
+    ensure!(s1.ends_with("-g1"), "expected -g1 after resume, got {s1:?}");
+    let unchanged = parse_stat_field(&err, "BSTATS", "unchanged")?.parse::<u64>()?;
+    let sent = parse_stat_field(&err, "BSTATS", "sent")?.parse::<u64>()?;
+    ensure!(
+        unchanged >= 4 && sent < 24,
+        "resume did not skip checkpointed blocks (unchanged={unchanged}, sent={sent}): {err}"
+    );
+    ensure!(
+        w.server.get_prop("tank/strata/nas/blk/vm1", "strata:in_progress")?.is_none(),
+        "strata:in_progress not cleared after resumed commit"
+    );
+
+    let restored = w.path("vm-crash-restored.img");
+    let (st, _, err) = w.client_cmd("crash.json", &["restore", "vm1", &s1, "--to", restored.to_str().unwrap()])?;
+    ensure!(st.success(), "restore after crash-resume failed: {err}");
+    ensure!(std::fs::read(&restored)? == img, "restored image after crash-resume differs from original");
+    Ok(())
+}
+
 fn parse_worker_fds() -> anyhow::Result<(std::os::fd::RawFd, std::os::fd::RawFd)> {
     let mut tcp = None;
     let mut zfsd = None;
@@ -1634,6 +1940,9 @@ fn main() {
             t_block_crash_after_checkpoint_resumes_and_rebuilds_l1,
         ),
         ("block_independent_sibling_rebase", t_block_independent_sibling_rebase),
+        ("client_block_file_lifecycle_and_delta_restore", t_client_block_file_lifecycle_and_delta_restore),
+        ("client_block_replace_and_rebase", t_client_block_replace_and_rebase),
+        ("client_block_crash_after_checkpoint_resumes", t_client_block_crash_after_checkpoint_resumes),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let mut failed = 0;

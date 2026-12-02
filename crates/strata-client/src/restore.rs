@@ -67,6 +67,17 @@ fn confirm(prompt: &str, expected: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn source_kind(net: &NetClient, source: &str) -> anyhow::Result<Option<strata_proto::msg::SourceKind>> {
+    for r in net.list(&CReq::ListSources)? {
+        if let CResp::Source { name, kind, .. } = r
+            && name == source
+        {
+            return Ok(Some(kind));
+        }
+    }
+    Ok(None)
+}
+
 /// Receives the chosen snapshot into a new dataset (incrementally, as a clone of a local
 /// snapshot the server also has, when one exists); with `replace`, swaps it into the
 /// original's place and keeps the original under a `-strata-old-<UTC>` name.
@@ -77,7 +88,7 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOp
              restore to a new --target dataset instead or authenticate with a ReadWrite key"
         );
     }
-    let ds = src.dataset.as_str();
+    let ds = src.dataset.as_deref().with_context(|| format!("source {} is not a dataset source", o.source))?;
     let snaps = list_snapshots(net, &o.source)?;
     let want = o.snapshot.as_deref().unwrap_or("latest");
     let s = if want == "latest" {
@@ -216,17 +227,16 @@ fn receive(
 /// still a local snapshot with the GUID the server reports, and the next backup bookmarks
 /// it itself. The local copy of `s` goes last, because the client keeps no snapshots.
 fn rebase(zfs: &dyn Zfs, net: &NetClient, source: &str, src: &SourceConfig, s: &SnapshotInfo) -> anyhow::Result<()> {
+    let ds = src.dataset.as_deref().with_context(|| format!("source {source} is not a dataset source"))?;
     match net.call(&CReq::Rebase { source: source.to_string(), snapshot: s.name.clone() })? {
         CResp::Ok => {}
         CResp::Error { code, message } => bail!(
-            "{} was replaced, but the server didn't record the rebase ({code:?}: {message}); the next backup of {source} \
+            "{ds} was replaced, but the server didn't record the rebase ({code:?}: {message}); the next backup of {source} \
              fails until a restore with --replace succeeds",
-            src.dataset
         ),
         other => bail!("unexpected reply to Rebase: {other:?}"),
     }
     strata_proto::fault::point("client.rebase.recorded");
-    let ds = src.dataset.as_str();
     let local = zfs.snapshots(ds, &[])?.into_iter().find(|l| l.guid == s.guid).context("restored snapshot vanished")?;
     let full = format!("{ds}@{}", local.name);
     zfs.bookmark(&full, &format!("{ds}#{}", crate::backup::cursor_name(source, s.guid)))?;

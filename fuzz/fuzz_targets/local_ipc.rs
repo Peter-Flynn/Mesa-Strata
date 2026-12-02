@@ -26,4 +26,10 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(r) = strata_client::ipc::CResp::decode(&buf) {
         assert_eq!(*r.encode().unwrap(), buf);
     }
+    if let Ok(r) = strata_client::open_helper::OpenReq::decode(&buf) {
+        assert_eq!(*r.encode().unwrap(), buf);
+    }
+    if let Ok(r) = strata_client::open_helper::OpenResp::decode(&buf) {
+        assert_eq!(*r.encode().unwrap(), buf);
+    }
 });
