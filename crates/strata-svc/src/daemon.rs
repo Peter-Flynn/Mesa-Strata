@@ -371,7 +371,9 @@ impl ServiceState {
     /// interval + jitter rather than immediately at `now_unix`.
     pub fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<()> {
         new_cfg.validate()?;
-        let target_changed = self.cfg.server != new_cfg.server || self.cfg.name != new_cfg.name;
+        let target_changed = self.cfg.server != new_cfg.server
+            || self.cfg.name != new_cfg.name
+            || self.cfg.server_pubkey().ok() != new_cfg.server_pubkey().ok();
         let mut next_sources = BTreeMap::new();
         for (name, src) in &new_cfg.sources {
             let st = match self.sources.remove(name) {
@@ -1126,12 +1128,42 @@ mod tests {
         let (_, run_before_server_change) = st.try_begin_run("sys").unwrap();
         let mut srv_reloaded = vol_reloaded;
         srv_reloaded.server = "backup2.lan:7420".into();
-        st.reload_config(srv_reloaded, 10_050).unwrap();
+        st.reload_config(srv_reloaded.clone(), 10_050).unwrap();
         assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
         assert!(st.source("sys").unwrap().running);
         st.record_error("sys", run_before_server_change, "old server error".into(), 10_060);
         assert!(!st.source("sys").unwrap().running);
         assert_eq!(st.source("sys").unwrap().last_error, None);
+
+        // Changing serverPubkey at the same host/client name also bumps identity, clears CBT, and discards stale updates.
+        let (_, run_before_pk) = st.try_begin_run("sys").unwrap();
+        st.record_success(
+            "sys",
+            run_before_pk,
+            "strata-20261220T030000Z-g1".into(),
+            Some("resync".into()),
+            Some(stale_cbt.clone()),
+            10_070,
+        );
+        assert_eq!(st.source("sys").unwrap().persisted.cbt.as_ref(), Some(&stale_cbt));
+        let (_, inflight_before_pk) = st.try_begin_run("sys").unwrap();
+        let mut pk_reloaded = srv_reloaded;
+        pk_reloaded.server_pubkey = Ed25519Seed::generate().public_key().encode();
+        assert_ne!(pk_reloaded.server_pubkey, st.cfg.server_pubkey);
+        st.reload_config(pk_reloaded, 10_080).unwrap();
+        assert_ne!(st.source("sys").unwrap().identity, inflight_before_pk);
+        assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
+        assert!(st.source("sys").unwrap().running);
+        st.record_success(
+            "sys",
+            inflight_before_pk,
+            "strata-20261220T030500Z-g2".into(),
+            Some("cbt".into()),
+            Some(stale_cbt),
+            10_090,
+        );
+        assert!(!st.source("sys").unwrap().running);
+        assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
     }
 
     #[test]

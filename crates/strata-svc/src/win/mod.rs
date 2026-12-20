@@ -530,6 +530,10 @@ pub fn query_disk_length(
     Ok(len_info.Length as u64)
 }
 
+// Matches `DEFAULT_BLOCK_SIZE` and Win32 `VirtualAlloc` 64 KiB allocation granularity,
+// keeping `FILE_FLAG_NO_BUFFERING` I/O aligned and below `MAX_EXTENT_BYTES` / `SLOT_BUF_BYTES`.
+pub const MAX_SECTOR_SIZE: u32 = 65_536;
+
 pub fn query_sector_size(handle: &OwnedHandle, overlapped_event: Option<&OwnedHandle>) -> u32 {
     let mut geom = DISK_GEOMETRY::default();
     // SAFETY: `geom` is a writable `DISK_GEOMETRY` for `IOCTL_DISK_GET_DRIVE_GEOMETRY`.
@@ -545,7 +549,13 @@ pub fn query_sector_size(handle: &OwnedHandle, overlapped_event: Option<&OwnedHa
         )
     };
     match res {
-        Ok(_) if geom.BytesPerSector >= 512 && geom.BytesPerSector.is_power_of_two() => geom.BytesPerSector,
+        Ok(_)
+            if geom.BytesPerSector >= 512
+                && geom.BytesPerSector <= MAX_SECTOR_SIZE
+                && geom.BytesPerSector.is_power_of_two() =>
+        {
+            geom.BytesPerSector
+        }
         _ => 4096,
     }
 }

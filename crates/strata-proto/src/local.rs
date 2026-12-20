@@ -684,27 +684,44 @@ impl LocalListener {
 #[cfg(unix)]
 pub fn accept_resilient<T>(
     mut accept: impl FnMut() -> io::Result<T>,
+    should_stop: impl Fn() -> bool,
     mut on_transient: impl FnMut(&io::Error),
-) -> io::Result<T> {
+) -> io::Result<Option<T>> {
     loop {
+        if should_stop() {
+            return Ok(None);
+        }
         match accept() {
-            Ok(v) => return Ok(v),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(v) => return Ok(Some(v)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if should_stop() {
+                    return Ok(None);
+                }
+            }
             Err(e) => {
-                let errno = e.raw_os_error().map(rustix::io::Errno::from_raw_os_error);
+                let Some(errno) = e.raw_os_error().map(rustix::io::Errno::from_raw_os_error) else {
+                    return Err(e);
+                };
                 if matches!(
                     errno,
-                    Some(
-                        rustix::io::Errno::BADF
-                            | rustix::io::Errno::INVAL
-                            | rustix::io::Errno::NOTSOCK
-                            | rustix::io::Errno::OPNOTSUPP
-                    )
+                    rustix::io::Errno::BADF
+                        | rustix::io::Errno::INVAL
+                        | rustix::io::Errno::NOTSOCK
+                        | rustix::io::Errno::OPNOTSUPP
                 ) {
                     return Err(e);
                 }
                 on_transient(&e);
-                if matches!(errno, Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)) {
+                if should_stop() {
+                    return Ok(None);
+                }
+                if matches!(
+                    errno,
+                    rustix::io::Errno::MFILE
+                        | rustix::io::Errno::NFILE
+                        | rustix::io::Errno::NOMEM
+                        | rustix::io::Errno::NOBUFS
+                ) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
@@ -760,6 +777,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn accept_resilient_retries_transient_and_propagates_fatal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let mut step = 0u8;
         let mut transients = 0usize;
         let val = accept_resilient(
@@ -771,18 +790,48 @@ mod tests {
                     _ => Ok(42u32),
                 }
             },
+            || false,
             |_| transients += 1,
         )
         .unwrap();
-        assert_eq!(val, 42);
+        assert_eq!(val, Some(42));
         assert_eq!(transients, 1);
 
         let err = accept_resilient::<()>(
             || Err(io::Error::from_raw_os_error(rustix::io::Errno::BADF.raw_os_error())),
+            || false,
             |_| panic!("fatal errno must not invoke on_transient"),
         )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(rustix::io::Errno::BADF.raw_os_error()));
+
+        let non_os = accept_resilient::<()>(
+            || Err(io::Error::other("non-os error")),
+            || false,
+            |_| panic!("non-OS io::Error must fail closed without invoking on_transient"),
+        )
+        .unwrap_err();
+        assert_eq!(non_os.raw_os_error(), None);
+
+        let stop = AtomicBool::new(false);
+        let stopped = accept_resilient::<()>(
+            || {
+                stop.store(true, Ordering::Relaxed);
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"))
+            },
+            || stop.load(Ordering::Relaxed),
+            |_| panic!("EINTR must not invoke on_transient"),
+        )
+        .unwrap();
+        assert_eq!(stopped, None);
+
+        let pre_stopped = accept_resilient::<()>(
+            || panic!("accept must not be called when should_stop is already true"),
+            || true,
+            |_| panic!("on_transient must not be called"),
+        )
+        .unwrap();
+        assert_eq!(pre_stopped, None);
     }
 
     #[cfg(unix)]

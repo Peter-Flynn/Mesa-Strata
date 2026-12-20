@@ -39,8 +39,9 @@ use crate::bitmap::BlockMask;
 use crate::coalesce::{DEFAULT_MAX_GAP_BYTES, DEFAULT_MAX_RUN_BYTES, ReadRun, coalesce_runs};
 use crate::exclusions::ExclusionSet;
 use crate::win::{
-    FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, create_manual_reset_event, device_io_control, ioctl_no_data,
-    last_os_error, last_win32_error, open_device, query_disk_length, query_sector_size, set_low_io_priority,
+    FILE_SHARE_ALL, MAX_SECTOR_SIZE, OwnedHandle, PageAlignedBuf, create_manual_reset_event, device_io_control,
+    ioctl_no_data, last_os_error, last_win32_error, open_device, query_disk_length, query_sector_size,
+    set_low_io_priority,
 };
 
 pub const QUEUE_DEPTH: usize = 32;
@@ -162,8 +163,8 @@ fn query_geometry(handle: &OwnedHandle, event: &OwnedHandle, shadow_dev: &str) -
     } {
         Ok(returned) if (returned as usize) >= size_of::<NTFS_VOLUME_DATA_BUFFER>() => {
             let bytes_per_sector = if ntfs.BytesPerSector >= 512
+                && ntfs.BytesPerSector <= MAX_SECTOR_SIZE
                 && ntfs.BytesPerSector.is_power_of_two()
-                && ntfs.BytesPerSector <= SLOT_BUF_BYTES as u32
             {
                 ntfs.BytesPerSector
             } else {
@@ -682,6 +683,15 @@ impl IocpVolumeReader {
         let OpenedVolumeLayout { handle, event: split_event, geometry, block_size, .. } = layout;
         if block_size == 0 || !block_size.is_power_of_two() || u64::from(block_size) > DEFAULT_MAX_RUN_BYTES {
             bail!("invalid block_size {block_size} for IocpVolumeReader");
+        }
+        if geometry.bytes_per_sector == 0
+            || !geometry.bytes_per_sector.is_power_of_two()
+            || geometry.bytes_per_sector > block_size
+        {
+            bail!(
+                "invalid bytes_per_sector {} for block_size {block_size} in IocpVolumeReader",
+                geometry.bytes_per_sector
+            );
         }
 
         let runs: Arc<[ReadRun]> = Arc::from(coalesce_runs(

@@ -21,7 +21,14 @@ pub fn init_logging() {
 }
 
 pub(crate) fn accept_resilient(listener: &LocalListener, label: &str) -> std::io::Result<LocalSock> {
-    strata_proto::local::accept_resilient(|| listener.accept(), |e| log::warn!("{label} accept failed: {e}"))
+    match strata_proto::local::accept_resilient(
+        || listener.accept(),
+        || false,
+        |e| log::warn!("{label} accept failed: {e}"),
+    )? {
+        Some(sock) => Ok(sock),
+        None => unreachable!("should_stop is always false"),
+    }
 }
 
 pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>, sd_fds: Vec<(Option<String>, OwnedFd)>) -> anyhow::Result<()> {

@@ -337,13 +337,19 @@ impl RestoreToken {
     }
 
     pub fn parse_cli_arg(spec: &str) -> Result<Self, String> {
-        Self::parse_cli_arg_from(spec, std::io::stdin().lock())
+        if spec == "-" { Self::parse_cli_arg_from(spec, std::io::stdin().lock()) } else { Self::parse(spec) }
     }
 
-    fn parse_cli_arg_from(spec: &str, mut stdin: impl std::io::Read) -> Result<Self, String> {
+    fn parse_cli_arg_from(spec: &str, stdin: impl std::io::Read) -> Result<Self, String> {
         if spec == "-" {
-            let mut text = Zeroizing::new(String::new());
-            stdin.read_to_string(&mut text).map_err(|e| format!("reading restore token from stdin: {e}"))?;
+            // Pre-allocate 256 bytes so normal 32-byte tokens never reallocate unzeroized heap
+            // copies, and cap the read at 257 bytes so stdin memory stays strictly bounded.
+            let mut text = Zeroizing::new(String::with_capacity(256));
+            std::io::Read::read_to_string(&mut std::io::Read::take(stdin, 257), &mut text)
+                .map_err(|e| format!("reading restore token from stdin: {e}"))?;
+            if text.len() > 256 {
+                return Err("restore token from stdin is too long".to_string());
+            }
             Self::parse(&text)
         } else {
             Self::parse(spec)
@@ -580,6 +586,14 @@ mod tests {
                 .unwrap()
                 .derive_public_key(),
             tok.derive_public_key()
+        );
+        assert_eq!(
+            RestoreToken::parse_cli_arg_from("-", vec![b'A'; 257].as_slice()).unwrap_err(),
+            "restore token from stdin is too long"
+        );
+        assert_eq!(
+            RestoreToken::parse_cli_arg_from("-", std::io::repeat(b'A')).unwrap_err(),
+            "restore token from stdin is too long"
         );
 
         let mut bad = enc.as_bytes().to_vec();

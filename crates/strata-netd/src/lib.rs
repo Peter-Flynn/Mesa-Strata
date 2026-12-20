@@ -726,13 +726,14 @@ pub fn accept_loop(
     stop: Option<Arc<AtomicBool>>,
 ) -> anyhow::Result<()> {
     loop {
-        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
-            return Ok(());
-        }
-        let (tcp, peer) = strata_proto::local::accept_resilient(
+        let Some((tcp, peer)) = strata_proto::local::accept_resilient(
             || listener.accept(),
+            || stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)),
             |e| log::warn!("strata-netd accept failed: {e}"),
-        )?;
+        )?
+        else {
+            return Ok(());
+        };
         if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Ok(());
         }

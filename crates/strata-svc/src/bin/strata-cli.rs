@@ -360,10 +360,28 @@ mod win_cli {
         res
     }
 
+    fn admin_send_req(p: &mut pipe::PipeEnd, req: &CliReq) -> anyhow::Result<()> {
+        match send_msg(p, req) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // On overload, the daemon writes a `CliResp::Err` and closes its pipe handle without
+                // reading the request, so our write fails with `BrokenPipe` while the error remains buffered.
+                let broken_pipe = err
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<io::Error>())
+                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::BrokenPipe);
+                if broken_pipe && let Ok(Some(CliResp::Err { message })) = recv_msg::<_, CliResp>(p) {
+                    bail!("strata-svc: {message}");
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn admin_call_list(req: &CliReq) -> anyhow::Result<Vec<CliResp>> {
         let mut p = pipe::connect_admin_pipe(ADMIN_PIPE_NAME)
             .context("connecting to strata-svc (is the MesaStrata service running?)")?;
-        send_msg(&mut p, req)?;
+        admin_send_req(&mut p, req)?;
         let mut out = Vec::new();
         loop {
             let Some(resp) = recv_msg::<_, CliResp>(&mut p)? else {
@@ -380,7 +398,7 @@ mod win_cli {
     fn admin_call_one(req: &CliReq) -> anyhow::Result<CliResp> {
         let mut p = pipe::connect_admin_pipe(ADMIN_PIPE_NAME)
             .context("connecting to strata-svc (is the MesaStrata service running?)")?;
-        send_msg(&mut p, req)?;
+        admin_send_req(&mut p, req)?;
         let Some(resp) = recv_msg::<_, CliResp>(&mut p)? else {
             bail!("strata-svc closed admin pipe unexpectedly");
         };

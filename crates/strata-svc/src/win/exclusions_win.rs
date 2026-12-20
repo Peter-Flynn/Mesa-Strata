@@ -403,9 +403,7 @@ impl<'a> ExclusionCollector<'a> {
         Ok(())
     }
 
-    /// Collects file cluster extents for `full_path`, skipping reparse points.
-    /// Returns `Ok(true)` if `full_path` is a non-reparse directory (closing its handle before return).
-    fn collect_file_extents(&mut self, full_path: &str) -> anyhow::Result<bool> {
+    fn collect_file_extents(&mut self, full_path: &str) -> anyhow::Result<()> {
         self.check_cancel()?;
         // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following symlinks/junctions out of the shadow copy.
         let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
@@ -422,7 +420,7 @@ impl<'a> ExclusionCollector<'a> {
                 if !matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
                     log::debug!("skipping exclusion file {full_path}: CreateFileW error {err}");
                 }
-                return Ok(false);
+                return Ok(());
             }
         };
 
@@ -430,13 +428,10 @@ impl<'a> ExclusionCollector<'a> {
         // SAFETY: `handle` is an open Win32 file/directory handle and `info` is a writable stack local.
         if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
             log::debug!("GetFileInformationByHandle({full_path}) failed: error {}", last_win32_error());
-            return Ok(false);
+            return Ok(());
         }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Ok(false);
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return Ok(true);
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+            return Ok(());
         }
 
         match self.query_retrieval_pointers(&handle) {
@@ -452,7 +447,7 @@ impl<'a> ExclusionCollector<'a> {
             }
             Err(RetrievalErr::Win32(_)) => {}
         }
-        Ok(false)
+        Ok(())
     }
 
     fn walk_all_files(&mut self, rel_dir: &str, depth: usize) -> anyhow::Result<()> {
@@ -474,7 +469,7 @@ impl<'a> ExclusionCollector<'a> {
                 if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                     self.walk_all_files(&child_rel, depth + 1)?;
                 } else {
-                    let _ = self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
+                    self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
                 }
             }
             if !find.next(&mut data) {
@@ -493,15 +488,9 @@ impl<'a> ExclusionCollector<'a> {
         if depth >= MAX_WALK_DEPTH {
             return Ok(());
         }
-        if !has_wildcard(leaf) {
-            // Direct-probe literal leaves even when `recursive` is true so rules like
-            // `%SystemRoot%\System32\dhcp\backup /s` do not enumerate the entire parent directory.
-            let child_rel = join_rel(rel_dir, leaf);
-            let target = join_shadow(self.shadow_root, &child_rel);
-            if self.collect_file_extents(&target)? && recursive {
-                self.walk_all_files(&child_rel, depth + 1)?;
-            }
-            return Ok(());
+        if !recursive && !has_wildcard(leaf) {
+            let target = join_shadow(self.shadow_root, &join_rel(rel_dir, leaf));
+            return self.collect_file_extents(&target);
         }
 
         let pattern = to_wide(&format!(r"{}\*", join_shadow(self.shadow_root, rel_dir)));
@@ -525,7 +514,7 @@ impl<'a> ExclusionCollector<'a> {
                         }
                     }
                 } else if matches {
-                    let _ = self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
+                    self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
                 }
             }
             if !find.next(&mut data) {

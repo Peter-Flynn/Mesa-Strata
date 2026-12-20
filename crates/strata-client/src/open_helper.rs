@@ -1131,7 +1131,11 @@ impl OpenServer {
             sweep_stale_mounts();
         }
         loop {
-            let sock = accept_resilient(|| listener.accept(), |e| log::warn!("strata-open accept failed: {e}"))?;
+            let Some(sock) =
+                accept_resilient(|| listener.accept(), || false, |e| log::warn!("strata-open accept failed: {e}"))?
+            else {
+                return Ok(());
+            };
             let Some(permit) = self.sem.try_acquire() else {
                 log::warn!("strata-open connection cap ({}) reached; dropping connection", self.sem.max());
                 drop(sock);
