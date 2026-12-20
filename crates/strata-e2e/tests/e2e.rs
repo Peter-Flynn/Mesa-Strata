@@ -1850,7 +1850,9 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
         w.server.get_prop("tank/strata/nas/blk/vm1", "strata:in_progress")?.is_some(),
         "mid-backup client crash should leave strata:in_progress set"
     );
-    ensure!(w.server.snapshots("tank/strata/nas/blk/vm1", &[])?.is_empty(), "uncommitted crash created snapshot");
+    let mid_snaps: Vec<String> =
+        w.server.snapshots("tank/strata/nas/blk/vm1", &[])?.into_iter().map(|s| s.name).collect();
+    ensure!(mid_snaps == vec!["ckpt-1"], "expected only ephemeral @ckpt-1 after checkpoint crash, got {mid_snaps:?}");
 
     // Reconnect and resume cleanly: checkpointed blocks are skipped and final snapshot is byte-exact.
     w.set_env(&[("STRATA_E2E_CHECKPOINT_BYTES", "262144")])?;
@@ -1868,6 +1870,9 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
         w.server.get_prop("tank/strata/nas/blk/vm1", "strata:in_progress")?.is_none(),
         "strata:in_progress not cleared after resumed commit"
     );
+    let final_snaps: Vec<String> =
+        w.server.snapshots("tank/strata/nas/blk/vm1", &[])?.into_iter().map(|s| s.name).collect();
+    ensure!(final_snaps == vec![s1.clone()], "expected @ckpt-* cleaned up on commit, got {final_snaps:?}");
 
     let restored = w.path("vm-crash-restored.img");
     let (st, _, err) = w.client_cmd("crash.json", &["restore", "vm1", &s1, "--to", restored.to_str().unwrap()])?;

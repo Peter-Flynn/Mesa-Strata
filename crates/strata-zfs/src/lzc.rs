@@ -1,5 +1,6 @@
-//! libzfs_core bindings for the hot-path operations: snapshot, hold, release, holds, send,
-//! destroy, bookmark. Linked only with the `lzc` feature.
+//! libzfs_core bindings for hot-path ZFS operations: snapshot, hold, release, get_holds,
+//! destroy_snaps, destroy, clone, rollback, bookmark, destroy_bookmarks, and resumed send
+//! (`lzc_send_resume`). Linked only with the `lzc` feature.
 
 #[cfg(feature = "lzc")]
 mod ffi {

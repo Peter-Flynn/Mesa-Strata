@@ -8,7 +8,7 @@ use anyhow::{Context, bail};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::fs::atomic_write_file;
 use strata_proto::local::LocalSock;
-use strata_proto::names::{utc_readable, valid_name};
+use strata_proto::names::{DurationError, parse_duration_secs, utc_readable, valid_name};
 use strata_proto::zipc::{ZReq, ZResp};
 use strata_zfs::Zfs;
 use zeroize::Zeroizing;
@@ -16,7 +16,9 @@ use zeroize::Zeroizing;
 use crate::auth::MAX_RESTORE_TOKEN_TTL_SECS;
 use crate::config::ServerConfig;
 use crate::mountd::MountClient;
-use crate::ops::{BASE_HOLD, LocatedSource, SourceSet, locate_source, member_source};
+use crate::ops::{
+    BASE_HOLD, ListSourcesError, LocatedSource, SourceSet, SourceTree, list_client_sources, locate_source,
+};
 
 pub struct SourceStatus {
     pub client: String,
@@ -34,21 +36,10 @@ impl SourceStatus {
             return true;
         }
         match (&self.newest, self.interval) {
-            (Some((_, t)), Some(i)) => now - t > 2 * i as i64,
+            (Some((_, t)), Some(i)) if i > 0 => i128::from(now) - i128::from(*t) > i128::from(i) * 2,
             _ => false,
         }
     }
-}
-
-fn tree_source_names(zfs: &dyn Zfs, parent: &str) -> anyhow::Result<std::collections::BTreeSet<String>> {
-    if !zfs.exists(parent)? {
-        return Ok(std::collections::BTreeSet::new());
-    }
-    Ok(zfs
-        .children(parent)?
-        .iter()
-        .filter_map(|c| member_source(c.rsplit('/').next().unwrap_or_default()).map(str::to_string))
-        .collect())
 }
 
 pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceStatus>> {
@@ -64,21 +55,19 @@ pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceSt
         }
         let ds_parent = cfg.client_ds(&client);
         let blk_parent = cfg.client_blk(&client);
-        let ds_names = tree_source_names(zfs, &ds_parent)?;
-        let blk_names = tree_source_names(zfs, &blk_parent)?;
-        if let Some(dup) = ds_names.intersection(&blk_names).next() {
-            bail!("client {client}: source {dup} exists under both ds/ and blk/");
-        }
-        let mut sources: Vec<(String, &str)> = Vec::with_capacity(ds_names.len() + blk_names.len());
-        for s in ds_names {
-            sources.push((s, &ds_parent));
-        }
-        for s in blk_names {
-            sources.push((s, &blk_parent));
-        }
-        sources.sort_by(|a, b| a.0.cmp(&b.0));
+        let sources = match list_client_sources(zfs, &ds_parent, &blk_parent) {
+            Ok(s) => s,
+            Err(ListSourcesError::Collision(dup)) => {
+                bail!("client {client}: source {dup} exists under both ds/ and blk/");
+            }
+            Err(ListSourcesError::Zfs(e)) => return Err(e.into()),
+        };
 
-        for (source, parent) in sources {
+        for (source, tree) in sources {
+            let parent = match tree {
+                SourceTree::Dataset => &ds_parent,
+                SourceTree::Block => &blk_parent,
+            };
             let set = SourceSet::load(zfs, parent, &source)?;
             let newest = set.head().map(|(_, s)| s);
             let mut used = 0;
@@ -189,18 +178,11 @@ pub fn pubkey_from_path(path: Option<&Path>) -> anyhow::Result<Ed25519PublicKey>
 }
 
 pub fn parse_ttl(spec: &str) -> anyhow::Result<u64> {
-    let spec = spec.trim();
-    let (num, mult) = if let Some(n) = spec.strip_suffix('s') {
-        (n, 1u64)
-    } else if let Some(n) = spec.strip_suffix('m') {
-        (n, 60u64)
-    } else if let Some(n) = spec.strip_suffix('h') {
-        (n, 3600u64)
-    } else {
-        (spec, 1u64)
-    };
-    let secs = num.parse::<u64>().with_context(|| format!("invalid ttl {spec:?}"))?.saturating_mul(mult);
-    if secs == 0 || secs > MAX_RESTORE_TOKEN_TTL_SECS {
+    let secs = parse_duration_secs(spec).map_err(|e| match e {
+        DurationError::Invalid => anyhow::anyhow!("invalid ttl {spec:?}"),
+        DurationError::Overflow => anyhow::anyhow!("ttl {spec:?} overflows"),
+    })?;
+    if !(1..=MAX_RESTORE_TOKEN_TTL_SECS).contains(&secs) {
         bail!("ttl must be between 1s and {MAX_RESTORE_TOKEN_TTL_SECS}s");
     }
     Ok(secs)
@@ -336,5 +318,21 @@ mod tests {
                 .unwrap()
                 .contains("strata_source_stale{client=\"retired\",source=\"home\"} 1")
         );
+
+        let mk = |t: i64, interval: Option<u64>| SourceStatus {
+            client: "c".into(),
+            source: "s".into(),
+            snapshots: 1,
+            newest: Some(("s1".into(), t)),
+            interval,
+            used: 0,
+            configured: true,
+        };
+        assert!(!mk(100, Some(u64::MAX)).stale(1000));
+        assert!(!mk(100, Some(0)).stale(1000));
+        assert!(mk(i64::MIN, Some(60)).stale(i64::MAX));
+        assert_eq!(parse_ttl("30m").unwrap(), 1800);
+        assert!(parse_ttl("0s").is_err());
+        assert!(parse_ttl("99999999999999999999w").is_err());
     }
 }

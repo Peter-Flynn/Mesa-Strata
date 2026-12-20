@@ -156,7 +156,7 @@ fn abort_after_pipe_err(
     Ok(())
 }
 
-fn forward_block_restore_pipe(s: &mut Session, fd: OwnedFd) -> anyhow::Result<()> {
+fn forward_block_restore_pipe(s: &mut Session, fd: OwnedFd) -> anyhow::Result<Option<String>> {
     let mut pipe = File::from(fd);
     loop {
         match ReadOp::read_from(&mut pipe) {
@@ -166,14 +166,19 @@ fn forward_block_restore_pipe(s: &mut Session, fd: OwnedFd) -> anyhow::Result<()
             Ok(Some(ReadOp::Discard { offset, len })) => {
                 s.writer.send(&Msg::Discard { offset, len })?;
             }
-            Ok(Some(ReadOp::Done)) | Ok(None) => break,
+            Ok(Some(ReadOp::Done)) => return Ok(None),
+            Ok(None) => {
+                let msg = "block restore pipe closed before Done".to_string();
+                log::warn!("{msg}");
+                return Ok(Some(msg));
+            }
             Err(e) => {
-                log::warn!("block restore pipe read error: {e}");
-                break;
+                let msg = format!("block restore pipe read error: {e}");
+                log::warn!("{msg}");
+                return Ok(Some(msg));
             }
         }
     }
-    Ok(())
 }
 
 fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
@@ -491,13 +496,26 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                                     s.writer.set_compression(Compression::Off);
                                 }
                                 let mut pipe = File::from(fd);
-                                let mut buf = vec![0u8; ZFS_CHUNK];
+                                let mut chunk = Msg::ZfsChunk(vec![0u8; ZFS_CHUNK]);
                                 loop {
-                                    let n = pipe.read(&mut buf)?;
+                                    let n = {
+                                        let Msg::ZfsChunk(ref mut buf) = chunk else { unreachable!() };
+                                        buf.resize(ZFS_CHUNK, 0);
+                                        loop {
+                                            match pipe.read(buf) {
+                                                Ok(n) => break n,
+                                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                                Err(e) => return Err(e.into()),
+                                            }
+                                        }
+                                    };
                                     if n == 0 {
                                         break;
                                     }
-                                    s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec()))?;
+                                    if let Msg::ZfsChunk(ref mut buf) = chunk {
+                                        buf.truncate(n);
+                                    }
+                                    s.writer.send(&chunk)?;
                                 }
                                 s.writer.flush()?;
                                 if raw {
@@ -511,11 +529,12 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                             }
                             (ZResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
                                 s.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size })?;
-                                forward_block_restore_pipe(&mut s, fd)?;
+                                let pipe_err = forward_block_restore_pipe(&mut s, fd)?;
                                 s.writer.flush()?;
-                                let reply = match z.call(&ZReq::RestoreStatus)? {
-                                    ZResp::Ok => Msg::RestoreDone,
-                                    other => zresp_to_msg(other),
+                                let reply = match (z.call(&ZReq::RestoreStatus)?, pipe_err) {
+                                    (ZResp::Ok, None) => Msg::RestoreDone,
+                                    (ZResp::Ok, Some(e)) => Msg::Error { code: ErrorCode::Internal, message: e },
+                                    (other, _) => zresp_to_msg(other),
                                 };
                                 s.writer.send_now(&reply)?;
                             }
@@ -551,10 +570,16 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                                         s.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size })?;
                                         sent_ready = true;
                                     }
-                                    forward_block_restore_pipe(&mut s, fd)?;
-                                    match z.call(&ZReq::RestoreStatus)? {
-                                        ZResp::Ok => {}
-                                        other => {
+                                    let pipe_err = forward_block_restore_pipe(&mut s, fd)?;
+                                    match (z.call(&ZReq::RestoreStatus)?, pipe_err) {
+                                        (ZResp::Ok, None) => {}
+                                        (ZResp::Ok, Some(e)) => {
+                                            s.writer.flush()?;
+                                            s.writer.send_now(&Msg::Error { code: ErrorCode::Internal, message: e })?;
+                                            failed = true;
+                                            break;
+                                        }
+                                        (other, _) => {
                                             s.writer.flush()?;
                                             s.writer.send_now(&zresp_to_msg(other))?;
                                             failed = true;
@@ -722,15 +747,30 @@ pub fn accept_loop(
         drop(tcp);
         drop(zfsd_sock);
         let mut auth_pipe = child.stdout.take();
-        std::thread::spawn(move || {
+        let child = Arc::new(Mutex::new(Some(child)));
+        let child_reap = child.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
             if let Some(mut r) = auth_pipe.take() {
                 let mut b = [0u8; 1];
-                let _ = r.read(&mut b);
+                while let Err(e) = r.read(&mut b) {
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        break;
+                    }
+                }
             }
             // Auth either succeeded (1 byte written) or worker exited/failed; release pre-auth slot.
             drop(permit);
-            let _ = child.wait();
+            if let Some(mut c) = child_reap.lock().unwrap().take() {
+                let _ = c.wait();
+            }
         });
+        if let Err(e) = spawned {
+            log::error!("{peer}: spawning worker reaper thread failed: {e}");
+            if let Some(mut c) = child.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
     }
     Ok(())
 }

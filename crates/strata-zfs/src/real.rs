@@ -1,5 +1,6 @@
-//! Real pools: libzfs_core for snapshot, hold, release, holds, send, destroy and bookmark;
-//! the `zfs` command (`-Hp` where it prints) for receive and everything else.
+//! Real pools: `libzfs_core` for snapshot, hold, release, holds, destroy, clone, rollback,
+//! bookmark, and resumed send; the `zfs` command (`-Hp` where it prints) for killable
+//! non-resumed send, receive, and everything else.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -52,6 +53,17 @@ impl Real {
             Err(ZfsError::Failed(what))
         }
     }
+}
+
+fn spawn_child_job(mut cmd: Command, what: String) -> Result<Job> {
+    let mut child = cmd.stderr(Stdio::piped()).spawn()?;
+    let mut err = child.stderr.take().unwrap();
+    let stderr = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    Ok(Job::Child { child: Some(child), what, stderr: Some(stderr) })
 }
 
 fn opt(v: &str) -> Option<String> {
@@ -254,15 +266,8 @@ impl Zfs for Real {
         if let Some(base) = from {
             cmd.arg("-i").arg(base);
         }
-        cmd.arg(snap).stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let mut err = child.stderr.take().unwrap();
-        let stderr = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = err.read_to_string(&mut s);
-            s
-        });
-        Ok(Job::Child { child: Some(child), what: format!("zfs send {snap}"), stderr: Some(stderr) })
+        cmd.arg(snap).stdin(Stdio::null()).stdout(Stdio::from(out));
+        spawn_child_job(cmd, format!("zfs send {snap}"))
     }
 
     fn receive(&self, target: &str, opts: &RecvOpts) -> Result<Receiving> {
@@ -281,18 +286,8 @@ impl Zfs for Real {
         if let Some(o) = &opts.origin {
             cmd.arg("-o").arg(format!("origin={o}"));
         }
-        cmd.arg(target).stdin(Stdio::from(r)).stdout(Stdio::null()).stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let mut err = child.stderr.take().unwrap();
-        let stderr = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = err.read_to_string(&mut s);
-            s
-        });
-        Ok(Receiving {
-            stdin: w,
-            job: Job::Child { child: Some(child), what: format!("zfs receive {target}"), stderr: Some(stderr) },
-        })
+        cmd.arg(target).stdin(Stdio::from(r)).stdout(Stdio::null());
+        Ok(Receiving { stdin: w, job: spawn_child_job(cmd, format!("zfs receive {target}"))? })
     }
 
     fn receive_abort(&self, ds: &str) -> Result<()> {

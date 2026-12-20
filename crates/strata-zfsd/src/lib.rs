@@ -13,11 +13,38 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
-use strata_proto::local::LocalListener;
+use strata_proto::local::{LocalListener, LocalSock};
 use strata_zfs::Zfs;
 
 pub fn init_logging() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).format_timestamp(None).init();
+}
+
+pub(crate) fn accept_resilient(listener: &LocalListener, label: &str) -> std::io::Result<LocalSock> {
+    loop {
+        match listener.accept() {
+            Ok(sock) => return Ok(sock),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let errno = e.raw_os_error().map(rustix::io::Errno::from_raw_os_error);
+                if matches!(
+                    errno,
+                    Some(
+                        rustix::io::Errno::BADF
+                            | rustix::io::Errno::INVAL
+                            | rustix::io::Errno::NOTSOCK
+                            | rustix::io::Errno::OPNOTSUPP
+                    )
+                ) {
+                    return Err(e);
+                }
+                log::warn!("{label} accept failed: {e}");
+                if matches!(errno, Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
 }
 
 pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>, sd_fds: Vec<(Option<String>, OwnedFd)>) -> anyhow::Result<()> {

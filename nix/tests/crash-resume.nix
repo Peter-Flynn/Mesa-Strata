@@ -213,7 +213,8 @@ in
             timeout=dt.timedelta(seconds=240),
         )
         assert block_in_progress() == "1", f"expected strata:in_progress=1, got {block_in_progress()!r}"
-        assert server.succeed("zfs list -H -t snapshot -o name tank/strata/client/blk/blkbig").strip() == ""
+        mid_snaps = server.succeed("zfs list -H -t snapshot -o name tank/strata/client/blk/blkbig").split()
+        assert mid_snaps == ["tank/strata/client/blk/blkbig@ckpt-1"], mid_snaps
 
     with subtest("block resume rebuilds stale hashes.l1, repairs reverted blocks, and commits intact"):
         # Simulate a crash strictly between fdatasync(hashes) and fdatasync(hashes.l1) by

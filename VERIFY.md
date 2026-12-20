@@ -39,7 +39,7 @@ Latest result: not run yet.
 
 Verifies on real OpenZFS 2.4.4 under a 40 mbit `tc tbf` link (polling `zfs get used` and persisted `hashes.l1` instead of sleeps, with clean post-crash `zpool import` and zero 60s boot stall):
 - **Dataset streams:** `receive_resume_token` state survives a server power cut and a client power cut mid-stream (160 MiB), the resume token advances (`tok2 != tok1`) after server cleanup, `lzc_send_resume` completes the transfer, and the restored dataset matches byte for byte.
-- **Block storage:** a client power cut mid-transfer after the 256 MiB checkpoint preserves `strata:in_progress` and synced checkpoint state on the server; simulating a stale `hashes.l1` (between `fdatasync(hashes)` and `fdatasync(hashes.l1)`) while reverting group 0 and mutating block 16 on the client proves `rebuild_l1_from_l0()` prevents silent corruption, skips unchanged checkpointed groups, clears `strata:in_progress` on commit, restores `0400` modes, and restores byte for byte.
+- **Block storage:** a client power cut mid-transfer after the 256 MiB checkpoint preserves `strata:in_progress` and ephemeral `@ckpt-1` on the server; corrupting working `hashes.l1` while reverting group 0 and mutating block 16 on the client proves crash-resume unmounts and runs `lzc_rollback` to `@ckpt-1` plus `rebuild_l1_from_l0()`, skips unchanged checkpointed groups, clears `strata:in_progress` and destroys `@ckpt-*` on commit, restores `0400` modes, and restores byte for byte.
 
 The sandbox cannot crash a kernel holding a real pool.
 

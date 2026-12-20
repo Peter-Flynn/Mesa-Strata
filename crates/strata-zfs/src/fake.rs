@@ -202,6 +202,17 @@ impl State {
     fn has_clones(&self, full: &str) -> bool {
         self.datasets.values().any(|d| d.origin.as_deref() == Some(full))
     }
+    fn inherited_prop(&self, mut ds: &str, prop: &str) -> Option<&str> {
+        loop {
+            if let Some(v) = self.datasets.get(ds).and_then(|d| d.props.get(prop)) {
+                return Some(v.as_str());
+            }
+            match ds.rsplit_once('/') {
+                Some((parent, _)) => ds = parent,
+                None => return None,
+            }
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -250,12 +261,14 @@ impl Fake {
 
     fn put_blob(&self, data: &[u8]) -> Result<String> {
         use sha2::Digest;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = hex::encode(sha2::Sha256::digest(data));
         let dir = self.root.join("blobs");
         let path = dir.join(&name);
         if !path.exists() {
             std::fs::create_dir_all(&dir)?;
-            let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
             std::fs::write(&tmp, data)?;
             std::fs::rename(&tmp, &path)?;
         }
@@ -800,18 +813,7 @@ impl Zfs for Fake {
                 "mounted" => (d.kind == DsType::Filesystem).then(|| if d.mounted { "yes" } else { "no" }.into()),
                 "origin" => d.origin.clone(),
                 "encryption" => Some(d.props.get("encryption").cloned().unwrap_or_else(|| "off".into())),
-                _ => {
-                    let mut name = ds.to_string();
-                    loop {
-                        if let Some(v) = st.datasets.get(&name).and_then(|d| d.props.get(prop)) {
-                            break Some(v.clone());
-                        }
-                        match name.rsplit_once('/') {
-                            Some((parent, _)) => name = parent.to_string(),
-                            None => break None,
-                        }
-                    }
-                }
+                _ => st.inherited_prop(ds, prop).map(str::to_string),
             })
         })
     }
@@ -838,20 +840,10 @@ impl Zfs for Fake {
             for (k, v) in props {
                 d.props.insert(k.to_string(), v.to_string());
             }
-            let inherited = |prop: &str| {
-                let mut cur = parent.to_string();
-                loop {
-                    if let Some(v) = st.datasets.get(&cur).and_then(|x| x.props.get(prop)) {
-                        return Some(v.as_str());
-                    }
-                    match cur.rsplit_once('/') {
-                        Some((p, _)) => cur = p.to_string(),
-                        None => return None,
-                    }
-                }
-            };
-            let canmount = d.props.get("canmount").map(String::as_str).or_else(|| inherited("canmount"));
-            let mountpoint = d.props.get("mountpoint").map(String::as_str).or_else(|| inherited("mountpoint"));
+            let canmount =
+                d.props.get("canmount").map(String::as_str).or_else(|| st.inherited_prop(parent, "canmount"));
+            let mountpoint =
+                d.props.get("mountpoint").map(String::as_str).or_else(|| st.inherited_prop(parent, "mountpoint"));
             d.mounted = !matches!(canmount, Some("off" | "noauto")) && mountpoint != Some("none");
             st.datasets.insert(ds.to_string(), d);
             std::fs::create_dir_all(self.ds_files_dir(ds))?;
@@ -1194,21 +1186,13 @@ impl Zfs for Fake {
             for (k, v) in props {
                 d.props.insert(k.to_string(), v.to_string());
             }
-            let inherited = |prop: &str| {
-                let mut cur = parent.to_string();
-                loop {
-                    if let Some(v) = st.datasets.get(&cur).and_then(|x| x.props.get(prop)) {
-                        return Some(v.as_str());
-                    }
-                    match cur.rsplit_once('/') {
-                        Some((p, _)) => cur = p.to_string(),
-                        None => return None,
-                    }
-                }
-            };
-            let canmount = d.props.get("canmount").map(String::as_str).or_else(|| inherited("canmount"));
-            let mountpoint = d.props.get("mountpoint").map(String::as_str).or_else(|| inherited("mountpoint"));
-            let readonly = d.props.get("readonly").map(String::as_str).or_else(|| inherited("readonly")) == Some("on");
+            let canmount =
+                d.props.get("canmount").map(String::as_str).or_else(|| st.inherited_prop(parent, "canmount"));
+            let mountpoint =
+                d.props.get("mountpoint").map(String::as_str).or_else(|| st.inherited_prop(parent, "mountpoint"));
+            let readonly =
+                d.props.get("readonly").map(String::as_str).or_else(|| st.inherited_prop(parent, "readonly"))
+                    == Some("on");
             d.mounted =
                 kind == DsType::Filesystem && !matches!(canmount, Some("off" | "noauto")) && mountpoint != Some("none");
             if kind == DsType::Filesystem {

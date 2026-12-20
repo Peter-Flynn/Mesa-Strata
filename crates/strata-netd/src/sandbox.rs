@@ -41,6 +41,8 @@ mod linux {
     const BPF_W: u16 = 0x00;
     const BPF_ABS: u16 = 0x20;
     const BPF_JEQ: u16 = 0x10;
+    #[cfg(target_arch = "x86_64")]
+    const BPF_JGE: u16 = 0x30;
     const BPF_K: u16 = 0x00;
 
     const SECCOMP_DATA_NR_OFF: u32 = 0;
@@ -53,6 +55,8 @@ mod linux {
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: u32 = 0xC000_003E;
     #[cfg(target_arch = "x86_64")]
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    #[cfg(target_arch = "x86_64")]
     const DENIED_SYSCALLS: &[u32] = &[
         17,  // pread64
         18,  // pwrite64
@@ -63,15 +67,29 @@ mod linux {
         50,  // listen
         53,  // socketpair
         59,  // execve
+        76,  // truncate
         77,  // ftruncate
         85,  // creat
         91,  // fchmod
         93,  // fchown
+        101, // ptrace
+        260, // fchownat
+        268, // fchmodat
         285, // fallocate
         288, // accept4
+        295, // preadv
+        296, // pwritev
         304, // open_by_handle_at
+        310, // process_vm_readv
+        311, // process_vm_writev
         322, // execveat
+        327, // preadv2
+        328, // pwritev2
         425, // io_uring_setup
+        428, // open_tree
+        434, // pidfd_open
+        438, // pidfd_getfd
+        452, // fchmodat2
         #[cfg(not(feature = "fault-injection"))]
         2, // open
         #[cfg(not(feature = "fault-injection"))]
@@ -84,12 +102,18 @@ mod linux {
     const AUDIT_ARCH: u32 = 0xC000_00B7;
     #[cfg(target_arch = "aarch64")]
     const DENIED_SYSCALLS: &[u32] = &[
+        45,  // truncate
         46,  // ftruncate
         47,  // fallocate
         52,  // fchmod
+        53,  // fchmodat
+        54,  // fchownat
         55,  // fchown
         67,  // pread64
         68,  // pwrite64
+        69,  // preadv
+        70,  // pwritev
+        117, // ptrace
         198, // socket
         199, // socketpair
         200, // bind
@@ -99,8 +123,16 @@ mod linux {
         221, // execve
         242, // accept4
         265, // open_by_handle_at
+        270, // process_vm_readv
+        271, // process_vm_writev
         281, // execveat
+        286, // preadv2
+        287, // pwritev2
         425, // io_uring_setup
+        428, // open_tree
+        434, // pidfd_open
+        438, // pidfd_getfd
+        452, // fchmodat2
         #[cfg(not(feature = "fault-injection"))]
         56, // openat
         #[cfg(not(feature = "fault-injection"))]
@@ -155,11 +187,19 @@ mod linux {
     pub fn install_worker_seccomp() -> io::Result<()> {
         rustix::thread::set_no_new_privs(true).map_err(io::Error::from)?;
         let n = DENIED_SYSCALLS.len();
-        let mut filter = Vec::with_capacity(n + 6);
+        assert!(n <= u8::MAX as usize);
+        let mut filter = Vec::with_capacity(n + 8);
         filter.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_ARCH_OFF });
         filter.push(SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: AUDIT_ARCH });
         filter.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
         filter.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_NR_OFF });
+        #[cfg(target_arch = "x86_64")]
+        {
+            // x32-ABI syscalls share AUDIT_ARCH_X86_64 with bit 30 set and would otherwise
+            // bypass the native x86_64 denylist below.
+            filter.push(SockFilter { code: BPF_JMP | BPF_JGE | BPF_K, jt: 0, jf: 1, k: X32_SYSCALL_BIT });
+            filter.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
+        }
         for (i, &nr) in DENIED_SYSCALLS.iter().enumerate() {
             // Jump past remaining JEQ checks and the ALLOW instruction onto ERRNO(EPERM).
             filter.push(SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: (n - i) as u8, jf: 0, k: nr });
@@ -206,9 +246,6 @@ fn relocate_to_slot(src: &OwnedFd, target: RawFd) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// Adopts the inherited `tcp_raw` and `zfsd_raw` descriptors passed via argv, relocates them
-/// onto fds 3 and 4 (`FD_CLOEXEC`), closes all other fds >= 5, warms up `aws-lc-rs` RNG and
-/// key exchange, sets `PR_SET_NO_NEW_PRIVS`, and installs the worker seccomp-BPF filter.
 pub fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Result<(TcpStream, LocalSock)> {
     if tcp_raw < 3 || zfsd_raw < 3 || tcp_raw == zfsd_raw {
         return Err(io::Error::new(

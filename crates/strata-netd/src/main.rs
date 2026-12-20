@@ -21,6 +21,9 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .context("setting PR_SET_DUMPABLE=0")?;
     let args = Args::parse();
     // SAFETY: Called in main() during single-threaded startup before spawning any threads.
     let fds = if args.worker { Vec::new() } else { unsafe { strata_proto::sd::listen_fds() } };

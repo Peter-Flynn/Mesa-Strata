@@ -80,7 +80,7 @@ impl Mountd {
     pub fn serve(&self, listener: LocalListener) -> anyhow::Result<()> {
         const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         loop {
-            let sock = listener.accept()?;
+            let sock = crate::accept_resilient(&listener, "strata-mountd")?;
             if let Err(e) = sock.set_recv_timeout(Some(IO_TIMEOUT)) {
                 log::warn!("strata-mountd setting recv timeout failed: {e}");
                 continue;
