@@ -594,7 +594,7 @@ where
     let (geom, allocated) = iocp_reader::query_volume_layout(snapshot.device_object(), block_size)?;
     let exclusions = exclusions_win::collect_volume_exclusions(
         snapshot.device_object(),
-        &check.volume_device,
+        &check.volume_guid,
         drive_letter,
         geom.bytes_per_cluster,
         geom.logical_size,
@@ -613,11 +613,17 @@ where
         run_transfer(BlockGeometry { size_bytes: geom.logical_size, block_size }, interval_secs, &mut dyn_src)?
     };
 
+    // Acknowledge commit immediately after server `Committed` succeeded so post-commit shadow
+    // teardown or a concurrent service stop cannot skip epoch acknowledgement.
+    tracker.ack_commit(&check.volume_guid, epoch)?;
+
     // Close the shadow-copy volume handle before `VssSnapshot::complete` deletes the shadow copy.
     drop(reader);
 
-    snapshot.complete_cancellable(true, cancel)?;
-    // Acknowledge commit to the change tracker strictly after server `Committed` succeeded.
-    tracker.ack_commit(&check.volume_guid, epoch)?;
+    // Non-cancellable completion so VSS writers receive `BackupComplete` after commit; any
+    // non-fatal teardown warning is logged rather than failing an already-committed backup.
+    if let Err(e) = snapshot.complete(true) {
+        log::warn!("post-commit VSS completion warning for {source_name}: {e:#}");
+    }
     Ok(outcome)
 }

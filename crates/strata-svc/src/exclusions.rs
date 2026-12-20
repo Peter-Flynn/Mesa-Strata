@@ -15,6 +15,7 @@ pub const BUILTIN_VOLUME_EXCLUSIONS: &[&str] = &[
     r"hiberfil.sys",
     r"DumpStack.log.tmp",
     r"Memory.dmp",
+    r"Windows\Memory.dmp",
     r"System Volume Information\*{3808876b-c176-4e48-b7ae-04046e6cc752}",
 ];
 
@@ -411,5 +412,8 @@ mod tests {
         assert!(parse_files_not_to_snapshot_entry(r"%MISSING%\foo\*", Some('C'), &profiles, env).is_empty());
         assert!(parse_files_not_to_snapshot_entry(r"\\server\share\foo\*", Some('C'), &profiles, env).is_empty());
         assert!(parse_files_not_to_snapshot_entry(r"C:\Temp\..\Windows\*", Some('C'), &profiles, env).is_empty());
+
+        assert!(BUILTIN_VOLUME_EXCLUSIONS.contains(&r"Memory.dmp"));
+        assert!(BUILTIN_VOLUME_EXCLUSIONS.contains(&r"Windows\Memory.dmp"));
     }
 }

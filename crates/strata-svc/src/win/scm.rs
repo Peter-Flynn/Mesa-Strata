@@ -4,6 +4,7 @@
 //! Uses only `advapi32.dll` and `kernel32.dll` (zero `user32`/`gdi32`/`shell32` imports).
 
 use std::ffi::c_void;
+use std::mem::size_of_val;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -13,25 +14,33 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_EXISTS,
-    ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR,
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
+    ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR,
+    ERROR_SUCCESS, LocalFree, NO_ERROR,
 };
-use windows_sys::Win32::Storage::FileSystem::DELETE;
+use windows_sys::Win32::Security::Authorization::{
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW,
+    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::{
+    ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, WinBuiltinAnyPackageSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
     OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
-    SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
-    SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW,
-    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
-    SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
-    SetServiceStatus, StartServiceCtrlDispatcherW,
+    SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PRESHUTDOWN,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+    SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+    StartServiceCtrlDispatcherW,
 };
 use windows_sys::core::{PWSTR, w};
 
-use crate::win::{eventlog, last_os_error, last_win32_error, to_wide};
+use crate::win::{eventlog, last_os_error, last_win32_error, to_wide, to_wide_os};
 
 pub const SERVICE_NAME: &str = "MesaStrata";
 pub const DISPLAY_NAME: &str = "MesaStrata Backup Service";
@@ -43,7 +52,8 @@ const UNINSTALL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const UNINSTALL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const FAILURE_RESET_PERIOD_SECS: u32 = 86_400;
 
-type WorkerFn = Box<dyn FnOnce(Arc<AtomicBool>) -> anyhow::Result<()> + Send + 'static>;
+pub type MarkRunningFn = Box<dyn FnOnce() + Send>;
+type WorkerFn = Box<dyn FnOnce(Arc<AtomicBool>, MarkRunningFn) -> anyhow::Result<()> + Send + 'static>;
 
 struct ScHandle(SC_HANDLE);
 
@@ -62,6 +72,19 @@ impl Drop for ScHandle {
         // SAFETY: `self.0` is a valid non-null `SC_HANDLE` closed once.
         unsafe {
             CloseServiceHandle(self.0);
+        }
+    }
+}
+
+struct LocalFreeGuard(*mut c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `GetNamedSecurityInfoW` or `SetEntriesInAclW` and is freed once.
+            unsafe {
+                LocalFree(self.0);
+            }
         }
     }
 }
@@ -151,6 +174,10 @@ struct ScmSlot {
 static SCM_SLOT: Mutex<Option<ScmSlot>> = Mutex::new(None);
 static CTRL_CTX: Mutex<Option<Arc<CtrlContext>>> = Mutex::new(None);
 
+/// # Safety
+///
+/// Must only be invoked by the Windows Service Control Manager dispatcher while registered via
+/// `RegisterServiceCtrlHandlerExW`; `_event_data` and `_context` are not dereferenced.
 unsafe extern "system" fn service_ctrl_handler(
     control: u32,
     _event_type: u32,
@@ -176,6 +203,10 @@ unsafe extern "system" fn service_ctrl_handler(
     }
 }
 
+/// # Safety
+///
+/// Must only be invoked by the Windows Service Control Manager via `StartServiceCtrlDispatcherW`;
+/// `_argv` is not dereferenced.
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let worker = {
         let mut slot = SCM_SLOT.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,15 +234,15 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 
     ctx.set_handle(status_handle);
     ctx.set_state(SERVICE_START_PENDING, 0, START_WAIT_HINT_MS, NO_ERROR, 0);
-    ctx.set_state(
-        SERVICE_RUNNING,
-        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_PRESHUTDOWN,
-        0,
-        NO_ERROR,
-        0,
-    );
 
-    let outcome = match catch_unwind(AssertUnwindSafe(|| worker(cancel))) {
+    // Defer `SERVICE_RUNNING` until daemon initialization and admin-pipe creation succeed;
+    // `SERVICE_ACCEPT_PRESHUTDOWN` replaces `SERVICE_ACCEPT_SHUTDOWN` per SCM contract.
+    let running_ctx = Arc::clone(&ctx);
+    let mark_running: MarkRunningFn = Box::new(move || {
+        running_ctx.set_state(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN, 0, NO_ERROR, 0);
+    });
+
+    let outcome = match catch_unwind(AssertUnwindSafe(|| worker(cancel, mark_running))) {
         Ok(res) => res,
         Err(_) => Err(anyhow::anyhow!("MesaStrata service worker panicked")),
     };
@@ -228,7 +259,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     }
 }
 
-pub fn run_service(worker: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<()> + Send + 'static) -> anyhow::Result<()> {
+pub fn run_service(
+    worker: impl FnOnce(Arc<AtomicBool>, MarkRunningFn) -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
     {
         let mut slot = SCM_SLOT.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
@@ -263,10 +296,93 @@ pub fn run_service(worker: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<()> + 
 
 fn validate_cmdline_path(label: &str, p: &Path) -> anyhow::Result<String> {
     let s = p.to_str().with_context(|| format!("{label} path is not valid UTF-8"))?;
-    if s.is_empty() || s.contains('\0') || s.contains('"') {
-        bail!("{label} path {s:?} must be non-empty and contain no quotes or NUL");
+    if s.is_empty() || s.contains('\0') || s.contains('"') || s.ends_with('\\') {
+        bail!("{label} path {s:?} must be non-empty, contain no quotes or NUL, and not end with '\\'");
     }
     Ok(s.to_string())
+}
+
+/// Grants `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) Read & Execute on `svc_exe` so spawning
+/// `strata-svc.exe --net-child` inside the AppContainer succeeds even when installed outside
+/// `C:\Program Files`.
+fn ensure_appcontainer_exe_acl(svc_exe: &Path) -> anyhow::Result<()> {
+    let wide = to_wide_os(svc_exe.as_os_str());
+    let mut old_dacl: *mut ACL = null_mut();
+    let mut raw_sd: PSECURITY_DESCRIPTOR = null_mut();
+
+    // SAFETY: `wide` is NUL-terminated UTF-16; `raw_sd` is freed via `LocalFreeGuard` below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut old_dacl,
+            null_mut(),
+            &mut raw_sd,
+        )
+    };
+    if matches!(status, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
+        return Ok(());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32))
+            .with_context(|| format!("GetNamedSecurityInfoW({})", svc_exe.display()));
+    }
+    let _sd_guard = LocalFreeGuard(raw_sd);
+    // A null DACL already grants full access to every principal, including AppContainers;
+    // replacing it with a single ACE would lock out SYSTEM and Administrators.
+    if old_dacl.is_null() {
+        return Ok(());
+    }
+
+    let mut sid_buf = [0u64; 9];
+    let mut cb_sid = size_of_val(&sid_buf) as u32;
+    // SAFETY: `sid_buf` is 8-byte aligned and >= `SECURITY_MAX_SID_SIZE` (68 bytes).
+    if unsafe { CreateWellKnownSid(WinBuiltinAnyPackageSid, null_mut(), sid_buf.as_mut_ptr().cast(), &mut cb_sid) } == 0
+    {
+        return Err(last_os_error()).context("CreateWellKnownSid(WinBuiltinAnyPackageSid)");
+    }
+
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstrName: sid_buf.as_mut_ptr().cast(),
+        },
+    };
+    let mut new_dacl: *mut ACL = null_mut();
+    // SAFETY: `ea` points to live `sid_buf`, `old_dacl` points inside live `raw_sd`, and `new_dacl`
+    // is freed via `LocalFreeGuard` below.
+    let status = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+    if status != ERROR_SUCCESS || new_dacl.is_null() {
+        return Err(std::io::Error::from_raw_os_error(status as i32)).context("SetEntriesInAclW(S-1-15-2-1 RX)");
+    }
+    let _acl_guard = LocalFreeGuard(new_dacl.cast());
+
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `new_dacl` stays live for the call.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            new_dacl,
+            null(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32))
+            .with_context(|| format!("SetNamedSecurityInfoW({})", svc_exe.display()));
+    }
+    Ok(())
 }
 
 pub fn install_service(svc_exe: &Path, config_path: &Path) -> anyhow::Result<()> {
@@ -346,6 +462,7 @@ pub fn install_service(svc_exe: &Path, config_path: &Path) -> anyhow::Result<()>
             return Err(last_os_error()).context("ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS_FLAG)");
         }
 
+        ensure_appcontainer_exe_acl(svc_exe)?;
         eventlog::register_event_source(svc_exe)?;
         Ok(())
     })();
@@ -355,6 +472,7 @@ pub fn install_service(svc_exe: &Path, config_path: &Path) -> anyhow::Result<()>
         unsafe {
             DeleteService(svc.as_raw());
         }
+        let _ = eventlog::unregister_event_source();
         return Err(e);
     }
     Ok(())
@@ -409,5 +527,6 @@ pub fn uninstall_service() -> anyhow::Result<()> {
             return Err(last_os_error()).context("DeleteService(MesaStrata)");
         }
     }
+    eventlog::unregister_event_source()?;
     Ok(())
 }

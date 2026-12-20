@@ -3,7 +3,7 @@
 //! auto-recovery enabled) and RAII `AbortBackup` + `DeleteSnapshots` cleanup.
 
 use std::ffi::c_void;
-use std::mem::{offset_of, size_of};
+use std::mem::{align_of, offset_of, size_of};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,6 +24,13 @@ const VSS_S_ASYNC_CANCELLED: HRESULT = 0x0004_230B_u32 as HRESULT;
 const VSS_ASYNC_POLL_MS: u32 = 1_000;
 
 const GUID_NULL: GUID = GUID::from_u128(0);
+
+// Win64 x64 ABI passes >8-byte structs by hidden pointer to a 16-byte-aligned caller stack slot,
+// while `windows_sys::core::GUID` only has 4-byte Rust alignment.
+#[repr(C)]
+#[cfg_attr(target_arch = "x86_64", repr(align(16)))]
+#[derive(Clone, Copy)]
+struct VssId(GUID);
 
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -94,19 +101,23 @@ struct IVssBackupComponentsVtbl {
     _restore_methods: [*const c_void; 7],
     set_context: unsafe extern "system" fn(*mut IVssBackupComponents, i32) -> HRESULT,
     start_snapshot_set: unsafe extern "system" fn(*mut IVssBackupComponents, *mut GUID) -> HRESULT,
-    add_to_snapshot_set: unsafe extern "system" fn(*mut IVssBackupComponents, *mut u16, GUID, *mut GUID) -> HRESULT,
+    add_to_snapshot_set: unsafe extern "system" fn(*mut IVssBackupComponents, *mut u16, VssId, *mut GUID) -> HRESULT,
     do_snapshot_set: unsafe extern "system" fn(*mut IVssBackupComponents, *mut *mut IVssAsync) -> HRESULT,
     delete_snapshots:
-        unsafe extern "system" fn(*mut IVssBackupComponents, GUID, i32, i32, *mut i32, *mut GUID) -> HRESULT,
+        unsafe extern "system" fn(*mut IVssBackupComponents, VssId, i32, i32, *mut i32, *mut GUID) -> HRESULT,
     _import_snapshots: *const c_void,
     _break_snapshot_set: *const c_void,
     get_snapshot_properties:
-        unsafe extern "system" fn(*mut IVssBackupComponents, GUID, *mut VSS_SNAPSHOT_PROP) -> HRESULT,
+        unsafe extern "system" fn(*mut IVssBackupComponents, VssId, *mut VSS_SNAPSHOT_PROP) -> HRESULT,
     _tail: [*const c_void; 8],
 }
 
 // Compile-time ABI checks verified against MinGW-w64 `vss.h` and `vsbackup.h`.
 const _: () = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(align_of::<VssId>() == 16 && size_of::<VssId>() == 16);
+    }
     #[cfg(target_pointer_width = "64")]
     {
         assert!(size_of::<VSS_SNAPSHOT_PROP>() == 128);
@@ -351,10 +362,11 @@ impl VssSnapshot {
 
         let mut vol_wide = to_wide(vol_guid_trailing_slash);
         let mut snap_id = GUID_NULL;
-        // SAFETY: `vol_wide` is NUL-terminated UTF-16 (`VSS_PWSZ`), `GUID_NULL` selects default system provider.
+        // SAFETY: `vol_wide` is NUL-terminated UTF-16 (`VSS_PWSZ`), `VssId(GUID_NULL)` is 16-byte aligned on x64
+        // and selects the default system provider.
         let hr = unsafe {
             let vtbl = (*snap.bc.as_raw()).vtbl;
-            ((*vtbl).add_to_snapshot_set)(snap.bc.as_raw(), vol_wide.as_mut_ptr(), GUID_NULL, &mut snap_id)
+            ((*vtbl).add_to_snapshot_set)(snap.bc.as_raw(), vol_wide.as_mut_ptr(), VssId(GUID_NULL), &mut snap_id)
         };
         check_hr(hr, "AddToSnapshotSet")?;
         snap.snapshot_id = snap_id;
@@ -382,10 +394,11 @@ impl VssSnapshot {
         wait_vss_async(async_obj, cancel, "DoSnapshotSet")?;
 
         let mut prop_guard = SnapshotPropGuard { prop: VSS_SNAPSHOT_PROP::default(), free_fn: snap._lib.free_props };
-        // SAFETY: `snap.snapshot_id` was created by `DoSnapshotSet`; `prop_guard` frees all allocated strings on drop.
+        // SAFETY: `snap.snapshot_id` was created by `DoSnapshotSet`; `VssId` enforces Win64 16-byte stack alignment
+        // and `prop_guard` frees all allocated strings on drop.
         let hr = unsafe {
             let vtbl = (*snap.bc.as_raw()).vtbl;
-            ((*vtbl).get_snapshot_properties)(snap.bc.as_raw(), snap.snapshot_id, &mut prop_guard.prop)
+            ((*vtbl).get_snapshot_properties)(snap.bc.as_raw(), VssId(snap.snapshot_id), &mut prop_guard.prop)
         };
         check_hr(hr, "GetSnapshotProperties")?;
         if prop_guard.prop.m_pwszSnapshotDeviceObject.is_null() {
@@ -453,9 +466,14 @@ impl VssSnapshot {
 
         if let Some(set_id) = self.snapshot_set_id.take()
             && let Err(e) = self.delete_snapshot_set(set_id)
-            && first_err.is_none()
         {
-            first_err = Some(e);
+            if succeeded {
+                // Auto-release `VSS_CTX_BACKUP` snapshots may already be released after `BackupComplete`
+                // (`VSS_E_OBJECT_NOT_FOUND`), so log cleanup errors without failing a committed backup.
+                log::warn!("post-BackupComplete VSS DeleteSnapshots warning: {e}");
+            } else if first_err.is_none() {
+                first_err = Some(e);
+            }
         }
 
         match first_err {
@@ -467,12 +485,13 @@ impl VssSnapshot {
     fn delete_snapshot_set(&self, set_id: GUID) -> anyhow::Result<()> {
         let mut deleted = 0i32;
         let mut nondeleted = GUID_NULL;
-        // SAFETY: `self.bc` is valid; `bForceDelete = 1` (`TRUE`) ensures cleanup of the entire snapshot set.
+        // SAFETY: `self.bc` is valid; `VssId` enforces Win64 16-byte stack alignment and
+        // `bForceDelete = 1` (`TRUE`) ensures cleanup of the entire snapshot set.
         let hr = unsafe {
             let vtbl = (*self.bc.as_raw()).vtbl;
             ((*vtbl).delete_snapshots)(
                 self.bc.as_raw(),
-                set_id,
+                VssId(set_id),
                 VSS_OBJECT_SNAPSHOT_SET,
                 1,
                 &mut deleted,

@@ -296,6 +296,10 @@ fn resolve_canonical_volume_guid(volume: &str) -> anyhow::Result<(String, String
     Ok((canon, device))
 }
 
+pub fn resolve_volume_guid(volume: &str) -> anyhow::Result<String> {
+    resolve_canonical_volume_guid(volume).map(|(guid, _)| guid)
+}
+
 fn open_device(path: &str, access: u32, flags: u32) -> anyhow::Result<OwnedHandle> {
     let wide = to_wide(path);
     // SAFETY: `wide` is NUL-terminated UTF-16; no security attributes or template handle are passed.
@@ -557,6 +561,32 @@ fn detect_dynamic_disk(disk_handle: HANDLE, disk_number: u32) -> anyhow::Result<
     }
 }
 
+/// Applies WMI pkt-privacy impersonation security blanket to a COM proxy (`IWbemServices` or
+/// `IEnumWbemClassObject`).
+///
+/// # Safety
+///
+/// `proxy` must be a valid non-null COM `IUnknown`-derived proxy pointer.
+unsafe fn set_wmi_proxy_blanket(proxy: *mut c_void, label: &str) -> anyhow::Result<()> {
+    // SAFETY: Caller guarantees `proxy` is a valid WMI COM proxy; pkt-privacy impersonation is required by WMI.
+    let hr = unsafe {
+        CoSetProxyBlanket(
+            proxy,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            null(),
+            RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            null(),
+            EOAC_NONE as u32,
+        )
+    };
+    if hr < 0 {
+        bail!("CoSetProxyBlanket({label}) failed: {}", format_hresult(hr));
+    }
+    Ok(())
+}
+
 fn check_bitlocker_wmi(volume_guid: &str) -> anyhow::Result<bool> {
     let _com = ComGuard::init()?;
 
@@ -600,23 +630,8 @@ fn check_bitlocker_wmi(volume_guid: &str) -> anyhow::Result<bool> {
     }
     // SAFETY: `ConnectServer` succeeded and transferred one `IWbemServices` reference.
     let services = unsafe { ComPtr::from_raw(raw_services) }.context("ConnectServer returned null IWbemServices")?;
-
-    // SAFETY: `services` is a valid WMI COM proxy; setting pkt-privacy impersonation blanket is required by WMI.
-    let hr = unsafe {
-        CoSetProxyBlanket(
-            services.as_raw().cast(),
-            RPC_C_AUTHN_WINNT,
-            RPC_C_AUTHZ_NONE,
-            null(),
-            RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
-            RPC_C_IMP_LEVEL_IMPERSONATE,
-            null(),
-            EOAC_NONE as u32,
-        )
-    };
-    if hr < 0 {
-        bail!("CoSetProxyBlanket(IWbemServices) failed: {}", format_hresult(hr));
-    }
+    // SAFETY: `services` is a valid `IWbemServices` COM proxy.
+    unsafe { set_wmi_proxy_blanket(services.as_raw().cast(), "IWbemServices") }?;
 
     // `volume_guid` is strictly validated as `\\?\Volume{36-hex-uuid}\` before formatting WQL.
     let wql_escaped = volume_guid.replace('\\', r"\\");
@@ -640,9 +655,12 @@ fn check_bitlocker_wmi(volume_guid: &str) -> anyhow::Result<bool> {
     }
     // SAFETY: `ExecQuery` succeeded and transferred one `IEnumWbemClassObject` reference.
     let enumerator = unsafe { ComPtr::from_raw(raw_enum) }.context("ExecQuery returned null enumerator")?;
+    // SAFETY: `enumerator` is a separate WMI COM proxy requiring its own security blanket before `Next`.
+    unsafe { set_wmi_proxy_blanket(enumerator.as_raw().cast(), "IEnumWbemClassObject") }?;
 
     let m_conversion = BStr::new("GetConversionStatus")?;
     let m_protection = BStr::new("GetProtectionStatus")?;
+    let mut matched_any_row = false;
 
     loop {
         let mut raw_obj: *mut IWbemClassObject = null_mut();
@@ -697,9 +715,15 @@ fn check_bitlocker_wmi(volume_guid: &str) -> anyhow::Result<bool> {
         if prot != 0 {
             bail!("refusing volume {volume_guid}: BitLocker protection is enabled or locked (ProtectionStatus={prot})");
         }
+        matched_any_row = true;
     }
 
-    Ok(true)
+    if !matched_any_row {
+        log::warn!(
+            "WMI Win32_EncryptableVolume returned 0 rows for {volume_guid}; requiring raw boot-sector verification"
+        );
+    }
+    Ok(matched_any_row)
 }
 
 fn exec_wmi_u32_method(
@@ -930,6 +954,11 @@ fn send_scsi_security_protocol_in(handle: HANDLE, dma_buf: &mut PageAlignedBuf) 
 
 #[allow(non_upper_case_globals)]
 fn check_tcg_opal(disk_number: u32, bus_type: STORAGE_BUS_TYPE, alignment: usize) -> anyhow::Result<()> {
+    // Virtual / Storage Spaces disks cannot be hardware TCG Opal SEDs; skip raw passthrough.
+    if matches!(bus_type, BusTypeVirtual | BusTypeFileBackedVirtual | BusTypeSpaces) {
+        return Ok(());
+    }
+
     let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
     // `IOCTL_{ATA,SCSI}_PASS_THROUGH_DIRECT` require `FILE_READ_ACCESS | FILE_WRITE_ACCESS` in `ntddscsi.h`.
     let handle = open_device(&drive_path, GENERIC_READ | GENERIC_WRITE, 0)?;
@@ -991,10 +1020,16 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
         disk_info.push((disk_number, bus_type, alignment));
     }
 
-    // Layer 1 (WMI COM) + Layer 2 (defense-in-depth below `fvevol` for single-extent basic volumes).
-    let _wmi_checked = check_bitlocker_wmi(&volume_guid)?;
+    // Layer 1 (WMI COM) + Layer 2 (raw boot sector below `fvevol` for single-extent basic volumes).
+    // Fail closed if WMI could not verify a dynamic or multi-extent volume.
+    let wmi_checked = check_bitlocker_wmi(&volume_guid)?;
     if !is_dynamic && extents.len() == 1 {
         check_bitlocker_raw_boot_sector(&volume_guid, extents[0])?;
+    } else if !wmi_checked {
+        bail!(
+            "refusing volume {volume_guid}: BitLocker WMI could not verify this {} volume and raw boot-sector fallback is only valid for single-extent basic volumes",
+            if is_dynamic { "dynamic (LDM)" } else { "multi-extent" }
+        );
     }
 
     for (disk_number, bus_type, alignment) in disk_info {

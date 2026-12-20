@@ -248,7 +248,7 @@ mod win_cli {
     use strata_svc::backup::{
         ClientAuth, NetSession, SourceSummary, backup_volume_source, backup_volume_source_with, run_block_backup,
     };
-    use strata_svc::config::{SvcConfig, VolumeSource, normalize_volume, parse_volume_target};
+    use strata_svc::config::{RestoreTargetSpec, SvcConfig, VolumeSource, normalize_volume, parse_restore_target};
     use strata_svc::daemon::MemoryPipeEnd;
     use strata_svc::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_cli_resp, send_cli_req};
     use strata_svc::net_child::run_net_child;
@@ -516,6 +516,8 @@ mod win_cli {
             bail!("source {source:?} already exists in {}", config_path.display());
         }
         let norm_vol = normalize_volume(&volume)?;
+        let existing_sources: Vec<(String, String)> =
+            cfg.sources.iter().map(|(k, v)| (k.clone(), v.volume.clone())).collect();
         cfg.sources.insert(
             source.clone(),
             VolumeSource { volume: norm_vol.clone(), interval, stale_after, exclude_globs: exclude, block_size },
@@ -526,6 +528,18 @@ mod win_cli {
         let _com = ComGuard::init()?;
         let check = refusals::check_volume(&norm_vol)
             .with_context(|| format!("volume {norm_vol:?} refused during setup for source {source:?}"))?;
+        // Deduplicate by canonical volume GUID so `D:\` and `\\?\Volume{uuid}\` cannot configure
+        // the same underlying volume twice.
+        for (existing_name, existing_vol) in &existing_sources {
+            let existing_guid =
+                refusals::resolve_volume_guid(existing_vol).ok().or_else(|| normalize_volume(existing_vol).ok());
+            if existing_guid.as_deref() == Some(check.volume_guid.as_str()) {
+                bail!(
+                    "volume {norm_vol:?} ({}) is already configured under source {existing_name:?}",
+                    check.volume_guid
+                );
+            }
+        }
         if check.is_dynamic {
             eprintln!("Note: {norm_vol} resides on a Windows Dynamic Disk (supported as a Volume source).");
         }
@@ -658,8 +672,8 @@ mod win_cli {
         conn: &ConnectArgs,
     ) -> anyhow::Result<()> {
         check_name("source", &source).map_err(anyhow::Error::msg)?;
-        let vol_target = parse_volume_target(&to);
-        if vol_target.is_some() && !yes {
+        let target_spec = parse_restore_target(&to)?;
+        if matches!(target_spec, RestoreTargetSpec::Volume(_)) && !yes {
             bail!("restoring to raw volume {to:?} overwrites the volume; pass --yes to confirm");
         }
         if replace && !yes {
@@ -687,13 +701,16 @@ mod win_cli {
                 snapshot.clone()
             };
 
-            let stats = if let Some(vol) = &vol_target {
-                let _ = enable_privileges();
-                let mut target = VolumeRestoreTarget::open(vol)?;
-                run_block_restore(session, &source, &snap_name, &mut target, delta, replace)?
-            } else {
-                let mut target = FileRestoreTarget::new(PathBuf::from(&to));
-                run_block_restore(session, &source, &snap_name, &mut target, delta, replace)?
+            let stats = match &target_spec {
+                RestoreTargetSpec::Volume(vol) => {
+                    let _ = enable_privileges();
+                    let mut target = VolumeRestoreTarget::open(vol)?;
+                    run_block_restore(session, &source, &snap_name, &mut target, delta, replace)?
+                }
+                RestoreTargetSpec::File(path) => {
+                    let mut target = FileRestoreTarget::new(path.clone());
+                    run_block_restore(session, &source, &snap_name, &mut target, delta, replace)?
+                }
             };
             Ok((snap_name, stats))
         })?;
@@ -738,7 +755,7 @@ mod win_cli {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
                 let logger = eventlog::EventLogger::open();
-                strata_svc::daemon::run_daemon(config_path, cancel, &logger)
+                strata_svc::daemon::run_daemon(config_path, cancel, &logger, || {})
             }
         }
     }

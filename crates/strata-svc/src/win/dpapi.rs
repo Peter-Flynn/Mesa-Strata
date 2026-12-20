@@ -124,8 +124,11 @@ pub fn unprotect_seed(blob: &[u8]) -> anyhow::Result<Ed25519Seed> {
 
     // SAFETY: `data_in` and `entropy` point to valid initialized buffers; `ppszDataDescr = null_mut()`
     // omits description allocation; output plaintext is immediately wrapped in `DpapiBlob` which
-    // explicitly zeroizes all bytes before `LocalFree`.
-    let ok = unsafe { CryptUnprotectData(&data_in, null_mut(), &entropy, null(), null(), DPAPI_FLAGS, &mut data_out) };
+    // explicitly zeroizes all bytes before `LocalFree`. `CryptUnprotectData` only accepts
+    // `CRYPTPROTECT_UI_FORBIDDEN` (machine scope is encoded in the DPAPI blob itself).
+    let ok = unsafe {
+        CryptUnprotectData(&data_in, null_mut(), &entropy, null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut data_out)
+    };
     if ok == 0 {
         return Err(last_os_error()).context("CryptUnprotectData");
     }

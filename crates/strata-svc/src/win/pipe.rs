@@ -1,6 +1,7 @@
 //! Overlapped `PIPE_TYPE_BYTE` named-pipe wrappers for Session-0 AppContainer IPC
 //! (`LocalSystem` parent <-> `--net-child`) and the `\\.\pipe\strata-svc` admin pipe.
 
+use std::cell::UnsafeCell;
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
@@ -15,8 +16,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -29,18 +30,28 @@ use crate::win::{
     OwnedHandle, SecurityDescriptor, create_manual_reset_event, last_os_error, last_win32_error, to_wide,
 };
 
+pub const MAX_CONCURRENT_CLI: usize = 16;
+
 const SESSION_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)";
 const ADMIN_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 const ADMIN_PIPE_BUF_SIZE: u32 = 64 * 1024;
-const ADMIN_PIPE_MAX_INSTANCES: u32 = 16;
+// Headroom above `MAX_CONCURRENT_CLI` keeps an extra listening instance open so excess CLI
+// connections receive an explicit busy error instead of triggering `CreateNamedPipeW` retries.
+const ADMIN_PIPE_MAX_INSTANCES: u32 = (MAX_CONCURRENT_CLI + 4) as u32;
 const CANCEL_POLL_MS: u32 = 100;
 const ADMIN_WAIT_MS: u32 = 5_000;
 const ADMIN_CONNECT_RETRIES: usize = 5;
 
-fn cancel_and_drain(handle: HANDLE, ov: &OVERLAPPED) -> Result<u32, u32> {
-    // SAFETY: `handle` and `ov` are valid; canceling this specific pending overlapped op and
-    // blocking in `GetOverlappedResult` guarantees the kernel finishes touching `ov`/buffers
-    // before the caller's stack frame returns.
+/// Cancels a pending overlapped operation on `handle` and blocks until the kernel finishes
+/// touching `ov` and its associated I/O buffer.
+///
+/// # Safety
+///
+/// `handle` must be a valid overlapped Win32 handle, and `ov` must point to the live, pinned
+/// `UnsafeCell<OVERLAPPED>` submitted for the pending operation on `handle`.
+unsafe fn cancel_and_drain(handle: HANDLE, ov: *mut OVERLAPPED) -> Result<u32, u32> {
+    // SAFETY: Caller guarantees `handle` and `ov` are valid; `GetOverlappedResult(..., bWait = 1)`
+    // drains the canceled IRP before `ov` or the caller's I/O buffer can go out of scope.
     unsafe {
         CancelIoEx(handle, ov);
         let mut transferred = 0u32;
@@ -52,10 +63,23 @@ fn cancel_and_drain(handle: HANDLE, ov: &OVERLAPPED) -> Result<u32, u32> {
     }
 }
 
-fn wait_overlapped(handle: HANDLE, event: HANDLE, ov: &OVERLAPPED, cancel: Option<&AtomicBool>) -> Result<u32, u32> {
+/// Waits for a pending overlapped operation on `handle` to complete, polling `cancel` via `event`
+/// and draining via `CancelIoEx` on cancellation without forming `&OVERLAPPED` while I/O is live.
+///
+/// # Safety
+///
+/// `handle` must be a valid overlapped Win32 handle, `event` must be the manual-reset event in
+/// `(*ov).hEvent`, and `ov` must point to the live, pinned `UnsafeCell<OVERLAPPED>` for the
+/// pending operation.
+unsafe fn wait_overlapped(
+    handle: HANDLE,
+    event: HANDLE,
+    ov: *mut OVERLAPPED,
+    cancel: Option<&AtomicBool>,
+) -> Result<u32, u32> {
     let mut transferred = 0u32;
     let Some(flag) = cancel else {
-        // SAFETY: `handle` and `ov` are valid and stay pinned until `GetOverlappedResult` completes.
+        // SAFETY: Caller guarantees `handle` and `ov` remain pinned until `GetOverlappedResult` completes.
         return unsafe {
             if GetOverlappedResult(handle, ov, &mut transferred, 1) != 0 {
                 Ok(transferred)
@@ -67,13 +91,14 @@ fn wait_overlapped(handle: HANDLE, event: HANDLE, ov: &OVERLAPPED, cancel: Optio
 
     loop {
         if flag.load(Ordering::Acquire) {
-            return cancel_and_drain(handle, ov);
+            // SAFETY: Forwarding caller's invariants for `handle` and `ov`.
+            return unsafe { cancel_and_drain(handle, ov) };
         }
-        // SAFETY: `event` is a valid manual-reset event bound to `ov.hEvent`.
+        // SAFETY: `event` is a valid manual-reset event bound to `(*ov).hEvent`.
         let wait = unsafe { WaitForSingleObject(event, CANCEL_POLL_MS) };
         match wait {
             WAIT_OBJECT_0 => {
-                // SAFETY: Event signaled; retrieve completion status without blocking further.
+                // SAFETY: Event signaled; retrieve completion status without forming `&OVERLAPPED`.
                 return unsafe {
                     if GetOverlappedResult(handle, ov, &mut transferred, 1) != 0 {
                         Ok(transferred)
@@ -85,7 +110,8 @@ fn wait_overlapped(handle: HANDLE, event: HANDLE, ov: &OVERLAPPED, cancel: Optio
             WAIT_TIMEOUT => continue,
             _ => {
                 let err = last_win32_error();
-                let _ = cancel_and_drain(handle, ov);
+                // SAFETY: Drain pending kernel I/O before returning so `ov`/buffers are not freed live.
+                let _ = unsafe { cancel_and_drain(handle, ov) };
                 return Err(err);
             }
         }
@@ -140,9 +166,10 @@ impl PipeEnd {
     }
 
     pub fn disconnect_server(&self) {
-        // SAFETY: Best-effort flush and disconnect on a valid server pipe handle during shutdown.
+        // Never call `FlushFileBuffers` here: on a named pipe it blocks until the remote peer
+        // drains every byte, allowing a stalled CLI client to freeze the acceptor or SCM shutdown.
+        // SAFETY: Best-effort disconnect on a valid server pipe handle during teardown.
         unsafe {
-            FlushFileBuffers(self.handle.as_raw());
             DisconnectNamedPipe(self.handle.as_raw());
         }
     }
@@ -166,16 +193,17 @@ impl Read for PipeEnd {
         unsafe {
             ResetEvent(self.read_event.as_raw());
         }
-        let mut ov = OVERLAPPED { hEvent: self.read_event.as_raw(), ..Default::default() };
+        let ov = UnsafeCell::new(OVERLAPPED { hEvent: self.read_event.as_raw(), ..Default::default() });
+        let ov_ptr = ov.get();
 
         // SAFETY: `handle` is opened with `FILE_FLAG_OVERLAPPED`, `buf` is writable for `to_read` bytes,
-        // and `ov` stays pinned until `GetOverlappedResult` completes or cancels below.
-        let ok = unsafe { ReadFile(self.handle.as_raw(), buf.as_mut_ptr(), to_read, null_mut(), &mut ov) };
+        // and `ov` stays pinned behind `UnsafeCell` until `GetOverlappedResult` completes or cancels below.
+        let ok = unsafe { ReadFile(self.handle.as_raw(), buf.as_mut_ptr(), to_read, null_mut(), ov_ptr) };
         let res = if ok != 0 {
             let mut n = 0u32;
-            // SAFETY: Synchronous completion on overlapped handle; fetch exact byte count.
+            // SAFETY: Synchronous completion on overlapped handle; fetch exact byte count via raw pointer.
             unsafe {
-                if GetOverlappedResult(self.handle.as_raw(), &ov, &mut n, 1) != 0 {
+                if GetOverlappedResult(self.handle.as_raw(), ov_ptr, &mut n, 1) != 0 {
                     Ok(n)
                 } else {
                     Err(last_win32_error())
@@ -184,7 +212,10 @@ impl Read for PipeEnd {
         } else {
             let err = last_win32_error();
             if err == ERROR_IO_PENDING {
-                wait_overlapped(self.handle.as_raw(), self.read_event.as_raw(), &ov, self.cancel.as_deref())
+                // SAFETY: `ov` and `buf` stay live on this stack frame until `wait_overlapped` drains.
+                unsafe {
+                    wait_overlapped(self.handle.as_raw(), self.read_event.as_raw(), ov_ptr, self.cancel.as_deref())
+                }
             } else {
                 Err(err)
             }
@@ -215,16 +246,17 @@ impl Write for PipeEnd {
         unsafe {
             ResetEvent(self.write_event.as_raw());
         }
-        let mut ov = OVERLAPPED { hEvent: self.write_event.as_raw(), ..Default::default() };
+        let ov = UnsafeCell::new(OVERLAPPED { hEvent: self.write_event.as_raw(), ..Default::default() });
+        let ov_ptr = ov.get();
 
         // SAFETY: `handle` is opened with `FILE_FLAG_OVERLAPPED`, `buf` is readable for `to_write` bytes,
-        // and `ov` stays pinned until `GetOverlappedResult` completes or cancels below.
-        let ok = unsafe { WriteFile(self.handle.as_raw(), buf.as_ptr(), to_write, null_mut(), &mut ov) };
+        // and `ov` stays pinned behind `UnsafeCell` until `GetOverlappedResult` completes or cancels below.
+        let ok = unsafe { WriteFile(self.handle.as_raw(), buf.as_ptr(), to_write, null_mut(), ov_ptr) };
         let res = if ok != 0 {
             let mut n = 0u32;
-            // SAFETY: Synchronous completion on overlapped handle; fetch exact byte count.
+            // SAFETY: Synchronous completion on overlapped handle; fetch exact byte count via raw pointer.
             unsafe {
-                if GetOverlappedResult(self.handle.as_raw(), &ov, &mut n, 1) != 0 {
+                if GetOverlappedResult(self.handle.as_raw(), ov_ptr, &mut n, 1) != 0 {
                     Ok(n)
                 } else {
                     Err(last_win32_error())
@@ -233,7 +265,10 @@ impl Write for PipeEnd {
         } else {
             let err = last_win32_error();
             if err == ERROR_IO_PENDING {
-                wait_overlapped(self.handle.as_raw(), self.write_event.as_raw(), &ov, self.cancel.as_deref())
+                // SAFETY: `ov` and `buf` stay live on this stack frame until `wait_overlapped` drains.
+                unsafe {
+                    wait_overlapped(self.handle.as_raw(), self.write_event.as_raw(), ov_ptr, self.cancel.as_deref())
+                }
             } else {
                 Err(err)
             }
@@ -291,10 +326,12 @@ pub fn create_session_pipe_pair(buf_size: u32) -> anyhow::Result<(PipeEnd, Owned
         .ok_or_else(|| anyhow::Error::new(last_os_error()).context("CreateNamedPipeW(session)"))?;
 
     let connect_event = create_manual_reset_event().context("CreateEventW(session pipe connect)")?;
-    let mut ov = OVERLAPPED { hEvent: connect_event.as_raw(), ..Default::default() };
+    let ov = UnsafeCell::new(OVERLAPPED { hEvent: connect_event.as_raw(), ..Default::default() });
+    let ov_ptr = ov.get();
 
-    // SAFETY: `server` is an overlapped pipe handle and `ov` remains pinned until completed or canceled below.
-    let ok = unsafe { ConnectNamedPipe(server.as_raw(), &mut ov) };
+    // SAFETY: `server` is an overlapped pipe handle and `ov` remains pinned behind `UnsafeCell`
+    // until completed or canceled below.
+    let ok = unsafe { ConnectNamedPipe(server.as_raw(), ov_ptr) };
     let pending = if ok != 0 {
         false
     } else {
@@ -326,7 +363,8 @@ pub fn create_session_pipe_pair(buf_size: u32) -> anyhow::Result<(PipeEnd, Owned
     let Some(client) = (unsafe { OwnedHandle::from_raw(raw_client) }) else {
         let open_err = last_os_error();
         if pending {
-            let _ = cancel_and_drain(server.as_raw(), &ov);
+            // SAFETY: `server` and `ov_ptr` are valid for the pending `ConnectNamedPipe`.
+            let _ = unsafe { cancel_and_drain(server.as_raw(), ov_ptr) };
         }
         return Err(open_err).context("CreateFileW(session pipe client)");
     };
@@ -334,7 +372,7 @@ pub fn create_session_pipe_pair(buf_size: u32) -> anyhow::Result<(PipeEnd, Owned
     if pending {
         let mut transferred = 0u32;
         // SAFETY: Client handle is already open, so the pending `ConnectNamedPipe` completes immediately.
-        if unsafe { GetOverlappedResult(server.as_raw(), &ov, &mut transferred, 1) } == 0 {
+        if unsafe { GetOverlappedResult(server.as_raw(), ov_ptr, &mut transferred, 1) } == 0 {
             return Err(last_os_error()).context("GetOverlappedResult(ConnectNamedPipe)");
         }
     }
@@ -389,17 +427,20 @@ pub fn accept_admin_client(server: OwnedHandle, cancel: &AtomicBool) -> anyhow::
         return Ok(None);
     }
     let event = create_manual_reset_event().context("CreateEventW(accept_admin_client)")?;
-    let mut ov = OVERLAPPED { hEvent: event.as_raw(), ..Default::default() };
+    let ov = UnsafeCell::new(OVERLAPPED { hEvent: event.as_raw(), ..Default::default() });
+    let ov_ptr = ov.get();
 
-    // SAFETY: `server` is an overlapped named pipe handle and `ov` stays pinned until completed or canceled.
-    let ok = unsafe { ConnectNamedPipe(server.as_raw(), &mut ov) };
+    // SAFETY: `server` is an overlapped named pipe handle and `ov` stays pinned behind `UnsafeCell`
+    // until completed or canceled below.
+    let ok = unsafe { ConnectNamedPipe(server.as_raw(), ov_ptr) };
     if ok != 0 {
         return Ok(Some(PipeEnd::from_handle(server)?));
     }
 
     match last_win32_error() {
         ERROR_PIPE_CONNECTED => Ok(Some(PipeEnd::from_handle(server)?)),
-        ERROR_IO_PENDING => match wait_overlapped(server.as_raw(), event.as_raw(), &ov, Some(cancel)) {
+        // SAFETY: `server` and `ov_ptr` remain live until `wait_overlapped` drains.
+        ERROR_IO_PENDING => match unsafe { wait_overlapped(server.as_raw(), event.as_raw(), ov_ptr, Some(cancel)) } {
             Ok(_) => {
                 if cancel.load(Ordering::Acquire) {
                     // SAFETY: Best-effort disconnect if a client raced with shutdown cancellation.

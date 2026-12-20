@@ -10,6 +10,7 @@
 //! `ERROR_IO_DEVICE`, `ERROR_SECTOR_NOT_FOUND`) down to 64 KiB blocks to fail loudly with
 //! the exact byte offset.
 
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::{offset_of, size_of};
 use std::ptr::{null, null_mut};
@@ -163,11 +164,12 @@ fn device_io_control_overlapped(
     unsafe {
         ResetEvent(event);
     }
-    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    let ov = UnsafeCell::new(OVERLAPPED { hEvent: event, ..Default::default() });
+    let ov_ptr = ov.get();
     let mut returned = 0u32;
-    // SAFETY: Caller supplies valid input/output pointers for `in_len`/`out_len`; `ov` stays pinned until
-    // `GetOverlappedResult` completes below.
-    let ok = unsafe { DeviceIoControl(handle, ioctl, in_buf, in_len, out_buf, out_len, &mut returned, &mut ov) };
+    // SAFETY: Caller supplies valid input/output pointers for `in_len`/`out_len`; `ov` stays pinned
+    // behind `UnsafeCell` until `GetOverlappedResult` completes below.
+    let ok = unsafe { DeviceIoControl(handle, ioctl, in_buf, in_len, out_buf, out_len, &mut returned, ov_ptr) };
     if ok != 0 {
         return Ok(returned);
     }
@@ -175,8 +177,8 @@ fn device_io_control_overlapped(
     if err != ERROR_IO_PENDING {
         return Err((err, returned));
     }
-    // SAFETY: `handle` and `ov` are valid; `bWait = 1` blocks until the kernel finishes touching `ov`/buffers.
-    let ok = unsafe { GetOverlappedResult(handle, &ov, &mut returned, 1) };
+    // SAFETY: `handle` and `ov_ptr` are valid; `bWait = 1` blocks until the kernel finishes touching `ov`/buffers.
+    let ok = unsafe { GetOverlappedResult(handle, ov_ptr, &mut returned, 1) };
     if ok != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) }
 }
 
@@ -396,6 +398,9 @@ fn split_media_error_read(
     let file_handle = ctx.file.as_raw();
 
     for rel in 0..u64::from(run.block_count) {
+        if ctx.shared.cancel.load(Ordering::Acquire) {
+            return Err("volume read cancelled during media-error split".into());
+        }
         let blk = run.start_block + rel;
         if !ctx.allocated_mask.get(blk)
             || matches!(
@@ -420,17 +425,19 @@ fn split_media_error_read(
         unsafe {
             ResetEvent(ctx.split_event.as_raw());
         }
-        let mut ov = OVERLAPPED { hEvent: no_iocp_event, ..Default::default() };
-        ov.Anonymous.Anonymous.Offset = blk_off as u32;
-        ov.Anonymous.Anonymous.OffsetHigh = (blk_off >> 32) as u32;
+        let mut ov_init = OVERLAPPED { hEvent: no_iocp_event, ..Default::default() };
+        ov_init.Anonymous.Anonymous.Offset = blk_off as u32;
+        ov_init.Anonymous.Anonymous.OffsetHigh = (blk_off >> 32) as u32;
+        let ov = UnsafeCell::new(ov_init);
+        let ov_ptr = ov.get();
 
         // SAFETY: `dst_off` is a multiple of `block_size` (64 KiB/128 KiB) inside 64 KiB-aligned `buf`,
-        // `blk_read` is sector-aligned, and `ov` stays live until `GetOverlappedResult` completes.
-        let ok = unsafe { ReadFile(file_handle, buf.as_mut_ptr().add(dst_off), blk_read as u32, null_mut(), &mut ov) };
+        // `blk_read` is sector-aligned, and `ov` stays pinned behind `UnsafeCell` until `GetOverlappedResult` completes.
+        let ok = unsafe { ReadFile(file_handle, buf.as_mut_ptr().add(dst_off), blk_read as u32, null_mut(), ov_ptr) };
         let mut transferred = 0u32;
         let read_res = if ok != 0 {
-            // SAFETY: Retrieve transferred byte count for the completed overlapped op.
-            if unsafe { GetOverlappedResult(file_handle, &ov, &mut transferred, 1) } != 0 {
+            // SAFETY: Retrieve transferred byte count for the completed overlapped op via raw pointer.
+            if unsafe { GetOverlappedResult(file_handle, ov_ptr, &mut transferred, 1) } != 0 {
                 Ok(transferred as usize)
             } else {
                 Err(last_win32_error())
@@ -439,7 +446,7 @@ fn split_media_error_read(
             let err = last_win32_error();
             if err == ERROR_IO_PENDING {
                 // SAFETY: Block until the kernel completes this single-block read.
-                if unsafe { GetOverlappedResult(file_handle, &ov, &mut transferred, 1) } != 0 {
+                if unsafe { GetOverlappedResult(file_handle, ov_ptr, &mut transferred, 1) } != 0 {
                     Ok(transferred as usize)
                 } else {
                     Err(last_win32_error())
@@ -469,9 +476,12 @@ fn split_media_error_read(
 fn iocp_reader_loop(ctx: ReaderCtx, runs: Vec<ReadRun>) {
     set_low_io_priority();
 
-    // Heap-pinned `OVERLAPPED` slots; never dropped while `in_flight > 0`.
-    let mut ovs: Box<[SlotOverlapped; QUEUE_DEPTH]> =
-        Box::new(std::array::from_fn(|slot_idx| SlotOverlapped { overlapped: OVERLAPPED::default(), slot_idx }));
+    // Heap-pinned `UnsafeCell<SlotOverlapped>` array; accessed strictly through shared indexing and
+    // `UnsafeCell::get()` so submitting a free slot never forms `&mut [SlotOverlapped; QUEUE_DEPTH]`
+    // while other slots are concurrently owned by in-flight kernel IRPs.
+    let ovs: Box<[UnsafeCell<SlotOverlapped>; QUEUE_DEPTH]> = Box::new(std::array::from_fn(|slot_idx| {
+        UnsafeCell::new(SlotOverlapped { overlapped: OVERLAPPED::default(), slot_idx })
+    }));
     let mut in_flight_slots: [Option<InFlightSlot>; QUEUE_DEPTH] = std::array::from_fn(|_| None);
     let mut free_slot_ids: Vec<usize> = (0..QUEUE_DEPTH).rev().collect();
     let mut reordered: BTreeMap<usize, CompletedRun> = BTreeMap::new();
@@ -506,15 +516,21 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Vec<ReadRun>) {
                 break;
             }
 
-            ovs[slot_idx].overlapped = OVERLAPPED::default();
-            ovs[slot_idx].overlapped.Anonymous.Anonymous.Offset = byte_off as u32;
-            ovs[slot_idx].overlapped.Anonymous.Anonymous.OffsetHigh = (byte_off >> 32) as u32;
+            let mut ov_init = OVERLAPPED::default();
+            ov_init.Anonymous.Anonymous.Offset = byte_off as u32;
+            ov_init.Anonymous.Anonymous.OffsetHigh = (byte_off >> 32) as u32;
+            let slot_ptr = ovs[slot_idx].get();
+            let ov_ptr = slot_ptr.cast::<OVERLAPPED>();
+            // SAFETY: `slot_idx` was popped from `free_slot_ids` (no kernel IRP references this slot),
+            // and `offset_of!(SlotOverlapped, overlapped) == 0` is asserted at compile time.
+            unsafe {
+                ov_ptr.write(ov_init);
+            }
             in_flight_slots[slot_idx] = Some(InFlightSlot { run_idx: next_submit, run, logical_len, buf });
 
             let buf_ptr = in_flight_slots[slot_idx].as_mut().expect("just inserted").buf.as_mut_ptr();
-            let ov_ptr = &raw mut ovs[slot_idx].overlapped;
             // SAFETY: `file` is valid, `buf_ptr` points to 64 KiB-aligned memory owned by `in_flight_slots[slot_idx]`,
-            // `read_len` is sector-aligned, and `ov_ptr` is heap-pinned for the duration of the I/O.
+            // `read_len` is sector-aligned, and `ov_ptr` is heap-pinned inside `UnsafeCell` for the I/O duration.
             let ok = unsafe { ReadFile(ctx.file.as_raw(), buf_ptr, read_len as u32, null_mut(), ov_ptr) };
             // Without `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, both synchronous `ok != 0` and
             // `ERROR_IO_PENDING` post a completion packet to `iocp`.
@@ -659,6 +675,17 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Vec<ReadRun>) {
                     last_os_error()
                 );
                 break;
+            }
+        }
+    }
+
+    if in_flight > 0 {
+        // Never free `OVERLAPPED` or DMA buffers while kernel IRPs may still write into them.
+        log::error!("leaking OVERLAPPED table and {in_flight} in-flight DMA buffer(s) after drain failure");
+        std::mem::forget(ovs);
+        for slot in &mut in_flight_slots {
+            if let Some(s) = slot.take() {
+                std::mem::forget(s.buf);
             }
         }
     }
@@ -915,17 +942,13 @@ impl ResyncSource for IocpVolumeReader {
                     dst.copy_from_slice(&src_bytes[src_off..src_off + copy_len]);
 
                     if let BlockExclusion::Partial(slices) = excl {
-                        if ov_start == blk_start && ov_end == blk_end {
-                            self.exclusions.apply_mask(blk, self.block_size, logical_size, dst);
-                        } else {
-                            let rel_start = (ov_start - blk_start) as usize;
-                            let rel_end = (ov_end - blk_start) as usize;
-                            for r in slices {
-                                let s = r.start.max(rel_start);
-                                let e = r.end.min(rel_end);
-                                if s < e {
-                                    dst[s - rel_start..e - rel_start].fill(0);
-                                }
+                        let rel_start = (ov_start - blk_start) as usize;
+                        let rel_end = (ov_end - blk_start) as usize;
+                        for r in slices {
+                            let s = r.start.max(rel_start);
+                            let e = r.end.min(rel_end);
+                            if s < e {
+                                dst[s - rel_start..e - rel_start].fill(0);
                             }
                         }
                     }

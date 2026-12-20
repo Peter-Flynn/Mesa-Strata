@@ -528,6 +528,10 @@ pub fn is_local_system() -> bool {
 
 static CONSOLE_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
+/// # Safety
+///
+/// Must only be invoked by Windows on the OS console-control handler thread while registered via
+/// `SetConsoleCtrlHandler`.
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
     match ctrl_type {
         CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {

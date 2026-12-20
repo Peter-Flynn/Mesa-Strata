@@ -160,12 +160,71 @@ pub fn parse_volume_target(raw: &str) -> Option<String> {
     normalize_volume(raw).ok()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreTargetSpec {
+    Volume(String),
+    File(PathBuf),
+}
+
+/// Classifies `strata restore --to` into a supported raw Windows volume target or an ordinary file,
+/// explicitly rejecting unrecognized Win32/NT device namespace paths (`\\.\...`, `\\?\...`, `\??\...`)
+/// so targets such as `\\.\PhysicalDrive0` can never fall through to `FileRestoreTarget`.
+pub fn parse_restore_target(raw: &str) -> anyhow::Result<RestoreTargetSpec> {
+    if raw.is_empty() || raw.contains('\0') {
+        bail!("restore target must be non-empty and contain no NUL");
+    }
+    if let Some(vol) = parse_volume_target(raw) {
+        return Ok(RestoreTargetSpec::Volume(vol));
+    }
+    let norm = raw.replace('/', "\\");
+    if norm.starts_with(r"\\.\") || norm.starts_with(r"\\?\") || norm.starts_with(r"\??\") {
+        bail!(
+            "unrecognized Windows device path {raw:?}: raw restore targets must be a drive root (E:\\), \\\\.\\X:, or \\\\?\\Volume{{uuid}}\\"
+        );
+    }
+    Ok(RestoreTargetSpec::File(PathBuf::from(raw)))
+}
+
 fn validate_path(label: &str, p: &Path) -> anyhow::Result<()> {
     let raw = p.as_os_str().as_encoded_bytes();
     if raw.is_empty() || raw.contains(&0) {
         bail!("{label} must be non-empty and contain no NUL");
     }
     Ok(())
+}
+
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::win::dpapi::atomic_write_file(path, bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom failed: {e}"))?;
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
+        let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .with_context(|| format!("creating {}", tmp.display()))?;
+            if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("writing {}", tmp.display()));
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()));
+        }
+        Ok(())
+    }
 }
 
 impl SvcConfig {
@@ -225,38 +284,7 @@ impl SvcConfig {
         self.validate()?;
         let mut bytes = serde_json::to_vec_pretty(self).context("serializing service config")?;
         bytes.push(b'\n');
-
-        #[cfg(windows)]
-        {
-            crate::win::dpapi::atomic_write_file(path, &bytes)
-        }
-        #[cfg(not(windows))]
-        {
-            use std::io::Write;
-            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-            let mut rnd = [0u8; 8];
-            getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom failed: {e}"))?;
-            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
-            let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
-            {
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)
-                    .with_context(|| format!("creating {}", tmp.display()))?;
-                if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
-                    drop(f);
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e).with_context(|| format!("writing {}", tmp.display()));
-                }
-            }
-            if let Err(e) = std::fs::rename(&tmp, path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e).with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()));
-            }
-            Ok(())
-        }
+        atomic_write_bytes(path, &bytes)
     }
 }
 
@@ -289,6 +317,19 @@ mod tests {
         assert_eq!(parse_volume_target(guid).as_deref(), Some(norm.as_str()));
         assert_eq!(parse_volume_target(r"C:\restore\disk.img"), None);
         assert_eq!(parse_volume_target(r"\\.\PhysicalDrive0"), None);
+
+        assert_eq!(parse_restore_target(r"E:\").unwrap(), RestoreTargetSpec::Volume(r"E:\".into()));
+        assert_eq!(parse_restore_target(r"\\.\e:").unwrap(), RestoreTargetSpec::Volume(r"E:\".into()));
+        assert_eq!(parse_restore_target(guid).unwrap(), RestoreTargetSpec::Volume(norm));
+        assert_eq!(
+            parse_restore_target(r"C:\restore\disk.img").unwrap(),
+            RestoreTargetSpec::File(PathBuf::from(r"C:\restore\disk.img"))
+        );
+        assert!(parse_restore_target(r"\\.\PhysicalDrive0").is_err());
+        assert!(parse_restore_target(r"//./PhysicalDrive0").is_err());
+        assert!(parse_restore_target(r"\\?\GLOBALROOT\Device\Harddisk0\DR0").is_err());
+        assert!(parse_restore_target(r"\\?\Volume{not-a-guid}\").is_err());
+        assert!(parse_restore_target(r"\??\PhysicalDrive0").is_err());
     }
 
     #[test]

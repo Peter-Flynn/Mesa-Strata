@@ -28,6 +28,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_UILIMIT_ALL, SE_GROUP_ENABLED};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
@@ -312,6 +313,27 @@ impl Drop for NetChildHandle {
     }
 }
 
+fn system32_dir_wide() -> anyhow::Result<Vec<u16>> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `buf` is writable for `buf.len()` UTF-16 code units.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 {
+            return Err(last_os_error()).context("GetSystemDirectoryW");
+        }
+        if len >= buf.len() {
+            if len > 32_768 {
+                bail!("GetSystemDirectoryW returned excessive length {len}");
+            }
+            buf.resize(len + 1, 0);
+            continue;
+        }
+        buf.truncate(len + 1);
+        buf[len] = 0;
+        return Ok(buf);
+    }
+}
+
 pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     let (ctl_server, ctl_client) = create_session_pipe_pair(CTL_PIPE_BUF_BYTES).context("creating ctl pipe pair")?;
     let (data_server, data_client) =
@@ -378,6 +400,9 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
 
     let job = create_sandbox_job()?;
     let env_block = EnvBlockGuard::create(h_ls.as_raw())?;
+    // `%SystemRoot%\System32` grants `ALL APPLICATION PACKAGES` RX on all Windows installations,
+    // unlike hardcoded `C:\`.
+    let cwd_w = system32_dir_wide()?;
 
     let handle_list = [ctl_client.as_raw(), data_client.as_raw()];
     let job_list = [job.as_raw()];
@@ -428,7 +453,7 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
         si.lpAttributeList = attr_list.as_ptr();
         let mut pi = PROCESS_INFORMATION::default();
 
-        // SAFETY: `h_ls` is a valid primary token, `exe_w`/`cmdline_w` are NUL-terminated UTF-16
+        // SAFETY: `h_ls` is a valid primary token, `exe_w`/`cmdline_w`/`cwd_w` are NUL-terminated UTF-16
         // (`cmdline_w` mutable as required by Win32), `env_block` is a valid Unicode environment,
         // and `si` carries a valid `STARTUPINFOEXW` header with `EXTENDED_STARTUPINFO_PRESENT`.
         let ok = unsafe {
@@ -441,7 +466,7 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
                 1,
                 CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
                 env_block.as_ptr(),
-                w!("C:\\"),
+                cwd_w.as_ptr(),
                 &si.StartupInfo,
                 &mut pi,
             )

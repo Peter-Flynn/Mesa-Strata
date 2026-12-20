@@ -3,19 +3,62 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use strata_proto::msg::SnapshotInfo;
 use strata_proto::names::check_name;
 
 use crate::backup::{BlockBackupOutcome, SourceSummary};
-use crate::config::{SvcConfig, VolumeSource};
+use crate::config::{SvcConfig, VolumeSource, atomic_write_bytes};
 use crate::ipc::{CliReq, CliResp, SourceRunState, SourceStatus};
 use crate::schedule::{compute_next_run, default_max_jitter_secs, deterministic_jitter_secs};
 
+pub const SCHEDULE_STATE_FILE: &str = "schedule.json";
+
 const MIN_ERROR_BACKOFF_SECS: u64 = 60;
 const MAX_ERROR_BACKOFF_EXP: u32 = 10;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedSourceState {
+    #[serde(default)]
+    pub last_run_unix: Option<i64>,
+    #[serde(default)]
+    pub last_snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedScheduleState {
+    #[serde(default)]
+    pub sources: BTreeMap<String, PersistedSourceState>,
+}
+
+impl PersistedScheduleState {
+    pub fn load(state_dir: &Path) -> anyhow::Result<Self> {
+        let path = state_dir.join(SCHEDULE_STATE_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn save_atomic(&self, state_dir: &Path) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        crate::win::dpapi::ensure_protected_dir(state_dir)?;
+        #[cfg(not(windows))]
+        std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
+
+        let mut bytes = serde_json::to_vec_pretty(self).context("serializing schedule state")?;
+        bytes.push(b'\n');
+        atomic_write_bytes(&state_dir.join(SCHEDULE_STATE_FILE), &bytes)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRuntimeStatus {
@@ -28,21 +71,34 @@ pub struct SourceRuntimeStatus {
     pub last_error: Option<String>,
     pub busy_attempts: u32,
     retry_at_unix: Option<i64>,
+    // Set when a brand-new source arrives via `reload_config` so its first automatic backup waits
+    // for its normal interval + jitter instead of racing with an immediate `strata backup <source>`.
+    added_at_unix: Option<i64>,
 }
 
 impl SourceRuntimeStatus {
-    fn new(name: String, config: VolumeSource, now_unix: i64) -> Self {
-        Self {
+    fn with_history(
+        name: String,
+        config: VolumeSource,
+        last_run_unix: Option<i64>,
+        last_snapshot: Option<String>,
+        added_at_unix: Option<i64>,
+        now_unix: i64,
+    ) -> Self {
+        let mut st = Self {
             name,
             config,
             running: false,
-            last_run_unix: None,
+            last_run_unix,
             next_due_unix: now_unix,
-            last_snapshot: None,
+            last_snapshot,
             last_error: None,
             busy_attempts: 0,
             retry_at_unix: None,
-        }
+            added_at_unix,
+        };
+        st.next_due_unix = st.effective_next_due(now_unix);
+        st
     }
 
     fn interval_and_jitter(&self) -> (u64, u64) {
@@ -61,7 +117,8 @@ impl SourceRuntimeStatus {
             }
             return retry_at;
         }
-        compute_next_run(&self.name, interval, jitter, self.last_run_unix, now_unix).run_at_unix
+        let basis = self.last_run_unix.or(self.added_at_unix);
+        compute_next_run(&self.name, interval, jitter, basis, now_unix).run_at_unix
     }
 
     pub fn to_ipc_status(&self, now_unix: i64) -> SourceStatus {
@@ -100,12 +157,38 @@ pub struct ServiceState {
 
 impl ServiceState {
     pub fn new(cfg: SvcConfig, now_unix: i64) -> anyhow::Result<Self> {
+        Self::with_persisted(cfg, &PersistedScheduleState::default(), now_unix)
+    }
+
+    pub fn with_persisted(cfg: SvcConfig, persisted: &PersistedScheduleState, now_unix: i64) -> anyhow::Result<Self> {
         cfg.validate()?;
         let mut sources = BTreeMap::new();
         for (name, src) in &cfg.sources {
-            sources.insert(name.clone(), SourceRuntimeStatus::new(name.clone(), src.clone(), now_unix));
+            let prev = persisted.sources.get(name);
+            let st = SourceRuntimeStatus::with_history(
+                name.clone(),
+                src.clone(),
+                prev.and_then(|p| p.last_run_unix),
+                prev.and_then(|p| p.last_snapshot.clone()),
+                None,
+                now_unix,
+            );
+            sources.insert(name.clone(), st);
         }
         Ok(Self { cfg, sources, running_sources: BTreeSet::new() })
+    }
+
+    pub fn persisted_state(&self) -> PersistedScheduleState {
+        let mut sources = BTreeMap::new();
+        for (name, st) in &self.sources {
+            if st.last_run_unix.is_some() || st.last_snapshot.is_some() {
+                sources.insert(
+                    name.clone(),
+                    PersistedSourceState { last_run_unix: st.last_run_unix, last_snapshot: st.last_snapshot.clone() },
+                );
+            }
+        }
+        PersistedScheduleState { sources }
     }
 
     pub fn config(&self) -> &SvcConfig {
@@ -163,6 +246,7 @@ impl ServiceState {
             st.last_error = None;
             st.busy_attempts = 0;
             st.retry_at_unix = None;
+            st.added_at_unix = None;
             st.next_due_unix = st.effective_next_due(now_unix);
         }
     }
@@ -210,7 +294,8 @@ impl ServiceState {
     }
 
     /// Replaces the configuration while preserving runtime history and in-flight running status
-    /// for sources that remain configured.
+    /// for sources that remain configured. Newly added sources are scheduled after their normal
+    /// interval + jitter rather than immediately at `now_unix`.
     pub fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<()> {
         new_cfg.validate()?;
         let mut next_sources = BTreeMap::new();
@@ -223,7 +308,14 @@ impl ServiceState {
                     prev
                 }
                 None => {
-                    let mut fresh = SourceRuntimeStatus::new(name.clone(), src.clone(), now_unix);
+                    let mut fresh = SourceRuntimeStatus::with_history(
+                        name.clone(),
+                        src.clone(),
+                        None,
+                        None,
+                        Some(now_unix),
+                        now_unix,
+                    );
                     fresh.running = self.running_sources.contains(name);
                     fresh
                 }
@@ -446,7 +538,7 @@ mod win_daemon {
     use strata_proto::msg::SnapshotInfo;
     use strata_proto::names::unix_now;
 
-    use super::{BeginRunError, DaemonOps, ServiceState, dispatch_cli_request};
+    use super::{BeginRunError, DaemonOps, PersistedScheduleState, ServiceState, dispatch_cli_request};
     use crate::backup::{BlockBackupOutcome, ClientAuth, NetSession, ServerBusyError, SourceSummary};
     use crate::config::SvcConfig;
     use crate::ipc::{ADMIN_PIPE_NAME, CliResp, SourceStatus, recv_cli_req, send_cli_resp};
@@ -454,7 +546,6 @@ mod win_daemon {
     use crate::win::eventlog::EventLogger;
     use crate::win::{ComGuard, appcontainer, dpapi, enable_privileges, pipe};
 
-    const MAX_CONCURRENT_CLI: usize = 16;
     const SCHEDULER_POLL_MAX: Duration = Duration::from_millis(500);
 
     struct ActiveCliGuard<'a>(&'a AtomicUsize);
@@ -527,12 +618,15 @@ mod win_daemon {
 
             match res {
                 Ok(out) => {
-                    self.state.lock().unwrap_or_else(|e| e.into_inner()).record_success(
-                        source,
-                        out.snapshot.clone(),
-                        now,
-                    );
+                    let (state_dir, persisted) = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.record_success(source, out.snapshot.clone(), now);
+                        (st.config().state_dir.clone(), st.persisted_state())
+                    };
                     guard.disarm();
+                    if let Err(e) = persisted.save_atomic(&state_dir) {
+                        self.logger.warn(&format!("failed to persist schedule state: {e:#}"));
+                    }
                     self.logger.info(&format!(
                         "backup completed for source '{source}': snapshot={} blocks_sent={} blocks_discarded={} bytes_sent={}",
                         out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded, out.stats.bytes_sent
@@ -605,11 +699,15 @@ mod win_daemon {
         fn reload_config(&self) -> anyhow::Result<()> {
             let new_cfg = SvcConfig::load(&self.config_path)?;
             let new_seed = dpapi::load_key_file(&new_cfg.key_file)?;
-            {
+            let (state_dir, persisted) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.reload_config(new_cfg, unix_now())?;
-            }
+                (st.config().state_dir.clone(), st.persisted_state())
+            };
             *self.seed.lock().unwrap_or_else(|e| e.into_inner()) = new_seed;
+            if let Err(e) = persisted.save_atomic(&state_dir) {
+                self.logger.warn(&format!("failed to persist schedule state after reload: {e:#}"));
+            }
             self.wake_cv.notify_all();
             self.logger.info(&format!("reloaded configuration from {}", self.config_path.display()));
             Ok(())
@@ -639,13 +737,25 @@ mod win_daemon {
         client.disconnect_server();
     }
 
-    pub fn run_daemon(config_path: &Path, cancel: Arc<AtomicBool>, logger: &EventLogger) -> anyhow::Result<()> {
+    pub fn run_daemon(
+        config_path: &Path,
+        cancel: Arc<AtomicBool>,
+        logger: &EventLogger,
+        mark_running: impl FnOnce(),
+    ) -> anyhow::Result<()> {
         enable_privileges().context("enabling SeBackupPrivilege and SeManageVolumePrivilege")?;
         let _com = ComGuard::init().context("initializing COM MTA for strata-svc")?;
 
         let cfg = SvcConfig::load(config_path)?;
         let seed = dpapi::load_key_file(&cfg.key_file)?;
-        let state = ServiceState::new(cfg, unix_now())?;
+        let persisted = match PersistedScheduleState::load(&cfg.state_dir) {
+            Ok(st) => st,
+            Err(e) => {
+                logger.warn(&format!("ignoring unreadable schedule state in {}: {e:#}", cfg.state_dir.display()));
+                PersistedScheduleState::default()
+            }
+        };
+        let state = ServiceState::with_persisted(cfg, &persisted, unix_now())?;
         let initial_pipe = pipe::create_admin_pipe_server(ADMIN_PIPE_NAME)
             .with_context(|| format!("creating admin pipe {ADMIN_PIPE_NAME}"))?;
 
@@ -659,6 +769,8 @@ mod win_daemon {
             logger,
         };
 
+        // Transition SCM to `SERVICE_RUNNING` only after initialization and admin-pipe setup succeed.
+        mark_running();
         logger.info(&format!("MesaStrata service started (config={})", config_path.display()));
 
         let active_cli = AtomicUsize::new(0);
@@ -684,9 +796,9 @@ mod win_daemon {
                         Ok(Some(client_pipe)) => {
                             next_server = pipe::create_admin_pipe_instance(ADMIN_PIPE_NAME).ok();
                             let prev = active.fetch_add(1, Ordering::AcqRel);
-                            if prev >= MAX_CONCURRENT_CLI {
+                            if prev >= pipe::MAX_CONCURRENT_CLI {
                                 active.fetch_sub(1, Ordering::AcqRel);
-                                let mut rejected = client_pipe;
+                                let mut rejected = client_pipe.with_cancel(Arc::clone(&rt.cancel));
                                 let _ =
                                     send_cli_resp(&mut rejected, &CliResp::err("too many concurrent CLI connections"));
                                 rejected.disconnect_server();
@@ -766,7 +878,7 @@ mod tests {
         let cfg = sample_config();
         let mut st = ServiceState::new(cfg.clone(), 10_000).unwrap();
 
-        // Both sources are immediately due at startup.
+        // Both sources are immediately due at startup when no persisted schedule state exists.
         assert_eq!(st.due_sources(10_000), vec!["data", "sys"]);
 
         // Beginning a run locks out concurrent triggers on the same source.
@@ -785,7 +897,8 @@ mod tests {
         assert!(st.due_sources(10_010).is_empty());
         assert_eq!(st.due_sources(10_025), vec!["data"]);
 
-        // Reload while "sys" is running preserves active running state, adds "extra", drops "data".
+        // Reload while "sys" is running preserves active running state, drops "data", and schedules
+        // brand-new "extra" (30m interval) after its normal interval + jitter rather than at t+0.
         let mut reloaded = cfg;
         reloaded.sources.remove("data");
         reloaded.sources.insert(
@@ -802,8 +915,10 @@ mod tests {
         assert!(st.source("sys").unwrap().running);
         assert_eq!(st.try_begin_run("sys").unwrap_err(), BeginRunError::AlreadyRunning);
         assert!(st.source("data").is_none());
-        assert!(st.source("extra").is_some());
-        assert_eq!(st.due_sources(10_030), vec!["extra"]);
+        let extra_st = st.source("extra").unwrap();
+        assert_eq!(extra_st.last_run_unix, None);
+        assert!((11_830..=12_010).contains(&extra_st.next_due_unix));
+        assert!(st.due_sources(10_030).is_empty());
 
         // Recording success after reload updates snapshot and resumes normal cadence + sleep catch-up.
         st.record_success("sys", "strata-20261220T010000Z-g1".into(), 10_050);
@@ -813,6 +928,35 @@ mod tests {
         assert!((10_950..=11_040).contains(&sys_st.next_due_unix));
         // 10h hibernate wakes at 46_050 and schedules a single immediate catch-up.
         assert_eq!(st.due_sources(46_050), vec!["extra", "sys"]);
+    }
+
+    #[test]
+    fn schedule_state_persists_across_restart_and_prevents_immediate_rerun() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let state_dir = std::env::temp_dir().join(format!("strata-sched-test-{}", hex::encode(rnd)));
+
+        // Missing schedule.json loads cleanly as empty state.
+        assert_eq!(PersistedScheduleState::load(&state_dir).unwrap(), PersistedScheduleState::default());
+
+        let cfg = sample_config();
+        let mut st = ServiceState::new(cfg.clone(), 20_000).unwrap();
+        assert!(st.try_begin_run("sys").is_ok());
+        st.record_success("sys", "strata-20261220T050000Z-g4".into(), 20_100);
+        st.persisted_state().save_atomic(&state_dir).unwrap();
+
+        // Service restart 2 minutes later preserves last_run_unix/last_snapshot so "sys" does not
+        // re-run immediately, while never-run "data" remains due.
+        let loaded = PersistedScheduleState::load(&state_dir).unwrap();
+        let mut restarted = ServiceState::with_persisted(cfg, &loaded, 20_220).unwrap();
+        let sys = restarted.source("sys").unwrap();
+        assert_eq!(sys.last_run_unix, Some(20_100));
+        assert_eq!(sys.last_snapshot.as_deref(), Some("strata-20261220T050000Z-g4"));
+        assert!((21_000..=21_090).contains(&sys.next_due_unix));
+        assert_eq!(restarted.due_sources(20_220), vec!["data"]);
+        assert_eq!(restarted.due_sources(21_100), vec!["data", "sys"]);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]

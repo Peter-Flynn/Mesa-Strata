@@ -7,14 +7,14 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use anyhow::{Context, bail};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE, RegisterEventSourceW,
     ReportEventW,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, RegCloseKey,
-    RegCreateKeyExW, RegSetValueExW,
+    RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -160,5 +160,15 @@ pub fn register_event_source(exe_path: &Path) -> anyhow::Result<()> {
         return Err(std::io::Error::from_raw_os_error(status as i32)).context("RegSetValueExW(EventMessageFile)");
     }
 
+    Ok(())
+}
+
+pub fn unregister_event_source() -> anyhow::Result<()> {
+    // SAFETY: `HKEY_LOCAL_MACHINE` is a predefined root handle and `EVENT_LOG_SUBKEY` is NUL-terminated UTF-16.
+    let status = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, EVENT_LOG_SUBKEY) };
+    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        return Err(std::io::Error::from_raw_os_error(status as i32))
+            .context("RegDeleteKeyW(EventLog\\Application\\MesaStrata)");
+    }
     Ok(())
 }

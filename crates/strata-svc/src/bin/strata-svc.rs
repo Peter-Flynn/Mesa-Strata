@@ -43,13 +43,13 @@ fn main() -> anyhow::Result<()> {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let _ctrl = strata_svc::win::ConsoleCtrlGuard::install(std::sync::Arc::clone(&cancel));
             let logger = strata_svc::win::eventlog::EventLogger::open();
-            return strata_svc::daemon::run_daemon(&args.config, cancel, &logger);
+            return strata_svc::daemon::run_daemon(&args.config, cancel, &logger, || {});
         }
 
         let config_path = args.config;
-        strata_svc::win::scm::run_service(move |cancel| {
+        strata_svc::win::scm::run_service(move |cancel, mark_running| {
             let logger = strata_svc::win::eventlog::EventLogger::open();
-            let res = strata_svc::daemon::run_daemon(&config_path, cancel, &logger);
+            let res = strata_svc::daemon::run_daemon(&config_path, cancel, &logger, mark_running);
             if let Err(ref e) = res {
                 logger.error(&format!("MesaStrata service exited with error: {e:#}"));
             }

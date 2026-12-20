@@ -16,8 +16,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
-    WIN32_FIND_DATAW,
+    FindNextFileW, GetFileAttributesW, GetFileInformationByHandle, GetVolumePathNamesForVolumeNameW,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -632,11 +632,46 @@ fn parse_extra_glob(raw: &str, drive_letter: Option<char>, user_profiles: &[Stri
     parse_files_not_to_snapshot_entry(&format!(r"\{trimmed}"), drive_letter, user_profiles, expand_single_env_var)
 }
 
+fn resolve_volume_drive_letters(volume_guid: &str) -> Vec<char> {
+    let guid_with_slash =
+        if volume_guid.ends_with('\\') { volume_guid.to_string() } else { format!(r"{volume_guid}\") };
+    let wide_guid = to_wide(&guid_with_slash);
+    let mut cap = 260usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        let mut returned = 0u32;
+        // SAFETY: `wide_guid` is NUL-terminated UTF-16 and `buf` holds `cap` `u16` elements.
+        let ok = unsafe {
+            GetVolumePathNamesForVolumeNameW(wide_guid.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut returned)
+        };
+        if ok == 0 {
+            if last_win32_error() == ERROR_MORE_DATA && (returned as usize) > buf.len() && (returned as usize) <= 32_768
+            {
+                cap = returned as usize;
+                continue;
+            }
+            return Vec::new();
+        }
+        let used = (returned as usize).min(buf.len());
+        let mut letters = BTreeSet::new();
+        for slice in buf[..used].split(|&c| c == 0) {
+            if slice.is_empty() {
+                break;
+            }
+            let mount = String::from_utf16_lossy(slice);
+            if let Some(d) = crate::config::volume_drive_letter(&mount) {
+                letters.insert(d);
+            }
+        }
+        return letters.into_iter().collect();
+    }
+}
+
 /// Collects all excluded byte ranges on `shadow_dev`: `$BadClus:$Bad`, built-in paging/hibernation/
 /// VSS diff-area files, `FilesNotToSnapshot` registry rules, and user-configured `extra_globs`.
 pub fn collect_volume_exclusions(
     shadow_dev: &str,
-    live_vol_dev: &str,
+    volume_guid: &str,
     drive_letter: Option<char>,
     cluster_bytes: u64,
     logical_size: u64,
@@ -648,19 +683,31 @@ pub fn collect_volume_exclusions(
     let shadow_root = shadow_dev.trim_end_matches('\\');
     let mut ranges: Vec<Range<u64>> = Vec::new();
 
-    collect_bad_clusters(shadow_root, live_vol_dev, cluster_bytes, &mut ranges);
+    collect_bad_clusters(shadow_root, volume_guid, cluster_bytes, &mut ranges);
 
     let mut rules: Vec<SnapshotExclusionRule> = BUILTIN_VOLUME_EXCLUSIONS
         .iter()
         .map(|&pat| SnapshotExclusionRule { relative_pattern: pat.to_string(), recursive: false })
         .collect();
 
-    let user_profiles = collect_user_profiles();
-    for entry in read_files_not_to_snapshot_entries() {
-        rules.extend(parse_files_not_to_snapshot_entry(&entry, drive_letter, &user_profiles, expand_single_env_var));
+    // Resolve mounted drive letters from `volume_guid` so `\\?\Volume{uuid}\` sources still match
+    // `%SystemRoot%`, `%SystemDrive%`, `%ProgramData%`, and `$UserProfile$` rules.
+    let mut target_drives: BTreeSet<char> = resolve_volume_drive_letters(volume_guid).into_iter().collect();
+    if let Some(d) = drive_letter {
+        target_drives.insert(d.to_ascii_uppercase());
     }
-    for glob in extra_globs {
-        rules.extend(parse_extra_glob(glob, drive_letter, &user_profiles));
+    let drive_targets: Vec<Option<char>> =
+        if target_drives.is_empty() { vec![None] } else { target_drives.into_iter().map(Some).collect() };
+
+    let user_profiles = collect_user_profiles();
+    let fnts_entries = read_files_not_to_snapshot_entries();
+    for &dl in &drive_targets {
+        for entry in &fnts_entries {
+            rules.extend(parse_files_not_to_snapshot_entry(entry, dl, &user_profiles, expand_single_env_var));
+        }
+        for glob in extra_globs {
+            rules.extend(parse_extra_glob(glob, dl, &user_profiles));
+        }
     }
 
     let mut seen: BTreeSet<(String, bool)> = BTreeSet::new();
