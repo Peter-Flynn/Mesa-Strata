@@ -219,11 +219,11 @@ impl TlsCore {
     }
 
     fn set_idle_timeout(&self, timeout: Option<Duration>) {
-        self.idle_timeout_ms.store(encode_idle_timeout(timeout), Ordering::Relaxed);
+        self.idle_timeout_ms.store(encode_idle_timeout(timeout), Ordering::Release);
     }
 
     fn remaining_idle_ms(&self) -> Option<u64> {
-        let limit_ms = self.idle_timeout_ms.load(Ordering::Relaxed);
+        let limit_ms = self.idle_timeout_ms.load(Ordering::Acquire);
         if limit_ms == NO_IDLE_TIMEOUT {
             return None;
         }
@@ -1321,8 +1321,8 @@ pub struct Session {
 impl Session {
     pub fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         let idle = apply_session_read_timeout(&self.stream, t)?;
-        self.core.set_idle_timeout(idle);
         self.core.record_io();
+        self.core.set_idle_timeout(idle);
         Ok(())
     }
 
