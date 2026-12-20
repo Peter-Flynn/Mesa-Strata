@@ -190,12 +190,14 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         source: &str,
         geometry: BlockGeometry,
         base_gen: Option<u64>,
-    ) -> anyhow::Result<(u64, bool)> {
+    ) -> anyhow::Result<(u64, Option<String>, bool)> {
         let req = WReq::BeginBlockBackup { source: source.to_string(), geometry, base_gen };
         let mut backoff = BusyBackoff::backup(self.busy_retry_scale);
         loop {
             match self.call(&req)? {
-                WResp::BlockReady { server_gen, in_progress } => return Ok((server_gen, in_progress)),
+                WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
+                    return Ok((server_gen, head_snapshot, in_progress));
+                }
                 WResp::Busy { retry_after_ms } => {
                     let Some(wait) = backoff.next_delay(retry_after_ms) else {
                         return Err(ServerBusyError { retry_after_ms }.into());
@@ -209,9 +211,11 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         }
     }
 
-    pub fn discard_resume(&mut self) -> anyhow::Result<(u64, bool)> {
+    pub fn discard_resume(&mut self) -> anyhow::Result<(u64, Option<String>, bool)> {
         match self.call(&WReq::DiscardResume)? {
-            WResp::BlockReady { server_gen, in_progress } => Ok((server_gen, in_progress)),
+            WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
+                Ok((server_gen, head_snapshot, in_progress))
+            }
             WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
             other => bail!("unexpected reply to DiscardResume: {other:?}"),
         }
@@ -461,7 +465,7 @@ where
     D: Read + Write,
     S: ResyncSource,
 {
-    let (server_gen, in_progress) = session.begin_block_backup(source_name, geometry, None)?;
+    let (server_gen, _head_snapshot, in_progress) = session.begin_block_backup(source_name, geometry, None)?;
     session.start_block_write()?;
 
     let cfg = ResyncConfig {
@@ -659,8 +663,8 @@ where
 }
 
 /// Runs `BeginBlockBackup` BEFORE opening the block reader (`open_source`) so server-side
-/// `in_progress` or generation mismatches fall back to full `allocated` resync without ever
-/// opening a sparse CBT reader.
+/// `in_progress`, generation, or head-snapshot mismatches fall back to full `allocated` resync
+/// without ever opening a sparse CBT reader.
 #[allow(clippy::too_many_arguments)]
 pub fn run_planned_block_backup<C, D, S, OpenSrc>(
     session: &mut NetSession<C, D>,
@@ -669,7 +673,7 @@ pub fn run_planned_block_backup<C, D, S, OpenSrc>(
     interval_secs: Option<u64>,
     change_map: ChangeMap,
     exclusions: ExclusionSet,
-    expected_cbt_server_gen: Option<u64>,
+    expected_cbt: Option<&PersistedCbtState>,
     checkpoint_bytes: u64,
     open_source: OpenSrc,
 ) -> anyhow::Result<BlockBackupOutcome>
@@ -679,17 +683,21 @@ where
     S: ResyncSource,
     OpenSrc: FnOnce(BlockMask, ExclusionSet) -> anyhow::Result<S>,
 {
-    let (server_gen, in_progress) = session.begin_block_backup(source_name, geometry, expected_cbt_server_gen)?;
+    let expected_gen = expected_cbt.map(|c| c.server_gen);
+    let expected_head = expected_cbt.and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
+    let (server_gen, head_snapshot, in_progress) = session.begin_block_backup(source_name, geometry, expected_gen)?;
 
     let use_cbt = !change_map.full_resync
         && !in_progress
         && server_gen > 0
-        && expected_cbt_server_gen == Some(server_gen)
+        && expected_gen == Some(server_gen)
+        && expected_head.is_some()
+        && head_snapshot.as_deref() == expected_head
         && change_map.allocated_blocks.is_some();
 
     if !change_map.full_resync && !use_cbt {
         log::info!(
-            "source {source_name}: server requires full resync (in_progress={in_progress}, server_gen={server_gen}, expected={expected_cbt_server_gen:?})"
+            "source {source_name}: server requires full resync (in_progress={in_progress}, server_gen={server_gen}, expected_gen={expected_gen:?}, head_snapshot={head_snapshot:?}, expected_head={expected_head:?})"
         );
     }
 
@@ -769,17 +777,6 @@ where
 }
 
 #[cfg(windows)]
-fn query_live_volume_size(volume_device: &str) -> anyhow::Result<u64> {
-    use windows_sys::Win32::Foundation::GENERIC_READ;
-
-    use crate::win::{FILE_SHARE_ALL, open_device, query_disk_length};
-
-    let trimmed = volume_device.trim_end_matches('\\');
-    let handle = open_device(trimmed, GENERIC_READ, FILE_SHARE_ALL, 0)?;
-    query_disk_length(&handle, None, trimmed)
-}
-
-#[cfg(windows)]
 struct OwnedCancellableSource<S> {
     inner: S,
     cancel: Arc<AtomicBool>,
@@ -827,7 +824,7 @@ pub struct PreparedVolumeBackup {
     layout: crate::win::iocp_reader::OpenedVolumeLayout,
     change_map: ChangeMap,
     exclusions: ExclusionSet,
-    expected_cbt_server_gen: Option<u64>,
+    expected_cbt: Option<PersistedCbtState>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -851,7 +848,7 @@ impl PreparedVolumeBackup {
             self.interval_secs,
             self.change_map,
             self.exclusions,
-            self.expected_cbt_server_gen,
+            self.expected_cbt.as_ref(),
             checkpoint_bytes,
             move |read_mask, reader_exclusions| {
                 let reader =
@@ -907,9 +904,8 @@ where
     enable_privileges()?;
     let check =
         refusals::check_volume(&src.volume).with_context(|| format!("refusal check failed for {source_name}"))?;
-    let pre_size = query_live_volume_size(&check.volume_device)?;
 
-    let _mode = tracker.prepare_volume(&check.volume_guid, pre_size, block_size)?;
+    let _mode = tracker.prepare_volume(&check.volume_guid, block_size)?;
     let epoch = tracker.arm_snapshot(&check.volume_guid)?;
     let mut epoch_guard = EpochGuard { tracker, volume: check.volume_guid.clone(), epoch, armed: true };
 
@@ -934,7 +930,7 @@ where
 
     let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
     let change_map = epoch_guard.tracker.dirty_bitmap(&check.volume_guid, epoch, geom.logical_size, allocated)?;
-    let expected_cbt_server_gen = epoch_guard.tracker.expected_server_gen();
+    let expected_cbt = epoch_guard.tracker.expected_cbt_state().cloned();
 
     let prepared = PreparedVolumeBackup {
         source_name: source_name.to_string(),
@@ -943,7 +939,7 @@ where
         layout,
         change_map,
         exclusions,
-        expected_cbt_server_gen,
+        expected_cbt,
         cancel: Arc::clone(cancel),
     };
     // `PreparedVolumeBackup::execute` drops `IocpVolumeReader` (closing the shadow-copy handle)
@@ -954,7 +950,7 @@ where
     // teardown or a concurrent service stop cannot skip epoch acknowledgement.
     epoch_guard.tracker.ack_commit(&check.volume_guid, epoch)?;
     epoch_guard.armed = false;
-    outcome.cbt_state = epoch_guard.tracker.cbt_cursor(outcome.server_gen);
+    outcome.cbt_state = epoch_guard.tracker.cbt_cursor(outcome.server_gen, &outcome.snapshot);
 
     // Non-cancellable completion so VSS writers receive `BackupComplete` after commit; any
     // non-fatal teardown warning is logged rather than failing an already-committed backup.
@@ -985,7 +981,17 @@ mod tests {
     use crate::exclusions::ExclusionSet;
     use crate::ipc::{HASH_CHUNK_MAX, WReq, WResp, recv_wreq, send_wresp};
     use crate::restore::{FileRestoreTarget, run_block_restore};
-    use crate::tracker::ChangeMap;
+    use crate::tracker::{ChangeMap, PersistedCbtState};
+
+    fn cbt_cursor_for(server_gen: u64, head_snapshot: Option<&str>) -> PersistedCbtState {
+        PersistedCbtState {
+            boot_id: [0x11; 16],
+            volume_instance_id: 1,
+            server_gen,
+            head_snapshot: head_snapshot.map(str::to_string),
+            next_epoch_id: 2,
+        }
+    }
 
     struct FailWritePipe(ErrorKind);
 
@@ -1093,9 +1099,11 @@ mod tests {
         mut data: MemoryPipeEnd,
         store_dir: PathBuf,
         force_in_progress: Arc<AtomicBool>,
+        force_head_override: Arc<std::sync::Mutex<Option<String>>>,
     ) {
         let mut store: Option<BlockStore> = None;
         let mut server_gen = 0u64;
+        let mut head_snapshot: Option<String> = None;
 
         while let Some(req) = recv_wreq(&mut ctl).unwrap() {
             match req {
@@ -1120,7 +1128,9 @@ mod tests {
                     };
                     store = Some(s);
                     let in_progress = force_in_progress.swap(false, Ordering::AcqRel);
-                    send_wresp(&mut ctl, &WResp::BlockReady { server_gen, in_progress }).unwrap();
+                    let reported_head = force_head_override.lock().unwrap().take().or_else(|| head_snapshot.clone());
+                    send_wresp(&mut ctl, &WResp::BlockReady { server_gen, head_snapshot: reported_head, in_progress })
+                        .unwrap();
                 }
                 WReq::StartBlockWrite => {
                     send_wresp(&mut ctl, &WResp::Ok).unwrap();
@@ -1162,7 +1172,9 @@ mod tests {
                         }
                     }
                     server_gen = generation;
-                    send_wresp(&mut ctl, &WResp::Committed { snapshot: format!("strata-test-g{generation}") }).unwrap();
+                    let snap = format!("strata-test-g{generation}");
+                    head_snapshot = Some(snap.clone());
+                    send_wresp(&mut ctl, &WResp::Committed { snapshot: snap }).unwrap();
                 }
                 WReq::BeginBlockRestore { .. } => {
                     let s = store.as_mut().unwrap();
@@ -1232,26 +1244,34 @@ mod tests {
         for b in 0..n_blocks as usize {
             let s = b * bs_u;
             let e = (s + bs_u).min(image.len());
-            if matches!(b, 0 | 1 | 4 | 5 | 6 | 7 | 12 | 20) {
+            if matches!(b, 0 | 1 | 4 | 5 | 6 | 7 | 8 | 12 | 20) {
                 image[s..e].fill((b as u8) + 0x20);
             }
         }
         let mut allocated = BlockMask::empty(n_blocks);
-        for b in [0, 1, 2, 3, 4, 5, 6, 7, 12, 20] {
+        for b in [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 20] {
             allocated.set(b);
         }
-        // Block 6 is FullSkip excluded; block 7 has a Partial excluded slice (4K..12K).
+        // Block 6 is FullSkip excluded; block 7 has a Partial excluded slice (4K..12K);
+        // block 8 has a Partial excluded slice (0..4K) used to test masking down to all-zeros (Discard).
         let exclusions = ExclusionSet::from_ranges(
-            [(6 * u64::from(bs))..(7 * u64::from(bs)), (7 * u64::from(bs) + 4_096)..(7 * u64::from(bs) + 12_288)],
+            [
+                (6 * u64::from(bs))..(7 * u64::from(bs)),
+                (7 * u64::from(bs) + 4_096)..(7 * u64::from(bs) + 12_288),
+                (8 * u64::from(bs))..(8 * u64::from(bs) + 4_096),
+            ],
             logical_size,
         );
 
         let force_in_progress = Arc::new(AtomicBool::new(false));
+        let force_head_override = Arc::new(std::sync::Mutex::new(None::<String>));
         let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
         let (p_data, c_data) = MemoryPipeEnd::pair(4 * 1024 * 1024);
         let server_flag = Arc::clone(&force_in_progress);
+        let server_head = Arc::clone(&force_head_override);
         let server_dir = store_dir.clone();
-        let server = std::thread::spawn(move || run_fake_block_server(c_ctl, c_data, server_dir, server_flag));
+        let server =
+            std::thread::spawn(move || run_fake_block_server(c_ctl, c_data, server_dir, server_flag, server_head));
 
         let seed = Ed25519Seed::generate();
         let spk = Ed25519Seed::generate().public_key();
@@ -1297,19 +1317,23 @@ mod tests {
         //    - block 5: freed/TRIMmed (!allocated -> Discard with ZERO reads)
         //    - block 6: dirty FullSkip excluded (Discard with ZERO reads)
         //    - block 7: mutated with Partial exclusion slice (4K..12K zeroed, rest preserved)
+        //    - block 8: non-zero ONLY inside Partial exclusion slice 0..4K -> masked to all-zeros (Discard)
         image[2 * bs_u..3 * bs_u].fill(0xAA);
         image[3 * bs_u..4 * bs_u].fill(0xBB);
         image[4 * bs_u..5 * bs_u].fill(0x00);
         allocated.clear(5);
         image[7 * bs_u..8 * bs_u].fill(0xCC);
+        image[8 * bs_u..9 * bs_u].fill(0x00);
+        image[8 * bs_u..8 * bs_u + 4_096].fill(0x99);
         let mut dirty2 = BlockMask::empty(n_blocks);
-        for b in [2, 3, 4, 5, 6, 7] {
+        for b in [2, 3, 4, 5, 6, 7, 8] {
             dirty2.set(b);
         }
 
         let reads2 = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_mask2 = Arc::new(std::sync::Mutex::new(None::<BlockMask>));
         let seen_mask2_ref = Arc::clone(&seen_mask2);
+        let expected1 = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
         let out2 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -1322,9 +1346,10 @@ mod tests {
                 full_resync: false,
             },
             exclusions.clone(),
-            Some(out1.server_gen),
+            Some(&expected1),
             128 * 1024,
             |mask, excl| {
+                assert!(excl.is_empty(), "CBT reader must receive empty exclusions (masked once in uploader)");
                 *seen_mask2_ref.lock().unwrap() = Some(mask.clone());
                 Ok(CountingMaskedSource {
                     image: &image,
@@ -1339,28 +1364,66 @@ mod tests {
         assert!(out2.used_cbt);
         assert_eq!(out2.server_gen, 2);
         assert_eq!(out2.stats.blocks_sent, 3);
-        assert_eq!(out2.stats.blocks_discarded, 3);
+        assert_eq!(out2.stats.blocks_discarded, 4);
         assert!(out2.stats.checkpoints >= 1);
         assert_eq!(
             *reads2.lock().unwrap(),
-            vec![2, 3, 4, 7],
+            vec![2, 3, 4, 7, 8],
             "unallocated/FullSkip/clean blocks must incur zero reads"
         );
-        assert_eq!(seen_mask2.lock().unwrap().as_ref().unwrap().iter_set().collect::<Vec<_>>(), vec![2, 3, 4, 7]);
+        assert_eq!(seen_mask2.lock().unwrap().as_ref().unwrap().iter_set().collect::<Vec<_>>(), vec![2, 3, 4, 7, 8]);
 
-        // Restore after gen 2 and verify byte-for-byte equality (including partial exclusion mask).
+        // Restore after gen 2 and verify byte-for-byte equality (including partial exclusion masks).
         let restore2_path = tmp.join("restore-g2.img");
         let mut target2 = FileRestoreTarget::new(&restore2_path);
         run_block_restore(&mut sess, "data", &out2.snapshot, &mut target2, false, false).unwrap();
         assert_eq!(std::fs::read(&restore2_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
 
-        // 3. Server-forced resync fallback via `in_progress = true` (gen 3):
+        // 2b. Zero-dirty-blocks CBT backup (gen 3): commits cleanly with zero reads/extents/discards.
+        let reads2b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let expected2 = cbt_cursor_for(out2.server_gen, Some(&out2.snapshot));
+        let out2b = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap {
+                dirty_blocks: BlockMask::empty(n_blocks),
+                allocated_blocks: Some(allocated.clone()),
+                trim_blocks: None,
+                full_resync: false,
+            },
+            exclusions.clone(),
+            Some(&expected2),
+            128 * 1024,
+            |mask, excl| {
+                assert!(excl.is_empty());
+                assert_eq!(mask.iter_set().count(), 0);
+                Ok(CountingMaskedSource {
+                    image: &image,
+                    block_size: bs,
+                    read_mask: mask,
+                    exclusions: excl,
+                    blocks_read: Arc::clone(&reads2b),
+                })
+            },
+        )
+        .unwrap();
+        assert!(out2b.used_cbt);
+        assert_eq!(out2b.server_gen, 3);
+        assert_eq!(out2b.stats.blocks_sent, 0);
+        assert_eq!(out2b.stats.blocks_discarded, 0);
+        assert_eq!(out2b.stats.blocks_unchanged, n_blocks);
+        assert!(reads2b.lock().unwrap().is_empty());
+
+        // 3. Server-forced resync fallback via `in_progress = true` (gen 4):
         //    mutate block 12 WITHOUT marking it in dirty_blocks; resync must still receive full
         //    `allocated` mask and capture block 12.
         image[12 * bs_u..13 * bs_u].fill(0xDD);
         force_in_progress.store(true, Ordering::Release);
         let seen_mask3 = Arc::new(std::sync::Mutex::new(None::<BlockMask>));
         let seen_mask3_ref = Arc::clone(&seen_mask3);
+        let expected2b = cbt_cursor_for(out2b.server_gen, Some(&out2b.snapshot));
         let out3 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -1373,7 +1436,7 @@ mod tests {
                 full_resync: false,
             },
             exclusions.clone(),
-            Some(out2.server_gen),
+            Some(&expected2b),
             256 * 1024,
             |mask, excl| {
                 *seen_mask3_ref.lock().unwrap() = Some(mask.clone());
@@ -1389,12 +1452,13 @@ mod tests {
         .unwrap();
         assert!(!out3.used_cbt);
         assert!(out3.in_progress);
-        assert_eq!(out3.server_gen, 3);
+        assert_eq!(out3.server_gen, 4);
         assert_eq!(seen_mask3.lock().unwrap().as_ref(), Some(&allocated));
 
-        // 4. Server-forced resync fallback via `server_gen` mismatch (gen 4):
+        // 4. Server-forced resync fallback via `server_gen` mismatch (gen 5):
         //    mutate unaligned tail block 20 without marking dirty_blocks; stale expected gen forces resync.
         image[20 * bs_u..].fill(0xEE);
+        let stale_gen_cursor = cbt_cursor_for(999, Some("strata-test-g999"));
         let out4 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -1407,7 +1471,7 @@ mod tests {
                 full_resync: false,
             },
             exclusions.clone(),
-            Some(999),
+            Some(&stale_gen_cursor),
             256 * 1024,
             |mask, excl| {
                 assert_eq!(mask, allocated);
@@ -1422,12 +1486,48 @@ mod tests {
         )
         .unwrap();
         assert!(!out4.used_cbt);
-        assert_eq!(out4.server_gen, 4);
+        assert_eq!(out4.server_gen, 5);
 
-        let restore4_path = tmp.join("restore-g4.img");
-        let mut target4 = FileRestoreTarget::new(&restore4_path);
-        run_block_restore(&mut sess, "data", &out4.snapshot, &mut target4, false, false).unwrap();
-        assert_eq!(std::fs::read(&restore4_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
+        // 5. Server rebase / recreate regression: matching `server_gen` (5) with mismatched
+        //    `head_snapshot` ("strata-test-g2" != "strata-test-g5") must fail closed to resync
+        //    and pass full `allocated` to `open_source`.
+        image[bs_u..2 * bs_u].fill(0x77);
+        *force_head_override.lock().unwrap() = Some("strata-test-g2".into());
+        let expected4 = cbt_cursor_for(out4.server_gen, Some(&out4.snapshot));
+        let out5 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap {
+                dirty_blocks: BlockMask::empty(n_blocks),
+                allocated_blocks: Some(allocated.clone()),
+                trim_blocks: None,
+                full_resync: false,
+            },
+            exclusions.clone(),
+            Some(&expected4),
+            256 * 1024,
+            |mask, excl| {
+                assert_eq!(mask, allocated);
+                assert!(!excl.is_empty());
+                Ok(CountingMaskedSource {
+                    image: &image,
+                    block_size: bs,
+                    read_mask: mask,
+                    exclusions: excl,
+                    blocks_read: Arc::new(std::sync::Mutex::new(Vec::new())),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!out5.used_cbt);
+        assert_eq!(out5.server_gen, 6);
+
+        let restore5_path = tmp.join("restore-g6.img");
+        let mut target5 = FileRestoreTarget::new(&restore5_path);
+        run_block_restore(&mut sess, "data", &out5.snapshot, &mut target5, false, false).unwrap();
+        assert_eq!(std::fs::read(&restore5_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
 
         drop(sess);
         server.join().unwrap();

@@ -9,15 +9,20 @@
  * Invariants:
  * - All code and pool allocations remain NonPagedNx (filters boot/paging/hibernate/dump
  *   volumes; zero allocations on the I/O hot path).
- * - Lock order: g_Global.VolumeListLock is a leaf lock protecting VolumeList (sorted by
- *   ascending InstanceId) and AttachedVolumeCount. VolumeListLock is NEVER held while
- *   acquiring vol->StateLock or calling StrataDrainWritePath(); callers WdfObjectReference
- *   vol->Device under VolumeListLock, release it, then acquire vol->StateLock.
+ * - Lock order:
+ *   - g_Global.BootGuardLock is a leaf lock serializing StrataBootReinit and
+ *     StrataResetBootStrikes (never nested with VolumeListLock or StateLock).
+ *   - g_Global.VolumeListLock is a leaf lock protecting VolumeList (sorted by ascending
+ *     InstanceId) and AttachedVolumeCount. VolumeListLock is NEVER held while acquiring
+ *     vol->StateLock or calling StrataDrainWritePath(); callers WdfObjectReference
+ *     vol->Device under VolumeListLock, release it, then acquire vol->StateLock.
  * - Neither VolumeListLock nor StateLock is touched in StrataPreprocessWrite or
  *   StrataPreprocessDeviceControl (<= DISPATCH_LEVEL).
- * - 2-slot cache-aware rundown: WriteRundown[ActiveRundownSlot] is active while the
- *   alternate slot stays run-down. StrataDrainWritePath() runs at PASSIVE_LEVEL under
- *   StateLock: re-initialize idle slot, Release-publish ActiveRundownSlot, wait old slot.
+ * - Write-path synchronization uses one permanent TeardownRundown (run down strictly once
+ *   in StrataEvtSelfManagedIoCleanup) paired with a monotonic 64-bit ActiveGen and per-CPU
+ *   cache-line-aligned 2-slot refcounts (CpuSlots[cpu].Ref[ActiveGen & 1]).
+ *   StrataDrainWritePath() increments ActiveGen and waits for every CPU's old-slot refcount
+ *   to reach zero without ever re-initializing rundown protection.
  */
 
 /* Include ntifs.h before wdf.h so IOCTL_VOLSNAP_FLUSH_AND_HOLD_WRITES has no redefinition clash. */
@@ -27,7 +32,6 @@
 #include <ntdddisk.h>
 #include <ntddvol.h>
 #include <ntddstor.h>
-#include <ntstrsafe.h>
 #include <ntintsafe.h>
 #include <bcrypt.h>
 
@@ -41,6 +45,7 @@
 typedef struct _STRATA_GLOBAL_CTX {
     WDFDRIVER Driver;
     WDFDEVICE ControlDevice;
+    WDFWAITLOCK BootGuardLock;
     WDFWAITLOCK VolumeListLock;
     LIST_ENTRY VolumeList;
     ULONG AttachedVolumeCount;
@@ -55,22 +60,35 @@ typedef struct _STRATA_GLOBAL_CTX {
 
 extern STRATA_GLOBAL_CTX g_Global;
 
+typedef struct _STRATA_CPU_SLOT {
+    DECLSPEC_CACHEALIGN volatile LONG Ref[2];
+} STRATA_CPU_SLOT, *PSTRATA_CPU_SLOT;
+
+typedef struct _STRATA_WRITE_GUARD {
+    ULONG Cpu;
+    ULONG Slot;
+} STRATA_WRITE_GUARD, *PSTRATA_WRITE_GUARD;
+
 typedef struct _STRATA_VOLUME_CTX {
     LIST_ENTRY ListEntry;
     WDFDEVICE Device;
     ULONG64 InstanceId;
     UNICODE_STRING PdoName;
-    PEX_RUNDOWN_REF_CACHE_AWARE WriteRundown[2];
-    volatile LONG ActiveRundownSlot;
+    PEX_RUNDOWN_REF_CACHE_AWARE TeardownRundown;
+    PSTRATA_CPU_SLOT CpuSlots;
+    ULONG CpuCount;
+    volatile LONG64 ActiveGen;
     /* STRATA_BITMAP_STATE *, published via WritePointerRelease / ReadPointerAcquire. */
     PVOID volatile ActiveState;
-    WDFWAITLOCK StateLock;
+    KMUTEX StateLock;
     WDFWORKITEM ResizeWorkItem;
     volatile LONG ResizePending;
     volatile LONG64 VolsnapFlushSeq;
     WDFFILEOBJECT OwnerFile;
     volatile LONG Suppressed;
+    volatile LONG TrackingEligible;
     volatile LONG TrackingActive;
+    BOOLEAN TeardownDrained;
     BOOLEAN InVolumeList;
 } STRATA_VOLUME_CTX, *PSTRATA_VOLUME_CTX;
 
@@ -82,6 +100,20 @@ typedef struct _STRATA_RESIZE_WORKITEM_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(STRATA_RESIZE_WORKITEM_CTX, StrataGetResizeWorkItemCtx)
 
+_IRQL_requires_max_(PASSIVE_LEVEL) _Acquires_lock_(Vol->StateLock) STRATA_INLINE VOID
+    StrataLockVolumeState(_Inout_ PSTRATA_VOLUME_CTX Vol)
+{
+    (VOID) KeWaitForSingleObject(&Vol->StateLock, Executive, KernelMode, FALSE, NULL);
+    _Analysis_assume_lock_acquired_(Vol->StateLock);
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL) _Releases_lock_(Vol->StateLock) STRATA_INLINE VOID
+    StrataUnlockVolumeState(_Inout_ PSTRATA_VOLUME_CTX Vol)
+{
+    (VOID) KeReleaseMutex(&Vol->StateLock, FALSE);
+    _Analysis_assume_lock_released_(Vol->StateLock);
+}
+
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_REINITIALIZE StrataBootReinit;
 EVT_WDF_DRIVER_DEVICE_ADD StrataEvtDeviceAdd;
@@ -89,6 +121,7 @@ EVT_WDF_DRIVER_UNLOAD StrataEvtDriverUnload;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT StrataEvtSelfManagedIoInit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP StrataEvtSelfManagedIoCleanup;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP StrataEvtVolumeCleanup;
+EVT_WDF_OBJECT_CONTEXT_DESTROY StrataEvtVolumeDestroy;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS StrataPreprocessWrite;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS StrataPreprocessDeviceControl;
 EVT_WDF_WORKITEM StrataResizeWorkItem;
@@ -104,6 +137,8 @@ NTSTATUS StrataResetBootStrikes(VOID);
 
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(Vol->StateLock) VOID
 StrataDrainWritePath(_Inout_ PSTRATA_VOLUME_CTX Vol);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataReconcileVolumeSize(_Inout_ PSTRATA_VOLUME_CTX Vol);
 
 _Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS StrataAllocBitmapState(_In_ STRATA_U64 VolumeSizeBytes, _In_ STRATA_U32 InitialFlags,

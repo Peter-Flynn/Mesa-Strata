@@ -337,7 +337,9 @@ mod win_volume {
     impl VolumeRestoreTarget {
         pub fn open(volume: &str) -> anyhow::Result<Self> {
             let device_path = volume_device_path(volume)?;
-            let volume_guid = crate::win::refusals::resolve_volume_guid(volume).ok();
+            let volume_guid = crate::win::refusals::resolve_volume_guid(volume)
+                .ok()
+                .or_else(|| crate::config::normalize_volume(volume).ok().filter(|v| v.starts_with(r"\\?\Volume{")));
             // `FILE_FLAG_NO_BUFFERING` without `FILE_FLAG_WRITE_THROUGH` avoids per-write FUA flushes;
             // `finish_inner` and `Drop` call `FlushFileBuffers` once all extents are written.
             let handle = open_device(
@@ -588,7 +590,7 @@ mod win_volume {
     impl Drop for VolumeRestoreTarget {
         fn drop(&mut self) {
             if self.locked {
-                // SAFETY: Best-effort flush before releasing suppression and unlocking the volume.
+                // SAFETY: `self.handle` is a valid open Win32 volume handle.
                 unsafe {
                     FlushFileBuffers(self.handle.as_raw());
                 }

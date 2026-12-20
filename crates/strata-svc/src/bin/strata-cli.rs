@@ -238,6 +238,7 @@ mod win_cli {
     use strata_svc::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_cli_resp, send_cli_req};
     use strata_svc::net_child::run_net_child;
     use strata_svc::restore::{FileRestoreTarget, VolumeRestoreTarget, run_block_restore};
+    use strata_svc::tracker::ChangeTracker;
     use strata_svc::win::cbt::{KernelCbtClient, KernelCbtTracker};
     use strata_svc::win::{
         ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, pipe, refusals, scm,
@@ -576,12 +577,15 @@ mod win_cli {
         let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
         let _com = ComGuard::init()?;
 
-        let mut persisted = PersistedScheduleState::load(&cfg.state_dir).unwrap_or_default();
-        let prev_cbt = persisted.sources.get(&source).and_then(|s| s.cbt.clone());
+        let prev_cbt = PersistedScheduleState::load(&cfg.state_dir)
+            .unwrap_or_default()
+            .sources
+            .get(&source)
+            .and_then(|s| s.cbt.clone());
         let mut tracker = KernelCbtTracker::open(prev_cbt);
 
-        let out = if strata_svc::win::is_local_system() {
-            backup_volume_source(&cfg, &source, &mut tracker, &seed, &cancel)?
+        let backup_res = if strata_svc::win::is_local_system() {
+            backup_volume_source(&cfg, &source, &mut tracker, &seed, &cancel)
         } else {
             log::warn!(
                 "--standalone invoked outside LocalSystem; using in-process network transport instead of AppContainer"
@@ -597,12 +601,12 @@ mod win_cli {
                 with_direct_session(&conn, Arc::clone(&cancel), |session| {
                     prepared.execute(session, DEFAULT_CHECKPOINT_BYTES)
                 })
-            })?
+            })
         };
 
-        let mode = out.mode_str();
         // Persist updated CBT state only when strata-svc is stopped so standalone runs do not
-        // clobber live in-memory daemon state.
+        // clobber live in-memory daemon state, reloading schedule.json right before writing to
+        // preserve concurrent standalone runs for other sources.
         let svc_stopped = matches!(
             pipe::connect_admin_pipe(ADMIN_PIPE_NAME),
             Err(e) if e
@@ -610,8 +614,29 @@ mod win_cli {
                 .find_map(|c| c.downcast_ref::<io::Error>())
                 .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))
         );
+
+        let out = match backup_res {
+            Ok(out) => out,
+            Err(e) => {
+                if svc_stopped && let Some(next_epoch_id) = tracker.aborted_next_epoch_id() {
+                    let mut latest = PersistedScheduleState::load(&cfg.state_dir).unwrap_or_default();
+                    if let Some(cbt) = latest.sources.get_mut(&source).and_then(|s| s.cbt.as_mut())
+                        && next_epoch_id > cbt.next_epoch_id
+                    {
+                        cbt.next_epoch_id = next_epoch_id;
+                        if let Err(pe) = latest.save_atomic(&cfg.state_dir) {
+                            log::warn!("failed to persist aborted standalone CBT epoch advance: {pe:#}");
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        let mode = out.mode_str();
         if svc_stopped {
-            persisted.sources.insert(
+            let mut latest = PersistedScheduleState::load(&cfg.state_dir).unwrap_or_default();
+            latest.sources.insert(
                 source.clone(),
                 PersistedSourceState {
                     last_run_unix: Some(unix_now()),
@@ -620,7 +645,7 @@ mod win_cli {
                     cbt: out.cbt_state.clone(),
                 },
             );
-            if let Err(e) = persisted.save_atomic(&cfg.state_dir) {
+            if let Err(e) = latest.save_atomic(&cfg.state_dir) {
                 log::warn!("failed to persist standalone schedule state: {e:#}");
             }
         }

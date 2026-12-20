@@ -20,8 +20,8 @@ Prerequisites: Visual Studio 2022+ with C++ desktop/driver toolsets and Windows 
 # 1. Build Release|x64 with /W4 /WX /KERNEL /guard:cf /Qspectre /analyze + /CETCOMPAT /INTEGRITYCHECK
 msbuild strata_drv.vcxproj /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=true
 
-# 2. Validate DCH / DIRID 13 INF
-infverif /v strata_drv.inf
+# 2. Validate Desktop primitive Volume UpperFilter INF (DIRID 13)
+infverif /v /d strata_drv.inf
 
 # 3. Static Driver Verifier (SDV)
 msbuild strata_drv.vcxproj /t:sdv /p:Inputs="/check:*" /p:Configuration=Release /p:Platform=x64
@@ -79,7 +79,10 @@ Set-ItemProperty $path -Name UpperFilters -Value ([string[]]$filters)
 # 2. Verify strata_drv is gone and volsnap remains
 (Get-ItemProperty $path).UpperFilters
 
-# 3. Uninstall the driver package from the Driver Store and reboot
-pnputil /delete-driver <oemXX.inf> /uninstall
+# 3. Reboot so strata_drv.sys detaches cleanly before deleting the service and Driver Store package
 Restart-Computer
+
+# 4. After reboot, delete the service and remove the staged package from the Driver Store
+sc.exe delete strata_drv
+pnputil /delete-driver <oemXX.inf>
 ```

@@ -44,7 +44,7 @@ pub enum WResp {
     Source { name: String, kind: SourceKind, snapshots: u32, newest: Option<SnapshotInfo> },
     Snapshot(SnapshotInfo),
     ListEnd,
-    BlockReady { server_gen: u64, in_progress: bool },
+    BlockReady { server_gen: u64, head_snapshot: Option<String>, in_progress: bool },
     Busy { retry_after_ms: u32 },
     HashChunk { hashes: Vec<[u8; 16]> },
     CheckpointAck { seq: u64 },
@@ -217,7 +217,9 @@ impl WResp {
             }
             WResp::Snapshot(s) => Enc::new(5).snapshot(s).finish(),
             WResp::ListEnd => Enc::new(6).finish(),
-            WResp::BlockReady { server_gen, in_progress } => Enc::new(7).u64(*server_gen).bool(*in_progress).finish(),
+            WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
+                Enc::new(7).u64(*server_gen).opt_str(head_snapshot.as_deref(), SNAP_MAX).bool(*in_progress).finish()
+            }
             WResp::Busy { retry_after_ms } => Enc::new(8).u32(*retry_after_ms).finish(),
             WResp::HashChunk { hashes } => Enc::new(9).hash_chunk(hashes).finish(),
             WResp::CheckpointAck { seq } => Enc::new(10).u64(*seq).finish(),
@@ -244,7 +246,9 @@ impl WResp {
             },
             5 => WResp::Snapshot(d.snapshot()?),
             6 => WResp::ListEnd,
-            7 => WResp::BlockReady { server_gen: d.u64()?, in_progress: d.bool()? },
+            7 => {
+                WResp::BlockReady { server_gen: d.u64()?, head_snapshot: d.opt_str(SNAP_MAX)?, in_progress: d.bool()? }
+            }
             8 => WResp::Busy { retry_after_ms: d.u32()? },
             9 => WResp::HashChunk { hashes: d.hash_chunk()? },
             10 => WResp::CheckpointAck { seq: d.u64()? },
@@ -511,7 +515,8 @@ mod tests {
             WResp::Source { name: "empty".into(), kind: SourceKind::Block, snapshots: 0, newest: None },
             WResp::Snapshot(snap.clone()),
             WResp::ListEnd,
-            WResp::BlockReady { server_gen: 7, in_progress: true },
+            WResp::BlockReady { server_gen: 7, head_snapshot: Some(snap.name.clone()), in_progress: true },
+            WResp::BlockReady { server_gen: 0, head_snapshot: None, in_progress: false },
             WResp::Busy { retry_after_ms: 2500 },
             WResp::HashChunk { hashes: vec![[0xaa; 16]; HASH_CHUNK_MAX] },
             WResp::CheckpointAck { seq: 3 },

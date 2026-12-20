@@ -28,9 +28,7 @@ use crate::cbt_ioctl::{
     encode_nt_device_name, format_boot_id, format_driver_flags, format_volume_flags,
 };
 use crate::tracker::{ArmedEpoch, ChangeMap, ChangeTracker, PersistedCbtState, TrackMode};
-use crate::win::{
-    OwnedHandle, device_io_control, from_wide, last_win32_error, open_existing_raw, to_wide, win32_io_error,
-};
+use crate::win::{OwnedHandle, device_io_control, last_win32_error, open_existing_raw, to_wide, win32_io_error};
 
 // 1 MiB chunk size for `METHOD_OUT_DIRECT` bitmap reads from `strata_drv.sys`.
 const READ_BITMAP_CHUNK_BYTES: usize = 1024 * 1024;
@@ -45,32 +43,23 @@ fn is_untracked_volume_error(code: u32) -> bool {
     matches!(code, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND | ERROR_DEVICE_REMOVED | ERROR_DEV_NOT_EXIST)
 }
 
+enum IoctlErr {
+    Win32(u32),
+    Other(anyhow::Error),
+}
+
+fn map_ioctl_err(err: IoctlErr, op_name: &str) -> anyhow::Error {
+    match err {
+        IoctlErr::Win32(code) => anyhow::Error::new(win32_io_error(code)).context(op_name.to_string()),
+        IoctlErr::Other(e) => e,
+    }
+}
+
 pub struct KernelCbtClient {
     handle: OwnedHandle,
 }
 
 impl KernelCbtClient {
-    pub fn open() -> anyhow::Result<Self> {
-        let handle = open_existing_raw(
-            STRATA_CBT_USER_PATH,
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            0,
-        )
-        .map_err(|err| {
-            anyhow::Error::new(win32_io_error(err)).context(format!("CreateFileW({STRATA_CBT_USER_PATH})"))
-        })?;
-        Ok(Self { handle })
-    }
-
-    pub fn open_readonly() -> anyhow::Result<Self> {
-        let handle = open_existing_raw(STRATA_CBT_USER_PATH, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
-            .map_err(|err| {
-                anyhow::Error::new(win32_io_error(err)).context(format!("CreateFileW({STRATA_CBT_USER_PATH}, read)"))
-            })?;
-        Ok(Self { handle })
-    }
-
     pub fn open_optional(read_only: bool) -> anyhow::Result<Option<Self>> {
         let access = if read_only { GENERIC_READ } else { GENERIC_READ | GENERIC_WRITE };
         match open_existing_raw(STRATA_CBT_USER_PATH, access, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) {
@@ -82,64 +71,60 @@ impl KernelCbtClient {
         }
     }
 
-    pub fn driver_info(&self) -> anyhow::Result<StrataDriverInfoOut> {
-        let mut out = StrataDriverInfoOut::default();
-        // SAFETY: `out` is a writable `#[repr(C)]` `StrataDriverInfoOut` matching `IOCTL_STRATA_GET_DRIVER_INFO`.
+    fn ioctl_out<In, Out: Default>(
+        &self,
+        code: u32,
+        input: Option<&In>,
+        abi_version: impl FnOnce(&Out) -> u32,
+        op_name: &str,
+    ) -> Result<Out, IoctlErr> {
+        let mut out = Out::default();
+        let (in_ptr, in_len) = match input {
+            Some(v) => ((v as *const In).cast(), size_of::<In>() as u32),
+            None => (null(), 0),
+        };
+        // SAFETY: `in_ptr` is either null with `in_len == 0` or points to an initialized `#[repr(C)]` `In`;
+        // `out` is a writable `#[repr(C)]` `Out` matching the driver IOCTL contract for `code`.
         let returned = unsafe {
-            device_io_control(
-                &self.handle,
-                None,
-                IOCTL_STRATA_GET_DRIVER_INFO,
-                null(),
-                0,
-                (&raw mut out).cast(),
-                size_of::<StrataDriverInfoOut>() as u32,
-            )
+            device_io_control(&self.handle, None, code, in_ptr, in_len, (&raw mut out).cast(), size_of::<Out>() as u32)
         }
-        .map_err(|(err, _)| anyhow::Error::new(win32_io_error(err)).context("IOCTL_STRATA_GET_DRIVER_INFO"))?;
-        ensure!(
-            returned as usize == size_of::<StrataDriverInfoOut>(),
-            "IOCTL_STRATA_GET_DRIVER_INFO returned {returned} bytes, expected {}",
-            size_of::<StrataDriverInfoOut>()
-        );
-        ensure!(
-            out.abi_version == STRATA_CBT_ABI_VERSION,
-            "strata-drv ABI mismatch: driver reported {}, expected {STRATA_CBT_ABI_VERSION}",
-            out.abi_version
-        );
+        .map_err(|(err, _)| IoctlErr::Win32(err))?;
+        if returned as usize != size_of::<Out>() {
+            return Err(IoctlErr::Other(anyhow::anyhow!(
+                "{op_name} returned {returned} bytes, expected {}",
+                size_of::<Out>()
+            )));
+        }
+        let got_abi = abi_version(&out);
+        if got_abi != STRATA_CBT_ABI_VERSION {
+            return Err(IoctlErr::Other(anyhow::anyhow!(
+                "{op_name} ABI mismatch: driver reported {got_abi}, expected {STRATA_CBT_ABI_VERSION}"
+            )));
+        }
         Ok(out)
+    }
+
+    pub fn driver_info(&self) -> anyhow::Result<StrataDriverInfoOut> {
+        self.ioctl_out::<(), StrataDriverInfoOut>(
+            IOCTL_STRATA_GET_DRIVER_INFO,
+            None,
+            |o| o.abi_version,
+            "IOCTL_STRATA_GET_DRIVER_INFO",
+        )
+        .map_err(|e| map_ioctl_err(e, "IOCTL_STRATA_GET_DRIVER_INFO"))
     }
 
     pub fn checkin(&self) -> anyhow::Result<StrataDriverInfoOut> {
-        let mut out = StrataDriverInfoOut::default();
-        // SAFETY: `out` is a writable `#[repr(C)]` `StrataDriverInfoOut` matching `IOCTL_STRATA_CHECKIN`.
-        let returned = unsafe {
-            device_io_control(
-                &self.handle,
-                None,
-                IOCTL_STRATA_CHECKIN,
-                null(),
-                0,
-                (&raw mut out).cast(),
-                size_of::<StrataDriverInfoOut>() as u32,
-            )
-        }
-        .map_err(|(err, _)| anyhow::Error::new(win32_io_error(err)).context("IOCTL_STRATA_CHECKIN"))?;
-        ensure!(
-            returned as usize == size_of::<StrataDriverInfoOut>(),
-            "IOCTL_STRATA_CHECKIN returned {returned} bytes, expected {}",
-            size_of::<StrataDriverInfoOut>()
-        );
-        ensure!(
-            out.abi_version == STRATA_CBT_ABI_VERSION,
-            "strata-drv ABI mismatch on check-in: driver reported {}, expected {STRATA_CBT_ABI_VERSION}",
-            out.abi_version
-        );
-        Ok(out)
+        self.ioctl_out::<(), StrataDriverInfoOut>(IOCTL_STRATA_CHECKIN, None, |o| o.abi_version, "IOCTL_STRATA_CHECKIN")
+            .map_err(|e| map_ioctl_err(e, "IOCTL_STRATA_CHECKIN"))
     }
 
     pub fn resolve_nt_device_name(volume_guid: &str) -> anyhow::Result<String> {
-        let dos_name = volume_guid.strip_prefix(r"\\?\").unwrap_or(volume_guid).trim_end_matches('\\');
+        let dos_name = volume_guid
+            .strip_prefix(r"\\?\")
+            .or_else(|| volume_guid.strip_prefix(r"\\.\"))
+            .unwrap_or(volume_guid)
+            .trim_end_matches('\\');
         ensure!(!dos_name.is_empty() && !dos_name.contains('\0'), "invalid volume GUID path {volume_guid:?}");
         let wide_name = to_wide(dos_name);
 
@@ -149,7 +134,10 @@ impl KernelCbtClient {
             // SAFETY: `wide_name` is NUL-terminated UTF-16 and `buf` is writable for `buf.len()` `u16` units.
             let n = unsafe { QueryDosDeviceW(wide_name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
             if n > 0 {
-                let first = from_wide(&buf[..n as usize]);
+                let raw = &buf[..n as usize];
+                let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                let first = String::from_utf16(&raw[..end])
+                    .with_context(|| format!("QueryDosDeviceW({dos_name}) returned invalid UTF-16"))?;
                 ensure!(first.starts_with('\\'), "QueryDosDeviceW({dos_name}) returned unexpected NT target {first:?}");
                 // Validate up front that the resolved NT PDO name fits the driver IOCTL ABI.
                 let _ = encode_nt_device_name(&first)?;
@@ -164,88 +152,23 @@ impl KernelCbtClient {
         }
     }
 
-    pub fn query_volume(&self, nt_name: &str) -> anyhow::Result<StrataVolumeInfoOut> {
-        self.query_volume_raw(nt_name).map_err(|e| match e {
-            QueryVolumeErr::Win32(code) => {
-                anyhow::Error::new(win32_io_error(code)).context(format!("IOCTL_STRATA_QUERY_VOLUME({nt_name})"))
-            }
-            QueryVolumeErr::Other(err) => err,
-        })
-    }
-
     pub fn query_volume_optional(&self, nt_name: &str) -> anyhow::Result<Option<StrataVolumeInfoOut>> {
-        match self.query_volume_raw(nt_name) {
-            Ok(info) => Ok(Some(info)),
-            Err(QueryVolumeErr::Win32(code)) if is_untracked_volume_error(code) => Ok(None),
-            Err(QueryVolumeErr::Win32(code)) => {
-                Err(anyhow::Error::new(win32_io_error(code)).context(format!("IOCTL_STRATA_QUERY_VOLUME({nt_name})")))
-            }
-            Err(QueryVolumeErr::Other(err)) => Err(err),
-        }
-    }
-
-    fn query_volume_raw(&self, nt_name: &str) -> Result<StrataVolumeInfoOut, QueryVolumeErr> {
-        let (pdo_name, name_chars) = encode_nt_device_name(nt_name).map_err(QueryVolumeErr::Other)?;
+        let (pdo_name, name_chars) = encode_nt_device_name(nt_name)?;
         let input = StrataVolumeNameIn { abi_version: STRATA_CBT_ABI_VERSION, name_chars, pdo_name };
-        let mut out = StrataVolumeInfoOut::default();
-        // SAFETY: `input` and `out` are initialized `#[repr(C)]` structs matching `IOCTL_STRATA_QUERY_VOLUME`.
-        let returned = unsafe {
-            device_io_control(
-                &self.handle,
-                None,
-                IOCTL_STRATA_QUERY_VOLUME,
-                (&raw const input).cast(),
-                size_of::<StrataVolumeNameIn>() as u32,
-                (&raw mut out).cast(),
-                size_of::<StrataVolumeInfoOut>() as u32,
-            )
+        let op = format!("IOCTL_STRATA_QUERY_VOLUME({nt_name})");
+        match self.ioctl_out(IOCTL_STRATA_QUERY_VOLUME, Some(&input), |o: &StrataVolumeInfoOut| o.abi_version, &op) {
+            Ok(info) => Ok(Some(info)),
+            Err(IoctlErr::Win32(code)) if is_untracked_volume_error(code) => Ok(None),
+            Err(err) => Err(map_ioctl_err(err, &op)),
         }
-        .map_err(|(err, _)| QueryVolumeErr::Win32(err))?;
-        if returned as usize != size_of::<StrataVolumeInfoOut>() {
-            return Err(QueryVolumeErr::Other(anyhow::anyhow!(
-                "IOCTL_STRATA_QUERY_VOLUME({nt_name}) returned {returned} bytes, expected {}",
-                size_of::<StrataVolumeInfoOut>()
-            )));
-        }
-        if out.abi_version != STRATA_CBT_ABI_VERSION {
-            return Err(QueryVolumeErr::Other(anyhow::anyhow!(
-                "IOCTL_STRATA_QUERY_VOLUME({nt_name}) ABI mismatch: {}, expected {STRATA_CBT_ABI_VERSION}",
-                out.abi_version
-            )));
-        }
-        Ok(out)
     }
 
     pub fn arm_snapshot(&self, nt_name: &str, expected_instance_id: u64) -> anyhow::Result<StrataArmOut> {
         let (pdo_name, name_chars) = encode_nt_device_name(nt_name)?;
         let input = StrataArmIn { abi_version: STRATA_CBT_ABI_VERSION, name_chars, expected_instance_id, pdo_name };
-        let mut out = StrataArmOut::default();
-        // SAFETY: `input` and `out` are initialized `#[repr(C)]` structs matching `IOCTL_STRATA_ARM_SNAPSHOT`.
-        let returned = unsafe {
-            device_io_control(
-                &self.handle,
-                None,
-                IOCTL_STRATA_ARM_SNAPSHOT,
-                (&raw const input).cast(),
-                size_of::<StrataArmIn>() as u32,
-                (&raw mut out).cast(),
-                size_of::<StrataArmOut>() as u32,
-            )
-        }
-        .map_err(|(err, _)| {
-            anyhow::Error::new(win32_io_error(err)).context(format!("IOCTL_STRATA_ARM_SNAPSHOT({nt_name})"))
-        })?;
-        ensure!(
-            returned as usize == size_of::<StrataArmOut>(),
-            "IOCTL_STRATA_ARM_SNAPSHOT({nt_name}) returned {returned} bytes, expected {}",
-            size_of::<StrataArmOut>()
-        );
-        ensure!(
-            out.abi_version == STRATA_CBT_ABI_VERSION,
-            "IOCTL_STRATA_ARM_SNAPSHOT({nt_name}) ABI mismatch: {}",
-            out.abi_version
-        );
-        Ok(out)
+        let op = format!("IOCTL_STRATA_ARM_SNAPSHOT({nt_name})");
+        self.ioctl_out(IOCTL_STRATA_ARM_SNAPSHOT, Some(&input), |o: &StrataArmOut| o.abi_version, &op)
+            .map_err(|e| map_ioctl_err(e, &op))
     }
 
     pub fn freeze_epoch(
@@ -262,33 +185,9 @@ impl KernelCbtClient {
             arm_token,
             pdo_name,
         };
-        let mut out = StrataFreezeOut::default();
-        // SAFETY: `input` and `out` are initialized `#[repr(C)]` structs matching `IOCTL_STRATA_FREEZE_EPOCH`.
-        let returned = unsafe {
-            device_io_control(
-                &self.handle,
-                None,
-                IOCTL_STRATA_FREEZE_EPOCH,
-                (&raw const input).cast(),
-                size_of::<StrataFreezeIn>() as u32,
-                (&raw mut out).cast(),
-                size_of::<StrataFreezeOut>() as u32,
-            )
-        }
-        .map_err(|(err, _)| {
-            anyhow::Error::new(win32_io_error(err)).context(format!("IOCTL_STRATA_FREEZE_EPOCH({nt_name})"))
-        })?;
-        ensure!(
-            returned as usize == size_of::<StrataFreezeOut>(),
-            "IOCTL_STRATA_FREEZE_EPOCH({nt_name}) returned {returned} bytes, expected {}",
-            size_of::<StrataFreezeOut>()
-        );
-        ensure!(
-            out.abi_version == STRATA_CBT_ABI_VERSION,
-            "IOCTL_STRATA_FREEZE_EPOCH({nt_name}) ABI mismatch: {}",
-            out.abi_version
-        );
-        Ok(out)
+        let op = format!("IOCTL_STRATA_FREEZE_EPOCH({nt_name})");
+        self.ioctl_out(IOCTL_STRATA_FREEZE_EPOCH, Some(&input), |o: &StrataFreezeOut| o.abi_version, &op)
+            .map_err(|e| map_ioctl_err(e, &op))
     }
 
     pub fn read_bitmap(
@@ -398,11 +297,6 @@ impl KernelCbtClient {
     }
 }
 
-enum QueryVolumeErr {
-    Win32(u32),
-    Other(anyhow::Error),
-}
-
 /// RAII guard holding a dedicated `\\.\MesaStrataCbt` handle while restore writes are suppressed.
 ///
 /// If dropped without calling `finish_reset_baseline`, closing the handle triggers the driver's
@@ -460,6 +354,7 @@ pub struct KernelCbtTracker {
     block_size: u32,
     active: Option<ActiveVolumeCbt>,
     committed_cursor: Option<CommittedCursor>,
+    aborted_next_epoch_id: Option<u64>,
 }
 
 impl KernelCbtTracker {
@@ -497,17 +392,33 @@ impl KernelCbtTracker {
             block_size: STRATA_CBT_BLOCK_SIZE,
             active: None,
             committed_cursor: None,
+            aborted_next_epoch_id: None,
         }
     }
 
     fn abort_active_best_effort(&mut self) {
         if let (Some(client), Some(act)) = (&self.client, self.active.take()) {
-            let _ = client.ack_epoch(
+            let res = client.ack_epoch(
                 &act.nt_name,
                 act.instance_id,
                 act.frozen_epoch_id.unwrap_or(0),
                 STRATA_ACK_ABORT_MERGE,
             );
+            // If `FREEZE_EPOCH` had already incremented the driver's `CurrentEpochId` and
+            // `ABORT_MERGE` cleanly merged the frozen epoch back into live, record the new
+            // `next_epoch_id` so the next backup retains CBT continuity without a full resync.
+            if res.is_ok()
+                && let (Some(frozen_id), Some(info), Some(prev)) =
+                    (act.frozen_epoch_id, &self.driver_info, &self.expected_prev)
+                && frozen_id > 0
+                && prev.boot_id == info.boot_id
+                && prev.volume_instance_id == act.instance_id
+                && prev.next_epoch_id == frozen_id
+                && prev.server_gen > 0
+                && prev.head_snapshot.is_some()
+            {
+                self.aborted_next_epoch_id = Some(frozen_id.saturating_add(1));
+            }
         }
     }
 
@@ -517,9 +428,10 @@ impl KernelCbtTracker {
 }
 
 impl ChangeTracker for KernelCbtTracker {
-    fn prepare_volume(&mut self, volume: &str, logical_size: u64, block_size: u32) -> anyhow::Result<TrackMode> {
+    fn prepare_volume(&mut self, volume: &str, block_size: u32) -> anyhow::Result<TrackMode> {
         self.abort_active_best_effort();
         self.committed_cursor = None;
+        self.aborted_next_epoch_id = None;
         self.block_size = block_size;
 
         let (Some(client), Some(info)) = (&self.client, &self.driver_info) else {
@@ -570,12 +482,9 @@ impl ChangeTracker for KernelCbtTracker {
                 && p.volume_instance_id == vol.instance_id
                 && p.next_epoch_id == vol.current_epoch_id
                 && p.server_gen > 0
+                && p.head_snapshot.is_some()
         });
-        if flags_clean && vol.volume_size_bytes == logical_size && prev_matches {
-            Ok(TrackMode::Incremental)
-        } else {
-            Ok(TrackMode::FullAllocated)
-        }
+        if flags_clean && prev_matches { Ok(TrackMode::Incremental) } else { Ok(TrackMode::FullAllocated) }
     }
 
     fn arm_snapshot(&mut self, _volume: &str) -> anyhow::Result<ArmedEpoch> {
@@ -590,11 +499,17 @@ impl ChangeTracker for KernelCbtTracker {
                 return Ok(ArmedEpoch { epoch_id: 0 });
             }
         };
-        if (arm.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0 || (arm.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0 {
+        if (arm.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
+            || (arm.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
+            || arm.arm_token == 0
+            || arm.active_epoch_id == 0
+        {
             log::warn!(
-                "strata-drv arm_snapshot({}) reported flags={}; aborting arm and falling back to full resync",
+                "strata-drv arm_snapshot({}) reported flags={} arm_token={} epoch={}; aborting arm and falling back to full resync",
                 act.nt_name,
-                format_volume_flags(arm.volume_flags)
+                format_volume_flags(arm.volume_flags),
+                arm.arm_token,
+                arm.active_epoch_id
             );
             self.abort_active_best_effort();
             return Ok(ArmedEpoch { epoch_id: 0 });
@@ -685,6 +600,7 @@ impl ChangeTracker for KernelCbtTracker {
                     prev.next_epoch_id, freeze.epoch_id
                 )),
                 Some(prev) if prev.server_gen == 0 => Some("persisted CBT server_gen is 0".into()),
+                Some(prev) if prev.head_snapshot.is_none() => Some("persisted CBT head_snapshot is missing".into()),
                 Some(_) => None,
             }
         };
@@ -744,6 +660,7 @@ impl ChangeTracker for KernelCbtTracker {
 
         match client.ack_epoch(&act.nt_name, act.instance_id, frozen_id, STRATA_ACK_COMMIT) {
             Ok(()) => {
+                self.aborted_next_epoch_id = None;
                 self.committed_cursor = Some(CommittedCursor {
                     boot_id: info.boot_id,
                     volume_instance_id: act.instance_id,
@@ -767,20 +684,25 @@ impl ChangeTracker for KernelCbtTracker {
         self.abort_active_best_effort();
     }
 
-    fn expected_server_gen(&self) -> Option<u64> {
-        self.expected_prev.as_ref().map(|p| p.server_gen)
+    fn expected_cbt_state(&self) -> Option<&PersistedCbtState> {
+        self.expected_prev.as_ref()
     }
 
-    fn cbt_cursor(&self, committed_server_gen: u64) -> Option<PersistedCbtState> {
-        if committed_server_gen == 0 {
+    fn cbt_cursor(&self, committed_server_gen: u64, committed_snapshot: &str) -> Option<PersistedCbtState> {
+        if committed_server_gen == 0 || committed_snapshot.is_empty() {
             return None;
         }
         self.committed_cursor.as_ref().map(|c| PersistedCbtState {
             boot_id: c.boot_id,
             volume_instance_id: c.volume_instance_id,
             server_gen: committed_server_gen,
+            head_snapshot: Some(committed_snapshot.to_string()),
             next_epoch_id: c.next_epoch_id,
         })
+    }
+
+    fn aborted_next_epoch_id(&self) -> Option<u64> {
+        self.aborted_next_epoch_id
     }
 }
 

@@ -7,7 +7,7 @@
 
 use core::mem::{offset_of, size_of};
 
-use anyhow::{bail, ensure};
+use anyhow::ensure;
 
 pub const STRATA_CBT_ABI_VERSION: u32 = 1;
 pub const STRATA_CBT_BLOCK_SHIFT: u32 = 16;
@@ -297,16 +297,6 @@ pub fn format_boot_id(boot_id: &[u8; 16]) -> String {
     hex::encode(boot_id)
 }
 
-pub fn decode_boot_id(s: &str) -> anyhow::Result<[u8; 16]> {
-    let trimmed = s.trim();
-    if trimmed.len() != 32 {
-        bail!("boot_id must be 32 hex characters, got {}", trimmed.len());
-    }
-    let mut out = [0u8; 16];
-    hex::decode_to_slice(trimmed, &mut out).map_err(|e| anyhow::anyhow!("invalid boot_id hex: {e}"))?;
-    Ok(out)
-}
-
 pub fn format_driver_flags(flags: u32) -> String {
     let mut parts = Vec::new();
     if (flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 {
@@ -383,11 +373,7 @@ mod tests {
         assert!(encode_nt_device_name(&"a".repeat(STRATA_CBT_MAX_NAME_CHARS)).is_err());
 
         let id = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe];
-        let enc = format_boot_id(&id);
-        assert_eq!(enc, "0123456789abcdef1032547698badcfe");
-        assert_eq!(decode_boot_id(&enc).unwrap(), id);
-        assert!(decode_boot_id("0123").is_err());
-        assert!(decode_boot_id(&"z".repeat(32)).is_err());
+        assert_eq!(format_boot_id(&id), "0123456789abcdef1032547698badcfe");
 
         assert_eq!(cbt_expected_layout(0), None);
         assert_eq!(cbt_expected_layout(1 << 40), Some((1 << 24, 2 << 20)));

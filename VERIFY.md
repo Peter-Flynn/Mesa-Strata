@@ -160,7 +160,7 @@ Latest result: not run yet.
 
 Verifies the hardened C KMDF 1.33+ Volume `UpperFilter` (`drivers/strata-drv`, `strata_drv.sys`) and its end-to-end integration with `strata-svc` (`KernelCbtTracker`, sparse incremental CBT upload, restore suppression/baseline reset, `strata.exe driver status`) on Windows 11 Enterprise x64 with WDK `10.0.26100+` and a checkpointed Hyper-V Gen 2 VM:
 
-1. **WDK build & static analysis gates:** Release|x64 build with `/W4 /WX /KERNEL /guard:cf /Qspectre /CETCOMPAT /INTEGRITYCHECK`, MSVC `/analyze` (PREfast, 0 warnings), Static Driver Verifier (`msbuild /t:sdv /p:Inputs="/check:*"`), CodeQL Windows Driver recommended query suite (`windows_driver_recommended.qls`), and DCH/DIRID 13 INF validation (`infverif /v strata_drv.inf`).
+1. **WDK build & static analysis gates:** Release|x64 build with `/W4 /WX /KERNEL /guard:cf /Qspectre /CETCOMPAT /INTEGRITYCHECK`, MSVC `/analyze` (PREfast, 0 warnings), Static Driver Verifier (`msbuild /t:sdv /p:Inputs="/check:*"`), CodeQL Windows Driver recommended query suite (`windows_driver_recommended.qls`), and Desktop primitive INF validation (`infverif /v /d strata_drv.inf`).
 2. **External signing (owner-managed):** `strata_drv.vcxproj` leaves `<SignMode>Off</SignMode>`. Before installing in a test-signing Hyper-V Gen 2 VM (Secure Boot off, `bcdedit /set testsigning on`) or production WHQL/Attestation deployment, sign `strata_drv.sys` and `strata_drv.cat` externally with an owner-managed certificate (`signtool sign /fd sha256 ...`).
 3. **Checkpoint, `kdnet` WinDbg, Driver Verifier & safe install order:** Snapshot the VM (`Checkpoint-VM`) before loading the boot-start storage filter, attach `kdnet` WinDbg, enable Driver Verifier Code Integrity (`verifier /flags 0x02000000 /driver strata_drv.sys`) + WDF Verifier, install via `pnputil /add-driver ... /install`, verify `Volume\UpperFilters` lists `volsnap` strictly **before** `strata_drv` before rebooting, reboot, and confirm `strata.exe driver status` reports `state: tracking`, `BootStrikeCount: 0` (after `MesaStrata` check-in), and `fsutil bypassio state C:` shows read BypassIO remains enabled.
 4. **Functional E2E kernel CBT tests (Hyper-V Gen 2):**
@@ -169,15 +169,15 @@ Verifies the hardened C KMDF 1.33+ Volume `UpperFilter` (`drivers/strata-drv`, `
    - **TRIM / `Discard` propagation:** Deleting a multi-MiB file and running `Optimize-Volume -DriveLetter D -ReTrim` followed by `strata.exe backup data` runs `mode=cbt` with `blocks_discarded > 0` and zero shadow reads for unallocated clusters.
    - **Live volume extend:** Extending `D:\` online (`Resize-Partition`) reallocates the `NonPagedNx` bitmap via `StrataResizeWorkItem` with zero BSOD/Verifier hits and triggers an automatic self-healing `mode=resync` capturing the grown region; the next backup returns to `mode=cbt`.
    - **Cold reboot (Model 1A):** `Restart-Computer` rotates `BootId` and sets `RESYNC_REQUIRED`; the first post-boot backup runs `mode=resync`, and the second post-boot backup runs `mode=cbt`.
-   - **3-strike fail-open boot guard & `DisableTracking` kill switch:** Stopping `MesaStrata` (`Set-Service MesaStrata -StartupType Disabled`) and rebooting 3 times without `IOCTL_STRATA_CHECKIN` trips `STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED` cleanly on the 4th boot without stalling boot; re-enabling and starting `MesaStrata` resets `BootStrikeCount` to `0` so the following reboot resumes `tracking`. Setting `Parameters\DisableTracking = 1` (`REG_DWORD`) forces passthrough on next boot (`DISABLED_REG`), and clearing it restores tracking.
-5. **Safe uninstall order:** Remove `strata_drv` from `Volume\UpperFilters` **first** (leaving `volsnap` intact), verify removal, then uninstall the driver package (`pnputil /delete-driver <oemXX.inf> /uninstall`) and reboot.
+   - **3-strike fail-open boot guard & `DisableTracking` kill switch:** Stopping `MesaStrata` (`Set-Service MesaStrata -StartupType Disabled`) and rebooting 3 times without `IOCTL_STRATA_CHECKIN` trips `STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED` cleanly on the 4th boot without stalling boot; re-enabling and starting `MesaStrata` resets `BootStrikeCount` to `0` so the following reboot resumes `tracking`. Setting `Parameters\DisableTracking = 1` (`REG_DWORD`) forces passthrough on next boot (`DISABLED_REG`), and clearing it to `0` restores `state: tracking` on the next boot.
+5. **Safe uninstall order:** Remove `strata_drv` from `Volume\UpperFilters` **first** (leaving `volsnap` intact), verify removal, reboot so `strata_drv.sys` detaches cleanly, then delete the service (`sc.exe delete strata_drv`) and remove the staged package (`pnputil /delete-driver <oemXX.inf>`).
 
 The Linux dev sandbox has no Windows WDK/MSVC toolchain, SDV/CodeQL driver rules, Windows kernel, Driver Verifier, or Hyper-V Gen 2 VM.
 
 ```powershell
 # Part A — On Windows 11 x64 build host (x64 Native Tools Command Prompt in drivers\strata-drv):
 msbuild strata_drv.vcxproj /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=true
-infverif /v strata_drv.inf
+infverif /v /d strata_drv.inf
 msbuild strata_drv.vcxproj /t:sdv /p:Inputs="/check:*" /p:Configuration=Release /p:Platform=x64
 codeql database create strata_drv_db --language=cpp --command="msbuild strata_drv.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=false"
 codeql database analyze strata_drv_db windows_driver_recommended.qls --format=sarif-latest --output=strata_drv.sarif
@@ -210,9 +210,14 @@ Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
 Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     $ErrorActionPreference = "Stop"
     $bin = "C:\Program Files\Strata"
-    function Run-Strata([string[]]$Args) {
-        $out = & "$bin\strata.exe" @Args 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "strata $($Args -join ' ') failed ($LASTEXITCODE): $out" }
+    function Run-Strata([string[]]$CliArgs) {
+        try {
+            $ErrorActionPreference = "Continue"
+            $out = & "$bin\strata.exe" @CliArgs 2>&1
+        } finally {
+            $ErrorActionPreference = "Stop"
+        }
+        if ($LASTEXITCODE -ne 0) { throw "strata $($CliArgs -join ' ') failed ($LASTEXITCODE): $out" }
         ($out | Out-String)
     }
 
@@ -321,8 +326,16 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters' -Name DisableTracking -Type DWord -Value 0
 }
 Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+    $bin = "C:\Program Files\Strata"
+    $drv = (& "$bin\strata.exe" driver status | Out-String); Write-Host $drv
+    if ($LASTEXITCODE -ne 0 -or $drv -notmatch 'state:\s+tracking') {
+        throw "Expected tracking state after clearing DisableTracking=0: $drv"
+    }
+}
 
-# B5. Safe uninstall (strict order: remove from UpperFilters FIRST, verify, then delete driver package):
+# B5. Safe uninstall (strict order: remove from UpperFilters FIRST, verify, reboot, then delete service & package):
 Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     $ErrorActionPreference = "Stop"
     $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}'
@@ -332,11 +345,15 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     if (($after -contains 'strata_drv') -or -not ($after -contains 'volsnap')) {
         throw "Unsafe UpperFilters state before uninstall: $($after -join ', ')"
     }
-    $oem = (pnputil /enum-drivers | Select-String -Context 0,3 'strata_drv\.inf' | Select-String 'oem\d+\.inf' | ForEach-Object { $_.Matches.Value } | Select-Object -First 1)
-    if ($oem) { pnputil /delete-driver $oem /uninstall }
     verifier /reset
 }
-Restart-VM -Name $VM -Force
+Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+    sc.exe delete strata_drv
+    $oem = (pnputil /enum-drivers | Select-String -Context 0,3 'strata_drv\.inf' | Select-String 'oem\d+\.inf' | ForEach-Object { $_.Matches.Value } | Select-Object -First 1)
+    if ($oem) { pnputil /delete-driver $oem }
+}
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m4" -Confirm:$false
 ```
 

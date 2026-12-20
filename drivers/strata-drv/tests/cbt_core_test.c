@@ -487,82 +487,79 @@ static void test_resize_migration(void)
 }
 
 /*
- * Two-slot rundown matching the KMDF driver's WriteRundown[2] + ActiveRundownSlot drain:
- * writers acquire the active slot lock-free; control flips ActiveSlot and waits for old slot.
+ * ABA-free monotonic ActiveGen + per-slot refcount drain matching the KMDF driver's
+ * TeardownRundown + ActiveGen + CpuSlots[cpu].Ref[2] protocol.
+ * Intentionally uses fewer slots (4) than STRESS_WRITERS (8) and varies slot index per
+ * iteration to stress concurrent slot sharing and CPU migration under TSan.
  */
-#define RUNDOWN_ACTIVE_BIT (1u << 31)
+#define TEST_CPU_SLOTS 4u
 
-typedef struct _TEST_RUNDOWN_SLOT {
-    _Atomic uint32_t count;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-} TEST_RUNDOWN_SLOT;
+typedef struct _TEST_CPU_SLOT {
+    _Alignas(64) _Atomic int32_t ref[2];
+} TEST_CPU_SLOT;
+
+typedef struct _TEST_WRITE_GUARD {
+    uint32_t cpu;
+    uint32_t slot;
+} TEST_WRITE_GUARD;
 
 typedef struct _TEST_RUNDOWN {
-    TEST_RUNDOWN_SLOT slots[2];
-    _Atomic uint32_t active;
+    _Atomic int64_t activeGen;
+    TEST_CPU_SLOT cpuSlots[TEST_CPU_SLOTS];
 } TEST_RUNDOWN;
 
 static void rundown_init(TEST_RUNDOWN *rd)
 {
-    for (int i = 0; i < 2; i++) {
-        atomic_init(&rd->slots[i].count, 0u);
-        TEST_ASSERT(pthread_mutex_init(&rd->slots[i].mu, NULL) == 0);
-        TEST_ASSERT(pthread_cond_init(&rd->slots[i].cv, NULL) == 0);
+    atomic_init(&rd->activeGen, 0);
+    for (uint32_t c = 0u; c < TEST_CPU_SLOTS; c++) {
+        atomic_init(&rd->cpuSlots[c].ref[0], 0);
+        atomic_init(&rd->cpuSlots[c].ref[1], 0);
     }
-    atomic_init(&rd->active, 0u);
 }
 
 static void rundown_destroy(TEST_RUNDOWN *rd)
 {
-    for (int i = 0; i < 2; i++) {
-        pthread_cond_destroy(&rd->slots[i].cv);
-        pthread_mutex_destroy(&rd->slots[i].mu);
+    for (uint32_t c = 0u; c < TEST_CPU_SLOTS; c++) {
+        TEST_ASSERT(atomic_load_explicit(&rd->cpuSlots[c].ref[0], memory_order_acquire) == 0);
+        TEST_ASSERT(atomic_load_explicit(&rd->cpuSlots[c].ref[1], memory_order_acquire) == 0);
     }
 }
 
-static uint32_t rundown_acquire(TEST_RUNDOWN *rd)
+static TEST_WRITE_GUARD rundown_acquire(TEST_RUNDOWN *rd, uint32_t cpu)
 {
+    cpu %= TEST_CPU_SLOTS;
     for (;;) {
-        uint32_t slot = atomic_load_explicit(&rd->active, memory_order_acquire);
-        uint32_t cur = atomic_load_explicit(&rd->slots[slot].count, memory_order_relaxed);
-        while ((cur & RUNDOWN_ACTIVE_BIT) == 0u) {
-            if (atomic_compare_exchange_weak_explicit(&rd->slots[slot].count, &cur, cur + 1u,
-                                                      memory_order_acquire, memory_order_relaxed)) {
-                return slot;
-            }
+        int64_t gen = atomic_load_explicit(&rd->activeGen, memory_order_acquire);
+        uint32_t slot = (uint32_t)((uint64_t)gen & 1ULL);
+        atomic_fetch_add_explicit(&rd->cpuSlots[cpu].ref[slot], 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&rd->activeGen, memory_order_seq_cst) == gen) {
+            TEST_WRITE_GUARD guard = {cpu, slot};
+            return guard;
         }
+        atomic_fetch_sub_explicit(&rd->cpuSlots[cpu].ref[slot], 1, memory_order_seq_cst);
         sched_yield();
     }
 }
 
-static void rundown_release(TEST_RUNDOWN *rd, uint32_t slot)
+static void rundown_release(TEST_RUNDOWN *rd, TEST_WRITE_GUARD guard)
 {
-    uint32_t prev = atomic_fetch_sub_explicit(&rd->slots[slot].count, 1u, memory_order_acq_rel);
-    if ((prev - 1u) == RUNDOWN_ACTIVE_BIT) {
-        pthread_mutex_lock(&rd->slots[slot].mu);
-        pthread_cond_broadcast(&rd->slots[slot].cv);
-        pthread_mutex_unlock(&rd->slots[slot].mu);
-    }
+    atomic_fetch_sub_explicit(&rd->cpuSlots[guard.cpu].ref[guard.slot], 1, memory_order_seq_cst);
 }
 
 static void rundown_drain(TEST_RUNDOWN *rd)
 {
-    uint32_t oldSlot = atomic_load_explicit(&rd->active, memory_order_relaxed);
-    uint32_t newSlot = oldSlot ^ 1u;
+    int64_t oldGen = atomic_fetch_add_explicit(&rd->activeGen, 1, memory_order_seq_cst);
+    uint32_t oldSlot = (uint32_t)((uint64_t)oldGen & 1ULL);
 
-    atomic_store_explicit(&rd->slots[newSlot].count, 0u, memory_order_release);
-    atomic_store_explicit(&rd->active, newSlot, memory_order_release);
-
-    uint32_t prev = atomic_fetch_or_explicit(&rd->slots[oldSlot].count, RUNDOWN_ACTIVE_BIT,
-                                             memory_order_acq_rel);
-    if ((prev & ~RUNDOWN_ACTIVE_BIT) != 0u) {
-        pthread_mutex_lock(&rd->slots[oldSlot].mu);
-        while ((atomic_load_explicit(&rd->slots[oldSlot].count, memory_order_acquire) &
-                ~RUNDOWN_ACTIVE_BIT) != 0u) {
-            pthread_cond_wait(&rd->slots[oldSlot].cv, &rd->slots[oldSlot].mu);
+    for (uint32_t c = 0u; c < TEST_CPU_SLOTS; c++) {
+        uint32_t spins = 0u;
+        while (atomic_load_explicit(&rd->cpuSlots[c].ref[oldSlot], memory_order_seq_cst) != 0) {
+            if (spins < 64u) {
+                spins++;
+            } else {
+                sched_yield();
+            }
         }
-        pthread_mutex_unlock(&rd->slots[oldSlot].mu);
     }
 }
 
@@ -607,7 +604,7 @@ static void *stress_writer_thread(void *rawArg)
         uint64_t byteOff = startBlock * STRATA_CBT_BLOCK_SIZE + ((rng >> 24) & 4095ULL);
         uint64_t byteLen = ((uint64_t)span * STRATA_CBT_BLOCK_SIZE) - ((rng >> 24) & 4095ULL);
 
-        uint32_t slot = rundown_acquire(&ctx->rundown);
+        TEST_WRITE_GUARD guard = rundown_acquire(&ctx->rundown, arg->id + iter);
         bool overflow = StrataCbtMarkRange(&ctx->state, byteOff, byteLen);
         for (uint32_t k = 0; k < span; k++) {
             uint64_t b = startBlock + (uint64_t)k;
@@ -615,7 +612,7 @@ static void *stress_writer_thread(void *rawArg)
             atomic_fetch_or_explicit(&ctx->writtenEver[b >> 6], mask, memory_order_release);
             atomic_fetch_or_explicit(&ctx->writtenRecent[b >> 6], mask, memory_order_release);
         }
-        rundown_release(&ctx->rundown, slot);
+        rundown_release(&ctx->rundown, guard);
         TEST_ASSERT(!overflow);
 
         if ((iter & 63u) == 0u) {

@@ -23,19 +23,24 @@ CPPCHECK_COMMON := --std=c11 --enable=warning,style,performance,portability \
                    -Iinclude -Isrc
 
 CPPCHECK_WDK_DEFS := -D_KERNEL_MODE \
-                     -D'WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(t,f)=typedef t strata_ctx_\#\#f' \
+                     -D'WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(t,f)=' \
+                     -D'DECLSPEC_CACHEALIGN=' \
                      -D'_IRQL_requires_(x)=' -D'_IRQL_requires_max_(x)=' \
-                     -D'_Requires_lock_held_(x)=' -D'_Must_inspect_result_=' \
-                     -D'_Use_decl_annotations_=' -D'_In_=' -D'_In_opt_=' \
-                     -D'_Out_=' -D'_Out_opt_=' -D'_Inout_=' -D'_Outptr_=' \
-                     -D'_Post_invalid_=' -D'_In_reads_(x)=' \
+                     -D'_Requires_lock_held_(x)=' -D'_Acquires_lock_(x)=' -D'_Releases_lock_(x)=' \
+                     -D'_Analysis_assume_lock_acquired_(x)=' \
+                     -D'_Analysis_assume_lock_released_(x)=' \
+                     -D'_Must_inspect_result_=' -D'_Use_decl_annotations_=' \
+                     -D'_In_=' -D'_In_opt_=' -D'_Out_=' -D'_Out_opt_=' -D'_Inout_=' \
+                     -D'_Outptr_=' -D'_Post_invalid_=' -D'_In_reads_(x)=' \
+                     -D'_Out_writes_all_(x)=' -D'_Inout_updates_(x)=' \
                      -D'_Out_writes_bytes_all_(x)=' -D'_Out_writes_bytes_to_opt_(x,y)=' \
                      -D'DECLARE_CONST_UNICODE_STRING(n,s)=static const UNICODE_STRING n = {0}' \
                      -D'C_ASSERT(e)=typedef char strata_ca_t[1]' \
                      -D'UNREFERENCED_PARAMETER(x)=(void)(x)' \
                      -D'NT_SUCCESS(s)=((s) >= 0)' \
                      -D'RTL_NUMBER_OF(a)=(sizeof(a)/sizeof((a)[0]))' \
-                     -D'IOCTL_STORAGE_MANAGE_BYPASS_IO=1'
+                     -D'IOCTL_STORAGE_MANAGE_BYPASS_IO=1' \
+                     -D'STORAGE_SUPPORTED_FEATURES_BYPASS_IO=1'
 
 .PHONY: all check test asan tsan mingw cppcheck fmt-check fmt clean
 

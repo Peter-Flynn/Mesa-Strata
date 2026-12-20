@@ -74,6 +74,15 @@ typedef bool STRATA_BOOL;
 #ifndef _Inout_
 #define _Inout_
 #endif
+#ifndef _In_reads_
+#define _In_reads_(size)
+#endif
+#ifndef _Out_writes_all_
+#define _Out_writes_all_(size)
+#endif
+#ifndef _Inout_updates_
+#define _Inout_updates_(size)
+#endif
 #ifndef _Out_writes_bytes_to_opt_
 #define _Out_writes_bytes_to_opt_(size, count)
 #endif
@@ -220,18 +229,20 @@ _Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_BOOL
 StrataCbtComputeLayout(_In_ STRATA_U64 VolumeSizeBytes, _Out_ STRATA_U64 *OutBlockCount,
                        _Out_ STRATA_U64 *OutWordCount, _Out_ STRATA_U64 *OutBitmapBytes);
 
-_IRQL_requires_max_(DISPATCH_LEVEL) void
-StrataCbtInitState(_Out_ STRATA_BITMAP_STATE *State, _In_ STRATA_U64 VolumeSizeBytes,
-                   _In_ STRATA_U64 BlockCount, _In_ STRATA_U64 WordCount,
-                   _In_ STRATA_U64 BitmapBytes, _Inout_ STRATA_ATOMIC_U64 *BackingBuffer,
-                   _In_ STRATA_U32 InitialFlags);
+_IRQL_requires_max_(DISPATCH_LEVEL) void StrataCbtInitState(
+    _Out_ STRATA_BITMAP_STATE *State, _In_ STRATA_U64 VolumeSizeBytes, _In_ STRATA_U64 BlockCount,
+    _In_ STRATA_U64 WordCount, _In_ STRATA_U64 BitmapBytes,
+    _Out_writes_all_(2 * WordCount) STRATA_ATOMIC_U64 *BackingBuffer, _In_ STRATA_U32 InitialFlags);
 
-_IRQL_requires_max_(DISPATCH_LEVEL) void StrataCbtClearEpoch(_Inout_ STRATA_ATOMIC_U64 *Words,
+_IRQL_requires_max_(DISPATCH_LEVEL) void StrataCbtClearEpoch(_Out_writes_all_(WordCount)
+                                                                 STRATA_ATOMIC_U64 *Words,
                                                              _In_ STRATA_U64 WordCount);
 
-_IRQL_requires_max_(DISPATCH_LEVEL) void
-StrataCbtMergeEpochInto(_Inout_ STRATA_ATOMIC_U64 *DstWords, _In_ const STRATA_ATOMIC_U64 *SrcWords,
-                        _In_ STRATA_U64 WordCount);
+_IRQL_requires_max_(DISPATCH_LEVEL) void StrataCbtMergeEpochInto(_Inout_updates_(WordCount)
+                                                                     STRATA_ATOMIC_U64 *DstWords,
+                                                                 _In_reads_(WordCount)
+                                                                 const STRATA_ATOMIC_U64 *SrcWords,
+                                                                 _In_ STRATA_U64 WordCount);
 
 _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_CBT_MODE
 StrataCbtGetMode(_In_ const STRATA_BITMAP_STATE *State);

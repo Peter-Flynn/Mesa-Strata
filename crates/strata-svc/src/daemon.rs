@@ -15,7 +15,7 @@ use strata_proto::names::check_name;
 
 use crate::backup::{BlockBackupOutcome, SourceSummary};
 use crate::config::{SvcConfig, VolumeSource, atomic_write_bytes};
-use crate::ipc::{CliReq, CliResp, SourceRunState, SourceStatus};
+use crate::ipc::{CliReq, CliResp, MODE_MAX, SNAP_MAX, SourceRunState, SourceStatus};
 use crate::schedule::{compute_next_run, default_max_jitter_secs, deterministic_jitter_secs};
 use crate::tracker::PersistedCbtState;
 
@@ -23,6 +23,18 @@ pub const SCHEDULE_STATE_FILE: &str = "schedule.json";
 
 const MIN_ERROR_BACKOFF_SECS: u64 = 60;
 const MAX_ERROR_BACKOFF_EXP: u32 = 10;
+
+fn sanitize_bounded(s: &str, max_bytes: usize) -> String {
+    let clean = s.replace('\0', "?");
+    if clean.len() <= max_bytes {
+        return clean;
+    }
+    let mut end = max_bytes;
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    clean[..end].to_string()
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,9 +161,9 @@ impl SourceRuntimeStatus {
             state,
             last_run_unix: self.last_run_unix,
             next_run_unix,
-            last_snapshot: self.last_snapshot.clone(),
+            last_snapshot: self.last_snapshot.as_deref().map(|s| sanitize_bounded(s, SNAP_MAX)),
             last_error: self.last_error.as_deref().map(sanitize_text),
-            mode: self.last_mode.clone(),
+            mode: self.last_mode.as_deref().map(|s| sanitize_bounded(s, MODE_MAX)),
         }
     }
 }
@@ -321,6 +333,17 @@ impl ServiceState {
             st.running = false;
             st.next_due_unix = st.effective_next_due(now_unix);
         }
+    }
+
+    pub fn advance_aborted_cbt_epoch(&mut self, source: &str, next_epoch_id: u64) -> bool {
+        if let Some(st) = self.sources.get_mut(source)
+            && let Some(cbt) = st.cbt.as_mut()
+            && next_epoch_id > cbt.next_epoch_id
+        {
+            cbt.next_epoch_id = next_epoch_id;
+            return true;
+        }
+        false
     }
 
     /// Replaces the configuration while preserving runtime history and in-flight running status
@@ -586,6 +609,7 @@ mod win_daemon {
     use crate::cbt_ioctl::{STRATA_DRV_FLAG_PASSTHROUGH, format_boot_id, format_driver_flags};
     use crate::config::SvcConfig;
     use crate::ipc::{ADMIN_PIPE_NAME, CliResp, SourceStatus, recv_cli_req, send_cli_resp};
+    use crate::tracker::ChangeTracker;
     use crate::win::cbt::{KernelCbtClient, KernelCbtTracker};
     use crate::win::eventlog::EventLogger;
     use crate::win::{ComGuard, appcontainer, dpapi, enable_privileges, pipe};
@@ -682,26 +706,36 @@ mod win_daemon {
                     Ok(Some(out))
                 }
                 Err(e) => {
-                    if self.cancel.load(Ordering::Acquire) {
-                        self.state.lock().unwrap_or_else(|e| e.into_inner()).finish_cancelled(source, now);
-                        guard.disarm();
+                    let cancelled = self.cancel.load(Ordering::Acquire);
+                    let aborted_next = tracker.aborted_next_epoch_id();
+                    let persist_after_abort = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let advanced =
+                            aborted_next.is_some_and(|next_id| st.advance_aborted_cbt_epoch(source, next_id));
+                        if cancelled {
+                            st.finish_cancelled(source, now);
+                        } else if let Some(busy) = e.downcast_ref::<ServerBusyError>() {
+                            st.record_busy(source, busy.retry_after_ms, now);
+                        } else {
+                            st.record_error(source, format!("{e:#}"), now);
+                        }
+                        if advanced { Some((st.config().state_dir.clone(), st.persisted_state())) } else { None }
+                    };
+                    guard.disarm();
+                    if let Some((state_dir, persisted)) = persist_after_abort
+                        && let Err(pe) = persisted.save_atomic(&state_dir)
+                    {
+                        self.logger.warn(&format!("failed to persist aborted CBT epoch advance: {pe:#}"));
+                    }
+                    if cancelled {
                         self.logger.warn(&format!("backup cancelled for source '{source}'"));
                     } else if let Some(busy) = e.downcast_ref::<ServerBusyError>() {
-                        self.state.lock().unwrap_or_else(|e| e.into_inner()).record_busy(
-                            source,
-                            busy.retry_after_ms,
-                            now,
-                        );
-                        guard.disarm();
                         self.logger.warn(&format!(
                             "server busy for source '{source}' (retry_after_ms={}); rescheduled with jitter",
                             busy.retry_after_ms
                         ));
                     } else {
-                        let msg = format!("{e:#}");
-                        self.state.lock().unwrap_or_else(|e| e.into_inner()).record_error(source, msg.clone(), now);
-                        guard.disarm();
-                        self.logger.error(&format!("backup failed for source '{source}': {msg}"));
+                        self.logger.error(&format!("backup failed for source '{source}': {e:#}"));
                     }
                     Err(e)
                 }
@@ -1013,18 +1047,25 @@ mod tests {
         // Missing schedule.json loads cleanly as empty state.
         assert_eq!(PersistedScheduleState::load(&state_dir).unwrap(), PersistedScheduleState::default());
 
-        // M3 schedule.json (without lastMode/cbt) deserializes cleanly for backwards compatibility.
+        // M3 schedule.json (without lastMode/cbt) and M4 pre-headSnapshot CBT state deserialize cleanly.
         let legacy: PersistedScheduleState = serde_json::from_str(
-            r#"{"sources":{"sys":{"lastRunUnix":19000,"lastSnapshot":"strata-20261220T040000Z-g3"}}}"#,
+            r#"{"sources":{"sys":{"lastRunUnix":19000,"lastSnapshot":"strata-20261220T040000Z-g3"},"data":{"cbt":{"bootId":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"volumeInstanceId":2,"serverGen":3,"nextEpochId":4}}}}"#,
         )
         .unwrap();
         assert_eq!(legacy.sources["sys"].last_mode, None);
         assert_eq!(legacy.sources["sys"].cbt, None);
+        assert_eq!(legacy.sources["data"].cbt.as_ref().unwrap().head_snapshot, None);
 
         let cfg = sample_config();
         let mut st = ServiceState::new(cfg.clone(), 20_000).unwrap();
         assert!(st.try_begin_run("sys").is_ok());
-        let cbt = PersistedCbtState { boot_id: [0x42; 16], volume_instance_id: 7, server_gen: 4, next_epoch_id: 5 };
+        let cbt = PersistedCbtState {
+            boot_id: [0x42; 16],
+            volume_instance_id: 7,
+            server_gen: 4,
+            head_snapshot: Some("strata-20261220T050000Z-g4".into()),
+            next_epoch_id: 5,
+        };
         st.record_success("sys", "strata-20261220T050000Z-g4".into(), Some("cbt".into()), Some(cbt.clone()), 20_100);
         st.persisted_state().save_atomic(&state_dir).unwrap();
 
@@ -1040,6 +1081,19 @@ mod tests {
         assert!((21_000..=21_090).contains(&sys.next_due_unix));
         assert_eq!(restarted.due_sources(20_220), vec!["data"]);
         assert_eq!(restarted.due_sources(21_100), vec!["data", "sys"]);
+
+        // ABORT_MERGE after FREEZE_EPOCH advances next_epoch_id while preserving server_gen/head_snapshot.
+        assert!(!restarted.advance_aborted_cbt_epoch("sys", 5));
+        assert!(!restarted.advance_aborted_cbt_epoch("data", 2));
+        assert!(restarted.advance_aborted_cbt_epoch("sys", 6));
+        restarted.persisted_state().save_atomic(&state_dir).unwrap();
+        let reloaded_abort = PersistedScheduleState::load(&state_dir).unwrap();
+        let sys_after_abort = reloaded_abort.sources["sys"].cbt.as_ref().unwrap();
+        assert_eq!(sys_after_abort.next_epoch_id, 6);
+        assert_eq!(sys_after_abort.boot_id, cbt.boot_id);
+        assert_eq!(sys_after_abort.volume_instance_id, cbt.volume_instance_id);
+        assert_eq!(sys_after_abort.server_gen, cbt.server_gen);
+        assert_eq!(sys_after_abort.head_snapshot, cbt.head_snapshot);
 
         // Reloading config with a different volume for "sys" invalidates its persisted CBT cursor.
         let mut changed_vol = cfg;
@@ -1159,7 +1213,11 @@ mod tests {
 
         let mut direct = sys.clone();
         direct.last_error = Some(format!("raw\0{}", "x".repeat(strata_proto::local::TEXT_MAX + 128)));
+        direct.last_snapshot = Some(format!("snap\0{}", "é".repeat(SNAP_MAX)));
+        direct.last_mode = Some(format!("mode\0{}", "é".repeat(MODE_MAX)));
         for status in [sys.to_ipc_status(10_015), direct.to_ipc_status(10_015)] {
+            assert!(status.last_snapshot.as_deref().is_none_or(|s| s.len() <= SNAP_MAX && !s.contains('\0')));
+            assert!(status.mode.as_deref().is_none_or(|s| s.len() <= MODE_MAX && !s.contains('\0')));
             let resp = CliResp::SourceStatus(status);
             let wire = resp.encode().expect("SourceStatus must encode cleanly");
             assert_eq!(CliResp::decode(&wire).unwrap(), resp);

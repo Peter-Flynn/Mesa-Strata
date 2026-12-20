@@ -166,7 +166,7 @@ _Use_decl_annotations_ VOID StrataEvtControlFileCleanup(WDFFILEOBJECT FileObject
 
         for (ULONG i = 0; i < count; i++) {
             PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(batch[i]);
-            WdfWaitLockAcquire(vol->StateLock, NULL);
+            StrataLockVolumeState(vol);
             if (vol->OwnerFile == FileObject) {
                 STRATA_BITMAP_STATE *state =
                     (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
@@ -181,7 +181,7 @@ _Use_decl_annotations_ VOID StrataEvtControlFileCleanup(WDFFILEOBJECT FileObject
                     StrataAbortLocked(vol, state);
                 }
             }
-            WdfWaitLockRelease(vol->StateLock);
+            StrataUnlockVolumeState(vol);
             WdfObjectDereference(batch[i]);
         }
     }
@@ -208,7 +208,11 @@ StrataHandleQueryVolume(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
         return status;
     }
 
-    WdfWaitLockAcquire(vol->StateLock, NULL);
+    if (ReadAcquire(&vol->TrackingActive) != 0) {
+        StrataReconcileVolumeSize(vol);
+    }
+
+    StrataLockVolumeState(vol);
     const STRATA_BITMAP_STATE *state =
         (const STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     if (state == NULL || ReadAcquire(&vol->TrackingActive) == 0) {
@@ -226,7 +230,7 @@ StrataHandleQueryVolume(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
         out->VolsnapFlushSeq = (STRATA_U64)ReadAcquire64(&vol->VolsnapFlushSeq);
         *OutBytes = sizeof(*out);
     }
-    WdfWaitLockRelease(vol->StateLock);
+    StrataUnlockVolumeState(vol);
     WdfObjectDereference(vol->Device);
     return status;
 }
@@ -235,6 +239,11 @@ _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
 StrataHandleArmSnapshot(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
 {
     *OutBytes = 0u;
+    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
+    if (reqFile == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+
     STRATA_ARM_IN *in = NULL;
     STRATA_ARM_OUT *out = NULL;
     NTSTATUS status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
@@ -253,8 +262,11 @@ StrataHandleArmSnapshot(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
         return status;
     }
 
-    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
-    WdfWaitLockAcquire(vol->StateLock, NULL);
+    if (ReadAcquire(&vol->TrackingActive) != 0) {
+        StrataReconcileVolumeSize(vol);
+    }
+
+    StrataLockVolumeState(vol);
     STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     if (state == NULL || ReadAcquire(&vol->TrackingActive) == 0) {
         status = STATUS_DEVICE_REMOVED;
@@ -287,7 +299,7 @@ StrataHandleArmSnapshot(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
             *OutBytes = sizeof(*out);
         }
     }
-    WdfWaitLockRelease(vol->StateLock);
+    StrataUnlockVolumeState(vol);
     WdfObjectDereference(vol->Device);
     return status;
 }
@@ -296,6 +308,11 @@ _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
 StrataHandleFreezeEpoch(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
 {
     *OutBytes = 0u;
+    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
+    if (reqFile == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+
     STRATA_FREEZE_IN *in = NULL;
     STRATA_FREEZE_OUT *out = NULL;
     NTSTATUS status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
@@ -314,8 +331,7 @@ StrataHandleFreezeEpoch(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
         return status;
     }
 
-    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
-    WdfWaitLockAcquire(vol->StateLock, NULL);
+    StrataLockVolumeState(vol);
     STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     STRATA_U64 epochId = 0ULL;
     STRATA_U32 epochFlags = 0u;
@@ -337,7 +353,7 @@ StrataHandleFreezeEpoch(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
         out->BitmapBytes = state->BitmapBytes;
         *OutBytes = sizeof(*out);
     }
-    WdfWaitLockRelease(vol->StateLock);
+    StrataUnlockVolumeState(vol);
     WdfObjectDereference(vol->Device);
     return status;
 }
@@ -346,6 +362,11 @@ _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
 StrataHandleReadBitmap(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
 {
     *OutBytes = 0u;
+    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
+    if (reqFile == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+
     STRATA_READ_BITMAP_IN *in = NULL;
     PVOID outBuf = NULL;
     SIZE_T outLen = 0u;
@@ -365,8 +386,7 @@ StrataHandleReadBitmap(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
         return status;
     }
 
-    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
-    WdfWaitLockAcquire(vol->StateLock, NULL);
+    StrataLockVolumeState(vol);
     const STRATA_BITMAP_STATE *state =
         (const STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     STRATA_U64 copied = 0ULL;
@@ -383,7 +403,7 @@ StrataHandleReadBitmap(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
     } else {
         *OutBytes = (ULONG_PTR)copied;
     }
-    WdfWaitLockRelease(vol->StateLock);
+    StrataUnlockVolumeState(vol);
     WdfObjectDereference(vol->Device);
     return status;
 }
@@ -391,6 +411,11 @@ StrataHandleReadBitmap(_In_ WDFREQUEST Request, _Out_ PULONG_PTR OutBytes)
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
 StrataHandleAckEpoch(_In_ WDFREQUEST Request)
 {
+    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
+    if (reqFile == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+
     STRATA_ACK_IN *in = NULL;
     NTSTATUS status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, NULL);
     if (!NT_SUCCESS(status)) {
@@ -407,8 +432,7 @@ StrataHandleAckEpoch(_In_ WDFREQUEST Request)
         return status;
     }
 
-    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
-    WdfWaitLockAcquire(vol->StateLock, NULL);
+    StrataLockVolumeState(vol);
     STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     if (state == NULL || ReadAcquire(&vol->TrackingActive) == 0) {
         status = STATUS_DEVICE_REMOVED;
@@ -476,7 +500,7 @@ StrataHandleAckEpoch(_In_ WDFREQUEST Request)
             break;
         }
     }
-    WdfWaitLockRelease(vol->StateLock);
+    StrataUnlockVolumeState(vol);
     WdfObjectDereference(vol->Device);
     return status;
 }

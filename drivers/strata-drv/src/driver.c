@@ -4,7 +4,7 @@
 
 STRATA_GLOBAL_CTX g_Global;
 
-static ULONG64 StrataMix64(_In_ ULONG64 Value)
+_IRQL_requires_max_(HIGH_LEVEL) static ULONG64 StrataMix64(_In_ ULONG64 Value)
 {
     Value += 0x9E3779B97F4A7C15ULL;
     Value = (Value ^ (Value >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -15,6 +15,7 @@ static ULONG64 StrataMix64(_In_ ULONG64 Value)
 _IRQL_requires_(PASSIVE_LEVEL) static VOID
 StrataGenerateBootId(_Out_writes_bytes_all_(16) PUCHAR BootId)
 {
+    RtlZeroMemory(BootId, 16u);
     if (!NT_SUCCESS(BCryptGenRandom(NULL, BootId, 16u, BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
         LARGE_INTEGER sysTime = {0};
         LARGE_INTEGER perfFreq = {0};
@@ -91,23 +92,32 @@ _Use_decl_annotations_ VOID StrataBootReinit(PDRIVER_OBJECT DriverObject, PVOID 
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Count);
 
-    if (g_Global.PassthroughMode || ReadAcquire(&g_Global.CheckedIn) != 0) {
+    if (g_Global.PassthroughMode) {
         return;
     }
-    LONG cur = ReadAcquire(&g_Global.BootStrikeCount);
-    LONG next = (cur < (LONG)STRATA_MAX_BOOT_STRIKES)
-                    ? InterlockedIncrement(&g_Global.BootStrikeCount)
-                    : cur;
-    if (next > 0) {
-        (VOID) StrataWriteBootStrikeCount((ULONG)next);
+
+    WdfWaitLockAcquire(g_Global.BootGuardLock, NULL);
+    if (ReadAcquire(&g_Global.CheckedIn) == 0) {
+        LONG cur = ReadAcquire(&g_Global.BootStrikeCount);
+        LONG next = (cur < (LONG)STRATA_MAX_BOOT_STRIKES) ? (cur + 1) : cur;
+        if (next > 0) {
+            InterlockedExchange(&g_Global.BootStrikeCount, next);
+            (VOID) StrataWriteBootStrikeCount((ULONG)next);
+        }
     }
+    WdfWaitLockRelease(g_Global.BootGuardLock);
 }
 
 _Use_decl_annotations_ NTSTATUS StrataResetBootStrikes(VOID)
 {
-    WriteRelease(&g_Global.CheckedIn, 1);
-    InterlockedExchange(&g_Global.BootStrikeCount, 0);
-    return StrataWriteBootStrikeCount(0u);
+    WdfWaitLockAcquire(g_Global.BootGuardLock, NULL);
+    NTSTATUS status = StrataWriteBootStrikeCount(0u);
+    if (NT_SUCCESS(status)) {
+        InterlockedExchange(&g_Global.BootStrikeCount, 0);
+        WriteRelease(&g_Global.CheckedIn, 1);
+    }
+    WdfWaitLockRelease(g_Global.BootGuardLock);
+    return status;
 }
 
 _Use_decl_annotations_ VOID StrataEvtDriverUnload(WDFDRIVER Driver)
@@ -138,6 +148,10 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     WDF_OBJECT_ATTRIBUTES lockAttrs;
     WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
     lockAttrs.ParentObject = driver;
+    status = WdfWaitLockCreate(&lockAttrs, &g_Global.BootGuardLock);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
     status = WdfWaitLockCreate(&lockAttrs, &g_Global.VolumeListLock);
     if (!NT_SUCCESS(status)) {
         return status;

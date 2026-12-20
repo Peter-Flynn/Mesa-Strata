@@ -471,15 +471,21 @@ where
                             geometry: Some(geometry),
                             base_gen,
                         })? {
-                            Msg::Ready { server_gen, in_progress, .. } => {
-                                send_wresp(ctl, &WResp::BlockReady { server_gen, in_progress })?;
+                            Msg::Ready { server_gen, head, in_progress, .. } => {
+                                send_wresp(
+                                    ctl,
+                                    &WResp::BlockReady { server_gen, head_snapshot: head.map(|h| h.name), in_progress },
+                                )?;
                             }
                             other => send_wresp(ctl, &msg_to_wresp(other))?,
                         }
                     }
                     WReq::DiscardResume => match s.call_raw(&Msg::DiscardResume)? {
-                        Msg::Ready { server_gen, in_progress, .. } => {
-                            send_wresp(ctl, &WResp::BlockReady { server_gen, in_progress })?;
+                        Msg::Ready { server_gen, head, in_progress, .. } => {
+                            send_wresp(
+                                ctl,
+                                &WResp::BlockReady { server_gen, head_snapshot: head.map(|h| h.name), in_progress },
+                            )?;
                         }
                         other => send_wresp(ctl, &msg_to_wresp(other))?,
                     },
