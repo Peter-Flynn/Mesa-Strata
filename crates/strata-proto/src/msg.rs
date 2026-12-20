@@ -223,6 +223,38 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, postcard::Error> {
     postcard::from_bytes(bytes)
 }
 
+pub fn format_sources_table(rows: &[SourceInfo]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<16} {:<8} {:>5}  NEWEST", "SOURCE", "KIND", "SNAPS");
+    for s in rows {
+        let newest = s
+            .newest
+            .as_ref()
+            .map(|n| format!("{} ({})", n.name, crate::names::utc_readable(n.unix_time)))
+            .unwrap_or_else(|| "-".into());
+        let _ = writeln!(out, "{:<16} {:<8} {:>5}  {newest}", s.name, format!("{:?}", s.kind), s.snapshots);
+    }
+    out
+}
+
+pub fn format_snapshots_table(rows: &[SnapshotInfo]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<34} {:>6} {:<22} {:>14}", "SNAPSHOT", "GEN", "TIME", "USED");
+    for s in rows {
+        let _ = writeln!(
+            out,
+            "{:<34} {:>6} {:<22} {:>14}",
+            s.name,
+            s.generation,
+            crate::names::utc_readable(s.unix_time),
+            s.used_bytes
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

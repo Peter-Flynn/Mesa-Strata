@@ -2,12 +2,12 @@
 //! keypair on first run, and delegates zfsd's permissions. Runs as root on activation;
 //! every step is idempotent.
 
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::Context;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed};
+pub use strata_proto::fs::lookup_user;
+use strata_proto::fs::{atomic_write_file, atomic_write_file_opts};
 use strata_zfs::Zfs;
 use zeroize::Zeroizing;
 
@@ -21,14 +21,6 @@ fn ensure(zfs: &dyn Zfs, ds: &str, create_props: &[(&str, &str)]) -> anyhow::Res
         log::info!("created {ds}");
     }
     Ok(())
-}
-
-pub fn lookup_user(name: &str) -> Option<(u32, u32)> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    passwd.lines().find_map(|line| {
-        let f: Vec<&str> = line.split(':').collect();
-        (f.len() > 3 && f[0] == name).then(|| Some((f[2].parse().ok()?, f[3].parse().ok()?)))?
-    })
 }
 
 pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Result<Ed25519PublicKey> {
@@ -105,27 +97,11 @@ pub fn ensure_server_key(key_path: &Path, pub_path: &Path, zfsd_user: &str) -> a
         Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)?
     } else {
         let seed = Ed25519Seed::generate();
-        let tmp = key_path.with_extension("tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
         let encoded = seed.encode();
-        writeln!(f, "{}", *encoded)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        if rustix::process::geteuid().is_root()
-            && let Some((uid, gid)) = lookup_user(zfsd_user)
-        {
-            let u = Some(rustix::process::Uid::from_raw(uid));
-            let g = Some(rustix::process::Gid::from_raw(gid));
-            rustix::fs::chown(&tmp, u, g).with_context(|| format!("chown {}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, key_path)?;
+        let content = Zeroizing::new(format!("{}\n", *encoded));
+        let owner = if rustix::process::geteuid().is_root() { lookup_user(zfsd_user) } else { None };
+        atomic_write_file_opts(key_path, content.as_bytes(), 0o600, owner)
+            .with_context(|| format!("writing {}", key_path.display()))?;
         log::info!("created server keypair at {}; public key: {}", key_path.display(), seed.public_key());
         seed
     };
@@ -133,10 +109,8 @@ pub fn ensure_server_key(key_path: &Path, pub_path: &Path, zfsd_user: &str) -> a
     let pubkey = seed.public_key();
     let pub_text = format!("{pubkey}\n");
     if std::fs::read_to_string(pub_path).ok().as_deref() != Some(pub_text.as_str()) {
-        let tmp = pub_path.with_extension("tmp");
-        std::fs::write(&tmp, &pub_text)?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-        std::fs::rename(&tmp, pub_path)?;
+        atomic_write_file(pub_path, pub_text.as_bytes(), 0o644)
+            .with_context(|| format!("writing {}", pub_path.display()))?;
     }
     Ok(pubkey)
 }
@@ -144,6 +118,7 @@ pub fn ensure_server_key(key_path: &Path, pub_path: &Path, zfsd_user: &str) -> a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use strata_zfs::Fake;
 
     #[test]

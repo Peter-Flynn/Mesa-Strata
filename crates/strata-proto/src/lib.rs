@@ -1,5 +1,6 @@
 pub mod crypto;
 pub mod fault;
+pub mod fs;
 pub mod hs;
 pub mod local;
 pub mod msg;
@@ -12,7 +13,7 @@ pub mod zipc;
 
 pub use crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role};
 pub use msg::Msg;
-pub use session::{Compression, Session};
+pub use session::{BusyBackoff, Compression, RestoreChunk, RestoreStreamOutcome, Session};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

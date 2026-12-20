@@ -5,24 +5,23 @@
 //! Option C client authentication delegates challenge signing back to the privileged parent via
 //! `WResp::SignAuth` / `WReq::AuthSignature`.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{Read, Write};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::bail;
 use strata_blockio::pipe::{ReadOp, WriteOp};
 use strata_proto::crypto::{Ed25519PublicKey, Role};
-use strata_proto::hs::client_handshake;
-use strata_proto::msg::{CommitMeta, ErrorCode, Msg, RestoreMode, SourceKind};
-use strata_proto::session::{Compression, Session};
+use strata_proto::hs::{client_handshake, connect_tcp};
+use strata_proto::local::MAX_CLIENT_HASH_RANGE;
+use strata_proto::msg::{CommitMeta, ErrorCode, Msg, SourceKind};
+use strata_proto::session::{Compression, RestoreChunk, RestoreStreamOutcome, Session};
 
 use crate::ipc::{BlockRestoreMode, HASH_CHUNK_MAX, WReq, WResp, recv_wreq, send_wresp};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-// Matches strata-netd's MAX_CLIENT_HASH_RANGE so every server RPC stays within bounds.
-const MAX_HASH_RANGE_REQ: u32 = 4096;
 
 fn msg_to_wresp(m: Msg) -> WResp {
     match m {
@@ -32,24 +31,9 @@ fn msg_to_wresp(m: Msg) -> WResp {
     }
 }
 
-fn remote(r: strata_proto::Result<Msg>) -> anyhow::Result<Msg> {
-    match r {
-        Ok(m) => Ok(m),
-        Err(strata_proto::Error::Remote { code, message }) => Ok(Msg::Error { code, message }),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn connect_tcp(server: &str) -> anyhow::Result<TcpStream> {
-    let addrs: Vec<_> = server.to_socket_addrs().with_context(|| format!("resolving {server}"))?.collect();
-    let mut last = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.map(anyhow::Error::from).unwrap_or_else(|| anyhow::anyhow!("{server} resolved to no address")))
+fn write_err_wresp(s: &mut Session, err: strata_proto::Error) -> WResp {
+    let (code, message) = s.recover_write_err(err);
+    WResp::error(code, message)
 }
 
 fn connect_and_auth<C: Read + Write>(
@@ -97,14 +81,14 @@ fn handle_hash_range<C: Read + Write>(
     let mut cur = start_index;
     let mut rem = count;
     while rem > 0 {
-        let chunk = rem.min(MAX_HASH_RANGE_REQ);
-        match remote(s.call(&Msg::HashRange {
+        let chunk = rem.min(MAX_CLIENT_HASH_RANGE);
+        match s.call_raw(&Msg::HashRange {
             source: source.clone(),
             snapshot: snapshot.clone(),
             level,
             start_index: cur,
             count: chunk,
-        }))? {
+        })? {
             Msg::HashRangeReply { hashes } => {
                 let got = hashes.len() as u32;
                 for piece in hashes.chunks(HASH_CHUNK_MAX) {
@@ -124,18 +108,6 @@ fn handle_hash_range<C: Read + Write>(
     }
     send_wresp(ctl, &WResp::ListEnd)?;
     Ok(())
-}
-
-fn recover_write_err(s: &mut Session, err: strata_proto::Error) -> WResp {
-    let broken = matches!(
-        &err,
-        strata_proto::Error::Io(ioe)
-            if matches!(ioe.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof)
-    );
-    if broken && let Ok(m @ Msg::Error { .. }) = remote(s.reader.recv()) {
-        return msg_to_wresp(m);
-    }
-    WResp::error(ErrorCode::Internal, format!("sending block data: {err}"))
 }
 
 struct BlockWriteShared<'a> {
@@ -168,7 +140,7 @@ where
                         if st.fatal_err.is_none()
                             && let Err(e) = st.sess.writer.flush()
                         {
-                            st.fatal_err = Some(recover_write_err(st.sess, e));
+                            st.fatal_err = Some(write_err_wresp(st.sess, e));
                         }
                         st.data_done = true;
                         cv.notify_all();
@@ -192,17 +164,17 @@ where
                         match op {
                             WriteOp::Extent { offset, hashes, data: bytes } => {
                                 if let Err(e) = st.sess.writer.send(&Msg::Extent { offset, data: bytes, hashes }) {
-                                    st.fatal_err = Some(recover_write_err(st.sess, e));
+                                    st.fatal_err = Some(write_err_wresp(st.sess, e));
                                     cv.notify_all();
                                 }
                             }
                             WriteOp::Discard { offset, len } => {
                                 if let Err(e) = st.sess.writer.send(&Msg::Discard { offset, len }) {
-                                    st.fatal_err = Some(recover_write_err(st.sess, e));
+                                    st.fatal_err = Some(write_err_wresp(st.sess, e));
                                     cv.notify_all();
                                 }
                             }
-                            WriteOp::Checkpoint { seq } => match remote(st.sess.call(&Msg::Checkpoint { seq })) {
+                            WriteOp::Checkpoint { seq } => match st.sess.call_raw(&Msg::Checkpoint { seq }) {
                                 Ok(Msg::CheckpointAck { seq: ack }) => {
                                     st.pending_cp = Some((seq, WResp::CheckpointAck { seq: ack }));
                                     cv.notify_all();
@@ -288,7 +260,7 @@ where
                         send_wresp(ctl, &err)?;
                         return Ok(false);
                     }
-                    let res = remote(st.sess.call(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }))?;
+                    let res = st.sess.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } })?;
                     drop(st);
                     match res {
                         Msg::Committed { snapshot } => {
@@ -324,49 +296,34 @@ fn handle_block_restore<C: Read + Write, D: Read + Write>(
     snapshot: String,
     mode: BlockRestoreMode,
 ) -> anyhow::Result<bool> {
-    let wire_mode = match mode {
-        BlockRestoreMode::Full => RestoreMode::Full,
-        BlockRestoreMode::Delta { from } => RestoreMode::Delta { from },
-        BlockRestoreMode::Ranges { ranges } => RestoreMode::Ranges { ranges },
-    };
-    s.writer.send_now(&Msg::BeginRestore { source, snapshot, mode: wire_mode })?;
-    match remote(s.reader.recv())? {
+    s.writer.send_now(&Msg::BeginRestore { source, snapshot, mode: mode.into() })?;
+    match s.reader.recv()? {
         Msg::BlockRestoreReady { size_bytes, block_size } => {
             send_wresp(ctl, &WResp::BlockRestoreReady { size_bytes, block_size })?;
-            loop {
-                match remote(s.reader.recv())? {
-                    Msg::Extent { offset, data: bytes, hashes } => {
-                        if let Err(e) = (ReadOp::Extent { offset, hashes, data: bytes }).write_to(data) {
-                            let _ = send_wresp(
-                                ctl,
-                                &WResp::error(ErrorCode::Internal, format!("restore data pipe closed: {e}")),
-                            );
-                            return Ok(false);
-                        }
-                    }
-                    Msg::Discard { offset, len } => {
-                        if let Err(e) = (ReadOp::Discard { offset, len }).write_to(data) {
-                            let _ = send_wresp(
-                                ctl,
-                                &WResp::error(ErrorCode::Internal, format!("restore data pipe closed: {e}")),
-                            );
-                            return Ok(false);
-                        }
-                    }
-                    Msg::RestoreDone => {
-                        ReadOp::Done.write_to(data)?;
-                        data.flush()?;
-                        send_wresp(ctl, &WResp::Restored)?;
-                        return Ok(true);
-                    }
-                    other => {
-                        // Terminate parent's `ReadOp` stream before sending `WResp::Error` on `ctl`
-                        // because the long-lived `data` pipe stays open across requests.
-                        let _ = ReadOp::Done.write_to(data);
-                        let _ = data.flush();
-                        send_wresp(ctl, &msg_to_wresp(other))?;
-                        return Ok(false);
-                    }
+            match s.forward_restore_stream(|chunk| match chunk {
+                RestoreChunk::Extent { offset, data: bytes, hashes } => {
+                    (ReadOp::Extent { offset, hashes, data: bytes }).write_to(data)
+                }
+                RestoreChunk::Discard { offset, len } => (ReadOp::Discard { offset, len }).write_to(data),
+            })? {
+                RestoreStreamOutcome::Done => {
+                    ReadOp::Done.write_to(data)?;
+                    data.flush()?;
+                    send_wresp(ctl, &WResp::Restored)?;
+                    Ok(true)
+                }
+                RestoreStreamOutcome::SinkError(e) => {
+                    let _ =
+                        send_wresp(ctl, &WResp::error(ErrorCode::Internal, format!("restore data pipe closed: {e}")));
+                    Ok(false)
+                }
+                RestoreStreamOutcome::Unexpected(other) => {
+                    // Terminate parent's `ReadOp` stream before sending `WResp::Error` on `ctl`
+                    // because the long-lived `data` pipe stays open across requests.
+                    let _ = ReadOp::Done.write_to(data);
+                    let _ = data.flush();
+                    send_wresp(ctl, &msg_to_wresp(other))?;
+                    Ok(false)
                 }
             }
         }
@@ -377,7 +334,6 @@ fn handle_block_restore<C: Read + Write, D: Read + Write>(
     }
 }
 
-/// Runs the sandboxed network worker loop over `(ctl, data)` until `ctl` closes.
 pub fn run_net_child<C, D>(ctl: &mut C, data: &mut D) -> anyhow::Result<()>
 where
     C: Read + Write,
@@ -415,7 +371,7 @@ where
                 };
                 match other {
                     WReq::Init { .. } | WReq::AuthSignature { .. } => unreachable!(),
-                    WReq::ListSources => match remote(s.call(&Msg::ListSources))? {
+                    WReq::ListSources => match s.call_raw(&Msg::ListSources)? {
                         Msg::Sources(v) => {
                             for i in v {
                                 send_wresp(
@@ -432,7 +388,7 @@ where
                         }
                         other => send_wresp(ctl, &msg_to_wresp(other))?,
                     },
-                    WReq::ListSnapshots { source } => match remote(s.call(&Msg::ListSnapshots { source }))? {
+                    WReq::ListSnapshots { source } => match s.call_raw(&Msg::ListSnapshots { source })? {
                         Msg::Snapshots(v) => {
                             for i in v {
                                 send_wresp(ctl, &WResp::Snapshot(i))?;
@@ -443,20 +399,20 @@ where
                     },
                     WReq::BeginBlockBackup { source, geometry, base_gen } => {
                         s.writer.set_compression(compression);
-                        match remote(s.call(&Msg::BeginBackup {
+                        match s.call_raw(&Msg::BeginBackup {
                             source,
                             kind: SourceKind::Block,
                             raw: false,
                             geometry: Some(geometry),
                             base_gen,
-                        }))? {
+                        })? {
                             Msg::Ready { server_gen, in_progress, .. } => {
                                 send_wresp(ctl, &WResp::BlockReady { server_gen, in_progress })?;
                             }
                             other => send_wresp(ctl, &msg_to_wresp(other))?,
                         }
                     }
-                    WReq::DiscardResume => match remote(s.call(&Msg::DiscardResume))? {
+                    WReq::DiscardResume => match s.call_raw(&Msg::DiscardResume)? {
                         Msg::Ready { server_gen, in_progress, .. } => {
                             send_wresp(ctl, &WResp::BlockReady { server_gen, in_progress })?;
                         }
@@ -479,7 +435,7 @@ where
                         )?;
                     }
                     WReq::BlockCommit { generation, interval_secs } => {
-                        match remote(s.call(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }))? {
+                        match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
                             Msg::Committed { snapshot } => send_wresp(ctl, &WResp::Committed { snapshot })?,
                             other => {
                                 sess = None;
@@ -493,7 +449,7 @@ where
                             sess = None;
                         }
                     }
-                    WReq::Rebase { source, snapshot } => match remote(s.call(&Msg::Rebase { source, snapshot }))? {
+                    WReq::Rebase { source, snapshot } => match s.call_raw(&Msg::Rebase { source, snapshot })? {
                         Msg::Rebased => send_wresp(ctl, &WResp::Ok)?,
                         other => send_wresp(ctl, &msg_to_wresp(other))?,
                     },

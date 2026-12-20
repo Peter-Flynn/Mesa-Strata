@@ -3,8 +3,7 @@
 //! to the privileged half over `LocalSock`.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -14,18 +13,14 @@ use rustix::event::{PollFd, PollFlags};
 use strata_blockio::pipe::{ReadOp, WriteOp};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, Role, client_auth_message};
 use strata_proto::fault;
-use strata_proto::hs::client_handshake;
-use strata_proto::local::LocalSock;
+use strata_proto::hs::{client_handshake, connect_tcp};
+use strata_proto::local::{HASH_CHUNK_MAX, LocalSock, MAX_CLIENT_HASH_RANGE};
 use strata_proto::msg::{CommitMeta, ErrorCode, Msg, RestoreMode, SourceKind, ZFS_CHUNK};
-use strata_proto::session::{Compression, Session};
-use strata_proto::zipc::HASH_CHUNK_MAX;
+use strata_proto::session::{Compression, RestoreChunk, RestoreStreamOutcome, Session};
 
 use crate::ipc::{BlockRestoreMode, CReq, CResp};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-// Matches strata-netd's MAX_CLIENT_HASH_RANGE so every client request fits in one server RPC.
-const MAX_HASH_RANGE_REQ: u32 = 4096;
 
 pub struct Settings {
     pub server: String,
@@ -35,24 +30,7 @@ pub struct Settings {
 }
 
 fn connect_and_auth(st: &Settings, local: &LocalSock) -> anyhow::Result<(Session, Role)> {
-    use std::net::ToSocketAddrs;
-    let addrs: Vec<_> = st.server.to_socket_addrs().with_context(|| format!("resolving {}", st.server))?.collect();
-    let mut last = None;
-    let mut tcp = None;
-    for a in addrs {
-        match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
-            }
-            Err(e) => last = Some(e),
-        }
-    }
-    let Some(tcp) = tcp else {
-        return Err(last
-            .map(anyhow::Error::from)
-            .unwrap_or_else(|| anyhow::anyhow!("{} resolved to no address", st.server)));
-    };
+    let tcp = connect_tcp(&st.server).with_context(|| format!("connecting to {}", st.server))?;
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
     let (sess, role) = client_handshake(
         tcp,
@@ -95,14 +73,6 @@ fn msg_to_resp(m: Msg) -> CResp {
     }
 }
 
-fn remote(r: strata_proto::Result<Msg>) -> anyhow::Result<Msg> {
-    match r {
-        Ok(m) => Ok(m),
-        Err(strata_proto::Error::Remote { code, message }) => Ok(Msg::Error { code, message }),
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn handle_hash_range(
     local: &LocalSock,
     s: &mut Session,
@@ -112,7 +82,7 @@ fn handle_hash_range(
     start_index: u64,
     count: u32,
 ) -> anyhow::Result<()> {
-    match remote(s.call(&Msg::HashRange { source, snapshot, level, start_index, count }))? {
+    match s.call_raw(&Msg::HashRange { source, snapshot, level, start_index, count })? {
         Msg::HashRangeReply { hashes } => {
             for chunk in hashes.chunks(HASH_CHUNK_MAX) {
                 reply(local, CResp::HashChunk { hashes: chunk.to_vec() })?;
@@ -125,15 +95,8 @@ fn handle_hash_range(
 }
 
 fn recover_write_err(s: &mut Session, err: strata_proto::Error) -> CResp {
-    let broken = matches!(
-        &err,
-        strata_proto::Error::Io(ioe)
-            if matches!(ioe.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof)
-    );
-    if broken && let Ok(m @ Msg::Error { .. }) = remote(s.reader.recv()) {
-        return msg_to_resp(m);
-    }
-    CResp::error(ErrorCode::Internal, format!("sending block data: {err}"))
+    let (code, msg) = s.recover_write_err(err);
+    CResp::error(code, msg)
 }
 
 fn process_write_op(
@@ -156,7 +119,7 @@ fn process_write_op(
                 *pipe = None;
             }
         }
-        WriteOp::Checkpoint { seq } => match remote(s.call(&Msg::Checkpoint { seq })) {
+        WriteOp::Checkpoint { seq } => match s.call_raw(&Msg::Checkpoint { seq }) {
             Ok(Msg::CheckpointAck { seq: ack }) => *pending_cp = Some((seq, CResp::CheckpointAck { seq: ack })),
             Ok(other) => {
                 *fatal_err = Some(msg_to_resp(other));
@@ -284,7 +247,7 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
                     reply(local, err)?;
                     return Ok(false);
                 }
-                match remote(s.call(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }))? {
+                match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
                     Msg::Committed { snapshot } => {
                         reply(local, CResp::Committed { snapshot })?;
                         return Ok(true);
@@ -353,7 +316,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                 let s = sess.as_mut().context("Authenticate must succeed first")?;
                 match other {
                     CReq::Init { .. } | CReq::Authenticate | CReq::AuthSignature { .. } => unreachable!(),
-                    CReq::ListSources => match remote(s.call(&Msg::ListSources))? {
+                    CReq::ListSources => match s.call_raw(&Msg::ListSources)? {
                         Msg::Sources(v) => {
                             for i in v {
                                 reply(
@@ -370,7 +333,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         }
                         other => reply(&local, msg_to_resp(other))?,
                     },
-                    CReq::ListSnapshots { source } => match remote(s.call(&Msg::ListSnapshots { source }))? {
+                    CReq::ListSnapshots { source } => match s.call_raw(&Msg::ListSnapshots { source })? {
                         Msg::Snapshots(v) => {
                             for i in v {
                                 reply(&local, CResp::Snapshot(i))?;
@@ -382,8 +345,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                     CReq::Backup { source, kind, raw } => {
                         // Unconditionally disable wire compression for raw encrypted ZFS streams.
                         s.writer.set_compression(if raw { Compression::Off } else { st.compression });
-                        let r =
-                            remote(s.call(&Msg::BeginBackup { source, kind, raw, geometry: None, base_gen: None }))?;
+                        let r = s.call_raw(&Msg::BeginBackup { source, kind, raw, geometry: None, base_gen: None })?;
                         if let Msg::Ready { server_gen: g, .. } = &r {
                             server_gen = *g;
                         }
@@ -391,13 +353,13 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                     }
                     CReq::BeginBlockBackup { source, geometry, base_gen } => {
                         s.writer.set_compression(st.compression);
-                        let r = remote(s.call(&Msg::BeginBackup {
+                        let r = s.call_raw(&Msg::BeginBackup {
                             source,
                             kind: SourceKind::Block,
                             raw: false,
                             geometry: Some(geometry),
                             base_gen,
-                        }))?;
+                        })?;
                         match r {
                             Msg::Ready { server_gen: g, in_progress, .. } => {
                                 server_gen = g;
@@ -419,7 +381,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                     }
                     CReq::BlockCheckpoint { .. } => bail!("BlockCheckpoint without StartBlockWrite"),
                     CReq::BlockCommit { generation, interval_secs } => {
-                        match remote(s.call(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }))? {
+                        match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
                             Msg::Committed { snapshot } => reply(&local, CResp::Committed { snapshot })?,
                             other => {
                                 sess = None;
@@ -428,7 +390,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         }
                     }
                     CReq::DiscardResume => {
-                        let r = remote(s.call(&Msg::DiscardResume))?;
+                        let r = s.call_raw(&Msg::DiscardResume)?;
                         if let Msg::Ready { server_gen: g, .. } = &r {
                             server_gen = *g;
                         }
@@ -452,7 +414,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                             CReq::StreamDone { ok: true, interval_secs } => {
                                 let commit =
                                     Msg::Commit { generation: server_gen + 1, meta: CommitMeta { interval_secs } };
-                                let r = remote(s.call(&commit))?;
+                                let r = s.call_raw(&commit)?;
                                 s.writer.set_compression(st.compression);
                                 match r {
                                     Msg::Committed { snapshot } => reply(&local, CResp::Committed { snapshot })?,
@@ -468,7 +430,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         }
                     }
                     CReq::StreamDone { .. } => bail!("StreamDone without Stream"),
-                    CReq::Rebase { source, snapshot } => match remote(s.call(&Msg::Rebase { source, snapshot }))? {
+                    CReq::Rebase { source, snapshot } => match s.call_raw(&Msg::Rebase { source, snapshot })? {
                         Msg::Rebased => reply(&local, CResp::Ok)?,
                         other => reply(&local, msg_to_resp(other))?,
                     },
@@ -524,7 +486,7 @@ fn restore(
     s.writer.send_now(&Msg::BeginRestore { source, snapshot, mode })?;
     let mut pipe = File::from(fd);
     loop {
-        match remote(s.reader.recv())? {
+        match s.reader.recv()? {
             Msg::ZfsChunk(d) => {
                 if let Err(e) = pipe.write_all(&d) {
                     return Ok(CResp::error(ErrorCode::Internal, format!("validator pipe closed: {e}")));
@@ -547,46 +509,35 @@ fn block_restore(
     snapshot: String,
     mode: BlockRestoreMode,
 ) -> anyhow::Result<bool> {
-    let wire_mode = match mode {
-        BlockRestoreMode::Full => RestoreMode::Full,
-        BlockRestoreMode::Delta { from } => RestoreMode::Delta { from },
-        BlockRestoreMode::Ranges { ranges } => RestoreMode::Ranges { ranges },
-    };
-    s.writer.send_now(&Msg::BeginRestore { source, snapshot, mode: wire_mode })?;
-    match remote(s.reader.recv())? {
+    match s.call_raw(&Msg::BeginRestore { source, snapshot, mode: mode.into() })? {
         Msg::BlockRestoreReady { size_bytes, block_size } => {
             let (pipe_r, pipe_w) = strata_zfs::pipe()?;
             let ready_buf = CResp::BlockRestoreReady { size_bytes, block_size }.encode()?;
             local.send(&ready_buf, &[pipe_r.as_fd()])?;
             drop(pipe_r);
             let mut pipe = File::from(pipe_w);
-            loop {
-                match remote(s.reader.recv())? {
-                    Msg::Extent { offset, data, hashes } => {
-                        if let Err(e) = (ReadOp::Extent { offset, hashes, data }).write_to(&mut pipe) {
-                            drop(pipe);
-                            reply(local, CResp::error(ErrorCode::Internal, format!("restore pipe closed: {e}")))?;
-                            return Ok(false);
-                        }
-                    }
-                    Msg::Discard { offset, len } => {
-                        if let Err(e) = (ReadOp::Discard { offset, len }).write_to(&mut pipe) {
-                            drop(pipe);
-                            reply(local, CResp::error(ErrorCode::Internal, format!("restore pipe closed: {e}")))?;
-                            return Ok(false);
-                        }
-                    }
-                    Msg::RestoreDone => {
-                        let _ = ReadOp::Done.write_to(&mut pipe);
-                        drop(pipe);
-                        reply(local, CResp::Restored)?;
-                        return Ok(true);
-                    }
-                    other => {
-                        drop(pipe);
-                        reply(local, msg_to_resp(other))?;
-                        return Ok(false);
-                    }
+            let outcome = s.forward_restore_stream(|chunk| match chunk {
+                RestoreChunk::Extent { offset, data, hashes } => {
+                    (ReadOp::Extent { offset, hashes, data }).write_to(&mut pipe)
+                }
+                RestoreChunk::Discard { offset, len } => (ReadOp::Discard { offset, len }).write_to(&mut pipe),
+            })?;
+            match outcome {
+                RestoreStreamOutcome::Done => {
+                    let _ = ReadOp::Done.write_to(&mut pipe);
+                    drop(pipe);
+                    reply(local, CResp::Restored)?;
+                    Ok(true)
+                }
+                RestoreStreamOutcome::SinkError(e) => {
+                    drop(pipe);
+                    reply(local, CResp::error(ErrorCode::Internal, format!("restore pipe closed: {e}")))?;
+                    Ok(false)
+                }
+                RestoreStreamOutcome::Unexpected(other) => {
+                    drop(pipe);
+                    reply(local, msg_to_resp(other))?;
+                    Ok(false)
                 }
             }
         }
@@ -697,7 +648,7 @@ impl NetClient {
         let mut cur = start_index;
         let mut rem = count;
         while rem > 0 {
-            let chunk = rem.min(MAX_HASH_RANGE_REQ);
+            let chunk = rem.min(MAX_CLIENT_HASH_RANGE);
             let req = CReq::HashRange {
                 source: source.map(str::to_string),
                 snapshot: snapshot.map(str::to_string),

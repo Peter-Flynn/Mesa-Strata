@@ -194,37 +194,16 @@ fn validate_path(label: &str, p: &Path) -> anyhow::Result<()> {
 }
 
 pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    {
-        crate::win::dpapi::atomic_write_file(path, bytes)
-    }
     #[cfg(not(windows))]
     {
-        use std::io::Write;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        let mut rnd = [0u8; 8];
-        getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom failed: {e}"))?;
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
-        let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .with_context(|| format!("creating {}", tmp.display()))?;
-            if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-                drop(f);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e).with_context(|| format!("writing {}", tmp.display()));
-            }
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()));
-        }
-        Ok(())
     }
+    #[cfg(windows)]
+    {
+        let _ = path.parent().filter(|p| !p.as_os_str().is_empty()).context("target path has no parent directory")?;
+    }
+    strata_proto::fs::atomic_write_file(path, bytes, 0o600).with_context(|| format!("writing {}", path.display()))
 }
 
 impl SvcConfig {

@@ -4,10 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use strata_proto::crypto::Ed25519Seed;
-use strata_proto::msg::SnapshotInfo;
 use strata_proto::names::utc_readable;
 use strata_proto::session::Compression;
-use strata_svc::backup::SourceSummary;
 use strata_svc::config::{DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, SvcConfig};
 use strata_svc::ipc::{SourceRunState, SourceStatus};
 use zeroize::Zeroizing;
@@ -205,32 +203,6 @@ fn format_status_table(rows: &[SourceStatus]) -> String {
     out
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn format_sources_table(rows: &[SourceSummary]) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{:<16} {:<8} {:>5}  NEWEST", "SOURCE", "KIND", "SNAPS");
-    for s in rows {
-        let newest = s
-            .newest
-            .as_ref()
-            .map(|n| format!("{} ({})", n.name, utc_readable(n.unix_time)))
-            .unwrap_or_else(|| "-".into());
-        let _ = writeln!(out, "{:<16} {:<8} {:>5}  {newest}", s.name, format!("{:?}", s.kind), s.snapshots);
-    }
-    out
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn format_snapshots_table(rows: &[SnapshotInfo]) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{:<34} {:>6} {:<22} {:>14}", "SNAPSHOT", "GEN", "TIME", "USED");
-    for s in rows {
-        let _ =
-            writeln!(out, "{:<34} {:>6} {:<22} {:>14}", s.name, s.generation, utc_readable(s.unix_time), s.used_bytes);
-    }
-    out
-}
-
 #[cfg(windows)]
 mod win_cli {
     use std::collections::BTreeMap;
@@ -242,7 +214,7 @@ mod win_cli {
     use anyhow::{Context, bail};
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
     use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role};
-    use strata_proto::msg::SnapshotInfo;
+    use strata_proto::msg::{SnapshotInfo, format_snapshots_table, format_sources_table};
     use strata_proto::names::check_name;
     use strata_proto::session::Compression;
     use strata_svc::backup::{
@@ -260,10 +232,7 @@ mod win_cli {
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use zeroize::Zeroizing;
 
-    use super::{
-        CompressionArg, ConnectArgs, ServiceCmd, format_snapshots_table, format_sources_table, format_status_table,
-        load_seed_file,
-    };
+    use super::{CompressionArg, ConnectArgs, ServiceCmd, format_status_table, load_seed_file};
 
     const CTL_MEM_CAP: usize = 64 * 1024;
     const DATA_MEM_CAP: usize = 1024 * 1024;

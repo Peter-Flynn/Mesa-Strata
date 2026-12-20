@@ -2,11 +2,11 @@
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
+use strata_proto::fs::atomic_write_file;
 use strata_proto::local::LocalSock;
 use strata_proto::names::{utc_readable, valid_name};
 use strata_proto::zipc::{ZReq, ZResp};
@@ -161,29 +161,15 @@ pub fn check_stale(cfg: &ServerConfig, zfs: &dyn Zfs, textfile_path: Option<&Pat
         eprintln!("<4>{}/{}{} is stale: newest snapshot from {newest}", x.client, x.source, note);
     }
     if let Some(p) = textfile_path {
-        let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, textfile(&st, t))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-        std::fs::rename(&tmp, p)?;
+        atomic_write_file(p, textfile(&st, t).as_bytes(), 0o644).with_context(|| format!("writing {}", p.display()))?;
     }
     Ok(any)
 }
 
 pub fn write_private_key(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("creating {}", tmp.display()))?;
     let encoded = seed.encode();
-    writeln!(f, "{}", *encoded)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)?;
+    let content = Zeroizing::new(format!("{}\n", *encoded));
+    atomic_write_file(path, content.as_bytes(), 0o600).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -309,6 +295,7 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use strata_zfs::Fake;
 
     #[test]

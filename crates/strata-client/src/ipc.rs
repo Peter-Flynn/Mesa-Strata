@@ -5,22 +5,10 @@
 //! privileged half signs over its own pinned `server_pk` and replies with `AuthSignature`.
 
 use strata_proto::crypto::{Role, TlsEkm};
-use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed};
+pub use strata_proto::local::{ADDR_MAX, BlockRestoreMode};
+use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, NAME_MAX, SNAP_MAX, TEXT_MAX, sanitize_text};
 use strata_proto::msg::{BlockGeometry, ErrorCode, ResumePoint, SnapshotInfo, SourceKind};
 use strata_proto::session::Compression;
-use strata_proto::zipc::{
-    BLOCK_RANGES_MAX, HASH_CHUNK_MAX, NAME_MAX, SNAP_MAX, TEXT_MAX, code_from, code_to, empty_snapshot,
-    get_opt_snapshot, get_resume, get_snapshot, kind_from, kind_to, put_resume, put_snapshot, role_from, role_to,
-};
-
-pub const ADDR_MAX: usize = 255;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BlockRestoreMode {
-    Full,
-    Delta { from: String },
-    Ranges { ranges: Vec<(u64, u32)> },
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CReq {
@@ -63,71 +51,31 @@ pub enum CResp {
     BlockRestoreReady { size_bytes: u64, block_size: u32 },
 }
 
-fn comp_to(c: Compression) -> u8 {
-    match c {
-        Compression::Off => 0,
-        Compression::Fast => 1,
-        Compression::Wan => 2,
-    }
-}
-
-fn comp_from(v: u8) -> Result<Compression, Malformed> {
-    match v {
-        0 => Ok(Compression::Off),
-        1 => Ok(Compression::Fast),
-        2 => Ok(Compression::Wan),
-        _ => Err(Malformed("bad compression profile")),
-    }
-}
-
-fn put_opt_u64(e: &mut Enc, v: Option<u64>) {
-    e.bool(v.is_some()).u64(v.unwrap_or(0));
-}
-
-fn get_opt_u64(d: &mut Dec) -> Result<Option<u64>, Malformed> {
-    let has = d.bool()?;
-    let v = d.u64()?;
-    if !has && v != 0 {
-        return Err(Malformed("absent number with content"));
-    }
-    Ok(has.then_some(v))
-}
-
 impl CReq {
     pub fn encode(&self) -> Result<LocalBuf, Malformed> {
         match self {
-            CReq::Init { server, server_pubkey, client, compression } => Enc::new(1)
-                .str(server, ADDR_MAX)
-                .bytes(server_pubkey)
-                .str(client, NAME_MAX)
-                .u8(comp_to(*compression))
-                .finish(),
+            CReq::Init { server, server_pubkey, client, compression } => {
+                Enc::new(1).str(server, ADDR_MAX).bytes(server_pubkey).str(client, NAME_MAX).comp(*compression).finish()
+            }
             CReq::Authenticate => Enc::new(2).finish(),
             CReq::AuthSignature { pubkey, sig } => Enc::new(3).bytes(pubkey).bytes(sig).finish(),
             CReq::ListSources => Enc::new(4).finish(),
             CReq::ListSnapshots { source } => Enc::new(5).str(source, NAME_MAX).finish(),
-            CReq::Backup { source, kind, raw } => {
-                Enc::new(6).str(source, NAME_MAX).u8(kind_to(*kind)).bool(*raw).finish()
-            }
+            CReq::Backup { source, kind, raw } => Enc::new(6).str(source, NAME_MAX).kind(*kind).bool(*raw).finish(),
             CReq::DiscardResume => Enc::new(7).finish(),
             CReq::Stream => Enc::new(8).finish(),
-            CReq::StreamDone { ok, interval_secs } => {
-                let mut e = Enc::new(9);
-                e.bool(*ok);
-                put_opt_u64(&mut e, *interval_secs);
-                e.finish()
-            }
+            CReq::StreamDone { ok, interval_secs } => Enc::new(9).bool(*ok).opt_u64(*interval_secs).finish(),
             CReq::Restore { source, snapshot, from } => {
                 Enc::new(10).str(source, NAME_MAX).str(snapshot, SNAP_MAX).opt_str(from.as_deref(), SNAP_MAX).finish()
             }
             CReq::Abort => Enc::new(11).finish(),
             CReq::Rebase { source, snapshot } => Enc::new(12).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
-            CReq::BeginBlockBackup { source, geometry, base_gen } => {
-                let mut e = Enc::new(13);
-                e.str(source, NAME_MAX).u64(geometry.size_bytes).u32(geometry.block_size);
-                put_opt_u64(&mut e, *base_gen);
-                e.finish()
-            }
+            CReq::BeginBlockBackup { source, geometry, base_gen } => Enc::new(13)
+                .str(source, NAME_MAX)
+                .u64(geometry.size_bytes)
+                .u32(geometry.block_size)
+                .opt_u64(*base_gen)
+                .finish(),
             CReq::HashRange { source, snapshot, level, start_index, count } => Enc::new(14)
                 .opt_str(source.as_deref(), NAME_MAX)
                 .opt_str(snapshot.as_deref(), SNAP_MAX)
@@ -138,30 +86,10 @@ impl CReq {
             CReq::StartBlockWrite => Enc::new(15).finish(),
             CReq::BlockCheckpoint { seq } => Enc::new(16).u64(*seq).finish(),
             CReq::BlockCommit { generation, interval_secs } => {
-                let mut e = Enc::new(17);
-                e.u64(*generation);
-                put_opt_u64(&mut e, *interval_secs);
-                e.finish()
+                Enc::new(17).u64(*generation).opt_u64(*interval_secs).finish()
             }
             CReq::StartBlockRestore { source, snapshot, mode } => {
-                let mut e = Enc::new(18);
-                e.str(source, NAME_MAX).str(snapshot, SNAP_MAX);
-                match mode {
-                    BlockRestoreMode::Full => e.u8(0),
-                    BlockRestoreMode::Delta { from } => e.u8(1).str(from, SNAP_MAX),
-                    BlockRestoreMode::Ranges { ranges } => {
-                        if ranges.len() > BLOCK_RANGES_MAX {
-                            return Err(Malformed("block ranges exceed BLOCK_RANGES_MAX"));
-                        }
-                        let mut raw = Vec::with_capacity(ranges.len() * 12);
-                        for &(start, count) in ranges {
-                            raw.extend_from_slice(&start.to_le_bytes());
-                            raw.extend_from_slice(&count.to_le_bytes());
-                        }
-                        e.u8(2).var_bytes(&raw, BLOCK_RANGES_MAX * 12)
-                    }
-                };
-                e.finish()
+                Enc::new(18).str(source, NAME_MAX).str(snapshot, SNAP_MAX).block_restore_mode(mode).finish()
             }
         }
     }
@@ -173,23 +101,23 @@ impl CReq {
                 server: d.str(ADDR_MAX)?,
                 server_pubkey: d.array()?,
                 client: d.str(NAME_MAX)?,
-                compression: comp_from(d.u8()?)?,
+                compression: d.comp()?,
             },
             2 => CReq::Authenticate,
             3 => CReq::AuthSignature { pubkey: d.array()?, sig: d.array()? },
             4 => CReq::ListSources,
             5 => CReq::ListSnapshots { source: d.str(NAME_MAX)? },
-            6 => CReq::Backup { source: d.str(NAME_MAX)?, kind: kind_from(d.u8()?)?, raw: d.bool()? },
+            6 => CReq::Backup { source: d.str(NAME_MAX)?, kind: d.kind()?, raw: d.bool()? },
             7 => CReq::DiscardResume,
             8 => CReq::Stream,
-            9 => CReq::StreamDone { ok: d.bool()?, interval_secs: get_opt_u64(&mut d)? },
+            9 => CReq::StreamDone { ok: d.bool()?, interval_secs: d.opt_u64()? },
             10 => CReq::Restore { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)?, from: d.opt_str(SNAP_MAX)? },
             11 => CReq::Abort,
             12 => CReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
             13 => CReq::BeginBlockBackup {
                 source: d.str(NAME_MAX)?,
                 geometry: BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? },
-                base_gen: get_opt_u64(&mut d)?,
+                base_gen: d.opt_u64()?,
             },
             14 => CReq::HashRange {
                 source: d.opt_str(NAME_MAX)?,
@@ -200,34 +128,12 @@ impl CReq {
             },
             15 => CReq::StartBlockWrite,
             16 => CReq::BlockCheckpoint { seq: d.u64()? },
-            17 => CReq::BlockCommit { generation: d.u64()?, interval_secs: get_opt_u64(&mut d)? },
-            18 => {
-                let source = d.str(NAME_MAX)?;
-                let snapshot = d.str(SNAP_MAX)?;
-                let mode = match d.u8()? {
-                    0 => BlockRestoreMode::Full,
-                    1 => BlockRestoreMode::Delta { from: d.str(SNAP_MAX)? },
-                    2 => {
-                        let raw = d.var_bytes(BLOCK_RANGES_MAX * 12)?;
-                        if !raw.len().is_multiple_of(12) {
-                            return Err(Malformed("block ranges byte length not a multiple of 12"));
-                        }
-                        let ranges = raw
-                            .as_chunks::<12>()
-                            .0
-                            .iter()
-                            .map(|c| {
-                                let start = u64::from_le_bytes(c[0..8].try_into().unwrap());
-                                let count = u32::from_le_bytes(c[8..12].try_into().unwrap());
-                                (start, count)
-                            })
-                            .collect();
-                        BlockRestoreMode::Ranges { ranges }
-                    }
-                    _ => return Err(Malformed("bad block restore mode")),
-                };
-                CReq::StartBlockRestore { source, snapshot, mode }
-            }
+            17 => CReq::BlockCommit { generation: d.u64()?, interval_secs: d.opt_u64()? },
+            18 => CReq::StartBlockRestore {
+                source: d.str(NAME_MAX)?,
+                snapshot: d.str(SNAP_MAX)?,
+                mode: d.block_restore_mode()?,
+            },
             _ => return Err(Malformed("unknown request tag")),
         };
         d.finish()?;
@@ -237,53 +143,31 @@ impl CReq {
 
 impl CResp {
     pub fn error(code: ErrorCode, message: impl Into<String>) -> CResp {
-        let mut m: String = message.into().replace('\0', " ");
-        if m.len() > TEXT_MAX {
-            let mut cut = TEXT_MAX;
-            while !m.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            m.truncate(cut);
-        }
-        CResp::Error { code, message: m }
+        CResp::Error { code, message: sanitize_text(message) }
     }
 
     pub fn encode(&self) -> Result<LocalBuf, Malformed> {
         match self {
             CResp::Ok => Enc::new(1).finish(),
             CResp::SignChallenge { tls_ekm, nonce } => Enc::new(2).bytes(&tls_ekm.0).bytes(nonce).finish(),
-            CResp::Ready { server_gen, head, resume } => {
-                let mut e = Enc::new(3);
-                e.u64(*server_gen)
-                    .opt_str(head.as_ref().map(|h| h.0.as_str()), SNAP_MAX)
-                    .u64(head.as_ref().map_or(0, |h| h.1));
-                put_resume(&mut e, resume.as_ref());
-                e.finish()
-            }
+            CResp::Ready { server_gen, head, resume } => Enc::new(3)
+                .u64(*server_gen)
+                .opt_str(head.as_ref().map(|h| h.0.as_str()), SNAP_MAX)
+                .u64(head.as_ref().map_or(0, |h| h.1))
+                .opt_resume(resume.as_ref())
+                .finish(),
             CResp::Busy { retry_after_ms } => Enc::new(4).u32(*retry_after_ms).finish(),
             CResp::Source { name, kind, snapshots, newest } => {
-                let mut e = Enc::new(5);
-                e.str(name, NAME_MAX).u8(kind_to(*kind)).u32(*snapshots).bool(newest.is_some());
-                put_snapshot(&mut e, newest.as_ref().unwrap_or(&empty_snapshot()));
-                e.finish()
+                Enc::new(5).str(name, NAME_MAX).kind(*kind).u32(*snapshots).opt_snapshot(newest.as_ref()).finish()
             }
-            CResp::Snapshot(s) => {
-                let mut e = Enc::new(6);
-                put_snapshot(&mut e, s);
-                e.finish()
-            }
+            CResp::Snapshot(s) => Enc::new(6).snapshot(s).finish(),
             CResp::ListEnd => Enc::new(7).finish(),
             CResp::Committed { snapshot } => Enc::new(8).str(snapshot, SNAP_MAX).finish(),
             CResp::Restored => Enc::new(9).finish(),
-            CResp::Error { code, message } => Enc::new(10).u8(code_to(*code)).str(message, TEXT_MAX).finish(),
-            CResp::Authenticated { role } => Enc::new(11).u8(role_to(*role)).finish(),
+            CResp::Error { code, message } => Enc::new(10).code(*code).str(message, TEXT_MAX).finish(),
+            CResp::Authenticated { role } => Enc::new(11).role(*role).finish(),
             CResp::BlockReady { server_gen, in_progress } => Enc::new(12).u64(*server_gen).bool(*in_progress).finish(),
-            CResp::HashChunk { hashes } => {
-                if hashes.len() > HASH_CHUNK_MAX {
-                    return Err(Malformed("hash chunk exceeds HASH_CHUNK_MAX"));
-                }
-                Enc::new(13).var_bytes(hashes.as_flattened(), HASH_CHUNK_MAX * 16).finish()
-            }
+            CResp::HashChunk { hashes } => Enc::new(13).hash_chunk(hashes).finish(),
             CResp::CheckpointAck { seq } => Enc::new(14).u64(*seq).finish(),
             CResp::BlockRestoreReady { size_bytes, block_size } => {
                 Enc::new(15).u64(*size_bytes).u32(*block_size).finish()
@@ -303,30 +187,23 @@ impl CResp {
                 if name.is_none() && guid != 0 {
                     return Err(Malformed("absent head with a guid"));
                 }
-                CResp::Ready { server_gen, head: name.map(|n| (n, guid)), resume: get_resume(&mut d)? }
+                CResp::Ready { server_gen, head: name.map(|n| (n, guid)), resume: d.opt_resume()? }
             }
             4 => CResp::Busy { retry_after_ms: d.u32()? },
-            5 => {
-                let name = d.str(NAME_MAX)?;
-                let kind = kind_from(d.u8()?)?;
-                let snapshots = d.u32()?;
-                let has = d.bool()?;
-                CResp::Source { name, kind, snapshots, newest: get_opt_snapshot(&mut d, has)? }
-            }
-            6 => CResp::Snapshot(get_snapshot(&mut d)?),
+            5 => CResp::Source {
+                name: d.str(NAME_MAX)?,
+                kind: d.kind()?,
+                snapshots: d.u32()?,
+                newest: d.opt_snapshot()?,
+            },
+            6 => CResp::Snapshot(d.snapshot()?),
             7 => CResp::ListEnd,
             8 => CResp::Committed { snapshot: d.str(SNAP_MAX)? },
             9 => CResp::Restored,
-            10 => CResp::Error { code: code_from(d.u8()?)?, message: d.str(TEXT_MAX)? },
-            11 => CResp::Authenticated { role: role_from(d.u8()?)? },
+            10 => CResp::Error { code: d.code()?, message: d.str(TEXT_MAX)? },
+            11 => CResp::Authenticated { role: d.role()? },
             12 => CResp::BlockReady { server_gen: d.u64()?, in_progress: d.bool()? },
-            13 => {
-                let raw = d.var_bytes(HASH_CHUNK_MAX * 16)?;
-                if !raw.len().is_multiple_of(16) {
-                    return Err(Malformed("hash chunk byte length not a multiple of 16"));
-                }
-                CResp::HashChunk { hashes: raw.as_chunks::<16>().0.to_vec() }
-            }
+            13 => CResp::HashChunk { hashes: d.hash_chunk()? },
             14 => CResp::CheckpointAck { seq: d.u64()? },
             15 => CResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
             _ => return Err(Malformed("unknown response tag")),
@@ -339,6 +216,7 @@ impl CResp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strata_proto::local::{BLOCK_RANGES_MAX, HASH_CHUNK_MAX};
 
     #[test]
     fn roundtrip() {

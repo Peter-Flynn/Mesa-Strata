@@ -1,13 +1,12 @@
 //! `strata restore`, `strata sources`, `strata snapshots`: run as the invoking user
 //! (normally root), with all network traffic in an unprivileged network-half child.
 
-use std::fmt::Write as _;
 use std::io::BufRead;
 
 use anyhow::{Context, bail};
 use strata_proto::crypto::Role;
-use strata_proto::msg::{ErrorCode, SnapshotInfo};
-use strata_proto::names::{unix_now, utc_compact, utc_readable};
+use strata_proto::msg::{ErrorCode, SnapshotInfo, SourceInfo, format_snapshots_table, format_sources_table};
+use strata_proto::names::{unix_now, utc_compact};
 use strata_zfs::{DsType, RecvOpts, Zfs};
 
 use crate::config::SourceConfig;
@@ -26,26 +25,19 @@ pub fn list_snapshots(net: &NetClient, source: &str) -> anyhow::Result<Vec<Snaps
 }
 
 pub fn sources_table(net: &NetClient) -> anyhow::Result<String> {
-    let mut out = String::new();
-    let _ = writeln!(out, "{:<16} {:<8} {:>5}  NEWEST", "SOURCE", "KIND", "SNAPS");
-    for r in net.list(&CReq::ListSources)? {
-        if let CResp::Source { name, kind, snapshots, newest } = r {
-            let newest =
-                newest.map(|n| format!("{} ({})", n.name, utc_readable(n.unix_time))).unwrap_or_else(|| "-".into());
-            let _ = writeln!(out, "{name:<16} {:<8} {snapshots:>5}  {newest}", format!("{kind:?}"));
-        }
-    }
-    Ok(out)
+    let rows: Vec<SourceInfo> = net
+        .list(&CReq::ListSources)?
+        .into_iter()
+        .filter_map(|r| match r {
+            CResp::Source { name, kind, snapshots, newest } => Some(SourceInfo { name, kind, snapshots, newest }),
+            _ => None,
+        })
+        .collect();
+    Ok(format_sources_table(&rows))
 }
 
 pub fn snapshots_table(snaps: &[SnapshotInfo]) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{:<34} {:>6} {:<22} {:>14}", "SNAPSHOT", "GEN", "TIME", "USED");
-    for s in snaps {
-        let _ =
-            writeln!(out, "{:<34} {:>6} {:<22} {:>14}", s.name, s.generation, utc_readable(s.unix_time), s.used_bytes);
-    }
-    out
+    format_snapshots_table(snaps)
 }
 
 pub struct RestoreOpts {

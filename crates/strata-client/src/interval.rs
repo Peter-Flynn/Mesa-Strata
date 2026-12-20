@@ -47,26 +47,7 @@ pub fn interval_secs(spec: &str) -> Option<u64> {
 }
 
 pub fn parse_duration_secs(spec: &str) -> Option<u64> {
-    let mut total = 0u64;
-    let mut count = 0usize;
-    for tok in spec.split_whitespace() {
-        let split = tok.find(|c: char| !c.is_ascii_digit()).unwrap_or(tok.len());
-        if split == 0 {
-            return None;
-        }
-        let n: u64 = tok[..split].parse().ok()?;
-        let mult: u64 = match &tok[split..] {
-            "" | "s" | "sec" | "second" | "seconds" => 1,
-            "m" | "min" | "minute" | "minutes" => 60,
-            "h" | "hr" | "hour" | "hours" => 3600,
-            "d" | "day" | "days" => 86_400,
-            "w" | "week" | "weeks" => 604_800,
-            _ => return None,
-        };
-        total = total.checked_add(n.checked_mul(mult)?)?;
-        count += 1;
-    }
-    (count > 0).then_some(total)
+    strata_proto::names::parse_duration_secs(spec).ok()
 }
 
 /// Server staleness triggers at `now - newest > 2 * interval`, so `stale_after_secs` maps

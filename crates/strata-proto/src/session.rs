@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::msg::{self, MAX_MSG, Msg};
+use crate::msg::{self, ErrorCode, MAX_MSG, Msg};
 use crate::{Error, Result};
 
 pub const BATCH_TARGET: usize = 1 << 20;
@@ -38,6 +38,45 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const KEEPALIVE_PROBES: u32 = 6;
 const WRITE_STALL: Duration = Duration::from_secs(15 * 60);
+#[cfg(windows)]
+const SHUTDOWN_IO_TIMEOUT: Duration = Duration::from_millis(50);
+
+#[derive(Clone)]
+struct SharedTcp(Arc<TcpStream>);
+
+impl Read for SharedTcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for SharedTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+#[cfg(windows)]
+fn cancel_socket_io(sock: &TcpStream) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawSocket;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CancelIoEx(file_handle: *mut c_void, overlapped: *mut c_void) -> i32;
+    }
+
+    // SAFETY: `sock` is a live `TcpStream` owned by `Arc<TcpStream>`; Winsock `SOCKET`
+    // handles are valid kernel file handles for `CancelIoEx`, and a null `OVERLAPPED` pointer
+    // cancels all pending I/O on this handle across all threads in the process.
+    unsafe {
+        CancelIoEx(sock.as_raw_socket() as *mut c_void, std::ptr::null_mut());
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,7 +115,7 @@ impl Compression {
 
 struct TlsCore {
     conn: Mutex<rustls::Connection>,
-    write_sock: Mutex<BufWriter<TcpStream>>,
+    write_sock: Mutex<BufWriter<SharedTcp>>,
 }
 
 impl TlsCore {
@@ -157,11 +196,12 @@ impl TlsWriteHalf {
 
 pub(crate) struct TlsReadHalf {
     core: Arc<TlsCore>,
-    read_sock: BufReader<TcpStream>,
+    read_sock: BufReader<SharedTcp>,
     plain: Vec<u8>,
     pos: usize,
     ct_out: Vec<u8>,
     eof: bool,
+    closed: Option<Arc<AtomicBool>>,
 }
 
 impl Read for TlsReadHalf {
@@ -191,6 +231,11 @@ impl Read for TlsReadHalf {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     Err(e) => return Err(e),
                 }
+            }
+
+            if self.closed.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                self.eof = true;
+                return Ok(0);
             }
 
             let raw_buf = self.read_sock.fill_buf()?;
@@ -240,26 +285,27 @@ pub(crate) struct TlsPreAuth {
     core: Arc<TlsCore>,
     read: TlsReadHalf,
     write: TlsWriteHalf,
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
 }
 
 const MAX_PREAUTH_FRAME: usize = 4096;
 
 impl TlsPreAuth {
     pub(crate) fn new(stream: TcpStream, conn: rustls::Connection) -> io::Result<Self> {
-        let read_tcp = stream.try_clone()?;
-        let write_tcp = stream.try_clone()?;
+        let stream = Arc::new(stream);
+        let shared_tcp = SharedTcp(Arc::clone(&stream));
         let core = Arc::new(TlsCore {
             conn: Mutex::new(conn),
-            write_sock: Mutex::new(BufWriter::with_capacity(IO_BUF_SIZE, write_tcp)),
+            write_sock: Mutex::new(BufWriter::with_capacity(IO_BUF_SIZE, shared_tcp.clone())),
         });
         let read = TlsReadHalf {
             core: core.clone(),
-            read_sock: BufReader::with_capacity(IO_BUF_SIZE, read_tcp),
+            read_sock: BufReader::with_capacity(IO_BUF_SIZE, shared_tcp),
             plain: Vec::with_capacity(32 * 1024),
             pos: 0,
             ct_out: Vec::with_capacity(1024),
             eof: false,
+            closed: None,
         };
         let write = TlsWriteHalf { core: core.clone(), ct_buf: Vec::with_capacity(IO_BUF_SIZE + 4096) };
         Ok(Self { core, read, write, stream })
@@ -302,8 +348,8 @@ impl TlsPreAuth {
         read_timeout: Option<Duration>,
     ) -> io::Result<Session> {
         configure_session_socket(&self.stream, read_timeout)?;
-        let reader_shutdown = self.stream.try_clone()?;
-        let writer_shutdown = self.stream.try_clone()?;
+        let reader_shutdown = Arc::clone(&self.stream);
+        let writer_shutdown = Arc::clone(&self.stream);
         Ok(Session {
             reader: MsgReader::parallel(self.read, reader_shutdown, threads),
             writer: MsgWriter::new(self.write, writer_shutdown, compression, threads),
@@ -380,6 +426,7 @@ struct WShared {
     cv: Condvar,
     compression: AtomicU8,
     raw_until: AtomicU64,
+    closed: AtomicBool,
 }
 
 struct WriteJob {
@@ -419,6 +466,9 @@ fn writer_thread(mut tw: TlsWriteHalf, results: Receiver<(u64, Vec<u8>)>, shared
     let mut next = 0u64;
     loop {
         while let Some(data) = pending.remove(&next) {
+            if shared.closed.load(Ordering::Acquire) {
+                return;
+            }
             let flush = !pending.contains_key(&(next + 1));
             let r = tw.write_all_and_flush(&data, flush);
             let mut st = shared.state.lock().unwrap();
@@ -445,20 +495,21 @@ pub struct MsgWriter {
     next_seq: u64,
     max_inflight: u64,
     shared: Arc<WShared>,
-    shutdown_sock: TcpStream,
+    shutdown_sock: Arc<TcpStream>,
     clean_close: bool,
     jobs: Option<SyncSender<WriteJob>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl MsgWriter {
-    fn new(tw: TlsWriteHalf, shutdown_sock: TcpStream, compression: Compression, threads: usize) -> MsgWriter {
+    fn new(tw: TlsWriteHalf, shutdown_sock: Arc<TcpStream>, compression: Compression, threads: usize) -> MsgWriter {
         let threads = threads.max(1);
         let shared = Arc::new(WShared {
             state: Mutex::new(WState { written: 0, error: None }),
             cv: Condvar::new(),
             compression: AtomicU8::new(compression.to_u8()),
             raw_until: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         });
         let (job_tx, job_rx) = mpsc::sync_channel::<WriteJob>(threads * 2);
         let job_rx = Arc::new(Mutex::new(job_rx));
@@ -559,8 +610,15 @@ impl MsgWriter {
 impl Drop for MsgWriter {
     fn drop(&mut self) {
         if !self.clean_close {
+            self.shared.closed.store(true, Ordering::Release);
             // Unblock writer_thread immediately if a stalled peer filled the send buffer.
+            // On Windows, set a 50ms timeout BEFORE `CancelIoEx` so any `send()` entered after
+            // `CancelIoEx` returns is bounded instead of blocking for `WRITE_STALL`.
+            #[cfg(windows)]
+            let _ = self.shutdown_sock.set_write_timeout(Some(SHUTDOWN_IO_TIMEOUT));
             let _ = self.shutdown_sock.shutdown(Shutdown::Both);
+            #[cfg(windows)]
+            cancel_socket_io(&self.shutdown_sock);
         }
         self.jobs.take();
         for h in self.threads.drain(..) {
@@ -614,6 +672,7 @@ struct RState {
 struct RShared {
     state: Mutex<RState>,
     cv: Condvar,
+    closed: Arc<AtomicBool>,
 }
 
 struct ReadJob {
@@ -627,7 +686,7 @@ struct ParallelReader {
     pending: BTreeMap<u64, Result<Vec<u8>>>,
     res_rx: Receiver<(u64, Result<Vec<u8>>)>,
     shared: Arc<RShared>,
-    shutdown_sock: TcpStream,
+    shutdown_sock: Arc<TcpStream>,
     clean_close: bool,
     threads: Vec<JoinHandle<()>>,
 }
@@ -651,8 +710,13 @@ fn tls_reader_thread(
                 return;
             }
         }
+        if shared.closed.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(e) = tr.read_exact(&mut hdr) {
-            let _ = res_tx.send((seq, Err(Error::Io(e))));
+            if !shared.closed.load(Ordering::Acquire) {
+                let _ = res_tx.send((seq, Err(Error::Io(e))));
+            }
             return;
         }
         let (kind, raw_len, enc_len) = match parse_batch_header(&hdr) {
@@ -662,9 +726,14 @@ fn tls_reader_thread(
                 return;
             }
         };
+        if shared.closed.load(Ordering::Acquire) {
+            return;
+        }
         let mut payload = vec![0u8; enc_len];
         if let Err(e) = tr.read_exact(&mut payload) {
-            let _ = res_tx.send((seq, Err(Error::Io(e))));
+            if !shared.closed.load(Ordering::Acquire) {
+                let _ = res_tx.send((seq, Err(Error::Io(e))));
+            }
             return;
         }
         if kind == 0 {
@@ -700,6 +769,7 @@ impl ParallelReader {
 
 impl Drop for ParallelReader {
     fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
         {
             let mut st = self.shared.state.lock().unwrap();
             st.closed = true;
@@ -708,7 +778,19 @@ impl Drop for ParallelReader {
         // On abnormal drop, shut down both directions so tls_reader_thread wakes whether
         // blocked in TCP read() or in flush_tls_out() write() (e.g. TLS 1.3 KeyUpdate).
         let how = if self.clean_close { Shutdown::Read } else { Shutdown::Both };
+        #[cfg(windows)]
+        {
+            // Winsock `shutdown` does not unblock a pending `recv()`. Setting a 50ms timeout
+            // BEFORE `CancelIoEx` guarantees both already-blocked reads (cancelled immediately)
+            // and reads entered after `CancelIoEx` (bounded by 50ms) terminate cleanly.
+            let _ = self.shutdown_sock.set_read_timeout(Some(SHUTDOWN_IO_TIMEOUT));
+            if !self.clean_close {
+                let _ = self.shutdown_sock.set_write_timeout(Some(SHUTDOWN_IO_TIMEOUT));
+            }
+        }
         let _ = self.shutdown_sock.shutdown(how);
+        #[cfg(windows)]
+        cancel_socket_io(&self.shutdown_sock);
         for h in self.threads.drain(..) {
             let _ = h.join();
         }
@@ -736,10 +818,13 @@ impl MsgReader {
         }
     }
 
-    fn parallel(tr: TlsReadHalf, shutdown_sock: TcpStream, threads: usize) -> MsgReader {
+    fn parallel(mut tr: TlsReadHalf, shutdown_sock: Arc<TcpStream>, threads: usize) -> MsgReader {
         let threads = threads.max(1);
         let max_inflight = threads as u64 * 2 + 2;
-        let shared = Arc::new(RShared { state: Mutex::new(RState { consumed: 0, closed: false }), cv: Condvar::new() });
+        let closed = Arc::new(AtomicBool::new(false));
+        tr.closed = Some(Arc::clone(&closed));
+        let shared =
+            Arc::new(RShared { state: Mutex::new(RState { consumed: 0, closed: false }), cv: Condvar::new(), closed });
         let (job_tx, job_rx) = mpsc::sync_channel::<ReadJob>(threads * 2);
         let job_rx = Arc::new(Mutex::new(job_rx));
         let (res_tx, res_rx) = mpsc::channel();
@@ -823,11 +908,22 @@ impl MsgReader {
     }
 }
 
+pub enum RestoreChunk {
+    Extent { offset: u64, data: Vec<u8>, hashes: Vec<[u8; 16]> },
+    Discard { offset: u64, len: u64 },
+}
+
+pub enum RestoreStreamOutcome<E> {
+    Done,
+    SinkError(E),
+    Unexpected(Msg),
+}
+
 pub struct Session {
     pub reader: MsgReader,
     pub writer: MsgWriter,
     core: Arc<TlsCore>,
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
 }
 
 impl Session {
@@ -848,6 +944,84 @@ impl Session {
         self.writer.send_now(msg)?;
         self.reader.expect()
     }
+
+    pub fn call_raw(&mut self, msg: &Msg) -> Result<Msg> {
+        self.writer.send_now(msg)?;
+        self.reader.recv()
+    }
+
+    /// On peer-closed write errors, checks whether the server already queued a structured
+    /// `Msg::Error` before closing so callers surface the real `ErrorCode` rather than `BrokenPipe`.
+    pub fn recover_write_err(&mut self, err: Error) -> (ErrorCode, String) {
+        let broken = matches!(
+            &err,
+            Error::Io(ioe)
+                if matches!(ioe.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof)
+        );
+        if broken && let Ok(Msg::Error { code, message }) = self.reader.recv() {
+            return (code, message);
+        }
+        (ErrorCode::Internal, format!("sending block data: {err}"))
+    }
+
+    pub fn forward_restore_stream<E>(
+        &mut self,
+        mut on_chunk: impl FnMut(RestoreChunk) -> std::result::Result<(), E>,
+    ) -> Result<RestoreStreamOutcome<E>> {
+        loop {
+            match self.reader.recv()? {
+                Msg::Extent { offset, data, hashes } => {
+                    if let Err(e) = on_chunk(RestoreChunk::Extent { offset, data, hashes }) {
+                        return Ok(RestoreStreamOutcome::SinkError(e));
+                    }
+                }
+                Msg::Discard { offset, len } => {
+                    if let Err(e) = on_chunk(RestoreChunk::Discard { offset, len }) {
+                        return Ok(RestoreStreamOutcome::SinkError(e));
+                    }
+                }
+                Msg::RestoreDone => return Ok(RestoreStreamOutcome::Done),
+                other => return Ok(RestoreStreamOutcome::Unexpected(other)),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BusyBackoff {
+    attempt: u32,
+    max_retries: u32,
+    exponential: bool,
+    jitter_fraction: f64,
+    scale: f64,
+}
+
+impl BusyBackoff {
+    pub fn backup(scale: f64) -> Self {
+        Self { attempt: 0, max_retries: 40, exponential: false, jitter_fraction: 0.5, scale: scale.max(0.0) }
+    }
+
+    pub fn restore(scale: f64) -> Self {
+        Self { attempt: 0, max_retries: 20, exponential: true, jitter_fraction: 0.25, scale: scale.max(0.0) }
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    pub fn next_delay(&mut self, retry_after_ms: u32) -> Option<Duration> {
+        if self.attempt >= self.max_retries {
+            return None;
+        }
+        let base_ms = if self.exponential {
+            (250u64 << self.attempt.min(5)).min(5_000).min(u64::from(retry_after_ms.max(50)))
+        } else {
+            u64::from(retry_after_ms)
+        };
+        self.attempt += 1;
+        let jitter = crate::crypto::random32()[0] as f64 / 255.0 * self.jitter_fraction;
+        Some(Duration::from_secs_f64(base_ms as f64 / 1000.0 * (1.0 + jitter) * self.scale))
+    }
 }
 
 #[cfg(test)]
@@ -857,6 +1031,7 @@ mod tests {
     use rustls::pki_types::ServerName;
     use rustls::{ClientConnection, Connection, ServerConnection};
     use std::net::TcpListener;
+    use std::time::Instant;
 
     fn tls_pair(c_mode: Compression, s_mode: Compression) -> (Session, Session) {
         let srv_seed = Ed25519Seed::generate();
@@ -922,12 +1097,47 @@ mod tests {
     }
 
     #[test]
+    fn drop_and_close_against_silent_peer_do_not_hang() {
+        let (a, _peer_held_open) = tls_pair(Compression::Fast, Compression::Fast);
+        let t0 = Instant::now();
+        drop(a);
+        assert!(t0.elapsed() < Duration::from_secs(2), "abnormal drop hung: {:?}", t0.elapsed());
+
+        let (a2, _peer_held_open2) = tls_pair(Compression::Fast, Compression::Fast);
+        let t1 = Instant::now();
+        a2.close().unwrap();
+        assert!(t1.elapsed() < Duration::from_secs(2), "clean close hung: {:?}", t1.elapsed());
+    }
+
+    #[test]
+    fn busy_backoff_bounds_and_exhaustion() {
+        let mut b = BusyBackoff::backup(1.0);
+        for i in 1..=40 {
+            let d = b.next_delay(1_000).unwrap();
+            assert_eq!(b.attempt(), i);
+            assert!(d >= Duration::from_millis(1_000) && d <= Duration::from_millis(1_501));
+        }
+        assert!(b.next_delay(1_000).is_none());
+
+        let mut r = BusyBackoff::restore(1.0);
+        for i in 1..=20 {
+            let d = r.next_delay(30_000).unwrap();
+            assert_eq!(r.attempt(), i);
+            let expected_base = (250u64 << (i - 1).min(5)).min(5_000);
+            assert!(d >= Duration::from_millis(expected_base));
+            assert!(d <= Duration::from_millis(expected_base * 125 / 100 + 2));
+        }
+        assert!(r.next_delay(30_000).is_none());
+    }
+
+    #[test]
     fn incompressible_batches_pause_and_off_skips_compression() {
         let shared = WShared {
             state: Mutex::new(WState { written: 0, error: None }),
             cv: Condvar::new(),
             compression: AtomicU8::new(Compression::Fast.to_u8()),
             raw_until: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         };
         let mut noise = vec![0u8; BATCH_HEADER + 100_000];
         getrandom::fill(&mut noise[BATCH_HEADER..]).unwrap();

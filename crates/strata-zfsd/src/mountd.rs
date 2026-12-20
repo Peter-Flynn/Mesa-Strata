@@ -41,22 +41,6 @@ fn valid_pool(pool: &str) -> bool {
         && pool.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
-fn valid_block_member(member: &str) -> bool {
-    match member.split_once('.') {
-        None => valid_name(member),
-        Some((source, suffix)) => {
-            let Some(gen_s) = suffix.strip_prefix('g') else {
-                return false;
-            };
-            valid_name(source)
-                && !gen_s.is_empty()
-                && !gen_s.starts_with('0')
-                && gen_s.bytes().all(|c| c.is_ascii_digit())
-                && gen_s.parse::<u64>().ok().is_some_and(|n| n > 0)
-        }
-    }
-}
-
 pub fn validate_mount_dataset(pool: &str, dataset: &str) -> Result<MountTarget, String> {
     if !valid_pool(pool) {
         return Err(format!("invalid pool {pool:?}"));
@@ -71,7 +55,7 @@ pub fn validate_mount_dataset(pool: &str, dataset: &str) -> Result<MountTarget, 
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
         ["_clones", clone_id] if valid_name(clone_id) => Ok(MountTarget::Clone { clone_id: (*clone_id).to_string() }),
-        [client, "blk", member] if valid_name(client) && valid_block_member(member) => {
+        [client, "blk", member] if valid_name(client) && crate::ops::member_source(member).is_some() => {
             Ok(MountTarget::Block { client: (*client).to_string(), member: (*member).to_string() })
         }
         _ => Err(format!("dataset {dataset:?} is not an allowed block or clone dataset")),
@@ -94,11 +78,15 @@ impl Mountd {
     }
 
     pub fn serve(&self, listener: LocalListener) -> anyhow::Result<()> {
-        const RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         loop {
             let sock = listener.accept()?;
-            if let Err(e) = sock.set_recv_timeout(Some(RECV_TIMEOUT)) {
+            if let Err(e) = sock.set_recv_timeout(Some(IO_TIMEOUT)) {
                 log::warn!("strata-mountd setting recv timeout failed: {e}");
+                continue;
+            }
+            if let Err(e) = sock.set_send_timeout(Some(IO_TIMEOUT)) {
+                log::warn!("strata-mountd setting send timeout failed: {e}");
                 continue;
             }
             let peer_uid = match sock.peer_uid() {

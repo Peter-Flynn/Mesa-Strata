@@ -12,7 +12,6 @@ use std::io::{self, BufRead};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use rustix::fs::{FallocateFlags, FileType, Mode, OFlags};
@@ -22,8 +21,9 @@ use strata_blockio::hash::{
 };
 use strata_blockio::pipe::ReadOp;
 use strata_blockio::resync::DEFAULT_WINDOW_BYTES;
+use strata_proto::BusyBackoff;
 use strata_proto::crypto::Role;
-use strata_proto::zipc::BLOCK_RANGES_MAX;
+use strata_proto::local::BLOCK_RANGES_MAX;
 
 use crate::block_backup::remove_stat_cache;
 use crate::config::{SourceConfig, SourceTarget};
@@ -34,7 +34,6 @@ use crate::restore::list_snapshots;
 
 // Linux `<linux/fs.h>` `BLKZEROOUT` = `_IO(0x12, 127)` = `0x127f`, takes `[u64; 2]` (`[offset, len]`).
 const BLKZEROOUT_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 127);
-const MAX_RESTORE_BUSY_RETRIES: u32 = 20;
 
 pub struct BlockRestoreOpts {
     pub source: String,
@@ -262,7 +261,8 @@ fn start_restore_stream(
     mode: BlockRestoreMode,
 ) -> anyhow::Result<(u64, u32, OwnedFd)> {
     let req = CReq::StartBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
-    for attempt in 0..=MAX_RESTORE_BUSY_RETRIES {
+    let mut backoff = BusyBackoff::restore(1.0);
+    loop {
         match net.call_with_fd(&req, None)? {
             (CResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
                 ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
@@ -271,19 +271,17 @@ fn start_restore_stream(
             (CResp::BlockRestoreReady { .. }, None) => {
                 bail!("network half returned BlockRestoreReady without pipe fd")
             }
-            (CResp::Busy { retry_after_ms }, _) if attempt < MAX_RESTORE_BUSY_RETRIES => {
-                let base_ms = (250u64 << attempt.min(5)).min(5_000).min(u64::from(retry_after_ms.max(50)));
-                let jitter = strata_proto::crypto::random32()[0] as f64 / 255.0 * 0.25;
-                let wait = Duration::from_secs_f64(base_ms as f64 / 1000.0 * (1.0 + jitter));
-                log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, attempt + 1);
+            (CResp::Busy { retry_after_ms }, _) => {
+                let Some(wait) = backoff.next_delay(retry_after_ms) else {
+                    bail!("server stayed busy during restore");
+                };
+                log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
                 std::thread::sleep(wait);
             }
-            (CResp::Busy { .. }, _) => bail!("server stayed busy during restore"),
             (CResp::Error { code, message }, _) => bail!("server: {code:?}: {message}"),
             (other, _) => bail!("unexpected reply to StartBlockRestore: {other:?}"),
         }
     }
-    unreachable!()
 }
 
 fn finish_restore_stream(net: &NetClient, pipe: File, saw_done: bool) -> anyhow::Result<()> {

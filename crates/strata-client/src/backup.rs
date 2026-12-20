@@ -13,9 +13,8 @@
 //!    committed it, creates the new cursor, then destroys the old one, then destroys (or
 //!    releases) the snapshot.
 
-use std::time::Duration;
-
 use anyhow::{Context, bail};
+use strata_proto::BusyBackoff;
 use strata_proto::fault;
 use strata_proto::msg::{ResumePoint, SourceKind};
 use strata_proto::names::{parse_server_snapshot_name, utc_compact};
@@ -24,8 +23,6 @@ use strata_zfs::{Bookmark, DsType, SendFlags, Snap, Zfs, ZfsError};
 use crate::config::{SourceConfig, glob};
 use crate::ipc::{CReq, CResp};
 use crate::net::NetClient;
-
-const MAX_BUSY_RETRIES: u32 = 40;
 
 pub fn cursor_name(source: &str, guid: u64) -> String {
     format!("strata_{source}_G_{guid:016x}")
@@ -69,31 +66,29 @@ struct Ready {
     resume: Option<ResumePoint>,
 }
 
-fn expect_ready(r: CResp) -> anyhow::Result<Option<Ready>> {
+fn expect_ready(r: CResp) -> anyhow::Result<Result<Ready, u32>> {
     match r {
-        CResp::Ready { head, resume, .. } => Ok(Some(Ready { head, resume })),
-        CResp::Busy { .. } => Ok(None),
+        CResp::Ready { head, resume, .. } => Ok(Ok(Ready { head, resume })),
+        CResp::Busy { retry_after_ms } => Ok(Err(retry_after_ms)),
         CResp::Error { code, message } => bail!("server: {code:?}: {message}"),
         other => bail!("unexpected reply {other:?}"),
     }
 }
 
 fn begin(net: &NetClient, source: &str, kind: SourceKind, raw: bool, retry_scale: f64) -> anyhow::Result<Ready> {
-    for attempt in 0..=MAX_BUSY_RETRIES {
-        let r = net.call(&CReq::Backup { source: source.into(), kind, raw })?;
-        let retry = match &r {
-            CResp::Busy { retry_after_ms } => *retry_after_ms,
-            _ => 0,
-        };
-        if let Some(ready) = expect_ready(r)? {
-            return Ok(ready);
+    let mut backoff = BusyBackoff::backup(retry_scale);
+    loop {
+        match expect_ready(net.call(&CReq::Backup { source: source.into(), kind, raw })?)? {
+            Ok(ready) => return Ok(ready),
+            Err(retry_after_ms) => {
+                let Some(wait) = backoff.next_delay(retry_after_ms) else {
+                    bail!("server stayed busy");
+                };
+                log::info!("server busy; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
+                std::thread::sleep(wait);
+            }
         }
-        let jitter = strata_proto::crypto::random32()[0] as f64 / 255.0 * 0.5;
-        let wait = Duration::from_secs_f64(retry as f64 / 1000.0 * (1.0 + jitter) * retry_scale);
-        log::info!("server busy; retrying in {:.0?} (attempt {})", wait, attempt + 1);
-        std::thread::sleep(wait);
     }
-    bail!("server stayed busy")
 }
 
 struct Ctx<'a> {
@@ -265,8 +260,8 @@ pub fn backup(
                 }
                 _ => {
                     log::info!("{source}: the server's partial receive can't be resumed from here; discarding it");
-                    ready =
-                        expect_ready(net.call(&CReq::DiscardResume)?)?.context("server busy after DiscardResume")?;
+                    ready = expect_ready(net.call(&CReq::DiscardResume)?)?
+                        .map_err(|_| anyhow::anyhow!("server busy after DiscardResume"))?;
                 }
             }
             continue;

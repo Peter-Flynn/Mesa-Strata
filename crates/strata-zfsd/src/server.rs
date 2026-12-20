@@ -33,7 +33,7 @@ use strata_proto::crypto::{
     Ed25519PublicKey, Ed25519Seed, Role, TlsEkm, client_auth_message, is_valid_tls13_server_verify,
 };
 use strata_proto::fault;
-use strata_proto::local::{LocalListener, LocalSock};
+use strata_proto::local::{ConnSemaphore, LocalListener, LocalSock};
 use strata_proto::msg::{BlockGeometry, ErrorCode, RejectReason, ResumePoint, SUPPORTED_VERSIONS, SourceKind};
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
 use strata_proto::zipc::{HASH_CHUNK_MAX, ZReq, ZResp};
@@ -54,37 +54,6 @@ const GRACEFUL_WAIT: Duration = Duration::from_secs(20);
 pub const MAX_IPC_CONNS: usize = 64;
 const MAX_CACHED_CLONES: usize = 2;
 
-struct IpcSemaphore {
-    active: Mutex<usize>,
-    max: usize,
-}
-
-struct IpcPermit {
-    sem: Arc<IpcSemaphore>,
-}
-
-impl IpcSemaphore {
-    fn new(max: usize) -> Arc<Self> {
-        Arc::new(Self { active: Mutex::new(0), max: max.max(1) })
-    }
-
-    fn try_acquire(self: &Arc<Self>) -> Option<IpcPermit> {
-        let mut active = self.active.lock().unwrap();
-        if *active >= self.max {
-            return None;
-        }
-        *active += 1;
-        Some(IpcPermit { sem: self.clone() })
-    }
-}
-
-impl Drop for IpcPermit {
-    fn drop(&mut self) {
-        let mut active = self.sem.active.lock().unwrap();
-        *active -= 1;
-    }
-}
-
 pub struct Server {
     pub cfg: ServerConfig,
     pub zfs: Arc<dyn Zfs>,
@@ -95,7 +64,7 @@ pub struct Server {
     slots: Mutex<HashSet<(String, String)>>,
     auth: Mutex<AuthStore>,
     next_conn_id: AtomicU64,
-    ipc_sem: Arc<IpcSemaphore>,
+    ipc_sem: Arc<ConnSemaphore>,
 }
 
 struct Slot {
@@ -141,7 +110,7 @@ impl Server {
             slots: Mutex::new(HashSet::new()),
             auth: Mutex::new(AuthStore::new(Instant::now())),
             next_conn_id: AtomicU64::new(1),
-            ipc_sem: IpcSemaphore::new(max_ipc_conns),
+            ipc_sem: ConnSemaphore::new(max_ipc_conns),
         })
     }
 
@@ -180,7 +149,7 @@ pub fn serve_with_admin(
     loop {
         let sock = listener.accept()?;
         let Some(permit) = srv.ipc_sem.try_acquire() else {
-            log::warn!("zfsd IPC connection cap ({}) reached; dropping connection", srv.ipc_sem.max);
+            log::warn!("zfsd IPC connection cap ({}) reached; dropping connection", srv.ipc_sem.max());
             drop(sock);
             continue;
         };
@@ -197,9 +166,18 @@ pub fn serve_with_admin(
 }
 
 fn serve_admin(srv: Arc<Server>, listener: LocalListener) -> anyhow::Result<()> {
+    const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(30);
     let my_uid = rustix::process::geteuid().as_raw();
     loop {
         let sock = listener.accept()?;
+        if let Err(e) = sock.set_recv_timeout(Some(ADMIN_IO_TIMEOUT)) {
+            log::warn!("admin socket setting recv timeout failed: {e}");
+            continue;
+        }
+        if let Err(e) = sock.set_send_timeout(Some(ADMIN_IO_TIMEOUT)) {
+            log::warn!("admin socket setting send timeout failed: {e}");
+            continue;
+        }
         let peer_uid = match sock.peer_uid() {
             Ok(uid) => uid,
             Err(e) => {
@@ -1362,30 +1340,7 @@ impl Conn {
                 return one(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
             };
             fault::point("zfsd.begin");
-            let opened = match open_block_write(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, &client, &source, geom)
-            {
-                Ok(o) => o,
-                Err(BlockOpenError::Conflict(m)) => return err(ErrorCode::Conflict, m),
-                Err(BlockOpenError::NotFound(m)) => return err(ErrorCode::NotFound, m),
-                Err(BlockOpenError::Internal(e)) => return err(ErrorCode::Internal, e.to_string()),
-            };
-            let reply = ZResp::Ready {
-                server_gen: opened.generation,
-                head: opened.head,
-                resume: None,
-                in_progress: opened.in_progress,
-            };
-            self.backup = Some(Backup::Block(BlockBackup {
-                _slot: slot,
-                source,
-                target_ds: opened.target_ds,
-                generation: opened.generation,
-                geom,
-                had_in_progress: opened.in_progress,
-                rebase_pending: opened.rebase_pending,
-                state: BlockWriteState::Idle { dir_fd: opened.dir_fd, store: opened.store },
-            }));
-            return one(reply);
+            return self.open_block_backup_session(&client, source, geom, slot);
         }
 
         if matches!(loc, LocatedSource::Block(_)) {
@@ -1433,6 +1388,89 @@ impl Conn {
         self.ready_dataset()
     }
 
+    fn open_block_backup_session(
+        &mut self,
+        client: &str,
+        source: String,
+        geom: BlockGeometry,
+        slot: Slot,
+    ) -> Result<Reply, String> {
+        let opened = match open_block_write(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, client, &source, geom) {
+            Ok(o) => o,
+            Err(BlockOpenError::Conflict(m)) => return err(ErrorCode::Conflict, m),
+            Err(BlockOpenError::NotFound(m)) => return err(ErrorCode::NotFound, m),
+            Err(BlockOpenError::Internal(e)) => return err(ErrorCode::Internal, e.to_string()),
+        };
+        let reply = ZResp::Ready {
+            server_gen: opened.generation,
+            head: opened.head,
+            resume: None,
+            in_progress: opened.in_progress,
+        };
+        self.backup = Some(Backup::Block(BlockBackup {
+            _slot: slot,
+            source,
+            target_ds: opened.target_ds,
+            generation: opened.generation,
+            geom,
+            had_in_progress: opened.in_progress,
+            rebase_pending: opened.rebase_pending,
+            state: BlockWriteState::Idle { dir_fd: opened.dir_fd, store: opened.store },
+        }));
+        one(reply)
+    }
+
+    fn abort_failed_block_writer(&mut self, opt_err: Option<BlockError>) -> Result<Reply, String> {
+        let Some(Backup::Block(bb)) = self.backup.take() else { unreachable!() };
+        let join_err = match bb.state {
+            BlockWriteState::Running(w) => w.abort_and_join().err(),
+            BlockWriteState::Idle { dir_fd, store } => {
+                drop(store);
+                drop(dir_fd);
+                None
+            }
+        };
+        self.cleanup_failed_block_backup(&bb.target_ds, !bb.had_in_progress);
+        let be = opt_err
+            .or(join_err)
+            .unwrap_or(BlockError { code: ErrorCode::Internal, message: "block writer stopped unexpectedly".into() });
+        err(be.code, be.message)
+    }
+
+    fn finalize_commit(
+        &self,
+        client: &str,
+        client_parent: &str,
+        source: &str,
+        target_snap: &str,
+        snap_name: String,
+        mount: Option<&MountClient>,
+    ) -> Result<Reply, String> {
+        let zfs = &*self.srv.zfs;
+        let set = match SourceSet::load(zfs, client_parent, source) {
+            Ok(s) => s,
+            Err(e) => return err(ErrorCode::Internal, e.to_string()),
+        };
+        if let Err(e) = finalize_head(zfs, &set) {
+            log::warn!("{client_parent}/{source}: holds: {e}");
+        }
+        if mount.is_none() {
+            fault::point("zfsd.commit.held");
+        }
+        match prune(zfs, mount, &set, self.srv.cfg.retention(client), now()) {
+            Ok(gone) if !gone.is_empty() => {
+                log::info!("{client_parent}/{source}: retention destroyed {}", gone.join(" "))
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("{client_parent}/{source}: retention: {e}"),
+        }
+        if mount.is_none() {
+            fault::point("zfsd.commit.pruned");
+        }
+        log::info!("{target_snap}: committed");
+        one(ZResp::Committed { snapshot: snap_name })
+    }
+
     fn discard_resume(&mut self) -> Result<Reply, String> {
         let client = match self.require_read_write()? {
             Ok(c) => c,
@@ -1463,36 +1501,7 @@ impl Conn {
                 if let Err(e) = rollback_block_member(&*self.srv.zfs, &self.srv.mount, &bb.target_ds, true) {
                     return err(ErrorCode::Internal, e.to_string());
                 }
-                let opened = match open_block_write(
-                    &*self.srv.zfs,
-                    &self.srv.mount,
-                    &self.srv.cfg,
-                    &client,
-                    &bb.source,
-                    bb.geom,
-                ) {
-                    Ok(o) => o,
-                    Err(BlockOpenError::Conflict(m)) => return err(ErrorCode::Conflict, m),
-                    Err(BlockOpenError::NotFound(m)) => return err(ErrorCode::NotFound, m),
-                    Err(BlockOpenError::Internal(e)) => return err(ErrorCode::Internal, e.to_string()),
-                };
-                let reply = ZResp::Ready {
-                    server_gen: opened.generation,
-                    head: opened.head,
-                    resume: None,
-                    in_progress: opened.in_progress,
-                };
-                self.backup = Some(Backup::Block(BlockBackup {
-                    _slot: bb._slot,
-                    source: bb.source,
-                    target_ds: opened.target_ds,
-                    generation: opened.generation,
-                    geom: bb.geom,
-                    had_in_progress: opened.in_progress,
-                    rebase_pending: opened.rebase_pending,
-                    state: BlockWriteState::Idle { dir_fd: opened.dir_fd, store: opened.store },
-                }));
-                one(reply)
+                self.open_block_backup_session(&client, bb.source, bb.geom, bb._slot)
             }
         }
     }
@@ -1534,10 +1543,7 @@ impl Conn {
         let (pipe1_r, pipe1_w) = match strata_zfs::pipe() {
             Ok(p) => p,
             Err(e) => {
-                let mut job = rx.job;
-                drop(rx.stdin);
-                job.kill();
-                let _ = job.wait();
+                drop(rx);
                 return err(ErrorCode::Internal, e.to_string());
             }
         };
@@ -1546,9 +1552,7 @@ impl Conn {
         let zval = match ZValidate::spawn(&zopts, pipe1_r, rx.stdin) {
             Ok(z) => z,
             Err(e) => {
-                let mut job = rx.job;
-                job.kill();
-                let _ = job.wait();
+                drop(rx.job);
                 return err(ErrorCode::Internal, format!("spawning strata-zvalidate: {e}"));
             }
         };
@@ -1595,23 +1599,7 @@ impl Conn {
         };
         match wait_res {
             Ok(()) => one(ZResp::CheckpointAck { seq }),
-            Err(opt_err) => {
-                let Some(Backup::Block(bb)) = self.backup.take() else { unreachable!() };
-                let join_err = match bb.state {
-                    BlockWriteState::Running(w) => w.abort_and_join().err(),
-                    BlockWriteState::Idle { dir_fd, store } => {
-                        drop(store);
-                        drop(dir_fd);
-                        None
-                    }
-                };
-                self.cleanup_failed_block_backup(&bb.target_ds, !bb.had_in_progress);
-                let be = opt_err.or(join_err).unwrap_or(BlockError {
-                    code: ErrorCode::Internal,
-                    message: "block writer stopped unexpectedly".into(),
-                });
-                err(be.code, be.message)
-            }
+            Err(opt_err) => self.abort_failed_block_writer(opt_err),
         }
     }
 
@@ -1688,23 +1676,7 @@ impl Conn {
         };
         match query_res {
             Ok(hashes) => one(ZResp::HashChunk { hashes }),
-            Err(opt_err) => {
-                let Some(Backup::Block(bb)) = self.backup.take() else { unreachable!() };
-                let join_err = match bb.state {
-                    BlockWriteState::Running(w) => w.abort_and_join().err(),
-                    BlockWriteState::Idle { dir_fd, store } => {
-                        drop(store);
-                        drop(dir_fd);
-                        None
-                    }
-                };
-                self.cleanup_failed_block_backup(&bb.target_ds, !bb.had_in_progress);
-                let be = opt_err.or(join_err).unwrap_or(BlockError {
-                    code: ErrorCode::Internal,
-                    message: "block writer stopped unexpectedly".into(),
-                });
-                err(be.code, be.message)
-            }
+            Err(opt_err) => self.abort_failed_block_writer(opt_err),
         }
     }
 
@@ -1779,25 +1751,8 @@ impl Conn {
         if let Err(e) = finalize_rebase(zfs, &client_ds, &b.source) {
             log::warn!("{client_ds}/{}: completing the rebase: {e}", b.source);
         }
-        let set = match SourceSet::load(zfs, &client_ds, &b.source) {
-            Ok(s) => s,
-            Err(e) => return err(ErrorCode::Internal, e.to_string()),
-        };
-        if let Err(e) = finalize_head(zfs, &set) {
-            log::warn!("{client_ds}/{}: holds: {e}", b.source);
-        }
-        fault::point("zfsd.commit.held");
-        match prune(zfs, None, &set, self.srv.cfg.retention(client), now()) {
-            Ok(gone) if !gone.is_empty() => {
-                log::info!("{client_ds}/{}: retention destroyed {}", b.source, gone.join(" "))
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("{client_ds}/{}: retention: {e}", b.source),
-        }
-        fault::point("zfsd.commit.pruned");
-        log::info!("{target}: committed");
         let snap = target.split_once('@').map(|x| x.1.to_string()).unwrap_or_default();
-        one(ZResp::Committed { snapshot: snap })
+        self.finalize_commit(client, &client_ds, &b.source, &target, snap, None)
     }
 
     fn commit_block(
@@ -1856,22 +1811,7 @@ impl Conn {
         {
             log::warn!("{client_blk}/{}: clearing block rebase marker: {e}", bb.source);
         }
-        let set = match SourceSet::load(zfs, &client_blk, &bb.source) {
-            Ok(s) => s,
-            Err(e) => return err(ErrorCode::Internal, e.to_string()),
-        };
-        if let Err(e) = finalize_head(zfs, &set) {
-            log::warn!("{client_blk}/{}: holds: {e}", bb.source);
-        }
-        match prune(zfs, Some(&self.srv.mount), &set, self.srv.cfg.retention(client), now()) {
-            Ok(gone) if !gone.is_empty() => {
-                log::info!("{client_blk}/{}: retention destroyed {}", bb.source, gone.join(" "))
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("{client_blk}/{}: retention: {e}", bb.source),
-        }
-        log::info!("{target_snap}: committed");
-        one(ZResp::Committed { snapshot: snap_name })
+        self.finalize_commit(client, &client_blk, &bb.source, &target_snap, snap_name, Some(&self.srv.mount))
     }
 
     fn rebase(&mut self, source: &str, snapshot: &str) -> Result<Reply, String> {

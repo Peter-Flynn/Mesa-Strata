@@ -21,9 +21,12 @@ use rustix::fs::{FileType, MemfdFlags, Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use strata_blockio::store::AlignedBuf;
-use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, LocalListener, LocalSock, Malformed};
+pub use strata_proto::fs::lookup_user;
+use strata_proto::local::{
+    ConnSemaphore, Dec, Enc, LOCAL_MSG, LocalBuf, LocalListener, LocalSock, Malformed, NAME_MAX, TEXT_MAX,
+    sanitize_text,
+};
 use strata_proto::names::valid_name;
-use strata_proto::zipc::{NAME_MAX, TEXT_MAX};
 use tempfile::TempDir;
 
 use crate::config::{ClientConfig, SourceConfig, SourceTarget};
@@ -95,18 +98,6 @@ pub enum OpenResp {
     Opened { size_bytes: u64, snapshot_consistent: bool, force_resync: bool, stat_meta: Option<FileStatMeta> },
     Stat { force_resync: bool, stat_meta: FileStatMeta },
     Error { message: String },
-}
-
-fn sanitize_text(message: impl Into<String>) -> String {
-    let mut m: String = message.into().replace('\0', " ");
-    if m.len() > TEXT_MAX {
-        let mut cut = TEXT_MAX;
-        while !m.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        m.truncate(cut);
-    }
-    m
 }
 
 impl OpenReq {
@@ -207,14 +198,6 @@ impl OpenResp {
         d.finish()?;
         Ok(r)
     }
-}
-
-pub fn lookup_user(name: &str) -> Option<(u32, u32)> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    passwd.lines().find_map(|line| {
-        let f: Vec<&str> = line.split(':').collect();
-        (f.len() > 3 && f[0] == name).then(|| Some((f[2].parse().ok()?, f[3].parse().ok()?)))?
-    })
 }
 
 pub fn block_device_size(fd: BorrowedFd<'_>) -> io::Result<u64> {
@@ -1050,53 +1033,22 @@ fn capture_file_lvm(
     })
 }
 
-struct ConnSem {
-    active: Mutex<usize>,
-    max: usize,
-}
-
-struct ConnPermit {
-    sem: Arc<ConnSem>,
-}
-
-impl ConnSem {
-    fn new(max: usize) -> Arc<Self> {
-        Arc::new(Self { active: Mutex::new(0), max: max.max(1) })
-    }
-
-    fn try_acquire(self: &Arc<Self>) -> Option<ConnPermit> {
-        let mut active = self.active.lock().unwrap();
-        if *active >= self.max {
-            return None;
-        }
-        *active += 1;
-        Some(ConnPermit { sem: self.clone() })
-    }
-}
-
-impl Drop for ConnPermit {
-    fn drop(&mut self) {
-        let mut active = self.sem.active.lock().unwrap();
-        *active -= 1;
-    }
-}
-
 pub struct OpenServer {
     config_path: PathBuf,
     client_uid: u32,
-    sem: Arc<ConnSem>,
+    sem: Arc<ConnSemaphore>,
 }
 
 impl OpenServer {
     pub fn new(config_path: PathBuf, client_uid: u32) -> Self {
-        Self { config_path, client_uid, sem: ConnSem::new(MAX_OPEN_CONNS) }
+        Self { config_path, client_uid, sem: ConnSemaphore::new(MAX_OPEN_CONNS) }
     }
 
     pub fn serve_listener(self: Arc<Self>, listener: LocalListener) -> anyhow::Result<()> {
         loop {
             let sock = listener.accept()?;
             let Some(permit) = self.sem.try_acquire() else {
-                log::warn!("strata-open connection cap ({}) reached; dropping connection", self.sem.max);
+                log::warn!("strata-open connection cap ({}) reached; dropping connection", self.sem.max());
                 drop(sock);
                 continue;
             };

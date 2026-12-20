@@ -10,16 +10,15 @@ use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::{GROUP_BLOCKS, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, valid_block_size};
 use strata_blockio::pipe::WriteOp;
 use strata_blockio::resync::{DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, resync};
+use strata_proto::BusyBackoff;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role, TlsEkm, client_auth_message};
-use strata_proto::msg::{BlockGeometry, SnapshotInfo, SourceKind};
+use strata_proto::local::MAX_CLIENT_HASH_RANGE;
+use strata_proto::msg::{BlockGeometry, SnapshotInfo, SourceInfo};
 use strata_proto::session::Compression;
 use thiserror::Error;
 
 use crate::ipc::{BlockRestoreMode, WReq, WResp, recv_wresp, send_wreq};
 
-const MAX_BACKUP_BUSY_RETRIES: u32 = 40;
-const MAX_RESTORE_BUSY_RETRIES: u32 = 20;
-const MAX_HASH_RANGE_REQ: u32 = 4096;
 const BUSY_SLEEP_SLICE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -61,13 +60,7 @@ impl ClientAuth {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceSummary {
-    pub name: String,
-    pub kind: SourceKind,
-    pub snapshots: u32,
-    pub newest: Option<SnapshotInfo>,
-}
+pub type SourceSummary = SourceInfo;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BlockBackupOutcome {
@@ -185,23 +178,21 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         base_gen: Option<u64>,
     ) -> anyhow::Result<(u64, bool)> {
         let req = WReq::BeginBlockBackup { source: source.to_string(), geometry, base_gen };
-        for attempt in 0..=MAX_BACKUP_BUSY_RETRIES {
+        let mut backoff = BusyBackoff::backup(self.busy_retry_scale);
+        loop {
             match self.call(&req)? {
                 WResp::BlockReady { server_gen, in_progress } => return Ok((server_gen, in_progress)),
-                WResp::Busy { retry_after_ms } if attempt < MAX_BACKUP_BUSY_RETRIES => {
-                    let jitter = strata_proto::crypto::random32()[0] as f64 / 255.0 * 0.5;
-                    let wait = Duration::from_secs_f64(
-                        retry_after_ms as f64 / 1000.0 * (1.0 + jitter) * self.busy_retry_scale,
-                    );
-                    log::info!("server busy; retrying backup in {:.0?} (attempt {})", wait, attempt + 1);
+                WResp::Busy { retry_after_ms } => {
+                    let Some(wait) = backoff.next_delay(retry_after_ms) else {
+                        return Err(ServerBusyError { retry_after_ms }.into());
+                    };
+                    log::info!("server busy; retrying backup in {:.0?} (attempt {})", wait, backoff.attempt());
                     sleep_cancellable(wait, self.cancel.as_deref())?;
                 }
-                WResp::Busy { retry_after_ms } => return Err(ServerBusyError { retry_after_ms }.into()),
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to BeginBlockBackup: {other:?}"),
             }
         }
-        unreachable!()
     }
 
     pub fn discard_resume(&mut self) -> anyhow::Result<(u64, bool)> {
@@ -247,7 +238,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         let mut cur = start_index;
         let mut rem = count;
         while rem > 0 {
-            let chunk = rem.min(MAX_HASH_RANGE_REQ);
+            let chunk = rem.min(MAX_CLIENT_HASH_RANGE);
             let req = WReq::HashRange {
                 source: source.map(str::to_string),
                 snapshot: snapshot.map(str::to_string),
@@ -329,26 +320,24 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         mode: BlockRestoreMode,
     ) -> anyhow::Result<(u64, u32)> {
         let req = WReq::BeginBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
-        for attempt in 0..=MAX_RESTORE_BUSY_RETRIES {
+        let mut backoff = BusyBackoff::restore(self.busy_retry_scale);
+        loop {
             match self.call(&req)? {
                 WResp::BlockRestoreReady { size_bytes, block_size } => {
                     ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
                     return Ok((size_bytes, block_size));
                 }
-                WResp::Busy { retry_after_ms } if attempt < MAX_RESTORE_BUSY_RETRIES => {
-                    let base_ms = (250u64 << attempt.min(5)).min(5_000).min(u64::from(retry_after_ms.max(50)));
-                    let jitter = strata_proto::crypto::random32()[0] as f64 / 255.0 * 0.25;
-                    let wait =
-                        Duration::from_secs_f64(base_ms as f64 / 1000.0 * (1.0 + jitter) * self.busy_retry_scale);
-                    log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, attempt + 1);
+                WResp::Busy { retry_after_ms } => {
+                    let Some(wait) = backoff.next_delay(retry_after_ms) else {
+                        return Err(ServerBusyError { retry_after_ms }.into());
+                    };
+                    log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
                     sleep_cancellable(wait, self.cancel.as_deref())?;
                 }
-                WResp::Busy { retry_after_ms } => return Err(ServerBusyError { retry_after_ms }.into()),
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to BeginBlockRestore: {other:?}"),
             }
         }
-        unreachable!()
     }
 
     pub fn finish_block_restore(&mut self, saw_done: bool) -> anyhow::Result<()> {

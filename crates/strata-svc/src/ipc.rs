@@ -7,30 +7,16 @@
 use std::io::{self, ErrorKind, Read, Write};
 
 use strata_proto::crypto::{Role, TlsEkm};
-use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed};
+pub use strata_proto::local::{
+    ADDR_MAX, BLOCK_RANGES_MAX, BlockRestoreMode, HASH_CHUNK_MAX, NAME_MAX, SNAP_MAX, TEXT_MAX,
+};
+use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, sanitize_text};
 use strata_proto::msg::{BlockGeometry, ErrorCode, SnapshotInfo, SourceKind};
-use strata_proto::names::MAX_NAME;
 use strata_proto::session::Compression;
 use zeroize::Zeroizing;
 
 pub const ADMIN_PIPE_NAME: &str = r"\\.\pipe\strata-svc";
-
-pub const ADDR_MAX: usize = 255;
-pub const NAME_MAX: usize = MAX_NAME;
 pub const VOLUME_MAX: usize = 128;
-pub const SNAP_MAX: usize = 255;
-pub const TEXT_MAX: usize = 512;
-// 120 * 16 = 1920 bytes, leaving room for tag and length inside LOCAL_MSG (2048 B).
-pub const HASH_CHUNK_MAX: usize = 120;
-// 128 * 12 = 1536 bytes plus source (64 B) and snapshot (255 B) fits inside LOCAL_MSG (2048 B).
-pub const BLOCK_RANGES_MAX: usize = 128;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BlockRestoreMode {
-    Full,
-    Delta { from: String },
-    Ranges { ranges: Vec<(u64, u32)> },
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WReq {
@@ -105,78 +91,6 @@ pub enum CliResp {
     ListEnd,
 }
 
-fn comp_to(c: Compression) -> u8 {
-    match c {
-        Compression::Off => 0,
-        Compression::Fast => 1,
-        Compression::Wan => 2,
-    }
-}
-
-fn comp_from(v: u8) -> Result<Compression, Malformed> {
-    match v {
-        0 => Ok(Compression::Off),
-        1 => Ok(Compression::Fast),
-        2 => Ok(Compression::Wan),
-        _ => Err(Malformed("bad compression profile")),
-    }
-}
-
-fn role_to(r: Role) -> u8 {
-    match r {
-        Role::ReadWrite => 0,
-        Role::RestoreOnly => 1,
-    }
-}
-
-fn role_from(v: u8) -> Result<Role, Malformed> {
-    match v {
-        0 => Ok(Role::ReadWrite),
-        1 => Ok(Role::RestoreOnly),
-        _ => Err(Malformed("bad role")),
-    }
-}
-
-fn kind_to(k: SourceKind) -> u8 {
-    match k {
-        SourceKind::Dataset => 0,
-        SourceKind::Zvol => 1,
-        SourceKind::Block => 2,
-    }
-}
-
-fn kind_from(v: u8) -> Result<SourceKind, Malformed> {
-    match v {
-        0 => Ok(SourceKind::Dataset),
-        1 => Ok(SourceKind::Zvol),
-        2 => Ok(SourceKind::Block),
-        _ => Err(Malformed("bad source kind")),
-    }
-}
-
-fn code_to(c: ErrorCode) -> u8 {
-    match c {
-        ErrorCode::BadRequest => 0,
-        ErrorCode::Forbidden => 1,
-        ErrorCode::NotFound => 2,
-        ErrorCode::Conflict => 3,
-        ErrorCode::Validation => 4,
-        ErrorCode::Internal => 5,
-    }
-}
-
-fn code_from(v: u8) -> Result<ErrorCode, Malformed> {
-    match v {
-        0 => Ok(ErrorCode::BadRequest),
-        1 => Ok(ErrorCode::Forbidden),
-        2 => Ok(ErrorCode::NotFound),
-        3 => Ok(ErrorCode::Conflict),
-        4 => Ok(ErrorCode::Validation),
-        5 => Ok(ErrorCode::Internal),
-        _ => Err(Malformed("bad error code")),
-    }
-}
-
 fn state_to(s: SourceRunState) -> u8 {
     match s {
         SourceRunState::Idle => 0,
@@ -194,88 +108,21 @@ fn state_from(v: u8) -> Result<SourceRunState, Malformed> {
     }
 }
 
-fn put_opt_u64(e: &mut Enc, v: Option<u64>) {
-    e.bool(v.is_some()).u64(v.unwrap_or(0));
-}
-
-fn get_opt_u64(d: &mut Dec) -> Result<Option<u64>, Malformed> {
-    let has = d.bool()?;
-    let v = d.u64()?;
-    if !has && v != 0 {
-        return Err(Malformed("absent u64 with content"));
-    }
-    Ok(has.then_some(v))
-}
-
-fn put_opt_i64(e: &mut Enc, v: Option<i64>) {
-    e.bool(v.is_some()).i64(v.unwrap_or(0));
-}
-
-fn get_opt_i64(d: &mut Dec) -> Result<Option<i64>, Malformed> {
-    let has = d.bool()?;
-    let v = d.i64()?;
-    if !has && v != 0 {
-        return Err(Malformed("absent i64 with content"));
-    }
-    Ok(has.then_some(v))
-}
-
-fn empty_snapshot() -> SnapshotInfo {
-    SnapshotInfo { name: String::new(), guid: 0, generation: 0, unix_time: 0, used_bytes: 0 }
-}
-
-fn put_snapshot(e: &mut Enc, s: &SnapshotInfo) {
-    e.str(&s.name, SNAP_MAX).u64(s.guid).u64(s.generation).i64(s.unix_time).u64(s.used_bytes);
-}
-
-fn get_snapshot(d: &mut Dec) -> Result<SnapshotInfo, Malformed> {
-    Ok(SnapshotInfo {
-        name: d.str(SNAP_MAX)?,
-        guid: d.u64()?,
-        generation: d.u64()?,
-        unix_time: d.i64()?,
-        used_bytes: d.u64()?,
-    })
-}
-
-fn get_opt_snapshot(d: &mut Dec, present: bool) -> Result<Option<SnapshotInfo>, Malformed> {
-    let s = get_snapshot(d)?;
-    if !present && s != empty_snapshot() {
-        return Err(Malformed("absent snapshot with content"));
-    }
-    Ok(present.then_some(s))
-}
-
-fn sanitize_text(message: impl Into<String>) -> String {
-    let mut m: String = message.into().replace('\0', " ");
-    if m.len() > TEXT_MAX {
-        let mut cut = TEXT_MAX;
-        while !m.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        m.truncate(cut);
-    }
-    m
-}
-
 impl WReq {
     pub fn encode(&self) -> Result<LocalBuf, Malformed> {
         match self {
-            WReq::Init { server, server_pubkey, client, compression } => Enc::new(1)
-                .str(server, ADDR_MAX)
-                .bytes(server_pubkey)
-                .str(client, NAME_MAX)
-                .u8(comp_to(*compression))
-                .finish(),
+            WReq::Init { server, server_pubkey, client, compression } => {
+                Enc::new(1).str(server, ADDR_MAX).bytes(server_pubkey).str(client, NAME_MAX).comp(*compression).finish()
+            }
             WReq::AuthSignature { pubkey, sig } => Enc::new(2).bytes(pubkey).bytes(sig).finish(),
             WReq::ListSources => Enc::new(3).finish(),
             WReq::ListSnapshots { source } => Enc::new(4).str(source, NAME_MAX).finish(),
-            WReq::BeginBlockBackup { source, geometry, base_gen } => {
-                let mut e = Enc::new(5);
-                e.str(source, NAME_MAX).u64(geometry.size_bytes).u32(geometry.block_size);
-                put_opt_u64(&mut e, *base_gen);
-                e.finish()
-            }
+            WReq::BeginBlockBackup { source, geometry, base_gen } => Enc::new(5)
+                .str(source, NAME_MAX)
+                .u64(geometry.size_bytes)
+                .u32(geometry.block_size)
+                .opt_u64(*base_gen)
+                .finish(),
             WReq::DiscardResume => Enc::new(6).finish(),
             WReq::HashRange { source, snapshot, level, start_index, count } => Enc::new(7)
                 .opt_str(source.as_deref(), NAME_MAX)
@@ -287,30 +134,10 @@ impl WReq {
             WReq::StartBlockWrite => Enc::new(8).finish(),
             WReq::BlockCheckpoint { seq } => Enc::new(9).u64(*seq).finish(),
             WReq::BlockCommit { generation, interval_secs } => {
-                let mut e = Enc::new(10);
-                e.u64(*generation);
-                put_opt_u64(&mut e, *interval_secs);
-                e.finish()
+                Enc::new(10).u64(*generation).opt_u64(*interval_secs).finish()
             }
             WReq::BeginBlockRestore { source, snapshot, mode } => {
-                let mut e = Enc::new(11);
-                e.str(source, NAME_MAX).str(snapshot, SNAP_MAX);
-                match mode {
-                    BlockRestoreMode::Full => e.u8(0),
-                    BlockRestoreMode::Delta { from } => e.u8(1).str(from, SNAP_MAX),
-                    BlockRestoreMode::Ranges { ranges } => {
-                        if ranges.len() > BLOCK_RANGES_MAX {
-                            return Err(Malformed("block ranges exceed BLOCK_RANGES_MAX"));
-                        }
-                        let mut raw = Vec::with_capacity(ranges.len() * 12);
-                        for &(start, count) in ranges {
-                            raw.extend_from_slice(&start.to_le_bytes());
-                            raw.extend_from_slice(&count.to_le_bytes());
-                        }
-                        e.u8(2).var_bytes(&raw, BLOCK_RANGES_MAX * 12)
-                    }
-                };
-                e.finish()
+                Enc::new(11).str(source, NAME_MAX).str(snapshot, SNAP_MAX).block_restore_mode(mode).finish()
             }
             WReq::Rebase { source, snapshot } => Enc::new(12).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
             WReq::Abort => Enc::new(13).finish(),
@@ -324,7 +151,7 @@ impl WReq {
                 server: d.str(ADDR_MAX)?,
                 server_pubkey: d.array()?,
                 client: d.str(NAME_MAX)?,
-                compression: comp_from(d.u8()?)?,
+                compression: d.comp()?,
             },
             2 => WReq::AuthSignature { pubkey: d.array()?, sig: d.array()? },
             3 => WReq::ListSources,
@@ -332,7 +159,7 @@ impl WReq {
             5 => WReq::BeginBlockBackup {
                 source: d.str(NAME_MAX)?,
                 geometry: BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? },
-                base_gen: get_opt_u64(&mut d)?,
+                base_gen: d.opt_u64()?,
             },
             6 => WReq::DiscardResume,
             7 => WReq::HashRange {
@@ -344,34 +171,12 @@ impl WReq {
             },
             8 => WReq::StartBlockWrite,
             9 => WReq::BlockCheckpoint { seq: d.u64()? },
-            10 => WReq::BlockCommit { generation: d.u64()?, interval_secs: get_opt_u64(&mut d)? },
-            11 => {
-                let source = d.str(NAME_MAX)?;
-                let snapshot = d.str(SNAP_MAX)?;
-                let mode = match d.u8()? {
-                    0 => BlockRestoreMode::Full,
-                    1 => BlockRestoreMode::Delta { from: d.str(SNAP_MAX)? },
-                    2 => {
-                        let raw = d.var_bytes(BLOCK_RANGES_MAX * 12)?;
-                        if !raw.len().is_multiple_of(12) {
-                            return Err(Malformed("block ranges byte length not a multiple of 12"));
-                        }
-                        let ranges = raw
-                            .as_chunks::<12>()
-                            .0
-                            .iter()
-                            .map(|c| {
-                                let start = u64::from_le_bytes(c[0..8].try_into().unwrap());
-                                let count = u32::from_le_bytes(c[8..12].try_into().unwrap());
-                                (start, count)
-                            })
-                            .collect();
-                        BlockRestoreMode::Ranges { ranges }
-                    }
-                    _ => return Err(Malformed("bad block restore mode")),
-                };
-                WReq::BeginBlockRestore { source, snapshot, mode }
-            }
+            10 => WReq::BlockCommit { generation: d.u64()?, interval_secs: d.opt_u64()? },
+            11 => WReq::BeginBlockRestore {
+                source: d.str(NAME_MAX)?,
+                snapshot: d.str(SNAP_MAX)?,
+                mode: d.block_restore_mode()?,
+            },
             12 => WReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
             13 => WReq::Abort,
             _ => return Err(Malformed("unknown WReq tag")),
@@ -390,34 +195,22 @@ impl WResp {
         match self {
             WResp::Ok => Enc::new(1).finish(),
             WResp::SignAuth { tls_ekm, nonce } => Enc::new(2).bytes(&tls_ekm.0).bytes(nonce).finish(),
-            WResp::AuthOk { role } => Enc::new(3).u8(role_to(*role)).finish(),
+            WResp::AuthOk { role } => Enc::new(3).role(*role).finish(),
             WResp::Source { name, kind, snapshots, newest } => {
-                let mut e = Enc::new(4);
-                e.str(name, NAME_MAX).u8(kind_to(*kind)).u32(*snapshots).bool(newest.is_some());
-                put_snapshot(&mut e, newest.as_ref().unwrap_or(&empty_snapshot()));
-                e.finish()
+                Enc::new(4).str(name, NAME_MAX).kind(*kind).u32(*snapshots).opt_snapshot(newest.as_ref()).finish()
             }
-            WResp::Snapshot(s) => {
-                let mut e = Enc::new(5);
-                put_snapshot(&mut e, s);
-                e.finish()
-            }
+            WResp::Snapshot(s) => Enc::new(5).snapshot(s).finish(),
             WResp::ListEnd => Enc::new(6).finish(),
             WResp::BlockReady { server_gen, in_progress } => Enc::new(7).u64(*server_gen).bool(*in_progress).finish(),
             WResp::Busy { retry_after_ms } => Enc::new(8).u32(*retry_after_ms).finish(),
-            WResp::HashChunk { hashes } => {
-                if hashes.len() > HASH_CHUNK_MAX {
-                    return Err(Malformed("hash chunk exceeds HASH_CHUNK_MAX"));
-                }
-                Enc::new(9).var_bytes(hashes.as_flattened(), HASH_CHUNK_MAX * 16).finish()
-            }
+            WResp::HashChunk { hashes } => Enc::new(9).hash_chunk(hashes).finish(),
             WResp::CheckpointAck { seq } => Enc::new(10).u64(*seq).finish(),
             WResp::Committed { snapshot } => Enc::new(11).str(snapshot, SNAP_MAX).finish(),
             WResp::BlockRestoreReady { size_bytes, block_size } => {
                 Enc::new(12).u64(*size_bytes).u32(*block_size).finish()
             }
             WResp::Restored => Enc::new(13).finish(),
-            WResp::Error { code, message } => Enc::new(14).u8(code_to(*code)).str(message, TEXT_MAX).finish(),
+            WResp::Error { code, message } => Enc::new(14).code(*code).str(message, TEXT_MAX).finish(),
         }
     }
 
@@ -426,30 +219,23 @@ impl WResp {
         let resp = match d.u16()? {
             1 => WResp::Ok,
             2 => WResp::SignAuth { tls_ekm: TlsEkm(d.array()?), nonce: d.array()? },
-            3 => WResp::AuthOk { role: role_from(d.u8()?)? },
-            4 => {
-                let name = d.str(NAME_MAX)?;
-                let kind = kind_from(d.u8()?)?;
-                let snapshots = d.u32()?;
-                let has = d.bool()?;
-                WResp::Source { name, kind, snapshots, newest: get_opt_snapshot(&mut d, has)? }
-            }
-            5 => WResp::Snapshot(get_snapshot(&mut d)?),
+            3 => WResp::AuthOk { role: d.role()? },
+            4 => WResp::Source {
+                name: d.str(NAME_MAX)?,
+                kind: d.kind()?,
+                snapshots: d.u32()?,
+                newest: d.opt_snapshot()?,
+            },
+            5 => WResp::Snapshot(d.snapshot()?),
             6 => WResp::ListEnd,
             7 => WResp::BlockReady { server_gen: d.u64()?, in_progress: d.bool()? },
             8 => WResp::Busy { retry_after_ms: d.u32()? },
-            9 => {
-                let raw = d.var_bytes(HASH_CHUNK_MAX * 16)?;
-                if !raw.len().is_multiple_of(16) {
-                    return Err(Malformed("hash chunk byte length not a multiple of 16"));
-                }
-                WResp::HashChunk { hashes: raw.as_chunks::<16>().0.to_vec() }
-            }
+            9 => WResp::HashChunk { hashes: d.hash_chunk()? },
             10 => WResp::CheckpointAck { seq: d.u64()? },
             11 => WResp::Committed { snapshot: d.str(SNAP_MAX)? },
             12 => WResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
             13 => WResp::Restored,
-            14 => WResp::Error { code: code_from(d.u8()?)?, message: d.str(TEXT_MAX)? },
+            14 => WResp::Error { code: d.code()?, message: d.str(TEXT_MAX)? },
             _ => return Err(Malformed("unknown WResp tag")),
         };
         d.finish()?;
@@ -492,14 +278,15 @@ impl CliResp {
         match self {
             CliResp::Ok => Enc::new(1).finish(),
             CliResp::Err { message } => Enc::new(2).str(message, TEXT_MAX).finish(),
-            CliResp::SourceStatus(st) => {
-                let mut e = Enc::new(3);
-                e.str(&st.name, NAME_MAX).str(&st.volume, VOLUME_MAX).u8(state_to(st.state));
-                put_opt_i64(&mut e, st.last_run_unix);
-                put_opt_i64(&mut e, st.next_run_unix);
-                e.opt_str(st.last_snapshot.as_deref(), SNAP_MAX).opt_str(st.last_error.as_deref(), TEXT_MAX);
-                e.finish()
-            }
+            CliResp::SourceStatus(st) => Enc::new(3)
+                .str(&st.name, NAME_MAX)
+                .str(&st.volume, VOLUME_MAX)
+                .u8(state_to(st.state))
+                .opt_i64(st.last_run_unix)
+                .opt_i64(st.next_run_unix)
+                .opt_str(st.last_snapshot.as_deref(), SNAP_MAX)
+                .opt_str(st.last_error.as_deref(), TEXT_MAX)
+                .finish(),
             CliResp::BackupDone { source, snapshot, blocks_sent, blocks_discarded, bytes_sent } => Enc::new(4)
                 .str(source, NAME_MAX)
                 .str(snapshot, SNAP_MAX)
@@ -508,16 +295,9 @@ impl CliResp {
                 .u64(*bytes_sent)
                 .finish(),
             CliResp::Source { name, kind, snapshots, newest } => {
-                let mut e = Enc::new(5);
-                e.str(name, NAME_MAX).u8(kind_to(*kind)).u32(*snapshots).bool(newest.is_some());
-                put_snapshot(&mut e, newest.as_ref().unwrap_or(&empty_snapshot()));
-                e.finish()
+                Enc::new(5).str(name, NAME_MAX).kind(*kind).u32(*snapshots).opt_snapshot(newest.as_ref()).finish()
             }
-            CliResp::Snapshot(s) => {
-                let mut e = Enc::new(6);
-                put_snapshot(&mut e, s);
-                e.finish()
-            }
+            CliResp::Snapshot(s) => Enc::new(6).snapshot(s).finish(),
             CliResp::ListEnd => Enc::new(7).finish(),
         }
     }
@@ -531,8 +311,8 @@ impl CliResp {
                 name: d.str(NAME_MAX)?,
                 volume: d.str(VOLUME_MAX)?,
                 state: state_from(d.u8()?)?,
-                last_run_unix: get_opt_i64(&mut d)?,
-                next_run_unix: get_opt_i64(&mut d)?,
+                last_run_unix: d.opt_i64()?,
+                next_run_unix: d.opt_i64()?,
                 last_snapshot: d.opt_str(SNAP_MAX)?,
                 last_error: d.opt_str(TEXT_MAX)?,
             }),
@@ -543,14 +323,13 @@ impl CliResp {
                 blocks_discarded: d.u64()?,
                 bytes_sent: d.u64()?,
             },
-            5 => {
-                let name = d.str(NAME_MAX)?;
-                let kind = kind_from(d.u8()?)?;
-                let snapshots = d.u32()?;
-                let has = d.bool()?;
-                CliResp::Source { name, kind, snapshots, newest: get_opt_snapshot(&mut d, has)? }
-            }
-            6 => CliResp::Snapshot(get_snapshot(&mut d)?),
+            5 => CliResp::Source {
+                name: d.str(NAME_MAX)?,
+                kind: d.kind()?,
+                snapshots: d.u32()?,
+                newest: d.opt_snapshot()?,
+            },
+            6 => CliResp::Snapshot(d.snapshot()?),
             7 => CliResp::ListEnd,
             _ => return Err(Malformed("unknown CliResp tag")),
         };

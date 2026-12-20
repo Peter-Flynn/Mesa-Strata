@@ -19,42 +19,10 @@ pub enum ScheduleError {
 }
 
 pub fn parse_duration_secs(spec: &str) -> Result<u64, ScheduleError> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err(ScheduleError::InvalidDuration(spec.to_string()));
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "hourly" => return Ok(3_600),
-        "daily" => return Ok(86_400),
-        "weekly" => return Ok(604_800),
-        _ => {}
-    }
-
-    let mut total = 0u64;
-    let mut count = 0usize;
-    for tok in trimmed.split_whitespace() {
-        let split = tok.find(|c: char| !c.is_ascii_digit()).unwrap_or(tok.len());
-        if split == 0 {
-            return Err(ScheduleError::InvalidDuration(spec.to_string()));
-        }
-        let n: u64 = tok[..split].parse().map_err(|_| ScheduleError::Overflow(spec.to_string()))?;
-        let unit = tok[split..].to_ascii_lowercase();
-        let mult: u64 = match unit.as_str() {
-            "" | "s" | "sec" | "secs" | "second" | "seconds" => 1,
-            "m" | "min" | "mins" | "minute" | "minutes" => 60,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
-            "d" | "day" | "days" => 86_400,
-            "w" | "week" | "weeks" => 604_800,
-            _ => return Err(ScheduleError::InvalidDuration(spec.to_string())),
-        };
-        let part = n.checked_mul(mult).ok_or_else(|| ScheduleError::Overflow(spec.to_string()))?;
-        total = total.checked_add(part).ok_or_else(|| ScheduleError::Overflow(spec.to_string()))?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(ScheduleError::InvalidDuration(spec.to_string()));
-    }
-    Ok(total)
+    strata_proto::names::parse_duration_secs(spec).map_err(|e| match e {
+        strata_proto::names::DurationError::Invalid => ScheduleError::InvalidDuration(spec.to_string()),
+        strata_proto::names::DurationError::Overflow => ScheduleError::Overflow(spec.to_string()),
+    })
 }
 
 pub fn parse_interval_secs(spec: &str) -> Result<u64, ScheduleError> {

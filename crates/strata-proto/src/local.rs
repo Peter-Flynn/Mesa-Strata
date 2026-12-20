@@ -13,6 +13,8 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use rustix::net::{
@@ -21,9 +23,55 @@ use rustix::net::{
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::crypto::Role;
+use crate::msg::{ErrorCode, RestoreMode, ResumePoint, SnapshotInfo, SourceKind};
+use crate::session::Compression;
+
 pub const LOCAL_MSG: usize = 2048;
 #[cfg(unix)]
 pub const MAX_FDS: usize = 2;
+pub const ADDR_MAX: usize = 255;
+pub const NAME_MAX: usize = crate::names::MAX_NAME;
+// ZFS limits a full dataset name, snapshot part included, to 255 bytes.
+pub const SNAP_MAX: usize = 255;
+pub const TEXT_MAX: usize = 512;
+// 120 * 16 = 1920 bytes, leaving room for tag and length inside LOCAL_MSG (2048 B).
+pub const HASH_CHUNK_MAX: usize = 120;
+// 128 * 12 = 1536 bytes plus source (64 B) and snapshot (255 B) fits inside LOCAL_MSG (2048 B).
+pub const BLOCK_RANGES_MAX: usize = 128;
+// 4096 * 16 = 64 KiB stays well within MAX_MSG (1 MiB).
+pub const MAX_CLIENT_HASH_RANGE: u32 = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockRestoreMode {
+    Full,
+    Delta { from: String },
+    Ranges { ranges: Vec<(u64, u32)> },
+}
+
+impl From<BlockRestoreMode> for RestoreMode {
+    fn from(mode: BlockRestoreMode) -> Self {
+        match mode {
+            BlockRestoreMode::Full => RestoreMode::Full,
+            BlockRestoreMode::Delta { from } => RestoreMode::Delta { from },
+            BlockRestoreMode::Ranges { ranges } => RestoreMode::Ranges { ranges },
+        }
+    }
+}
+
+pub fn sanitize_text(message: impl Into<String>) -> String {
+    let mut m: String = message.into().replace('\0', " ");
+    if m.len() > TEXT_MAX {
+        let mut cut = TEXT_MAX;
+        while !m.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        m.truncate(cut);
+    }
+    m
+}
+
+const EMPTY_RESUME: ResumePoint = ResumePoint { fromguid: 0, toguid: 0, object: 0, offset: 0, raw: false };
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct LocalBuf(Box<[u8; LOCAL_MSG]>);
@@ -109,6 +157,94 @@ impl Enc {
     }
     pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
         self.put(b)
+    }
+
+    pub fn role(&mut self, r: Role) -> &mut Self {
+        self.u8(match r {
+            Role::ReadWrite => 0,
+            Role::RestoreOnly => 1,
+        })
+    }
+
+    pub fn kind(&mut self, k: SourceKind) -> &mut Self {
+        self.u8(match k {
+            SourceKind::Dataset => 0,
+            SourceKind::Zvol => 1,
+            SourceKind::Block => 2,
+        })
+    }
+
+    pub fn code(&mut self, c: ErrorCode) -> &mut Self {
+        self.u8(match c {
+            ErrorCode::BadRequest => 0,
+            ErrorCode::Forbidden => 1,
+            ErrorCode::NotFound => 2,
+            ErrorCode::Conflict => 3,
+            ErrorCode::Validation => 4,
+            ErrorCode::Internal => 5,
+        })
+    }
+
+    pub fn comp(&mut self, c: Compression) -> &mut Self {
+        self.u8(match c {
+            Compression::Off => 0,
+            Compression::Fast => 1,
+            Compression::Wan => 2,
+        })
+    }
+
+    pub fn opt_u64(&mut self, v: Option<u64>) -> &mut Self {
+        self.bool(v.is_some()).u64(v.unwrap_or(0))
+    }
+
+    pub fn opt_i64(&mut self, v: Option<i64>) -> &mut Self {
+        self.bool(v.is_some()).i64(v.unwrap_or(0))
+    }
+
+    pub fn snapshot(&mut self, s: &SnapshotInfo) -> &mut Self {
+        self.str(&s.name, SNAP_MAX).u64(s.guid).u64(s.generation).i64(s.unix_time).u64(s.used_bytes)
+    }
+
+    pub fn opt_snapshot(&mut self, s: Option<&SnapshotInfo>) -> &mut Self {
+        self.bool(s.is_some());
+        match s {
+            Some(s) => self.snapshot(s),
+            None => self.str("", SNAP_MAX).u64(0).u64(0).i64(0).u64(0),
+        }
+    }
+
+    pub fn opt_resume(&mut self, r: Option<&ResumePoint>) -> &mut Self {
+        let (present, r) = r.map(|r| (true, *r)).unwrap_or((false, EMPTY_RESUME));
+        self.bool(present).u64(r.fromguid).u64(r.toguid).u64(r.object).u64(r.offset).bool(r.raw)
+    }
+
+    pub fn hash_chunk(&mut self, hashes: &[[u8; 16]]) -> &mut Self {
+        if hashes.len() > HASH_CHUNK_MAX {
+            self.err.get_or_insert("hash chunk exceeds HASH_CHUNK_MAX");
+            return self;
+        }
+        self.var_bytes(hashes.as_flattened(), HASH_CHUNK_MAX * 16)
+    }
+
+    pub fn block_ranges(&mut self, ranges: &[(u64, u32)]) -> &mut Self {
+        if ranges.len() > BLOCK_RANGES_MAX {
+            self.err.get_or_insert("block ranges exceed BLOCK_RANGES_MAX");
+            return self;
+        }
+        let mut raw = Vec::with_capacity(ranges.len() * 12);
+        for &(start, count) in ranges {
+            raw.extend_from_slice(&start.to_le_bytes());
+            raw.extend_from_slice(&count.to_le_bytes());
+        }
+        self.var_bytes(&raw, BLOCK_RANGES_MAX * 12)
+    }
+
+    pub fn block_restore_mode(&mut self, mode: &BlockRestoreMode) -> &mut Self {
+        match mode {
+            BlockRestoreMode::Full => self.u8(0),
+            BlockRestoreMode::Delta { from } => self.u8(1).str(from, SNAP_MAX),
+            BlockRestoreMode::Ranges { ranges } => self.u8(2).block_ranges(ranges),
+        }
     }
 
     pub fn var_bytes(&mut self, b: &[u8], max: usize) -> &mut Self {
@@ -205,6 +341,131 @@ impl<'a> Dec<'a> {
         self.take(n)
     }
 
+    pub fn role(&mut self) -> Result<Role, Malformed> {
+        match self.u8()? {
+            0 => Ok(Role::ReadWrite),
+            1 => Ok(Role::RestoreOnly),
+            _ => Err(Malformed("bad role")),
+        }
+    }
+
+    pub fn kind(&mut self) -> Result<SourceKind, Malformed> {
+        match self.u8()? {
+            0 => Ok(SourceKind::Dataset),
+            1 => Ok(SourceKind::Zvol),
+            2 => Ok(SourceKind::Block),
+            _ => Err(Malformed("bad source kind")),
+        }
+    }
+
+    pub fn code(&mut self) -> Result<ErrorCode, Malformed> {
+        match self.u8()? {
+            0 => Ok(ErrorCode::BadRequest),
+            1 => Ok(ErrorCode::Forbidden),
+            2 => Ok(ErrorCode::NotFound),
+            3 => Ok(ErrorCode::Conflict),
+            4 => Ok(ErrorCode::Validation),
+            5 => Ok(ErrorCode::Internal),
+            _ => Err(Malformed("bad error code")),
+        }
+    }
+
+    pub fn comp(&mut self) -> Result<Compression, Malformed> {
+        match self.u8()? {
+            0 => Ok(Compression::Off),
+            1 => Ok(Compression::Fast),
+            2 => Ok(Compression::Wan),
+            _ => Err(Malformed("bad compression profile")),
+        }
+    }
+
+    pub fn opt_u64(&mut self) -> Result<Option<u64>, Malformed> {
+        let present = self.bool()?;
+        let v = self.u64()?;
+        if !present && v != 0 {
+            return Err(Malformed("absent u64 with content"));
+        }
+        Ok(present.then_some(v))
+    }
+
+    pub fn opt_i64(&mut self) -> Result<Option<i64>, Malformed> {
+        let present = self.bool()?;
+        let v = self.i64()?;
+        if !present && v != 0 {
+            return Err(Malformed("absent i64 with content"));
+        }
+        Ok(present.then_some(v))
+    }
+
+    pub fn snapshot(&mut self) -> Result<SnapshotInfo, Malformed> {
+        Ok(SnapshotInfo {
+            name: self.str(SNAP_MAX)?,
+            guid: self.u64()?,
+            generation: self.u64()?,
+            unix_time: self.i64()?,
+            used_bytes: self.u64()?,
+        })
+    }
+
+    pub fn opt_snapshot(&mut self) -> Result<Option<SnapshotInfo>, Malformed> {
+        let present = self.bool()?;
+        let s = self.snapshot()?;
+        if !present && (!s.name.is_empty() || s.guid != 0 || s.generation != 0 || s.unix_time != 0 || s.used_bytes != 0)
+        {
+            return Err(Malformed("absent snapshot with content"));
+        }
+        Ok(present.then_some(s))
+    }
+
+    pub fn opt_resume(&mut self) -> Result<Option<ResumePoint>, Malformed> {
+        let present = self.bool()?;
+        let r = ResumePoint {
+            fromguid: self.u64()?,
+            toguid: self.u64()?,
+            object: self.u64()?,
+            offset: self.u64()?,
+            raw: self.bool()?,
+        };
+        if !present && r != EMPTY_RESUME {
+            return Err(Malformed("absent resume point with content"));
+        }
+        Ok(present.then_some(r))
+    }
+
+    pub fn hash_chunk(&mut self) -> Result<Vec<[u8; 16]>, Malformed> {
+        let raw = self.var_bytes(HASH_CHUNK_MAX * 16)?;
+        if !raw.len().is_multiple_of(16) {
+            return Err(Malformed("hash chunk byte length not a multiple of 16"));
+        }
+        Ok(raw.as_chunks::<16>().0.to_vec())
+    }
+
+    pub fn block_ranges(&mut self) -> Result<Vec<(u64, u32)>, Malformed> {
+        let raw = self.var_bytes(BLOCK_RANGES_MAX * 12)?;
+        if !raw.len().is_multiple_of(12) {
+            return Err(Malformed("block ranges byte length not a multiple of 12"));
+        }
+        Ok(raw
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|c| {
+                let start = u64::from_le_bytes(c[0..8].try_into().unwrap());
+                let count = u32::from_le_bytes(c[8..12].try_into().unwrap());
+                (start, count)
+            })
+            .collect())
+    }
+
+    pub fn block_restore_mode(&mut self) -> Result<BlockRestoreMode, Malformed> {
+        match self.u8()? {
+            0 => Ok(BlockRestoreMode::Full),
+            1 => Ok(BlockRestoreMode::Delta { from: self.str(SNAP_MAX)? }),
+            2 => Ok(BlockRestoreMode::Ranges { ranges: self.block_ranges()? }),
+            _ => Err(Malformed("bad block restore mode")),
+        }
+    }
+
     pub fn var_bytes(&mut self, max: usize) -> Result<Vec<u8>, Malformed> {
         let len = self.u16()? as usize;
         if len > max {
@@ -252,6 +513,45 @@ impl<'a> Dec<'a> {
 }
 
 #[cfg(unix)]
+pub struct ConnSemaphore {
+    active: Mutex<usize>,
+    max: usize,
+}
+
+#[cfg(unix)]
+pub struct ConnPermit {
+    sem: Arc<ConnSemaphore>,
+}
+
+#[cfg(unix)]
+impl ConnSemaphore {
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self { active: Mutex::new(0), max: max.max(1) })
+    }
+
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    pub fn try_acquire(self: &Arc<Self>) -> Option<ConnPermit> {
+        let mut active = self.active.lock().unwrap();
+        if *active >= self.max {
+            return None;
+        }
+        *active += 1;
+        Some(ConnPermit { sem: self.clone() })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut active = self.sem.active.lock().unwrap();
+        *active -= 1;
+    }
+}
+
+#[cfg(unix)]
 pub struct LocalSock {
     fd: OwnedFd,
 }
@@ -286,6 +586,11 @@ impl LocalSock {
 
     pub fn set_recv_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         sockopt::set_socket_timeout(&self.fd, sockopt::Timeout::Recv, timeout)?;
+        Ok(())
+    }
+
+    pub fn set_send_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        sockopt::set_socket_timeout(&self.fd, sockopt::Timeout::Send, timeout)?;
         Ok(())
     }
 

@@ -6,10 +6,9 @@
 //! streaming `WriteOp`s over a 1 MiB pipe to the unprivileged network half.
 
 use std::fs::File;
-use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use rustix::fs::{Advice, FileType};
@@ -19,8 +18,10 @@ use strata_blockio::pipe::WriteOp;
 use strata_blockio::resync::{
     DEFAULT_CHECKPOINT_BYTES, DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, resync,
 };
+use strata_proto::BusyBackoff;
 use strata_proto::crypto::Role;
 use strata_proto::fault;
+use strata_proto::fs::atomic_write_file;
 use strata_proto::msg::BlockGeometry;
 use strata_proto::names::parse_server_snapshot_name;
 
@@ -30,7 +31,6 @@ use crate::net::NetClient;
 use crate::open_helper::{FileStatMeta, OpenClient};
 use crate::restore::list_snapshots;
 
-const MAX_BUSY_RETRIES: u32 = 40;
 const MAX_LIVE_FILE_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,14 +83,8 @@ pub fn remove_stat_cache(state_dir: &Path, source: &str) {
 fn save_stat_cache(state_dir: &Path, source: &str, cache: &StatCache) -> anyhow::Result<()> {
     std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
     let final_path = stat_cache_path(state_dir, source);
-    let tmp_path = state_dir.join(format!("{source}.stat.json.tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec(cache)?;
-    let mut f = File::create(&tmp_path).with_context(|| format!("creating {}", tmp_path.display()))?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp_path, &final_path)
-        .with_context(|| format!("renaming {} to {}", tmp_path.display(), final_path.display()))?;
+    atomic_write_file(&final_path, &bytes, 0o600).with_context(|| format!("writing {}", final_path.display()))?;
     Ok(())
 }
 
@@ -112,21 +106,21 @@ fn begin_block(
     base_gen: Option<u64>,
     retry_scale: f64,
 ) -> anyhow::Result<(u64, bool)> {
-    for attempt in 0..=MAX_BUSY_RETRIES {
-        let r = net.call(&CReq::BeginBlockBackup { source: source.into(), geometry, base_gen })?;
-        match r {
+    let mut backoff = BusyBackoff::backup(retry_scale);
+    loop {
+        match net.call(&CReq::BeginBlockBackup { source: source.into(), geometry, base_gen })? {
             CResp::BlockReady { server_gen, in_progress } => return Ok((server_gen, in_progress)),
             CResp::Busy { retry_after_ms } => {
-                let jitter = strata_proto::crypto::random32()[0] as f64 / 255.0 * 0.5;
-                let wait = Duration::from_secs_f64(retry_after_ms as f64 / 1000.0 * (1.0 + jitter) * retry_scale);
-                log::info!("server busy; retrying in {:.0?} (attempt {})", wait, attempt + 1);
+                let Some(wait) = backoff.next_delay(retry_after_ms) else {
+                    bail!("server stayed busy");
+                };
+                log::info!("server busy; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
                 std::thread::sleep(wait);
             }
             CResp::Error { code, message } => bail!("server: {code:?}: {message}"),
             other => bail!("unexpected reply {other:?}"),
         }
     }
-    bail!("server stayed busy")
 }
 
 struct FileResyncSource<'a> {

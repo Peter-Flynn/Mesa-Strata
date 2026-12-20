@@ -26,7 +26,7 @@ use strata_blockio::pipe::{MAX_EXTENT_HASHES, ReadOp, WriteOp};
 use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::fault;
 use strata_proto::hs::server_handshake;
-use strata_proto::local::LocalSock;
+use strata_proto::local::{LocalSock, MAX_CLIENT_HASH_RANGE};
 use strata_proto::msg::{ErrorCode, HeadRef, Msg, RestoreMode, SourceInfo, SourceKind, ZFS_CHUNK};
 use strata_proto::names::valid_name;
 use strata_proto::session::{Compression, Session};
@@ -40,8 +40,6 @@ const COMPRESS_THREADS: usize = 2;
 const MIDSTREAM: u64 = 1 << 20;
 // 96 * 16 = 1536 bytes fits well within LOCAL_MSG (2048 B) and HASH_CHUNK_MAX (120).
 const HASH_RANGE_IPC_CHUNK: u32 = 96;
-// 4096 * 16 = 64 KiB stays well within MAX_MSG (1 MiB).
-const MAX_CLIENT_HASH_RANGE: u32 = 4096;
 const MAX_CLIENT_BLOCK_RANGES: usize = 4096;
 
 pub fn init_logging() {

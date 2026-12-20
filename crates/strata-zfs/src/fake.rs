@@ -974,11 +974,11 @@ impl Zfs for Fake {
         out: OwnedFd,
     ) -> Result<Job> {
         let stream = self.with(|st| gen_stream(self, st, snap, from, flags, resume))?;
-        Ok(Job::Thread(std::thread::spawn(move || {
+        Ok(Job::Thread(Some(std::thread::spawn(move || {
             let mut f = File::from(out);
             f.write_all(&stream)?;
             Ok(())
-        })))
+        }))))
     }
 
     fn receive(&self, target: &str, opts: &RecvOpts) -> Result<Receiving> {
@@ -987,7 +987,7 @@ impl Zfs for Fake {
         let target = target.to_string();
         let opts = opts.clone();
         let job = std::thread::spawn(move || receive_thread(fake, target, opts, File::from(r)));
-        Ok(Receiving { stdin: w, job: Job::Thread(job) })
+        Ok(Receiving { stdin: w, job: Job::Thread(Some(job)) })
     }
 
     fn receive_abort(&self, ds: &str) -> Result<()> {

@@ -1,8 +1,6 @@
 //! Machine-scope DPAPI key custody (`CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`)
 //! and protected `%ProgramData%\Strata` directory ACL enforcement (`SYSTEM + Administrators`).
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
@@ -14,7 +12,6 @@ use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
-use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows_sys::core::w;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -22,7 +19,6 @@ use crate::win::{SecurityDescriptor, last_os_error, to_wide_os};
 
 const PROTECTED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const DPAPI_ENTROPY: &[u8; 21] = b"strata-ed25519-key-v1";
-// `CRYPTPROTECT_LOCAL_MACHINE (0x4) | CRYPTPROTECT_UI_FORBIDDEN (0x1) == 0x5`.
 const DPAPI_FLAGS: u32 = CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN;
 const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 
@@ -143,35 +139,8 @@ pub fn unprotect_seed(blob: &[u8]) -> anyhow::Result<Ed25519Seed> {
 }
 
 pub fn atomic_write_file(path: &Path, data: &[u8]) -> anyhow::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).context("target path has no parent directory")?;
-    let mut rnd = [0u8; 8];
-    getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom for temp filename failed: {e}"))?;
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
-    let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
-
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("creating temp file {}", tmp.display()))?;
-        if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("writing temp file {}", tmp.display()));
-        }
-    }
-
-    let tmp_w = to_wide_os(tmp.as_os_str());
-    let dst_w = to_wide_os(path.as_os_str());
-    // SAFETY: Both paths are NUL-terminated UTF-16; replaces target atomically and flushes directory entry.
-    let ok = unsafe { MoveFileExW(tmp_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
-    if ok == 0 {
-        let err = last_os_error();
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("MoveFileExW({} -> {})", tmp.display(), path.display()));
-    }
-    Ok(())
+    let _ = path.parent().filter(|p| !p.as_os_str().is_empty()).context("target path has no parent directory")?;
+    strata_proto::fs::atomic_write_file(path, data, 0o600).with_context(|| format!("writing {}", path.display()))
 }
 
 pub fn save_key_file(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {

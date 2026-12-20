@@ -229,11 +229,11 @@ impl Zfs for Real {
         if resume.is_some() {
             let snap = snap.to_string();
             let from = from.map(str::to_string);
-            return Ok(Job::Thread(std::thread::spawn(move || {
+            return Ok(Job::Thread(Some(std::thread::spawn(move || {
                 let r = lzc::send(&snap, from.as_deref(), flags, resume, &out);
                 drop(out);
                 r
-            })));
+            }))));
         }
         // Spawn a killable child process rather than an in-process lzc_send_resume thread so
         // aborted or stalled server restores terminate immediately and release their session slot.
@@ -262,7 +262,7 @@ impl Zfs for Real {
             let _ = err.read_to_string(&mut s);
             s
         });
-        Ok(Job::Child { child, what: format!("zfs send {snap}"), stderr: Some(stderr) })
+        Ok(Job::Child { child: Some(child), what: format!("zfs send {snap}"), stderr: Some(stderr) })
     }
 
     fn receive(&self, target: &str, opts: &RecvOpts) -> Result<Receiving> {
@@ -291,7 +291,7 @@ impl Zfs for Real {
         });
         Ok(Receiving {
             stdin: w,
-            job: Job::Child { child, what: format!("zfs receive {target}"), stderr: Some(stderr) },
+            job: Job::Child { child: Some(child), what: format!("zfs receive {target}"), stderr: Some(stderr) },
         })
     }
 

@@ -86,42 +86,23 @@ pub struct RecvOpts {
 }
 
 pub enum Job {
-    Thread(JoinHandle<Result<()>>),
-    Child { child: std::process::Child, what: String, stderr: Option<JoinHandle<String>> },
+    Thread(Option<JoinHandle<Result<()>>>),
+    Child { child: Option<std::process::Child>, what: String, stderr: Option<JoinHandle<String>> },
 }
 
 impl Job {
-    pub fn wait(self) -> Result<()> {
-        match self {
-            Job::Thread(h) => h.join().unwrap_or_else(|_| Err(ZfsError::Failed("zfs worker thread panicked".into()))),
-            Job::Child { mut child, what, stderr } => {
-                let status = child.wait()?;
-                let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(ZfsError::Failed(format!("{what}: {status}: {}", err.trim())))
-                }
-            }
-        }
-    }
-
-    pub fn wait_graceful(self, timeout: Duration) -> Result<()> {
-        match self {
-            Job::Thread(_) => self.wait(),
-            Job::Child { mut child, what, stderr } => {
-                let deadline = Instant::now() + timeout;
-                let status = loop {
-                    if let Some(st) = child.try_wait()? {
-                        break st;
-                    }
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        break child.wait()?;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+    pub fn wait(mut self) -> Result<()> {
+        match &mut self {
+            Job::Thread(h) => match h.take() {
+                Some(h) => h.join().unwrap_or_else(|_| Err(ZfsError::Failed("zfs worker thread panicked".into()))),
+                None => Ok(()),
+            },
+            Job::Child { child, what, stderr } => {
+                let Some(mut c) = child.take() else {
+                    return Ok(());
                 };
-                let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+                let status = c.wait()?;
+                let err = stderr.take().and_then(|h| h.join().ok()).unwrap_or_default();
                 if status.success() {
                     Ok(())
                 } else {
@@ -131,16 +112,60 @@ impl Job {
         }
     }
 
-    /// Stops a child process; a thread job stops on its own once its pipe is closed.
-    pub fn kill(&mut self) {
-        if let Job::Child { child, .. } = self {
-            let _ = child.kill();
+    pub fn wait_graceful(mut self, timeout: Duration) -> Result<()> {
+        if let Job::Child { child, what, stderr } = &mut self {
+            let Some(mut c) = child.take() else {
+                return Ok(());
+            };
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match c.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        return Err(e.into());
+                    }
+                }
+                if Instant::now() >= deadline {
+                    let _ = c.kill();
+                    break c.wait()?;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let err = stderr.take().and_then(|h| h.join().ok()).unwrap_or_default();
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(ZfsError::Failed(format!("{what}: {status}: {}", err.trim())))
+            };
         }
+        self.wait()
+    }
+
+    pub fn kill(&mut self) {
+        if let Job::Child { child, stderr, .. } = self {
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            if let Some(h) = stderr.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
 pub struct Receiving {
-    /// Write end of the stream pipe.
+    // Declared before `job` so dropping `Receiving` closes the stream pipe before `Job::drop`
+    // kills and reaps the `zfs receive` child.
     pub stdin: OwnedFd,
     pub job: Job,
 }
@@ -233,4 +258,35 @@ pub fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
     let _ = rustix::pipe::fcntl_setpipe_size(&w, 1 << 20);
     Ok((r, w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn job_drop_kills_reaps_and_joins_stderr() {
+        let mut child = Command::new("sleep").arg("60").stdin(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let mut err = child.stderr.take().unwrap();
+        let joined = Arc::new(AtomicBool::new(false));
+        let joined2 = Arc::clone(&joined);
+        let stderr = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            joined2.store(true, Ordering::Release);
+            s
+        });
+        let job = Job::Child { child: Some(child), what: "sleep".into(), stderr: Some(stderr) };
+        let t0 = Instant::now();
+        drop(job);
+        assert!(t0.elapsed() < Duration::from_secs(2), "Job::drop hung: {:?}", t0.elapsed());
+        assert!(joined.load(Ordering::Acquire), "stderr thread was not joined");
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        assert!(stat.is_err(), "child pid {pid} was not reaped");
+    }
 }

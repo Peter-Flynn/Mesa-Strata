@@ -69,6 +69,50 @@ fn civil(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m, d, (sod / 3600) as u32, ((sod % 3600) / 60) as u32, (sod % 60) as u32)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationError {
+    Invalid,
+    Overflow,
+}
+
+pub fn parse_duration_secs(spec: &str) -> Result<u64, DurationError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(DurationError::Invalid);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "hourly" => return Ok(3_600),
+        "daily" => return Ok(86_400),
+        "weekly" => return Ok(604_800),
+        _ => {}
+    }
+
+    let mut total = 0u64;
+    let mut count = 0usize;
+    for tok in trimmed.split_whitespace() {
+        let split = tok.find(|c: char| !c.is_ascii_digit()).unwrap_or(tok.len());
+        if split == 0 {
+            return Err(DurationError::Invalid);
+        }
+        let n: u64 = tok[..split].parse().map_err(|_| DurationError::Overflow)?;
+        let mult: u64 = match tok[split..].to_ascii_lowercase().as_str() {
+            "" | "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "d" | "day" | "days" => 86_400,
+            "w" | "week" | "weeks" => 604_800,
+            _ => return Err(DurationError::Invalid),
+        };
+        let part = n.checked_mul(mult).ok_or(DurationError::Overflow)?;
+        total = total.checked_add(part).ok_or(DurationError::Overflow)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(DurationError::Invalid);
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +141,17 @@ mod tests {
         assert_eq!(parse_server_snapshot_name("autosnap_2026"), None);
         assert_eq!(utc_compact(0), "19700101T000000Z");
         assert_eq!(utc_compact(951_782_400), "20000229T000000Z");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration_secs("5min"), Ok(300));
+        assert_eq!(parse_duration_secs("1h 30m"), Ok(5_400));
+        assert_eq!(parse_duration_secs("3600"), Ok(3_600));
+        assert_eq!(parse_duration_secs("daily"), Ok(86_400));
+        assert_eq!(parse_duration_secs("WEEKLY"), Ok(604_800));
+        assert_eq!(parse_duration_secs(""), Err(DurationError::Invalid));
+        assert_eq!(parse_duration_secs("5bogus"), Err(DurationError::Invalid));
+        assert_eq!(parse_duration_secs("99999999999999999999w"), Err(DurationError::Overflow));
     }
 }

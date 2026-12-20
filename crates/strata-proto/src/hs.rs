@@ -17,8 +17,22 @@ use crate::names::valid_name;
 use crate::session::{Compression, Session, TlsPreAuth};
 use crate::{Error, Result};
 
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn connect_tcp(server: &str) -> io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = server.to_socket_addrs()?.collect();
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::new(ErrorKind::AddrNotAvailable, format!("{server} resolved to no address"))))
+}
 
 fn apply_deadline(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
     let rem = deadline.saturating_duration_since(Instant::now());
