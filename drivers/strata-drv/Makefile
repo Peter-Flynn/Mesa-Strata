@@ -32,6 +32,7 @@ CPPCHECK_WDK_DEFS := -D_KERNEL_MODE \
                      -D'_Must_inspect_result_=' -D'_Use_decl_annotations_=' \
                      -D'_In_=' -D'_In_opt_=' -D'_Out_=' -D'_Out_opt_=' -D'_Inout_=' \
                      -D'_Outptr_=' -D'_Post_invalid_=' -D'_In_reads_(x)=' \
+                     -D'_In_reads_bytes_opt_(x)=' \
                      -D'_Out_writes_all_(x)=' -D'_Inout_updates_(x)=' \
                      -D'_Out_writes_bytes_all_(x)=' -D'_Out_writes_bytes_to_opt_(x,y)=' \
                      -D'DECLARE_CONST_UNICODE_STRING(n,s)=static const UNICODE_STRING n = {0}' \
@@ -39,6 +40,8 @@ CPPCHECK_WDK_DEFS := -D_KERNEL_MODE \
                      -D'UNREFERENCED_PARAMETER(x)=(void)(x)' \
                      -D'NT_SUCCESS(s)=((s) >= 0)' \
                      -D'RTL_NUMBER_OF(a)=(sizeof(a)/sizeof((a)[0]))' \
+                     -D'RTL_SIZEOF_THROUGH_FIELD(t,f)=sizeof(t)' \
+                     -D'IO_COMPLETION_ROUTINE=NTSTATUS' \
                      -D'IOCTL_STORAGE_MANAGE_BYPASS_IO=1' \
                      -D'STORAGE_SUPPORTED_FEATURES_BYPASS_IO=1'
 

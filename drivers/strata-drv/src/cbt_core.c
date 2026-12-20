@@ -64,7 +64,10 @@ StrataCbtMarkBitsInEpoch(_Inout_ STRATA_ATOMIC_U64 *Words, _In_ STRATA_U64 First
 
     StrataCbtSetWordBits(&Words[firstWord], STRATA_U64_MAX << startBit);
     for (STRATA_U64 w = firstWord + 1ULL; w < lastWord; w++) {
-        StrataCbtSetWordBits(&Words[w], STRATA_U64_MAX);
+        /* Setting all 64 bits is monotonic with concurrent ORs; avoid locked RMW per full word. */
+        if (StrataAtomicLoadU64Relaxed(&Words[w]) != STRATA_U64_MAX) {
+            StrataAtomicStoreU64Release(&Words[w], STRATA_U64_MAX);
+        }
     }
     StrataCbtSetWordBits(&Words[lastWord], STRATA_U64_MAX >> (63u - endBit));
 }
@@ -151,7 +154,7 @@ _Use_decl_annotations_ void StrataCbtInitState(STRATA_BITMAP_STATE *State,
     State->CurrentEpochId = 1ULL;
     State->FrozenEpochId = 0ULL;
     State->ArmToken = 0ULL;
-    State->FrozenInvalidationSeq = 0ULL;
+    State->ArmInvalidationSeq = 0ULL;
 }
 
 _Use_decl_annotations_ STRATA_CBT_MODE StrataCbtGetMode(const STRATA_BITMAP_STATE *State)
@@ -184,32 +187,20 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtMarkRange(STRATA_BITMAP_STATE *State
         return STRATA_FALSE;
     }
 
-    if (State->BlockCount == 0ULL || State->VolumeSizeBytes == 0ULL) {
-        StrataCbtRaisePersistentFlags(State,
-                                      STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED);
-        return STRATA_TRUE;
-    }
-
+    STRATA_U64 volSize = State->VolumeSizeBytes;
     STRATA_BOOL overflow = STRATA_FALSE;
     STRATA_U64 endByte;
-    if (ByteLength > STRATA_U64_MAX - ByteOffset) {
-        overflow = STRATA_TRUE;
-        endByte = State->VolumeSizeBytes;
-    } else {
-        endByte = ByteOffset + ByteLength;
-        if (endByte > State->VolumeSizeBytes) {
-            overflow = STRATA_TRUE;
-            endByte = State->VolumeSizeBytes;
-        }
-    }
 
-    if (overflow) {
+    if (ByteOffset < volSize && ByteLength <= volSize - ByteOffset && State->BlockCount > 0ULL) {
+        endByte = ByteOffset + ByteLength;
+    } else {
         StrataCbtRaisePersistentFlags(State,
                                       STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED);
-    }
-
-    if (ByteOffset >= State->VolumeSizeBytes) {
-        return STRATA_TRUE;
+        if (State->BlockCount == 0ULL || ByteOffset >= volSize) {
+            return STRATA_TRUE;
+        }
+        overflow = STRATA_TRUE;
+        endByte = volSize;
     }
 
     STRATA_U64 firstBlock = ByteOffset >> STRATA_CBT_BLOCK_SHIFT;
@@ -276,6 +267,10 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtBeginArm(STRATA_BITMAP_STATE *State,
     StrataCbtClearEpoch(State->Epochs[standbyIdx], State->WordCount);
     StrataAtomicStoreI32Relaxed(&State->FlushObserved, 0);
 
+    /* Snapshot before publishing DUAL_MARK so invalidations during DUAL_MARK/FROZEN survive Ack. */
+    State->ArmInvalidationSeq =
+        StrataAtomicLoadU64Acquire(&State->FlagState) >> STRATA_FLAG_SEQ_SHIFT;
+
     /* Release publishes the zeroed standby epoch and cleared FlushObserved to writers. */
     StrataAtomicStoreI32Release(
         &State->EpochControl, StrataEpochCtrlPack(STRATA_MODE_DUAL_MARK, activeIdx, STRATA_FALSE));
@@ -310,8 +305,6 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtFreezeEpoch(STRATA_BITMAP_STATE *Sta
                             STRATA_VOL_FLAG_FROZEN |
                             (noFlush ? STRATA_VOL_FLAG_NO_FLUSH_BARRIER : 0u);
 
-    /* Snapshot invalidation sequence before flipping EpochControl so post-freeze overflows stay. */
-    State->FrozenInvalidationSeq = flagSnap >> STRATA_FLAG_SEQ_SHIFT;
     State->FrozenEpochId = State->CurrentEpochId;
     State->CurrentEpochId++;
 
@@ -351,9 +344,23 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtReadFrozenChunk(
         STRATA_U64 wordIdx = pos >> 3;
         STRATA_U32 lane = (STRATA_U32)(pos & 7ULL);
         STRATA_U64 word = StrataAtomicLoadU64Relaxed(&words[wordIdx]);
+
+        if (lane == 0u && (toCopy - copied) >= 8ULL) {
+            STRATA_U8 *dst = OutBuffer + copied;
+            dst[0] = (STRATA_U8)(word & 0xFFu);
+            dst[1] = (STRATA_U8)((word >> 8u) & 0xFFu);
+            dst[2] = (STRATA_U8)((word >> 16u) & 0xFFu);
+            dst[3] = (STRATA_U8)((word >> 24u) & 0xFFu);
+            dst[4] = (STRATA_U8)((word >> 32u) & 0xFFu);
+            dst[5] = (STRATA_U8)((word >> 40u) & 0xFFu);
+            dst[6] = (STRATA_U8)((word >> 48u) & 0xFFu);
+            dst[7] = (STRATA_U8)((word >> 56u) & 0xFFu);
+            copied += 8ULL;
+            continue;
+        }
+
         STRATA_U64 avail = 8ULL - (STRATA_U64)lane;
         STRATA_U64 step = (toCopy - copied < avail) ? (toCopy - copied) : avail;
-
         for (STRATA_U64 i = 0; i < step; i++) {
             OutBuffer[copied + i] = (STRATA_U8)((word >> ((lane + (STRATA_U32)i) * 8u)) & 0xFFu);
         }
@@ -382,9 +389,9 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtAckCommit(STRATA_BITMAP_STATE *State
     StrataAtomicStoreI32Release(&State->EpochControl,
                                 StrataEpochCtrlPack(STRATA_MODE_NORMAL, activeIdx, STRATA_FALSE));
 
-    /* Only clear OVERFLOW/RESYNC_REQUIRED if no invalidation occurred after FreezeEpoch. */
+    /* Only clear OVERFLOW/RESYNC_REQUIRED if no invalidation occurred after BeginArm. */
     STRATA_U64 cur = StrataAtomicLoadU64Acquire(&State->FlagState);
-    while ((cur >> STRATA_FLAG_SEQ_SHIFT) == State->FrozenInvalidationSeq) {
+    while ((cur >> STRATA_FLAG_SEQ_SHIFT) == State->ArmInvalidationSeq) {
         STRATA_U64 desired = cur & ~(STRATA_U64)STRATA_CBT_PERSISTENT_FLAG_MASK;
         if (desired == cur ||
             StrataAtomicCompareExchangeU64AcqRel(&State->FlagState, &cur, desired)) {

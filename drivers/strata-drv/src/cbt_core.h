@@ -15,7 +15,7 @@
  *   a consistent pair in a single Acquire load.
  * - FlagState packs persistent STRATA_VOL_FLAG_* bits (bits 0..7) and a 56-bit monotonic
  *   invalidation sequence (bits 8..63) into one 64-bit atomic word so AckCommit cannot
- *   clear an OVERFLOW or RESYNC_REQUIRED bit raised after FreezeEpoch.
+ *   clear an OVERFLOW or RESYNC_REQUIRED bit raised after BeginArm.
  * - Caller MUST run a write-path rundown drain:
  *   1. After StrataCbtBeginArm() (then call StrataCbtResetFlushObserved()) before returning
  *      to userspace, so pre-arm writers finish before VSS DoSnapshotSet starts.
@@ -222,7 +222,7 @@ typedef struct _STRATA_BITMAP_STATE {
     STRATA_U64 CurrentEpochId;
     STRATA_U64 FrozenEpochId;
     STRATA_U64 ArmToken;
-    STRATA_U64 FrozenInvalidationSeq;
+    STRATA_U64 ArmInvalidationSeq;
 } STRATA_BITMAP_STATE;
 
 _Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_BOOL
@@ -235,11 +235,11 @@ _IRQL_requires_max_(DISPATCH_LEVEL) void StrataCbtInitState(
     _Out_writes_all_(2 * WordCount) STRATA_ATOMIC_U64 *BackingBuffer, _In_ STRATA_U32 InitialFlags);
 
 _IRQL_requires_max_(DISPATCH_LEVEL) void StrataCbtClearEpoch(_Out_writes_all_(WordCount)
-                                                                 STRATA_ATOMIC_U64 *Words,
+                                                             STRATA_ATOMIC_U64 *Words,
                                                              _In_ STRATA_U64 WordCount);
 
 _IRQL_requires_max_(DISPATCH_LEVEL) void StrataCbtMergeEpochInto(_Inout_updates_(WordCount)
-                                                                     STRATA_ATOMIC_U64 *DstWords,
+                                                                 STRATA_ATOMIC_U64 *DstWords,
                                                                  _In_reads_(WordCount)
                                                                  const STRATA_ATOMIC_U64 *SrcWords,
                                                                  _In_ STRATA_U64 WordCount);
@@ -250,14 +250,10 @@ StrataCbtGetMode(_In_ const STRATA_BITMAP_STATE *State);
 _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_U32
 StrataCbtQueryFlags(_In_ const STRATA_BITMAP_STATE *State);
 
-/*
- * Lock-free write/TRIM hot path. Returns TRUE if the range exceeded VolumeSizeBytes
- * (atomically raising OVERFLOW | RESYNC_REQUIRED and clamping writes to BlockCount - 1).
- */
+/* Returns TRUE on VolumeSizeBytes overflow (raises OVERFLOW | RESYNC_REQUIRED and clamps). */
 _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_BOOL StrataCbtMarkRange(
     _Inout_ STRATA_BITMAP_STATE *State, _In_ STRATA_U64 ByteOffset, _In_ STRATA_U64 ByteLength);
 
-/* Lock-free volsnap FLUSH_AND_HOLD_WRITES barrier notification. */
 _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_BOOL
 StrataCbtOnVolsnapFlush(_Inout_ STRATA_BITMAP_STATE *State);
 
@@ -265,57 +261,38 @@ _IRQL_requires_max_(PASSIVE_LEVEL) void
 StrataCbtResetFlushObserved(_Inout_ STRATA_BITMAP_STATE *State);
 
 /*
- * Caller holds StateLock. Returns FALSE if State is already in DUAL_MARK (caller must
- * call StrataCbtAbortMerge + rundown drain first so clearing standby cannot race writers).
+ * Returns FALSE if State is already in DUAL_MARK; caller must call StrataCbtAbortMerge() and
+ * drain write-path rundown first so clearing standby cannot race active writers.
  */
 _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL
 StrataCbtBeginArm(_Inout_ STRATA_BITMAP_STATE *State, _Out_ STRATA_U64 *OutArmToken,
                   _Out_ STRATA_U64 *OutActiveEpochId, _Out_ STRATA_U32 *OutFlags);
 
-/*
- * Caller holds StateLock. Flips active epoch and transitions DUAL_MARK -> FROZEN_WAITING_ACK.
- * Caller must drain write-path rundown before exposing the frozen epoch to userspace.
- */
 _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL
 StrataCbtFreezeEpoch(_Inout_ STRATA_BITMAP_STATE *State, _In_ STRATA_U64 ArmToken,
                      _Out_ STRATA_U64 *OutEpochId, _Out_ STRATA_U32 *OutEpochFlags);
 
-/* Caller holds StateLock and has drained writers after FreezeEpoch. */
 _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL StrataCbtReadFrozenChunk(
     _In_ const STRATA_BITMAP_STATE *State, _In_ STRATA_U64 EpochId, _In_ STRATA_U64 ByteOffset,
     _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied) STRATA_U8 *OutBuffer,
     _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied);
 
-/* Caller holds StateLock and has drained writers after FreezeEpoch. */
 _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL
 StrataCbtAckCommit(_Inout_ STRATA_BITMAP_STATE *State, _In_ STRATA_U64 EpochId);
 
-/*
- * Caller holds StateLock. Merges frozen bits back into live when FROZEN_WAITING_ACK.
- * When exiting DUAL_MARK, sets *OutNeedsDrain = TRUE so caller drains writers before
- * clearing standby or re-arming.
- */
 _IRQL_requires_max_(PASSIVE_LEVEL) void StrataCbtAbortMerge(_Inout_ STRATA_BITMAP_STATE *State,
                                                             _Out_opt_ STRATA_BOOL *OutNeedsDrain);
 
-/* Caller holds StateLock, Mode == NORMAL, and has drained any prior DUAL_MARK writers. */
 _IRQL_requires_max_(PASSIVE_LEVEL) void StrataCbtClearStandby(_Inout_ STRATA_BITMAP_STATE *State);
 
 _IRQL_requires_max_(DISPATCH_LEVEL) void
 StrataCbtMarkResyncRequired(_Inout_ STRATA_BITMAP_STATE *State);
 
-/*
- * Caller holds StateLock with Mode == NORMAL and write tracking suppressed/drained.
- * Resets both epochs and establishes a fresh baseline epoch with NewFlags.
- */
+/* Requires StateLock, Mode == NORMAL, and write tracking suppressed/drained. */
 _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL
 StrataCbtResetBaseline(_Inout_ STRATA_BITMAP_STATE *State, _In_ STRATA_U32 NewFlags);
 
-/*
- * Caller holds StateLock after swapping ActiveState and draining writers off OldState.
- * Copies overlapping dirty bits from OldState into NewState (safe concurrently with new
- * writers marking NewState), advances EpochId/ArmToken past OldState, and sets RESYNC_REQUIRED.
- */
+/* Safe while new writers mark NewState; caller must drain OldState first. */
 _IRQL_requires_max_(PASSIVE_LEVEL) void
 StrataCbtCopyForResize(_Inout_ STRATA_BITMAP_STATE *NewState,
                        _In_ const STRATA_BITMAP_STATE *OldState);

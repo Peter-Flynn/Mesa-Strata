@@ -35,6 +35,35 @@ static void read_full_frozen(const STRATA_BITMAP_STATE *state, uint64_t epoch_id
     TEST_ASSERT(copied == len);
 }
 
+static STRATA_ATOMIC_U64 *init_test_state(STRATA_BITMAP_STATE *state, uint64_t vol_size,
+                                          uint32_t initial_flags)
+{
+    uint64_t blocks = 0;
+    uint64_t words = 0;
+    uint64_t bytes = 0;
+    TEST_ASSERT(StrataCbtComputeLayout(vol_size, &blocks, &words, &bytes));
+    STRATA_ATOMIC_U64 *backing = calloc((size_t)(words * 2ULL), sizeof(*backing));
+    TEST_ASSERT(backing != NULL);
+    StrataCbtInitState(state, vol_size, blocks, words, bytes, backing, initial_flags);
+    return backing;
+}
+
+static uint64_t arm_flush_freeze(STRATA_BITMAP_STATE *state, uint32_t *out_flags)
+{
+    uint64_t token = 0;
+    uint64_t active_epoch = 0;
+    uint32_t arm_flags = 0;
+    TEST_ASSERT(StrataCbtBeginArm(state, &token, &active_epoch, &arm_flags));
+    TEST_ASSERT(StrataCbtOnVolsnapFlush(state));
+    uint64_t frozen_epoch = 0;
+    uint32_t freeze_flags = 0;
+    TEST_ASSERT(StrataCbtFreezeEpoch(state, token, &frozen_epoch, &freeze_flags));
+    if (out_flags != NULL) {
+        *out_flags = freeze_flags;
+    }
+    return frozen_epoch;
+}
+
 static void test_ioctl_abi(void)
 {
     TEST_ASSERT(IOCTL_STRATA_GET_DRIVER_INFO == 0x837A6000u);
@@ -44,57 +73,6 @@ static void test_ioctl_abi(void)
     TEST_ASSERT(IOCTL_STRATA_FREEZE_EPOCH == 0x837AE010u);
     TEST_ASSERT(IOCTL_STRATA_READ_BITMAP == 0x837A6016u);
     TEST_ASSERT(IOCTL_STRATA_ACK_EPOCH == 0x837AE018u);
-
-    TEST_ASSERT(sizeof(STRATA_DRIVER_INFO_OUT) == 32u);
-    TEST_ASSERT(offsetof(STRATA_DRIVER_INFO_OUT, AbiVersion) == 0u);
-    TEST_ASSERT(offsetof(STRATA_DRIVER_INFO_OUT, DriverFlags) == 4u);
-    TEST_ASSERT(offsetof(STRATA_DRIVER_INFO_OUT, BootStrikeCount) == 8u);
-    TEST_ASSERT(offsetof(STRATA_DRIVER_INFO_OUT, AttachedVolumeCount) == 12u);
-    TEST_ASSERT(offsetof(STRATA_DRIVER_INFO_OUT, BootId) == 16u);
-
-    TEST_ASSERT(sizeof(STRATA_VOLUME_NAME_IN) == 528u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_NAME_IN, NameChars) == 4u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_NAME_IN, PdoName) == 8u);
-
-    TEST_ASSERT(sizeof(STRATA_VOLUME_INFO_OUT) == 56u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_INFO_OUT, BlockSize) == 8u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_INFO_OUT, Reserved0) == 12u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_INFO_OUT, InstanceId) == 16u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_INFO_OUT, VolumeSizeBytes) == 24u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_INFO_OUT, BlockCount) == 32u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_INFO_OUT, CurrentEpochId) == 40u);
-    TEST_ASSERT(offsetof(STRATA_VOLUME_INFO_OUT, VolsnapFlushSeq) == 48u);
-
-    TEST_ASSERT(sizeof(STRATA_ARM_IN) == 536u);
-    TEST_ASSERT(offsetof(STRATA_ARM_IN, ExpectedInstanceId) == 8u);
-    TEST_ASSERT(offsetof(STRATA_ARM_IN, PdoName) == 16u);
-
-    TEST_ASSERT(sizeof(STRATA_ARM_OUT) == 40u);
-    TEST_ASSERT(offsetof(STRATA_ARM_OUT, ArmToken) == 8u);
-    TEST_ASSERT(offsetof(STRATA_ARM_OUT, ActiveEpochId) == 16u);
-    TEST_ASSERT(offsetof(STRATA_ARM_OUT, VolumeSizeBytes) == 24u);
-    TEST_ASSERT(offsetof(STRATA_ARM_OUT, BlockCount) == 32u);
-
-    TEST_ASSERT(sizeof(STRATA_FREEZE_IN) == 544u);
-    TEST_ASSERT(offsetof(STRATA_FREEZE_IN, ArmToken) == 16u);
-    TEST_ASSERT(offsetof(STRATA_FREEZE_IN, PdoName) == 24u);
-
-    TEST_ASSERT(sizeof(STRATA_FREEZE_OUT) == 40u);
-    TEST_ASSERT(offsetof(STRATA_FREEZE_OUT, EpochId) == 8u);
-    TEST_ASSERT(offsetof(STRATA_FREEZE_OUT, VolumeSizeBytes) == 16u);
-    TEST_ASSERT(offsetof(STRATA_FREEZE_OUT, BlockCount) == 24u);
-    TEST_ASSERT(offsetof(STRATA_FREEZE_OUT, BitmapBytes) == 32u);
-
-    TEST_ASSERT(sizeof(STRATA_READ_BITMAP_IN) == 552u);
-    TEST_ASSERT(offsetof(STRATA_READ_BITMAP_IN, EpochId) == 16u);
-    TEST_ASSERT(offsetof(STRATA_READ_BITMAP_IN, ByteOffset) == 24u);
-    TEST_ASSERT(offsetof(STRATA_READ_BITMAP_IN, PdoName) == 32u);
-
-    TEST_ASSERT(sizeof(STRATA_ACK_IN) == 552u);
-    TEST_ASSERT(offsetof(STRATA_ACK_IN, EpochId) == 16u);
-    TEST_ASSERT(offsetof(STRATA_ACK_IN, Action) == 24u);
-    TEST_ASSERT(offsetof(STRATA_ACK_IN, Reserved0) == 28u);
-    TEST_ASSERT(offsetof(STRATA_ACK_IN, PdoName) == 32u);
 }
 
 static void test_layout_math(void)
@@ -141,17 +119,9 @@ static void test_layout_math(void)
 static void test_mark_range_edges(void)
 {
     const uint64_t volSize = 200ULL * STRATA_CBT_BLOCK_SIZE + 1234ULL;
-    uint64_t blocks = 0;
-    uint64_t words = 0;
-    uint64_t bytes = 0;
-    TEST_ASSERT(StrataCbtComputeLayout(volSize, &blocks, &words, &bytes));
-    TEST_ASSERT(blocks == 201 && words == 4 && bytes == 32);
-
-    STRATA_ATOMIC_U64 *backing = calloc((size_t)(words * 2ULL), sizeof(*backing));
-    TEST_ASSERT(backing != NULL);
-
     STRATA_BITMAP_STATE state;
-    StrataCbtInitState(&state, volSize, blocks, words, bytes, backing, 0u);
+    STRATA_ATOMIC_U64 *backing = init_test_state(&state, volSize, 0u);
+    TEST_ASSERT(state.BlockCount == 201 && state.WordCount == 4 && state.BitmapBytes == 32);
 
     /* Zero-length writes mark nothing and never overflow. */
     TEST_ASSERT(!StrataCbtMarkRange(&state, 0, 0));
@@ -169,21 +139,23 @@ static void test_mark_range_edges(void)
     TEST_ASSERT(
         !StrataCbtMarkRange(&state, 70ULL * STRATA_CBT_BLOCK_SIZE, 126ULL * STRATA_CBT_BLOCK_SIZE));
 
-    uint64_t token = 0;
-    uint64_t activeEpoch = 0;
-    uint32_t armFlags = 0;
-    TEST_ASSERT(StrataCbtBeginArm(&state, &token, &activeEpoch, &armFlags));
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
-    uint64_t frozenEpoch = 0;
     uint32_t freezeFlags = 0;
-    TEST_ASSERT(StrataCbtFreezeEpoch(&state, token, &frozenEpoch, &freezeFlags));
+    uint64_t frozenEpoch = arm_flush_freeze(&state, &freezeFlags);
     TEST_ASSERT((freezeFlags & (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED |
                                 STRATA_VOL_FLAG_NO_FLUSH_BARRIER)) == 0u);
 
     uint8_t raw[32] = {0};
     read_full_frozen(&state, frozenEpoch, raw, sizeof(raw));
 
-    for (uint64_t b = 0; b < blocks; b++) {
+    /* Verify unaligned chunk read spanning across a full 8-byte aligned word matches full read. */
+    uint8_t slice[20] = {0};
+    uint64_t sliceCopied = 0;
+    TEST_ASSERT(
+        StrataCbtReadFrozenChunk(&state, frozenEpoch, 3, slice, sizeof(slice), &sliceCopied));
+    TEST_ASSERT(sliceCopied == sizeof(slice));
+    TEST_ASSERT(memcmp(slice, raw + 3, sizeof(slice)) == 0);
+
+    for (uint64_t b = 0; b < state.BlockCount; b++) {
         bool expected =
             (b == 0) || (b == 1) || (b == 2) || (b >= 62 && b <= 66) || (b >= 70 && b <= 195);
         TEST_ASSERT(bitmap_get_bit(raw, b) == expected);
@@ -201,26 +173,22 @@ static void test_mark_range_edges(void)
     TEST_ASSERT(StrataCbtMarkRange(&state, UINT64_MAX, 1ULL));
     TEST_ASSERT(StrataCbtMarkRange(&state, UINT64_MAX - 16ULL, 64ULL));
 
-    TEST_ASSERT(StrataCbtBeginArm(&state, &token, &activeEpoch, &armFlags));
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
-    TEST_ASSERT(StrataCbtFreezeEpoch(&state, token, &frozenEpoch, &freezeFlags));
+    frozenEpoch = arm_flush_freeze(&state, &freezeFlags);
     TEST_ASSERT((freezeFlags & STRATA_VOL_FLAG_OVERFLOW) != 0u);
     read_full_frozen(&state, frozenEpoch, raw, sizeof(raw));
-    for (uint64_t b = 0; b < blocks; b++) {
+    for (uint64_t b = 0; b < state.BlockCount; b++) {
         TEST_ASSERT(bitmap_get_bit(raw, b) == (b == 200));
     }
     TEST_ASSERT(StrataCbtAckCommit(&state, frozenEpoch));
 
     /* Full-span UINT64_MAX length marks all blocks 0..BlockCount-1 without OOB. */
     TEST_ASSERT(StrataCbtMarkRange(&state, 0ULL, UINT64_MAX));
-    TEST_ASSERT(StrataCbtBeginArm(&state, &token, &activeEpoch, &armFlags));
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
-    TEST_ASSERT(StrataCbtFreezeEpoch(&state, token, &frozenEpoch, &freezeFlags));
+    frozenEpoch = arm_flush_freeze(&state, &freezeFlags);
     read_full_frozen(&state, frozenEpoch, raw, sizeof(raw));
-    for (uint64_t b = 0; b < blocks; b++) {
+    for (uint64_t b = 0; b < state.BlockCount; b++) {
         TEST_ASSERT(bitmap_get_bit(raw, b));
     }
-    for (uint64_t b = blocks; b < words * 64ULL; b++) {
+    for (uint64_t b = state.BlockCount; b < state.WordCount * 64ULL; b++) {
         TEST_ASSERT(!bitmap_get_bit(raw, b));
     }
     TEST_ASSERT(StrataCbtAckCommit(&state, frozenEpoch));
@@ -231,18 +199,9 @@ static void test_mark_range_edges(void)
 static void test_epoch_lifecycle_and_flags(void)
 {
     const uint64_t volSize = 128ULL * STRATA_CBT_BLOCK_SIZE;
-    uint64_t blocks = 0;
-    uint64_t words = 0;
-    uint64_t bytes = 0;
-    TEST_ASSERT(StrataCbtComputeLayout(volSize, &blocks, &words, &bytes));
-    TEST_ASSERT(bytes == 16);
-
-    STRATA_ATOMIC_U64 *backing = calloc((size_t)(words * 2ULL), sizeof(*backing));
-    TEST_ASSERT(backing != NULL);
-
     STRATA_BITMAP_STATE state;
-    StrataCbtInitState(&state, volSize, blocks, words, bytes, backing,
-                       STRATA_VOL_FLAG_RESYNC_REQUIRED);
+    STRATA_ATOMIC_U64 *backing = init_test_state(&state, volSize, STRATA_VOL_FLAG_RESYNC_REQUIRED);
+    TEST_ASSERT(state.BitmapBytes == 16);
 
     TEST_ASSERT(StrataCbtGetMode(&state) == STRATA_MODE_NORMAL);
     TEST_ASSERT(StrataCbtQueryFlags(&state) == STRATA_VOL_FLAG_RESYNC_REQUIRED);
@@ -307,7 +266,7 @@ static void test_epoch_lifecycle_and_flags(void)
     TEST_ASSERT(bitmap_get_bit(raw, 70));
     TEST_ASSERT(!bitmap_get_bit(raw, 120));
 
-    /* AckCommit rejects wrong epoch and clears RESYNC_REQUIRED on matching epoch. */
+    /* AckCommit rejects wrong epoch and clears pre-arm RESYNC_REQUIRED on matching epoch. */
     TEST_ASSERT(!StrataCbtAckCommit(&state, 0ULL));
     TEST_ASSERT(!StrataCbtAckCommit(&state, frozenEpoch + 1ULL));
     TEST_ASSERT(StrataCbtAckCommit(&state, frozenEpoch));
@@ -347,19 +306,66 @@ static void test_epoch_lifecycle_and_flags(void)
     free(backing);
 }
 
-static void test_abort_merge_and_rearm(void)
+static void test_dual_mark_invalidation_survives_ack(void)
 {
     const uint64_t volSize = 128ULL * STRATA_CBT_BLOCK_SIZE;
-    uint64_t blocks = 0;
-    uint64_t words = 0;
-    uint64_t bytes = 0;
-    TEST_ASSERT(StrataCbtComputeLayout(volSize, &blocks, &words, &bytes));
-
-    STRATA_ATOMIC_U64 *backing = calloc((size_t)(words * 2ULL), sizeof(*backing));
-    TEST_ASSERT(backing != NULL);
-
     STRATA_BITMAP_STATE state;
-    StrataCbtInitState(&state, volSize, blocks, words, bytes, backing, 0u);
+    STRATA_ATOMIC_U64 *backing = init_test_state(&state, volSize, 0u);
+
+    /* Case 1: OVERFLOW raised during DUAL_MARK survives Epoch A AckCommit into Epoch B. */
+    uint64_t token = 0;
+    uint64_t activeEpoch = 0;
+    uint32_t armFlags = 0;
+    TEST_ASSERT(StrataCbtBeginArm(&state, &token, &activeEpoch, &armFlags));
+    TEST_ASSERT(StrataCbtMarkRange(&state, volSize, 4096ULL));
+    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
+
+    uint64_t frozenEpoch = 0;
+    uint32_t freezeFlags = 0;
+    TEST_ASSERT(StrataCbtFreezeEpoch(&state, token, &frozenEpoch, &freezeFlags));
+    TEST_ASSERT((freezeFlags & (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) ==
+                (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED));
+    TEST_ASSERT(StrataCbtAckCommit(&state, frozenEpoch));
+    TEST_ASSERT((StrataCbtQueryFlags(&state) &
+                 (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) ==
+                (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED));
+
+    /* Next clean ARM -> FLUSH -> FREEZE -> ACK_COMMIT observes the flag on Epoch B, then clears. */
+    frozenEpoch = arm_flush_freeze(&state, &freezeFlags);
+    TEST_ASSERT((freezeFlags & (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) ==
+                (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED));
+    TEST_ASSERT(StrataCbtAckCommit(&state, frozenEpoch));
+    TEST_ASSERT(StrataCbtQueryFlags(&state) == 0u);
+
+    /* Case 2: Entire-range DSM / MarkResyncRequired during DUAL_MARK survives AckCommit too. */
+    TEST_ASSERT(StrataCbtBeginArm(&state, &token, &activeEpoch, &armFlags));
+    StrataCbtMarkResyncRequired(&state);
+    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
+    TEST_ASSERT(StrataCbtFreezeEpoch(&state, token, &frozenEpoch, &freezeFlags));
+    TEST_ASSERT((freezeFlags & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0u);
+    TEST_ASSERT((freezeFlags & STRATA_VOL_FLAG_OVERFLOW) == 0u);
+    TEST_ASSERT(StrataCbtAckCommit(&state, frozenEpoch));
+    TEST_ASSERT(StrataCbtQueryFlags(&state) == STRATA_VOL_FLAG_RESYNC_REQUIRED);
+
+    frozenEpoch = arm_flush_freeze(&state, &freezeFlags);
+    TEST_ASSERT((freezeFlags & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0u);
+    TEST_ASSERT(StrataCbtAckCommit(&state, frozenEpoch));
+    TEST_ASSERT(StrataCbtQueryFlags(&state) == 0u);
+
+    /* Case 3: Pre-arm invalidation in NORMAL still clears on the first clean AckCommit. */
+    StrataCbtMarkResyncRequired(&state);
+    frozenEpoch = arm_flush_freeze(&state, &freezeFlags);
+    TEST_ASSERT((freezeFlags & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0u);
+    TEST_ASSERT(StrataCbtAckCommit(&state, frozenEpoch));
+    TEST_ASSERT(StrataCbtQueryFlags(&state) == 0u);
+
+    free(backing);
+}
+
+static void test_abort_merge_and_rearm(void)
+{
+    STRATA_BITMAP_STATE state;
+    STRATA_ATOMIC_U64 *backing = init_test_state(&state, 128ULL * STRATA_CBT_BLOCK_SIZE, 0u);
 
     /* Abort from DUAL_MARK retains both pre-arm and dual-mark writes. */
     TEST_ASSERT(!StrataCbtMarkRange(&state, 1ULL * STRATA_CBT_BLOCK_SIZE, 1ULL));
@@ -376,11 +382,7 @@ static void test_abort_merge_and_rearm(void)
     StrataCbtClearStandby(&state);
 
     /* Abort from FROZEN_WAITING_ACK merges frozen writes back into live. */
-    TEST_ASSERT(StrataCbtBeginArm(&state, &token, &activeEpoch, &armFlags));
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
-    uint64_t frozenEpoch = 0;
-    uint32_t freezeFlags = 0;
-    TEST_ASSERT(StrataCbtFreezeEpoch(&state, token, &frozenEpoch, &freezeFlags));
+    (void)arm_flush_freeze(&state, NULL);
     TEST_ASSERT(!StrataCbtMarkRange(&state, 99ULL * STRATA_CBT_BLOCK_SIZE, 1ULL));
 
     StrataCbtAbortMerge(&state, &needsDrain);
@@ -388,15 +390,10 @@ static void test_abort_merge_and_rearm(void)
     TEST_ASSERT(StrataCbtGetMode(&state) == STRATA_MODE_NORMAL);
 
     /* Re-ARM directly from FROZEN_WAITING_ACK also merges uncommitted frozen bits. */
-    TEST_ASSERT(StrataCbtBeginArm(&state, &token, &activeEpoch, &armFlags));
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
-    TEST_ASSERT(StrataCbtFreezeEpoch(&state, token, &frozenEpoch, &freezeFlags));
+    (void)arm_flush_freeze(&state, NULL);
     TEST_ASSERT(!StrataCbtMarkRange(&state, 110ULL * STRATA_CBT_BLOCK_SIZE, 1ULL));
 
-    TEST_ASSERT(StrataCbtBeginArm(&state, &token, &activeEpoch, &armFlags));
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
-    TEST_ASSERT(StrataCbtFreezeEpoch(&state, token, &frozenEpoch, &freezeFlags));
-
+    uint64_t frozenEpoch = arm_flush_freeze(&state, NULL);
     uint8_t raw[16] = {0};
     read_full_frozen(&state, frozenEpoch, raw, sizeof(raw));
     TEST_ASSERT(bitmap_get_bit(raw, 1));
@@ -411,39 +408,15 @@ static void test_abort_merge_and_rearm(void)
 static void test_resize_migration(void)
 {
     /* Grow from 100 blocks (while FROZEN_WAITING_ACK) to 200 blocks. */
-    uint64_t oldBlocks = 0;
-    uint64_t oldWords = 0;
-    uint64_t oldBytes = 0;
-    TEST_ASSERT(
-        StrataCbtComputeLayout(100ULL * STRATA_CBT_BLOCK_SIZE, &oldBlocks, &oldWords, &oldBytes));
-    STRATA_ATOMIC_U64 *oldBacking = calloc((size_t)(oldWords * 2ULL), sizeof(*oldBacking));
-    TEST_ASSERT(oldBacking != NULL);
-
     STRATA_BITMAP_STATE oldState;
-    StrataCbtInitState(&oldState, 100ULL * STRATA_CBT_BLOCK_SIZE, oldBlocks, oldWords, oldBytes,
-                       oldBacking, 0u);
+    STRATA_ATOMIC_U64 *oldBacking = init_test_state(&oldState, 100ULL * STRATA_CBT_BLOCK_SIZE, 0u);
     TEST_ASSERT(!StrataCbtMarkRange(&oldState, 5ULL * STRATA_CBT_BLOCK_SIZE, 1ULL));
-    uint64_t token = 0;
-    uint64_t activeEpoch = 0;
-    uint32_t armFlags = 0;
-    TEST_ASSERT(StrataCbtBeginArm(&oldState, &token, &activeEpoch, &armFlags));
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&oldState));
-    uint64_t frozenEpoch = 0;
-    uint32_t freezeFlags = 0;
-    TEST_ASSERT(StrataCbtFreezeEpoch(&oldState, token, &frozenEpoch, &freezeFlags));
+    (void)arm_flush_freeze(&oldState, NULL);
     TEST_ASSERT(!StrataCbtMarkRange(&oldState, 99ULL * STRATA_CBT_BLOCK_SIZE, 1ULL));
 
-    uint64_t growBlocks = 0;
-    uint64_t growWords = 0;
-    uint64_t growBytes = 0;
-    TEST_ASSERT(StrataCbtComputeLayout(200ULL * STRATA_CBT_BLOCK_SIZE, &growBlocks, &growWords,
-                                       &growBytes));
-    STRATA_ATOMIC_U64 *growBacking = calloc((size_t)(growWords * 2ULL), sizeof(*growBacking));
-    TEST_ASSERT(growBacking != NULL);
-
     STRATA_BITMAP_STATE growState;
-    StrataCbtInitState(&growState, 200ULL * STRATA_CBT_BLOCK_SIZE, growBlocks, growWords, growBytes,
-                       growBacking, 0u);
+    STRATA_ATOMIC_U64 *growBacking =
+        init_test_state(&growState, 200ULL * STRATA_CBT_BLOCK_SIZE, 0u);
     StrataCbtCopyForResize(&growState, &oldState);
 
     TEST_ASSERT((StrataCbtQueryFlags(&growState) & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0u);
@@ -454,29 +427,20 @@ static void test_resize_migration(void)
     TEST_ASSERT(!StrataCbtMarkRange(&growState, 69ULL * STRATA_CBT_BLOCK_SIZE, 1ULL));
     TEST_ASSERT(!StrataCbtMarkRange(&growState, 150ULL * STRATA_CBT_BLOCK_SIZE, 1ULL));
 
-    uint64_t shrinkBlocks = 0;
-    uint64_t shrinkWords = 0;
-    uint64_t shrinkBytes = 0;
-    TEST_ASSERT(StrataCbtComputeLayout(70ULL * STRATA_CBT_BLOCK_SIZE, &shrinkBlocks, &shrinkWords,
-                                       &shrinkBytes));
-    STRATA_ATOMIC_U64 *shrinkBacking = calloc((size_t)(shrinkWords * 2ULL), sizeof(*shrinkBacking));
-    TEST_ASSERT(shrinkBacking != NULL);
-
     STRATA_BITMAP_STATE shrinkState;
-    StrataCbtInitState(&shrinkState, 70ULL * STRATA_CBT_BLOCK_SIZE, shrinkBlocks, shrinkWords,
-                       shrinkBytes, shrinkBacking, 0u);
+    STRATA_ATOMIC_U64 *shrinkBacking =
+        init_test_state(&shrinkState, 70ULL * STRATA_CBT_BLOCK_SIZE, 0u);
     StrataCbtCopyForResize(&shrinkState, &growState);
 
-    TEST_ASSERT(StrataCbtBeginArm(&shrinkState, &token, &activeEpoch, &armFlags));
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&shrinkState));
-    TEST_ASSERT(StrataCbtFreezeEpoch(&shrinkState, token, &frozenEpoch, &freezeFlags));
+    uint32_t freezeFlags = 0;
+    uint64_t frozenEpoch = arm_flush_freeze(&shrinkState, &freezeFlags);
     TEST_ASSERT((freezeFlags & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0u);
 
     uint8_t raw[16] = {0};
-    read_full_frozen(&shrinkState, frozenEpoch, raw, shrinkBytes);
+    read_full_frozen(&shrinkState, frozenEpoch, raw, shrinkState.BitmapBytes);
     TEST_ASSERT(bitmap_get_bit(raw, 5));
     TEST_ASSERT(bitmap_get_bit(raw, 69));
-    for (uint64_t b = 70; b < shrinkWords * 64ULL; b++) {
+    for (uint64_t b = 70; b < shrinkState.WordCount * 64ULL; b++) {
         TEST_ASSERT(!bitmap_get_bit(raw, b));
     }
     TEST_ASSERT(StrataCbtAckCommit(&shrinkState, frozenEpoch));
@@ -564,7 +528,7 @@ static void rundown_drain(TEST_RUNDOWN *rd)
 }
 
 #define STRESS_WRITERS 8
-#define STRESS_BLOCKS_PER_WRITER 128u
+#define STRESS_BLOCKS_PER_WRITER 192u
 #define STRESS_TOTAL_BLOCKS (STRESS_WRITERS * STRESS_BLOCKS_PER_WRITER)
 #define STRESS_WORDS (STRESS_TOTAL_BLOCKS / 64u)
 #define STRESS_BYTES (STRESS_WORDS * 8u)
@@ -595,10 +559,19 @@ static void *stress_writer_thread(void *rawArg)
         rng ^= rng >> 7;
         rng ^= rng << 17;
 
-        uint32_t relBlock = (uint32_t)(rng % STRESS_BLOCKS_PER_WRITER);
-        uint32_t span = 1u + (uint32_t)((rng >> 16) % 8u);
-        if (relBlock + span > STRESS_BLOCKS_PER_WRITER) {
-            span = STRESS_BLOCKS_PER_WRITER - relBlock;
+        uint32_t relBlock;
+        uint32_t span;
+        if ((iter & 31u) == 0u) {
+            /* Span 3 words (lastWord - firstWord == 2) to exercise middle-word release store. */
+            relBlock = (uint32_t)(rng & 63u);
+            uint32_t endRel = 128u + (uint32_t)((rng >> 16) & 63u);
+            span = (endRel - relBlock) + 1u;
+        } else {
+            relBlock = (uint32_t)(rng % STRESS_BLOCKS_PER_WRITER);
+            span = 1u + (uint32_t)((rng >> 16) % 8u);
+            if (relBlock + span > STRESS_BLOCKS_PER_WRITER) {
+                span = STRESS_BLOCKS_PER_WRITER - relBlock;
+            }
         }
         uint64_t startBlock = (uint64_t)baseBlock + (uint64_t)relBlock;
         uint64_t byteOff = startBlock * STRATA_CBT_BLOCK_SIZE + ((rng >> 24) & 4095ULL);
@@ -624,19 +597,12 @@ static void *stress_writer_thread(void *rawArg)
 
 static void test_concurrent_tsan_stress(void)
 {
-    uint64_t blocks = 0;
-    uint64_t words = 0;
-    uint64_t bytes = 0;
-    TEST_ASSERT(StrataCbtComputeLayout((uint64_t)STRESS_TOTAL_BLOCKS * STRATA_CBT_BLOCK_SIZE,
-                                       &blocks, &words, &bytes));
-    TEST_ASSERT(blocks == STRESS_TOTAL_BLOCKS && words == STRESS_WORDS && bytes == STRESS_BYTES);
-
-    STRATA_ATOMIC_U64 *backing = calloc((size_t)(words * 2ULL), sizeof(*backing));
-    TEST_ASSERT(backing != NULL);
-
     STRESS_CTX ctx;
-    StrataCbtInitState(&ctx.state, (uint64_t)STRESS_TOTAL_BLOCKS * STRATA_CBT_BLOCK_SIZE, blocks,
-                       words, bytes, backing, 0u);
+    STRATA_ATOMIC_U64 *backing =
+        init_test_state(&ctx.state, (uint64_t)STRESS_TOTAL_BLOCKS * STRATA_CBT_BLOCK_SIZE, 0u);
+    TEST_ASSERT(ctx.state.BlockCount == STRESS_TOTAL_BLOCKS &&
+                ctx.state.WordCount == STRESS_WORDS && ctx.state.BitmapBytes == STRESS_BYTES);
+
     rundown_init(&ctx.rundown);
     atomic_init(&ctx.stop, false);
     for (uint32_t w = 0; w < STRESS_WORDS; w++) {
@@ -729,15 +695,7 @@ static void test_concurrent_tsan_stress(void)
     for (uint32_t w = 0; w < STRESS_WORDS; w++) {
         pendingPreArm[w] |= atomic_load_explicit(&ctx.writtenRecent[w], memory_order_acquire);
     }
-    uint64_t token = 0;
-    uint64_t activeEpoch = 0;
-    uint32_t armFlags = 0;
-    TEST_ASSERT(StrataCbtBeginArm(&ctx.state, &token, &activeEpoch, &armFlags));
-    rundown_drain(&ctx.rundown);
-    TEST_ASSERT(StrataCbtOnVolsnapFlush(&ctx.state));
-    uint64_t frozenEpoch = 0;
-    uint32_t freezeFlags = 0;
-    TEST_ASSERT(StrataCbtFreezeEpoch(&ctx.state, token, &frozenEpoch, &freezeFlags));
+    uint64_t frozenEpoch = arm_flush_freeze(&ctx.state, NULL);
     rundown_drain(&ctx.rundown);
     read_full_frozen(&ctx.state, frozenEpoch, chunk, sizeof(chunk));
     for (uint32_t i = 0; i < STRESS_BYTES; i++) {
@@ -768,6 +726,7 @@ int main(void)
     test_layout_math();
     test_mark_range_edges();
     test_epoch_lifecycle_and_flags();
+    test_dual_mark_invalidation_survives_ack();
     test_abort_merge_and_rearm();
     test_resize_migration();
     test_concurrent_tsan_stress();

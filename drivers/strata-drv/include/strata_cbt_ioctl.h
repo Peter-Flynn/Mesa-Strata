@@ -105,18 +105,15 @@ extern "C" {
 #define IOCTL_STRATA_ACK_EPOCH                                                                     \
     CTL_CODE(FILE_DEVICE_STRATA_CBT, 0x806u, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
-/* IOCTL_STRATA_ACK_EPOCH actions. */
 #define STRATA_ACK_COMMIT 1u
 #define STRATA_ACK_ABORT_MERGE 2u
 #define STRATA_ACK_SUPPRESS_START 3u
 #define STRATA_ACK_RESET_BASELINE 4u
 
-/* STRATA_DRIVER_INFO_OUT.DriverFlags bits. */
 #define STRATA_DRV_FLAG_PASSTHROUGH (1u << 0)
 #define STRATA_DRV_FLAG_DISABLED_REG (1u << 1)
 #define STRATA_DRV_FLAG_STRIKE_TRIPPED (1u << 2)
 
-/* Volume and frozen epoch status flag bits. */
 #define STRATA_VOL_FLAG_TRACKING (1u << 0)
 #define STRATA_VOL_FLAG_OVERFLOW (1u << 1)
 #define STRATA_VOL_FLAG_RESYNC_REQUIRED (1u << 2)
