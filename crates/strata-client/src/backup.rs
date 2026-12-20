@@ -120,8 +120,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// Finds the local cursor for the server's newest snapshot, creating it from a local
-    /// snapshot with that GUID if the previous run stopped before doing so.
     fn base(&self, head: &Option<(String, u64)>) -> anyhow::Result<Option<Bookmark>> {
         let Some((hname, hguid)) = head else { return Ok(None) };
         if let Some(b) = self.cursors()?.into_iter().find(|b| b.guid == *hguid) {
@@ -142,7 +140,6 @@ impl Ctx<'_> {
         )
     }
 
-    /// Destroys this source's other cursors and its own snapshots except `keep_guid`'s.
     fn tidy(&self, base: Option<&Bookmark>, keep_guid: Option<u64>) -> anyhow::Result<()> {
         let stale: Vec<String> = self
             .cursors()?
@@ -316,7 +313,6 @@ mod tests {
     use strata_proto::local::LocalSock;
     use strata_zfs::Fake;
 
-    /// A network half that offers `resume` once and records what the ZFS half asks for.
     fn fake_net(resume: ResumePoint) -> (NetClient, std::thread::JoinHandle<Vec<String>>) {
         let (a, b) = LocalSock::pair().unwrap();
         let t = std::thread::spawn(move || {

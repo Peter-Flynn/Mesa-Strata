@@ -2,14 +2,15 @@
 //! `NetClient` transport adapter, and CLI orchestration over `strata_blockio::restore`.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead};
+use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
 use rustix::fs::{FallocateFlags, FileType, Mode, OFlags};
-use strata_blockio::hash::{MAX_EXTENT_BYTES, valid_block_size};
+use rustix::process::{Gid, Uid};
+use strata_blockio::hash::valid_block_size;
 use strata_blockio::pipe::ReadOp;
 pub use strata_blockio::restore::BlockRestoreStats;
 use strata_blockio::restore::{RestoreEvent, RestoreTarget, RestoreTransport, restore_delta, restore_full};
@@ -20,8 +21,8 @@ use crate::block_backup::remove_stat_cache;
 use crate::config::{SourceConfig, SourceTarget};
 use crate::ipc::{BlockRestoreMode, CReq, CResp};
 use crate::net::NetClient;
-use crate::open_helper::block_device_size;
-use crate::restore::list_snapshots;
+use crate::open_helper::{block_device_size, pwrite_all, random_hex};
+use crate::restore::{confirm, list_snapshots, select_snapshot};
 
 // Linux `<linux/fs.h>` `BLKZEROOUT` = `_IO(0x12, 127)` = `0x127f`, takes `[u64; 2]` (`[offset, len]`).
 const BLKZEROOUT_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 127);
@@ -37,16 +38,6 @@ pub struct BlockRestoreOpts {
     pub state_dir: Option<PathBuf>,
 }
 
-fn confirm(prompt: &str, expected: &str) -> anyhow::Result<()> {
-    eprint!("{prompt} Type {expected:?} to confirm: ");
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    if line.trim() != expected {
-        bail!("not confirmed");
-    }
-    Ok(())
-}
-
 fn pread_padded(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
     while !buf.is_empty() {
         match rustix::io::pread(file, &mut *buf, offset) {
@@ -57,21 +48,6 @@ fn pread_padded(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<
             Ok(n) => {
                 offset += n as u64;
                 buf = &mut buf[n..];
-            }
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
-fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        match rustix::io::pwrite(file, buf, offset) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "pwrite returned 0")),
-            Ok(n) => {
-                offset += n as u64;
-                buf = &buf[n..];
             }
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => return Err(e.into()),
@@ -111,13 +87,12 @@ fn punch_or_zero(file: &File, is_device: bool, offset: u64, len: u64) -> io::Res
             Err(e) => return Err(e.into()),
         }
     }
-    let buf_len = usize::try_from(len.min(MAX_EXTENT_BYTES as u64)).unwrap_or(MAX_EXTENT_BYTES);
-    let zeros = vec![0u8; buf_len];
+    static ZEROS: [u8; 65_536] = [0u8; 65_536];
     let mut pos = offset;
     let mut rem = len;
     while rem > 0 {
-        let n = usize::try_from(rem.min(zeros.len() as u64)).unwrap_or(zeros.len());
-        pwrite_all(file, pos, &zeros[..n])?;
+        let n = usize::try_from(rem.min(ZEROS.len() as u64)).unwrap_or(ZEROS.len());
+        pwrite_all(file, pos, &ZEROS[..n])?;
         pos += n as u64;
         rem -= n as u64;
     }
@@ -142,9 +117,7 @@ fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
 fn temp_sibling_path(target: &Path) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
-    let rnd = strata_proto::crypto::random32();
-    let tag = format!("{:02x}{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2], rnd[3]);
-    parent.join(format!(".{name}.strata-restore-{tag}.tmp"))
+    parent.join(format!(".{name}.strata-restore-{}.tmp", random_hex(4)))
 }
 
 struct TempCleanup(Option<PathBuf>);
@@ -181,21 +154,22 @@ impl RestoreTarget for UnixRestoreTarget {
             open_device_rw(&self.target_path, size_bytes)
                 .map_err(|e| strata_blockio::Error::Io(io::Error::other(format!("{e:#}"))))?
         } else if delta {
-            let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.target_path)?;
-            let local_size = rustix::fs::fstat(&f).map_err(io::Error::from)?.st_size.max(0) as u64;
-            if local_size < size_bytes {
-                rustix::fs::ftruncate(&f, size_bytes).map_err(io::Error::from)?;
-            }
-            f
+            OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.target_path)?
         } else if self.atomic_sibling {
             let tmp = temp_sibling_path(&self.target_path);
-            let mode = std::fs::metadata(&self.target_path)
-                .ok()
-                .map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777)
-                .unwrap_or(0o600);
-            let f = OpenOptions::new().read(true).write(true).create_new(true).mode(mode).open(&tmp)?;
+            let existing = rustix::fs::stat(&self.target_path).ok();
+            let mode = existing.as_ref().map_or(0o600, |st| st.st_mode & 0o777);
+            let f = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&tmp)?;
             self.cleanup = TempCleanup(Some(tmp.clone()));
             self.final_rename = Some(tmp);
+            if rustix::process::geteuid().is_root()
+                && let Some(st) = existing
+            {
+                rustix::fs::fchown(&f, Some(Uid::from_raw(st.st_uid)), Some(Gid::from_raw(st.st_gid)))
+                    .map_err(io::Error::from)?;
+            }
+            // Apply fchmod explicitly so umask does not strip bits from the replaced file's mode.
+            rustix::fs::fchmod(&f, Mode::from_raw_mode(mode)).map_err(io::Error::from)?;
             rustix::fs::ftruncate(&f, size_bytes).map_err(io::Error::from)?;
             f
         } else {
@@ -351,12 +325,7 @@ pub fn restore_block(
     }
 
     let snaps = list_snapshots(net, &o.source)?;
-    let want = o.snapshot.as_deref().unwrap_or("latest");
-    let snap = if want == "latest" {
-        snaps.last().context("the server has no snapshots of this source")?
-    } else {
-        snaps.iter().find(|s| s.name == want).with_context(|| format!("no snapshot {want} of {}", o.source))?
-    };
+    let snap = select_snapshot(&snaps, &o.source, o.snapshot.as_deref())?;
 
     let (target_path, is_device) = if o.replace {
         if o.target.is_some() {
@@ -438,12 +407,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("delta.img");
-        let orig = vec![0x42u8; 4096 * 32];
+        let orig = vec![0x42u8; 4096 * 16];
         std::fs::write(&path, &orig).unwrap();
 
         let (client_sock, peer_sock) = LocalSock::pair().unwrap();
         let peer = std::thread::spawn(move || {
-            // 1. Reply Busy once to the probe StartBlockRestore, then succeed.
             let _ = peer_sock.recv().unwrap().unwrap();
             peer_sock.send(&CResp::Busy { retry_after_ms: 50 }.encode().unwrap(), &[]).unwrap();
 
@@ -461,7 +429,7 @@ mod tests {
             drop(wf);
             peer_sock.send(&CResp::Restored.encode().unwrap(), &[]).unwrap();
 
-            // 2. Reply only 1 L1 hash when 2 groups were requested.
+            // Reply only 1 L1 hash when 2 groups were requested.
             let _ = peer_sock.recv().unwrap().unwrap();
             peer_sock.send(&CResp::HashChunk { hashes: vec![[0xAA; 16]] }.encode().unwrap(), &[]).unwrap();
             peer_sock.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();

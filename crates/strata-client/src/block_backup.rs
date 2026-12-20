@@ -351,17 +351,19 @@ pub fn backup_block(
             total_stats.checkpoints += st.checkpoints;
 
             let post_stat = FileStatMeta::from_fd(opened.file.as_fd())?;
-            if post_stat == pre_stat {
-                consistent_meta = Some(post_stat);
-                clean = true;
-                break;
-            }
+            // Check size against opened.size_bytes before pre/post equality in case the file
+            // resized while begin_block was sleeping in BusyBackoff.
             if post_stat.size != opened.size_bytes {
                 log::warn!(
                     "{source}: live file resized mid-read ({} -> {}); committing crash-consistently",
                     opened.size_bytes,
                     post_stat.size
                 );
+                break;
+            }
+            if post_stat == pre_stat {
+                consistent_meta = Some(post_stat);
+                clean = true;
                 break;
             }
             if attempt < MAX_LIVE_FILE_RETRIES {
@@ -380,7 +382,6 @@ pub fn backup_block(
             }
         }
         if !clean {
-            // Do not cache stat metadata for a file that was still mutating during the final pass.
             consistent_meta = None;
         }
     } else {
@@ -399,7 +400,10 @@ pub fn backup_block(
     };
     let committed_gen = parse_server_snapshot_name(&snapshot).unwrap_or(next_gen);
 
-    if is_file && let Some(meta) = consistent_meta {
+    if is_file
+        && !opened.force_resync
+        && let Some(meta) = consistent_meta
+    {
         if let Err(e) = save_stat_cache(&opts.state_dir, source, &StatCache { server_gen: committed_gen, meta }) {
             log::warn!("{source}: saving stat cache: {e:#}");
         }

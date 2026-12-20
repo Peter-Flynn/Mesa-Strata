@@ -239,6 +239,11 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        PrivateNetwork = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
+        RestrictNamespaces = true;
       };
       script = lib.concatMapStringsSep "\n" (
         s: "zfs allow -u strata ${delegation} ${lib.escapeShellArg s.dataset}"
@@ -312,9 +317,15 @@ in
 
     systemd.services."strata-backup@" = {
       description = "Strata backup of %i";
-      requires = lib.optionals hasDatasetSources [ "strata-client-init.service" ];
+      requires = [
+        "strata-client-net.socket"
+      ]
+      ++ lib.optionals hasDatasetSources [ "strata-client-init.service" ];
       after =
-        [ "network-online.target" ]
+        [
+          "network-online.target"
+          "strata-client-net.socket"
+        ]
         ++ lib.optionals hasDatasetSources [ "strata-client-init.service" ]
         ++ lib.optionals hasBlockSources [ "strata-open.socket" ];
       wants = [ "network-online.target" ] ++ lib.optionals hasBlockSources [ "strata-open.socket" ];

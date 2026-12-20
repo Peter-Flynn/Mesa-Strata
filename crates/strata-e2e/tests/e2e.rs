@@ -162,6 +162,9 @@ fn client_role() -> anyhow::Result<()> {
         other => Err(anyhow::anyhow!("unknown client command {other}")),
     };
     drop(net);
+    if r.is_err() {
+        let _ = child.kill();
+    }
     let _ = child.wait();
     r
 }
@@ -604,6 +607,10 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
     let before = w.client.content("rpool/home")?;
     w.client.write_object("rpool/home", 1, b"oops")?;
     w.backup()?;
+    let (st, _, err) = w.client_cmd("nas.json", &["restore", "home", "strata-20000101T000000Z-g9"])?;
+    ensure!(!st.success() && err.contains("no snapshot"), "{err}");
+    let (st, _, err) = w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home", "--replace"])?;
+    ensure!(!st.success() && err.contains("omit --target"), "{err}");
     let (st, out, err) = w.client_cmd("nas.json", &["restore", "home", &first])?;
     ensure!(st.success(), "restore: {err}");
     ensure!(out.trim() == "rpool/home-restore-g1", "{out}");
@@ -693,17 +700,26 @@ fn t_replace_incremental_clone_promotes_and_preserves_allows() -> anyhow::Result
     ensure!(olds.len() == 1, "expected one old dataset: {olds:?}");
     // Succeeds only because `rpool/home` was promoted and `old` has no dependent clones.
     w.client.destroy_recursive(&olds[0])?;
-    Ok(())
-}
 
-fn t_restore_errors() -> anyhow::Result<()> {
-    let w = World::new()?;
-    fill(&w.client, "rpool/home", 6, 2, 1000)?;
-    let s = w.backup()?;
-    let (st, _, err) = w.client_cmd("nas.json", &["restore", "home", "strata-20000101T000000Z-g9"])?;
-    ensure!(!st.success() && err.contains("no snapshot"), "{err}");
-    let (st, _, _) = w.client_cmd("nas.json", &["restore", "home", &s, "--target", "rpool/x"])?;
-    ensure!(st.success());
+    // Branch into independent sibling `home.g4` while local `rpool/home` retains @autosnap_1_hourly
+    // (= server g1 in `home`): restoring g4 tries incremental from g1, gets Conflict (NotAncestor),
+    // and falls back to full restore on the same net-child session.
+    w.client.write_object("rpool/home", 10, b"v3")?;
+    w.client.snapshot(&["rpool/home@autosnap_3_hourly".into()], &[])?;
+    w.backup_as("pat.json", "home")?;
+    let (st, _, err) =
+        w.client_cmd("pat.json", &["restore", "home", &g2, "--target", "rpool/home-rb2", "--replace"])?;
+    ensure!(st.success(), "rebase replace to g2 failed: {err}");
+    w.client.write_object("rpool/home", 11, b"v4-branch")?;
+    w.client.snapshot(&["rpool/home@autosnap_4_hourly".into()], &[])?;
+    let g4 = w.backup_as("pat.json", "home")?;
+    ensure!(g4.ends_with("-g4") && w.server.exists("tank/strata/nas/ds/home.g4")?, "expected sibling home.g4: {g4}");
+    let (st, out, err) = w.client_cmd("pat.json", &["restore", "home", &g4, "--target", "rpool/home-not-ancestor"])?;
+    ensure!(st.success(), "NotAncestor full-restore fallback failed: {err}");
+    ensure!(out.trim() == "rpool/home-not-ancestor", "{out}");
+    ensure!(err.contains("is not an ancestor of"), "expected NotAncestor fallback log: {err}");
+    ensure!(w.client.get_prop("rpool/home-not-ancestor", "origin")?.is_none(), "fallback must be a full restore");
+    ensure!(w.client.content("rpool/home-not-ancestor")? == w.client.content("rpool/home@autosnap_4_hourly")?);
     Ok(())
 }
 
@@ -1034,11 +1050,11 @@ struct WireSink<'a> {
 
 impl strata_blockio::resync::ResyncSink for WireSink<'_> {
     fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
-        self.session
-            .writer
-            .send_now(&strata_proto::msg::Msg::HashRange { source: None, snapshot: None, level, start_index, count })
-            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))?;
-        match self.session.reader.recv().map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))? {
+        match self
+            .session
+            .call_raw(&strata_proto::msg::Msg::HashRange { source: None, snapshot: None, level, start_index, count })
+            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))?
+        {
             strata_proto::msg::Msg::HashRangeReply { hashes } => Ok(hashes),
             other => Err(strata_blockio::Error::Io(std::io::Error::other(format!("HashRange failed: {other:?}")))),
         }
@@ -1059,11 +1075,11 @@ impl strata_blockio::resync::ResyncSink for WireSink<'_> {
     }
 
     fn checkpoint(&mut self, seq: u64) -> strata_blockio::Result<()> {
-        self.session
-            .writer
-            .send_now(&strata_proto::msg::Msg::Checkpoint { seq })
-            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))?;
-        match self.session.reader.recv().map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))? {
+        match self
+            .session
+            .call_raw(&strata_proto::msg::Msg::Checkpoint { seq })
+            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))?
+        {
             strata_proto::msg::Msg::CheckpointAck { seq: got } if got == seq => Ok(()),
             other => Err(strata_blockio::Error::Io(std::io::Error::other(format!("Checkpoint failed: {other:?}")))),
         }
@@ -1115,6 +1131,22 @@ fn make_block_image(size: usize, bs: usize, seed_byte: u8) -> Vec<u8> {
     img
 }
 
+fn begin_block_backup(
+    sess: &mut strata_proto::session::Session,
+    source: &str,
+    size_bytes: u64,
+    block_size: u32,
+) -> anyhow::Result<strata_proto::msg::Msg> {
+    use strata_proto::msg::{BlockGeometry, Msg, SourceKind};
+    Ok(sess.call_raw(&Msg::BeginBackup {
+        source: source.into(),
+        kind: SourceKind::Block,
+        base_gen: None,
+        raw: false,
+        geometry: Some(BlockGeometry { size_bytes, block_size }),
+    })?)
+}
+
 fn block_backup_image(
     sess: &mut strata_proto::session::Session,
     source: &str,
@@ -1122,15 +1154,8 @@ fn block_backup_image(
     bs: u32,
     checkpoint_bytes: u64,
 ) -> anyhow::Result<(String, bool, strata_blockio::resync::ResyncStats)> {
-    use strata_proto::msg::{BlockGeometry, CommitMeta, Msg, SourceKind};
-    sess.writer.send_now(&Msg::BeginBackup {
-        source: source.into(),
-        kind: SourceKind::Block,
-        base_gen: None,
-        raw: false,
-        geometry: Some(BlockGeometry { size_bytes: image.len() as u64, block_size: bs }),
-    })?;
-    let (server_gen, head, in_progress) = match sess.reader.recv()? {
+    use strata_proto::msg::{CommitMeta, Msg};
+    let (server_gen, head, in_progress) = match begin_block_backup(sess, source, image.len() as u64, bs)? {
         Msg::Ready { server_gen, head, in_progress, .. } => (server_gen, head, in_progress),
         other => bail!("expected Ready for block backup, got {other:?}"),
     };
@@ -1143,8 +1168,7 @@ fn block_backup_image(
     let mut sink = WireSink { session: sess };
     let stats = strata_blockio::resync::resync(&mut src, &mut sink, &cfg)?;
     let generation = server_gen + 1;
-    sess.writer.send_now(&Msg::Commit { generation, meta: CommitMeta { interval_secs: Some(3600) } })?;
-    let snap = match sess.reader.recv()? {
+    let snap = match sess.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs: Some(3600) } })? {
         Msg::Committed { snapshot } => snapshot,
         other => bail!("expected Committed, got {other:?}"),
     };
@@ -1159,11 +1183,11 @@ fn block_restore_into(
     mut buf: Vec<u8>,
 ) -> anyhow::Result<(Vec<u8>, u32, usize, usize)> {
     use strata_proto::msg::Msg;
-    sess.writer.send_now(&Msg::BeginRestore { source: source.into(), snapshot: snapshot.into(), mode })?;
-    let (size_bytes, block_size) = match sess.reader.recv()? {
-        Msg::BlockRestoreReady { size_bytes, block_size } => (size_bytes, block_size),
-        other => bail!("expected BlockRestoreReady, got {other:?}"),
-    };
+    let (size_bytes, block_size) =
+        match sess.call_raw(&Msg::BeginRestore { source: source.into(), snapshot: snapshot.into(), mode })? {
+            Msg::BlockRestoreReady { size_bytes, block_size } => (size_bytes, block_size),
+            other => bail!("expected BlockRestoreReady, got {other:?}"),
+        };
     buf.resize(size_bytes as usize, 0);
     let mut extents = 0usize;
     let mut discards = 0usize;
@@ -1210,7 +1234,7 @@ fn check_block_files_mode(w: &World, ds: &str, want_mode: u32) -> anyhow::Result
 }
 
 fn t_block_backup_hashrange_incremental_resize_and_restore() -> anyhow::Result<()> {
-    use strata_proto::msg::{BlockGeometry, ErrorCode, Msg, RestoreMode, SourceKind};
+    use strata_proto::msg::{ErrorCode, Msg, RestoreMode, SourceKind};
     let w = World::new()?;
     let rw_seed = load_seed(&w.path("nas.key"))?;
     let bs = 4096u32;
@@ -1230,39 +1254,31 @@ fn t_block_backup_hashrange_incremental_resize_and_restore() -> anyhow::Result<(
         "strata-base hold missing on {s1}"
     );
 
-    sess.writer.send_now(&Msg::BeginBackup {
+    match sess.call_raw(&Msg::BeginBackup {
         source: "disk0".into(),
         kind: SourceKind::Dataset,
         base_gen: None,
         raw: false,
         geometry: None,
-    })?;
-    match sess.reader.recv()? {
+    })? {
         Msg::Error { code: ErrorCode::Conflict, .. } => {}
         other => bail!("expected Conflict for Dataset on blk/ source, got {other:?}"),
     }
 
     fill(&w.client, "rpool/home", 1, 2, 1024)?;
     w.backup()?;
-    sess.writer.send_now(&Msg::BeginBackup {
-        source: "home".into(),
-        kind: SourceKind::Block,
-        base_gen: None,
-        raw: false,
-        geometry: Some(BlockGeometry { size_bytes: 8192, block_size: bs }),
-    })?;
-    match sess.reader.recv()? {
+    match begin_block_backup(&mut sess, "home", 8192, bs)? {
         Msg::Error { code: ErrorCode::Conflict, .. } => {}
         other => bail!("expected Conflict for Block on ds/ source, got {other:?}"),
     }
 
-    sess.writer.send_now(&Msg::ListSources)?;
-    let Msg::Sources(sources) = sess.reader.recv()? else { bail!("expected Sources") };
+    let Msg::Sources(sources) = sess.call_raw(&Msg::ListSources)? else { bail!("expected Sources") };
     ensure!(sources.iter().any(|s| s.name == "disk0" && s.kind == SourceKind::Block && s.snapshots == 1));
     ensure!(sources.iter().any(|s| s.name == "home" && s.kind == SourceKind::Dataset && s.snapshots == 1));
 
-    sess.writer.send_now(&Msg::ListSnapshots { source: "disk0".into() })?;
-    let Msg::Snapshots(snaps) = sess.reader.recv()? else { bail!("expected Snapshots") };
+    let Msg::Snapshots(snaps) = sess.call_raw(&Msg::ListSnapshots { source: "disk0".into() })? else {
+        bail!("expected Snapshots");
+    };
     ensure!(snaps.len() == 1 && snaps[0].name == s1);
 
     let scfg = ServerConfig::load(&w.path("server.json"))?;
@@ -1305,14 +1321,16 @@ fn t_block_backup_hashrange_incremental_resize_and_restore() -> anyhow::Result<(
     local[4096..2 * 4096].fill(0xEE);
     local[5 * 4096..6 * 4096].fill(0xDD);
     let n_blocks = strata_blockio::hash::block_count(img3.len() as u64, bs);
-    sess.writer.send_now(&Msg::HashRange {
+    let Msg::HashRangeReply { hashes: remote_l0 } = sess.call_raw(&Msg::HashRange {
         source: Some("disk0".into()),
         snapshot: Some(s3.clone()),
         level: 0,
         start_index: 0,
         count: n_blocks as u32,
-    })?;
-    let Msg::HashRangeReply { hashes: remote_l0 } = sess.reader.recv()? else { bail!("expected HashRangeReply") };
+    })?
+    else {
+        bail!("expected HashRangeReply");
+    };
     ensure!(remote_l0.len() == n_blocks as usize);
     let mut ranges = Vec::new();
     for (b, &rh) in remote_l0.iter().enumerate() {
@@ -1339,7 +1357,7 @@ fn t_block_backup_hashrange_incremental_resize_and_restore() -> anyhow::Result<(
 
 fn t_block_restore_only_enforcement() -> anyhow::Result<()> {
     use strata_proto::crypto::{RestoreToken, Role};
-    use strata_proto::msg::{BlockGeometry, ErrorCode, Msg, RestoreMode, SourceKind};
+    use strata_proto::msg::{ErrorCode, Msg, RestoreMode};
     let w = World::new()?;
     let rw_seed = load_seed(&w.path("nas.key"))?;
     let rec_seed = load_seed(&w.path("nas-recovery.key"))?;
@@ -1360,14 +1378,13 @@ fn t_block_restore_only_enforcement() -> anyhow::Result<()> {
         let (mut s, role) = connect_block_session(&w, "nas", &seed)?;
         ensure!(role == Role::RestoreOnly, "{label}: expected RestoreOnly, got {role:?}");
 
-        s.writer.send_now(&Msg::HashRange {
+        match s.call_raw(&Msg::HashRange {
             source: Some("disk0".into()),
             snapshot: Some(s2.clone()),
             level: 1,
             start_index: 0,
             count: 1,
-        })?;
-        match s.reader.recv()? {
+        })? {
             Msg::HashRangeReply { hashes } if hashes.len() == 1 => {}
             other => bail!("{label}: snapshot HashRange failed: {other:?}"),
         }
@@ -1382,24 +1399,15 @@ fn t_block_restore_only_enforcement() -> anyhow::Result<()> {
             block_restore_into(&mut s, "disk0", &s2, RestoreMode::Ranges { ranges: vec![(1, 1)] }, drifted)?;
         ensure!(ranged == img2, "{label}: Ranges restore mismatch");
 
-        s.writer.send_now(&Msg::BeginBackup {
-            source: "disk0".into(),
-            kind: SourceKind::Block,
-            base_gen: None,
-            raw: false,
-            geometry: Some(BlockGeometry { size_bytes: img2.len() as u64, block_size: bs }),
-        })?;
-        match s.reader.recv()? {
+        match begin_block_backup(&mut s, "disk0", img2.len() as u64, bs)? {
             Msg::Error { code: ErrorCode::Forbidden, .. } => {}
             other => bail!("{label}: expected Forbidden on BeginBackup, got {other:?}"),
         }
-        s.writer.send_now(&Msg::Rebase { source: "disk0".into(), snapshot: s1.clone() })?;
-        match s.reader.recv()? {
+        match s.call_raw(&Msg::Rebase { source: "disk0".into(), snapshot: s1.clone() })? {
             Msg::Error { code: ErrorCode::Forbidden, .. } => {}
             other => bail!("{label}: expected Forbidden on Rebase, got {other:?}"),
         }
-        s.writer.send_now(&Msg::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 1 })?;
-        match s.reader.recv()? {
+        match s.call_raw(&Msg::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 1 })? {
             Msg::Error { code: ErrorCode::BadRequest, .. } => {}
             other => bail!("{label}: expected BadRequest on snapshot-less HashRange, got {other:?}"),
         }
@@ -1408,24 +1416,19 @@ fn t_block_restore_only_enforcement() -> anyhow::Result<()> {
 }
 
 fn t_block_hash_mismatch_aborts_without_commit() -> anyhow::Result<()> {
-    use strata_proto::msg::{BlockGeometry, ErrorCode, Msg, RestoreMode, SourceKind};
+    use strata_proto::msg::{ErrorCode, Msg, RestoreMode};
     let w = World::new()?;
     let rw_seed = load_seed(&w.path("nas.key"))?;
     let bs = 4096u32;
 
     {
         let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
-        s.writer.send_now(&Msg::BeginBackup {
-            source: "badblk".into(),
-            kind: SourceKind::Block,
-            base_gen: None,
-            raw: false,
-            geometry: Some(BlockGeometry { size_bytes: 16 * 1024, block_size: bs }),
-        })?;
-        ensure!(matches!(s.reader.recv()?, Msg::Ready { head: None, in_progress: false, .. }));
+        ensure!(matches!(
+            begin_block_backup(&mut s, "badblk", 16 * 1024, bs)?,
+            Msg::Ready { head: None, in_progress: false, .. }
+        ));
         s.writer.send(&Msg::Extent { offset: 0, data: vec![0x42; bs as usize], hashes: vec![[0xFF; 16]] })?;
-        s.writer.send_now(&Msg::Checkpoint { seq: 1 })?;
-        match s.reader.recv()? {
+        match s.call_raw(&Msg::Checkpoint { seq: 1 })? {
             Msg::Error { code: ErrorCode::Validation, .. } => {}
             other => bail!("expected Validation for bad hash on fresh source, got {other:?}"),
         }
@@ -1436,22 +1439,16 @@ fn t_block_hash_mismatch_aborts_without_commit() -> anyhow::Result<()> {
     let img1 = make_block_image(32 * 1024, bs as usize, 0x33);
     let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
     let (s1, _, _) = block_backup_image(&mut s, "disk0", &img1, bs, 256 * 1024)?;
-    s.writer.send_now(&Msg::BeginBackup {
-        source: "disk0".into(),
-        kind: SourceKind::Block,
-        base_gen: None,
-        raw: false,
-        geometry: Some(BlockGeometry { size_bytes: img1.len() as u64, block_size: bs }),
-    })?;
-    ensure!(matches!(s.reader.recv()?, Msg::Ready { in_progress: false, .. }));
+    ensure!(matches!(
+        begin_block_backup(&mut s, "disk0", img1.len() as u64, bs)?,
+        Msg::Ready { in_progress: false, .. }
+    ));
     let good = vec![0x77; bs as usize];
     let good_h = strata_blockio::hash::canonical_hash(&good);
     s.writer.send(&Msg::Extent { offset: 0, data: good, hashes: vec![good_h] })?;
-    s.writer.send_now(&Msg::Checkpoint { seq: 1 })?;
-    ensure!(matches!(s.reader.recv()?, Msg::CheckpointAck { seq: 1 }));
+    ensure!(matches!(s.call_raw(&Msg::Checkpoint { seq: 1 })?, Msg::CheckpointAck { seq: 1 }));
     s.writer.send(&Msg::Extent { offset: bs as u64, data: vec![0x88; bs as usize], hashes: vec![[0x01; 16]] })?;
-    s.writer.send_now(&Msg::Checkpoint { seq: 2 })?;
-    match s.reader.recv()? {
+    match s.call_raw(&Msg::Checkpoint { seq: 2 })? {
         Msg::Error { code: ErrorCode::Validation, .. } => {}
         other => bail!("expected Validation for bad hash on existing source, got {other:?}"),
     }
@@ -1470,7 +1467,7 @@ fn t_block_hash_mismatch_aborts_without_commit() -> anyhow::Result<()> {
 }
 
 fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()> {
-    use strata_proto::msg::{BlockGeometry, Msg, RestoreMode, SourceKind};
+    use strata_proto::msg::{Msg, RestoreMode};
     let mut w = World::new()?;
     let rw_seed = load_seed(&w.path("nas.key"))?;
     let bs = 4096u32;
@@ -1482,19 +1479,14 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
     let ds_dir = w.server.dataset_dir("tank/strata/nas/blk/disk0").context("missing disk0 dir")?;
     let stale_l1 = std::fs::read(ds_dir.join("hashes.l1"))?;
 
-    s.writer.send_now(&Msg::BeginBackup {
-        source: "disk0".into(),
-        kind: SourceKind::Block,
-        base_gen: None,
-        raw: false,
-        geometry: Some(BlockGeometry { size_bytes: img1.len() as u64, block_size: bs }),
-    })?;
-    ensure!(matches!(s.reader.recv()?, Msg::Ready { in_progress: false, .. }));
+    ensure!(matches!(
+        begin_block_backup(&mut s, "disk0", img1.len() as u64, bs)?,
+        Msg::Ready { in_progress: false, .. }
+    ));
     let blk1_b = vec![0xBB; bs as usize];
     let blk1_b_h = strata_blockio::hash::canonical_hash(&blk1_b);
     s.writer.send(&Msg::Extent { offset: bs as u64, data: blk1_b, hashes: vec![blk1_b_h] })?;
-    s.writer.send_now(&Msg::Checkpoint { seq: 1 })?;
-    ensure!(matches!(s.reader.recv()?, Msg::CheckpointAck { seq: 1 }));
+    ensure!(matches!(s.call_raw(&Msg::Checkpoint { seq: 1 })?, Msg::CheckpointAck { seq: 1 }));
 
     w.power_cut();
     drop(s);
@@ -1524,34 +1516,24 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
     drop(s2);
 
     let (mut s3, _) = connect_block_session(&w, "nas", &rw_seed)?;
-    s3.writer.send_now(&Msg::BeginBackup {
-        source: "disk0".into(),
-        kind: SourceKind::Block,
-        base_gen: None,
-        raw: false,
-        geometry: Some(BlockGeometry { size_bytes: img2.len() as u64, block_size: bs }),
-    })?;
-    ensure!(matches!(s3.reader.recv()?, Msg::Ready { in_progress: false, .. }));
+    ensure!(matches!(
+        begin_block_backup(&mut s3, "disk0", img2.len() as u64, bs)?,
+        Msg::Ready { in_progress: false, .. }
+    ));
     let dirty = vec![0x99; bs as usize];
     let dirty_h = strata_blockio::hash::canonical_hash(&dirty);
     s3.writer.send(&Msg::Extent { offset: 0, data: dirty, hashes: vec![dirty_h] })?;
-    s3.writer.send_now(&Msg::Checkpoint { seq: 1 })?;
-    ensure!(matches!(s3.reader.recv()?, Msg::CheckpointAck { seq: 1 }));
+    ensure!(matches!(s3.call_raw(&Msg::Checkpoint { seq: 1 })?, Msg::CheckpointAck { seq: 1 }));
     w.power_cut();
     drop(s3);
     w.start_zfsd()?;
 
     let (mut s4, _) = connect_block_session(&w, "nas", &rw_seed)?;
-    s4.writer.send_now(&Msg::BeginBackup {
-        source: "disk0".into(),
-        kind: SourceKind::Block,
-        base_gen: None,
-        raw: false,
-        geometry: Some(BlockGeometry { size_bytes: img2.len() as u64, block_size: bs }),
-    })?;
-    ensure!(matches!(s4.reader.recv()?, Msg::Ready { in_progress: true, .. }));
-    s4.writer.send_now(&Msg::DiscardResume)?;
-    ensure!(matches!(s4.reader.recv()?, Msg::Ready { in_progress: false, .. }));
+    ensure!(matches!(
+        begin_block_backup(&mut s4, "disk0", img2.len() as u64, bs)?,
+        Msg::Ready { in_progress: true, .. }
+    ));
+    ensure!(matches!(s4.call_raw(&Msg::DiscardResume)?, Msg::Ready { in_progress: false, .. }));
     s4.writer.send_now(&Msg::Abort)?;
     drop(s4);
     w.reap_netds();
@@ -1579,12 +1561,10 @@ fn t_block_independent_sibling_rebase() -> anyhow::Result<()> {
     let (_s2, _, _) = block_backup_image(&mut s, "disk0", &img2, bs, 256 * 1024)?;
     let (s3, _, _) = block_backup_image(&mut s, "disk0", &img3, bs, 256 * 1024)?;
 
-    s.writer.send_now(&Msg::Rebase { source: "disk0".into(), snapshot: s3 })?;
-    ensure!(matches!(s.reader.recv()?, Msg::Rebased));
+    ensure!(matches!(s.call_raw(&Msg::Rebase { source: "disk0".into(), snapshot: s3 })?, Msg::Rebased));
     ensure!(w.server.get_prop("tank/strata/nas/blk", "strata:rebase:disk0")?.is_none());
 
-    s.writer.send_now(&Msg::Rebase { source: "disk0".into(), snapshot: s1.clone() })?;
-    ensure!(matches!(s.reader.recv()?, Msg::Rebased));
+    ensure!(matches!(s.call_raw(&Msg::Rebase { source: "disk0".into(), snapshot: s1.clone() })?, Msg::Rebased));
     let expected_marker = format!("3 tank/strata/nas/blk/disk0@{s1}");
     ensure!(
         w.server.get_prop("tank/strata/nas/blk", "strata:rebase:disk0")?.as_deref() == Some(expected_marker.as_str())
@@ -2176,7 +2156,6 @@ fn main() {
             "replace_incremental_clone_promotes_and_preserves_allows",
             t_replace_incremental_clone_promotes_and_preserves_allows,
         ),
-        ("restore_errors", t_restore_errors),
         ("resume_after_interrupted_stream", t_resume_after_interrupted_stream),
         ("zvalidate_rejection_and_allow_raw", t_zvalidate_rejection_and_allow_raw),
         ("busy_and_one_session_per_source", t_busy_and_one_session_per_source),

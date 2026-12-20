@@ -81,17 +81,24 @@ fn handle_hash_range(
     level: u8,
     start_index: u64,
     count: u32,
-) -> anyhow::Result<()> {
-    match s.call_raw(&Msg::HashRange { source, snapshot, level, start_index, count })? {
-        Msg::HashRangeReply { hashes } => {
+) -> anyhow::Result<bool> {
+    match s.call_raw(&Msg::HashRange { source, snapshot, level, start_index, count }) {
+        Ok(Msg::HashRangeReply { hashes }) => {
             for chunk in hashes.chunks(HASH_CHUNK_MAX) {
                 reply(local, CResp::HashChunk { hashes: chunk.to_vec() })?;
             }
             reply(local, CResp::ListEnd)?;
+            Ok(true)
         }
-        other => reply(local, msg_to_resp(other))?,
+        Ok(other) => {
+            reply(local, msg_to_resp(other))?;
+            Ok(true)
+        }
+        Err(e) => {
+            reply(local, recover_write_err(s, e))?;
+            Ok(false)
+        }
     }
-    Ok(())
 }
 
 fn recover_write_err(s: &mut Session, err: strata_proto::Error) -> CResp {
@@ -126,7 +133,7 @@ fn process_write_op(
                 *pipe = None;
             }
             Err(e) => {
-                *fatal_err = Some(CResp::error(ErrorCode::Internal, format!("checkpoint failed: {e:#}")));
+                *fatal_err = Some(recover_write_err(s, e));
                 *pipe = None;
             }
         },
@@ -166,11 +173,8 @@ fn drain_one_pipe_op(
     }
 }
 
-/// Multiplexes the 1 MiB `WriteOp` data pipe against control `CReq`s (`HashRange`,
-/// `BlockCheckpoint`, `BlockCommit`, `Abort`). Always drains ready pipe ops first so
-/// `HashRange` and `BlockCheckpoint` see all already-queued writes without pipe deadlocks.
-/// Returns `Ok(true)` if the TLS session remains healthy after `BlockCommit`, or `Ok(false)`
-/// if the session was aborted, errored, or the privileged half disconnected.
+// Always drain ready pipe ops before reading `local` so queued writes never block `HashRange`
+// or `BlockCheckpoint` on a full 1 MiB pipe. Returns `true` only while the TLS session stays usable.
 fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> anyhow::Result<bool> {
     let mut pipe = Some(pipe_file);
     let mut pending_cp: Option<(u64, CResp)> = None;
@@ -205,7 +209,9 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
                     reply(local, err)?;
                     return Ok(false);
                 }
-                handle_hash_range(local, s, source, snapshot, level, start_index, count)?;
+                if !handle_hash_range(local, s, source, snapshot, level, start_index, count)? {
+                    return Ok(false);
+                }
             }
             CReq::BlockCheckpoint { seq } => {
                 while pending_cp.is_none() && fatal_err.is_none() && pipe.is_some() {
@@ -247,13 +253,17 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
                     reply(local, err)?;
                     return Ok(false);
                 }
-                match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
-                    Msg::Committed { snapshot } => {
+                match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
+                    Ok(Msg::Committed { snapshot }) => {
                         reply(local, CResp::Committed { snapshot })?;
                         return Ok(true);
                     }
-                    other => {
+                    Ok(other) => {
                         reply(local, msg_to_resp(other))?;
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        reply(local, recover_write_err(s, e))?;
                         return Ok(false);
                     }
                 }
@@ -269,8 +279,6 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
     }
 }
 
-/// Serves requests from one local connection until it closes. Without `settings`, the
-/// first message must be `Init`, followed by `Authenticate`.
 pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()> {
     let mut settings = settings;
     let mut sess: Option<Session> = None;
@@ -369,7 +377,9 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         }
                     }
                     CReq::HashRange { source, snapshot, level, start_index, count } => {
-                        handle_hash_range(&local, s, source, snapshot, level, start_index, count)?;
+                        if !handle_hash_range(&local, s, source, snapshot, level, start_index, count)? {
+                            sess = None;
+                        }
                     }
                     CReq::StartBlockWrite => {
                         let fd = fds.pop().context("StartBlockWrite needs a descriptor")?;
@@ -381,11 +391,16 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                     }
                     CReq::BlockCheckpoint { .. } => bail!("BlockCheckpoint without StartBlockWrite"),
                     CReq::BlockCommit { generation, interval_secs } => {
-                        match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
-                            Msg::Committed { snapshot } => reply(&local, CResp::Committed { snapshot })?,
-                            other => {
+                        match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
+                            Ok(Msg::Committed { snapshot }) => reply(&local, CResp::Committed { snapshot })?,
+                            Ok(other) => {
                                 sess = None;
                                 reply(&local, msg_to_resp(other))?;
+                            }
+                            Err(e) => {
+                                let err_resp = recover_write_err(s, e);
+                                sess = None;
+                                reply(&local, err_resp)?;
                             }
                         }
                     }
@@ -400,25 +415,51 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         let fd = fds.pop().context("Stream needs a descriptor")?;
                         let mut pipe = File::from(fd);
                         let mut buf = vec![0u8; ZFS_CHUNK];
+                        let mut send_err = None;
                         loop {
                             let n = pipe.read(&mut buf)?;
                             if n == 0 {
                                 break;
                             }
-                            s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec()))?;
+                            if let Err(e) = s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec())) {
+                                send_err = Some(e);
+                                break;
+                            }
                         }
-                        s.writer.flush()?;
+                        if send_err.is_none()
+                            && let Err(e) = s.writer.flush()
+                        {
+                            send_err = Some(e);
+                        }
+                        // Close pipe immediately so `zfs send` sees EPIPE and exits before we wait on StreamDone.
+                        drop(pipe);
+                        if let Some(e) = send_err {
+                            let err_resp = recover_write_err(s, e);
+                            let done = local.recv()?.context("ZFS half went away mid-backup")?;
+                            match CReq::decode(&done.msg)? {
+                                CReq::StreamDone { .. } => {}
+                                other => bail!("expected StreamDone, got {other:?}"),
+                            }
+                            sess = None;
+                            reply(&local, err_resp)?;
+                            continue;
+                        }
                         fault::point("client.net.streamed");
                         let done = local.recv()?.context("ZFS half went away mid-backup")?;
                         match CReq::decode(&done.msg)? {
                             CReq::StreamDone { ok: true, interval_secs } => {
                                 let commit =
                                     Msg::Commit { generation: server_gen + 1, meta: CommitMeta { interval_secs } };
-                                let r = s.call_raw(&commit)?;
+                                let r = s.call_raw(&commit);
                                 s.writer.set_compression(st.compression);
                                 match r {
-                                    Msg::Committed { snapshot } => reply(&local, CResp::Committed { snapshot })?,
-                                    other => reply(&local, msg_to_resp(other))?,
+                                    Ok(Msg::Committed { snapshot }) => reply(&local, CResp::Committed { snapshot })?,
+                                    Ok(other) => reply(&local, msg_to_resp(other))?,
+                                    Err(e) => {
+                                        let err_resp = recover_write_err(s, e);
+                                        sess = None;
+                                        reply(&local, err_resp)?;
+                                    }
                                 }
                             }
                             CReq::StreamDone { ok: false, .. } => {
@@ -441,8 +482,8 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                     }
                     CReq::Restore { source, snapshot, from } => {
                         let fd = fds.pop().context("Restore needs a descriptor")?;
-                        let r = restore(s, fd, source, snapshot, from)?;
-                        if !matches!(r, CResp::Restored) {
+                        let (r, alive) = restore(s, fd, source, snapshot, from)?;
+                        if !alive {
                             sess = None;
                         }
                         reply(&local, r)?;
@@ -478,7 +519,7 @@ fn restore(
     source: String,
     snapshot: String,
     from: Option<String>,
-) -> anyhow::Result<CResp> {
+) -> anyhow::Result<(CResp, bool)> {
     let mode = match from {
         Some(f) => RestoreMode::Delta { from: f },
         None => RestoreMode::Full,
@@ -489,15 +530,22 @@ fn restore(
         match s.reader.recv()? {
             Msg::ZfsChunk(d) => {
                 if let Err(e) = pipe.write_all(&d) {
-                    return Ok(CResp::error(ErrorCode::Internal, format!("validator pipe closed: {e}")));
+                    return Ok((CResp::error(ErrorCode::Internal, format!("validator pipe closed: {e}")), false));
                 }
             }
             Msg::RestoreDone => {
                 // Close pipe1.w before replying so strata-zvalidate sees EOF.
                 drop(pipe);
-                return Ok(CResp::Restored);
+                return Ok((CResp::Restored, true));
             }
-            other => return Ok(msg_to_resp(other)),
+            m @ (Msg::Error { .. } | Msg::Busy { .. }) => {
+                drop(pipe);
+                return Ok((msg_to_resp(m), true));
+            }
+            other => {
+                drop(pipe);
+                return Ok((msg_to_resp(other), false));
+            }
         }
     }
 }
@@ -597,9 +645,6 @@ impl NetClient {
         self.recv_with_fd()
     }
 
-    /// Runs the Option C authentication RPC: the network half connects via TLS 1.3 RPK and
-    /// forwards `(tls_ekm, nonce_zfsd)` here, so the Ed25519 signing seed stays exclusively
-    /// in the privileged process.
     pub fn authenticate(&self, server_pk: Ed25519PublicKey, seed: &Ed25519Seed) -> anyhow::Result<Role> {
         match self.call(&CReq::Authenticate)? {
             CResp::SignChallenge { tls_ekm, nonce } => {

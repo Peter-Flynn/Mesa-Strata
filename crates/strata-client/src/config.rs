@@ -20,7 +20,7 @@ impl DurationSpec {
     pub fn secs(&self) -> Option<u64> {
         match self {
             DurationSpec::Secs(n) => Some(*n),
-            DurationSpec::Text(s) => crate::interval::parse_duration_secs(s),
+            DurationSpec::Text(s) => strata_proto::names::parse_duration_secs(s).ok(),
         }
     }
 }
@@ -126,7 +126,7 @@ impl ClientConfig {
                 bail!("source {name}: must set exactly one of dataset, file, or device");
             }
             if let Some(ds) = &s.dataset {
-                if ds.is_empty() || ds.contains('@') || ds.contains('#') {
+                if ds.is_empty() || ds.starts_with('-') || ds.contains('@') || ds.contains('#') {
                     bail!("source {name}: invalid dataset {ds:?}");
                 }
                 if s.create_snapshots {
@@ -191,8 +191,6 @@ impl ClientConfig {
         self.sources.get(name).with_context(|| format!("no source {name:?} in the client config"))
     }
 
-    /// Loads the client's Ed25519 signing seed on the privileged/ZFS half from an explicit
-    /// `--restore-token`, `--key-file`, systemd `$CREDENTIALS_DIRECTORY/key`, or `cfg.key_file`.
     pub fn read_seed(
         &self,
         creds_dir: Option<&Path>,
@@ -309,6 +307,7 @@ mod tests {
             .unwrap()
             .validate()
         };
+        assert!(check_src(serde_json::json!({"dataset": "-rpool/home"})).is_err());
         assert!(check_src(serde_json::json!({"dataset": "rpool/home", "snapshotPattern": "a*"})).is_err());
         assert!(
             check_src(serde_json::json!({"dataset": "rpool/home", "createSnapshots": false, "snapshotPattern": ""}))
@@ -324,7 +323,6 @@ mod tests {
             }))
             .is_ok()
         );
-        // File & device sources: exactly one of dataset/file/device, absolute path, no ZFS-only flags.
         assert!(check_src(serde_json::json!({"file": "/vms/win11.img"})).is_ok());
         assert!(check_src(serde_json::json!({"device": "/dev/disk/by-partlabel/ESP"})).is_ok());
         assert!(check_src(serde_json::json!({})).is_err());

@@ -146,7 +146,6 @@ mod tests {
         let bus_mmc = mk_bus(sys, "mmc");
         let bus_memstick = mk_bus(sys, "memstick");
 
-        // NVMe partition (259:1 -> nvme0n1p1 -> parent nvme0n1).
         let nvme_disk = sys.join("devices/pci0000:00/0000:00:01.0/nvme/nvme0/nvme0n1");
         let nvme_part = nvme_disk.join("nvme0n1p1");
         std::fs::create_dir_all(nvme_disk.join("device")).unwrap();
@@ -156,7 +155,6 @@ mod tests {
         mk_dev_link(sys, 259, 1, &nvme_part);
         check_not_removable_bus_at(sys, 259, 1).unwrap();
 
-        // Internal hot-plug SATA disk with removable == 1 must be permitted.
         let sata_disk = sys.join("devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda");
         std::fs::create_dir_all(sata_disk.join("device")).unwrap();
         std::fs::write(sata_disk.join("removable"), "1\n").unwrap();
@@ -164,7 +162,6 @@ mod tests {
         mk_dev_link(sys, 8, 0, &sata_disk);
         check_not_removable_bus_at(sys, 8, 0).unwrap();
 
-        // Soldered eMMC (subsystem=mmc, type=MMC) must be permitted.
         let emmc_disk = sys.join("devices/pci0000:00/mmc_host/mmc0/mmc0:0001/block/mmcblk0");
         std::fs::create_dir_all(emmc_disk.join("device")).unwrap();
         symlink(&bus_mmc, emmc_disk.join("device/subsystem")).unwrap();
@@ -172,7 +169,6 @@ mod tests {
         mk_dev_link(sys, 179, 0, &emmc_disk);
         check_not_removable_bus_at(sys, 179, 0).unwrap();
 
-        // SD card (subsystem=mmc, type=SD) must be refused.
         let sd_disk = sys.join("devices/pci0000:00/mmc_host/mmc1/mmc1:aaaa/block/mmcblk1");
         std::fs::create_dir_all(sd_disk.join("device")).unwrap();
         symlink(&bus_mmc, sd_disk.join("device/subsystem")).unwrap();
@@ -180,14 +176,12 @@ mod tests {
         mk_dev_link(sys, 179, 8, &sd_disk);
         assert!(check_not_removable_bus_at(sys, 179, 8).is_err());
 
-        // MemoryStick must be refused.
         let ms_disk = sys.join("devices/pci0000:00/memstick0/block/msblk0");
         std::fs::create_dir_all(ms_disk.join("device")).unwrap();
         symlink(&bus_memstick, ms_disk.join("device/subsystem")).unwrap();
         mk_dev_link(sys, 240, 0, &ms_disk);
         assert!(check_not_removable_bus_at(sys, 240, 0).is_err());
 
-        // USB mass storage disk (scsi subsystem under usb2 ancestor) must be refused.
         let usb_disk = sys.join("devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host2/target2:0:0/2:0:0:0/block/sdb");
         let usb_part = usb_disk.join("sdb1");
         std::fs::create_dir_all(usb_disk.join("device")).unwrap();
@@ -197,7 +191,6 @@ mod tests {
         mk_dev_link(sys, 8, 17, &usb_part);
         assert!(check_not_removable_bus_at(sys, 8, 17).is_err());
 
-        // LVM LV (dm-0) over a mix of SATA and USB partition must recursively refuse the USB leaf.
         let dm0 = sys.join("devices/virtual/block/dm-0");
         std::fs::create_dir_all(dm0.join("slaves")).unwrap();
         symlink(&sata_disk, dm0.join("slaves/sda")).unwrap();
@@ -205,7 +198,6 @@ mod tests {
         mk_dev_link(sys, 253, 0, &dm0);
         assert!(check_not_removable_bus_at(sys, 253, 0).is_err());
 
-        // Cycle in slaves terminates cleanly instead of recursing forever.
         let dm1 = sys.join("devices/virtual/block/dm-1");
         std::fs::create_dir_all(dm1.join("slaves")).unwrap();
         symlink(&dm1, dm1.join("slaves/dm-1")).unwrap();
@@ -213,7 +205,6 @@ mod tests {
         mk_dev_link(sys, 253, 1, &dm1);
         check_not_removable_bus_at(sys, 253, 1).unwrap();
 
-        // Missing sysfs entry (tmpfs/nfs/fuse): permitted for files, refused for raw devices.
         check_not_removable_bus_at_opt(sys, 0, 42, false).unwrap();
         assert!(check_not_removable_bus_at_opt(sys, 0, 42, true).is_err());
     }

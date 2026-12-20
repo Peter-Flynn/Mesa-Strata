@@ -3,9 +3,7 @@
   rustPlatform,
   clippy,
   cmake,
-  pkg-config,
   zfs,
-  zstd,
 }:
 let
   manifest = lib.importTOML ../Cargo.toml;
@@ -25,13 +23,9 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     clippy
     cmake
-    pkg-config
   ];
   dontUseCmakeConfigure = true;
-  buildInputs = [
-    zfs
-    zstd
-  ];
+  buildInputs = [ zfs ];
   buildPhase = ''
     runHook preBuild
     cargo clippy --offline --workspace --all-targets -- -D warnings

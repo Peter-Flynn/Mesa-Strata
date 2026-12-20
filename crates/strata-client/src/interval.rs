@@ -1,7 +1,7 @@
 //! The backup interval a source reports to the server for staleness checks, worked out
 //! from its systemd `OnCalendar` expression with `systemd-analyze calendar`.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Seconds from a `Next elapse:` or `Iteration #N:` line printed under `TZ=UTC`, such as
 /// `Next elapse: Tue 2026-11-17 14:15:00 UTC`. Other lines (`Normalized form:`, etc.) are ignored.
@@ -38,16 +38,18 @@ pub fn parse_calendar_output(out: &str) -> Option<u64> {
 pub fn interval_secs(spec: &str) -> Option<u64> {
     // TZ=UTC avoids offset-0 zones like GMT omitting `(in UTC):` while printing non-"UTC" suffixes;
     // `--` stops specs beginning with `-` from being parsed as options.
-    let out = Command::new("systemd-analyze")
-        .env("TZ", "UTC")
-        .args(["calendar", "--iterations=10", "--", spec])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("systemd-analyze");
+    cmd.env_clear().env("TZ", "UTC").env("LC_ALL", "C").current_dir("/").stdin(Stdio::null()).args([
+        "calendar",
+        "--iterations=10",
+        "--",
+        spec,
+    ]);
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let out = cmd.output().ok()?;
     out.status.success().then(|| parse_calendar_output(&String::from_utf8_lossy(&out.stdout)))?
-}
-
-pub fn parse_duration_secs(spec: &str) -> Option<u64> {
-    strata_proto::names::parse_duration_secs(spec).ok()
 }
 
 /// Server staleness triggers at `now - newest > 2 * interval`, so `stale_after_secs` maps
@@ -106,14 +108,5 @@ Normalized form: Mon 2026-12-01 09:00:00 UTC
         assert_eq!(parse_calendar_output(&String::from_utf8_lossy(&gmt.stdout)), None);
         assert_eq!(effective_interval_secs(Some("hourly"), Some(300), None), Some(3900));
         assert_eq!(effective_interval_secs(Some("hourly"), Some(300), Some(7200)), Some(3600));
-    }
-
-    #[test]
-    fn parses_durations() {
-        assert_eq!(parse_duration_secs("5min"), Some(300));
-        assert_eq!(parse_duration_secs("1h 30m"), Some(5400));
-        assert_eq!(parse_duration_secs("3600"), Some(3600));
-        assert_eq!(parse_duration_secs(""), None);
-        assert_eq!(parse_duration_secs("5bogus"), None);
     }
 }

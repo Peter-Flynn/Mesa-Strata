@@ -254,6 +254,11 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = "${cfg.package}/bin/strata-init --config /etc/strata/server.json";
+        PrivateNetwork = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
+        RestrictNamespaces = true;
       };
     };
 
@@ -368,8 +373,14 @@ in
 
     systemd.services.strata-netd = {
       description = "Strata network front-door acceptor and isolated connection workers";
-      requires = [ "strata-netd.socket" ];
-      after = [ "strata-netd.socket" ];
+      requires = [
+        "strata-netd.socket"
+        "strata-zfsd.socket"
+      ];
+      after = [
+        "strata-netd.socket"
+        "strata-zfsd.socket"
+      ];
       serviceConfig = hardening // {
         ExecStart = "${cfg.package}/bin/strata-netd --zfsd-socket /run/strata/zfsd.sock";
         DynamicUser = true;

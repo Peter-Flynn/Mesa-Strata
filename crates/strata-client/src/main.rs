@@ -74,13 +74,10 @@ fn reap_child(net: NetClient, child: Option<std::process::Child>, kill: bool) {
 
 fn with_net_child<T>(
     cfg: &ClientConfig,
-    config_path: &std::path::Path,
     seed: strata_proto::crypto::Ed25519Seed,
     f: impl FnOnce(&NetClient) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let path = config_path.to_string_lossy().into_owned();
-    let (net, child) =
-        spawn::spawn_net_child(&std::env::current_exe()?, &["--config", &path, "net-child"], cfg, &seed)?;
+    let (net, child) = spawn::spawn_net_child(&std::env::current_exe()?, &["net-child"], cfg, &seed)?;
     drop(seed);
     let res = f(&net);
     reap_child(net, Some(child), res.is_err());
@@ -135,7 +132,7 @@ fn main() -> anyhow::Result<()> {
                 src.stale_after.as_ref().and_then(|d| d.secs()),
             );
             let committed_any = if spawn_net {
-                with_net_child(&cfg, &args.config, seed, |net| run_backup(&cfg, net, &source, &src, interval))?
+                with_net_child(&cfg, seed, |net| run_backup(&cfg, net, &source, &src, interval))?
             } else {
                 let sock = LocalSock::connect(&cfg.net_socket)
                     .with_context(|| format!("connecting to the network half at {}", cfg.net_socket.display()))?;
@@ -152,21 +149,21 @@ fn main() -> anyhow::Result<()> {
         Cmd::Sources => {
             let cfg = ClientConfig::load(&args.config)?;
             let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
-            let table = with_net_child(&cfg, &args.config, seed, restore::sources_table)?;
+            let table = with_net_child(&cfg, seed, restore::sources_table)?;
             print!("{table}");
             Ok(())
         }
         Cmd::Snapshots { source } => {
             let cfg = ClientConfig::load(&args.config)?;
             let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
-            let snaps = with_net_child(&cfg, &args.config, seed, |net| restore::list_snapshots(net, &source))?;
+            let snaps = with_net_child(&cfg, seed, |net| restore::list_snapshots(net, &source))?;
             print!("{}", restore::snapshots_table(&snaps));
             Ok(())
         }
         Cmd::Restore { source, snapshot, target, delta, replace, yes, full } => {
             let cfg = ClientConfig::load(&args.config)?;
             let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
-            let out = with_net_child(&cfg, &args.config, seed, |net| {
+            let out = with_net_child(&cfg, seed, |net| {
                 let kind = restore::source_kind(net, &source)?;
                 let is_block = match kind {
                     Some(SourceKind::Block) => true,

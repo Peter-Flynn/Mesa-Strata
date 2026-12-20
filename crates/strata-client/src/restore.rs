@@ -4,6 +4,7 @@
 use std::io::BufRead;
 
 use anyhow::{Context, bail};
+use strata_proto::BusyBackoff;
 use strata_proto::crypto::Role;
 use strata_proto::msg::{ErrorCode, SnapshotInfo, SourceInfo, format_snapshots_table, format_sources_table};
 use strata_proto::names::{unix_now, utc_compact};
@@ -49,7 +50,7 @@ pub struct RestoreOpts {
     pub full: bool,
 }
 
-fn confirm(prompt: &str, expected: &str) -> anyhow::Result<()> {
+pub(crate) fn confirm(prompt: &str, expected: &str) -> anyhow::Result<()> {
     eprint!("{prompt} Type {expected:?} to confirm: ");
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
@@ -57,6 +58,19 @@ fn confirm(prompt: &str, expected: &str) -> anyhow::Result<()> {
         bail!("not confirmed");
     }
     Ok(())
+}
+
+pub(crate) fn select_snapshot<'a>(
+    snaps: &'a [SnapshotInfo],
+    source: &str,
+    want: Option<&str>,
+) -> anyhow::Result<&'a SnapshotInfo> {
+    let want = want.unwrap_or("latest");
+    if want == "latest" {
+        snaps.last().context("the server has no snapshots of this source")
+    } else {
+        snaps.iter().find(|s| s.name == want).with_context(|| format!("no snapshot {want} of {source}"))
+    }
 }
 
 pub fn source_kind(net: &NetClient, source: &str) -> anyhow::Result<Option<strata_proto::msg::SourceKind>> {
@@ -70,9 +84,6 @@ pub fn source_kind(net: &NetClient, source: &str) -> anyhow::Result<Option<strat
     Ok(None)
 }
 
-/// Receives the chosen snapshot into a new dataset (incrementally, as a clone of a local
-/// snapshot the server also has, when one exists); with `replace`, swaps it into the
-/// original's place and keeps the original under a `-strata-old-<UTC>` name.
 pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOpts) -> anyhow::Result<String> {
     if o.replace && net.role() == Some(Role::RestoreOnly) {
         bail!(
@@ -81,13 +92,11 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOp
         );
     }
     let ds = src.dataset.as_deref().with_context(|| format!("source {} is not a dataset source", o.source))?;
+    if o.replace && o.target.as_deref() == Some(ds) {
+        bail!("--target cannot equal {ds} with --replace; omit --target to stage into a temporary dataset");
+    }
     let snaps = list_snapshots(net, &o.source)?;
-    let want = o.snapshot.as_deref().unwrap_or("latest");
-    let s = if want == "latest" {
-        snaps.last().context("the server has no snapshots of this source")?
-    } else {
-        snaps.iter().find(|s| s.name == want).with_context(|| format!("no snapshot {want} of {}", o.source))?
-    };
+    let s = select_snapshot(&snaps, &o.source, o.snapshot.as_deref())?;
     let target = o.target.clone().unwrap_or_else(|| format!("{ds}-restore-g{}", s.generation));
     if zfs.exists(&target)? {
         bail!("{target} already exists; pick another --target");
@@ -112,15 +121,25 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOp
     // Keep target unmounted during --replace so it never mounts before local_props (canmount,
     // mountpoint) are re-applied onto `ds`; raw streams also arrive with keys unloaded.
     let no_mount = o.replace || src.raw;
-    let mut result = receive(zfs, net, &o.source, src, &target, s, base, no_mount)?;
-    if let Err(Refused::NotAncestor) = result {
-        log::info!("the shared snapshot is not an ancestor of {}; restoring the full snapshot", s.name);
-        result = receive(zfs, net, &o.source, src, &target, s, None, no_mount)?;
-    }
-    match result {
-        Ok(()) => {}
-        Err(Refused::NotAncestor) => bail!("restore failed: the server refused the incremental base"),
-        Err(Refused::Other(e)) => bail!("restore failed: {e}"),
+    let mut backoff = BusyBackoff::restore(1.0);
+    loop {
+        let base_ref = base.as_ref().map(|(srv, loc)| (*srv, loc.as_str()));
+        match receive(zfs, net, &o.source, src, &target, s, base_ref, no_mount)? {
+            Ok(()) => break,
+            Err(Refused::NotAncestor) if base.is_some() => {
+                log::info!("the shared snapshot is not an ancestor of {}; restoring the full snapshot", s.name);
+                base = None;
+            }
+            Err(Refused::NotAncestor) => bail!("restore failed: the server refused the incremental base"),
+            Err(Refused::Busy(retry_after_ms)) => {
+                let Some(wait) = backoff.next_delay(retry_after_ms) else {
+                    bail!("server stayed busy during restore");
+                };
+                log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
+                std::thread::sleep(wait);
+            }
+            Err(Refused::Other(e)) => bail!("restore failed: {e}"),
+        }
     }
     eprintln!("restored {}@{} into {target}", o.source, s.name);
     if o.replace {
@@ -143,12 +162,10 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOp
 
 enum Refused {
     NotAncestor,
+    Busy(u32),
     Other(String),
 }
 
-/// One receive of `s` into `target`, incrementally as a clone of `base`'s local copy when
-/// given. The outer error is a local failure; the inner one is the server's or the
-/// stream's refusal.
 #[allow(clippy::too_many_arguments)]
 fn receive(
     zfs: &dyn Zfs,
@@ -157,17 +174,17 @@ fn receive(
     src: &SourceConfig,
     target: &str,
     s: &SnapshotInfo,
-    base: Option<(&SnapshotInfo, String)>,
+    base: Option<(&SnapshotInfo, &str)>,
     no_mount: bool,
 ) -> anyhow::Result<Result<(), Refused>> {
     if let Some((srv, loc)) = &base {
         log::info!("restoring incrementally from {loc} (= server {})", srv.name);
     }
-    let opts = RecvOpts { resumable: false, no_mount, props: Vec::new(), origin: base.as_ref().map(|b| b.1.clone()) };
+    let opts = RecvOpts { resumable: false, no_mount, props: Vec::new(), origin: base.map(|b| b.1.to_string()) };
     let rx = zfs.receive(target, &opts)?;
     let (pipe1_r, pipe1_w) = strata_zfs::pipe()?;
     let zopts = strata_zfs::ZValidateOpts {
-        fromguid: base.as_ref().map_or(0, |b| b.0.guid),
+        fromguid: base.map_or(0, |b| b.0.guid),
         toguid: Some(s.guid),
         allow_raw: src.raw,
         drop_to_nobody: true,
@@ -175,21 +192,24 @@ fn receive(
     let zval = strata_zfs::ZValidate::spawn(&zopts, pipe1_r, rx.stdin).context("spawning strata-zvalidate")?;
     let mut job = rx.job;
     net.send(
-        &CReq::Restore {
-            source: source.to_string(),
-            snapshot: s.name.clone(),
-            from: base.as_ref().map(|b| b.0.name.clone()),
-        },
+        &CReq::Restore { source: source.to_string(), snapshot: s.name.clone(), from: base.map(|b| b.0.name.clone()) },
         Some(&pipe1_w),
     )?;
     // Close our copy of pipe1.w so strata-zvalidate sees EOF once net-child closes its copy.
     drop(pipe1_w);
     let reply = net.recv()?;
-    let zstatus = zval.wait_graceful(std::time::Duration::from_secs(5)).context("waiting for strata-zvalidate")?;
+    let zstatus = if matches!(reply, CResp::Restored) {
+        zval.wait().context("waiting for strata-zvalidate")?
+    } else {
+        zval.wait_graceful(std::time::Duration::from_secs(5)).context("waiting for strata-zvalidate")?
+    };
     if zstatus != strata_zfs::ZValidateStatus::Ok {
         job.kill();
     }
     let recv = job.wait();
+    if let CResp::Busy { retry_after_ms } = reply {
+        return Ok(Err(Refused::Busy(retry_after_ms)));
+    }
     if matches!(reply, CResp::Error { code: ErrorCode::Conflict, .. }) && base.is_some() {
         return Ok(Err(Refused::NotAncestor));
     }

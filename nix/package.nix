@@ -2,9 +2,7 @@
   lib,
   rustPlatform,
   cmake,
-  pkg-config,
   zfs,
-  zstd,
 }:
 let
   manifest = lib.importTOML ../Cargo.toml;
@@ -23,16 +21,10 @@ rustPlatform.buildRustPackage {
   };
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [
-    cmake
-    pkg-config
-  ];
+  nativeBuildInputs = [ cmake ];
   dontUseCmakeConfigure = true;
   # libzfs_core and libnvpair for the `lzc` feature.
-  buildInputs = [
-    zfs
-    zstd
-  ];
+  buildInputs = [ zfs ];
 
   cargoBuildFlags = [
     "-p"
