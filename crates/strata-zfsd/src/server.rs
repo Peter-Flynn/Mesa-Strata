@@ -24,9 +24,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags};
 use rustix::fs::OFlags;
 use rustix::pipe::PipeFlags;
-use strata_blockio::hash::{
-    HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, block_len, valid_block_size,
-};
+use strata_blockio::hash::{HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, valid_block_size};
 use strata_blockio::pipe::{ReadOp, WriteOp};
 use strata_blockio::store::BlockStore;
 use strata_proto::crypto::{
@@ -527,12 +525,10 @@ impl ExtentBatcher {
 
     fn flush_extent(&mut self) -> Result<(), BlockError> {
         if let Some(offset) = self.pending_ext_off.take() {
-            let op = ReadOp::Extent {
-                offset,
-                hashes: std::mem::take(&mut self.pending_ext_hashes),
-                data: std::mem::take(&mut self.pending_ext_data),
-            };
-            op.write_to(&mut self.pipe).map_err(|e| BlockError::from_blockio(&e))?;
+            let res = ReadOp::write_extent_to(offset, &self.pending_ext_hashes, &self.pending_ext_data, &mut self.pipe);
+            self.pending_ext_hashes.clear();
+            self.pending_ext_data.clear();
+            res.map_err(|e| BlockError::from_blockio(&e))?;
         }
         Ok(())
     }
@@ -549,18 +545,32 @@ impl ExtentBatcher {
         self.flush_discard()
     }
 
-    fn push_block(&mut self, offset: u64, hash: [u8; 16], data: &[u8]) -> Result<(), BlockError> {
+    fn push_extent(&mut self, offset: u64, hashes: &[[u8; 16]], data: &[u8]) -> Result<(), BlockError> {
+        if data.is_empty() {
+            return Ok(());
+        }
         self.flush_discard()?;
         let can_extend = self.pending_ext_off.is_some_and(|start| {
             start + self.pending_ext_data.len() as u64 == offset
                 && self.pending_ext_data.len() + data.len() <= MAX_EXTENT_BYTES
         });
-        if !can_extend {
-            self.flush_extent()?;
-            self.pending_ext_off = Some(offset);
+        if can_extend {
+            self.pending_ext_data.extend_from_slice(data);
+            self.pending_ext_hashes.extend_from_slice(hashes);
+            if self.pending_ext_data.len() == MAX_EXTENT_BYTES {
+                self.flush_extent()?;
+            }
+            return Ok(());
         }
+        self.flush_extent()?;
+        // Full-sized extents bypass `pending_ext_data` and stream directly from `BlockStore::io_buf`.
+        if data.len() == MAX_EXTENT_BYTES {
+            ReadOp::write_extent_to(offset, hashes, data, &mut self.pipe).map_err(|e| BlockError::from_blockio(&e))?;
+            return Ok(());
+        }
+        self.pending_ext_off = Some(offset);
         self.pending_ext_data.extend_from_slice(data);
-        self.pending_ext_hashes.push(hash);
+        self.pending_ext_hashes.extend_from_slice(hashes);
         Ok(())
     }
 
@@ -609,12 +619,50 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), BlockError> {
     Ok(())
 }
 
+fn emit_l0_run(
+    store: &mut BlockStore,
+    batcher: &mut ExtentBatcher,
+    cancelled: &AtomicBool,
+    start_block: u64,
+    l0: &[[u8; 16]],
+    max_run_blocks: usize,
+) -> Result<(), BlockError> {
+    let logical_size = store.logical_size();
+    let bs_u64 = u64::from(store.block_size());
+    let mut i = 0usize;
+    while i < l0.len() {
+        check_cancelled(cancelled)?;
+        if l0[i] == HASH_ZERO {
+            let z_start = i;
+            while i < l0.len() && l0[i] == HASH_ZERO {
+                i += 1;
+            }
+            let start_off = (start_block + z_start as u64) * bs_u64;
+            let end_off = ((start_block + i as u64) * bs_u64).min(logical_size);
+            batcher.push_discard(start_off, end_off - start_off)?;
+        } else {
+            let run_start = i;
+            let limit = (run_start + max_run_blocks).min(l0.len());
+            while i < limit && l0[i] != HASH_ZERO {
+                i += 1;
+            }
+            let blk = start_block + run_start as u64;
+            let hashes = &l0[run_start..i];
+            let data = store.read_extent_slice(blk, hashes).map_err(|e| BlockError::from_blockio(&e))?;
+            batcher.push_extent(blk * bs_u64, hashes, data)?;
+        }
+    }
+    Ok(())
+}
+
 fn block_reader_thread(
     mut store: BlockStore,
     plan: BlockReadPlan,
     pipe: CancelPipeWriter,
     cancelled: &AtomicBool,
 ) -> Result<(), BlockError> {
+    const RANGES_L0_CHUNK: u64 = 4096;
+
     let mut batcher = ExtentBatcher::new(pipe);
     let logical_size = store.logical_size();
     let bs = store.block_size();
@@ -622,7 +670,7 @@ fn block_reader_thread(
     let gb = store.group_blocks() as u64;
     let n_blocks = store.block_count();
     let n_groups = store.group_count();
-    let mut blk_buf = Vec::with_capacity(bs as usize);
+    let max_run_blocks = (MAX_EXTENT_BYTES / bs as usize).max(1);
 
     match plan {
         BlockReadPlan::Full => {
@@ -631,27 +679,27 @@ fn block_reader_thread(
                 check_cancelled(cancelled)?;
                 let chunk = (n_groups - g).min(256) as u32;
                 let l1 = store.read_hash_range(1, g, chunk).map_err(|e| BlockError::from_blockio(&e))?;
-                for (gi, &gh) in l1.iter().enumerate() {
-                    let grp = g + gi as u64;
-                    let start_b = grp * gb;
-                    let end_b = (start_b + gb).min(n_blocks);
-                    if gh == HASH_ZERO {
+                let mut gi = 0usize;
+                while gi < l1.len() {
+                    if l1[gi] == HASH_ZERO {
+                        let start_b = (g + gi as u64) * gb;
+                        let end_b = (start_b + gb).min(n_blocks);
                         let start_off = start_b * bs_u64;
                         let end_off = (end_b * bs_u64).min(logical_size);
                         batcher.push_discard(start_off, end_off - start_off)?;
+                        gi += 1;
                         continue;
                     }
-                    for b in start_b..end_b {
-                        check_cancelled(cancelled)?;
-                        let h = store.read_block(b, &mut blk_buf).map_err(|e| BlockError::from_blockio(&e))?;
-                        let off = b * bs_u64;
-                        if h == HASH_ZERO {
-                            let len = block_len(logical_size, bs, b) as u64;
-                            batcher.push_discard(off, len)?;
-                        } else {
-                            batcher.push_block(off, h, &blk_buf)?;
-                        }
+                    let run_g_start = gi;
+                    while gi < l1.len() && l1[gi] != HASH_ZERO {
+                        gi += 1;
                     }
+                    let run_start_b = (g + run_g_start as u64) * gb;
+                    let run_end_b = ((g + gi as u64) * gb).min(n_blocks);
+                    let l0 = store
+                        .read_hash_range(0, run_start_b, (run_end_b - run_start_b) as u32)
+                        .map_err(|e| BlockError::from_blockio(&e))?;
+                    emit_l0_run(&mut store, &mut batcher, cancelled, run_start_b, &l0, max_run_blocks)?;
                 }
                 g += chunk as u64;
             }
@@ -691,22 +739,40 @@ fn block_reader_thread(
                     } else {
                         Vec::new()
                     };
-                    for (bi, &sb) in s_l0.iter().enumerate() {
-                        check_cancelled(cancelled)?;
-                        let b = start_b + bi as u64;
-                        let fb = f_l0.get(bi).copied().unwrap_or(HASH_ZERO);
+                    let needs_send = |idx: usize| -> bool {
+                        let b = start_b + idx as u64;
+                        let fb = f_l0.get(idx).copied().unwrap_or(HASH_ZERO);
                         let force_send = !same_bs || from_boundary == Some(b) || to_boundary == Some(b);
-                        if !force_send && sb == fb {
+                        force_send || s_l0[idx] != fb
+                    };
+
+                    let mut bi = 0usize;
+                    while bi < s_l0.len() {
+                        check_cancelled(cancelled)?;
+                        if !needs_send(bi) {
                             batcher.flush_all()?;
+                            bi += 1;
                             continue;
                         }
-                        let off = b * bs_u64;
-                        if sb == HASH_ZERO {
-                            let len = block_len(logical_size, bs, b) as u64;
-                            batcher.push_discard(off, len)?;
+                        if s_l0[bi] == HASH_ZERO {
+                            let z_start = bi;
+                            while bi < s_l0.len() && needs_send(bi) && s_l0[bi] == HASH_ZERO {
+                                bi += 1;
+                            }
+                            let start_off = (start_b + z_start as u64) * bs_u64;
+                            let end_off = ((start_b + bi as u64) * bs_u64).min(logical_size);
+                            batcher.push_discard(start_off, end_off - start_off)?;
                         } else {
-                            let h = store.read_block(b, &mut blk_buf).map_err(|e| BlockError::from_blockio(&e))?;
-                            batcher.push_block(off, h, &blk_buf)?;
+                            let run_start = bi;
+                            let limit = (run_start + max_run_blocks).min(s_l0.len());
+                            while bi < limit && needs_send(bi) && s_l0[bi] != HASH_ZERO {
+                                bi += 1;
+                            }
+                            let blk = start_b + run_start as u64;
+                            let hashes = &s_l0[run_start..bi];
+                            let data =
+                                store.read_extent_slice(blk, hashes).map_err(|e| BlockError::from_blockio(&e))?;
+                            batcher.push_extent(blk * bs_u64, hashes, data)?;
                         }
                     }
                 }
@@ -716,17 +782,15 @@ fn block_reader_thread(
         BlockReadPlan::Ranges(ranges) => {
             for (start_block, count) in ranges {
                 batcher.flush_all()?;
-                for i in 0..count as u64 {
+                let mut cur = start_block;
+                let mut rem = u64::from(count);
+                while rem > 0 {
                     check_cancelled(cancelled)?;
-                    let b = start_block + i;
-                    let h = store.read_block(b, &mut blk_buf).map_err(|e| BlockError::from_blockio(&e))?;
-                    let off = b * bs_u64;
-                    if h == HASH_ZERO {
-                        let len = block_len(logical_size, bs, b) as u64;
-                        batcher.push_discard(off, len)?;
-                    } else {
-                        batcher.push_block(off, h, &blk_buf)?;
-                    }
+                    let take = rem.min(RANGES_L0_CHUNK);
+                    let l0 = store.read_hash_range(0, cur, take as u32).map_err(|e| BlockError::from_blockio(&e))?;
+                    emit_l0_run(&mut store, &mut batcher, cancelled, cur, &l0, max_run_blocks)?;
+                    cur += take;
+                    rem -= take;
                 }
             }
         }

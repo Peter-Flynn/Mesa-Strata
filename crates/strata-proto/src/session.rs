@@ -197,8 +197,6 @@ impl TlsWriteHalf {
 pub(crate) struct TlsReadHalf {
     core: Arc<TlsCore>,
     read_sock: BufReader<SharedTcp>,
-    plain: Vec<u8>,
-    pos: usize,
     ct_out: Vec<u8>,
     eof: bool,
     closed: Option<Arc<AtomicBool>>,
@@ -209,25 +207,19 @@ impl Read for TlsReadHalf {
         if out.is_empty() {
             return Ok(0);
         }
-        while self.pos == self.plain.len() {
+        loop {
             if self.eof {
                 return Ok(0);
             }
             // Drain any plaintext already decrypted inside rustls before blocking on the socket.
             {
                 let mut conn = self.core.conn.lock().unwrap();
-                let mut tmp = [0u8; 16384];
-                match conn.reader().read(&mut tmp) {
+                match conn.reader().read(out) {
                     Ok(0) => {
                         self.eof = true;
                         return Ok(0);
                     }
-                    Ok(n) => {
-                        self.plain.clear();
-                        self.plain.extend_from_slice(&tmp[..n]);
-                        self.pos = 0;
-                        break;
-                    }
+                    Ok(n) => return Ok(n),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     Err(e) => return Err(e),
                 }
@@ -243,26 +235,20 @@ impl Read for TlsReadHalf {
                 self.eof = true;
                 return Ok(0);
             }
-            let (consumed, wants_write, peer_closed) = {
+            let (consumed, got, wants_write, peer_closed) = {
                 let mut conn = self.core.conn.lock().unwrap();
                 let mut slice = raw_buf;
                 let n = conn.read_tls(&mut slice)?;
                 let state = conn.process_new_packets().map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-                let avail = state.plaintext_bytes_to_read();
-                if avail > 0 {
-                    self.plain.resize(avail, 0);
-                    let got = conn.reader().read(&mut self.plain)?;
-                    self.plain.truncate(got);
-                    self.pos = 0;
-                }
-                (n, conn.wants_write(), state.peer_has_closed())
+                let got = if state.plaintext_bytes_to_read() > 0 { conn.reader().read(out)? } else { 0 };
+                (n, got, conn.wants_write(), state.peer_has_closed())
             };
             self.read_sock.consume(consumed);
             if wants_write {
                 self.core.flush_tls_out(&mut self.ct_out, true)?;
             }
-            if self.pos < self.plain.len() {
-                break;
+            if got > 0 {
+                return Ok(got);
             }
             if peer_closed {
                 self.eof = true;
@@ -272,10 +258,6 @@ impl Read for TlsReadHalf {
                 return Err(io::Error::new(ErrorKind::InvalidData, "tls reader made no progress"));
             }
         }
-        let n = out.len().min(self.plain.len() - self.pos);
-        out[..n].copy_from_slice(&self.plain[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
     }
 }
 
@@ -301,8 +283,6 @@ impl TlsPreAuth {
         let read = TlsReadHalf {
             core: core.clone(),
             read_sock: BufReader::with_capacity(IO_BUF_SIZE, shared_tcp),
-            plain: Vec::with_capacity(32 * 1024),
-            pos: 0,
             ct_out: Vec::with_capacity(1024),
             eof: false,
             closed: None,
@@ -379,8 +359,52 @@ fn configure_session_socket(stream: &TcpStream, read_timeout: Option<Duration>) 
     Ok(())
 }
 
-fn new_batch_buf() -> Vec<u8> {
-    let mut v = Vec::with_capacity(BATCH_HEADER + BATCH_TARGET + 1024);
+// Leaf lock (never held across I/O or other locks) bounding cached batch buffers to `max_inflight`
+// slots so 1 MiB batches avoid glibc mmap/munmap churn without unbounded RSS growth.
+struct BufPool {
+    bufs: Mutex<Vec<Vec<u8>>>,
+    max_slots: usize,
+}
+
+impl BufPool {
+    fn new(max_slots: usize) -> Self {
+        Self { bufs: Mutex::new(Vec::with_capacity(max_slots)), max_slots }
+    }
+
+    fn take(&self, min_cap: usize) -> Vec<u8> {
+        let mut v = {
+            let mut guard = self.bufs.lock().unwrap();
+            if let Some(idx) = guard.iter().position(|b| b.capacity() >= min_cap) {
+                guard.swap_remove(idx)
+            } else {
+                guard.pop().unwrap_or_else(|| Vec::with_capacity(min_cap))
+            }
+        };
+        v.clear();
+        if v.capacity() < min_cap {
+            v.reserve(min_cap);
+        }
+        v
+    }
+
+    fn put(&self, mut buf: Vec<u8>) {
+        // Allow a single 2x Vec growth past BATCH_TARGET + MAX_MSG (~2 MiB) while still dropping
+        // abnormally oversized buffers.
+        const MAX_POOLED_BUF_CAP: usize = 4 * 1024 * 1024;
+        let cap = buf.capacity();
+        if cap == 0 || cap > MAX_POOLED_BUF_CAP {
+            return;
+        }
+        buf.clear();
+        let mut guard = self.bufs.lock().unwrap();
+        if guard.len() < self.max_slots {
+            guard.push(buf);
+        }
+    }
+}
+
+fn take_batch_buf(pool: &BufPool) -> Vec<u8> {
+    let mut v = pool.take(BATCH_HEADER + BATCH_TARGET + 1024);
     v.resize(BATCH_HEADER, 0);
     v
 }
@@ -427,6 +451,7 @@ struct WShared {
     compression: AtomicU8,
     raw_until: AtomicU64,
     closed: AtomicBool,
+    pool: BufPool,
 }
 
 struct WriteJob {
@@ -442,7 +467,8 @@ fn encode_batch(mut job: WriteJob, shared: &WShared, z: &mut zstd::bulk::Compres
         level.is_some() && raw_len >= MIN_COMPRESS && job.seq >= shared.raw_until.load(Ordering::Relaxed);
     if let (true, Some(lvl)) = (try_compress, level) {
         let limit = raw_len - raw_len * 3 / 100;
-        let mut out = vec![0u8; BATCH_HEADER + limit];
+        let mut out = shared.pool.take(BATCH_HEADER + limit);
+        out.resize(BATCH_HEADER + limit, 0);
         match z
             .set_compression_level(lvl)
             .and_then(|_| z.compress_to_buffer(&job.buf[BATCH_HEADER..], &mut out[BATCH_HEADER..]))
@@ -450,9 +476,11 @@ fn encode_batch(mut job: WriteJob, shared: &WShared, z: &mut zstd::bulk::Compres
             Ok(n) if n < limit => {
                 out.truncate(BATCH_HEADER + n);
                 write_batch_header(&mut out[..BATCH_HEADER], 1, raw_len as u32, n as u32);
+                shared.pool.put(job.buf);
                 return out;
             }
             _ => {
+                shared.pool.put(out);
                 shared.raw_until.fetch_max(job.seq + 1 + RAW_PAUSE_BATCHES, Ordering::Relaxed);
             }
         }
@@ -471,6 +499,7 @@ fn writer_thread(mut tw: TlsWriteHalf, results: Receiver<(u64, Vec<u8>)>, shared
             }
             let flush = !pending.contains_key(&(next + 1));
             let r = tw.write_all_and_flush(&data, flush);
+            shared.pool.put(data);
             let mut st = shared.state.lock().unwrap();
             if let Err(e) = r {
                 st.error.get_or_insert(format!("send failed: {e}"));
@@ -504,12 +533,14 @@ pub struct MsgWriter {
 impl MsgWriter {
     fn new(tw: TlsWriteHalf, shutdown_sock: Arc<TcpStream>, compression: Compression, threads: usize) -> MsgWriter {
         let threads = threads.max(1);
+        let max_inflight = threads as u64 * 2 + 2;
         let shared = Arc::new(WShared {
             state: Mutex::new(WState { written: 0, error: None }),
             cv: Condvar::new(),
             compression: AtomicU8::new(compression.to_u8()),
             raw_until: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            pool: BufPool::new(max_inflight as usize),
         });
         let (job_tx, job_rx) = mpsc::sync_channel::<WriteJob>(threads * 2);
         let job_rx = Arc::new(Mutex::new(job_rx));
@@ -537,10 +568,11 @@ impl MsgWriter {
         drop(res_tx);
         let sh = shared.clone();
         handles.push(std::thread::spawn(move || writer_thread(tw, res_rx, sh)));
+        let batch = take_batch_buf(&shared.pool);
         MsgWriter {
-            batch: new_batch_buf(),
+            batch,
             next_seq: 0,
-            max_inflight: threads as u64 * 2 + 2,
+            max_inflight,
             shared,
             shutdown_sock,
             clean_close: false,
@@ -572,7 +604,7 @@ impl MsgWriter {
             }
         }
         self.check()?;
-        let buf = std::mem::replace(&mut self.batch, new_batch_buf());
+        let buf = std::mem::replace(&mut self.batch, take_batch_buf(&self.shared.pool));
         let job = WriteJob { seq: self.next_seq, buf };
         self.next_seq += 1;
         self.jobs
@@ -673,6 +705,7 @@ struct RShared {
     state: Mutex<RState>,
     cv: Condvar,
     closed: Arc<AtomicBool>,
+    pool: BufPool,
 }
 
 struct ReadJob {
@@ -729,8 +762,10 @@ fn tls_reader_thread(
         if shared.closed.load(Ordering::Acquire) {
             return;
         }
-        let mut payload = vec![0u8; enc_len];
+        let mut payload = shared.pool.take(enc_len);
+        payload.resize(enc_len, 0);
         if let Err(e) = tr.read_exact(&mut payload) {
+            shared.pool.put(payload);
             if !shared.closed.load(Ordering::Acquire) {
                 let _ = res_tx.send((seq, Err(Error::Io(e))));
             }
@@ -748,6 +783,10 @@ fn tls_reader_thread(
 }
 
 impl ParallelReader {
+    fn recycle(&self, buf: Vec<u8>) {
+        self.shared.pool.put(buf);
+    }
+
     fn next_batch(&mut self) -> Result<Vec<u8>> {
         loop {
             if let Some(res) = self.pending.remove(&self.next_seq) {
@@ -823,8 +862,12 @@ impl MsgReader {
         let max_inflight = threads as u64 * 2 + 2;
         let closed = Arc::new(AtomicBool::new(false));
         tr.closed = Some(Arc::clone(&closed));
-        let shared =
-            Arc::new(RShared { state: Mutex::new(RState { consumed: 0, closed: false }), cv: Condvar::new(), closed });
+        let shared = Arc::new(RShared {
+            state: Mutex::new(RState { consumed: 0, closed: false }),
+            cv: Condvar::new(),
+            closed,
+            pool: BufPool::new(max_inflight as usize),
+        });
         let (job_tx, job_rx) = mpsc::sync_channel::<ReadJob>(threads * 2);
         let job_rx = Arc::new(Mutex::new(job_rx));
         let (res_tx, res_rx) = mpsc::channel();
@@ -832,6 +875,7 @@ impl MsgReader {
         for _ in 0..threads {
             let rx = job_rx.clone();
             let tx = res_tx.clone();
+            let sh = shared.clone();
             handles.push(std::thread::spawn(move || {
                 let mut z = zstd::bulk::Decompressor::new().expect("zstd decompressor");
                 loop {
@@ -839,12 +883,20 @@ impl MsgReader {
                         Ok(j) => j,
                         Err(_) => return,
                     };
-                    let mut out = vec![0u8; job.raw_len];
+                    let mut out = sh.pool.take(job.raw_len);
+                    out.resize(job.raw_len, 0);
                     let res = match z.decompress_to_buffer(&job.payload, &mut out) {
                         Ok(n) if n == job.raw_len => Ok(out),
-                        Ok(_) => Err(Error::Protocol("batch decompressed to the wrong length".into())),
-                        Err(e) => Err(Error::Protocol(format!("zstd: {e}"))),
+                        Ok(_) => {
+                            sh.pool.put(out);
+                            Err(Error::Protocol("batch decompressed to the wrong length".into()))
+                        }
+                        Err(e) => {
+                            sh.pool.put(out);
+                            Err(Error::Protocol(format!("zstd: {e}")))
+                        }
                     };
+                    sh.pool.put(job.payload);
                     if tx.send((job.seq, res)).is_err() {
                         return;
                     }
@@ -877,7 +929,11 @@ impl MsgReader {
     fn read_batch(&mut self) -> Result<()> {
         match &mut self.backend {
             ReaderBackend::Sync(sr) => sr.next_batch(&mut self.batch)?,
-            ReaderBackend::Parallel(pr) => self.batch = pr.next_batch()?,
+            ReaderBackend::Parallel(pr) => {
+                let old = std::mem::take(&mut self.batch);
+                pr.recycle(old);
+                self.batch = pr.next_batch()?;
+            }
         }
         self.pos = 0;
         Ok(())
@@ -1138,6 +1194,7 @@ mod tests {
             compression: AtomicU8::new(Compression::Fast.to_u8()),
             raw_until: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            pool: BufPool::new(4),
         };
         let mut noise = vec![0u8; BATCH_HEADER + 100_000];
         getrandom::fill(&mut noise[BATCH_HEADER..]).unwrap();

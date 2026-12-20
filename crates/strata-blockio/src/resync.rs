@@ -9,8 +9,8 @@
 //!    `Discard`, emitting `Checkpoint` every `checkpoint_bytes` (default 256 MiB).
 
 use crate::hash::{
-    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, block_count, canonical_hash,
-    group_count, group_hash, valid_block_size,
+    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, block_count,
+    canonical_hash, group_count, group_hash, valid_block_size,
 };
 use crate::{Error, Result};
 
@@ -55,6 +55,10 @@ pub struct ResyncStats {
 
 pub trait ResyncSource {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()>;
+
+    fn is_zero_range(&mut self, _offset: u64, _len: u64) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub trait ResyncSink {
@@ -85,7 +89,8 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
     let bs = cfg.block_size as u64;
     let bs_usize = cfg.block_size as usize;
     let gb = cfg.group_blocks as u64;
-    let group_bytes = bs_usize * cfg.group_blocks as usize;
+    let gb_usize = cfg.group_blocks as usize;
+    let group_bytes = bs_usize * gb_usize;
     let win_groups = (cfg.window_bytes / group_bytes).max(1) as u64;
     let win_bytes_max =
         usize::try_from(win_groups.saturating_mul(group_bytes as u64).min(cfg.logical_size)).unwrap_or(usize::MAX);
@@ -139,24 +144,32 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
         let win_start_off = win_start_b * bs;
         let win_end_off = (win_end_b * bs).min(cfg.logical_size);
         let win_len = (win_end_off - win_start_off) as usize;
-
-        src.read_at(win_start_off, &mut window[..win_len])?;
-
-        local_l0.clear();
-        local_l0.reserve((win_end_b - win_start_b) as usize);
-        for b in win_start_b..win_end_b {
-            let rel_start = ((b - win_start_b) as usize) * bs_usize;
-            let rel_end = (rel_start + bs_usize).min(win_len);
-            local_l0.push(canonical_hash(&window[rel_start..rel_end]));
-        }
-
-        local_l1.clear();
+        let win_b_count = (win_end_b - win_start_b) as usize;
         let g_count = (win_end_g - win_start_g) as usize;
-        local_l1.reserve(g_count);
-        for gi in 0..g_count {
-            let b_start = gi * cfg.group_blocks as usize;
-            let b_end = (b_start + cfg.group_blocks as usize).min(local_l0.len());
-            local_l1.push(group_hash(&local_l0[b_start..b_end]));
+
+        if src.is_zero_range(win_start_off, win_len as u64)? {
+            local_l0.clear();
+            local_l0.resize(win_b_count, HASH_ZERO);
+            local_l1.clear();
+            local_l1.resize(g_count, HASH_ZERO);
+        } else {
+            src.read_at(win_start_off, &mut window[..win_len])?;
+
+            local_l0.clear();
+            local_l0.reserve(win_b_count);
+            for b in win_start_b..win_end_b {
+                let rel_start = ((b - win_start_b) as usize) * bs_usize;
+                let rel_end = (rel_start + bs_usize).min(win_len);
+                local_l0.push(canonical_hash(&window[rel_start..rel_end]));
+            }
+
+            local_l1.clear();
+            local_l1.reserve(g_count);
+            for gi in 0..g_count {
+                let b_start = gi * gb_usize;
+                let b_end = (b_start + gb_usize).min(local_l0.len());
+                local_l1.push(group_hash(&local_l0[b_start..b_end]));
+            }
         }
 
         let remote_l1 = if cfg.server_has_data {
@@ -173,39 +186,62 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
         };
 
         let mut pending = Pending::None;
-        for (gi, &l_l1) in local_l1.iter().enumerate() {
-            stats.groups_compared += 1;
-            let b_rel_start = gi * cfg.group_blocks as usize;
-            let b_rel_end = (b_rel_start + cfg.group_blocks as usize).min(local_l0.len());
-            let b_count = b_rel_end - b_rel_start;
+        let mut gi = 0usize;
+        while gi < g_count {
+            let l_l1 = local_l1[gi];
             let r_l1 = remote_l1.as_ref().map_or(HASH_ZERO, |v| v[gi]);
+            let b_rel_start = gi * gb_usize;
+            let b_rel_end = (b_rel_start + gb_usize).min(local_l0.len());
 
             if l_l1 == r_l1 {
+                stats.groups_compared += 1;
                 flush_pending(&mut pending, &window, sink, &mut bytes_since_cp, &mut cp_seq, &mut stats)?;
                 stats.groups_matched += 1;
-                stats.blocks_unchanged += b_count as u64;
+                stats.blocks_unchanged += (b_rel_end - b_rel_start) as u64;
+                gi += 1;
                 continue;
             }
 
             // When remote L1 is HASH_ZERO, every remote block in this group is HASH_ZERO; when
             // local L1 is HASH_ZERO, every local block is zero so the group can be discarded
-            // without an extra L0 round trip.
-            let remote_l0: Option<Vec<[u8; 16]>> = if r_l1 != HASH_ZERO && l_l1 != HASH_ZERO {
-                stats.l0_queries += 1;
-                let v = sink.hash_range(0, win_start_b + b_rel_start as u64, b_count as u32)?;
-                if v.len() != b_count {
-                    return Err(Error::Transport(format!(
-                        "truncated L0 HashRangeReply: expected {b_count} entries, got {}",
-                        v.len()
-                    )));
-                }
-                Some(v)
-            } else {
-                None
-            };
+            // without an L0 round trip. Otherwise batch contiguous differing groups up to
+            // MAX_HASH_RANGE blocks into a single L0 HashRange query.
+            let (run_b_start, run_b_end, remote_l0): (usize, usize, Option<Vec<[u8; 16]>>) =
+                if r_l1 != HASH_ZERO && l_l1 != HASH_ZERO {
+                    let run_g_start = gi;
+                    let mut run_g_end = gi + 1;
+                    while run_g_end < g_count {
+                        let next_b_end = ((run_g_end + 1) * gb_usize).min(local_l0.len());
+                        if next_b_end - b_rel_start > MAX_HASH_RANGE as usize {
+                            break;
+                        }
+                        let nl = local_l1[run_g_end];
+                        let nr = remote_l1.as_ref().map_or(HASH_ZERO, |v| v[run_g_end]);
+                        if nl == nr || nr == HASH_ZERO || nl == HASH_ZERO {
+                            break;
+                        }
+                        run_g_end += 1;
+                    }
+                    let run_b_end = (run_g_end * gb_usize).min(local_l0.len());
+                    let run_b_count = run_b_end - b_rel_start;
+                    stats.groups_compared += (run_g_end - run_g_start) as u64;
+                    stats.l0_queries += 1;
+                    let v = sink.hash_range(0, win_start_b + b_rel_start as u64, run_b_count as u32)?;
+                    if v.len() != run_b_count {
+                        return Err(Error::Transport(format!(
+                            "truncated L0 HashRangeReply: expected {run_b_count} entries, got {}",
+                            v.len()
+                        )));
+                    }
+                    gi = run_g_end;
+                    (b_rel_start, run_b_end, Some(v))
+                } else {
+                    stats.groups_compared += 1;
+                    gi += 1;
+                    (b_rel_start, b_rel_end, None)
+                };
 
-            for bi in 0..b_count {
-                let rel_idx = b_rel_start + bi;
+            for (bi, rel_idx) in (run_b_start..run_b_end).enumerate() {
                 let block_idx = win_start_b + rel_idx as u64;
                 let block_off = block_idx * bs;
                 let win_pos = rel_idx * bs_usize;
@@ -426,5 +462,79 @@ mod tests {
             let err = resync(&mut src, &mut sink, &cfg).expect_err("truncated HashRangeReply must fail");
             assert!(matches!(err, Error::Transport(_)), "level {level}: expected Transport error, got {err:?}");
         }
+    }
+
+    #[test]
+    fn zero_range_skips_reads_and_batches_l0_queries() {
+        use crate::hash::is_all_zero;
+
+        struct SparseSliceSource<'a> {
+            data: &'a [u8],
+            reads: usize,
+        }
+
+        impl ResyncSource for SparseSliceSource<'_> {
+            fn is_zero_range(&mut self, offset: u64, len: u64) -> Result<bool> {
+                let s = offset as usize;
+                Ok(is_all_zero(&self.data[s..s + len as usize]))
+            }
+
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+                self.reads += 1;
+                let off = offset as usize;
+                buf.copy_from_slice(&self.data[off..off + buf.len()]);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        // 4 groups (64 blocks); window = 4 groups for L0 batching, then 2 groups for zero-window test.
+        let size = bs_u * 64;
+        let mut image = vec![0u8; size];
+        for g in 0..4 {
+            image[g * 16 * bs_u..(g * 16 + 1) * bs_u].fill((g as u8) + 1);
+        }
+
+        let mut store = BlockStore::open_path(dir.path(), false, Some((size as u64, bs))).unwrap();
+        let cfg_all = ResyncConfig {
+            logical_size: size as u64,
+            block_size: bs,
+            group_blocks: GROUP_BLOCKS,
+            window_bytes: size,
+            checkpoint_bytes: 0,
+            server_has_data: true,
+        };
+        let mut src = SparseSliceSource { data: &image, reads: 0 };
+        let mut sink =
+            StoreSink { store: &mut store, l1_calls: 0, l0_calls: 0, extents: 0, discards: 0, checkpoints: vec![] };
+        resync(&mut src, &mut sink, &cfg_all).unwrap();
+        sink.store.checkpoint().unwrap();
+
+        // Mutate 3 contiguous groups (0, 1, 2) -> all 3 must batch into ONE L0 hash_range query.
+        for g in 0..3 {
+            image[(g * 16 + 2) * bs_u..(g * 16 + 3) * bs_u].fill(0xA0 + g as u8);
+        }
+        let mut src2 = SparseSliceSource { data: &image, reads: 0 };
+        let mut sink2 =
+            StoreSink { store: &mut store, l1_calls: 0, l0_calls: 0, extents: 0, discards: 0, checkpoints: vec![] };
+        let st2 = resync(&mut src2, &mut sink2, &cfg_all).unwrap();
+        sink2.store.checkpoint().unwrap();
+        assert_eq!(st2.groups_matched, 1);
+        assert_eq!(sink2.l0_calls, 1, "3 contiguous differing groups must batch into 1 L0 call");
+        assert_eq!(st2.blocks_sent, 3);
+
+        // Zero groups 2 and 3 (second 2-group window): is_zero_range must skip read_at AND emit Discard.
+        image[32 * bs_u..].fill(0);
+        let cfg_half = ResyncConfig { window_bytes: bs_u * 32, ..cfg_all };
+        let mut src3 = SparseSliceSource { data: &image, reads: 0 };
+        let mut sink3 =
+            StoreSink { store: &mut store, l1_calls: 0, l0_calls: 0, extents: 0, discards: 0, checkpoints: vec![] };
+        let st3 = resync(&mut src3, &mut sink3, &cfg_half).unwrap();
+        sink3.store.checkpoint().unwrap();
+        assert_eq!(src3.reads, 1, "all-zero second window must skip read_at");
+        assert_eq!(st3.blocks_discarded, 32, "remote non-zero groups must still be discarded");
+        assert_eq!(store.read_hash_range(1, 2, 2).unwrap(), vec![HASH_ZERO, HASH_ZERO]);
     }
 }

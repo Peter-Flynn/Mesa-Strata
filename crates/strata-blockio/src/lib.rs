@@ -1,5 +1,6 @@
 pub mod hash;
 pub mod pipe;
+pub mod restore;
 pub mod resync;
 pub mod store;
 

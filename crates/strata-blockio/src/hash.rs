@@ -25,6 +25,10 @@ pub const MAX_EXTENT_BYTES: usize = 512 * 1024;
 pub const MAX_DISCARD_BYTES: u64 = 64 * 1024 * 1024;
 // 64 PiB stays well below i64::MAX so off_t lengths and manifest sizes never overflow.
 pub const MAX_BLOCK_SIZE_BYTES: u64 = 1u64 << 56;
+// Matches wire HashRange cap (strata_proto::local::MAX_CLIENT_HASH_RANGE: 4096 blocks = 256 groups).
+pub const MAX_HASH_RANGE: u32 = 4_096;
+// Matches wire BeginBlockRanges cap (strata_proto::local::BLOCK_RANGES_MAX).
+pub const MAX_RESTORE_RANGES: usize = 128;
 pub const HEADER_LEN: usize = 64;
 pub const HASH_LEN: usize = 16;
 pub const MAGIC_L0: [u8; 8] = *b"STRATAH0";

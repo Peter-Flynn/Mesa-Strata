@@ -127,9 +127,53 @@ struct FileResyncSource<'a> {
     file: &'a File,
     allow_short_eof: bool,
     is_block_dev: bool,
+    is_regular_file: bool,
+    seek_data_unsupported: bool,
+}
+
+impl FileResyncSource<'_> {
+    fn new(file: &File, allow_short_eof: bool) -> FileResyncSource<'_> {
+        let file_type = rustix::fs::fstat(file).ok().map(|st| FileType::from_raw_mode(st.st_mode));
+        FileResyncSource {
+            file,
+            allow_short_eof,
+            is_block_dev: file_type == Some(FileType::BlockDevice),
+            is_regular_file: file_type == Some(FileType::RegularFile),
+            seek_data_unsupported: false,
+        }
+    }
 }
 
 impl ResyncSource for FileResyncSource<'_> {
+    fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
+        if len == 0 {
+            return Ok(true);
+        }
+        if !self.is_regular_file || self.is_block_dev || self.seek_data_unsupported {
+            return Ok(false);
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("is_zero_range offset overflow".into()))?;
+        if i64::try_from(offset).is_err() {
+            return Ok(false);
+        }
+        // `read_at` uses `pread` (offset-independent), and `strata-open` drops its fd right after
+        // passing it, so advancing the open file description offset via `SEEK_DATA` is unshared.
+        loop {
+            match rustix::fs::seek(self.file, rustix::fs::SeekFrom::Data(offset)) {
+                Ok(next_data) => return Ok(next_data >= end),
+                Err(rustix::io::Errno::NXIO) => return Ok(true),
+                Err(rustix::io::Errno::INVAL | rustix::io::Errno::SPIPE | rustix::io::Errno::OPNOTSUPP) => {
+                    self.seek_data_unsupported = true;
+                    return Ok(false);
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(strata_blockio::Error::Io(e.into())),
+            }
+        }
+    }
+
     fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> strata_blockio::Result<()> {
         let start = offset;
         let advise_len = self.is_block_dev.then(|| std::num::NonZeroU64::new(buf.len() as u64)).flatten();
@@ -179,7 +223,7 @@ impl ResyncSink for NetResyncSink<'_> {
     }
 
     fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
-        (WriteOp::Extent { offset, hashes: hashes.to_vec(), data: data.to_vec() }).write_to(&mut self.pipe)
+        WriteOp::write_extent_to(offset, hashes, data, &mut self.pipe)
     }
 
     fn discard(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
@@ -287,8 +331,6 @@ pub fn backup_block(
         server_has_data: server_gen > 0 || in_progress,
     };
 
-    let is_block_dev =
-        rustix::fs::fstat(&opened.file).is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice);
     let mut total_stats = ResyncStats::default();
     let mut consistent_meta = opened.stat_meta;
 
@@ -296,7 +338,7 @@ pub fn backup_block(
         let mut pre_stat = FileStatMeta::from_fd(opened.file.as_fd())?;
         let mut clean = false;
         for attempt in 0..=MAX_LIVE_FILE_RETRIES {
-            let mut rsrc = FileResyncSource { file: &opened.file, allow_short_eof: true, is_block_dev };
+            let mut rsrc = FileResyncSource::new(&opened.file, true);
             let st = resync(&mut rsrc, &mut sink, &cfg)?;
             total_stats.total_blocks = st.total_blocks;
             total_stats.groups_compared += st.groups_compared;
@@ -342,7 +384,7 @@ pub fn backup_block(
             consistent_meta = None;
         }
     } else {
-        let mut rsrc = FileResyncSource { file: &opened.file, allow_short_eof: false, is_block_dev };
+        let mut rsrc = FileResyncSource::new(&opened.file, false);
         total_stats = resync(&mut rsrc, &mut sink, &cfg)?;
     }
 
@@ -372,4 +414,31 @@ pub fn backup_block(
         total_stats.blocks_unchanged
     );
     Ok(BlockBackupOutcome { committed: Some(snapshot), skipped: false, stats: total_stats })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn seek_data_detects_sparse_holes_and_trailing_enxio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.img");
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let mb = 1024 * 1024u64;
+        // Write at 0..4 KiB and 2 MiB..2 MiB+4 KiB; leave 1 MiB..2 MiB and 3 MiB..4 MiB sparse.
+        f.set_len(4 * mb).unwrap();
+        f.write_all(&[0x5Au8; 4096]).unwrap();
+        f.seek(SeekFrom::Start(2 * mb)).unwrap();
+        f.write_all(&[0xA5u8; 4096]).unwrap();
+        f.sync_all().unwrap();
+
+        let ro = File::open(&path).unwrap();
+        let mut src = FileResyncSource::new(&ro, false);
+        assert!(!src.is_zero_range(0, mb).unwrap());
+        assert!(src.is_zero_range(mb, mb).unwrap());
+        assert!(!src.is_zero_range(2 * mb, mb).unwrap());
+        assert!(src.is_zero_range(3 * mb, mb).unwrap(), "trailing sparse hole must return Ok(true) via ENXIO");
+    }
 }

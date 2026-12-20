@@ -1,46 +1,20 @@
-//! Portable block restore pipeline (`Full`, windowed `< 1 MiB` RAM `--delta`, and `--replace` + `Rebase`)
-//! plus Windows raw volume restore target (`FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`).
-//!
-//! Every incoming block's canonical XXH3-128 hash is verified against the server/manifest hash before
-//! any byte is written to the target. `Role::RestoreOnly` sessions attempting `replace == true` are
-//! rejected before touching the target.
+//! Windows service block-restore targets (`FileRestoreTarget` and `VolumeRestoreTarget`)
+//! and `NetSession` transport adapter over `strata_blockio::restore`.
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail, ensure};
-use strata_blockio::hash::{GROUP_BLOCKS, HASH_ZERO, block_count, block_len, canonical_hash, group_count, group_hash};
+use anyhow::bail;
 use strata_blockio::pipe::ReadOp;
+pub use strata_blockio::restore::{BlockRestoreStats, RestoreTarget};
+use strata_blockio::restore::{RestoreEvent, RestoreTransport, restore_delta, restore_full};
 use strata_proto::crypto::Role;
 
 use crate::backup::NetSession;
-use crate::ipc::{BLOCK_RANGES_MAX, BlockRestoreMode};
+use crate::ipc::BlockRestoreMode;
 
-// Windowed delta scan limits: <= 256 KiB read buffer + 64 groups * 16 L0 hashes (~16 KiB) keeps
-// total delta scan memory well under 1 MiB regardless of volume size or 64K/128K block size.
-const DELTA_READ_BUF_BYTES: usize = 256 * 1024;
-const DELTA_WINDOW_GROUPS: u64 = 64;
 const FILE_ZERO_BUF_BYTES: usize = 64 * 1024;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct BlockRestoreStats {
-    pub size_bytes: u64,
-    pub block_size: u32,
-    pub blocks_written: u64,
-    pub blocks_discarded: u64,
-    pub blocks_unchanged: u64,
-    pub extents_received: u64,
-}
-
-pub trait RestoreTarget {
-    fn prepare(&mut self, size_bytes: u64, delta: bool) -> anyhow::Result<()>;
-    fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> anyhow::Result<()>;
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> anyhow::Result<()>;
-    fn zero_range(&mut self, offset: u64, len: u64) -> anyhow::Result<()>;
-    fn finish(&mut self, size_bytes: u64) -> anyhow::Result<()>;
-}
 
 pub struct FileRestoreTarget {
     path: PathBuf,
@@ -57,33 +31,29 @@ impl FileRestoreTarget {
         &self.path
     }
 
-    fn file_mut(&mut self) -> anyhow::Result<&mut File> {
-        self.file.as_mut().context("FileRestoreTarget::prepare not called")
+    fn file_mut(&mut self) -> strata_blockio::Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget::prepare not called")))
     }
 }
 
 impl RestoreTarget for FileRestoreTarget {
-    fn prepare(&mut self, size_bytes: u64, delta: bool) -> anyhow::Result<()> {
+    fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            std::fs::create_dir_all(parent)?;
         }
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(!delta)
-            .open(&self.path)
-            .with_context(|| format!("opening {}", self.path.display()))?;
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(!delta).open(&self.path)?;
         if !delta {
-            f.set_len(size_bytes).with_context(|| format!("sizing {}", self.path.display()))?;
+            f.set_len(size_bytes)?;
         }
         self.file = Some(f);
         Ok(())
     }
 
-    fn read_padded(&mut self, offset: u64, mut buf: &mut [u8]) -> anyhow::Result<()> {
+    fn read_padded(&mut self, offset: u64, mut buf: &mut [u8]) -> strata_blockio::Result<()> {
         let f = self.file_mut()?;
         f.seek(SeekFrom::Start(offset))?;
         while !buf.is_empty() {
@@ -100,15 +70,18 @@ impl RestoreTarget for FileRestoreTarget {
         Ok(())
     }
 
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> anyhow::Result<()> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
         let f = self.file_mut()?;
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(data)?;
         Ok(())
     }
 
-    fn zero_range(&mut self, offset: u64, mut len: u64) -> anyhow::Result<()> {
-        let f = self.file.as_mut().context("FileRestoreTarget::prepare not called")?;
+    fn zero_range(&mut self, offset: u64, mut len: u64) -> strata_blockio::Result<()> {
+        let f = self
+            .file
+            .as_mut()
+            .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget::prepare not called")))?;
         f.seek(SeekFrom::Start(offset))?;
         while len > 0 {
             let n = usize::try_from(len.min(self.zero_buf.len() as u64)).unwrap_or(self.zero_buf.len());
@@ -118,7 +91,7 @@ impl RestoreTarget for FileRestoreTarget {
         Ok(())
     }
 
-    fn finish(&mut self, size_bytes: u64) -> anyhow::Result<()> {
+    fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
         let f = self.file_mut()?;
         f.set_len(size_bytes)?;
         f.sync_data()?;
@@ -126,369 +99,58 @@ impl RestoreTarget for FileRestoreTarget {
     }
 }
 
-fn apply_extent<T: RestoreTarget>(
-    target: &mut T,
-    size_bytes: u64,
-    block_size: u32,
-    offset: u64,
-    data: &[u8],
-    hashes: &[[u8; 16]],
-    mut expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
-) -> anyhow::Result<u64> {
-    let bs = u64::from(block_size);
-    let bs_u = block_size as usize;
-    ensure!(offset.is_multiple_of(bs), "unaligned extent offset {offset} (block_size {bs})");
-    let end = offset.checked_add(data.len() as u64).context("extent offset overflow")?;
-    ensure!(end <= size_bytes, "extent end {end} exceeds image size {size_bytes}");
-    if data.is_empty() {
-        ensure!(hashes.is_empty(), "empty extent with non-empty hashes");
-        return Ok(0);
-    }
-    ensure!(
-        (data.len() as u64).is_multiple_of(bs) || end == size_bytes,
-        "unaligned extent length {} does not reach image size {size_bytes}",
-        data.len()
-    );
-    let n_blocks = (data.len() as u64).div_ceil(bs) as usize;
-    ensure!(hashes.len() == n_blocks, "extent hash count {} != block count {n_blocks}", hashes.len());
-
-    let first_block = offset / bs;
-    // Verify every block's canonical XXH3-128 before writing any byte to the target.
-    for (i, &claimed) in hashes.iter().enumerate() {
-        let b = first_block + i as u64;
-        let start = i * bs_u;
-        let stop = (start + bs_u).min(data.len());
-        let actual = canonical_hash(&data[start..stop]);
-        if actual != claimed {
-            bail!("hash mismatch at block {b} (offset {}): server data failed verification", b * bs);
-        }
-        if let Some(exp) = expected_blocks.as_deref_mut() {
-            let Some(want) = exp.remove(&b) else {
-                bail!("server sent unrequested block {b} during delta restore");
-            };
-            if actual != want {
-                bail!("hash mismatch at block {b}: received hash differs from snapshot manifest");
-            }
-        }
-    }
-
-    let mut i = 0usize;
-    while i < n_blocks {
-        if hashes[i] == HASH_ZERO {
-            let run_start = i;
-            while i < n_blocks && hashes[i] == HASH_ZERO {
-                i += 1;
-            }
-            let byte_start = run_start * bs_u;
-            let byte_end = (i * bs_u).min(data.len());
-            target.zero_range(offset + byte_start as u64, (byte_end - byte_start) as u64)?;
-        } else {
-            let run_start = i;
-            while i < n_blocks && hashes[i] != HASH_ZERO {
-                i += 1;
-            }
-            let byte_start = run_start * bs_u;
-            let byte_end = (i * bs_u).min(data.len());
-            target.write_at(offset + byte_start as u64, &data[byte_start..byte_end])?;
-        }
-    }
-    Ok(n_blocks as u64)
+fn transport_err(e: anyhow::Error) -> strata_blockio::Error {
+    strata_blockio::Error::Transport(format!("{e:#}"))
 }
 
-fn apply_discard<T: RestoreTarget>(
-    target: &mut T,
-    size_bytes: u64,
-    block_size: u32,
-    offset: u64,
-    len: u64,
-    expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
-) -> anyhow::Result<u64> {
-    let bs = u64::from(block_size);
-    ensure!(offset.is_multiple_of(bs), "unaligned discard offset {offset}");
-    let end = offset.checked_add(len).context("discard offset overflow")?;
-    ensure!(end <= size_bytes, "discard end {end} exceeds image size {size_bytes}");
-    if len == 0 {
-        return Ok(0);
-    }
-    ensure!(
-        len.is_multiple_of(bs) || end == size_bytes,
-        "unaligned discard length {len} does not reach image size {size_bytes}"
-    );
-    let first_block = offset / bs;
-    let n_blocks = len.div_ceil(bs);
-    if let Some(exp) = expected_blocks {
-        for i in 0..n_blocks {
-            let b = first_block + i;
-            match exp.remove(&b) {
-                Some(h) if h == HASH_ZERO => {}
-                Some(_) => bail!("server discarded non-zero block {b} during delta restore"),
-                None => bail!("server sent unrequested discard for block {b}"),
-            }
-        }
-    }
-    target.zero_range(offset, len)?;
-    Ok(n_blocks)
+struct SessionRestoreTransport<'a, C: Read + Write, D: Read + Write> {
+    session: &'a mut NetSession<C, D>,
+    source: &'a str,
+    snapshot: &'a str,
 }
 
-fn restore_full<C, D, T>(
-    session: &mut NetSession<C, D>,
-    source: &str,
-    snapshot: &str,
-    target: &mut T,
-) -> anyhow::Result<BlockRestoreStats>
-where
-    C: Read + Write,
-    D: Read + Write,
-    T: RestoreTarget,
-{
-    let (size_bytes, block_size) = session.begin_block_restore(source, snapshot, BlockRestoreMode::Full)?;
-    target.prepare(size_bytes, false)?;
-
-    let mut stats = BlockRestoreStats { size_bytes, block_size, ..Default::default() };
-    let mut saw_done = false;
-    loop {
-        match ReadOp::read_from(session.data_mut())? {
-            Some(ReadOp::Extent { offset, hashes, data }) => {
-                let n = apply_extent(target, size_bytes, block_size, offset, &data, &hashes, None)?;
-                stats.blocks_written += n;
-                stats.extents_received += 1;
-            }
-            Some(ReadOp::Discard { offset, len }) => {
-                let n = apply_discard(target, size_bytes, block_size, offset, len, None)?;
-                stats.blocks_discarded += n;
-            }
-            Some(ReadOp::Done) => {
+impl<C: Read + Write, D: Read + Write> SessionRestoreTransport<'_, C, D> {
+    fn run_stream(
+        &mut self,
+        mode: BlockRestoreMode,
+        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+    ) -> strata_blockio::Result<()> {
+        let (size_bytes, block_size) =
+            self.session.begin_block_restore(self.source, self.snapshot, mode).map_err(transport_err)?;
+        on_event(RestoreEvent::Ready { size_bytes, block_size })?;
+        let mut saw_done = false;
+        while let Some(op) = ReadOp::read_from(self.session.data_mut())? {
+            if matches!(op, ReadOp::Done) {
                 saw_done = true;
                 break;
             }
-            None => break,
+            on_event(RestoreEvent::Op(op))?;
         }
+        self.session.finish_block_restore(saw_done).map_err(transport_err)
     }
-    session.finish_block_restore(saw_done)?;
-    target.finish(size_bytes)?;
-    Ok(stats)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fetch_delta_ranges<C, D, T>(
-    session: &mut NetSession<C, D>,
-    source: &str,
-    snapshot: &str,
-    target: &mut T,
-    size_bytes: u64,
-    block_size: u32,
-    diff_ranges: &mut Vec<(u64, u32)>,
-    expected_blocks: &mut BTreeMap<u64, [u8; 16]>,
-    stats: &mut BlockRestoreStats,
-) -> anyhow::Result<()>
-where
-    C: Read + Write,
-    D: Read + Write,
-    T: RestoreTarget,
-{
-    if diff_ranges.is_empty() {
-        ensure!(expected_blocks.is_empty(), "expected_blocks non-empty with no diff ranges");
-        return Ok(());
-    }
-    for chunk in diff_ranges.chunks(BLOCK_RANGES_MAX) {
-        let (got_sz, got_bs) =
-            session.begin_block_restore(source, snapshot, BlockRestoreMode::Ranges { ranges: chunk.to_vec() })?;
-        ensure!(
-            got_sz == size_bytes && got_bs == block_size,
-            "snapshot geometry changed mid-restore ({got_sz}/{got_bs} vs {size_bytes}/{block_size})"
-        );
-        let mut saw_done = false;
-        loop {
-            match ReadOp::read_from(session.data_mut())? {
-                Some(ReadOp::Extent { offset, hashes, data }) => {
-                    let n =
-                        apply_extent(target, size_bytes, block_size, offset, &data, &hashes, Some(expected_blocks))?;
-                    stats.blocks_written += n;
-                    stats.extents_received += 1;
-                }
-                Some(ReadOp::Discard { offset, len }) => {
-                    let n = apply_discard(target, size_bytes, block_size, offset, len, Some(expected_blocks))?;
-                    stats.blocks_discarded += n;
-                }
-                Some(ReadOp::Done) => {
-                    saw_done = true;
-                    break;
-                }
-                None => break,
-            }
-        }
-        session.finish_block_restore(saw_done)?;
-    }
-    ensure!(
-        expected_blocks.is_empty(),
-        "server omitted {} requested block(s) during delta restore",
-        expected_blocks.len()
-    );
-    diff_ranges.clear();
-    Ok(())
-}
-
-fn restore_delta<C, D, T>(
-    session: &mut NetSession<C, D>,
-    source: &str,
-    snapshot: &str,
-    target: &mut T,
-) -> anyhow::Result<BlockRestoreStats>
-where
-    C: Read + Write,
-    D: Read + Write,
-    T: RestoreTarget,
-{
-    // Empty `Ranges` probes exact `(size_bytes, block_size)` and warms the server's RO clone.
-    let (size_bytes, block_size) =
-        session.begin_block_restore(source, snapshot, BlockRestoreMode::Ranges { ranges: Vec::new() })?;
-    let mut saw_done = false;
-    while let Some(op) = ReadOp::read_from(session.data_mut())? {
-        if matches!(op, ReadOp::Done) {
-            saw_done = true;
-            break;
-        }
-    }
-    session.finish_block_restore(saw_done)?;
-
-    target.prepare(size_bytes, true)?;
-
-    let mut stats = BlockRestoreStats { size_bytes, block_size, ..Default::default() };
-    if size_bytes == 0 {
-        target.finish(0)?;
-        return Ok(stats);
+impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionRestoreTransport<'_, C, D> {
+    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
+        self.session
+            .hash_range(Some(self.source), Some(self.snapshot), level, start_index, count)
+            .map_err(transport_err)
     }
 
-    let bs = u64::from(block_size);
-    let bs_u = block_size as usize;
-    let gb = u64::from(GROUP_BLOCKS);
-    let n_blocks = block_count(size_bytes, block_size);
-    let n_groups = group_count(n_blocks, GROUP_BLOCKS);
-
-    let blocks_per_read = (DELTA_READ_BUF_BYTES / bs_u).max(1);
-    let mut read_buf = vec![0u8; blocks_per_read * bs_u];
-    let mut local_l0: Vec<[u8; 16]> = Vec::with_capacity((DELTA_WINDOW_GROUPS * gb) as usize);
-    let mut local_l1: Vec<[u8; 16]> = Vec::with_capacity(DELTA_WINDOW_GROUPS as usize);
-    let mut diff_ranges: Vec<(u64, u32)> = Vec::new();
-    let mut expected_blocks: BTreeMap<u64, [u8; 16]> = BTreeMap::new();
-
-    let mut win_start_g = 0u64;
-    while win_start_g < n_groups {
-        let win_end_g = (win_start_g + DELTA_WINDOW_GROUPS).min(n_groups);
-        let win_start_b = win_start_g * gb;
-        let win_end_b = (win_end_g * gb).min(n_blocks);
-
-        // Stream local target in <= 256 KiB chunks so delta scan RAM stays strictly < 1 MiB.
-        local_l0.clear();
-        let mut cur_b = win_start_b;
-        while cur_b < win_end_b {
-            let chunk_b = (win_end_b - cur_b).min(blocks_per_read as u64);
-            let chunk_off = cur_b * bs;
-            let chunk_end = ((cur_b + chunk_b) * bs).min(size_bytes);
-            let chunk_len = (chunk_end - chunk_off) as usize;
-            target.read_padded(chunk_off, &mut read_buf[..chunk_len])?;
-            for bi in 0..(chunk_b as usize) {
-                let s = bi * bs_u;
-                let e = (s + bs_u).min(chunk_len);
-                local_l0.push(canonical_hash(&read_buf[s..e]));
-            }
-            cur_b += chunk_b;
-        }
-
-        local_l1.clear();
-        let g_count = (win_end_g - win_start_g) as usize;
-        for gi in 0..g_count {
-            let b_start = gi * GROUP_BLOCKS as usize;
-            let b_end = (b_start + GROUP_BLOCKS as usize).min(local_l0.len());
-            local_l1.push(group_hash(&local_l0[b_start..b_end]));
-        }
-
-        let remote_l1 = session.hash_range(Some(source), Some(snapshot), 1, win_start_g, g_count as u32)?;
-        ensure!(
-            remote_l1.len() == g_count,
-            "truncated L1 HashRangeReply from server: expected {g_count} entries, got {}",
-            remote_l1.len()
-        );
-
-        for (gi, &l_l1) in local_l1.iter().enumerate() {
-            let b_rel_start = gi * GROUP_BLOCKS as usize;
-            let b_rel_end = (b_rel_start + GROUP_BLOCKS as usize).min(local_l0.len());
-            let b_count = b_rel_end - b_rel_start;
-            let group_start_b = win_start_b + b_rel_start as u64;
-            let r_l1 = remote_l1[gi];
-
-            if l_l1 == r_l1 {
-                stats.blocks_unchanged += b_count as u64;
-                continue;
-            }
-            if r_l1 == HASH_ZERO {
-                let start_off = group_start_b * bs;
-                let end_off = ((group_start_b + b_count as u64) * bs).min(size_bytes);
-                target.zero_range(start_off, end_off - start_off)?;
-                stats.blocks_discarded += b_count as u64;
-                continue;
-            }
-
-            let remote_l0 = session.hash_range(Some(source), Some(snapshot), 0, group_start_b, b_count as u32)?;
-            ensure!(
-                remote_l0.len() == b_count,
-                "truncated L0 HashRangeReply from server: expected {b_count} entries, got {}",
-                remote_l0.len()
-            );
-
-            for bi in 0..b_count {
-                let b = group_start_b + bi as u64;
-                let l_h = local_l0[b_rel_start + bi];
-                let r_h = remote_l0[bi];
-                if l_h == r_h {
-                    stats.blocks_unchanged += 1;
-                } else if r_h == HASH_ZERO {
-                    let len = block_len(size_bytes, block_size, b) as u64;
-                    target.zero_range(b * bs, len)?;
-                    stats.blocks_discarded += 1;
-                } else {
-                    let coalesced = matches!(
-                        diff_ranges.last(),
-                        Some(&(start, cnt)) if start + u64::from(cnt) == b && cnt < u32::MAX
-                    );
-                    if !coalesced && diff_ranges.len() >= BLOCK_RANGES_MAX {
-                        fetch_delta_ranges(
-                            session,
-                            source,
-                            snapshot,
-                            target,
-                            size_bytes,
-                            block_size,
-                            &mut diff_ranges,
-                            &mut expected_blocks,
-                            &mut stats,
-                        )?;
-                    }
-                    expected_blocks.insert(b, r_h);
-                    match diff_ranges.last_mut() {
-                        Some((start, cnt)) if *start + u64::from(*cnt) == b && *cnt < u32::MAX => *cnt += 1,
-                        _ => diff_ranges.push((b, 1)),
-                    }
-                }
-            }
-        }
-
-        fetch_delta_ranges(
-            session,
-            source,
-            snapshot,
-            target,
-            size_bytes,
-            block_size,
-            &mut diff_ranges,
-            &mut expected_blocks,
-            &mut stats,
-        )?;
-        win_start_g = win_end_g;
+    fn stream_full(
+        &mut self,
+        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+    ) -> strata_blockio::Result<()> {
+        self.run_stream(BlockRestoreMode::Full, on_event)
     }
 
-    target.finish(size_bytes)?;
-    Ok(stats)
+    fn stream_ranges(
+        &mut self,
+        ranges: &[(u64, u32)],
+        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+    ) -> strata_blockio::Result<()> {
+        self.run_stream(BlockRestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
+    }
 }
 
 pub fn run_block_restore<C, D, T>(
@@ -511,10 +173,9 @@ where
         );
     }
 
-    let stats = if delta {
-        restore_delta(session, source, snapshot, target)?
-    } else {
-        restore_full(session, source, snapshot, target)?
+    let stats = {
+        let mut transport = SessionRestoreTransport { session, source, snapshot };
+        if delta { restore_delta(&mut transport, target)? } else { restore_full(&mut transport, target)? }
     };
 
     if replace {
@@ -529,6 +190,7 @@ pub use win_volume::VolumeRestoreTarget;
 
 #[cfg(windows)]
 mod win_volume {
+    use std::io;
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
     use std::time::Duration;
@@ -554,6 +216,10 @@ mod win_volume {
 
     const LOCK_RETRIES: usize = 5;
     const LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
+
+    fn volume_err(e: anyhow::Error) -> strata_blockio::Error {
+        strata_blockio::Error::Io(io::Error::other(format!("{e:#}")))
+    }
 
     fn ioctl_no_data(handle: HANDLE, code: u32) -> Result<(), u32> {
         let mut returned = 0u32;
@@ -693,10 +359,8 @@ mod win_volume {
             );
             Ok(())
         }
-    }
 
-    impl RestoreTarget for VolumeRestoreTarget {
-        fn prepare(&mut self, size_bytes: u64, _delta: bool) -> anyhow::Result<()> {
+        fn prepare_inner(&mut self, size_bytes: u64) -> anyhow::Result<()> {
             ensure!(
                 self.volume_size >= size_bytes,
                 "target volume {} ({} bytes) is smaller than snapshot ({size_bytes} bytes)",
@@ -742,7 +406,7 @@ mod win_volume {
             Ok(())
         }
 
-        fn read_padded(&mut self, mut offset: u64, mut buf: &mut [u8]) -> anyhow::Result<()> {
+        fn read_padded_inner(&mut self, mut offset: u64, mut buf: &mut [u8]) -> anyhow::Result<()> {
             let sector = self.bytes_per_sector;
             ensure!(offset.is_multiple_of(sector as u64), "unaligned volume read offset {offset}");
             let max_chunk = (self.io_buf.len() / sector) * sector;
@@ -766,7 +430,7 @@ mod win_volume {
             Ok(())
         }
 
-        fn write_at(&mut self, mut offset: u64, mut data: &[u8]) -> anyhow::Result<()> {
+        fn write_at_inner(&mut self, mut offset: u64, mut data: &[u8]) -> anyhow::Result<()> {
             let sector = self.bytes_per_sector;
             ensure!(offset.is_multiple_of(sector as u64), "unaligned volume write offset {offset}");
             let max_chunk = (self.io_buf.len() / sector) * sector;
@@ -791,7 +455,7 @@ mod win_volume {
             Ok(())
         }
 
-        fn zero_range(&mut self, mut offset: u64, mut len: u64) -> anyhow::Result<()> {
+        fn zero_range_inner(&mut self, mut offset: u64, mut len: u64) -> anyhow::Result<()> {
             let sector = self.bytes_per_sector;
             ensure!(offset.is_multiple_of(sector as u64), "unaligned volume discard offset {offset}");
             let max_chunk = (self.zero_buf.len() / sector) * sector;
@@ -812,12 +476,34 @@ mod win_volume {
             Ok(())
         }
 
-        fn finish(&mut self, _size_bytes: u64) -> anyhow::Result<()> {
+        fn finish_inner(&mut self) -> anyhow::Result<()> {
             // SAFETY: `self.handle` is a valid writable volume handle.
             if unsafe { FlushFileBuffers(self.handle.as_raw()) } == 0 {
                 return Err(last_os_error()).with_context(|| format!("FlushFileBuffers({})", self.device_path));
             }
             Ok(())
+        }
+    }
+
+    impl RestoreTarget for VolumeRestoreTarget {
+        fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
+            self.prepare_inner(size_bytes).map_err(volume_err)
+        }
+
+        fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            self.read_padded_inner(offset, buf).map_err(volume_err)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+            self.write_at_inner(offset, data).map_err(volume_err)
+        }
+
+        fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+            self.zero_range_inner(offset, len).map_err(volume_err)
+        }
+
+        fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
+            self.finish_inner().map_err(volume_err)
         }
     }
 
@@ -832,63 +518,5 @@ mod win_volume {
                 self.locked = false;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct MemTarget(Vec<u8>);
-
-    impl RestoreTarget for MemTarget {
-        fn prepare(&mut self, size_bytes: u64, delta: bool) -> anyhow::Result<()> {
-            if !delta {
-                self.0.resize(size_bytes as usize, 0);
-            }
-            Ok(())
-        }
-        fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
-            let start = offset as usize;
-            let avail = self.0.len().saturating_sub(start).min(buf.len());
-            buf[..avail].copy_from_slice(&self.0[start..start + avail]);
-            buf[avail..].fill(0);
-            Ok(())
-        }
-        fn write_at(&mut self, offset: u64, data: &[u8]) -> anyhow::Result<()> {
-            let start = offset as usize;
-            if start + data.len() > self.0.len() {
-                self.0.resize(start + data.len(), 0);
-            }
-            self.0[start..start + data.len()].copy_from_slice(data);
-            Ok(())
-        }
-        fn zero_range(&mut self, offset: u64, len: u64) -> anyhow::Result<()> {
-            let start = offset as usize;
-            let end = start + len as usize;
-            if end > self.0.len() {
-                self.0.resize(end, 0);
-            }
-            self.0[start..end].fill(0);
-            Ok(())
-        }
-        fn finish(&mut self, size_bytes: u64) -> anyhow::Result<()> {
-            self.0.resize(size_bytes as usize, 0);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn rejects_corrupted_extent_before_mutating_target() {
-        let orig = vec![0x11u8; 8192];
-        let mut target = MemTarget(orig.clone());
-        let mut data = vec![0x22u8; 4096];
-        data.extend_from_slice(&vec![0x33u8; 4096]);
-        // Block 0 hash is valid, block 1 hash is corrupted -> entire extent must fail without writing block 0.
-        let hashes = [canonical_hash(&data[..4096]), [0xFF; 16]];
-        let err = apply_extent(&mut target, 8192, 4096, 0, &data, &hashes, None)
-            .expect_err("corrupted block must be rejected");
-        assert!(err.to_string().contains("hash mismatch"), "{err}");
-        assert_eq!(target.0, orig, "target was mutated despite XXH3-128 hash mismatch");
     }
 }

@@ -762,17 +762,15 @@ impl BlockStore {
         let actual = (total - start_index).min(count as u64) as usize;
 
         if level == 0 {
-            let mut raw = vec![0u8; actual * HASH_LEN];
-            pread_exact(&self.hashes, HEADER_LEN as u64 + start_index * HASH_LEN as u64, &mut raw)?;
-            let mut out = raw.as_chunks::<HASH_LEN>().0.to_vec();
+            let mut out = vec![[0u8; HASH_LEN]; actual];
+            pread_exact(&self.hashes, HEADER_LEN as u64 + start_index * HASH_LEN as u64, out.as_flattened_mut())?;
             for (&idx, &h) in self.dirty_l0.range(start_index..start_index + actual as u64) {
                 out[(idx - start_index) as usize] = h;
             }
             Ok(out)
         } else {
-            let mut raw = vec![0u8; actual * HASH_LEN];
-            pread_exact(&self.hashes_l1, HEADER_LEN as u64 + start_index * HASH_LEN as u64, &mut raw)?;
-            let mut out = raw.as_chunks::<HASH_LEN>().0.to_vec();
+            let mut out = vec![[0u8; HASH_LEN]; actual];
+            pread_exact(&self.hashes_l1, HEADER_LEN as u64 + start_index * HASH_LEN as u64, out.as_flattened_mut())?;
             let gb = self.group_blocks as u64;
             for (i, slot) in out.iter_mut().enumerate() {
                 let g = start_index + i as u64;
@@ -819,6 +817,50 @@ impl BlockStore {
         Ok(actual)
     }
 
+    /// Reads a contiguous non-zero run of blocks starting at `start_block` into `io_buf` in a
+    /// single `pread`, verifies each block against `expected_l0`, and returns the borrowed slice.
+    pub fn read_extent_slice(&mut self, start_block: u64, expected_l0: &[[u8; 16]]) -> Result<&[u8]> {
+        if expected_l0.is_empty() {
+            return Ok(&[]);
+        }
+        let n_blocks = self.block_count();
+        let end_block = start_block
+            .checked_add(expected_l0.len() as u64)
+            .ok_or_else(|| Error::InvalidGeometry("extent block range overflow".into()))?;
+        if end_block > n_blocks {
+            return Err(Error::InvalidGeometry(format!(
+                "extent block range {start_block}..{end_block} out of range (count {n_blocks})"
+            )));
+        }
+        for (i, &h) in expected_l0.iter().enumerate() {
+            if h == HASH_ZERO {
+                return Err(Error::InvalidGeometry(format!(
+                    "read_extent_slice requires non-zero expected hash at block {}",
+                    start_block + i as u64
+                )));
+            }
+        }
+        let bs = self.block_size as u64;
+        let bs_u = self.block_size as usize;
+        let start_off = start_block * bs;
+        let end_off = (end_block * bs).min(self.logical_size);
+        let total_len = usize::try_from(end_off - start_off)
+            .map_err(|_| Error::InvalidGeometry("extent byte length overflow".into()))?;
+        if total_len > MAX_EXTENT_BYTES {
+            return Err(Error::InvalidGeometry(format!("extent byte length {total_len} exceeds {MAX_EXTENT_BYTES}")));
+        }
+        self.pread_data(start_off, total_len)?;
+        for (i, &expected) in expected_l0.iter().enumerate() {
+            let slice_start = i * bs_u;
+            let slice_end = (slice_start + bs_u).min(total_len);
+            let actual = canonical_hash(&self.io_buf[slice_start..slice_end]);
+            if actual != expected {
+                return Err(Error::HashMismatch { block: start_block + i as u64 });
+            }
+        }
+        Ok(&self.io_buf[..total_len])
+    }
+
     pub fn copy_to(&mut self, dst: &mut BlockStore) -> Result<()> {
         if self.block_size != dst.block_size {
             return Err(Error::InvalidGeometry(format!(
@@ -833,22 +875,14 @@ impl BlockStore {
         let n_groups = self.group_count();
         let bs = self.block_size as u64;
         let gb = self.group_blocks as u64;
-        let max_batch_blocks = (MAX_EXTENT_BYTES / self.block_size as usize).max(1);
+        let max_run_blocks = (MAX_EXTENT_BYTES / self.block_size as usize).max(1);
 
-        let mut block_buf = Vec::with_capacity(self.block_size as usize);
-        let mut batch_data = Vec::with_capacity(MAX_EXTENT_BYTES);
-        let mut batch_hashes = Vec::with_capacity(max_batch_blocks);
-        let mut batch_start_block: Option<u64> = None;
-
-        let flush = |dst: &mut BlockStore,
-                     start: &mut Option<u64>,
-                     data: &mut Vec<u8>,
-                     hashes: &mut Vec<[u8; 16]>|
-         -> Result<()> {
-            if let Some(sb) = start.take() {
-                dst.write_extent(sb * bs, data, hashes)?;
-                data.clear();
-                hashes.clear();
+        let discard_chunked = |dst: &mut BlockStore, mut off: u64, mut len: u64| -> Result<()> {
+            while len > 0 {
+                let take = len.min(MAX_DISCARD_BYTES);
+                dst.discard(off, take)?;
+                off += take;
+                len -= take;
             }
             Ok(())
         };
@@ -858,37 +892,68 @@ impl BlockStore {
             let chunk = (n_groups - g).min(256) as u32;
             let src_l1 = self.read_hash_range(1, g, chunk)?;
             let dst_l1 = dst.read_hash_range(1, g, chunk)?;
-            for (gi, (&sh, &dh)) in src_l1.iter().zip(dst_l1.iter()).enumerate() {
-                let grp = g + gi as u64;
-                if sh == HASH_ZERO && dh == HASH_ZERO {
-                    flush(dst, &mut batch_start_block, &mut batch_data, &mut batch_hashes)?;
+            let mut gi = 0usize;
+            while gi < src_l1.len() {
+                let sh = src_l1[gi];
+                let dh = dst_l1[gi];
+                if sh == HASH_ZERO {
+                    if dh != HASH_ZERO {
+                        let start_b = (g + gi as u64) * gb;
+                        let end_b = (start_b + gb).min(n_blocks);
+                        let start_off = start_b * bs;
+                        let end_off = (end_b * bs).min(self.logical_size);
+                        discard_chunked(dst, start_off, end_off - start_off)?;
+                    }
+                    gi += 1;
                     continue;
                 }
-                let start_b = grp * gb;
-                let end_b = (start_b + gb).min(n_blocks);
-                for b in start_b..end_b {
-                    let h = self.read_block(b, &mut block_buf)?;
-                    if h == HASH_ZERO {
-                        flush(dst, &mut batch_start_block, &mut batch_data, &mut batch_hashes)?;
-                        if dh != HASH_ZERO {
-                            let len = block_len(self.logical_size, self.block_size, b) as u64;
-                            dst.discard(b * bs, len)?;
+                let run_g_start = gi;
+                while gi < src_l1.len() && src_l1[gi] != HASH_ZERO {
+                    gi += 1;
+                }
+                let run_start_b = (g + run_g_start as u64) * gb;
+                let run_end_b = ((g + gi as u64) * gb).min(n_blocks);
+                let src_l0 = self.read_hash_range(0, run_start_b, (run_end_b - run_start_b) as u32)?;
+
+                let mut i = 0usize;
+                while i < src_l0.len() {
+                    if src_l0[i] == HASH_ZERO {
+                        let mut z_off: Option<(u64, u64)> = None;
+                        while i < src_l0.len() && src_l0[i] == HASH_ZERO {
+                            let b = run_start_b + i as u64;
+                            if dst_l1[(b / gb - g) as usize] != HASH_ZERO {
+                                let off = b * bs;
+                                let len = block_len(self.logical_size, self.block_size, b) as u64;
+                                match &mut z_off {
+                                    Some((s, l)) if *s + *l == off => *l += len,
+                                    Some((s, l)) => {
+                                        let (so, sl) = (*s, *l);
+                                        discard_chunked(dst, so, sl)?;
+                                        z_off = Some((off, len));
+                                    }
+                                    None => z_off = Some((off, len)),
+                                }
+                            }
+                            i += 1;
                         }
-                        continue;
+                        if let Some((so, sl)) = z_off {
+                            discard_chunked(dst, so, sl)?;
+                        }
+                    } else {
+                        let run_start = i;
+                        let limit = (run_start + max_run_blocks).min(src_l0.len());
+                        while i < limit && src_l0[i] != HASH_ZERO {
+                            i += 1;
+                        }
+                        let blk = run_start_b + run_start as u64;
+                        let hashes = &src_l0[run_start..i];
+                        let data = self.read_extent_slice(blk, hashes)?;
+                        dst.write_extent(blk * bs, data, hashes)?;
                     }
-                    let contiguous = batch_start_block.is_some_and(|sb| sb + batch_hashes.len() as u64 == b)
-                        && batch_data.len() + block_buf.len() <= MAX_EXTENT_BYTES;
-                    if !contiguous {
-                        flush(dst, &mut batch_start_block, &mut batch_data, &mut batch_hashes)?;
-                        batch_start_block = Some(b);
-                    }
-                    batch_data.extend_from_slice(&block_buf);
-                    batch_hashes.push(h);
                 }
             }
             g += chunk as u64;
         }
-        flush(dst, &mut batch_start_block, &mut batch_data, &mut batch_hashes)?;
         dst.checkpoint()
     }
 
@@ -1358,5 +1423,38 @@ mod tests {
         let mut resumed2 = BlockStore::open_path(dir.path(), false, None).unwrap();
         resumed2.rebuild_l1_from_l0().unwrap();
         assert_eq!(std::fs::metadata(&data_path).unwrap().len(), size);
+    }
+
+    #[test]
+    fn read_extent_slice_handles_tail_and_detects_bitrot() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let size = bs as u64 * 2 + 777;
+        let mut st = BlockStore::open_path(dir.path(), false, Some((size, bs))).unwrap();
+
+        let b0 = vec![0x11u8; bs as usize];
+        let b1 = vec![0x22u8; bs as usize];
+        let tail = vec![0x33u8; 777];
+        let hashes = [canonical_hash(&b0), canonical_hash(&b1), canonical_hash(&tail)];
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&b0);
+        combined.extend_from_slice(&b1);
+        combined.extend_from_slice(&tail);
+        st.write_extent(0, &combined, &hashes).unwrap();
+        st.checkpoint().unwrap();
+
+        assert_eq!(st.read_extent_slice(0, &hashes).unwrap(), combined.as_slice());
+        assert_eq!(st.read_extent_slice(2, &hashes[2..]).unwrap(), tail.as_slice());
+        assert!(matches!(st.read_extent_slice(0, &[HASH_ZERO]), Err(Error::InvalidGeometry(_))));
+        assert!(matches!(st.read_extent_slice(2, &hashes[..2]), Err(Error::InvalidGeometry(_))));
+
+        // Corrupt a byte in block 1 and verify HashMismatch identifies block 1.
+        drop(st);
+        let data_path = dir.path().join("data");
+        let mut raw = std::fs::read(&data_path).unwrap();
+        raw[bs as usize + 10] ^= 0xFF;
+        std::fs::write(&data_path, &raw).unwrap();
+        let mut ro = BlockStore::open_path(dir.path(), true, None).unwrap();
+        assert!(matches!(ro.read_extent_slice(0, &hashes), Err(Error::HashMismatch { block: 1 })));
     }
 }

@@ -276,7 +276,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                 data.len()
             )));
         }
-        (WriteOp::Extent { offset, hashes: hashes.to_vec(), data: data.to_vec() }).write_to(&mut self.data)
+        WriteOp::write_extent_to(offset, hashes, data, &mut self.data)
     }
 
     pub fn write_discard(&mut self, mut offset: u64, mut len: u64) -> strata_blockio::Result<()> {
@@ -508,6 +508,16 @@ struct CancellableSource<'a, S> {
 
 #[cfg(windows)]
 impl<S: ResyncSource> ResyncSource for CancellableSource<'_, S> {
+    fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
+        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(strata_blockio::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "volume backup cancelled",
+            )));
+        }
+        self.inner.is_zero_range(offset, len)
+    }
+
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
         if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(strata_blockio::Error::Io(std::io::Error::new(
@@ -524,6 +534,10 @@ pub struct DynResyncSource<'a>(&'a mut dyn ResyncSource);
 
 #[cfg(windows)]
 impl ResyncSource for DynResyncSource<'_> {
+    fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
+        self.0.is_zero_range(offset, len)
+    }
+
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
         self.0.read_at(offset, buf)
     }

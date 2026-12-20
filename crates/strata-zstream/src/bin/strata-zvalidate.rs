@@ -6,7 +6,7 @@
 //! - `2`: truncated EOF before `DRR_END` (caller keeps `zfs receive -s` resume state).
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
 use std::process::exit;
@@ -16,6 +16,21 @@ use strata_zstream::{Expect, PushError, Validator};
 const EXIT_OK: i32 = 0;
 const EXIT_INVALID: i32 = 1;
 const EXIT_TRUNCATED: i32 = 2;
+const IO_BUF_BYTES: usize = 256 * 1024;
+
+// Prevents `File::drop` from invoking `close(1)` (absent from the seccomp allowlist) even when
+// wrapped inside `BufWriter`.
+struct NoCloseFile(ManuallyDrop<File>);
+
+impl Write for NoCloseFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
 
 fn parse_args() -> Result<Expect, String> {
     let mut args = std::env::args().skip(1);
@@ -212,12 +227,13 @@ fn write_err(stderr: &mut File, msg: &str) {
 }
 
 fn main() {
-    // ManuallyDrop prevents File::drop from issuing close(0/1/2), which is absent from the
-    // seccomp allowlist, and bypasses std::io::Stdout's LineWriter byte-by-byte newline scan.
+    // ManuallyDrop / NoCloseFile prevent File::drop from issuing close(0/1/2), which is absent
+    // from the seccomp allowlist, and bypass std::io::Stdout's LineWriter newline scan.
     // SAFETY: fds 0, 1, and 2 are the process's standard streams and are never closed here.
     let mut stdin = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
-    // SAFETY: fd 1 is stdout and is never closed because of ManuallyDrop.
-    let mut stdout = ManuallyDrop::new(unsafe { File::from_raw_fd(1) });
+    // SAFETY: fd 1 is stdout and is never closed because NoCloseFile holds ManuallyDrop<File>.
+    let mut stdout =
+        BufWriter::with_capacity(IO_BUF_BYTES, NoCloseFile(ManuallyDrop::new(unsafe { File::from_raw_fd(1) })));
     // SAFETY: fd 2 is stderr and is never closed because of ManuallyDrop.
     let mut stderr = ManuallyDrop::new(unsafe { File::from_raw_fd(2) });
 
@@ -230,7 +246,7 @@ fn main() {
     };
 
     let mut validator = Validator::new(expect);
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; IO_BUF_BYTES];
 
     if let Err(e) = sandbox::enter() {
         write_err(&mut stderr, &format!("sandbox setup failed: {e}"));
@@ -257,7 +273,13 @@ fn main() {
     }
 
     if validator.is_done() {
+        if let Err(e) = stdout.flush() {
+            write_err(&mut stderr, &format!("stdout: {e}"));
+            exit(EXIT_INVALID);
+        }
         exit(EXIT_OK);
     }
+    // Flush validated prefix before truncated exit so `zfs receive -s` retains all valid records.
+    let _ = stdout.flush();
     exit(EXIT_TRUNCATED);
 }

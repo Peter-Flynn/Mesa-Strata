@@ -473,7 +473,7 @@ fn split_media_error_read(
     Ok(())
 }
 
-fn iocp_reader_loop(ctx: ReaderCtx, runs: Vec<ReadRun>) {
+fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
     set_low_io_priority();
 
     // Heap-pinned `UnsafeCell<SlotOverlapped>` array; accessed strictly through shared indexing and
@@ -709,7 +709,8 @@ pub struct IocpVolumeReader {
     block_size: u32,
     allocated_mask: Arc<BlockMask>,
     exclusions: Arc<ExclusionSet>,
-    run_count: usize,
+    runs: Arc<[ReadRun]>,
+    zero_run_cursor: usize,
     shared: Arc<SharedState>,
     file: Arc<ThreadSafeHandle>,
     iocp: Arc<ThreadSafeHandle>,
@@ -750,15 +751,14 @@ impl IocpVolumeReader {
             bail!("invalid block_size {block_size} for IocpVolumeReader");
         }
 
-        let runs = coalesce_runs(
+        let runs: Arc<[ReadRun]> = Arc::from(coalesce_runs(
             &allocated_mask,
             &exclusions,
             block_size,
             geometry.logical_size,
             DEFAULT_MAX_RUN_BYTES,
             DEFAULT_MAX_GAP_BYTES,
-        );
-        let run_count = runs.len();
+        ));
 
         // SAFETY: Associates the overlapped shadow handle with a new IOCP (`NumberOfConcurrentThreads = 1`).
         let raw_iocp = unsafe { CreateIoCompletionPort(handle.as_raw(), null_mut(), READ_KEY, 1) };
@@ -792,10 +792,11 @@ impl IocpVolumeReader {
             exclusions: Arc::clone(&exclusions),
             shared: Arc::clone(&shared),
         };
+        let worker_runs = Arc::clone(&runs);
         let worker = thread::Builder::new()
             .name("strata-iocp-reader".into())
             .spawn(move || {
-                iocp_reader_loop(ctx, runs);
+                iocp_reader_loop(ctx, worker_runs);
             })
             .context("spawning strata-iocp-reader thread")?;
 
@@ -804,7 +805,8 @@ impl IocpVolumeReader {
             block_size,
             allocated_mask,
             exclusions,
-            run_count,
+            runs,
+            zero_run_cursor: 0,
             shared,
             file,
             iocp,
@@ -827,7 +829,7 @@ impl IocpVolumeReader {
     }
 
     pub fn run_count(&self) -> usize {
-        self.run_count
+        self.runs.len()
     }
 
     fn recycle_buf(&self, buf: PageAlignedBuf) {
@@ -864,6 +866,42 @@ impl IocpVolumeReader {
 }
 
 impl ResyncSource for IocpVolumeReader {
+    fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
+        let req_end = offset
+            .checked_add(len)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("is_zero_range range overflow".into()))?;
+        if req_end > self.geometry.logical_size {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "is_zero_range range {offset}..{req_end} exceeds logical_size {}",
+                self.geometry.logical_size
+            )));
+        }
+        if len == 0 {
+            return Ok(true);
+        }
+        let bs = self.block_size;
+        let logical_size = self.geometry.logical_size;
+        // Reset cursor via binary search only if queried behind the previous forward scan position.
+        if self.zero_run_cursor > 0 {
+            let prev = self.runs[self.zero_run_cursor - 1];
+            if prev.byte_offset(bs) + prev.byte_len(bs, logical_size) > offset {
+                self.zero_run_cursor =
+                    self.runs.partition_point(|r| r.byte_offset(bs) + r.byte_len(bs, logical_size) <= offset);
+            }
+        }
+        while self.zero_run_cursor < self.runs.len() {
+            let run = self.runs[self.zero_run_cursor];
+            let run_start = run.byte_offset(bs);
+            let run_end = run_start + run.byte_len(bs, logical_size);
+            if run_end <= offset {
+                self.zero_run_cursor += 1;
+            } else {
+                return Ok(run_start >= req_end);
+            }
+        }
+        Ok(true)
+    }
+
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
         let req_end = offset
             .checked_add(buf.len() as u64)
@@ -881,13 +919,13 @@ impl ResyncSource for IocpVolumeReader {
             )));
         }
         self.cursor = req_end;
-        buf.fill(0);
         if buf.is_empty() {
             return Ok(());
         }
 
         let bs = u64::from(self.block_size);
         let logical_size = self.geometry.logical_size;
+        let mut filled_to = 0usize;
 
         loop {
             if self.current.is_none() {
@@ -938,6 +976,9 @@ impl ResyncSource for IocpVolumeReader {
                     let src_off = (ov_start - run_start) as usize;
                     let dst_off = (ov_start - offset) as usize;
                     let copy_len = (ov_end - ov_start) as usize;
+                    if dst_off > filled_to {
+                        buf[filled_to..dst_off].fill(0);
+                    }
                     let dst = &mut buf[dst_off..dst_off + copy_len];
                     dst.copy_from_slice(&src_bytes[src_off..src_off + copy_len]);
 
@@ -952,6 +993,7 @@ impl ResyncSource for IocpVolumeReader {
                             }
                         }
                     }
+                    filled_to = dst_off + copy_len;
                 }
             }
 
@@ -961,6 +1003,10 @@ impl ResyncSource for IocpVolumeReader {
             } else {
                 break;
             }
+        }
+
+        if filled_to < buf.len() {
+            buf[filled_to..].fill(0);
         }
 
         Ok(())
