@@ -65,19 +65,33 @@ Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a r
 The Linux dev sandbox has no Windows kernel, SCM, Session-0 AppContainer, WMI/BitLocker, VSS service, or Hyper-V Gen 2 VM.
 
 ```powershell
-# Run from the Hyper-V host (replace $VM, $Cred, $Server, $ServerPubKey, and $RestoreToken):
+# Run from the Hyper-V host (replace $VM, $Cred, $Server, and $ServerPubKey):
 Checkpoint-VM -Name $VM -SnapshotName "pre-strata-m3"
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    param($Server, $ServerPubKey, $RestoreToken)
+
+# Step 1: verify zero GUI DLL imports, initialize protected ProgramData dir + DPAPI key, and return client pubkey:
+$pub = Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    param($Server, $ServerPubKey)
     $ErrorActionPreference = "Stop"
     # C:\Program Files\Strata grants ALL APPLICATION PACKAGES (S-1-15-2-1) RX by default;
     # if testing outside Program Files, `strata.exe service install` (or `icacls "$bin\strata-svc.exe" /grant "*S-1-15-2-1:(RX)"`) ensures RX.
     $bin = "C:\Program Files\Strata" # contains MSVC-built strata-svc.exe and strata.exe (strata-cli.exe)
     dumpbin /imports "$bin\strata-svc.exe" | Select-String -Pattern "user32|gdi32|shell32" | ForEach-Object { throw "Forbidden GUI DLL import: $_" }
 
-    $pub = (& "$bin\strata.exe" init --server $Server --server-pubkey $ServerPubKey --name win11-hv).Trim()
-    Write-Host "Enroll client pubkey on NixOS server before continuing: $pub"
-    icacls C:\ProgramData\Strata
+    $key = (& "$bin\strata.exe" init --server $Server --server-pubkey $ServerPubKey --name win11-hv).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "strata init failed ($LASTEXITCODE)" }
+    icacls C:\ProgramData\Strata | Out-Host
+    $key
+} -ArgumentList $Server, $ServerPubKey
+Write-Host "Enroll client pubkey for 'win11-hv' on the NixOS server: $pub"
+# On the NixOS server: add $pub to services.strata.server.clients.win11-hv.publicKeys, rebuild,
+# then mint an ephemeral restore token: `strata-server restore-token win11-hv --ttl 30m`
+# Set $RestoreToken = "<token>" on the Hyper-V host before running Step 2.
+
+# Step 2: install/start service, verify refusals, NTFS + ReFS backups, negative restore guards, full/--delta restores, and clean stop/uninstall:
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    param($RestoreToken)
+    $ErrorActionPreference = "Stop"
+    $bin = "C:\Program Files\Strata"
 
     & "$bin\strata.exe" service install
     Start-Service MesaStrata
@@ -96,9 +110,14 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     & "$bin\strata.exe" snapshots data
 
     # Negative restore guards (missing --yes, unrecognized device path, and Role::RestoreOnly --replace must fail):
-    & "$bin\strata.exe" restore data latest --to E:\ 2>$null; if ($LASTEXITCODE -eq 0) { throw "restore without --yes unexpectedly succeeded" }
-    & "$bin\strata.exe" restore data latest --to \\.\PhysicalDrive0 --yes 2>$null; if ($LASTEXITCODE -eq 0) { throw "restore to PhysicalDrive0 unexpectedly succeeded" }
-    & "$bin\strata.exe" restore data latest --to E:\ --replace --yes --restore-token $RestoreToken 2>$null; if ($LASTEXITCODE -eq 0) { throw "Role::RestoreOnly --replace unexpectedly succeeded" }
+    try {
+        $ErrorActionPreference = "Continue"
+        & "$bin\strata.exe" restore data latest --to E:\ 2>$null; if ($LASTEXITCODE -eq 0) { throw "restore without --yes unexpectedly succeeded" }
+        & "$bin\strata.exe" restore data latest --to \\.\PhysicalDrive0 --yes 2>$null; if ($LASTEXITCODE -eq 0) { throw "restore to PhysicalDrive0 unexpectedly succeeded" }
+        & "$bin\strata.exe" restore data latest --to E:\ --replace --yes --restore-token $RestoreToken 2>$null; if ($LASTEXITCODE -eq 0) { throw "Role::RestoreOnly --replace unexpectedly succeeded" }
+    } finally {
+        $ErrorActionPreference = "Stop"
+    }
 
     # Full + --delta restore onto clean target VHDX E:\:
     & "$bin\strata.exe" restore data latest --to E:\ --yes
@@ -113,11 +132,11 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     Stop-Service MesaStrata
     if (Get-Process strata-svc -ErrorAction SilentlyContinue) { throw "Orphan strata-svc process remained after stop" }
     & "$bin\strata.exe" service uninstall
-} -ArgumentList $Server, $ServerPubKey, $RestoreToken
+} -ArgumentList $RestoreToken
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m3" -Confirm:$false
 ```
 
-Expected: zero `user32`/`gdi32`/`shell32` imports; `C:\ProgramData\Strata` ACL restricted to `SYSTEM` + `BUILTIN\Administrators` with inheritance disabled; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS fallback succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, `\\.\PhysicalDrive0`, and `Role::RestoreOnly --replace`; full and `--delta` restores pass `chkdsk E: /scan` and match file SHA-256 + backup boot sector bytes.
+Expected: zero `user32`/`gdi32`/`shell32` imports; `C:\ProgramData\Strata` non-reparse directory owned by `SYSTEM`/`BUILTIN\Administrators` with protected ACL restricted to `SYSTEM` + `BUILTIN\Administrators`; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS fallback (zero LCN exclusion corruption, `FSCTL_ALLOW_EXTENDED_DASD_IO` tolerated) succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, `\\.\PhysicalDrive0`, and `Role::RestoreOnly --replace`; full and `--delta` restores pass `chkdsk E: /scan` and match file SHA-256 + backup boot sector bytes.
 
 Latest result: not run yet.
 

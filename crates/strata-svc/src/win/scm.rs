@@ -4,7 +4,6 @@
 //! Uses only `advapi32.dll` and `kernel32.dll` (zero `user32`/`gdi32`/`shell32` imports).
 
 use std::ffi::c_void;
-use std::mem::size_of_val;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -23,7 +22,7 @@ use windows_sys::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, WinBuiltinAnyPackageSid,
+    ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, WinBuiltinAnyPackageSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
 use windows_sys::Win32::System::Services::{
@@ -40,7 +39,9 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::core::{PWSTR, w};
 
-use crate::win::{LocalFreePtr, eventlog, last_os_error, last_win32_error, to_wide, to_wide_os, win32_io_error};
+use crate::win::{
+    LocalFreePtr, WellKnownSid, eventlog, last_os_error, last_win32_error, to_wide, to_wide_os, win32_io_error,
+};
 
 pub const SERVICE_NAME: &str = "MesaStrata";
 pub const DISPLAY_NAME: &str = "MesaStrata Backup Service";
@@ -324,13 +325,7 @@ fn ensure_appcontainer_exe_acl(svc_exe: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut sid_buf = [0u64; 9];
-    let mut cb_sid = size_of_val(&sid_buf) as u32;
-    // SAFETY: `sid_buf` is 8-byte aligned and >= `SECURITY_MAX_SID_SIZE` (68 bytes).
-    if unsafe { CreateWellKnownSid(WinBuiltinAnyPackageSid, null_mut(), sid_buf.as_mut_ptr().cast(), &mut cb_sid) } == 0
-    {
-        return Err(last_os_error()).context("CreateWellKnownSid(WinBuiltinAnyPackageSid)");
-    }
+    let mut sid_buf = WellKnownSid::new(WinBuiltinAnyPackageSid, "WinBuiltinAnyPackageSid")?;
 
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
@@ -341,7 +336,7 @@ fn ensure_appcontainer_exe_acl(svc_exe: &Path) -> anyhow::Result<()> {
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
-            ptstrName: sid_buf.as_mut_ptr().cast(),
+            ptstrName: sid_buf.as_mut_psid().cast(),
         },
     };
     let mut new_dacl: *mut ACL = null_mut();

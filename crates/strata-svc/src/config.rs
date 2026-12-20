@@ -199,10 +199,6 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    #[cfg(windows)]
-    {
-        let _ = path.parent().filter(|p| !p.as_os_str().is_empty()).context("target path has no parent directory")?;
-    }
     strata_proto::fs::atomic_write_file(path, bytes, 0o600).with_context(|| format!("writing {}", path.display()))
 }
 

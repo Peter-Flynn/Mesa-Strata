@@ -68,10 +68,6 @@ impl ExclusionSet {
         self.ranges.is_empty()
     }
 
-    pub fn total_excluded_bytes(&self) -> u64 {
-        self.ranges.iter().map(|r| r.end - r.start).sum()
-    }
-
     pub fn classify_block(&self, block_idx: u64, block_size: u32, logical_size: u64) -> BlockExclusion {
         if self.ranges.is_empty() || block_size == 0 {
             return BlockExclusion::Keep;
@@ -119,13 +115,6 @@ pub struct SnapshotExclusionRule {
 }
 
 impl SnapshotExclusionRule {
-    pub fn base_dir_and_leaf(&self) -> (&str, &str) {
-        match self.relative_pattern.rsplit_once('\\') {
-            Some((dir, leaf)) => (dir, leaf),
-            None => ("", self.relative_pattern.as_str()),
-        }
-    }
-
     pub fn matches_relative_path(&self, rel_path: &str) -> bool {
         let norm_path = rel_path.replace('/', "\\");
         let path_segs: Vec<&str> = norm_path.split('\\').filter(|s| !s.is_empty()).collect();

@@ -11,7 +11,6 @@ use std::time::Duration;
 
 #[cfg(windows)]
 use anyhow::Context;
-use anyhow::bail;
 use strata_blockio::pipe::{ReadOp, WriteOp};
 use strata_proto::crypto::{Ed25519PublicKey, Role};
 use strata_proto::hs::{client_handshake, connect_tcp};
@@ -114,7 +113,24 @@ struct BlockWriteShared<'a> {
     sess: &'a mut Session,
     pending_cp: Option<(u64, WResp)>,
     fatal_err: Option<WResp>,
+    // Sticky once set: survives `fatal_err.take()` so the data-reader thread continues draining
+    // remaining `WriteOp`s without touching `sess` until the parent sends `WriteOp::Finish`.
+    failed: bool,
     data_done: bool,
+}
+
+impl BlockWriteShared<'_> {
+    fn set_fatal(&mut self, err: WResp) {
+        self.failed = true;
+        if self.fatal_err.is_none() {
+            self.fatal_err = Some(err);
+        }
+    }
+
+    fn take_fatal(&mut self) -> WResp {
+        self.failed = true;
+        self.fatal_err.take().unwrap_or_else(|| WResp::error(ErrorCode::Internal, "block write session failed"))
+    }
 }
 
 /// Bridges `WriteOp`s arriving on `data` concurrently with `WReq`s on `ctl` (`HashRange`,
@@ -128,7 +144,8 @@ where
     C: Read + Write,
     D: Read + Write + Send,
 {
-    let shared = Mutex::new(BlockWriteShared { sess: s, pending_cp: None, fatal_err: None, data_done: false });
+    let shared =
+        Mutex::new(BlockWriteShared { sess: s, pending_cp: None, fatal_err: None, failed: false, data_done: false });
     let cv = Condvar::new();
 
     std::thread::scope(|scope| {
@@ -137,10 +154,11 @@ where
                 match WriteOp::read_from(data) {
                     Ok(Some(WriteOp::Finish)) | Ok(None) => {
                         let mut st = shared.lock().expect("block write state lock");
-                        if st.fatal_err.is_none()
+                        if !st.failed
                             && let Err(e) = st.sess.writer.flush()
                         {
-                            st.fatal_err = Some(write_err_wresp(st.sess, e));
+                            let err = write_err_wresp(st.sess, e);
+                            st.set_fatal(err);
                         }
                         st.data_done = true;
                         cv.notify_all();
@@ -148,29 +166,29 @@ where
                     }
                     Err(e) => {
                         let mut st = shared.lock().expect("block write state lock");
-                        if st.fatal_err.is_none() {
-                            st.fatal_err = Some(WResp::error(ErrorCode::Internal, format!("block write pipe: {e}")));
-                        }
+                        st.set_fatal(WResp::error(ErrorCode::Internal, format!("block write pipe: {e}")));
                         st.data_done = true;
                         cv.notify_all();
                         break;
                     }
                     Ok(Some(op)) => {
                         let mut st = shared.lock().expect("block write state lock");
-                        if st.fatal_err.is_some() {
+                        if st.failed {
                             // Drain remaining frames until `Finish` or EOF so parent never stalls on a full pipe.
                             continue;
                         }
                         match op {
                             WriteOp::Extent { offset, hashes, data: bytes } => {
                                 if let Err(e) = st.sess.writer.send(&Msg::Extent { offset, data: bytes, hashes }) {
-                                    st.fatal_err = Some(write_err_wresp(st.sess, e));
+                                    let err = write_err_wresp(st.sess, e);
+                                    st.set_fatal(err);
                                     cv.notify_all();
                                 }
                             }
                             WriteOp::Discard { offset, len } => {
                                 if let Err(e) = st.sess.writer.send(&Msg::Discard { offset, len }) {
-                                    st.fatal_err = Some(write_err_wresp(st.sess, e));
+                                    let err = write_err_wresp(st.sess, e);
+                                    st.set_fatal(err);
                                     cv.notify_all();
                                 }
                             }
@@ -180,12 +198,14 @@ where
                                     cv.notify_all();
                                 }
                                 Ok(other) => {
-                                    st.fatal_err = Some(msg_to_wresp(other));
+                                    st.set_fatal(msg_to_wresp(other));
                                     cv.notify_all();
                                 }
                                 Err(e) => {
-                                    st.fatal_err =
-                                        Some(WResp::error(ErrorCode::Internal, format!("checkpoint failed: {e:#}")));
+                                    st.set_fatal(WResp::error(
+                                        ErrorCode::Internal,
+                                        format!("checkpoint failed: {e:#}"),
+                                    ));
                                     cv.notify_all();
                                 }
                             },
@@ -197,41 +217,63 @@ where
         });
 
         loop {
-            let Some(req) = recv_wreq(ctl)? else {
-                // Parent vanished (crash): exit without `Msg::Abort` so server preserves `strata:in_progress`.
-                return Ok(false);
+            let req = match recv_wreq(ctl) {
+                Ok(Some(req)) => req,
+                Ok(None) => {
+                    // Parent vanished (crash): exit without `Msg::Abort` so server preserves `strata:in_progress`.
+                    shared.lock().expect("block write state lock").failed = true;
+                    return Ok(false);
+                }
+                Err(e) => {
+                    shared.lock().expect("block write state lock").failed = true;
+                    return Err(e);
+                }
             };
             match req {
                 WReq::HashRange { source, snapshot, level, start_index, count } => {
                     let mut st = shared.lock().expect("block write state lock");
-                    if let Some(err) = st.fatal_err.take() {
+                    if st.failed {
+                        let err = st.take_fatal();
                         drop(st);
                         send_wresp(ctl, &err)?;
                         return Ok(false);
                     }
-                    handle_hash_range(ctl, st.sess, source, snapshot, level, start_index, count)?;
+                    if let Err(e) = handle_hash_range(ctl, st.sess, source, snapshot, level, start_index, count) {
+                        st.failed = true;
+                        drop(st);
+                        // Reply on `ctl` so the parent unblocks and sends `WriteOp::Finish` to join the reader thread.
+                        let _ =
+                            send_wresp(ctl, &WResp::error(ErrorCode::Internal, format!("hash range failed: {e:#}")));
+                        return Ok(false);
+                    }
                 }
                 WReq::BlockCheckpoint { seq } => {
                     let mut st = shared.lock().expect("block write state lock");
-                    while st.pending_cp.is_none() && st.fatal_err.is_none() && !st.data_done {
+                    while st.pending_cp.is_none() && !st.failed && !st.data_done {
                         st = cv.wait(st).expect("block write condvar");
                     }
-                    if let Some(err) = st.fatal_err.take() {
+                    if st.failed {
+                        let err = st.take_fatal();
                         drop(st);
                         send_wresp(ctl, &err)?;
                         return Ok(false);
                     }
                     let cp = st.pending_cp.take();
-                    drop(st);
                     match cp {
                         Some((got_seq, resp)) if got_seq == seq => {
                             let ok = matches!(resp, WResp::CheckpointAck { .. });
+                            if !ok {
+                                st.failed = true;
+                            }
+                            drop(st);
                             send_wresp(ctl, &resp)?;
                             if !ok {
                                 return Ok(false);
                             }
                         }
                         Some((got_seq, _)) => {
+                            st.failed = true;
+                            drop(st);
                             send_wresp(
                                 ctl,
                                 &WResp::error(
@@ -242,6 +284,8 @@ where
                             return Ok(false);
                         }
                         None => {
+                            st.failed = true;
+                            drop(st);
                             send_wresp(
                                 ctl,
                                 &WResp::error(ErrorCode::Internal, "block write pipe closed before checkpoint"),
@@ -252,23 +296,32 @@ where
                 }
                 WReq::BlockCommit { generation, interval_secs } => {
                     let mut st = shared.lock().expect("block write state lock");
-                    while !st.data_done && st.fatal_err.is_none() {
+                    while !st.data_done && !st.failed {
                         st = cv.wait(st).expect("block write condvar");
                     }
-                    if let Some(err) = st.fatal_err.take() {
+                    if st.failed {
+                        let err = st.take_fatal();
                         drop(st);
                         send_wresp(ctl, &err)?;
                         return Ok(false);
                     }
-                    let res = st.sess.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } })?;
-                    drop(st);
-                    match res {
-                        Msg::Committed { snapshot } => {
+                    match st.sess.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
+                        Ok(Msg::Committed { snapshot }) => {
+                            drop(st);
                             send_wresp(ctl, &WResp::Committed { snapshot })?;
                             return Ok(true);
                         }
-                        other => {
+                        Ok(other) => {
+                            st.failed = true;
+                            drop(st);
                             send_wresp(ctl, &msg_to_wresp(other))?;
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            st.failed = true;
+                            drop(st);
+                            let _ =
+                                send_wresp(ctl, &WResp::error(ErrorCode::Internal, format!("commit failed: {e:#}")));
                             return Ok(false);
                         }
                     }
@@ -276,13 +329,20 @@ where
                 WReq::Abort => {
                     {
                         let mut st = shared.lock().expect("block write state lock");
-                        st.fatal_err.get_or_insert(WResp::Ok);
+                        st.failed = true;
                         let _ = st.sess.writer.send_now(&Msg::Abort);
                     }
                     send_wresp(ctl, &WResp::Ok)?;
                     return Ok(false);
                 }
-                other => bail!("unexpected WReq during block backup: {other:?}"),
+                other => {
+                    shared.lock().expect("block write state lock").failed = true;
+                    send_wresp(
+                        ctl,
+                        &WResp::error(ErrorCode::Internal, format!("unexpected WReq during block backup: {other:?}")),
+                    )?;
+                    return Ok(false);
+                }
             }
         }
     })

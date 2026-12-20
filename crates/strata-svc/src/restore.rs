@@ -197,11 +197,12 @@ mod win_volume {
     use anyhow::{Context, bail, ensure};
     use strata_blockio::hash::MAX_EXTENT_BYTES;
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
+        ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FlushFileBuffers, ReadFile, SetFilePointerEx, WriteFile,
+        FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, ReadFile,
+        SetFilePointerEx, WriteFile,
     };
     use windows_sys::Win32::System::Ioctl::{
         FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME,
@@ -243,11 +244,13 @@ mod win_volume {
     impl VolumeRestoreTarget {
         pub fn open(volume: &str) -> anyhow::Result<Self> {
             let device_path = volume_device_path(volume)?;
+            // `FILE_FLAG_NO_BUFFERING` without `FILE_FLAG_WRITE_THROUGH` avoids per-write FUA flushes;
+            // `finish_inner` and `Drop` call `FlushFileBuffers` once all extents are written.
             let handle = open_device(
                 &device_path,
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+                FILE_FLAG_NO_BUFFERING,
             )?;
             let volume_size = query_disk_length(&handle, None, &device_path)?;
             let bytes_per_sector = query_sector_size(&handle, None) as usize;
@@ -256,10 +259,6 @@ mod win_volume {
             let zero_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating volume restore zero buffer")?;
 
             Ok(Self { device_path, handle, volume_size, bytes_per_sector, locked: false, io_buf, zero_buf })
-        }
-
-        pub fn volume_size(&self) -> u64 {
-            self.volume_size
         }
 
         fn read_aligned_into_io_buf(&mut self, offset: u64, aligned_len: usize) -> anyhow::Result<usize> {
@@ -303,9 +302,18 @@ mod win_volume {
                 return Ok(());
             }
 
-            ioctl_no_data(&self.handle, FSCTL_ALLOW_EXTENDED_DASD_IO, None).map_err(|err| {
-                anyhow::anyhow!("FSCTL_ALLOW_EXTENDED_DASD_IO({}) failed (win32 error {err})", self.device_path)
-            })?;
+            match ioctl_no_data(&self.handle, FSCTL_ALLOW_EXTENDED_DASD_IO, None) {
+                Ok(()) => {}
+                Err(err @ (ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) => {
+                    log::debug!(
+                        "FSCTL_ALLOW_EXTENDED_DASD_IO({}) unsupported on target volume (win32 error {err}); continuing",
+                        self.device_path
+                    );
+                }
+                Err(err) => {
+                    bail!("FSCTL_ALLOW_EXTENDED_DASD_IO({}) failed (win32 error {err})", self.device_path);
+                }
+            }
 
             let mut lock_err = 0u32;
             for attempt in 0..=LOCK_RETRIES {
@@ -351,10 +359,14 @@ mod win_volume {
                 let avail = usize::try_from(self.volume_size - offset).unwrap_or(want).min(want);
                 let aligned_len = avail.next_multiple_of(sector);
                 let got = self.read_aligned_into_io_buf(offset, aligned_len)?;
-                let copy_n = got.min(avail);
-                buf[..copy_n].copy_from_slice(&self.io_buf.as_slice()[..copy_n]);
-                if copy_n < want {
-                    buf[copy_n..want].fill(0);
+                ensure!(
+                    got >= avail,
+                    "short volume read on {} at offset {offset}: got {got} of {avail} bytes",
+                    self.device_path
+                );
+                buf[..avail].copy_from_slice(&self.io_buf.as_slice()[..avail]);
+                if avail < want {
+                    buf[avail..want].fill(0);
                 }
                 offset += want as u64;
                 buf = &mut buf[want..];

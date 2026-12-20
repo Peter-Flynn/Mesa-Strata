@@ -18,9 +18,9 @@ use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
-    CreateWellKnownSid, FreeSid, GetTokenInformation, ImpersonateLoggedOnUser, LOGON32_LOGON_SERVICE,
-    LOGON32_PROVIDER_DEFAULT, LogonUserW, PSID, RevertToSelf, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_QUERY,
-    TokenIsAppContainer, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid,
+    FreeSid, GetTokenInformation, ImpersonateLoggedOnUser, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+    PSID, RevertToSelf, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_QUERY, TokenIsAppContainer,
+    WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::{
@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::core::{HRESULT, w};
 
 use crate::win::pipe::{PipeEnd, create_session_pipe_pair};
-use crate::win::{OwnedHandle, format_hresult, last_os_error, last_win32_error, to_wide_os};
+use crate::win::{OwnedHandle, WellKnownSid, format_hresult, last_os_error, last_win32_error, to_wide_os};
 
 const CTL_PIPE_BUF_BYTES: u32 = 64 * 1024;
 const DATA_PIPE_BUF_BYTES: u32 = 1024 * 1024;
@@ -361,35 +361,13 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     // executes under `LocalSystem` with `SE_ASSIGNPRIMARYTOKEN_NAME`.
     let app_sid = ensure_appcontainer_sid(h_ls.as_raw())?;
 
-    // 8-byte aligned buffers large enough for `SECURITY_MAX_SID_SIZE` (68 bytes).
-    let mut sid_inet = [0u64; 9];
-    let mut cb_inet = size_of_val(&sid_inet) as u32;
-    // SAFETY: `sid_inet` is 8-byte aligned and >= `SECURITY_MAX_SID_SIZE` bytes.
-    if unsafe {
-        CreateWellKnownSid(WinCapabilityInternetClientSid, null_mut(), sid_inet.as_mut_ptr().cast(), &mut cb_inet)
-    } == 0
-    {
-        return Err(last_os_error()).context("CreateWellKnownSid(WinCapabilityInternetClientSid)");
-    }
-
-    let mut sid_priv = [0u64; 9];
-    let mut cb_priv = size_of_val(&sid_priv) as u32;
-    // SAFETY: `sid_priv` is 8-byte aligned and >= `SECURITY_MAX_SID_SIZE` bytes.
-    if unsafe {
-        CreateWellKnownSid(
-            WinCapabilityPrivateNetworkClientServerSid,
-            null_mut(),
-            sid_priv.as_mut_ptr().cast(),
-            &mut cb_priv,
-        )
-    } == 0
-    {
-        return Err(last_os_error()).context("CreateWellKnownSid(WinCapabilityPrivateNetworkClientServerSid)");
-    }
+    let mut sid_inet = WellKnownSid::new(WinCapabilityInternetClientSid, "WinCapabilityInternetClientSid")?;
+    let mut sid_priv =
+        WellKnownSid::new(WinCapabilityPrivateNetworkClientServerSid, "WinCapabilityPrivateNetworkClientServerSid")?;
 
     let mut cap_attrs = [
-        SID_AND_ATTRIBUTES { Sid: sid_inet.as_mut_ptr().cast(), Attributes: SE_GROUP_ENABLED as u32 },
-        SID_AND_ATTRIBUTES { Sid: sid_priv.as_mut_ptr().cast(), Attributes: SE_GROUP_ENABLED as u32 },
+        SID_AND_ATTRIBUTES { Sid: sid_inet.as_mut_psid(), Attributes: SE_GROUP_ENABLED as u32 },
+        SID_AND_ATTRIBUTES { Sid: sid_priv.as_mut_psid(), Attributes: SE_GROUP_ENABLED as u32 },
     ];
     let sec_caps = SECURITY_CAPABILITIES {
         AppContainerSid: app_sid.as_raw(),

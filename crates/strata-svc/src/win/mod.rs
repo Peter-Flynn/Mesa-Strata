@@ -18,7 +18,7 @@ pub mod vss;
 use std::cell::UnsafeCell;
 use std::ffi::{OsStr, c_void};
 use std::marker::PhantomData;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,18 +26,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString,
-    SysFreeString,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK,
+    SysAllocString, SysFreeString,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    ACL, AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid, LUID_AND_ATTRIBUTES,
-    LookupPrivilegeValueW, PSECURITY_DESCRIPTOR, SE_BACKUP_NAME, SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED,
-    SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    WinLocalSystemSid,
+    ACL, AdjustTokenPrivileges, CreateWellKnownSid, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation,
+    IsWellKnownSid, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME,
+    SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -198,8 +198,10 @@ impl PageAlignedBuf {
     }
 
     pub fn new_aligned(len: usize, align: usize) -> std::io::Result<Self> {
-        let req_align = align.max(4096);
-        let eff_align = if req_align.is_power_of_two() { req_align } else { req_align.next_power_of_two() };
+        let eff_align = align
+            .max(4096)
+            .checked_next_power_of_two()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "alignment overflow"))?;
         let extra = if eff_align > VIRTUAL_ALLOC_GRANULARITY { eff_align } else { 0 };
         let alloc_len = len
             .max(1)
@@ -370,6 +372,37 @@ impl SecurityDescriptor {
     }
 }
 
+/// 8-byte aligned stack storage for a Win32 well-known SID (`SECURITY_MAX_SID_SIZE` = 68 bytes).
+pub struct WellKnownSid([u64; 9]);
+
+impl WellKnownSid {
+    pub fn new(kind: WELL_KNOWN_SID_TYPE, label: &str) -> anyhow::Result<Self> {
+        let mut buf = [0u64; 9];
+        let mut cb = size_of_val(&buf) as u32;
+        // SAFETY: `buf` is 8-byte aligned and 72 bytes (>= `SECURITY_MAX_SID_SIZE` = 68 bytes).
+        if unsafe { CreateWellKnownSid(kind, null_mut(), buf.as_mut_ptr().cast(), &mut cb) } == 0 {
+            return Err(last_os_error()).with_context(|| format!("CreateWellKnownSid({label})"));
+        }
+        Ok(Self(buf))
+    }
+
+    pub fn as_psid(&self) -> PSID {
+        self.0.as_ptr() as PSID
+    }
+
+    pub fn as_mut_psid(&mut self) -> PSID {
+        self.0.as_mut_ptr().cast()
+    }
+
+    /// # Safety
+    ///
+    /// `other` must be a valid non-null `PSID`.
+    pub unsafe fn equals(&self, other: PSID) -> bool {
+        // SAFETY: `self.0` was populated by `CreateWellKnownSid` and caller guarantees `other` is a valid `PSID`.
+        unsafe { EqualSid(self.as_psid(), other) != 0 }
+    }
+}
+
 pub fn create_manual_reset_event() -> std::io::Result<OwnedHandle> {
     // SAFETY: Anonymous manual-reset unsignaled event with default security attributes.
     let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
@@ -423,20 +456,24 @@ pub unsafe fn device_io_control(
     }
     let ov = UnsafeCell::new(OVERLAPPED { hEvent: event.as_raw(), ..Default::default() });
     let ov_ptr = ov.get();
+    // Win32 requires `lpBytesReturned = NULL` on overlapped `DeviceIoControl`; actual byte count is
+    // retrieved from `OVERLAPPED` via `GetOverlappedResult`.
     // SAFETY: Caller guarantees `in_buf`/`out_buf` satisfy `ioctl`; `ov` stays pinned behind
     // `UnsafeCell` until `GetOverlappedResult` completes below.
-    let ok =
-        unsafe { DeviceIoControl(handle.as_raw(), ioctl, in_buf, in_len, out_buf, out_len, &mut returned, ov_ptr) };
-    if ok != 0 {
-        return Ok(returned);
+    let ok = unsafe { DeviceIoControl(handle.as_raw(), ioctl, in_buf, in_len, out_buf, out_len, null_mut(), ov_ptr) };
+    let err = if ok != 0 { 0 } else { last_win32_error() };
+    if ok != 0 || err == ERROR_IO_PENDING {
+        // SAFETY: `handle` and `ov_ptr` are valid; `bWait = 1` blocks until the kernel finishes touching `ov`/buffers.
+        let res = unsafe { GetOverlappedResult(handle.as_raw(), ov_ptr, &mut returned, 1) };
+        return if res != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) };
     }
-    let err = last_win32_error();
-    if err != ERROR_IO_PENDING {
-        return Err((err, returned));
+    if err == ERROR_MORE_DATA {
+        // SAFETY: Synchronous `ERROR_MORE_DATA` populates `ov.InternalHigh`; `bWait = 0` reads it without blocking.
+        unsafe {
+            GetOverlappedResult(handle.as_raw(), ov_ptr, &mut returned, 0);
+        }
     }
-    // SAFETY: `handle` and `ov_ptr` are valid; `bWait = 1` blocks until the kernel finishes touching `ov`/buffers.
-    let ok = unsafe { GetOverlappedResult(handle.as_raw(), ov_ptr, &mut returned, 1) };
-    if ok != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) }
+    Err((err, returned))
 }
 
 pub fn ioctl_no_data(handle: &OwnedHandle, code: u32, overlapped_event: Option<&OwnedHandle>) -> Result<(), u32> {

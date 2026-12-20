@@ -1,21 +1,33 @@
 //! Machine-scope DPAPI key custody (`CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`)
 //! and protected `%ProgramData%\Strata` directory ACL enforcement (`SYSTEM + Administrators`).
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use anyhow::{Context, bail};
 use strata_proto::crypto::Ed25519Seed;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
-use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
-use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    PSID, SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+};
 use windows_sys::core::w;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::win::{SecurityDescriptor, last_os_error, to_wide_os};
+use crate::win::{
+    FILE_SHARE_ALL, LocalFreePtr, OwnedHandle, SecurityDescriptor, WellKnownSid, last_os_error, last_win32_error,
+    to_wide_os, win32_io_error,
+};
 
 const PROTECTED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const DPAPI_ENTROPY: &[u8; 21] = b"strata-ed25519-key-v1";
@@ -55,17 +67,132 @@ impl Drop for DpapiBlob {
     }
 }
 
-/// Ensures `dir` exists and applies a protected DACL granting full access strictly to
-/// `LocalSystem` (`SY`) and `BUILTIN\Administrators` (`BA`), with object/container inheritance.
+// A trailing backslash causes `CreateFileW` to traverse a reparse point even with
+// `FILE_FLAG_OPEN_REPARSE_POINT`; strip non-root trailing separators before opening.
+fn dir_wide_no_trailing_sep(dir: &Path) -> Vec<u16> {
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    while wide.len() > 1 && matches!(wide.last().copied(), Some(0x5C | 0x2F)) && wide[wide.len() - 2] != u16::from(b':')
+    {
+        wide.pop();
+    }
+    wide.push(0);
+    wide
+}
+
+fn create_dir_all_with_sa(dir: &Path, sa: &SECURITY_ATTRIBUTES) -> anyhow::Result<()> {
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut cur = dir;
+    loop {
+        let wide = to_wide_os(cur.as_os_str());
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a valid `SECURITY_ATTRIBUTES`.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), sa) } != 0 {
+            break;
+        }
+        let err = last_win32_error();
+        if err == ERROR_ALREADY_EXISTS {
+            break;
+        }
+        if err == ERROR_PATH_NOT_FOUND {
+            let Some(parent) = cur.parent().filter(|p| !p.as_os_str().is_empty() && *p != cur) else {
+                return Err(win32_io_error(err)).with_context(|| format!("CreateDirectoryW({})", cur.display()));
+            };
+            missing.push(cur);
+            cur = parent;
+            continue;
+        }
+        return Err(win32_io_error(err)).with_context(|| format!("CreateDirectoryW({})", cur.display()));
+    }
+
+    while let Some(child) = missing.pop() {
+        let wide = to_wide_os(child.as_os_str());
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a valid `SECURITY_ATTRIBUTES`.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), sa) } == 0 {
+            let err = last_win32_error();
+            if err != ERROR_ALREADY_EXISTS {
+                return Err(win32_io_error(err)).with_context(|| format!("CreateDirectoryW({})", child.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures `dir` exists as a non-reparse directory owned by `LocalSystem` or `BUILTIN\Administrators`
+/// and applies a protected DACL (`SYSTEM` + `Administrators` only) via the verified directory handle.
+///
+/// Checking NTFS ownership defeats `C:\ProgramData` pre-creation attacks where a non-admin owner
+/// retains implicit `WRITE_DAC` regardless of the DACL and could expose machine-scoped DPAPI keys.
 pub fn ensure_protected_dir(dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let sd = SecurityDescriptor::from_sddl(PROTECTED_DIR_SDDL)?;
-    let dacl = sd.dacl()?;
-    let wide = to_wide_os(dir.as_os_str());
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `dacl` points inside `sd`, which stays alive for this call.
-    let status = unsafe {
-        SetNamedSecurityInfoW(
+    let sa = sd.security_attributes(false);
+    create_dir_all_with_sa(dir, &sa)?;
+
+    let wide = dir_wide_no_trailing_sep(dir);
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` prevents following
+    // pre-created junctions or symlinks when opening the directory handle.
+    let raw = unsafe {
+        CreateFileW(
             wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_ALL,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned handle.
+    let handle = unsafe { OwnedHandle::from_raw(raw) }
+        .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("CreateFileW({})", dir.display())))?;
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
+    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({})", dir.display()));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        bail!("refusing reparse point as protected directory {}", dir.display());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        bail!("protected path {} is not a directory", dir.display());
+    }
+
+    let mut owner_sid: PSID = null_mut();
+    let mut raw_sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `handle` is open with `READ_CONTROL`; `raw_sd` is freed via `LocalFreePtr` below.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.as_raw(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut raw_sd,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(win32_io_error(status)).with_context(|| format!("GetSecurityInfo({})", dir.display()));
+    }
+    // SAFETY: `GetSecurityInfo` succeeded and allocated `raw_sd` via `LocalAlloc`; `owner_sid` points inside `raw_sd`.
+    let _owner_sd_guard = unsafe { LocalFreePtr::from_raw(raw_sd) };
+    if owner_sid.is_null() {
+        bail!("protected directory {} has null NTFS owner SID", dir.display());
+    }
+
+    let sys_sid = WellKnownSid::new(WinLocalSystemSid, "WinLocalSystemSid")?;
+    let adm_sid = WellKnownSid::new(WinBuiltinAdministratorsSid, "WinBuiltinAdministratorsSid")?;
+    // SAFETY: `owner_sid` is a non-null SID inside live `raw_sd`.
+    let trusted_owner = unsafe { sys_sid.equals(owner_sid) || adm_sid.equals(owner_sid) };
+    if !trusted_owner {
+        bail!("refusing protected directory {}: NTFS owner is neither LocalSystem nor Administrators", dir.display());
+    }
+
+    let dacl = sd.dacl()?;
+    // SAFETY: `handle` is open with `WRITE_DAC` and `dacl` points inside live `sd`.
+    let status = unsafe {
+        SetSecurityInfo(
+            handle.as_raw(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             null_mut(),
@@ -75,8 +202,7 @@ pub fn ensure_protected_dir(dir: &Path) -> anyhow::Result<()> {
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status as i32))
-            .with_context(|| format!("SetNamedSecurityInfoW({})", dir.display()));
+        return Err(win32_io_error(status)).with_context(|| format!("SetSecurityInfo({})", dir.display()));
     }
     Ok(())
 }
@@ -138,18 +264,13 @@ pub fn unprotect_seed(blob: &[u8]) -> anyhow::Result<Ed25519Seed> {
     Ok(Ed25519Seed::from_bytes(*seed_bytes))
 }
 
-pub fn atomic_write_file(path: &Path, data: &[u8]) -> anyhow::Result<()> {
-    let _ = path.parent().filter(|p| !p.as_os_str().is_empty()).context("target path has no parent directory")?;
-    strata_proto::fs::atomic_write_file(path, data, 0o600).with_context(|| format!("writing {}", path.display()))
-}
-
 pub fn save_key_file(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {
     let parent =
         path.parent().filter(|p| !p.as_os_str().is_empty()).context("key file path has no parent directory")?;
     ensure_protected_dir(parent)?;
 
     let blob = protect_seed(seed)?;
-    atomic_write_file(path, &blob)
+    crate::config::atomic_write_bytes(path, &blob)
 }
 
 pub fn load_key_file(path: &Path) -> anyhow::Result<Ed25519Seed> {

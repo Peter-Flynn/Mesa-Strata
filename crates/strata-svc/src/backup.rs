@@ -465,20 +465,14 @@ struct CancellableSource<'a, S> {
 impl<S: ResyncSource> ResyncSource for CancellableSource<'_, S> {
     fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
         if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(strata_blockio::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "volume backup cancelled",
-            )));
+            return Err(strata_blockio::Error::Io(std::io::Error::other("volume backup cancelled")));
         }
         self.inner.is_zero_range(offset, len)
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
         if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(strata_blockio::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "volume backup cancelled",
-            )));
+            return Err(strata_blockio::Error::Io(std::io::Error::other("volume backup cancelled")));
         }
         self.inner.read_at(offset, buf)
     }
@@ -532,6 +526,7 @@ where
     F: FnOnce(BlockGeometry, Option<u64>, &mut DynResyncSource<'_>) -> anyhow::Result<BlockBackupOutcome>,
 {
     use crate::config::volume_drive_letter;
+    use crate::exclusions::ExclusionSet;
     use crate::win::{enable_privileges, exclusions_win, iocp_reader, refusals, vss};
 
     let src = cfg.source(source_name)?;
@@ -551,14 +546,21 @@ where
     let snapshot = vss::VssSnapshot::create(&check.volume_guid, cancel)?;
     let mut layout = iocp_reader::query_volume_layout(snapshot.device_object(), block_size)?;
     let geom = layout.geometry();
-    let exclusions = exclusions_win::collect_volume_exclusions(
-        snapshot.device_object(),
-        &check.volume_guid,
-        drive_letter,
-        geom.bytes_per_cluster,
-        geom.logical_size,
-        &src.exclude_globs,
-    )?;
+    let exclusions = if geom.is_ntfs {
+        exclusions_win::collect_volume_exclusions(
+            snapshot.device_object(),
+            &check.volume_guid,
+            drive_letter,
+            geom.bytes_per_cluster,
+            geom.logical_size,
+            &src.exclude_globs,
+        )?
+    } else {
+        if !src.exclude_globs.is_empty() {
+            log::warn!("source {source_name}: skipping cluster-level exclusions on non-NTFS volume");
+        }
+        ExclusionSet::empty()
+    };
 
     let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
     let change_map = tracker.dirty_bitmap(&check.volume_guid, epoch, allocated)?;

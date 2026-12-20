@@ -455,9 +455,12 @@ fn query_adapter_alignment(disk_handle: &OwnedHandle) -> usize {
             size_of::<STORAGE_ADAPTER_DESCRIPTOR>() as u32,
         )
     };
+    const MAX_ADAPTER_ALIGNMENT: usize = 65_536;
     let min_len = offset_of!(STORAGE_ADAPTER_DESCRIPTOR, AlignmentMask) + size_of::<u32>();
     match res {
-        Ok(returned) if (returned as usize) >= min_len => (desc.AlignmentMask as usize).saturating_add(1).max(4096),
+        Ok(returned) if (returned as usize) >= min_len => {
+            (desc.AlignmentMask as usize).saturating_add(1).clamp(4096, MAX_ADAPTER_ALIGNMENT)
+        }
         _ => 4096,
     }
 }
@@ -652,15 +655,8 @@ fn check_bitlocker_wmi(volume_guid: &str) -> anyhow::Result<bool> {
         // SAFETY: `Next` returned `returned == 1` and transferred one `IWbemClassObject` reference.
         let obj = unsafe { ComPtr::from_raw(raw_obj) }.context("WMI enumerator returned null object")?;
 
-        let mut path_var = OwnedVariant::new();
-        // SAFETY: `obj` is valid, `"__PATH"` is NUL-terminated UTF-16, and `path_var` is initialized.
-        let hr = unsafe {
-            let vtbl = (*obj.as_raw()).vtbl;
-            ((*vtbl).get)(obj.as_raw(), w!("__PATH"), 0, path_var.as_mut_ptr(), null_mut(), null_mut())
-        };
-        if hr < 0 {
-            bail!("IWbemClassObject::Get(__PATH) failed: {}", format_hresult(hr));
-        }
+        // SAFETY: `w!("__PATH")` is a static NUL-terminated UTF-16 literal.
+        let path_var = unsafe { wmi_get(&obj, w!("__PATH"), "__PATH") }?;
         let obj_path = path_var.as_bstr().context("Win32_EncryptableVolume.__PATH is not a non-null BSTR")?;
 
         let conv = exec_wmi_u32_method(
@@ -699,6 +695,22 @@ fn check_bitlocker_wmi(volume_guid: &str) -> anyhow::Result<bool> {
     Ok(matched_any_row)
 }
 
+/// # Safety
+///
+/// `prop` must point to a valid NUL-terminated UTF-16 WMI property name.
+unsafe fn wmi_get(obj: &ComPtr<IWbemClassObject>, prop: PCWSTR, label: &str) -> anyhow::Result<OwnedVariant> {
+    let mut var = OwnedVariant::new();
+    // SAFETY: `obj` is valid, caller guarantees `prop` is NUL-terminated UTF-16, and `var` is initialized.
+    let hr = unsafe {
+        let vtbl = (*obj.as_raw()).vtbl;
+        ((*vtbl).get)(obj.as_raw(), prop, 0, var.as_mut_ptr(), null_mut(), null_mut())
+    };
+    if hr < 0 {
+        bail!("IWbemClassObject::Get({label}) failed: {}", format_hresult(hr));
+    }
+    Ok(var)
+}
+
 fn exec_wmi_u32_method(
     services: *mut IWbemServices,
     obj_path: BSTR,
@@ -724,15 +736,8 @@ fn exec_wmi_u32_method(
     let out_obj = unsafe { ComPtr::from_raw(raw_out) }
         .with_context(|| format!("WMI ExecMethod({method_label}) returned null output parameters"))?;
 
-    let mut ret_var = OwnedVariant::new();
-    // SAFETY: `out_obj` is valid and `ret_var` is an initialized `VARIANT`.
-    let hr = unsafe {
-        let vtbl = (*out_obj.as_raw()).vtbl;
-        ((*vtbl).get)(out_obj.as_raw(), w!("ReturnValue"), 0, ret_var.as_mut_ptr(), null_mut(), null_mut())
-    };
-    if hr < 0 {
-        bail!("IWbemClassObject::Get(ReturnValue) for {method_label} failed: {}", format_hresult(hr));
-    }
+    // SAFETY: `w!("ReturnValue")` is a static NUL-terminated UTF-16 literal.
+    let ret_var = unsafe { wmi_get(&out_obj, w!("ReturnValue"), &format!("{method_label}.ReturnValue")) }?;
     let ret_val =
         ret_var.as_u32().with_context(|| format!("WMI {method_label} ReturnValue has unexpected VARIANT type"))?;
     if ret_val == FVE_E_LOCKED_VOLUME as u32 {
@@ -742,15 +747,8 @@ fn exec_wmi_u32_method(
         bail!("WMI {method_label} failed with ReturnValue 0x{ret_val:08X}");
     }
 
-    let mut val_var = OwnedVariant::new();
-    // SAFETY: `out_obj` is valid, `out_prop` is NUL-terminated UTF-16, and `val_var` is initialized.
-    let hr = unsafe {
-        let vtbl = (*out_obj.as_raw()).vtbl;
-        ((*vtbl).get)(out_obj.as_raw(), out_prop, 0, val_var.as_mut_ptr(), null_mut(), null_mut())
-    };
-    if hr < 0 {
-        bail!("IWbemClassObject::Get output property for {method_label} failed: {}", format_hresult(hr));
-    }
+    // SAFETY: `out_prop` is a static NUL-terminated UTF-16 literal passed by `check_bitlocker_wmi`.
+    let val_var = unsafe { wmi_get(&out_obj, out_prop, method_label) }?;
     val_var.as_u32().with_context(|| format!("WMI {method_label} output property has unexpected VARIANT type"))
 }
 

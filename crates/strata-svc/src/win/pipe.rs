@@ -118,6 +118,36 @@ unsafe fn wait_overlapped(
     }
 }
 
+/// Completes or waits on an overlapped `ReadFile`/`WriteFile` call on `handle`.
+///
+/// # Safety
+///
+/// `handle` must be a valid overlapped Win32 handle, `event` must be the manual-reset event in
+/// `(*ov).hEvent`, and `ov` (plus its associated I/O buffer) must remain pinned and live until
+/// this function returns.
+unsafe fn finish_overlapped_io(
+    handle: HANDLE,
+    event: HANDLE,
+    ov: *mut OVERLAPPED,
+    ok: i32,
+    cancel: Option<&AtomicBool>,
+) -> Result<u32, u32> {
+    if ok != 0 {
+        let mut n = 0u32;
+        // SAFETY: Synchronous completion on overlapped handle; fetch exact byte count via raw pointer.
+        return unsafe {
+            if GetOverlappedResult(handle, ov, &mut n, 1) != 0 { Ok(n) } else { Err(last_win32_error()) }
+        };
+    }
+    let err = last_win32_error();
+    if err == ERROR_IO_PENDING {
+        // SAFETY: Forwarding caller's invariants to `wait_overlapped`, which drains before returning.
+        unsafe { wait_overlapped(handle, event, ov, cancel) }
+    } else {
+        Err(err)
+    }
+}
+
 pub struct PipeEnd {
     handle: OwnedHandle,
     read_event: OwnedHandle,
@@ -185,7 +215,8 @@ impl Read for PipeEnd {
             return Ok(0);
         }
         if self.is_cancelled() {
-            return Err(io::Error::new(ErrorKind::Interrupted, "pipe read cancelled"));
+            // Never return `ErrorKind::Interrupted`: `read_exact` / `read_local_frame` retry it forever.
+            return Err(io::Error::other("pipe read cancelled"));
         }
 
         let to_read = buf.len().min(u32::MAX as usize) as u32;
@@ -197,36 +228,17 @@ impl Read for PipeEnd {
         let ov_ptr = ov.get();
 
         // SAFETY: `handle` is opened with `FILE_FLAG_OVERLAPPED`, `buf` is writable for `to_read` bytes,
-        // and `ov` stays pinned behind `UnsafeCell` until `GetOverlappedResult` completes or cancels below.
+        // and `ov` stays pinned behind `UnsafeCell` until `finish_overlapped_io` completes or cancels below.
         let ok = unsafe { ReadFile(self.handle.as_raw(), buf.as_mut_ptr(), to_read, null_mut(), ov_ptr) };
-        let res = if ok != 0 {
-            let mut n = 0u32;
-            // SAFETY: Synchronous completion on overlapped handle; fetch exact byte count via raw pointer.
-            unsafe {
-                if GetOverlappedResult(self.handle.as_raw(), ov_ptr, &mut n, 1) != 0 {
-                    Ok(n)
-                } else {
-                    Err(last_win32_error())
-                }
-            }
-        } else {
-            let err = last_win32_error();
-            if err == ERROR_IO_PENDING {
-                // SAFETY: `ov` and `buf` stay live on this stack frame until `wait_overlapped` drains.
-                unsafe {
-                    wait_overlapped(self.handle.as_raw(), self.read_event.as_raw(), ov_ptr, self.cancel.as_deref())
-                }
-            } else {
-                Err(err)
-            }
+        // SAFETY: `ov` and `buf` stay live on this stack frame until `finish_overlapped_io` returns.
+        let res = unsafe {
+            finish_overlapped_io(self.handle.as_raw(), self.read_event.as_raw(), ov_ptr, ok, self.cancel.as_deref())
         };
 
         match res {
             Ok(n) => Ok(n as usize),
             Err(ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF) => Ok(0),
-            Err(ERROR_OPERATION_ABORTED) if self.is_cancelled() => {
-                Err(io::Error::new(ErrorKind::Interrupted, "pipe read cancelled"))
-            }
+            Err(ERROR_OPERATION_ABORTED) if self.is_cancelled() => Err(io::Error::other("pipe read cancelled")),
             Err(err) => Err(io::Error::from_raw_os_error(err as i32)),
         }
     }
@@ -238,7 +250,7 @@ impl Write for PipeEnd {
             return Ok(0);
         }
         if self.is_cancelled() {
-            return Err(io::Error::new(ErrorKind::Interrupted, "pipe write cancelled"));
+            return Err(io::Error::other("pipe write cancelled"));
         }
 
         let to_write = buf.len().min(u32::MAX as usize) as u32;
@@ -250,28 +262,11 @@ impl Write for PipeEnd {
         let ov_ptr = ov.get();
 
         // SAFETY: `handle` is opened with `FILE_FLAG_OVERLAPPED`, `buf` is readable for `to_write` bytes,
-        // and `ov` stays pinned behind `UnsafeCell` until `GetOverlappedResult` completes or cancels below.
+        // and `ov` stays pinned behind `UnsafeCell` until `finish_overlapped_io` completes or cancels below.
         let ok = unsafe { WriteFile(self.handle.as_raw(), buf.as_ptr(), to_write, null_mut(), ov_ptr) };
-        let res = if ok != 0 {
-            let mut n = 0u32;
-            // SAFETY: Synchronous completion on overlapped handle; fetch exact byte count via raw pointer.
-            unsafe {
-                if GetOverlappedResult(self.handle.as_raw(), ov_ptr, &mut n, 1) != 0 {
-                    Ok(n)
-                } else {
-                    Err(last_win32_error())
-                }
-            }
-        } else {
-            let err = last_win32_error();
-            if err == ERROR_IO_PENDING {
-                // SAFETY: `ov` and `buf` stay live on this stack frame until `wait_overlapped` drains.
-                unsafe {
-                    wait_overlapped(self.handle.as_raw(), self.write_event.as_raw(), ov_ptr, self.cancel.as_deref())
-                }
-            } else {
-                Err(err)
-            }
+        // SAFETY: `ov` and `buf` stay live on this stack frame until `finish_overlapped_io` returns.
+        let res = unsafe {
+            finish_overlapped_io(self.handle.as_raw(), self.write_event.as_raw(), ov_ptr, ok, self.cancel.as_deref())
         };
 
         match res {
@@ -279,9 +274,7 @@ impl Write for PipeEnd {
             Err(ERROR_BROKEN_PIPE | ERROR_NO_DATA) => {
                 Err(io::Error::new(ErrorKind::BrokenPipe, "named pipe closed by peer"))
             }
-            Err(ERROR_OPERATION_ABORTED) if self.is_cancelled() => {
-                Err(io::Error::new(ErrorKind::Interrupted, "pipe write cancelled"))
-            }
+            Err(ERROR_OPERATION_ABORTED) if self.is_cancelled() => Err(io::Error::other("pipe write cancelled")),
             Err(err) => Err(io::Error::from_raw_os_error(err as i32)),
         }
     }

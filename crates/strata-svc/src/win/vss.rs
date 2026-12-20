@@ -273,6 +273,28 @@ fn wait_vss_async(async_obj: ComPtr<IVssAsync>, cancel: &AtomicBool, step: &str)
     }
 }
 
+fn run_vss_async(
+    bc: &ComPtr<IVssBackupComponents>,
+    method: fn(
+        &IVssBackupComponentsVtbl,
+    ) -> unsafe extern "system" fn(*mut IVssBackupComponents, *mut *mut IVssAsync) -> HRESULT,
+    cancel: &AtomicBool,
+    step: &str,
+) -> anyhow::Result<()> {
+    let mut raw_async: *mut IVssAsync = null_mut();
+    // SAFETY: `bc` is a valid `IVssBackupComponents` pointer and `method` selects a COM vtable entry
+    // returning a newly owned `IVssAsync` reference in `raw_async`.
+    let hr = unsafe {
+        let vtbl = &*(*bc.as_raw()).vtbl;
+        (method(vtbl))(bc.as_raw(), &mut raw_async)
+    };
+    check_hr(hr, step)?;
+    // SAFETY: `step` succeeded and transferred one `IVssAsync` reference.
+    let async_obj =
+        unsafe { ComPtr::from_raw(raw_async) }.with_context(|| format!("{step} returned null IVssAsync"))?;
+    wait_vss_async(async_obj, cancel, step)
+}
+
 /// RAII VSS snapshot guard.
 ///
 /// Field declaration order is load-bearing: `Drop::drop` runs `AbortBackup` and `DeleteSnapshots`
@@ -281,7 +303,6 @@ fn wait_vss_async(async_obj: ComPtr<IVssAsync>, cancel: &AtomicBool, step: &str)
 pub struct VssSnapshot {
     bc: ComPtr<IVssBackupComponents>,
     snapshot_set_id: Option<GUID>,
-    snapshot_id: GUID,
     device_object: String,
     completed: bool,
     _com: ComGuard,
@@ -326,18 +347,8 @@ impl VssSnapshot {
         check_hr(hr, "SetBackupState(VSS_BT_COPY)")?;
 
         {
-            let mut raw_async: *mut IVssAsync = null_mut();
-            // SAFETY: `bc` is initialized; `raw_async` receives a newly owned `IVssAsync`.
-            let hr = unsafe {
-                let vtbl = (*bc.as_raw()).vtbl;
-                ((*vtbl).gather_writer_metadata)(bc.as_raw(), &mut raw_async)
-            };
-            check_hr(hr, "GatherWriterMetadata")?;
             let _free_guard = WriterMetadataGuard { bc: &bc };
-            // SAFETY: `GatherWriterMetadata` succeeded and transferred one `IVssAsync` reference.
-            let async_obj =
-                unsafe { ComPtr::from_raw(raw_async) }.context("GatherWriterMetadata returned null IVssAsync")?;
-            wait_vss_async(async_obj, cancel, "GatherWriterMetadata")?;
+            run_vss_async(&bc, |v| v.gather_writer_metadata, cancel, "GatherWriterMetadata")?;
         }
 
         let mut snap_set_id = GUID_NULL;
@@ -353,7 +364,6 @@ impl VssSnapshot {
         let mut snap = Self {
             bc,
             snapshot_set_id: Some(snap_set_id),
-            snapshot_id: GUID_NULL,
             device_object: String::new(),
             completed: false,
             _com: com,
@@ -369,36 +379,16 @@ impl VssSnapshot {
             ((*vtbl).add_to_snapshot_set)(snap.bc.as_raw(), vol_wide.as_mut_ptr(), VssId(GUID_NULL), &mut snap_id)
         };
         check_hr(hr, "AddToSnapshotSet")?;
-        snap.snapshot_id = snap_id;
 
-        let mut raw_async: *mut IVssAsync = null_mut();
-        // SAFETY: `snap.bc` is valid and has a snapshot volume added.
-        let hr = unsafe {
-            let vtbl = (*snap.bc.as_raw()).vtbl;
-            ((*vtbl).prepare_for_backup)(snap.bc.as_raw(), &mut raw_async)
-        };
-        check_hr(hr, "PrepareForBackup")?;
-        // SAFETY: `PrepareForBackup` succeeded and transferred one `IVssAsync` reference.
-        let async_obj = unsafe { ComPtr::from_raw(raw_async) }.context("PrepareForBackup returned null IVssAsync")?;
-        wait_vss_async(async_obj, cancel, "PrepareForBackup")?;
-
-        let mut raw_async: *mut IVssAsync = null_mut();
-        // SAFETY: `PrepareForBackup` completed; `DoSnapshotSet` creates the shadow copy.
-        let hr = unsafe {
-            let vtbl = (*snap.bc.as_raw()).vtbl;
-            ((*vtbl).do_snapshot_set)(snap.bc.as_raw(), &mut raw_async)
-        };
-        check_hr(hr, "DoSnapshotSet")?;
-        // SAFETY: `DoSnapshotSet` succeeded and transferred one `IVssAsync` reference.
-        let async_obj = unsafe { ComPtr::from_raw(raw_async) }.context("DoSnapshotSet returned null IVssAsync")?;
-        wait_vss_async(async_obj, cancel, "DoSnapshotSet")?;
+        run_vss_async(&snap.bc, |v| v.prepare_for_backup, cancel, "PrepareForBackup")?;
+        run_vss_async(&snap.bc, |v| v.do_snapshot_set, cancel, "DoSnapshotSet")?;
 
         let mut prop_guard = SnapshotPropGuard { prop: VSS_SNAPSHOT_PROP::default(), free_fn: snap._lib.free_props };
-        // SAFETY: `snap.snapshot_id` was created by `DoSnapshotSet`; `VssId` enforces Win64 16-byte stack alignment
+        // SAFETY: `snap_id` was created by `DoSnapshotSet`; `VssId` enforces Win64 16-byte stack alignment
         // and `prop_guard` frees all allocated strings on drop.
         let hr = unsafe {
             let vtbl = (*snap.bc.as_raw()).vtbl;
-            ((*vtbl).get_snapshot_properties)(snap.bc.as_raw(), VssId(snap.snapshot_id), &mut prop_guard.prop)
+            ((*vtbl).get_snapshot_properties)(snap.bc.as_raw(), VssId(snap_id), &mut prop_guard.prop)
         };
         check_hr(hr, "GetSnapshotProperties")?;
         if prop_guard.prop.m_pwszSnapshotDeviceObject.is_null() {
@@ -415,14 +405,6 @@ impl VssSnapshot {
         &self.device_object
     }
 
-    pub fn snapshot_id(&self) -> GUID {
-        self.snapshot_id
-    }
-
-    pub fn snapshot_set_id(&self) -> Option<GUID> {
-        self.snapshot_set_id
-    }
-
     pub fn complete(self, succeeded: bool) -> anyhow::Result<()> {
         let never_cancel = AtomicBool::new(false);
         self.complete_cancellable(succeeded, &never_cancel)
@@ -432,24 +414,8 @@ impl VssSnapshot {
         let mut first_err: Option<anyhow::Error> = None;
 
         if succeeded {
-            let mut raw_async: *mut IVssAsync = null_mut();
-            // SAFETY: `self.bc` is valid and the backup phase is complete.
-            let hr = unsafe {
-                let vtbl = (*self.bc.as_raw()).vtbl;
-                ((*vtbl).backup_complete)(self.bc.as_raw(), &mut raw_async)
-            };
-            if let Err(e) = check_hr(hr, "BackupComplete") {
+            if let Err(e) = run_vss_async(&self.bc, |v| v.backup_complete, cancel, "BackupComplete") {
                 first_err = Some(e);
-            } else {
-                // SAFETY: `BackupComplete` succeeded and transferred one `IVssAsync` reference.
-                match unsafe { ComPtr::from_raw(raw_async) } {
-                    Some(async_obj) => {
-                        if let Err(e) = wait_vss_async(async_obj, cancel, "BackupComplete") {
-                            first_err = Some(e);
-                        }
-                    }
-                    None => first_err = Some(anyhow::anyhow!("BackupComplete returned null IVssAsync")),
-                }
             }
             self.completed = true;
         } else {

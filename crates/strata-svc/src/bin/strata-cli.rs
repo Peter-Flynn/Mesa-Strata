@@ -209,7 +209,7 @@ mod win_cli {
     use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use anyhow::{Context, bail};
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
@@ -342,7 +342,7 @@ mod win_cli {
         let mut p_data = p_data.with_cancel(Arc::clone(&cancel));
         let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
 
-        let res = {
+        let res = (|| {
             let mut session = NetSession::connect(
                 DynPipe(&mut p_ctl),
                 DynPipe(&mut p_data),
@@ -352,12 +352,15 @@ mod win_cli {
                 conn.compression,
                 &conn.auth,
             )?;
-            session.set_cancel(cancel);
+            session.set_cancel(Arc::clone(&cancel));
             f(&mut session)
-        };
+        })();
         drop(p_ctl);
         drop(p_data);
-        let _ = worker.join();
+        // Do not block Ctrl-C teardown on a worker thread stuck in a synchronous TCP syscall.
+        if !cancel.load(Ordering::Acquire) {
+            let _ = worker.join();
+        }
         res
     }
 

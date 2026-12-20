@@ -32,27 +32,6 @@ pub trait ChangeTracker {
 #[derive(Debug, Default)]
 pub struct FullAllocatedTracker;
 
-impl FullAllocatedTracker {
-    pub fn change_map_from_ntfs_bitmap(
-        bitmap_bytes: &[u8],
-        start_lcn: u64,
-        cluster_bytes: u64,
-        total_clusters: u64,
-        logical_size: u64,
-        block_size: u32,
-    ) -> ChangeMap {
-        let dirty_blocks = BlockMask::from_ntfs_volume_bitmap(
-            bitmap_bytes,
-            start_lcn,
-            cluster_bytes,
-            total_clusters,
-            logical_size,
-            block_size,
-        );
-        ChangeMap { dirty_blocks, trim_blocks: None, full_resync: true }
-    }
-}
-
 impl ChangeTracker for FullAllocatedTracker {
     fn prepare_volume(&mut self, _volume: &str, _logical_size: u64, _block_size: u32) -> anyhow::Result<TrackMode> {
         Ok(TrackMode::FullAllocated)

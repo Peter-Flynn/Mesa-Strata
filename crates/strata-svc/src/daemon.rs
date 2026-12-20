@@ -454,10 +454,14 @@ impl Read for MemoryPipeEnd {
         if out.is_empty() {
             return Ok(0);
         }
+        if self.cancelled() {
+            // Never return `ErrorKind::Interrupted`: `read_exact` / `read_local_frame` retry it forever.
+            return Err(io::Error::other("pipe read cancelled"));
+        }
         let mut st = self.rx.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.buf.is_empty() && !st.closed {
             if self.cancelled() {
-                return Err(io::Error::new(ErrorKind::Interrupted, "pipe read cancelled"));
+                return Err(io::Error::other("pipe read cancelled"));
             }
             let (guard, _) = self
                 .rx
@@ -489,10 +493,13 @@ impl Write for MemoryPipeEnd {
         if data.is_empty() {
             return Ok(0);
         }
+        if self.cancelled() {
+            return Err(io::Error::other("pipe write cancelled"));
+        }
         let mut st = self.tx.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.buf.len() >= st.cap && !st.closed {
             if self.cancelled() {
-                return Err(io::Error::new(ErrorKind::Interrupted, "pipe write cancelled"));
+                return Err(io::Error::other("pipe write cancelled"));
             }
             let (guard, _) = self
                 .tx
@@ -1038,5 +1045,17 @@ mod tests {
 
         assert_eq!(dispatch_cli_request(CliReq::ReloadConfig, &ops), vec![CliResp::Ok]);
         assert_eq!(*ops.reloads.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn cancelled_memory_pipe_returns_err_immediately() {
+        use crate::ipc::{recv_cli_req, send_cli_req};
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (a, _b) = MemoryPipeEnd::pair(4096);
+        let mut a = a.with_cancel(cancel);
+
+        assert!(recv_cli_req(&mut a).is_err());
+        assert!(send_cli_req(&mut a, &CliReq::Status).is_err());
     }
 }
