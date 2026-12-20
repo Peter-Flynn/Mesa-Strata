@@ -869,6 +869,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-svc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger",
+ "log",
+ "serde",
+ "serde_json",
+ "strata-blockio",
+ "strata-proto",
+ "thiserror",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "strata-zfs"
 version = "0.1.0"
 dependencies = [

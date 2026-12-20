@@ -1,22 +1,28 @@
-//! Local IPC between privilege-split halves: `SOCK_SEQPACKET` Unix sockets carrying fixed-size
-//! `LOCAL_MSG`-byte messages with `SCM_RIGHTS` file descriptor passing.
+//! Local IPC between privilege-split halves: fixed-size `LOCAL_MSG`-byte canonical control frames
+//! (portable across all targets) and Unix `SOCK_SEQPACKET` + `SCM_RIGHTS` transport (`#[cfg(unix)]`).
 //!
 //! Every message is `tag u16 LE` followed by fixed-width fields. Variable-length strings and
 //! byte slices are encoded as `len u16 LE || max bytes` with mandatory zero padding, so every
 //! valid message value has exactly one wire encoding. Message buffers are zeroized on drop.
 
+#[cfg(unix)]
 use std::io::{self, IoSlice, IoSliceMut};
+#[cfg(unix)]
 use std::mem::MaybeUninit;
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType, sockopt,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const LOCAL_MSG: usize = 2048;
+#[cfg(unix)]
 pub const MAX_FDS: usize = 2;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -47,6 +53,8 @@ impl Zeroize for LocalBuf {
         self.0.as_mut_slice().zeroize();
     }
 }
+
+impl ZeroizeOnDrop for LocalBuf {}
 
 impl Drop for LocalBuf {
     fn drop(&mut self) {
@@ -243,15 +251,18 @@ impl<'a> Dec<'a> {
     }
 }
 
+#[cfg(unix)]
 pub struct LocalSock {
     fd: OwnedFd,
 }
 
+#[cfg(unix)]
 pub struct Received {
     pub msg: LocalBuf,
     pub fds: Vec<OwnedFd>,
 }
 
+#[cfg(unix)]
 impl LocalSock {
     pub fn from_fd(fd: OwnedFd) -> LocalSock {
         LocalSock { fd }
@@ -322,22 +333,26 @@ impl LocalSock {
     }
 }
 
+#[cfg(unix)]
 impl From<LocalSock> for OwnedFd {
     fn from(s: LocalSock) -> OwnedFd {
         s.fd
     }
 }
 
+#[cfg(unix)]
 impl AsFd for LocalSock {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
 }
 
+#[cfg(unix)]
 pub struct LocalListener {
     fd: OwnedFd,
 }
 
+#[cfg(unix)]
 impl LocalListener {
     pub fn from_fd(fd: OwnedFd) -> LocalListener {
         LocalListener { fd }
@@ -359,10 +374,12 @@ impl LocalListener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
 
     #[test]
     fn codec_roundtrip_and_strictness() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<LocalBuf>();
+
         let msg = Enc::new(7)
             .u64(42)
             .str("tank/strata", 64)
@@ -394,8 +411,11 @@ mod tests {
         assert!(Enc::new(1).str(&"x".repeat(65), 64).finish().is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn passes_fds() {
+        use std::io::{Read, Write};
+
         let (a, b) = LocalSock::pair().unwrap();
         let (r, w) = rustix::pipe::pipe().unwrap();
         let msg = Enc::new(1).finish().unwrap();

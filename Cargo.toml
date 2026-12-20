@@ -8,6 +8,7 @@ members = [
     "crates/strata-zfsd",
     "crates/strata-netd",
     "crates/strata-client",
+    "crates/strata-svc",
     "crates/strata-e2e",
 ]
 

@@ -228,9 +228,16 @@ impl BlockStore {
                         "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}"
                     )));
                 }
-                let data = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&data_path)?;
-                let hashes = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&hashes_path)?;
-                let hashes_l1 = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&l1_path)?;
+                let data =
+                    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&data_path)?;
+                let hashes = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&hashes_path)?;
+                let hashes_l1 =
+                    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&l1_path)?;
                 Self::init_new(data, hashes, hashes_l1, false, logical_size, block_size)
             }
         }

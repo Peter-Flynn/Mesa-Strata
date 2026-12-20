@@ -1,7 +1,6 @@
 pub mod crypto;
 pub mod fault;
 pub mod hs;
-#[cfg(unix)]
 pub mod local;
 pub mod msg;
 pub mod names;
