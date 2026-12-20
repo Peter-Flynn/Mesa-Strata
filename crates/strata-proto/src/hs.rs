@@ -14,7 +14,7 @@ use rustls::{ClientConnection, Connection, ServerConnection};
 use crate::crypto::{Ed25519PublicKey, Role, TlsEkm, client_tls_config, export_tls_ekm, server_tls_config};
 use crate::msg::{Msg, PROTOCOL_VERSION, RejectReason, SUPPORTED_VERSIONS};
 use crate::names::valid_name;
-use crate::session::{Compression, Session, TlsPreAuth};
+use crate::session::{Compression, DeadlineTcp, Session, TlsPreAuth};
 use crate::{Error, Result};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,15 +34,6 @@ pub fn connect_tcp(server: &str) -> io::Result<TcpStream> {
     Err(last.unwrap_or_else(|| io::Error::new(ErrorKind::AddrNotAvailable, format!("{server} resolved to no address"))))
 }
 
-fn apply_deadline(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-        return Err(io::Error::new(ErrorKind::TimedOut, "pre-auth handshake timed out"));
-    }
-    stream.set_read_timeout(Some(rem))?;
-    stream.set_write_timeout(Some(rem))
-}
-
 pub struct AuthedSession {
     pub session: Session,
     pub client: String,
@@ -50,7 +41,7 @@ pub struct AuthedSession {
 }
 
 pub fn client_handshake(
-    mut stream: TcpStream,
+    stream: TcpStream,
     server_pk: Ed25519PublicKey,
     client_name: &str,
     compression: Compression,
@@ -58,19 +49,18 @@ pub fn client_handshake(
     read_timeout: Option<Duration>,
     sign_challenge: impl FnOnce(&TlsEkm, &[u8; 32]) -> Result<([u8; 32], [u8; 64])>,
 ) -> Result<(Session, Role)> {
+    let deadline = Instant::now() + CLIENT_HANDSHAKE_TIMEOUT;
     stream.set_nodelay(true).ok();
-    stream.set_read_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(CLIENT_HANDSHAKE_TIMEOUT))?;
+    let mut io = DeadlineTcp::new(stream, deadline);
 
     let tls_cfg = client_tls_config(server_pk);
     let server_name = ServerName::try_from("strata.local").expect("static server name");
     let mut conn = Connection::Client(ClientConnection::new(tls_cfg, server_name)?);
     while conn.is_handshaking() {
-        conn.complete_io(&mut stream)?;
+        conn.complete_io(&mut io)?;
     }
     let tls_ekm = export_tls_ekm(&conn)?;
-    let mut pre = TlsPreAuth::new(stream, conn)?;
-    pre.set_timeouts(Some(CLIENT_HANDSHAKE_TIMEOUT))?;
+    let mut pre = TlsPreAuth::new(io, conn);
 
     let Msg::AuthChallenge { version: srv_ver, nonce } = pre.recv_msg()? else {
         return Err(Error::Protocol("expected AuthChallenge".into()));
@@ -97,7 +87,7 @@ pub fn client_handshake(
 
 #[allow(clippy::too_many_arguments)]
 pub fn server_handshake<F, C, V>(
-    mut stream: TcpStream,
+    stream: TcpStream,
     server_pk: Ed25519PublicKey,
     sign_tls_verify: F,
     get_challenge: C,
@@ -113,30 +103,18 @@ where
 {
     let deadline = Instant::now() + PRE_AUTH_TIMEOUT;
     stream.set_nodelay(true).ok();
+    let mut io = DeadlineTcp::new(stream, deadline);
 
     let tls_cfg = server_tls_config(server_pk, sign_tls_verify);
     let mut conn = Connection::Server(ServerConnection::new(tls_cfg)?);
     while conn.is_handshaking() {
-        apply_deadline(&stream, deadline)?;
-        conn.complete_io(&mut stream)?;
+        conn.complete_io(&mut io)?;
     }
     let tls_ekm = export_tls_ekm(&conn)?;
-    let mut pre = TlsPreAuth::new(stream, conn)?;
-
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-        return Err(Error::Io(io::Error::new(ErrorKind::TimedOut, "pre-auth handshake timed out")));
-    }
-    pre.set_timeouts(Some(rem))?;
+    let mut pre = TlsPreAuth::new(io, conn);
 
     let nonce = get_challenge()?;
     pre.send_msg(&Msg::AuthChallenge { version: PROTOCOL_VERSION, nonce })?;
-
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-        return Err(Error::Io(io::Error::new(ErrorKind::TimedOut, "pre-auth handshake timed out")));
-    }
-    pre.set_timeouts(Some(rem))?;
 
     let Msg::AuthResponse { version, client, pubkey, sig } = pre.recv_msg()? else {
         return Err(Error::Protocol("expected AuthResponse".into()));

@@ -4,23 +4,22 @@ description = "End-to-end and crash tests: zfsd, netd and the client as separate
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 publish = false
 
-[dependencies]
+[dev-dependencies]
 anyhow.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
+strata-blockio.workspace = true
 strata-client = { workspace = true, features = ["fault-injection"] }
 strata-netd = { workspace = true, features = ["fault-injection"] }
 strata-proto = { workspace = true, features = ["fault-injection"] }
+strata-svc.workspace = true
 strata-zfs.workspace = true
 strata-zfsd = { workspace = true, features = ["fault-injection"] }
 strata-zstream.workspace = true
 tempfile.workspace = true
-
-[dev-dependencies]
-strata-blockio.workspace = true
-strata-svc.workspace = true
 
 [[test]]
 name = "e2e"

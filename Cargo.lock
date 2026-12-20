@@ -858,7 +858,6 @@ dependencies = [
  "aws-lc-rs",
  "getrandom 0.3.4",
  "hex",
- "log",
  "postcard",
  "rustix",
  "rustls",
@@ -893,7 +892,6 @@ name = "strata-zfs"
 version = "0.1.0"
 dependencies = [
  "hex",
- "log",
  "postcard",
  "rustix",
  "serde",

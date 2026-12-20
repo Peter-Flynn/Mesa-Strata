@@ -3,10 +3,10 @@
 //! Every incoming block's canonical XXH3-128 hash is verified before any byte is written to
 //! the target. Delta restores probe snapshot geometry via an empty `Ranges` request, stream
 //! local target reads through a 256 KiB buffer in 256-group windows (4,096 blocks =
-//! `MAX_HASH_RANGE`), query L1 hashes and batch contiguous differing non-zero groups into a
-//! single L0 `hash_range` call, zero remote-zero runs locally without network transfer, and
-//! request only differing non-zero block ranges while validating every received block against
-//! the snapshot manifest hashes.
+//! `MAX_HASH_RANGE`), prefetch remote L1 hashes in `MAX_HASH_RANGE` (4,096-group = 64 KiB)
+//! chunks, batch contiguous differing non-zero groups into a single L0 `hash_range` call,
+//! zero remote-zero runs locally without network transfer, and request only differing non-zero
+//! block ranges while validating every received block against the snapshot manifest hashes.
 
 use std::collections::BTreeMap;
 
@@ -17,8 +17,8 @@ use crate::hash::{
 use crate::pipe::ReadOp;
 use crate::{Error, Result};
 
-// 256 KiB read buffer + 256 groups * 16 L0 hashes (64 KiB) + remote_l0 (64 KiB) + expected_blocks
-// keeps delta scan RAM strictly below 1 MiB while filling one MAX_HASH_RANGE (4096-block) RTT.
+// 256 KiB read buffer + 256 groups * 16 L0 hashes (64 KiB) + 4096-group remote_l1 cache (64 KiB)
+// + remote_l0 (64 KiB) + expected_blocks keeps delta scan RAM strictly below 1 MiB.
 const DELTA_READ_BUF_BYTES: usize = 256 * 1024;
 const DELTA_WINDOW_GROUPS: u64 = (MAX_HASH_RANGE / GROUP_BLOCKS) as u64;
 
@@ -201,6 +201,7 @@ pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
 ) -> Result<BlockRestoreStats> {
     let mut stats = BlockRestoreStats::default();
     let mut prepared = false;
+    let mut next_offset = 0u64;
 
     transport.stream_full(&mut |ev| match ev {
         RestoreEvent::Ready { size_bytes, block_size } => {
@@ -220,12 +221,24 @@ pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             }
             match op {
                 ReadOp::Extent { offset, hashes, data } => {
+                    if offset != next_offset {
+                        return Err(Error::Transport(format!(
+                            "non-contiguous full restore extent at offset {offset}, expected {next_offset}"
+                        )));
+                    }
                     let n = apply_extent(target, stats.size_bytes, stats.block_size, offset, &data, &hashes, None)?;
+                    next_offset += data.len() as u64;
                     stats.blocks_written += n;
                     stats.extents_received += 1;
                 }
                 ReadOp::Discard { offset, len } => {
+                    if offset != next_offset {
+                        return Err(Error::Transport(format!(
+                            "non-contiguous full restore discard at offset {offset}, expected {next_offset}"
+                        )));
+                    }
                     let n = apply_discard(target, stats.size_bytes, stats.block_size, offset, len, None)?;
+                    next_offset += len;
                     stats.blocks_discarded += n;
                 }
                 ReadOp::Done => {}
@@ -236,6 +249,12 @@ pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
 
     if !prepared {
         return Err(Error::Transport("restore stream ended before geometry".into()));
+    }
+    if next_offset != stats.size_bytes {
+        return Err(Error::Transport(format!(
+            "incomplete full restore: received {next_offset} of {} bytes",
+            stats.size_bytes
+        )));
     }
     target.finish(stats.size_bytes)?;
     Ok(stats)
@@ -379,6 +398,8 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     let mut read_buf = vec![0u8; blocks_per_read * bs_u];
     let mut local_l0: Vec<[u8; 16]> = Vec::with_capacity((DELTA_WINDOW_GROUPS * gb) as usize);
     let mut local_l1: Vec<[u8; 16]> = Vec::with_capacity(DELTA_WINDOW_GROUPS as usize);
+    let mut remote_l1_buf: Vec<[u8; 16]> = Vec::new();
+    let mut remote_l1_start = 0u64;
     let mut diff_ranges: Vec<(u64, u32)> = Vec::new();
     let mut expected_blocks: BTreeMap<u64, [u8; 16]> = BTreeMap::new();
     let mut pending_zero: Option<(u64, u64)> = None;
@@ -414,13 +435,34 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             local_l1.push(group_hash(&local_l0[b_start..b_end]));
         }
 
-        let remote_l1 = transport.hash_range(1, win_start_g, g_count as u32)?;
-        if remote_l1.len() != g_count {
-            return Err(Error::Transport(format!(
-                "truncated L1 HashRangeReply from server: expected {g_count} entries, got {}",
-                remote_l1.len()
-            )));
+        // Prefetch remote L1 hashes in MAX_HASH_RANGE (4,096-group = 64 KiB = 4 GiB) chunks
+        // across 256-group scan windows while keeping delta RAM strictly below 1 MiB.
+        let cached_end = remote_l1_start + remote_l1_buf.len() as u64;
+        if win_end_g > cached_end {
+            let keep_from = (win_start_g.saturating_sub(remote_l1_start)) as usize;
+            if keep_from < remote_l1_buf.len() {
+                remote_l1_buf.drain(..keep_from);
+            } else {
+                remote_l1_buf.clear();
+            }
+            remote_l1_start = win_start_g;
+            let fetch_start = remote_l1_start + remote_l1_buf.len() as u64;
+            let fetch_count = (n_groups - fetch_start).min(u64::from(MAX_HASH_RANGE)) as u32;
+            let fetched = transport.hash_range(1, fetch_start, fetch_count)?;
+            if fetched.len() != fetch_count as usize {
+                return Err(Error::Transport(format!(
+                    "truncated L1 HashRangeReply from server: expected {fetch_count} entries, got {}",
+                    fetched.len()
+                )));
+            }
+            if remote_l1_buf.is_empty() {
+                remote_l1_buf = fetched;
+            } else {
+                remote_l1_buf.extend_from_slice(&fetched);
+            }
         }
+        let l1_off = (win_start_g - remote_l1_start) as usize;
+        let remote_l1 = &remote_l1_buf[l1_off..l1_off + g_count];
 
         let mut gi = 0usize;
         while gi < g_count {
@@ -665,7 +707,79 @@ mod tests {
     }
 
     #[test]
-    fn delta_restore_batches_l0_queries_and_zeros_holes() {
+    fn restore_full_rejects_omitted_middle_or_trailing_blocks() {
+        struct ScriptedFull {
+            size: u64,
+            bs: u32,
+            ops: Vec<ReadOp>,
+        }
+        impl RestoreTransport for ScriptedFull {
+            fn hash_range(&mut self, _: u8, _: u64, _: u32) -> Result<Vec<[u8; 16]>> {
+                unreachable!()
+            }
+            fn stream_full(&mut self, on_event: &mut dyn FnMut(RestoreEvent) -> Result<()>) -> Result<()> {
+                on_event(RestoreEvent::Ready { size_bytes: self.size, block_size: self.bs })?;
+                for op in std::mem::take(&mut self.ops) {
+                    on_event(RestoreEvent::Op(op))?;
+                }
+                Ok(())
+            }
+            fn stream_ranges(&mut self, _: &[(u64, u32)], _: &mut dyn FnMut(RestoreEvent) -> Result<()>) -> Result<()> {
+                unreachable!()
+            }
+        }
+        struct TrackFinish(MemTarget, bool);
+        impl RestoreTarget for TrackFinish {
+            fn prepare(&mut self, sz: u64, d: bool) -> Result<()> {
+                self.0.prepare(sz, d)
+            }
+            fn read_padded(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
+                self.0.read_padded(off, buf)
+            }
+            fn write_at(&mut self, off: u64, data: &[u8]) -> Result<()> {
+                self.0.write_at(off, data)
+            }
+            fn zero_range(&mut self, off: u64, len: u64) -> Result<()> {
+                self.0.zero_range(off, len)
+            }
+            fn finish(&mut self, sz: u64) -> Result<()> {
+                self.1 = true;
+                self.0.finish(sz)
+            }
+        }
+
+        let bs = MIN_BLOCK_SIZE;
+        let b0 = vec![0x11u8; bs as usize];
+        let b2 = vec![0x33u8; bs as usize];
+
+        // Omit middle block (jump from offset 0 to 2*bs).
+        let mut t_gap = ScriptedFull {
+            size: u64::from(bs) * 3,
+            bs,
+            ops: vec![
+                ReadOp::Extent { offset: 0, hashes: vec![canonical_hash(&b0)], data: b0.clone() },
+                ReadOp::Extent { offset: u64::from(bs) * 2, hashes: vec![canonical_hash(&b2)], data: b2 },
+            ],
+        };
+        let mut dst = TrackFinish(MemTarget(Vec::new()), false);
+        let err = restore_full(&mut t_gap, &mut dst).expect_err("omitted middle block must fail");
+        assert!(matches!(err, Error::Transport(ref m) if m.contains("non-contiguous")));
+        assert!(!dst.1, "finish() must not be called on incomplete stream");
+
+        // Omit trailing block (stream ends after block 0 of a 2-block image).
+        let mut t_short = ScriptedFull {
+            size: u64::from(bs) * 2,
+            bs,
+            ops: vec![ReadOp::Extent { offset: 0, hashes: vec![canonical_hash(&b0)], data: b0 }],
+        };
+        let mut dst2 = TrackFinish(MemTarget(Vec::new()), false);
+        let err2 = restore_full(&mut t_short, &mut dst2).expect_err("omitted trailing block must fail");
+        assert!(matches!(err2, Error::Transport(ref m) if m.contains("incomplete full restore")));
+        assert!(!dst2.1, "finish() must not be called on truncated stream");
+    }
+
+    #[test]
+    fn delta_restore_batches_l1_across_windows_and_l0_within_window() {
         let dir = tempfile::tempdir().unwrap();
         let bs = MIN_BLOCK_SIZE;
         let bs_u = bs as usize;
@@ -719,5 +833,55 @@ mod tests {
         assert_eq!(full_target.0, snap);
         assert_eq!(full_st.blocks_written, 6);
         assert_eq!(full_st.blocks_discarded, 59);
+
+        // Multi-window delta (> 256 groups) still issues only 1 L1 RTT (MAX_HASH_RANGE = 4096 groups).
+        struct ZeroVirtual {
+            size: u64,
+            bs: u32,
+            l1_calls: usize,
+        }
+        impl RestoreTarget for ZeroVirtual {
+            fn prepare(&mut self, _: u64, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn read_padded(&mut self, _: u64, buf: &mut [u8]) -> Result<()> {
+                buf.fill(0);
+                Ok(())
+            }
+            fn write_at(&mut self, _: u64, _: &[u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn zero_range(&mut self, _: u64, _: u64) -> Result<()> {
+                unreachable!()
+            }
+            fn finish(&mut self, _: u64) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl RestoreTransport for ZeroVirtual {
+            fn hash_range(&mut self, level: u8, _: u64, count: u32) -> Result<Vec<[u8; 16]>> {
+                assert_eq!(level, 1);
+                self.l1_calls += 1;
+                Ok(vec![HASH_ZERO; count as usize])
+            }
+            fn stream_full(&mut self, _: &mut dyn FnMut(RestoreEvent) -> Result<()>) -> Result<()> {
+                unreachable!()
+            }
+            fn stream_ranges(
+                &mut self,
+                ranges: &[(u64, u32)],
+                on_event: &mut dyn FnMut(RestoreEvent) -> Result<()>,
+            ) -> Result<()> {
+                assert!(ranges.is_empty());
+                on_event(RestoreEvent::Ready { size_bytes: self.size, block_size: self.bs })?;
+                on_event(RestoreEvent::Op(ReadOp::Done))
+            }
+        }
+        let multi_size = (DELTA_WINDOW_GROUPS + 10) * u64::from(GROUP_BLOCKS) * u64::from(bs);
+        let mut vt = ZeroVirtual { size: multi_size, bs, l1_calls: 0 };
+        let mut vx = ZeroVirtual { size: multi_size, bs, l1_calls: 0 };
+        let vst = restore_delta(&mut vx, &mut vt).unwrap();
+        assert_eq!(vx.l1_calls, 1, "266 groups across 2 windows must batch into 1 L1 RTT");
+        assert_eq!(vst.blocks_unchanged, (DELTA_WINDOW_GROUPS + 10) * u64::from(GROUP_BLOCKS));
     }
 }

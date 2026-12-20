@@ -70,39 +70,47 @@ impl ResumeToken {
             out
         };
         let nv = decode_native(&packed)?;
-        for (name, _) in &nv.0 {
-            if !matches!(
-                name.as_str(),
-                "fromguid"
-                    | "object"
-                    | "offset"
-                    | "bytes"
-                    | "toguid"
-                    | "toname"
-                    | "largeblockok"
-                    | "embedok"
-                    | "compressok"
-                    | "rawok"
-            ) {
-                return invalid(format!("resume token field {name:?} is not supported"));
+        let mut fromguid = 0u64;
+        let mut toguid = None;
+        let mut object = None;
+        let mut offset = None;
+        let mut bytes = 0u64;
+        let mut toname = None;
+        let mut largeblockok = false;
+        let mut embedok = false;
+        let mut compressok = false;
+        let mut rawok = false;
+        for (name, v) in nv.0 {
+            match (name.as_str(), v) {
+                ("fromguid", Value::U64(x)) => fromguid = x,
+                ("toguid", Value::U64(x)) => toguid = Some(x),
+                ("object", Value::U64(x)) => object = Some(x),
+                ("offset", Value::U64(x)) => offset = Some(x),
+                ("bytes", Value::U64(x)) => bytes = x,
+                ("toname", Value::Str(s)) => toname = Some(s),
+                ("largeblockok", Value::Boolean) => largeblockok = true,
+                ("embedok", Value::Boolean) => embedok = true,
+                ("compressok", Value::Boolean) => compressok = true,
+                ("rawok", Value::Boolean) => rawok = true,
+                (
+                    "fromguid" | "toguid" | "object" | "offset" | "bytes" | "toname" | "largeblockok" | "embedok"
+                    | "compressok" | "rawok",
+                    _,
+                ) => return invalid(format!("resume token field {name:?} has wrong value type")),
+                _ => return invalid(format!("resume token field {name:?} is not supported")),
             }
         }
-        let need = |n: &str| nv.u64(n).ok_or_else(|| StreamError::Invalid(format!("resume token lacks {n}")));
-        let toname = match nv.get("toname") {
-            Some(Value::Str(s)) => s.clone(),
-            _ => return invalid("resume token lacks toname"),
-        };
         Ok(ResumeToken {
-            fromguid: nv.u64("fromguid").unwrap_or(0),
-            toguid: need("toguid")?,
-            object: need("object")?,
-            offset: need("offset")?,
-            bytes: nv.u64("bytes").unwrap_or(0),
-            toname,
-            largeblockok: nv.has("largeblockok"),
-            embedok: nv.has("embedok"),
-            compressok: nv.has("compressok"),
-            rawok: nv.has("rawok"),
+            fromguid,
+            toguid: toguid.ok_or_else(|| StreamError::Invalid("resume token lacks toguid".into()))?,
+            object: object.ok_or_else(|| StreamError::Invalid("resume token lacks object".into()))?,
+            offset: offset.ok_or_else(|| StreamError::Invalid("resume token lacks offset".into()))?,
+            bytes,
+            toname: toname.ok_or_else(|| StreamError::Invalid("resume token lacks toname".into()))?,
+            largeblockok,
+            embedok,
+            compressok,
+            rawok,
         })
     }
 
@@ -130,14 +138,21 @@ impl ResumeToken {
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
         z.write_all(&packed).unwrap();
         let compressed = z.finish().unwrap();
-        let cksum = Fletcher4::of(&compressed).w[0];
-        format!("1-{cksum:x}-{:x}-{}", packed.len(), hex::encode(compressed))
+        let payload = if compressed.len() >= packed.len() { &packed } else { &compressed };
+        let cksum = Fletcher4::of(payload).w[0];
+        format!("1-{cksum:x}-{:x}-{}", packed.len(), hex::encode(payload))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_token(nv: &NvList) -> String {
+        let packed = encode_native(nv);
+        let cksum = Fletcher4::of(&packed).w[0];
+        format!("1-{cksum:x}-{:x}-{}", packed.len(), hex::encode(&packed))
+    }
 
     #[test]
     fn roundtrip_and_tamper() {
@@ -161,5 +176,34 @@ mod tests {
         assert!(ResumeToken::decode(std::str::from_utf8(&bad).unwrap()).is_err());
         assert!(ResumeToken::decode("2-0-0-").is_err());
         assert!(ResumeToken::decode("1-x-0-00").is_err());
+    }
+
+    #[test]
+    fn rejects_wrong_field_value_types() {
+        let base = || {
+            let mut nv = NvList::default();
+            nv.push("toguid", Value::U64(1))
+                .push("object", Value::U64(2))
+                .push("offset", Value::U64(0))
+                .push("toname", Value::Str("p/f@s".into()));
+            nv
+        };
+        assert!(ResumeToken::decode(&raw_token(&base())).is_ok());
+
+        let mut bad_fromguid = base();
+        bad_fromguid.push("fromguid", Value::Str("nope".into()));
+        assert!(ResumeToken::decode(&raw_token(&bad_fromguid)).is_err());
+
+        let mut bad_bytes = base();
+        bad_bytes.push("bytes", Value::Boolean);
+        assert!(ResumeToken::decode(&raw_token(&bad_bytes)).is_err());
+
+        let mut bad_flag = base();
+        bad_flag.push("largeblockok", Value::U64(1));
+        assert!(ResumeToken::decode(&raw_token(&bad_flag)).is_err());
+
+        let mut bad_flag_boolval = base();
+        bad_flag_boolval.push("rawok", Value::BooleanValue(false));
+        assert!(ResumeToken::decode(&raw_token(&bad_flag_boolval)).is_err());
     }
 }

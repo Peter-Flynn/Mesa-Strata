@@ -13,7 +13,6 @@ fault-injection = []
 aws-lc-rs.workspace = true
 getrandom.workspace = true
 hex.workspace = true
-log.workspace = true
 postcard.workspace = true
 rustls.workspace = true
 serde.workspace = true

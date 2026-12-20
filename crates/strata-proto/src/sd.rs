@@ -2,12 +2,18 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const SD_LISTEN_FDS_START: i32 = 3;
+const MAX_LISTEN_FDS: i32 = 1024;
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// Takes systemd socket-activation descriptors (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`)
-/// with `FD_CLOEXEC` set and clears the variables before threads or children are spawned.
-/// Subsequent calls in the same process return an empty list.
-pub fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
+/// with `FD_CLOEXEC` set and clears the variables. Subsequent calls return an empty list.
+///
+/// # Safety
+///
+/// Callers must invoke this during single-threaded process startup before spawning any
+/// threads, because clearing `LISTEN_*` via `std::env::remove_var` is UB if another thread
+/// concurrently reads or mutates the environment.
+pub unsafe fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
     if TAKEN.swap(true, Ordering::AcqRel) {
         return Vec::new();
     }
@@ -20,29 +26,35 @@ pub fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
     let pid_ok = pid_var.and_then(|p| p.parse::<u32>().ok()).is_some_and(|p| p == std::process::id());
     let n = fds_var.and_then(|n| n.parse::<i32>().ok()).unwrap_or(0);
     let names: Vec<String> = names_var.map(|s| s.split(':').map(str::to_string).collect()).unwrap_or_default();
-    // SAFETY: `TAKEN` ensures this executes at most once, and callers invoke `listen_fds*`
-    // at process startup before any thread is spawned that could read the environment.
+    // SAFETY: Caller guarantees no other threads exist yet, and `TAKEN` ensures this executes
+    // at most once per process.
     unsafe {
         std::env::remove_var("LISTEN_PID");
         std::env::remove_var("LISTEN_FDS");
         std::env::remove_var("LISTEN_FDNAMES");
     }
-    if !pid_ok {
+    if !pid_ok || n <= 0 || n > MAX_LISTEN_FDS {
         return Vec::new();
     }
-    (0..n.max(0))
-        .map(|i| {
-            // SAFETY: under the socket-activation protocol systemd hands this process
+    (0..n)
+        .filter_map(|i| {
+            let raw = SD_LISTEN_FDS_START.checked_add(i)?;
+            // SAFETY: Under the socket-activation protocol systemd hands this process
             // ownership of descriptors 3..3+LISTEN_FDS, and `TAKEN` guarantees nothing else
             // wraps them a second time.
-            let fd = unsafe { OwnedFd::from_raw_fd(SD_LISTEN_FDS_START + i) };
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
             let name = names.get(i as usize).filter(|s| !s.is_empty()).cloned();
-            (name, fd)
+            Some((name, fd))
         })
         .collect()
 }
 
-pub fn listen_fds() -> Vec<OwnedFd> {
-    listen_fds_named().into_iter().map(|(_, fd)| fd).collect()
+/// # Safety
+///
+/// Callers must invoke this during single-threaded process startup before spawning any
+/// threads, because `listen_fds_named` calls `std::env::remove_var`.
+pub unsafe fn listen_fds() -> Vec<OwnedFd> {
+    // SAFETY: Caller upholds the single-threaded startup precondition of `listen_fds_named`.
+    unsafe { listen_fds_named() }.into_iter().map(|(_, fd)| fd).collect()
 }

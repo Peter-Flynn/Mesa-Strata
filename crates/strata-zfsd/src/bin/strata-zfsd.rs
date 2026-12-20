@@ -11,7 +11,9 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // SAFETY: First call in main() during single-threaded startup before spawning any threads.
+    let sd_fds = unsafe { strata_proto::sd::listen_fds_named() };
     strata_zfsd::init_logging();
     let args = Args::parse();
-    strata_zfsd::run(&args.config, Arc::new(strata_zfs::Real::default()))
+    strata_zfsd::run(&args.config, Arc::new(strata_zfs::Real::default()), sd_fds)
 }

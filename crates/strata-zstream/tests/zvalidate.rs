@@ -63,4 +63,28 @@ fn exit_codes_under_seccomp() {
 
     let (code, _, _) = run_zvalidate(&["--fromguid", "0"], &s[..16]);
     assert_eq!(code, Some(2));
+
+    // Exercise DRR_SPILL under seccomp to prove spill tracking never invokes getrandom().
+    let make_spill_stream = |objs: &[u64]| {
+        use strata_zstream::record::{DRR_SPILL, HEADER, put_u32, put_u64};
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "pool/fs@s")).unwrap();
+        for &obj in objs {
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_SPILL);
+            put_u64(&mut h, 8, obj);
+            put_u64(&mut h, 16, 512);
+            put_u64(&mut h, 24, 77);
+            w.raw_record(h, &[0x33u8; 512]).unwrap();
+        }
+        w.end().unwrap()
+    };
+    let spill_ok = make_spill_stream(&[1, 2]);
+    let (code, stdout, stderr) = run_zvalidate(&["--fromguid", "0", "--toguid", "77"], &spill_ok);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert_eq!(stdout, spill_ok);
+
+    let spill_dup = make_spill_stream(&[2, 2]);
+    let (code, _, stderr) = run_zvalidate(&["--fromguid", "0", "--toguid", "77"], &spill_dup);
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("DRR_SPILL"), "stderr: {stderr}");
 }

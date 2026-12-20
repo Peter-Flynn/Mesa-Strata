@@ -22,7 +22,8 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let fds = if args.worker { Vec::new() } else { strata_proto::sd::listen_fds() };
+    // SAFETY: Called in main() during single-threaded startup before spawning any threads.
+    let fds = if args.worker { Vec::new() } else { unsafe { strata_proto::sd::listen_fds() } };
     strata_netd::init_logging();
     if args.worker {
         let tcp_fd = args.tcp_fd.context("--worker requires --tcp-fd")?;

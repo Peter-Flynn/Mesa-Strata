@@ -2,15 +2,15 @@
 //!
 //! Scans the source once in LBA order using a bounded forward window (default 8 MiB):
 //! 1. Reads each window once and hashes all local blocks (L0) and 16-block groups (L1).
-//! 2. Fetches remote L1 group hashes for the window; matching groups are skipped without
-//!    querying L0 or transferring data.
+//! 2. Prefetches remote L1 group hashes in `MAX_HASH_RANGE` (4,096-group) chunks; matching
+//!    groups are skipped without querying L0 or transferring data.
 //! 3. Fetches remote L0 block hashes only for differing non-zero groups, batching adjacent
 //!    changed non-zero blocks into `Extent` (`<= 512 KiB`) and adjacent freed/zero blocks into
 //!    `Discard`, emitting `Checkpoint` every `checkpoint_bytes` (default 256 MiB).
 
 use crate::hash::{
-    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, block_count,
-    canonical_hash, group_count, group_hash, valid_block_size,
+    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES,
+    MAX_HASH_RANGE, block_count, canonical_hash, group_count, group_hash, valid_block_size,
 };
 use crate::{Error, Result};
 
@@ -81,6 +81,12 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
     if cfg.group_blocks == 0 {
         return Err(Error::InvalidGeometry("group_blocks must be non-zero".into()));
     }
+    if cfg.logical_size > MAX_BLOCK_SIZE_BYTES {
+        return Err(Error::InvalidGeometry(format!(
+            "logical_size {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}",
+            cfg.logical_size
+        )));
+    }
     let mut stats = ResyncStats::default();
     if cfg.logical_size == 0 {
         return Ok(stats);
@@ -90,8 +96,8 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
     let bs_usize = cfg.block_size as usize;
     let gb = cfg.group_blocks as u64;
     let gb_usize = cfg.group_blocks as usize;
-    let group_bytes = bs_usize * gb_usize;
-    let win_groups = (cfg.window_bytes / group_bytes).max(1) as u64;
+    let group_bytes = bs_usize.saturating_mul(gb_usize);
+    let win_groups = (cfg.window_bytes / group_bytes).clamp(1, MAX_HASH_RANGE as usize) as u64;
     let win_bytes_max =
         usize::try_from(win_groups.saturating_mul(group_bytes as u64).min(cfg.logical_size)).unwrap_or(usize::MAX);
 
@@ -102,6 +108,8 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
     let mut window = vec![0u8; win_bytes_max];
     let mut local_l0: Vec<[u8; 16]> = Vec::new();
     let mut local_l1: Vec<[u8; 16]> = Vec::new();
+    let mut remote_l1_buf: Vec<[u8; 16]> = Vec::new();
+    let mut remote_l1_start = 0u64;
     let mut bytes_since_cp = 0u64;
     let mut cp_seq = 0u64;
 
@@ -172,15 +180,35 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
             }
         }
 
-        let remote_l1 = if cfg.server_has_data {
-            let v = sink.hash_range(1, win_start_g, g_count as u32)?;
-            if v.len() != g_count {
-                return Err(Error::Transport(format!(
-                    "truncated L1 HashRangeReply: expected {g_count} entries, got {}",
-                    v.len()
-                )));
+        // Prefetch remote L1 hashes in MAX_HASH_RANGE (4,096-group = 64 KiB = 4 GiB) chunks
+        // instead of one RTT per 8 MiB scan window.
+        let remote_l1: Option<&[[u8; 16]]> = if cfg.server_has_data {
+            let cached_end = remote_l1_start + remote_l1_buf.len() as u64;
+            if win_end_g > cached_end {
+                let keep_from = (win_start_g.saturating_sub(remote_l1_start)) as usize;
+                if keep_from < remote_l1_buf.len() {
+                    remote_l1_buf.drain(..keep_from);
+                } else {
+                    remote_l1_buf.clear();
+                }
+                remote_l1_start = win_start_g;
+                let fetch_start = remote_l1_start + remote_l1_buf.len() as u64;
+                let fetch_count = (n_groups - fetch_start).min(u64::from(MAX_HASH_RANGE)) as u32;
+                let fetched = sink.hash_range(1, fetch_start, fetch_count)?;
+                if fetched.len() != fetch_count as usize {
+                    return Err(Error::Transport(format!(
+                        "truncated L1 HashRangeReply: expected {fetch_count} entries, got {}",
+                        fetched.len()
+                    )));
+                }
+                if remote_l1_buf.is_empty() {
+                    remote_l1_buf = fetched;
+                } else {
+                    remote_l1_buf.extend_from_slice(&fetched);
+                }
             }
-            Some(v)
+            let l1_off = (win_start_g - remote_l1_start) as usize;
+            Some(&remote_l1_buf[l1_off..l1_off + g_count])
         } else {
             None
         };
@@ -189,7 +217,7 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
         let mut gi = 0usize;
         while gi < g_count {
             let l_l1 = local_l1[gi];
-            let r_l1 = remote_l1.as_ref().map_or(HASH_ZERO, |v| v[gi]);
+            let r_l1 = remote_l1.map_or(HASH_ZERO, |v| v[gi]);
             let b_rel_start = gi * gb_usize;
             let b_rel_end = (b_rel_start + gb_usize).min(local_l0.len());
 
@@ -216,7 +244,7 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
                             break;
                         }
                         let nl = local_l1[run_g_end];
-                        let nr = remote_l1.as_ref().map_or(HASH_ZERO, |v| v[run_g_end]);
+                        let nr = remote_l1.map_or(HASH_ZERO, |v| v[run_g_end]);
                         if nl == nr || nr == HASH_ZERO || nl == HASH_ZERO {
                             break;
                         }
@@ -402,11 +430,16 @@ mod tests {
         sink2.store.checkpoint().unwrap();
 
         assert_eq!(st2.groups_matched, 3);
+        assert_eq!(sink2.l1_calls, 1, "4 groups across 2 windows must batch into 1 L1 RTT");
         assert_eq!(sink2.l0_calls, 1, "only the 1 differing group queries L0");
         assert_eq!(st2.blocks_sent, 2);
         assert_eq!(st2.blocks_discarded, 1);
         assert_eq!(sink2.extents, 1, "adjacent changed blocks batch into one Extent");
         assert_eq!(sink2.discards, 1);
+
+        // Oversized logical_size must be rejected before allocating buffers.
+        let bad_cfg = ResyncConfig::new(MAX_BLOCK_SIZE_BYTES + 1);
+        assert!(matches!(resync(&mut src2, &mut sink2, &bad_cfg), Err(Error::InvalidGeometry(_))));
 
         // Verify store matches mutated image block for block.
         let mut out = Vec::new();
@@ -534,6 +567,7 @@ mod tests {
         let st3 = resync(&mut src3, &mut sink3, &cfg_half).unwrap();
         sink3.store.checkpoint().unwrap();
         assert_eq!(src3.reads, 1, "all-zero second window must skip read_at");
+        assert_eq!(sink3.l1_calls, 1, "4 groups across 2 windows must batch into 1 L1 RTT");
         assert_eq!(st3.blocks_discarded, 32, "remote non-zero groups must still be discarded");
         assert_eq!(store.read_hash_range(1, 2, 2).unwrap(), vec![HASH_ZERO, HASH_ZERO]);
     }

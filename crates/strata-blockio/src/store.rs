@@ -293,8 +293,12 @@ impl BlockStore {
         l0_hdr.validate(MAGIC_L0)?;
         let expected_l0 = l0_hdr.expected_file_len()?;
         let actual_l0 = file_len(&hashes)?;
-        if actual_l0 != expected_l0 {
-            return Err(Error::Corrupt(format!("hashes length {actual_l0} != expected {expected_l0}")));
+        if readonly {
+            if actual_l0 != expected_l0 {
+                return Err(Error::Corrupt(format!("hashes length {actual_l0} != expected {expected_l0}")));
+            }
+        } else if actual_l0 < expected_l0 {
+            return Err(Error::Corrupt(format!("hashes length {actual_l0} < expected {expected_l0}")));
         }
 
         if readonly {
@@ -402,7 +406,9 @@ impl BlockStore {
         let l1_len = l1_hdr.expected_file_len()?;
 
         if new_logical_size > old_size {
-            // Grow order: data -> fdatasync(data) -> hashes + header -> fdatasync(hashes) -> L1 checkpoint.
+            // Grow: make data + extended L0 entries + rehashed old partial tail durable before
+            // committing l0_hdr(new). A crash before the header write leaves actual_l0 >= expected_l0,
+            // which rebuild_l1_from_l0 truncates and rehashes back to old_size.
             file_truncate(&self.data, new_logical_size)?;
             file_datasync(&self.data)?;
 
@@ -414,6 +420,7 @@ impl BlockStore {
                 let h = canonical_hash(&self.io_buf[..len]);
                 pwrite_all(&self.hashes, HEADER_LEN as u64 + tail_idx * HASH_LEN as u64, &h)?;
             }
+            file_datasync(&self.hashes)?;
             pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
             file_datasync(&self.hashes)?;
 
@@ -425,22 +432,20 @@ impl BlockStore {
             self.header_dirty = true;
             self.checkpoint()?;
         } else {
-            // Shrink order: rehash new partial tail + truncate hashes + header -> fdatasync(hashes)
-            // -> L1 checkpoint -> truncate data -> fdatasync(data).
-            let new_tail = if !new_logical_size.is_multiple_of(bs) {
+            // Shrink: commit l0_hdr(new) + fdatasync(hashes) BEFORE truncating hashes or data so
+            // a crash at any step leaves actual_l0 >= expected_l0 and data >= new_size for
+            // rebuild_l1_from_l0 to finish truncating and rehashing the new partial tail.
+            pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
+            file_datasync(&self.hashes)?;
+
+            file_truncate(&self.hashes, l0_len)?;
+            if !new_logical_size.is_multiple_of(bs) {
                 let last_idx = new_blocks - 1;
                 let len = block_len(new_logical_size, self.block_size, last_idx);
                 self.pread_data(last_idx * bs, len)?;
-                Some((last_idx, canonical_hash(&self.io_buf[..len])))
-            } else {
-                None
-            };
-
-            file_truncate(&self.hashes, l0_len)?;
-            if let Some((last_idx, h)) = new_tail {
+                let h = canonical_hash(&self.io_buf[..len]);
                 pwrite_all(&self.hashes, HEADER_LEN as u64 + last_idx * HASH_LEN as u64, &h)?;
             }
-            pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
             file_datasync(&self.hashes)?;
 
             self.logical_size = new_logical_size;
@@ -668,8 +673,8 @@ impl BlockStore {
         l0_hdr.validate(MAGIC_L0)?;
         let expected_l0 = l0_hdr.expected_file_len()?;
         let actual_l0 = file_len(&self.hashes)?;
-        if actual_l0 != expected_l0 {
-            return Err(Error::Corrupt(format!("hashes length {actual_l0} != expected {expected_l0}")));
+        if actual_l0 < expected_l0 {
+            return Err(Error::Corrupt(format!("hashes length {actual_l0} < expected {expected_l0}")));
         }
 
         self.logical_size = l0_hdr.logical_size;
@@ -678,6 +683,12 @@ impl BlockStore {
         self.dirty_l0.clear();
         self.dirty_l1_groups.clear();
         self.header_dirty = false;
+
+        let mut hashes_dirty = false;
+        if actual_l0 > expected_l0 {
+            file_truncate(&self.hashes, expected_l0)?;
+            hashes_dirty = true;
+        }
 
         let bs = self.block_size as u64;
         let n_blocks = block_count(self.logical_size, self.block_size);
@@ -708,6 +719,19 @@ impl BlockStore {
                     b += take as u64;
                 }
             }
+            hashes_dirty = true;
+        }
+        // Unconditionally rehash the single partial tail block so a crash mid-resize cannot leave
+        // a stale pre-grow or pre-shrink tail hash in L0.
+        if !self.logical_size.is_multiple_of(bs) {
+            let tail_idx = n_blocks - 1;
+            let blen = block_len(self.logical_size, self.block_size, tail_idx);
+            self.pread_data(tail_idx * bs, blen)?;
+            let h = canonical_hash(&self.io_buf[..blen]);
+            pwrite_all(&self.hashes, HEADER_LEN as u64 + tail_idx * HASH_LEN as u64, &h)?;
+            hashes_dirty = true;
+        }
+        if hashes_dirty {
             file_datasync(&self.hashes)?;
         }
 
@@ -984,16 +1008,14 @@ impl BlockStore {
         }
     }
 
-    fn pwrite_data(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        self.io_buf.ensure_len(data.len());
-        self.io_buf[..data.len()].copy_from_slice(data);
+    fn pwrite_io_buf(&mut self, offset: u64, len: usize) -> Result<()> {
         #[cfg(unix)]
         {
-            match pwrite_all_errno(&self.data, offset, &self.io_buf[..data.len()]) {
+            match pwrite_all_errno(&self.data, offset, &self.io_buf[..len]) {
                 Ok(()) => Ok(()),
                 // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
-                Err(rustix::io::Errno::INVAL) if self.direct_io && !data.len().is_multiple_of(DIRECT_ALIGN) => {
-                    with_direct_disabled(&self.data, || pwrite_all(&self.data, offset, &self.io_buf[..data.len()]))
+                Err(rustix::io::Errno::INVAL) if self.direct_io && !len.is_multiple_of(DIRECT_ALIGN) => {
+                    with_direct_disabled(&self.data, || pwrite_all(&self.data, offset, &self.io_buf[..len]))
                         .map_err(Error::Io)
                 }
                 Err(e) => Err(Error::Io(e.into())),
@@ -1001,8 +1023,14 @@ impl BlockStore {
         }
         #[cfg(not(unix))]
         {
-            pwrite_all(&self.data, offset, &self.io_buf[..data.len()]).map_err(Error::Io)
+            pwrite_all(&self.data, offset, &self.io_buf[..len]).map_err(Error::Io)
         }
+    }
+
+    fn pwrite_data(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.io_buf.ensure_len(data.len());
+        self.io_buf[..data.len()].copy_from_slice(data);
+        self.pwrite_io_buf(offset, data.len())
     }
 
     fn punch_or_zero(&mut self, offset: u64, len: u64) -> Result<()> {
@@ -1010,20 +1038,29 @@ impl BlockStore {
         {
             use rustix::fs::FallocateFlags;
             use rustix::io::Errno;
-            match rustix::fs::fallocate(&self.data, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len)
-            {
-                Ok(()) => return Ok(()),
-                Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {}
-                Err(e) => return Err(Error::Io(e.into())),
+            loop {
+                match rustix::fs::fallocate(
+                    &self.data,
+                    FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+                    offset,
+                    len,
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(Errno::INTR) => continue,
+                    Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => break,
+                    Err(e) => return Err(Error::Io(e.into())),
+                }
             }
         }
+        let chunk_max = MAX_EXTENT_BYTES as u64;
+        let buf_len = chunk_max.min(len) as usize;
+        self.io_buf.ensure_len(buf_len);
+        self.io_buf[..buf_len].fill(0);
         let mut pos = offset;
         let mut rem = len;
-        let chunk_max = MAX_EXTENT_BYTES as u64;
-        let zeros = AlignedBuf::new_zeroed(chunk_max.min(len) as usize);
         while rem > 0 {
             let n = rem.min(chunk_max) as usize;
-            self.pwrite_data(pos, &zeros[..n])?;
+            self.pwrite_io_buf(pos, n)?;
             pos += n as u64;
             rem -= n as u64;
         }
@@ -1456,5 +1493,71 @@ mod tests {
         std::fs::write(&data_path, &raw).unwrap();
         let mut ro = BlockStore::open_path(dir.path(), true, None).unwrap();
         assert!(matches!(ro.read_extent_slice(0, &hashes), Err(Error::HashMismatch { block: 1 })));
+    }
+
+    #[test]
+    fn resize_crash_recovery_truncates_oversized_l0_and_rehashes_partial_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        let orig_size = bs as u64 * 2 + 1234;
+        let mut st = BlockStore::open_path(dir.path(), false, Some((orig_size, bs))).unwrap();
+
+        let b0 = vec![0x11u8; bs_u];
+        let b1 = vec![0x22u8; bs_u];
+        let tail = vec![0x33u8; 1234];
+        let h_b0 = canonical_hash(&b0);
+        let h_b1 = canonical_hash(&b1);
+        let h_tail = canonical_hash(&tail);
+        let mut all = Vec::new();
+        all.extend_from_slice(&b0);
+        all.extend_from_slice(&b1);
+        all.extend_from_slice(&tail);
+        st.write_extent(0, &all, &[h_b0, h_b1, h_tail]).unwrap();
+        st.checkpoint().unwrap();
+        drop(st);
+
+        // Simulate crash mid-grow after extending data + hashes and rehashing block 2, before
+        // committing l0_hdr(new): header still records orig_size, hashes/data are oversized.
+        let data_path = dir.path().join("data");
+        let hashes_path = dir.path().join("hashes");
+        let grown_size = bs as u64 * 4;
+        std::fs::OpenOptions::new().write(true).open(&data_path).unwrap().set_len(grown_size).unwrap();
+        let mut h_raw = std::fs::read(&hashes_path).unwrap();
+        h_raw.resize(HEADER_LEN + 4 * HASH_LEN, 0);
+        let mut padded_tail = tail.clone();
+        padded_tail.resize(bs_u, 0);
+        h_raw[HEADER_LEN + 2 * HASH_LEN..HEADER_LEN + 3 * HASH_LEN].copy_from_slice(&canonical_hash(&padded_tail));
+        std::fs::write(&hashes_path, &h_raw).unwrap();
+
+        assert!(matches!(BlockStore::open_path(dir.path(), true, None), Err(Error::Corrupt(_))));
+        let mut rw = BlockStore::open_path(dir.path(), false, None).unwrap();
+        rw.rebuild_l1_from_l0().unwrap();
+        assert_eq!(std::fs::metadata(&data_path).unwrap().len(), orig_size);
+        assert_eq!(std::fs::metadata(&hashes_path).unwrap().len(), (HEADER_LEN + 3 * HASH_LEN) as u64);
+        let mut out = Vec::new();
+        assert_eq!(rw.read_block(2, &mut out).unwrap(), h_tail);
+        assert_eq!(out, tail);
+        drop(rw);
+        assert!(BlockStore::open_path(dir.path(), true, None).is_ok());
+
+        // Simulate crash mid-shrink immediately after writing l0_hdr(new), before truncating
+        // hashes/data or rehashing the new partial tail block 1.
+        let shrunk_size = bs as u64 + 500;
+        let new_hdr = ManifestHeader::new_l0(bs, GROUP_BLOCKS, shrunk_size).encode();
+        let mut h_raw = std::fs::read(&hashes_path).unwrap();
+        h_raw[..HEADER_LEN].copy_from_slice(&new_hdr);
+        std::fs::write(&hashes_path, &h_raw).unwrap();
+
+        assert!(matches!(BlockStore::open_path(dir.path(), true, None), Err(Error::Corrupt(_))));
+        let mut rw2 = BlockStore::open_path(dir.path(), false, None).unwrap();
+        rw2.rebuild_l1_from_l0().unwrap();
+        assert_eq!(std::fs::metadata(&data_path).unwrap().len(), shrunk_size);
+        assert_eq!(std::fs::metadata(&hashes_path).unwrap().len(), (HEADER_LEN + 2 * HASH_LEN) as u64);
+        let h_shrunk_b1 = canonical_hash(&b1[..500]);
+        assert_eq!(rw2.read_block(1, &mut out).unwrap(), h_shrunk_b1);
+        assert_eq!(out, &b1[..500]);
+        drop(rw2);
+        assert!(BlockStore::open_path(dir.path(), true, None).is_ok());
     }
 }

@@ -2,18 +2,19 @@
 use libfuzzer_sys::fuzz_target;
 use strata_zstream::{Expect, Validator};
 
-// The first byte picks a split point so chunk boundaries vary; the second picks the
-// expected base so both full and incremental paths run.
+// The first two bytes pick a split point across the body (reaching past HEADER = 312);
+// the third picks the expected base and raw mode so full, incremental, and raw paths run.
 fuzz_target!(|data: &[u8]| {
-    if data.len() < 2 {
+    if data.len() < 3 {
         return;
     }
-    let split = data[0] as usize;
-    let fromguid = if data[1] & 1 == 0 { 0 } else { u64::from_le_bytes([data[1], 0, 0, 0, 0, 0, 0, 0]) };
-    let body = &data[2..];
-    let mut v = Validator::new(Expect { fromguid, toguid: None, allow_raw: data[1] & 2 != 0 });
+    let body = &data[3..];
+    let split = (u16::from_le_bytes([data[0], data[1]]) as usize) % (body.len() + 1);
+    let flags = data[2];
+    let fromguid = if flags & 1 == 0 { 0 } else { u64::from_le_bytes([flags, 0, 0, 0, 0, 0, 0, 0]) };
+    let mut v = Validator::new(Expect { fromguid, toguid: None, allow_raw: flags & 2 != 0 });
     let mut out = Vec::new();
-    let (a, b) = body.split_at(split.min(body.len()));
+    let (a, b) = body.split_at(split);
     if v.push(a, &mut out).is_ok() && v.push(b, &mut out).is_ok() {
         assert!(out.len() <= body.len());
         assert_eq!(&body[..out.len()], &out[..]);

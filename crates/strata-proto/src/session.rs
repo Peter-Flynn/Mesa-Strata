@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,7 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const KEEPALIVE_PROBES: u32 = 6;
 const WRITE_STALL: Duration = Duration::from_secs(15 * 60);
+const RECOVER_ERR_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const SHUTDOWN_IO_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -57,6 +58,67 @@ impl Write for SharedTcp {
 
     fn flush(&mut self) -> io::Result<()> {
         (&*self.0).flush()
+    }
+}
+
+/// TCP stream wrapper enforcing a total wall-clock deadline across every read and write syscall.
+#[derive(Clone)]
+pub(crate) struct DeadlineTcp {
+    stream: Arc<TcpStream>,
+    deadline: Instant,
+}
+
+impl DeadlineTcp {
+    pub(crate) fn new(stream: TcpStream, deadline: Instant) -> Self {
+        Self { stream: Arc::new(stream), deadline }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "pre-auth handshake timed out"));
+        }
+        Ok(rem)
+    }
+
+    fn into_inner(self) -> Arc<TcpStream> {
+        self.stream
+    }
+}
+
+impl Read for DeadlineTcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let rem = self.remaining()?;
+            self.stream.set_read_timeout(Some(rem))?;
+            match (&*self.stream).read(buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "pre-auth handshake timed out"));
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Write for DeadlineTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            let rem = self.remaining()?;
+            self.stream.set_write_timeout(Some(rem))?;
+            match (&*self.stream).write(buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "pre-auth handshake timed out"));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.stream).flush()
     }
 }
 
@@ -264,36 +326,82 @@ impl Read for TlsReadHalf {
 /// Lightweight single-threaded TLS 1.3 transport used during pre-auth before spawning session
 /// compression/decompression worker pools.
 pub(crate) struct TlsPreAuth {
-    core: Arc<TlsCore>,
-    read: TlsReadHalf,
-    write: TlsWriteHalf,
-    stream: Arc<TcpStream>,
+    io: DeadlineTcp,
+    conn: rustls::Connection,
+    eof: bool,
 }
 
 const MAX_PREAUTH_FRAME: usize = 4096;
 
+impl Read for TlsPreAuth {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.eof {
+                return Ok(0);
+            }
+            match self.conn.reader().read(out) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            let n = self.conn.read_tls(&mut self.io)?;
+            if n == 0 {
+                self.eof = true;
+                return Ok(0);
+            }
+            let state = self.conn.process_new_packets().map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+            if self.conn.wants_write() {
+                let mut ct = Vec::with_capacity(256);
+                while self.conn.wants_write() {
+                    self.conn.write_tls(&mut ct)?;
+                }
+                if !ct.is_empty() {
+                    self.io.write_all(&ct)?;
+                }
+            }
+            if state.plaintext_bytes_to_read() > 0 {
+                let got = self.conn.reader().read(out)?;
+                if got > 0 {
+                    return Ok(got);
+                }
+            }
+            if state.peer_has_closed() {
+                self.eof = true;
+                return Ok(0);
+            }
+        }
+    }
+}
+
 impl TlsPreAuth {
-    pub(crate) fn new(stream: TcpStream, conn: rustls::Connection) -> io::Result<Self> {
-        let stream = Arc::new(stream);
-        let shared_tcp = SharedTcp(Arc::clone(&stream));
-        let core = Arc::new(TlsCore {
-            conn: Mutex::new(conn),
-            write_sock: Mutex::new(BufWriter::with_capacity(IO_BUF_SIZE, shared_tcp.clone())),
-        });
-        let read = TlsReadHalf {
-            core: core.clone(),
-            read_sock: BufReader::with_capacity(IO_BUF_SIZE, shared_tcp),
-            ct_out: Vec::with_capacity(1024),
-            eof: false,
-            closed: None,
-        };
-        let write = TlsWriteHalf { core: core.clone(), ct_buf: Vec::with_capacity(IO_BUF_SIZE + 4096) };
-        Ok(Self { core, read, write, stream })
+    pub(crate) fn new(io: DeadlineTcp, conn: rustls::Connection) -> Self {
+        Self { io, conn, eof: false }
     }
 
-    pub(crate) fn set_timeouts(&self, t: Option<Duration>) -> io::Result<()> {
-        self.stream.set_read_timeout(t)?;
-        self.stream.set_write_timeout(t)
+    fn write_all_plaintext(&mut self, mut data: &[u8]) -> io::Result<()> {
+        let mut ct = Vec::with_capacity(data.len() + 64);
+        while !data.is_empty() {
+            let n = self.conn.writer().write(data)?;
+            if n == 0 && !self.conn.wants_write() {
+                return Err(io::Error::new(ErrorKind::WriteZero, "tls writer accepted 0 bytes"));
+            }
+            data = &data[n..];
+            ct.clear();
+            while self.conn.wants_write() {
+                self.conn.write_tls(&mut ct)?;
+            }
+            if !ct.is_empty() {
+                self.io.write_all(&ct)?;
+            }
+        }
+        self.io.flush()
     }
 
     pub(crate) fn send_msg(&mut self, msg: &Msg) -> Result<()> {
@@ -302,13 +410,13 @@ impl TlsPreAuth {
         msg::encode(msg, &mut buf);
         let raw_len = (buf.len() - BATCH_HEADER) as u32;
         write_batch_header(&mut buf[..BATCH_HEADER], 0, raw_len, raw_len);
-        self.write.write_all_and_flush(&buf, true)?;
+        self.write_all_plaintext(&buf)?;
         Ok(())
     }
 
     pub(crate) fn recv_msg(&mut self) -> Result<Msg> {
         let mut hdr = [0u8; BATCH_HEADER];
-        self.read.read_exact(&mut hdr)?;
+        self.read_exact(&mut hdr)?;
         let (kind, raw_len, enc_len) = parse_batch_header(&hdr)?;
         if kind != 0 || enc_len != raw_len {
             return Err(Error::Protocol("pre-auth message must be uncompressed".into()));
@@ -317,7 +425,7 @@ impl TlsPreAuth {
             return Err(Error::Protocol(format!("pre-auth frame too large: {raw_len}")));
         }
         let mut body = vec![0u8; raw_len];
-        self.read.read_exact(&mut body)?;
+        self.read_exact(&mut body)?;
         decode_single_msg(&body)
     }
 
@@ -327,14 +435,28 @@ impl TlsPreAuth {
         threads: usize,
         read_timeout: Option<Duration>,
     ) -> io::Result<Session> {
-        configure_session_socket(&self.stream, read_timeout)?;
-        let reader_shutdown = Arc::clone(&self.stream);
-        let writer_shutdown = Arc::clone(&self.stream);
+        let stream = self.io.into_inner();
+        configure_session_socket(&stream, read_timeout)?;
+        let shared_tcp = SharedTcp(Arc::clone(&stream));
+        let core = Arc::new(TlsCore {
+            conn: Mutex::new(self.conn),
+            write_sock: Mutex::new(BufWriter::with_capacity(IO_BUF_SIZE, shared_tcp.clone())),
+        });
+        let read = TlsReadHalf {
+            core: Arc::clone(&core),
+            read_sock: BufReader::with_capacity(IO_BUF_SIZE, shared_tcp),
+            ct_out: Vec::with_capacity(1024),
+            eof: self.eof,
+            closed: None,
+        };
+        let write = TlsWriteHalf { core: Arc::clone(&core), ct_buf: Vec::with_capacity(IO_BUF_SIZE + 4096) };
+        let reader_shutdown = Arc::clone(&stream);
+        let writer_shutdown = Arc::clone(&stream);
         Ok(Session {
-            reader: MsgReader::parallel(self.read, reader_shutdown, threads),
-            writer: MsgWriter::new(self.write, writer_shutdown, compression, threads),
-            core: self.core,
-            stream: self.stream,
+            reader: MsgReader::parallel(read, reader_shutdown, threads),
+            writer: MsgWriter::new(write, writer_shutdown, compression, threads),
+            core,
+            stream,
         })
     }
 }
@@ -442,7 +564,7 @@ fn decode_single_msg(batch: &[u8]) -> Result<Msg> {
 
 struct WState {
     written: u64,
-    error: Option<String>,
+    error: Option<(ErrorKind, String)>,
 }
 
 struct WShared {
@@ -493,6 +615,9 @@ fn writer_thread(mut tw: TlsWriteHalf, results: Receiver<(u64, Vec<u8>)>, shared
     let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut next = 0u64;
     loop {
+        if shared.closed.load(Ordering::Acquire) {
+            return;
+        }
         while let Some(data) = pending.remove(&next) {
             if shared.closed.load(Ordering::Acquire) {
                 return;
@@ -502,7 +627,7 @@ fn writer_thread(mut tw: TlsWriteHalf, results: Receiver<(u64, Vec<u8>)>, shared
             shared.pool.put(data);
             let mut st = shared.state.lock().unwrap();
             if let Err(e) = r {
-                st.error.get_or_insert(format!("send failed: {e}"));
+                st.error.get_or_insert_with(|| (e.kind(), format!("send failed: {e}")));
                 shared.cv.notify_all();
                 return;
             }
@@ -553,10 +678,17 @@ impl MsgWriter {
             handles.push(std::thread::spawn(move || {
                 let mut z = zstd::bulk::Compressor::new(1).expect("zstd context");
                 loop {
+                    if sh.closed.load(Ordering::Acquire) {
+                        return;
+                    }
                     let job = match rx.lock().unwrap().recv() {
                         Ok(j) => j,
                         Err(_) => return,
                     };
+                    if sh.closed.load(Ordering::Acquire) {
+                        sh.pool.put(job.buf);
+                        return;
+                    }
                     let seq = job.seq;
                     let enc = encode_batch(job, &sh, &mut z);
                     if tx.send((seq, enc)).is_err() {
@@ -588,7 +720,7 @@ impl MsgWriter {
 
     fn check(&self) -> Result<()> {
         match &self.shared.state.lock().unwrap().error {
-            Some(e) => Err(Error::Io(io::Error::new(ErrorKind::BrokenPipe, e.clone()))),
+            Some((kind, msg)) => Err(Error::Io(io::Error::new(*kind, msg.clone()))),
             None => Ok(()),
         }
     }
@@ -607,16 +739,20 @@ impl MsgWriter {
         let buf = std::mem::replace(&mut self.batch, take_batch_buf(&self.shared.pool));
         let job = WriteJob { seq: self.next_seq, buf };
         self.next_seq += 1;
-        self.jobs
-            .as_ref()
-            .expect("writer finished")
-            .send(job)
-            .map_err(|_| Error::Io(io::Error::new(ErrorKind::BrokenPipe, "writer stopped")))
+        self.jobs.as_ref().expect("writer finished").send(job).map_err(|_| {
+            self.check().err().unwrap_or_else(|| Error::Io(io::Error::new(ErrorKind::BrokenPipe, "writer stopped")))
+        })
     }
 
     pub fn send(&mut self, m: &Msg) -> Result<()> {
         self.check()?;
+        let prev_len = self.batch.len();
         msg::encode(m, &mut self.batch);
+        let msg_len = self.batch.len() - prev_len - 4;
+        if msg_len > MAX_MSG {
+            self.batch.truncate(prev_len);
+            return Err(Error::Protocol(format!("outgoing message length {msg_len} exceeds {MAX_MSG}")));
+        }
         if self.batch.len() - BATCH_HEADER >= BATCH_TARGET {
             self.submit()?;
         }
@@ -804,6 +940,34 @@ impl ParallelReader {
             }
         }
     }
+
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(res) = self.pending.remove(&self.next_seq) {
+                self.next_seq += 1;
+                let mut st = self.shared.state.lock().unwrap();
+                st.consumed = self.next_seq;
+                self.shared.cv.notify_all();
+                return res;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Error::Io(io::Error::new(ErrorKind::TimedOut, "reader timed out")));
+            }
+            match self.res_rx.recv_timeout(rem) {
+                Ok((seq, res)) => {
+                    self.pending.insert(seq, res);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(Error::Io(io::Error::new(ErrorKind::TimedOut, "reader timed out")));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Io(io::Error::new(ErrorKind::UnexpectedEof, "reader stopped")));
+                }
+            }
+        }
+    }
 }
 
 impl Drop for ParallelReader {
@@ -879,10 +1043,17 @@ impl MsgReader {
             handles.push(std::thread::spawn(move || {
                 let mut z = zstd::bulk::Decompressor::new().expect("zstd decompressor");
                 loop {
+                    if sh.closed.load(Ordering::Acquire) {
+                        return;
+                    }
                     let job = match rx.lock().unwrap().recv() {
                         Ok(j) => j,
                         Err(_) => return,
                     };
+                    if sh.closed.load(Ordering::Acquire) {
+                        sh.pool.put(job.payload);
+                        return;
+                    }
                     let mut out = sh.pool.take(job.raw_len);
                     out.resize(job.raw_len, 0);
                     let res = match z.decompress_to_buffer(&job.payload, &mut out) {
@@ -926,23 +1097,26 @@ impl MsgReader {
         }
     }
 
-    fn read_batch(&mut self) -> Result<()> {
+    fn read_batch(&mut self, timeout: Option<Duration>) -> Result<()> {
+        self.pos = 0;
         match &mut self.backend {
-            ReaderBackend::Sync(sr) => sr.next_batch(&mut self.batch)?,
+            ReaderBackend::Sync(sr) => {
+                self.batch.clear();
+                sr.next_batch(&mut self.batch)?;
+            }
             ReaderBackend::Parallel(pr) => {
                 let old = std::mem::take(&mut self.batch);
                 pr.recycle(old);
-                self.batch = pr.next_batch()?;
+                self.batch = match timeout {
+                    Some(t) => pr.recv_timeout(t)?,
+                    None => pr.next_batch()?,
+                };
             }
         }
-        self.pos = 0;
         Ok(())
     }
 
-    pub fn recv(&mut self) -> Result<Msg> {
-        if self.pos == self.batch.len() {
-            self.read_batch()?;
-        }
+    fn decode_next_in_batch(&mut self) -> Result<Msg> {
         let rest = &self.batch[self.pos..];
         if rest.len() < 4 {
             return Err(Error::Protocol("truncated message length".into()));
@@ -954,6 +1128,20 @@ impl MsgReader {
         let m = msg::decode(&rest[4..4 + len]).map_err(|e| Error::Protocol(format!("bad message: {e}")))?;
         self.pos += 4 + len;
         Ok(m)
+    }
+
+    pub fn recv(&mut self) -> Result<Msg> {
+        if self.pos >= self.batch.len() {
+            self.read_batch(None)?;
+        }
+        self.decode_next_in_batch()
+    }
+
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Msg> {
+        if self.pos >= self.batch.len() {
+            self.read_batch(Some(timeout))?;
+        }
+        self.decode_next_in_batch()
     }
 
     pub fn expect(&mut self) -> Result<Msg> {
@@ -1014,7 +1202,7 @@ impl Session {
             Error::Io(ioe)
                 if matches!(ioe.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof)
         );
-        if broken && let Ok(Msg::Error { code, message }) = self.reader.recv() {
+        if broken && let Ok(Msg::Error { code, message }) = self.reader.recv_timeout(RECOVER_ERR_TIMEOUT) {
             return (code, message);
         }
         (ErrorCode::Internal, format!("sending block data: {err}"))
@@ -1069,11 +1257,9 @@ impl BusyBackoff {
         if self.attempt >= self.max_retries {
             return None;
         }
-        let base_ms = if self.exponential {
-            (250u64 << self.attempt.min(5)).min(5_000).min(u64::from(retry_after_ms.max(50)))
-        } else {
-            u64::from(retry_after_ms)
-        };
+        let clamped_ms = u64::from(retry_after_ms.clamp(50, 60_000));
+        let base_ms =
+            if self.exponential { (250u64 << self.attempt.min(5)).min(5_000).min(clamped_ms) } else { clamped_ms };
         self.attempt += 1;
         let jitter = crate::crypto::random32()[0] as f64 / 255.0 * self.jitter_fraction;
         Some(Duration::from_secs_f64(base_ms as f64 / 1000.0 * (1.0 + jitter) * self.scale))
@@ -1087,7 +1273,6 @@ mod tests {
     use rustls::pki_types::ServerName;
     use rustls::{ClientConnection, Connection, ServerConnection};
     use std::net::TcpListener;
-    use std::time::Instant;
 
     fn tls_pair(c_mode: Compression, s_mode: Compression) -> (Session, Session) {
         let srv_seed = Ed25519Seed::generate();
@@ -1097,19 +1282,22 @@ mod tests {
 
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
         let st = std::thread::spawn(move || {
-            let (mut tcp, _) = l.accept().unwrap();
+            let (tcp, _) = l.accept().unwrap();
+            let mut io = DeadlineTcp::new(tcp, deadline);
             let mut conn = Connection::Server(ServerConnection::new(scfg).unwrap());
             while conn.is_handshaking() {
-                conn.complete_io(&mut tcp).unwrap();
+                conn.complete_io(&mut io).unwrap();
             }
-            TlsPreAuth::new(tcp, conn).unwrap().into_session(s_mode, 2, None).unwrap()
+            TlsPreAuth::new(io, conn).into_session(s_mode, 2, None).unwrap()
         });
-        let mut ctcp = TcpStream::connect(addr).unwrap();
+        let ctcp = TcpStream::connect(addr).unwrap();
+        let mut cio = DeadlineTcp::new(ctcp, deadline);
         let mut cconn =
             Connection::Client(ClientConnection::new(ccfg, ServerName::try_from("strata.local").unwrap()).unwrap());
         while cconn.is_handshaking() {
-            cconn.complete_io(&mut ctcp).unwrap();
+            cconn.complete_io(&mut cio).unwrap();
         }
         assert_eq!(cconn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
         assert_eq!(cconn.negotiated_key_exchange_group().map(|g| g.name()), Some(rustls::NamedGroup::X25519MLKEM768));
@@ -1117,7 +1305,7 @@ mod tests {
             cconn.negotiated_cipher_suite().map(|c| c.suite()),
             Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
         );
-        let cs = TlsPreAuth::new(ctcp, cconn).unwrap().into_session(c_mode, 2, None).unwrap();
+        let cs = TlsPreAuth::new(cio, cconn).into_session(c_mode, 2, None).unwrap();
         (cs, st.join().unwrap())
     }
 
@@ -1175,6 +1363,13 @@ mod tests {
         }
         assert!(b.next_delay(1_000).is_none());
 
+        // Wire retry_after_ms is clamped to [50ms, 60_000ms] so peers cannot spin or stall backups.
+        let mut clamped = BusyBackoff::backup(1.0);
+        let min_d = clamped.next_delay(0).unwrap();
+        assert!(min_d >= Duration::from_millis(50) && min_d <= Duration::from_millis(76));
+        let max_d = clamped.next_delay(u32::MAX).unwrap();
+        assert!(max_d >= Duration::from_millis(60_000) && max_d <= Duration::from_millis(90_001));
+
         let mut r = BusyBackoff::restore(1.0);
         for i in 1..=20 {
             let d = r.next_delay(30_000).unwrap();
@@ -1223,28 +1418,83 @@ mod tests {
 
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
         let st = std::thread::spawn(move || {
-            let (mut tcp, _) = l.accept().unwrap();
+            let (tcp, _) = l.accept().unwrap();
+            let mut io = DeadlineTcp::new(tcp, deadline);
             let mut conn = Connection::Server(ServerConnection::new(scfg).unwrap());
             while conn.is_handshaking() {
-                conn.complete_io(&mut tcp).unwrap();
+                conn.complete_io(&mut io).unwrap();
             }
-            let mut pre = TlsPreAuth::new(tcp, conn).unwrap();
+            let mut pre = TlsPreAuth::new(io, conn);
             pre.recv_msg()
         });
-        let mut ctcp = TcpStream::connect(addr).unwrap();
+        let ctcp = TcpStream::connect(addr).unwrap();
+        let mut cio = DeadlineTcp::new(ctcp, deadline);
         let mut cconn =
             Connection::Client(ClientConnection::new(ccfg, ServerName::try_from("strata.local").unwrap()).unwrap());
         while cconn.is_handshaking() {
-            cconn.complete_io(&mut ctcp).unwrap();
+            cconn.complete_io(&mut cio).unwrap();
         }
-        let mut pre = TlsPreAuth::new(ctcp, cconn).unwrap();
+        let mut pre = TlsPreAuth::new(cio, cconn);
         let mut hdr = [0u8; BATCH_HEADER];
         let over = (MAX_PREAUTH_FRAME + 1) as u32;
         write_batch_header(&mut hdr, 0, over, over);
-        pre.write.write_all_and_flush(&hdr, true).unwrap();
+        pre.write_all_plaintext(&hdr).unwrap();
 
         let err = st.join().unwrap().unwrap_err();
         assert!(matches!(err, Error::Protocol(m) if m.contains("too large")));
+    }
+
+    #[test]
+    fn deadline_tcp_bounds_trickling_peer() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            for _ in 0..20 {
+                if s.write_all(&[0x42]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let t0 = Instant::now();
+        let mut io = DeadlineTcp::new(tcp, t0 + Duration::from_millis(150));
+        let mut buf = [0u8; 64];
+        let err = io.read_exact(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(1), "trickle read exceeded deadline: {:?}", t0.elapsed());
+        drop(io);
+        let _ = peer.join();
+    }
+
+    #[test]
+    fn writer_rejects_oversized_msg_and_reader_recv_timeout_bounds_silent_peer() {
+        let (mut a, mut b) = tls_pair(Compression::Off, Compression::Off);
+
+        // Queue a normal message, then attempt an oversized one; batch must truncate cleanly.
+        a.writer.send(&Msg::ListSources).unwrap();
+        let err = a.writer.send(&Msg::ZfsChunk(vec![0u8; MAX_MSG + 1])).unwrap_err();
+        assert!(matches!(err, Error::Protocol(m) if m.contains("exceeds")));
+        a.writer.flush().unwrap();
+        assert_eq!(b.reader.recv().unwrap(), Msg::ListSources);
+
+        // Silent peer must hit TimedOut instead of hanging indefinitely.
+        let t0 = Instant::now();
+        let terr = b.reader.recv_timeout(Duration::from_millis(100)).unwrap_err();
+        assert!(matches!(terr, Error::Io(ref e) if e.kind() == ErrorKind::TimedOut));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        // Queued Msg::Error is recovered immediately on BrokenPipe; TimedOut skips waiting.
+        a.writer.send_now(&Msg::Error { code: ErrorCode::Validation, message: "bad block".into() }).unwrap();
+        let (code, msg) = b.recover_write_err(Error::Io(io::Error::new(ErrorKind::BrokenPipe, "closed")));
+        assert_eq!((code, msg.as_str()), (ErrorCode::Validation, "bad block"));
+        let t1 = Instant::now();
+        let (code, _) = b.recover_write_err(Error::Io(io::Error::new(ErrorKind::TimedOut, "stall")));
+        assert_eq!(code, ErrorCode::Internal);
+        assert!(t1.elapsed() < Duration::from_millis(200));
     }
 }

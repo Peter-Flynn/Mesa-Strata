@@ -6,10 +6,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-/// Writes `data` to a unique sibling temp file, fsyncs, and atomically replaces `path`
-/// (`rename` on Unix, `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`
-/// on Windows). On Unix, `mode` is applied via `O_CREAT` and `fchmod` (bypassing `umask`) and
-/// `owner` via `fchown` before rename; on Windows, temp files inherit the parent directory's DACL.
+/// Writes `data` to a unique sibling temp file, applies `fchmod`/`fchown` (Unix), fsyncs the
+/// file, atomically replaces `path` (`rename` + parent-dir fsync on Unix, `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows).
 pub fn atomic_write_file_opts(
     path: &Path,
     data: &[u8],
@@ -30,7 +29,6 @@ pub fn atomic_write_file_opts(
     let write_res: io::Result<()> = (|| {
         let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
-        f.sync_all()?;
         #[cfg(unix)]
         {
             f.set_permissions(std::fs::Permissions::from_mode(mode))?;
@@ -43,6 +41,7 @@ pub fn atomic_write_file_opts(
                 .map_err(io::Error::from)?;
             }
         }
+        f.sync_all()?;
         Ok(())
     })();
 
@@ -55,11 +54,23 @@ pub fn atomic_write_file_opts(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+
+    #[cfg(unix)]
+    sync_parent_dir(parent)?;
+
     Ok(())
 }
 
 pub fn atomic_write_file(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     atomic_write_file_opts(path, data, mode, None)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let dir = rustix::fs::open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(io::Error::from)?;
+    rustix::fs::fsync(&dir).map_err(io::Error::from)
 }
 
 #[cfg(not(windows))]

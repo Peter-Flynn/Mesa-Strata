@@ -107,7 +107,8 @@ fn run_backup(
 }
 
 fn main() -> anyhow::Result<()> {
-    let fds = strata_proto::sd::listen_fds();
+    // SAFETY: First call in main() during single-threaded startup before spawning any threads.
+    let fds = unsafe { strata_proto::sd::listen_fds() };
     strata_client::init_logging();
     let args = Args::parse();
     match args.cmd {

@@ -7,6 +7,7 @@ pub mod ops;
 pub mod retention;
 pub mod server;
 
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,11 +20,11 @@ pub fn init_logging() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).format_timestamp(None).init();
 }
 
-pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>) -> anyhow::Result<()> {
+pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>, sd_fds: Vec<(Option<String>, OwnedFd)>) -> anyhow::Result<()> {
     let cfg = config::ServerConfig::load(cfg_path)?;
     let mut data_listener = None;
     let mut admin_listener = None;
-    for (name, fd) in strata_proto::sd::listen_fds_named() {
+    for (name, fd) in sd_fds {
         match name.as_deref() {
             Some("admin") => admin_listener = Some(LocalListener::from_fd(fd)),
             _ if data_listener.is_none() => data_listener = Some(LocalListener::from_fd(fd)),

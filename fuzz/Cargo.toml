@@ -3,13 +3,14 @@ name = "strata-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
+license = "CC0-1.0"
+rust-version = "1.90"
 
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-postcard = { version = "1", features = ["alloc"] }
 strata-blockio = { path = "../crates/strata-blockio" }
 strata-proto = { path = "../crates/strata-proto" }
 strata-svc = { path = "../crates/strata-svc" }

@@ -20,11 +20,13 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // SAFETY: First call in main() during single-threaded startup before spawning any threads.
+    let sd_fd = unsafe { strata_proto::sd::listen_fds() }.into_iter().next();
     strata_zfsd::init_logging();
     let args = Args::parse();
     let (zfs_uid, zfs_gid) =
         lookup_user(&args.zfs_user).with_context(|| format!("unknown zfs user {:?}", args.zfs_user))?;
-    let listener = match (strata_proto::sd::listen_fds().into_iter().next(), args.socket) {
+    let listener = match (sd_fd, args.socket) {
         (Some(fd), _) => LocalListener::from_fd(fd),
         (None, Some(path)) => {
             if let Some(parent) = path.parent() {

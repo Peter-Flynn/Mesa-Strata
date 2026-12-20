@@ -9,8 +9,6 @@
 //! Two reusable `Vec<u8>` buffers (`cur` and `prev`) swap on each completed record so
 //! forwarding writes directly from `prev` without per-record allocation or extra copying.
 
-use std::collections::HashSet;
-
 use crate::fletcher::Fletcher4;
 use crate::nvlist::{NvList, Value, decode_packed};
 use crate::record::*;
@@ -61,7 +59,7 @@ pub struct Validator {
     summary: Option<Summary>,
     spill_flag: bool,
     object_range: Option<(u64, u64)>,
-    spilled_objects: HashSet<u64>,
+    last_spill_object: Option<u64>,
     offset: u64,
 }
 
@@ -128,7 +126,7 @@ impl Validator {
             summary: None,
             spill_flag: false,
             object_range: None,
-            spilled_objects: HashSet::new(),
+            last_spill_object: None,
             offset: 0,
         }
     }
@@ -355,7 +353,7 @@ impl Validator {
                     let Some((first, num)) = self.object_range else {
                         return invalid("raw DRR_OBJECT without preceding DRR_OBJECT_RANGE");
                     };
-                    if object < first || object >= first + num {
+                    if object < first || object + dn_slots as u64 > first + num {
                         return invalid("raw DRR_OBJECT outside preceding DRR_OBJECT_RANGE");
                     }
                 } else {
@@ -367,6 +365,9 @@ impl Validator {
                     }
                     if raw_bonuslen != 0 || nblkptr != 0 || indblkshift != 0 || nlevels != 0 {
                         return invalid("non-raw DRR_OBJECT carries raw-only fields");
+                    }
+                    if dn_slots > 1 && (object % DNODES_PER_BLOCK) + dn_slots as u64 > DNODES_PER_BLOCK {
+                        return invalid("DRR_OBJECT multi-slot dnode crosses dnode block boundary");
                     }
                     if bonuslen > slots_bonus {
                         return invalid("DRR_OBJECT bonuslen exceeds dnode slot capacity");
@@ -391,25 +392,29 @@ impl Validator {
                     return invalid("DRR_WRITE > 128 KiB requires FEATURE_LARGE_BLOCKS");
                 }
                 if raw {
-                    if compressed_size == 0 || comp >= ZIO_COMPRESS_FUNCTIONS {
+                    if compressed_size == 0 || comp >= ZIO_COMPRESS_FUNCTIONS || comp == ZIO_COMPRESS_ON {
                         return invalid("raw DRR_WRITE invalid compressed_size or compressiontype");
                     }
                     check_compress_feature(comp, feat, "DRR_WRITE")?;
                     if logical_size < compressed_size {
                         return invalid("DRR_WRITE logical_size < compressed_size");
                     }
-                    if comp == 0 && compressed_size != logical_size {
-                        return invalid("raw DRR_WRITE compressiontype=0 with mismatched compressed_size");
+                    if (comp == ZIO_COMPRESS_INHERIT || comp == ZIO_COMPRESS_OFF) && compressed_size != logical_size {
+                        return invalid("uncompressed raw DRR_WRITE with mismatched compressed_size");
                     }
                 } else if comp != 0 {
                     if feat & FEATURE_COMPRESSED == 0 {
                         return invalid("compressed DRR_WRITE without FEATURE_COMPRESSED");
                     }
-                    if comp >= ZIO_COMPRESS_FUNCTIONS || compressed_size == 0 {
+                    if comp >= ZIO_COMPRESS_FUNCTIONS || comp == ZIO_COMPRESS_ON || compressed_size == 0 {
                         return invalid("compressed DRR_WRITE invalid compressiontype or zero compressed_size");
                     }
                     check_compress_feature(comp, feat, "DRR_WRITE")?;
-                    if logical_size < compressed_size {
+                    if comp == ZIO_COMPRESS_OFF {
+                        if compressed_size != logical_size {
+                            return invalid("uncompressed DRR_WRITE compressed_size != logical_size");
+                        }
+                    } else if logical_size < compressed_size {
                         return invalid("DRR_WRITE logical_size < compressed_size");
                     }
                 } else if compressed_size != 0 {
@@ -498,20 +503,26 @@ impl Validator {
                     return invalid("non-raw DRR_SPILL must have compressed_size == 0");
                 }
                 if compressed_size != 0 {
-                    if compressed_size > max_spill || comp >= ZIO_COMPRESS_FUNCTIONS {
+                    if compressed_size > max_spill || comp >= ZIO_COMPRESS_FUNCTIONS || comp == ZIO_COMPRESS_ON {
                         return invalid("DRR_SPILL invalid compressed_size or compressiontype");
                     }
                     check_compress_feature(comp, feat, "DRR_SPILL")?;
+                    if (comp == ZIO_COMPRESS_INHERIT || comp == ZIO_COMPRESS_OFF) && compressed_size != length {
+                        return invalid("uncompressed raw DRR_SPILL with mismatched compressed_size");
+                    }
                     if length < compressed_size {
                         return invalid("DRR_SPILL length < compressed_size");
                     }
                 } else if comp != 0 {
                     return invalid("uncompressed DRR_SPILL has nonzero compressiontype");
                 }
-                // Closes single-stream OpenZFS PR #18861 spill-resize crash/corruption vector.
-                if !self.spilled_objects.insert(object) {
-                    return invalid(format!("duplicate DRR_SPILL for object {object}"));
+                // OpenZFS emits spill records in strictly increasing object order; rejecting
+                // non-increasing object IDs closes the single-stream PR #18861 duplicate-spill
+                // vector in O(1) memory without HashSet's lazy getrandom() syscall under seccomp.
+                if self.last_spill_object.is_some_and(|prev| object <= prev) {
+                    return invalid(format!("duplicate or out-of-order DRR_SPILL for object {object}"));
                 }
+                self.last_spill_object = Some(object);
                 if compressed_size != 0 { compressed_size } else { length }
             }
             DRR_FREE => {
@@ -829,26 +840,50 @@ mod tests {
         w.raw_record(h, &[0u8; 512]).unwrap();
         assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
 
-        let make_spill = |count: usize| {
+        let make_spills = |objs: &[u64]| {
             let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
-            for _ in 0..count {
+            for &obj in objs {
                 let mut h = [0u8; HEADER];
                 put_u32(&mut h, 0, DRR_SPILL);
-                put_u64(&mut h, 8, 5);
+                put_u64(&mut h, 8, obj);
                 put_u64(&mut h, 16, 512);
                 put_u64(&mut h, 24, 77);
                 w.raw_record(h, &[0u8; 512]).unwrap();
             }
             w.end().unwrap()
         };
-        run(&make_spill(1), ex(0), 256).unwrap();
-        assert!(run(&make_spill(2), ex(0), 256).is_err());
+        run(&make_spills(&[5, 6]), ex(0), 256).unwrap();
+        assert!(run(&make_spills(&[5, 5]), ex(0), 256).is_err());
+        assert!(run(&make_spills(&[6, 5]), ex(0), 256).is_err());
+
+        // Raw DRR_SPILL rejects ZIO_COMPRESS_ON and mismatched uncompressed sizes.
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        for (comp, csize, ok) in [
+            (ZIO_COMPRESS_INHERIT, 512, true),
+            (ZIO_COMPRESS_INHERIT, 256, false),
+            (ZIO_COMPRESS_OFF, 512, true),
+            (ZIO_COMPRESS_OFF, 256, false),
+            (ZIO_COMPRESS_ON, 512, false),
+        ] {
+            let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_SPILL);
+            put_u64(&mut h, 8, 1);
+            put_u64(&mut h, 16, 512);
+            put_u64(&mut h, 24, 77);
+            h[33] = comp;
+            put_u64(&mut h, 40, csize);
+            w.raw_record(h, &vec![0u8; csize as usize]).unwrap();
+            assert_eq!(run(&w.end().unwrap(), allow.clone(), 256).is_ok(), ok, "comp={comp} csize={csize}");
+        }
     }
 
     #[test]
     fn raw_object_nblkptr_bonus_and_range_checks() {
-        let make = |nblkptr: u8, flags: u8, raw_bonuslen: u32, with_range: bool| {
-            let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+        let make = |object: u64, dn_slots: u8, nblkptr: u8, flags: u8, raw_bonuslen: u32, with_range: bool| {
+            let mut b = raw_begin(true);
+            b.features |= FEATURE_LARGE_DNODE;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
             if with_range {
                 let mut r = [0u8; HEADER];
                 put_u32(&mut r, 0, DRR_OBJECT_RANGE);
@@ -859,12 +894,12 @@ mod tests {
             }
             let mut o = [0u8; HEADER];
             put_u32(&mut o, 0, DRR_OBJECT);
-            put_u64(&mut o, 8, 1);
+            put_u64(&mut o, 8, object);
             put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
             put_u32(&mut o, 20, DMU_OT_NONE);
             put_u32(&mut o, 24, 4096);
             put_u32(&mut o, 28, 0);
-            o[34] = 1;
+            o[34] = dn_slots;
             o[35] = flags;
             put_u32(&mut o, 36, raw_bonuslen);
             put_u64(&mut o, 40, 77);
@@ -876,25 +911,60 @@ mod tests {
         };
         let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
         // bonustype=NONE, bonuslen=0, 1 slot -> deduced nblkptr=3, max_raw_bonus=64.
-        run(&make(3, 0, 64, true), allow.clone(), 128).unwrap();
-        assert!(run(&make(3, 0, 64, false), allow.clone(), 128).is_err());
-        assert!(run(&make(2, 0, 64, true), allow.clone(), 128).is_err());
-        assert!(run(&make(3, DRR_OBJECT_SPILL, 0, true), allow.clone(), 128).is_err());
-        assert!(run(&make(3, 0, 72, true), allow, 128).is_err());
+        run(&make(1, 1, 3, 0, 64, true), allow.clone(), 128).unwrap();
+        assert!(run(&make(1, 1, 3, 0, 64, false), allow.clone(), 128).is_err());
+        assert!(run(&make(1, 1, 2, 0, 64, true), allow.clone(), 128).is_err());
+        assert!(run(&make(1, 1, 3, DRR_OBJECT_SPILL, 0, true), allow.clone(), 128).is_err());
+        assert!(run(&make(1, 1, 3, 0, 72, true), allow.clone(), 128).is_err());
+        // Multi-slot dnode crossing DRR_OBJECT_RANGE end (31 + 2 > 32) is rejected; 30 + 2 <= 32 passes.
+        run(&make(30, 2, 3, 0, 0, true), allow.clone(), 128).unwrap();
+        assert!(run(&make(31, 2, 3, 0, 0, true), allow, 128).is_err());
+
+        // Non-raw multi-slot dnode crossing DNODES_PER_BLOCK boundary is rejected.
+        let make_non_raw_multi = |object: u64, dn_slots: u8| {
+            let mut b = Begin::new(77, 0, "p/f@s");
+            b.features |= FEATURE_LARGE_DNODE;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, object);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, DMU_OT_NONE);
+            put_u32(&mut o, 24, 4096);
+            o[34] = dn_slots;
+            put_u64(&mut o, 40, 77);
+            w.raw_record(o, &[]).unwrap();
+            w.end().unwrap()
+        };
+        run(&make_non_raw_multi(30, 2), ex(0), 128).unwrap();
+        assert!(run(&make_non_raw_multi(31, 2), ex(0), 128).is_err());
     }
 
     #[test]
     fn rejects_write_zero_compressed_and_bad_embedded() {
-        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
-        let mut h = [0u8; HEADER];
-        put_u32(&mut h, 0, DRR_WRITE);
-        put_u64(&mut h, 8, 1);
-        put_u32(&mut h, 16, DMU_OT_PLAIN_FILE_CONTENTS);
-        put_u64(&mut h, 32, 4096);
-        put_u64(&mut h, 40, 77);
-        h[50] = ZIO_COMPRESS_OFF;
-        w.raw_record(h, &[]).unwrap();
-        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+        let write_rec = |raw_mode: bool, comp: u8, csize: u64| {
+            let b = if raw_mode { raw_begin(true) } else { Begin::new(77, 0, "p/f@s") };
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_WRITE);
+            put_u64(&mut h, 8, 1);
+            put_u32(&mut h, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u64(&mut h, 32, 4096);
+            put_u64(&mut h, 40, 77);
+            h[50] = comp;
+            put_u64(&mut h, 96, csize);
+            let payload_len = if comp != 0 { csize } else { 4096 } as usize;
+            w.raw_record(h, &vec![0u8; payload_len]).unwrap();
+            w.end().unwrap()
+        };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        assert!(run(&write_rec(false, ZIO_COMPRESS_OFF, 0), ex(0), 256).is_err());
+        assert!(run(&write_rec(false, ZIO_COMPRESS_OFF, 2048), ex(0), 256).is_err());
+        assert!(run(&write_rec(false, ZIO_COMPRESS_ON, 4096), ex(0), 256).is_err());
+        run(&write_rec(false, ZIO_COMPRESS_OFF, 4096), ex(0), 256).unwrap();
+        assert!(run(&write_rec(true, ZIO_COMPRESS_ON, 4096), allow.clone(), 256).is_err());
+        assert!(run(&write_rec(true, ZIO_COMPRESS_OFF, 2048), allow.clone(), 256).is_err());
+        run(&write_rec(true, ZIO_COMPRESS_OFF, 4096), allow, 256).unwrap();
 
         let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
         let mut h = [0u8; HEADER];
