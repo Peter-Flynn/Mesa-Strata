@@ -382,7 +382,17 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     let handle_list = [ctl_client.as_raw(), data_client.as_raw()];
     let job_list = [job.as_raw()];
 
-    let exe_path = std::env::current_exe().context("resolving current strata-svc.exe path")?;
+    let cur_exe = std::env::current_exe().context("resolving current executable path")?;
+    let exe_path =
+        if cur_exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("strata-svc.exe")) {
+            cur_exe
+        } else {
+            let sibling = cur_exe.with_file_name("strata-svc.exe");
+            if !sibling.is_file() {
+                bail!("strata-svc.exe not found adjacent to {} (expected {})", cur_exe.display(), sibling.display());
+            }
+            sibling
+        };
     let exe_w = to_wide_os(exe_path.as_os_str());
     let args_suffix = format!(
         "\" --net-child --ctl-handle {} --data-handle {}",

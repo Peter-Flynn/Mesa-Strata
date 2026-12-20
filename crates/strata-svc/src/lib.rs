@@ -2,6 +2,7 @@ pub mod backup;
 pub mod bitmap;
 pub mod coalesce;
 pub mod config;
+pub mod daemon;
 pub mod exclusions;
 pub mod ipc;
 pub mod net_child;

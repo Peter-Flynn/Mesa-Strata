@@ -139,15 +139,11 @@ pub fn unprotect_seed(blob: &[u8]) -> anyhow::Result<Ed25519Seed> {
     Ok(Ed25519Seed::from_bytes(*seed_bytes))
 }
 
-pub fn save_key_file(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {
-    let parent =
-        path.parent().filter(|p| !p.as_os_str().is_empty()).context("key file path has no parent directory")?;
-    ensure_protected_dir(parent)?;
-
-    let blob = protect_seed(seed)?;
+pub fn atomic_write_file(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).context("target path has no parent directory")?;
     let mut rnd = [0u8; 8];
-    getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom for temp key filename failed: {e}"))?;
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("client.key.dpapi");
+    getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom for temp filename failed: {e}"))?;
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
     let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
 
     {
@@ -155,11 +151,11 @@ pub fn save_key_file(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {
             .write(true)
             .create_new(true)
             .open(&tmp)
-            .with_context(|| format!("creating temp key file {}", tmp.display()))?;
-        if let Err(e) = f.write_all(&blob).and_then(|()| f.sync_all()) {
+            .with_context(|| format!("creating temp file {}", tmp.display()))?;
+        if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
             drop(f);
             let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("writing temp key file {}", tmp.display()));
+            return Err(e).with_context(|| format!("writing temp file {}", tmp.display()));
         }
     }
 
@@ -173,6 +169,15 @@ pub fn save_key_file(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {
         return Err(err).with_context(|| format!("MoveFileExW({} -> {})", tmp.display(), path.display()));
     }
     Ok(())
+}
+
+pub fn save_key_file(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {
+    let parent =
+        path.parent().filter(|p| !p.as_os_str().is_empty()).context("key file path has no parent directory")?;
+    ensure_protected_dir(parent)?;
+
+    let blob = protect_seed(seed)?;
+    atomic_write_file(path, &blob)
 }
 
 pub fn load_key_file(path: &Path) -> anyhow::Result<Ed25519Seed> {

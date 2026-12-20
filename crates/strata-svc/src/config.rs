@@ -146,6 +146,20 @@ pub fn volume_drive_letter(normalized_volume: &str) -> Option<char> {
     }
 }
 
+/// Returns `Some(normalized_volume)` when `raw` names a raw Windows volume target
+/// (`\\?\Volume{uuid}`, `\\.\X:`, or `X:` / `X:\`), or `None` for ordinary file paths.
+pub fn parse_volume_target(raw: &str) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix(r"\\.\") {
+        let trimmed = rest.strip_suffix(['\\', '/']).unwrap_or(rest);
+        let b = trimmed.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return normalize_volume(trimmed).ok();
+        }
+        return None;
+    }
+    normalize_volume(raw).ok()
+}
+
 fn validate_path(label: &str, p: &Path) -> anyhow::Result<()> {
     let raw = p.as_os_str().as_encoded_bytes();
     if raw.is_empty() || raw.contains(&0) {
@@ -206,6 +220,44 @@ impl SvcConfig {
     pub fn source(&self, name: &str) -> anyhow::Result<&VolumeSource> {
         self.sources.get(name).with_context(|| format!("no source {name:?} in service config"))
     }
+
+    pub fn save_atomic(&self, path: &Path) -> anyhow::Result<()> {
+        self.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(self).context("serializing service config")?;
+        bytes.push(b'\n');
+
+        #[cfg(windows)]
+        {
+            crate::win::dpapi::atomic_write_file(path, &bytes)
+        }
+        #[cfg(not(windows))]
+        {
+            use std::io::Write;
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom failed: {e}"))?;
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+            let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                    .with_context(|| format!("creating {}", tmp.display()))?;
+                if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e).with_context(|| format!("writing {}", tmp.display()));
+                }
+            }
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +283,12 @@ mod tests {
         assert!(normalize_volume(r"\\server\share").is_err());
         assert!(normalize_volume(r"\\?\Volume{not-a-guid}\").is_err());
         assert!(normalize_volume("").is_err());
+
+        assert_eq!(parse_volume_target(r"E:\").as_deref(), Some(r"E:\"));
+        assert_eq!(parse_volume_target(r"\\.\e:").as_deref(), Some(r"E:\"));
+        assert_eq!(parse_volume_target(guid).as_deref(), Some(norm.as_str()));
+        assert_eq!(parse_volume_target(r"C:\restore\disk.img"), None);
+        assert_eq!(parse_volume_target(r"\\.\PhysicalDrive0"), None);
     }
 
     #[test]

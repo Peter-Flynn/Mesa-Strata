@@ -51,42 +51,66 @@ Expected: exit status 0; all six subtests pass ("server power cut mid-stream lea
 
 Latest result: not run yet.
 
-## Windows Win32 refusals, dynamic VSS COM, exclusions, and QD=32 IOCP volume reader
+## Windows 11 Enterprise service, AppContainer sandbox, VSS backup, refusals, and restore (Hyper-V Gen 2)
 
-Verifies `strata_svc::win` (`refusals`, `vss`, `exclusions_win`, `iocp_reader`) on a native Windows 11 Enterprise Hyper-V Gen 2 VM under `LocalSystem` / elevated Administrator:
-- **Refusals:** WMI `Win32_EncryptableVolume` + raw `\\.\PhysicalDriveN` `"-FVE-FS-"` refusal (including Win11 24H2/25H2 clear-key Auto-DE), USB/SD/removable-MMC bus refusal while permitting VHDX SCSI/NVMe/SATA/soldered eMMC, TCG Opal NVMe/SCSI `0xA2` and SATA `0x5C`/`0x5D` passthrough cleanly passing on non-TCG VHDX and refusing locked Opal devices, and MBR `0x42` / GPT LDM dynamic-disk detection.
-- **Dynamic VSS COM:** `LoadLibraryExW(vssapi.dll, LOAD_LIBRARY_SEARCH_SYSTEM32)`, `VSS_CTX_BACKUP` (auto-recovery ON), `VSS_BT_COPY` (`bBackupBootableSystemState = true`), `IVssAsync` polling + cancellation, `VssFreeSnapshotPropertiesInternal`, and zero leaked shadow copies (`vssadmin list shadows`) on both `complete(true)` and early `Drop`/error paths.
-- **Exclusions & QD=32 IOCP reader:** `SeBackupPrivilege` + `SeManageVolumePrivilege` volume-handle `$BadClus:$Bad`, `pagefile.sys` (`ERROR_FILE_NOT_FOUND` tolerated) / `swapfile.sys` / `hiberfil.sys` / VSS diff-area / `FilesNotToSnapshot` reparse-free walk, `FSCTL_ALLOW_EXTENDED_DASD_IO` reaching the partition-end NTFS backup boot sector, `FSCTL_GET_VOLUME_BITMAP` pagination + ReFS/FAT `all_allocated` fallback, `NtSetInformationThread(ThreadIoPriority=22, IoPriorityLow=1)` + `THREAD_PRIORITY_BELOW_NORMAL`, QD=32 LBA-ordered reads with sub-64 KiB partial exclusion zeroing, and 64 KiB error-split reporting on media errors.
+Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a reachable NixOS Strata server from a clean `Checkpoint-VM` baseline on a Windows 11 Enterprise Hyper-V Gen 2 VM via PowerShell Direct (`Invoke-Command -VMName`):
+1. **Install, ACLs, DPAPI, SCM, and Event Log:** `strata.exe init` creates `C:\ProgramData\Strata` and `state` with protected DACL `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (`icacls`), wraps the Ed25519 key with `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`, `strata.exe service install` registers `MesaStrata` (`LocalSystem`, restart-on-failure) and Event Log source `MesaStrata`, `Start-Service MesaStrata` reaches `Running`, `strata.exe status` responds over `\\.\pipe\strata-svc` (`SYSTEM + Administrators`, non-admin denied), and `Get-WinEvent -LogName Application -ProviderName MesaStrata` records service start/backup events.
+2. **Session-0 `LocalService` AppContainer sandbox:** `dumpbin /imports strata-svc.exe` lists zero `user32.dll`, `gdi32.dll`, or `shell32.dll`; during an active transfer, `--net-child` runs under `NT AUTHORITY\LOCAL SERVICE` (`TokenIsAppContainer=1`, `MesaStrata.NetChild`, only `InternetClient` + `PrivateNetworkClientServer`), fails a negative probe opening `C:\ProgramData\Strata\client.key.dpapi` / `\\.\C:`, and terminates immediately when the `KILL_ON_JOB_CLOSE` Job Object closes on `Stop-Service MesaStrata` (leaving zero orphan `strata-svc.exe` processes).
+3. **Zero-subprocess refusals:** `strata.exe add` immediately refuses BitLocker-encrypted volumes (both active and Win11 24H2/25H2 clear-key Auto-DE "Waiting for Activation" via WMI + raw `"-FVE-FS-"`), USB/SD/removable-MMC drives, and TCG Opal drives with locking enabled, while permitting internal VHDX SCSI/NVMe NTFS/ReFS and Dynamic-Disk (LDM) volumes (noting LDM as Volume-only).
+4. **VSS, exclusions, `$BadClus`, and partition-end backup boot sector:** `strata.exe backup data` creates a `VSS_BT_COPY` (`bBackupBootableSystemState=true`, auto-recovery) shadow copy, skips/zeroes `pagefile.sys` (tolerating `ERROR_FILE_NOT_FOUND`), `swapfile.sys`, `hiberfil.sys`, VSS diff-area, volume-handle `$BadClus:$Bad`, `DumpStack.log.tmp`, `Memory.dmp`, `FilesNotToSnapshot`, and sub-64 KiB shared-block slices without corrupting adjacent user clusters, reads the partition-end NTFS backup boot sector via `FSCTL_ALLOW_EXTENDED_DASD_IO` at QD=32 `IoPriorityLow`, and leaves zero leaked shadow copies (`vssadmin list shadows`) on both success and mid-run `Stop-Service`.
+5. **Incremental resync & `Discard` propagation:** Deleting and modifying files on the test NTFS volume followed by a second `strata.exe backup data` sends only changed 64 KiB blocks and emits `Discard` for newly unallocated/zeroed clusters.
+6. **Full & `--delta` restore (including `Role::RestoreOnly`):** Restoring a snapshot both to a raw target VHDX volume (`--to E:\ --yes`, exercising `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` and rejecting missing `--yes` or `--replace` under `--restore-token`) and incrementally with `--delta --yes` passes `chkdsk E: /f` with zero errors and matches source file SHA-256 hashes (plus raw partition-end backup boot sector bytes).
+7. **ReFS fallback:** Adding and backing up a ReFS-formatted test VHDX volume falls back cleanly to full-allocated capture if `FSCTL_GET_VOLUME_BITMAP` returns unsupported and restores cleanly.
 
-The Linux dev sandbox has no Windows kernel, WMI, VSS service, or Hyper-V Gen 2 VM.
+The Linux dev sandbox has no Windows kernel, SCM, Session-0 AppContainer, WMI/BitLocker, VSS service, or Hyper-V Gen 2 VM.
 
 ```powershell
-# Run on the Windows 11 Enterprise Hyper-V Gen 2 VM (elevated / LocalSystem) after building with MSVC:
-cargo test -p strata-svc --target x86_64-pc-windows-msvc
-vssadmin list shadows
+# Run from the Hyper-V host (replace $VM, $Cred, $Server, $ServerPubKey, and $RestoreToken):
+Checkpoint-VM -Name $VM -SnapshotName "pre-strata-m3"
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    param($Server, $ServerPubKey, $RestoreToken)
+    $ErrorActionPreference = "Stop"
+    $bin = "C:\Strata\bin" # contains MSVC-built strata-svc.exe and strata.exe (strata-cli.exe)
+    dumpbin /imports "$bin\strata-svc.exe" | Select-String -Pattern "user32|gdi32|shell32" | ForEach-Object { throw "Forbidden GUI DLL import: $_" }
+
+    $pub = (& "$bin\strata.exe" init --server $Server --server-pubkey $ServerPubKey --name win11-hv).Trim()
+    Write-Host "Enroll client pubkey on NixOS server before continuing: $pub"
+    icacls C:\ProgramData\Strata
+
+    & "$bin\strata.exe" service install
+    Start-Service MesaStrata
+    & "$bin\strata.exe" status
+    Get-WinEvent -LogName Application -ProviderName MesaStrata -MaxEvents 5
+
+    # Refusals (BitLocker/Auto-DE volume X:, USB/VHD-USB Y: must exit non-zero):
+    # & "$bin\strata.exe" add bl --volume X:\ --interval 15m
+    # NTFS test VHDX D:\ (add, full backup, mutate+delete, incremental Discard backup, check zero VSS leaks):
+    & "$bin\strata.exe" add data --volume D:\ --interval 15m --exclude "Temp\*"
+    & "$bin\strata.exe" backup data
+    vssadmin list shadows
+    Remove-Item D:\discard-me.bin -Force -ErrorAction SilentlyContinue
+    Set-Content D:\mutated.txt "m3-gen2"
+    & "$bin\strata.exe" backup data
+    & "$bin\strata.exe" snapshots data
+
+    # Full + --delta restore onto clean target VHDX E:\ (and verify Role::RestoreOnly --replace refusal):
+    & "$bin\strata.exe" restore data latest --to E:\ --yes
+    chkdsk E: /scan
+    & "$bin\strata.exe" restore data latest --to E:\ --delta --yes --restore-token $RestoreToken
+    chkdsk E: /scan
+
+    # ReFS test VHDX R:\ fallback backup:
+    & "$bin\strata.exe" add refs_data --volume R:\ --interval 1h
+    & "$bin\strata.exe" backup refs_data
+
+    Stop-Service MesaStrata
+    if (Get-Process strata-svc -ErrorAction SilentlyContinue) { throw "Orphan strata-svc process remained after stop" }
+    & "$bin\strata.exe" service uninstall
+} -ArgumentList $Server, $ServerPubKey, $RestoreToken
+# Restore-VMSnapshot -VMName $VM -Name "pre-strata-m3" -Confirm:$false
 ```
 
-Expected: zero leaked shadow copies after snapshot creation/completion/drop; BitLocker and USB/SD volumes refused; VHDX NTFS volume snapshot reads match live volume clusters including the partition-end backup boot sector with excluded extents zeroed.
+Expected: zero `user32`/`gdi32`/`shell32` imports; `C:\ProgramData\Strata` ACL restricted to `SYSTEM` + `BUILTIN\Administrators` with inheritance disabled; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS fallback succeed with zero leaked VSS shadows; full and `--delta` restores pass `chkdsk` and match file SHA-256 + backup boot sector bytes.
 
 Latest result: not run yet.
 
-## Windows Session-0 AppContainer sandbox, overlapped pipes, DPAPI custody, and volume backup/restore
-
-Verifies `strata_svc::win::{pipe, appcontainer, dpapi}`, `backup::backup_volume_source`, and `restore::VolumeRestoreTarget` on a native Windows 11 Enterprise Hyper-V Gen 2 VM under `LocalSystem` (Session 0):
-- **Overlapped pipes:** CSPRNG `\\.\pipe\strata-<hex>` session pipe pairs (`D:P(A;;GA;;;SY)`, `PIPE_REJECT_REMOTE_CLIENTS`, inherited client handle with `SECURITY_ANONYMOUS`) and `\\.\pipe\strata-svc` admin pipe (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`), `CancelIoEx` cancellation, and non-admin access denial.
-- **Session-0 `LocalService` AppContainer (`MesaStrata.NetChild`):** `LogonUserW("LocalService")` + `CreateAppContainerProfile` / `DeriveAppContainerSidFromAppContainerName`, strictly `WinCapabilityInternetClientSid` + `WinCapabilityPrivateNetworkClientServerSid`, `HANDLE_LIST` (2 pipe handles only), `JOB_LIST` (`KILL_ON_JOB_CLOSE | ACTIVE_PROCESS=1 | UILIMIT_ALL`), pre-resume `TokenIsAppContainer != 0` & `IsProcessInJob != 0` checks, zero static `user32`/`gdi32`/`shell32` imports (`dumpbin /imports strata-svc.exe`), and immediate child termination on `NetChildHandle` drop.
-- **DPAPI & protected ACLs:** `%ProgramData%\Strata` DACL (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` verified via `icacls`), `CryptProtectData`/`CryptUnprotectData` (`CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`, domain entropy), and atomic `MoveFileExW` key persistence.
-- **Volume backup & restore:** `backup_volume_source` end-to-end (refusal check -> `ChangeTracker` -> VSS `VSS_BT_COPY` -> exclusions -> QD=32 IOCP -> AppContainer `--net-child` -> server `Committed` -> `vss.complete(true)` -> `tracker.ack_commit()`), and `VolumeRestoreTarget` (`IOCTL_DISK_GET_LENGTH_INFO >= size_bytes`, `FSCTL_ALLOW_EXTENDED_DASD_IO`, `FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`, full and `--delta` restore, clean unlock on drop).
-
-The Linux dev sandbox cannot execute Windows Session-0 AppContainer tokens, DPAPI, or raw NTFS volume lock/dismount IOCTLs.
-
-```powershell
-# Run on the Windows 11 Enterprise Hyper-V Gen 2 VM (Session 0 LocalSystem / elevated) after MSVC build:
-dumpbin /imports target\x86_64-pc-windows-msvc\release\strata-svc.exe
-icacls C:\ProgramData\Strata
-cargo test -p strata-svc --target x86_64-pc-windows-msvc
-```
-
-Expected: `dumpbin /imports` lists zero `user32.dll`, `gdi32.dll`, or `shell32.dll` imports; `C:\ProgramData\Strata` grants access exclusively to `SYSTEM` and `BUILTIN\Administrators` with inheritance disabled; AppContainer `--net-child` runs with `TokenIsAppContainer=1`, completes TLS 1.3 + `SignAuth` backup/restore against the NixOS server, and exits immediately when the job closes; volume backup/restore matches byte for byte on a dedicated test VHDX volume.
-
-Latest result: not run yet.

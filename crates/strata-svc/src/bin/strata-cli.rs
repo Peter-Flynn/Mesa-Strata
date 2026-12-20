@@ -1,34 +1,802 @@
-use anyhow::bail;
-use clap::{Parser, Subcommand};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
+use strata_proto::crypto::Ed25519Seed;
+use strata_proto::msg::SnapshotInfo;
+use strata_proto::names::utc_readable;
+use strata_proto::session::Compression;
+use strata_svc::backup::SourceSummary;
+use strata_svc::config::{DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, SvcConfig};
+use strata_svc::ipc::{SourceRunState, SourceStatus};
+use zeroize::Zeroizing;
+
+const MAX_KEY_BYTES: u64 = 64 * 1024;
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum CompressionArg {
+    Off,
+    Fast,
+    Wan,
+}
+
+impl From<CompressionArg> for Compression {
+    fn from(c: CompressionArg) -> Self {
+        match c {
+            CompressionArg::Off => Compression::Off,
+            CompressionArg::Fast => Compression::Fast,
+            CompressionArg::Wan => Compression::Wan,
+        }
+    }
+}
+
+#[derive(ClapArgs, Clone, Default)]
+struct ConnectArgs {
+    #[arg(long)]
+    server: Option<String>,
+    #[arg(long)]
+    server_pubkey: Option<String>,
+    #[arg(long)]
+    client: Option<String>,
+    #[arg(long)]
+    restore_token: Option<String>,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long, value_enum)]
+    compression: Option<CompressionArg>,
+}
+
+#[cfg(windows)]
+impl ConnectArgs {
+    fn has_direct_override(&self) -> bool {
+        self.server.is_some()
+            || self.server_pubkey.is_some()
+            || self.client.is_some()
+            || self.restore_token.is_some()
+            || self.key_file.is_some()
+    }
+}
 
 #[derive(Parser)]
-#[command(name = "strata", about = "Strata Windows client CLI")]
-struct Args {
+#[command(name = "strata", about = "Strata Windows backup client CLI")]
+struct Cli {
+    #[arg(long, global = true, default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Initializes protected config directory, DPAPI Ed25519 keypair, and config.json.
+    Init {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        server_pubkey: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_enum, default_value_t = CompressionArg::Fast)]
+        compression: CompressionArg,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Generates and prints a fresh raw Ed25519 keypair.
+    Keygen,
+    /// Prints the Ed25519 public key for a DPAPI or raw private key file.
+    Pubkey {
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Validates volume admission refusals, adds a volume source, and reloads strata-svc.
+    Add {
+        source: String,
+        #[arg(long)]
+        volume: String,
+        #[arg(long)]
+        interval: String,
+        #[arg(long)]
+        stale_after: Option<String>,
+        #[arg(long)]
+        block_size: Option<u32>,
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+    },
+    /// Removes a volume source from config.json and reloads strata-svc.
+    Remove { source: String },
+    /// Shows per-source status reported by the running strata-svc service.
     Status,
-    Sources,
-    Snapshots { source: String },
-    Backup { source: String },
+    /// Triggers a backup via strata-svc (or in-process with --standalone).
+    Backup {
+        source: String,
+        #[arg(long)]
+        standalone: bool,
+    },
+    /// Lists backup sources held by the server for this client.
+    Sources {
+        #[command(flatten)]
+        conn: ConnectArgs,
+    },
+    /// Lists server snapshots for a source.
+    Snapshots {
+        source: String,
+        #[command(flatten)]
+        conn: ConnectArgs,
+    },
+    /// Restores a snapshot into a file or raw Windows volume.
+    Restore {
+        source: String,
+        snapshot: String,
+        #[arg(long, alias = "target")]
+        to: String,
+        #[arg(long)]
+        delta: bool,
+        #[arg(long)]
+        replace: bool,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        conn: ConnectArgs,
+    },
+    /// Reloads config.json in the running strata-svc service.
     Reload,
+    /// Manages or runs the Windows MesaStrata service.
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    Install,
+    Uninstall,
+    Run,
+}
+
+fn load_seed_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
+    let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if meta.len() == 0 || meta.len() > MAX_KEY_BYTES {
+        bail!("key file {} has unexpected size {} bytes", path.display(), meta.len());
+    }
+    let raw = Zeroizing::new(std::fs::read(path).with_context(|| format!("reading {}", path.display()))?);
+    if let Ok(text) = std::str::from_utf8(&raw)
+        && text.trim_start().starts_with("ed25519-priv:")
+    {
+        return Ed25519Seed::parse(text).map_err(anyhow::Error::msg);
+    }
+    #[cfg(windows)]
+    {
+        strata_svc::win::dpapi::unprotect_seed(&raw).with_context(|| format!("unprotecting {}", path.display()))
+    }
+    #[cfg(not(windows))]
+    {
+        bail!("{} is not a raw ed25519-priv key (DPAPI unprotect requires Windows)", path.display())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_status_table(rows: &[SourceStatus]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<16} {:<10} {:<8} {:<20} {:<20} {:<30} ERROR",
+        "SOURCE", "VOLUME", "STATE", "LAST RUN", "NEXT RUN", "LAST SNAPSHOT"
+    );
+    for st in rows {
+        let state = match st.state {
+            SourceRunState::Idle => "idle",
+            SourceRunState::Running => "running",
+            SourceRunState::Error => "error",
+        };
+        let last_run = st.last_run_unix.map(utc_readable).unwrap_or_else(|| "-".into());
+        let next_run = st.next_run_unix.map(utc_readable).unwrap_or_else(|| "-".into());
+        let snap = st.last_snapshot.as_deref().unwrap_or("-");
+        let err = st.last_error.as_deref().unwrap_or("");
+        let _ = writeln!(
+            out,
+            "{:<16} {:<10} {:<8} {:<20} {:<20} {:<30} {err}",
+            st.name, st.volume, state, last_run, next_run, snap
+        );
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_sources_table(rows: &[SourceSummary]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<16} {:<8} {:>5}  NEWEST", "SOURCE", "KIND", "SNAPS");
+    for s in rows {
+        let newest = s
+            .newest
+            .as_ref()
+            .map(|n| format!("{} ({})", n.name, utc_readable(n.unix_time)))
+            .unwrap_or_else(|| "-".into());
+        let _ = writeln!(out, "{:<16} {:<8} {:>5}  {newest}", s.name, format!("{:?}", s.kind), s.snapshots);
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_snapshots_table(rows: &[SnapshotInfo]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<34} {:>6} {:<22} {:>14}", "SNAPSHOT", "GEN", "TIME", "USED");
+    for s in rows {
+        let _ =
+            writeln!(out, "{:<34} {:>6} {:<22} {:>14}", s.name, s.generation, utc_readable(s.unix_time), s.used_bytes);
+    }
+    out
+}
+
+#[cfg(windows)]
+mod win_cli {
+    use std::collections::BTreeMap;
+    use std::io::{self, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use anyhow::{Context, bail};
+    use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
+    use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role};
+    use strata_proto::msg::SnapshotInfo;
+    use strata_proto::names::check_name;
+    use strata_proto::session::Compression;
+    use strata_svc::backup::{
+        ClientAuth, NetSession, SourceSummary, backup_volume_source, backup_volume_source_with, run_block_backup,
+    };
+    use strata_svc::config::{SvcConfig, VolumeSource, normalize_volume, parse_volume_target};
+    use strata_svc::daemon::MemoryPipeEnd;
+    use strata_svc::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_cli_resp, send_cli_req};
+    use strata_svc::net_child::run_net_child;
+    use strata_svc::restore::{FileRestoreTarget, VolumeRestoreTarget, run_block_restore};
+    use strata_svc::tracker::FullAllocatedTracker;
+    use strata_svc::win::{
+        ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, pipe, refusals, scm,
+    };
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use zeroize::Zeroizing;
+
+    use super::{
+        CompressionArg, ConnectArgs, ServiceCmd, format_snapshots_table, format_sources_table, format_status_table,
+        load_seed_file,
+    };
+
+    const CTL_MEM_CAP: usize = 64 * 1024;
+    const DATA_MEM_CAP: usize = 1024 * 1024;
+
+    trait ReadWrite: Read + Write {}
+    impl<T: Read + Write + ?Sized> ReadWrite for T {}
+
+    struct DynPipe<'a>(&'a mut dyn ReadWrite);
+
+    impl Read for DynPipe<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for DynPipe<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    struct ResolvedConn {
+        server: String,
+        server_pubkey: Ed25519PublicKey,
+        client: String,
+        compression: Compression,
+        auth: ClientAuth,
+    }
+
+    fn resolve_direct_conn(config_path: &Path, conn: &ConnectArgs) -> anyhow::Result<ResolvedConn> {
+        if conn.restore_token.is_some() && conn.key_file.is_some() {
+            bail!("specify either --restore-token or --key-file, not both");
+        }
+        let cfg = SvcConfig::load(config_path).ok();
+        let server = conn
+            .server
+            .clone()
+            .or_else(|| cfg.as_ref().map(|c| c.server.clone()))
+            .context("missing --server (and no readable config.json)")?;
+        let spk_str = conn
+            .server_pubkey
+            .clone()
+            .or_else(|| cfg.as_ref().map(|c| c.server_pubkey.clone()))
+            .context("missing --server-pubkey (and no readable config.json)")?;
+        let server_pubkey =
+            Ed25519PublicKey::parse(&spk_str).map_err(|e| anyhow::anyhow!("bad --server-pubkey: {e}"))?;
+        let client = conn
+            .client
+            .clone()
+            .or_else(|| cfg.as_ref().map(|c| c.name.clone()))
+            .context("missing --client (and no readable config.json)")?;
+        check_name("client", &client).map_err(anyhow::Error::msg)?;
+        let compression =
+            conn.compression.map(Compression::from).or_else(|| cfg.as_ref().map(|c| c.compression)).unwrap_or_default();
+
+        let auth = if let Some(tok) = &conn.restore_token {
+            let text = if tok == "-" {
+                let mut s = Zeroizing::new(String::new());
+                io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                Zeroizing::new(tok.clone())
+            };
+            ClientAuth::RestoreToken(RestoreToken::parse(&text).map_err(anyhow::Error::msg)?)
+        } else {
+            let key_path = conn
+                .key_file
+                .clone()
+                .or_else(|| cfg.as_ref().map(|c| c.key_file.clone()))
+                .context("missing --key-file / --restore-token (and no readable config.json)")?;
+            ClientAuth::Seed(load_seed_file(&key_path)?)
+        };
+
+        Ok(ResolvedConn { server, server_pubkey, client, compression, auth })
+    }
+
+    fn with_direct_session<T>(
+        conn: &ResolvedConn,
+        cancel: Arc<AtomicBool>,
+        f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        if strata_svc::win::is_local_system() {
+            let mut child = appcontainer::spawn_net_child()?.with_cancel(Arc::clone(&cancel));
+            let (ctl, data) = child.pipes_mut();
+            let mut session = NetSession::connect(
+                DynPipe(ctl),
+                DynPipe(data),
+                &conn.server,
+                conn.server_pubkey,
+                &conn.client,
+                conn.compression,
+                &conn.auth,
+            )?;
+            session.set_cancel(cancel);
+            return f(&mut session);
+        }
+
+        // Interactive Administrator / standalone recovery does not hold `SE_ASSIGNPRIMARYTOKEN_NAME`
+        // for `LocalService` AppContainer spawning; run the identical `net_child` loop over a bounded
+        // in-process pipe pair so private keys/tokens still never enter `net_child`.
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(CTL_MEM_CAP);
+        let (p_data, mut c_data) = MemoryPipeEnd::pair(DATA_MEM_CAP);
+        let mut p_ctl = p_ctl.with_cancel(Arc::clone(&cancel));
+        let mut p_data = p_data.with_cancel(Arc::clone(&cancel));
+        let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+
+        let res = {
+            let mut session = NetSession::connect(
+                DynPipe(&mut p_ctl),
+                DynPipe(&mut p_data),
+                &conn.server,
+                conn.server_pubkey,
+                &conn.client,
+                conn.compression,
+                &conn.auth,
+            )?;
+            session.set_cancel(cancel);
+            f(&mut session)
+        };
+        drop(p_ctl);
+        drop(p_data);
+        let _ = worker.join();
+        res
+    }
+
+    fn admin_call_list(req: &CliReq) -> anyhow::Result<Vec<CliResp>> {
+        let mut p = pipe::connect_admin_pipe(ADMIN_PIPE_NAME)
+            .context("connecting to strata-svc (is the MesaStrata service running?)")?;
+        send_cli_req(&mut p, req)?;
+        let mut out = Vec::new();
+        loop {
+            let Some(resp) = recv_cli_resp(&mut p)? else {
+                bail!("strata-svc closed admin pipe unexpectedly");
+            };
+            match resp {
+                CliResp::ListEnd => return Ok(out),
+                CliResp::Err { message } => bail!("strata-svc: {message}"),
+                other => out.push(other),
+            }
+        }
+    }
+
+    fn admin_call_one(req: &CliReq) -> anyhow::Result<CliResp> {
+        let mut p = pipe::connect_admin_pipe(ADMIN_PIPE_NAME)
+            .context("connecting to strata-svc (is the MesaStrata service running?)")?;
+        send_cli_req(&mut p, req)?;
+        let Some(resp) = recv_cli_resp(&mut p)? else {
+            bail!("strata-svc closed admin pipe unexpectedly");
+        };
+        match resp {
+            CliResp::Err { message } => bail!("strata-svc: {message}"),
+            other => Ok(other),
+        }
+    }
+
+    fn notify_service_reload() -> anyhow::Result<()> {
+        match pipe::connect_admin_pipe(ADMIN_PIPE_NAME) {
+            Ok(mut p) => {
+                send_cli_req(&mut p, &CliReq::ReloadConfig)?;
+                match recv_cli_resp(&mut p)? {
+                    Some(CliResp::Ok) => {
+                        eprintln!("Reloaded running strata-svc configuration.");
+                        Ok(())
+                    }
+                    Some(CliResp::Err { message }) => bail!("strata-svc reload failed: {message}"),
+                    other => bail!("unexpected reload reply from strata-svc: {other:?}"),
+                }
+            }
+            Err(e) => {
+                let not_running = e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<io::Error>())
+                    .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32));
+                if not_running {
+                    eprintln!("strata-svc is not running; updated config will apply on next start.");
+                    Ok(())
+                } else {
+                    Err(e).context("notifying strata-svc to reload config")
+                }
+            }
+        }
+    }
+
+    pub fn cmd_init(
+        config_path: &Path,
+        server: String,
+        server_pubkey: String,
+        name: String,
+        compression: CompressionArg,
+        key_file: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+    ) -> anyhow::Result<()> {
+        let abs_config = std::path::absolute(config_path)
+            .with_context(|| format!("resolving absolute path for {}", config_path.display()))?;
+        let config_dir = abs_config
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("config path must include a parent directory")?;
+        let key_file = match key_file {
+            Some(p) => std::path::absolute(&p).with_context(|| format!("resolving {}", p.display()))?,
+            None => config_dir.join("client.key.dpapi"),
+        };
+        let state_dir = match state_dir {
+            Some(p) => std::path::absolute(&p).with_context(|| format!("resolving {}", p.display()))?,
+            None => config_dir.join("state"),
+        };
+
+        let cfg = SvcConfig {
+            server,
+            server_pubkey,
+            name,
+            key_file,
+            state_dir,
+            compression: compression.into(),
+            sources: BTreeMap::new(),
+        };
+        cfg.validate()?;
+
+        dpapi::ensure_protected_dir(config_dir)?;
+        dpapi::ensure_protected_dir(&cfg.state_dir)?;
+
+        let seed = if cfg.key_file.exists() {
+            load_seed_file(&cfg.key_file)?
+        } else {
+            let fresh = Ed25519Seed::generate();
+            dpapi::save_key_file(&cfg.key_file, &fresh)?;
+            fresh
+        };
+        cfg.save_atomic(&abs_config)?;
+
+        eprintln!("Initialized {} (key: {})", abs_config.display(), cfg.key_file.display());
+        println!("{}", seed.public_key().encode());
+        Ok(())
+    }
+
+    pub fn cmd_add(
+        config_path: &Path,
+        source: String,
+        volume: String,
+        interval: String,
+        stale_after: Option<String>,
+        block_size: Option<u32>,
+        exclude: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let mut cfg = SvcConfig::load(config_path)?;
+        if cfg.sources.contains_key(&source) {
+            bail!("source {source:?} already exists in {}", config_path.display());
+        }
+        let norm_vol = normalize_volume(&volume)?;
+        cfg.sources.insert(
+            source.clone(),
+            VolumeSource { volume: norm_vol.clone(), interval, stale_after, exclude_globs: exclude, block_size },
+        );
+        cfg.validate()?;
+
+        let _ = enable_privileges();
+        let _com = ComGuard::init()?;
+        let check = refusals::check_volume(&norm_vol)
+            .with_context(|| format!("volume {norm_vol:?} refused during setup for source {source:?}"))?;
+        if check.is_dynamic {
+            eprintln!("Note: {norm_vol} resides on a Windows Dynamic Disk (supported as a Volume source).");
+        }
+
+        cfg.save_atomic(config_path)?;
+        eprintln!("Added source {source:?} ({norm_vol}).");
+        notify_service_reload()
+    }
+
+    pub fn cmd_remove(config_path: &Path, source: String) -> anyhow::Result<()> {
+        let mut cfg = SvcConfig::load(config_path)?;
+        if cfg.sources.remove(&source).is_none() {
+            bail!("no source {source:?} in {}", config_path.display());
+        }
+        cfg.save_atomic(config_path)?;
+        eprintln!("Removed source {source:?}.");
+        notify_service_reload()
+    }
+
+    pub fn cmd_status() -> anyhow::Result<()> {
+        let rows: Vec<SourceStatus> = admin_call_list(&CliReq::Status)?
+            .into_iter()
+            .filter_map(|r| match r {
+                CliResp::SourceStatus(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        print!("{}", format_status_table(&rows));
+        Ok(())
+    }
+
+    pub fn cmd_backup(config_path: &Path, source: String, standalone: bool) -> anyhow::Result<()> {
+        check_name("source", &source).map_err(anyhow::Error::msg)?;
+        if !standalone {
+            match admin_call_one(&CliReq::RunBackup { source: source.clone() })? {
+                CliResp::BackupDone { source, snapshot, blocks_sent, blocks_discarded, bytes_sent } => {
+                    println!(
+                        "{source}: committed {snapshot} (blocks_sent={blocks_sent}, blocks_discarded={blocks_discarded}, bytes_sent={bytes_sent})"
+                    );
+                    return Ok(());
+                }
+                other => bail!("unexpected backup reply from strata-svc: {other:?}"),
+            }
+        }
+
+        let cfg = SvcConfig::load(config_path)?;
+        let seed = load_seed_file(&cfg.key_file)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
+        let _com = ComGuard::init()?;
+        let mut tracker = FullAllocatedTracker;
+
+        let out = if strata_svc::win::is_local_system() {
+            backup_volume_source(&cfg, &source, &mut tracker, &seed, &cancel)?
+        } else {
+            log::warn!(
+                "--standalone invoked outside LocalSystem; using in-process network transport instead of AppContainer"
+            );
+            let conn = ResolvedConn {
+                server: cfg.server.clone(),
+                server_pubkey: cfg.server_pubkey()?,
+                client: cfg.name.clone(),
+                compression: cfg.compression,
+                auth: ClientAuth::Seed(seed),
+            };
+            backup_volume_source_with(&cfg, &source, &mut tracker, &cancel, |geom, interval_secs, src| {
+                with_direct_session(&conn, Arc::clone(&cancel), |session| {
+                    run_block_backup(session, &source, geom, interval_secs, src, DEFAULT_CHECKPOINT_BYTES)
+                })
+            })?
+        };
+
+        println!(
+            "{source}: committed {} (blocks_sent={}, blocks_discarded={}, bytes_sent={})",
+            out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded, out.stats.bytes_sent
+        );
+        Ok(())
+    }
+
+    pub fn cmd_sources(config_path: &Path, conn: &ConnectArgs) -> anyhow::Result<()> {
+        let rows = if conn.has_direct_override() {
+            let resolved = resolve_direct_conn(config_path, conn)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
+            with_direct_session(&resolved, cancel, |s| s.list_sources())?
+        } else {
+            admin_call_list(&CliReq::ListSources)?
+                .into_iter()
+                .filter_map(|r| match r {
+                    CliResp::Source { name, kind, snapshots, newest } => {
+                        Some(SourceSummary { name, kind, snapshots, newest })
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        print!("{}", format_sources_table(&rows));
+        Ok(())
+    }
+
+    pub fn cmd_snapshots(config_path: &Path, source: String, conn: &ConnectArgs) -> anyhow::Result<()> {
+        check_name("source", &source).map_err(anyhow::Error::msg)?;
+        let rows: Vec<SnapshotInfo> = if conn.has_direct_override() {
+            let resolved = resolve_direct_conn(config_path, conn)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
+            with_direct_session(&resolved, cancel, |s| s.list_snapshots(&source))?
+        } else {
+            admin_call_list(&CliReq::ListSnapshots { source })?
+                .into_iter()
+                .filter_map(|r| match r {
+                    CliResp::Snapshot(s) => Some(s),
+                    _ => None,
+                })
+                .collect()
+        };
+        print!("{}", format_snapshots_table(&rows));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_restore(
+        config_path: &Path,
+        source: String,
+        snapshot: String,
+        to: String,
+        delta: bool,
+        replace: bool,
+        yes: bool,
+        conn: &ConnectArgs,
+    ) -> anyhow::Result<()> {
+        check_name("source", &source).map_err(anyhow::Error::msg)?;
+        let vol_target = parse_volume_target(&to);
+        if vol_target.is_some() && !yes {
+            bail!("restoring to raw volume {to:?} overwrites the volume; pass --yes to confirm");
+        }
+        if replace && !yes {
+            bail!("--replace rebases server backup history; pass --yes to confirm");
+        }
+        if replace && conn.restore_token.is_some() {
+            bail!("--replace requires a ReadWrite key and cannot be used with --restore-token (Role::RestoreOnly)");
+        }
+
+        let resolved = resolve_direct_conn(config_path, conn)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
+
+        let (resolved_snap, stats) = with_direct_session(&resolved, cancel, |session| {
+            if replace && session.role() == Role::RestoreOnly {
+                bail!(
+                    "--replace requires a ReadWrite key to rebase server history; \
+                     restore without --replace or authenticate with a ReadWrite key"
+                );
+            }
+            let snap_name = if snapshot == "latest" {
+                let snaps = session.list_snapshots(&source)?;
+                snaps.last().with_context(|| format!("server has no snapshots for source {source:?}"))?.name.clone()
+            } else {
+                snapshot.clone()
+            };
+
+            let stats = if let Some(vol) = &vol_target {
+                let _ = enable_privileges();
+                let mut target = VolumeRestoreTarget::open(vol)?;
+                run_block_restore(session, &source, &snap_name, &mut target, delta, replace)?
+            } else {
+                let mut target = FileRestoreTarget::new(PathBuf::from(&to));
+                run_block_restore(session, &source, &snap_name, &mut target, delta, replace)?
+            };
+            Ok((snap_name, stats))
+        })?;
+
+        println!(
+            "Restored {source}@{resolved_snap} -> {to} (size={} B, written={}, discarded={}, unchanged={})",
+            stats.size_bytes, stats.blocks_written, stats.blocks_discarded, stats.blocks_unchanged
+        );
+        Ok(())
+    }
+
+    pub fn cmd_reload() -> anyhow::Result<()> {
+        match admin_call_one(&CliReq::ReloadConfig)? {
+            CliResp::Ok => {
+                println!("Reloaded strata-svc configuration.");
+                Ok(())
+            }
+            other => bail!("unexpected reload reply from strata-svc: {other:?}"),
+        }
+    }
+
+    pub fn cmd_service(config_path: &Path, action: ServiceCmd) -> anyhow::Result<()> {
+        match action {
+            ServiceCmd::Install => {
+                let cur = std::env::current_exe().context("resolving current CLI path")?;
+                let svc_exe = cur.with_file_name("strata-svc.exe");
+                if !svc_exe.is_file() {
+                    bail!("strata-svc.exe not found next to {} (expected {})", cur.display(), svc_exe.display());
+                }
+                let abs_cfg = std::path::absolute(config_path)
+                    .with_context(|| format!("resolving absolute path for {}", config_path.display()))?;
+                scm::install_service(&svc_exe, &abs_cfg)?;
+                println!("Installed service {} ({}).", scm::SERVICE_NAME, svc_exe.display());
+                Ok(())
+            }
+            ServiceCmd::Uninstall => {
+                scm::uninstall_service()?;
+                println!("Uninstalled service {}.", scm::SERVICE_NAME);
+                Ok(())
+            }
+            ServiceCmd::Run => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
+                let logger = eventlog::EventLogger::open();
+                strata_svc::daemon::run_daemon(config_path, cancel, &logger)
+            }
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let args = Args::parse();
-    let _ = &args.cmd;
+    let cli = Cli::parse();
 
-    #[cfg(not(windows))]
-    {
-        bail!("strata-cli is only supported on Windows");
-    }
-
-    #[cfg(windows)]
-    {
-        bail!("strata-cli Windows named-pipe client is not yet wired");
+    match cli.cmd {
+        Cmd::Keygen => {
+            let seed = Ed25519Seed::generate();
+            let priv_enc = seed.encode();
+            println!("private: {}", *priv_enc);
+            println!("public:  {}", seed.public_key().encode());
+            Ok(())
+        }
+        Cmd::Pubkey { key_file } => {
+            let path = match key_file {
+                Some(p) => p,
+                None => {
+                    SvcConfig::load(&cli.config).map(|c| c.key_file).unwrap_or_else(|_| PathBuf::from(DEFAULT_KEY_FILE))
+                }
+            };
+            let seed = load_seed_file(&path)?;
+            println!("{}", seed.public_key().encode());
+            Ok(())
+        }
+        #[cfg(windows)]
+        Cmd::Init { server, server_pubkey, name, compression, key_file, state_dir } => {
+            win_cli::cmd_init(&cli.config, server, server_pubkey, name, compression, key_file, state_dir)
+        }
+        #[cfg(windows)]
+        Cmd::Add { source, volume, interval, stale_after, block_size, exclude } => {
+            win_cli::cmd_add(&cli.config, source, volume, interval, stale_after, block_size, exclude)
+        }
+        #[cfg(windows)]
+        Cmd::Remove { source } => win_cli::cmd_remove(&cli.config, source),
+        #[cfg(windows)]
+        Cmd::Status => win_cli::cmd_status(),
+        #[cfg(windows)]
+        Cmd::Backup { source, standalone } => win_cli::cmd_backup(&cli.config, source, standalone),
+        #[cfg(windows)]
+        Cmd::Sources { conn } => win_cli::cmd_sources(&cli.config, &conn),
+        #[cfg(windows)]
+        Cmd::Snapshots { source, conn } => win_cli::cmd_snapshots(&cli.config, source, &conn),
+        #[cfg(windows)]
+        Cmd::Restore { source, snapshot, to, delta, replace, yes, conn } => {
+            win_cli::cmd_restore(&cli.config, source, snapshot, to, delta, replace, yes, &conn)
+        }
+        #[cfg(windows)]
+        Cmd::Reload => win_cli::cmd_reload(),
+        #[cfg(windows)]
+        Cmd::Service { action } => win_cli::cmd_service(&cli.config, action),
+        #[cfg(not(windows))]
+        other => {
+            let _ = (&cli.config, other);
+            bail!("this strata-cli subcommand is only supported on Windows")
+        }
     }
 }

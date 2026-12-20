@@ -7,10 +7,12 @@
 
 pub mod appcontainer;
 pub mod dpapi;
+pub mod eventlog;
 pub mod exclusions_win;
 pub mod iocp_reader;
 pub mod pipe;
 pub mod refusals;
+pub mod scm;
 pub mod vss;
 
 use std::ffi::{OsStr, c_void};
@@ -18,25 +20,28 @@ use std::marker::PhantomData;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{NonNull, null, null_mut};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree,
-    RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
+    LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    ACL, AdjustTokenPrivileges, GetSecurityDescriptorDacl, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-    PSECURITY_DESCRIPTOR, SE_BACKUP_NAME, SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    ACL, AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, PSECURITY_DESCRIPTOR, SE_BACKUP_NAME, SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED,
+    SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
     RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
+use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -477,5 +482,90 @@ pub fn set_low_io_priority() {
     let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     if ok == 0 {
         log::warn!("SetThreadPriority(THREAD_PRIORITY_BELOW_NORMAL) failed: {}", last_os_error());
+    }
+}
+
+pub fn is_local_system() -> bool {
+    let mut raw_token: HANDLE = null_mut();
+    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `raw_token` is writable.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcessToken` succeeded and returned a newly owned token handle.
+    let Some(token) = (unsafe { OwnedHandle::from_raw(raw_token) }) else {
+        return false;
+    };
+
+    let mut needed = 0u32;
+    // SAFETY: Sizing query for `TokenUser`.
+    let ok = unsafe { GetTokenInformation(token.as_raw(), TokenUser, null_mut(), 0, &mut needed) };
+    if ok == 0 && last_win32_error() != ERROR_INSUFFICIENT_BUFFER {
+        return false;
+    }
+    if (needed as usize) < size_of::<TOKEN_USER>() {
+        return false;
+    }
+
+    let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: `buf` is pointer-aligned and holds at least `needed` bytes for `TOKEN_USER`.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw(),
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * size_of::<usize>()) as u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return false;
+    }
+    // SAFETY: `GetTokenInformation(TokenUser)` initialized a `TOKEN_USER` at the start of `buf`.
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    // SAFETY: `user.User.Sid` points into `buf`, which stays live for this call.
+    unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0 }
+}
+
+static CONSOLE_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    match ctrl_type {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {
+            if let Some(flag) = CONSOLE_CANCEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                flag.store(true, Ordering::Release);
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+
+pub struct ConsoleCtrlGuard {
+    installed: bool,
+}
+
+impl ConsoleCtrlGuard {
+    pub fn install(cancel: Arc<AtomicBool>) -> Self {
+        *CONSOLE_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel);
+        // SAFETY: `console_ctrl_handler` matches `PHANDLER_ROUTINE` and only accesses a mutex-guarded `AtomicBool`.
+        let ok = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) };
+        if ok == 0 {
+            log::warn!("SetConsoleCtrlHandler(add) failed: {}", last_os_error());
+            *CONSOLE_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Self { installed: false };
+        }
+        Self { installed: true }
+    }
+}
+
+impl Drop for ConsoleCtrlGuard {
+    fn drop(&mut self) {
+        if self.installed {
+            // SAFETY: Removes the handler registered in `install`.
+            unsafe {
+                SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+            }
+            *CONSOLE_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }

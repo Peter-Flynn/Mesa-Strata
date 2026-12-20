@@ -1,0 +1,898 @@
+//! Portable service daemon state machine, `CliReq` dispatcher, bounded in-memory duplex
+//! pipe (for standalone CLI recovery), and Windows `LocalSystem` service runtime (`run_daemon`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use strata_proto::msg::SnapshotInfo;
+use strata_proto::names::check_name;
+
+use crate::backup::{BlockBackupOutcome, SourceSummary};
+use crate::config::{SvcConfig, VolumeSource};
+use crate::ipc::{CliReq, CliResp, SourceRunState, SourceStatus};
+use crate::schedule::{compute_next_run, default_max_jitter_secs, deterministic_jitter_secs};
+
+const MIN_ERROR_BACKOFF_SECS: u64 = 60;
+const MAX_ERROR_BACKOFF_EXP: u32 = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRuntimeStatus {
+    pub name: String,
+    pub config: VolumeSource,
+    pub running: bool,
+    pub last_run_unix: Option<i64>,
+    pub next_due_unix: i64,
+    pub last_snapshot: Option<String>,
+    pub last_error: Option<String>,
+    pub busy_attempts: u32,
+    retry_at_unix: Option<i64>,
+}
+
+impl SourceRuntimeStatus {
+    fn new(name: String, config: VolumeSource, now_unix: i64) -> Self {
+        Self {
+            name,
+            config,
+            running: false,
+            last_run_unix: None,
+            next_due_unix: now_unix,
+            last_snapshot: None,
+            last_error: None,
+            busy_attempts: 0,
+            retry_at_unix: None,
+        }
+    }
+
+    fn interval_and_jitter(&self) -> (u64, u64) {
+        let interval = self.config.interval_secs().unwrap_or(3_600);
+        let jitter = default_max_jitter_secs(interval);
+        (interval, jitter)
+    }
+
+    fn effective_next_due(&self, now_unix: i64) -> i64 {
+        let (interval, jitter) = self.interval_and_jitter();
+        if let Some(retry_at) = self.retry_at_unix {
+            let max_wait = interval.saturating_add(jitter).min(i64::MAX as u64) as i64;
+            // Guard against large backward clock jumps stalling a pending retry.
+            if retry_at.saturating_sub(now_unix) > max_wait {
+                return now_unix.saturating_add(MIN_ERROR_BACKOFF_SECS as i64);
+            }
+            return retry_at;
+        }
+        compute_next_run(&self.name, interval, jitter, self.last_run_unix, now_unix).run_at_unix
+    }
+
+    pub fn to_ipc_status(&self, now_unix: i64) -> SourceStatus {
+        let state = if self.running {
+            SourceRunState::Running
+        } else if self.last_error.is_some() {
+            SourceRunState::Error
+        } else {
+            SourceRunState::Idle
+        };
+        let next_run_unix = if self.running { None } else { Some(self.effective_next_due(now_unix)) };
+        SourceStatus {
+            name: self.name.clone(),
+            volume: self.config.normalized_volume().unwrap_or_else(|_| self.config.volume.clone()),
+            state,
+            last_run_unix: self.last_run_unix,
+            next_run_unix,
+            last_snapshot: self.last_snapshot.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginRunError {
+    NotFound,
+    AlreadyRunning,
+}
+
+#[derive(Debug)]
+pub struct ServiceState {
+    cfg: SvcConfig,
+    sources: BTreeMap<String, SourceRuntimeStatus>,
+    running_sources: BTreeSet<String>,
+}
+
+impl ServiceState {
+    pub fn new(cfg: SvcConfig, now_unix: i64) -> anyhow::Result<Self> {
+        cfg.validate()?;
+        let mut sources = BTreeMap::new();
+        for (name, src) in &cfg.sources {
+            sources.insert(name.clone(), SourceRuntimeStatus::new(name.clone(), src.clone(), now_unix));
+        }
+        Ok(Self { cfg, sources, running_sources: BTreeSet::new() })
+    }
+
+    pub fn config(&self) -> &SvcConfig {
+        &self.cfg
+    }
+
+    pub fn source(&self, name: &str) -> Option<&SourceRuntimeStatus> {
+        self.sources.get(name)
+    }
+
+    pub fn statuses(&self, now_unix: i64) -> Vec<SourceStatus> {
+        self.sources.values().map(|s| s.to_ipc_status(now_unix)).collect()
+    }
+
+    pub fn due_sources(&mut self, now_unix: i64) -> Vec<String> {
+        let mut due = Vec::new();
+        for (name, st) in &mut self.sources {
+            if st.running || self.running_sources.contains(name) {
+                continue;
+            }
+            let next_due = st.effective_next_due(now_unix);
+            st.next_due_unix = next_due;
+            if now_unix >= next_due {
+                due.push(name.clone());
+            }
+        }
+        due
+    }
+
+    pub fn next_wakeup_secs(&self, now_unix: i64) -> Option<u64> {
+        self.sources
+            .values()
+            .filter(|s| !s.running)
+            .map(|s| s.effective_next_due(now_unix).saturating_sub(now_unix).max(0) as u64)
+            .min()
+    }
+
+    pub fn try_begin_run(&mut self, source: &str) -> Result<SvcConfig, BeginRunError> {
+        let Some(st) = self.sources.get_mut(source) else {
+            return Err(BeginRunError::NotFound);
+        };
+        if st.running || !self.running_sources.insert(source.to_string()) {
+            return Err(BeginRunError::AlreadyRunning);
+        }
+        st.running = true;
+        Ok(self.cfg.clone())
+    }
+
+    pub fn record_success(&mut self, source: &str, snapshot: String, now_unix: i64) {
+        self.running_sources.remove(source);
+        if let Some(st) = self.sources.get_mut(source) {
+            st.running = false;
+            st.last_run_unix = Some(now_unix);
+            st.last_snapshot = Some(snapshot);
+            st.last_error = None;
+            st.busy_attempts = 0;
+            st.retry_at_unix = None;
+            st.next_due_unix = st.effective_next_due(now_unix);
+        }
+    }
+
+    pub fn record_busy(&mut self, source: &str, retry_after_ms: u32, now_unix: i64) {
+        self.running_sources.remove(source);
+        if let Some(st) = self.sources.get_mut(source) {
+            st.running = false;
+            st.busy_attempts = st.busy_attempts.saturating_add(1);
+            let base_secs = u64::from(retry_after_ms).div_ceil(1000).max(1);
+            let jitter_cap = (base_secs / 2).max(1);
+            let jitter = deterministic_jitter_secs(source, u64::from(st.busy_attempts), jitter_cap);
+            let delay = base_secs.saturating_add(jitter).min(i64::MAX as u64) as i64;
+            let retry_at = now_unix.saturating_add(delay);
+            st.retry_at_unix = Some(retry_at);
+            st.next_due_unix = retry_at;
+            st.last_error = Some(format!("server busy; retry in {delay}s"));
+        }
+    }
+
+    pub fn record_error(&mut self, source: &str, err: String, now_unix: i64) {
+        self.running_sources.remove(source);
+        if let Some(st) = self.sources.get_mut(source) {
+            st.running = false;
+            st.busy_attempts = st.busy_attempts.saturating_add(1);
+            let (interval, _) = st.interval_and_jitter();
+            let shift = st.busy_attempts.saturating_sub(1).min(MAX_ERROR_BACKOFF_EXP);
+            let base = MIN_ERROR_BACKOFF_SECS.saturating_mul(1u64 << shift).min(interval);
+            let jitter_cap = (base / 4).max(1);
+            let jitter = deterministic_jitter_secs(source, u64::from(st.busy_attempts), jitter_cap);
+            let delay = base.saturating_add(jitter).min(interval).min(i64::MAX as u64) as i64;
+            let retry_at = now_unix.saturating_add(delay);
+            st.retry_at_unix = Some(retry_at);
+            st.next_due_unix = retry_at;
+            st.last_error = Some(err);
+        }
+    }
+
+    pub fn finish_cancelled(&mut self, source: &str, now_unix: i64) {
+        self.running_sources.remove(source);
+        if let Some(st) = self.sources.get_mut(source) {
+            st.running = false;
+            st.next_due_unix = st.effective_next_due(now_unix);
+        }
+    }
+
+    /// Replaces the configuration while preserving runtime history and in-flight running status
+    /// for sources that remain configured.
+    pub fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<()> {
+        new_cfg.validate()?;
+        let mut next_sources = BTreeMap::new();
+        for (name, src) in &new_cfg.sources {
+            let mut st = match self.sources.remove(name) {
+                Some(mut prev) => {
+                    prev.config = src.clone();
+                    prev.running = self.running_sources.contains(name);
+                    prev.next_due_unix = prev.effective_next_due(now_unix);
+                    prev
+                }
+                None => {
+                    let mut fresh = SourceRuntimeStatus::new(name.clone(), src.clone(), now_unix);
+                    fresh.running = self.running_sources.contains(name);
+                    fresh
+                }
+            };
+            if !st.running {
+                st.next_due_unix = st.effective_next_due(now_unix);
+            }
+            next_sources.insert(name.clone(), st);
+        }
+        self.cfg = new_cfg;
+        self.sources = next_sources;
+        Ok(())
+    }
+}
+
+pub trait DaemonOps {
+    fn status(&self) -> Vec<SourceStatus>;
+    fn run_backup(&self, source: &str) -> anyhow::Result<BlockBackupOutcome>;
+    fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>>;
+    fn list_snapshots(&self, source: &str) -> anyhow::Result<Vec<SnapshotInfo>>;
+    fn reload_config(&self) -> anyhow::Result<()>;
+}
+
+pub fn dispatch_cli_request(req: CliReq, ops: &dyn DaemonOps) -> Vec<CliResp> {
+    match req {
+        CliReq::Status => {
+            let mut out: Vec<CliResp> = ops.status().into_iter().map(CliResp::SourceStatus).collect();
+            out.push(CliResp::ListEnd);
+            out
+        }
+        CliReq::RunBackup { source } => {
+            if let Err(msg) = check_name("source", &source) {
+                return vec![CliResp::err(msg)];
+            }
+            match ops.run_backup(&source) {
+                Ok(out) => vec![CliResp::BackupDone {
+                    source,
+                    snapshot: out.snapshot,
+                    blocks_sent: out.stats.blocks_sent,
+                    blocks_discarded: out.stats.blocks_discarded,
+                    bytes_sent: out.stats.bytes_sent,
+                }],
+                Err(e) => vec![CliResp::err(format!("{e:#}"))],
+            }
+        }
+        CliReq::ListSources => match ops.list_sources() {
+            Ok(list) => {
+                let mut out: Vec<CliResp> = list
+                    .into_iter()
+                    .map(|s| CliResp::Source { name: s.name, kind: s.kind, snapshots: s.snapshots, newest: s.newest })
+                    .collect();
+                out.push(CliResp::ListEnd);
+                out
+            }
+            Err(e) => vec![CliResp::err(format!("{e:#}"))],
+        },
+        CliReq::ListSnapshots { source } => {
+            if let Err(msg) = check_name("source", &source) {
+                return vec![CliResp::err(msg)];
+            }
+            match ops.list_snapshots(&source) {
+                Ok(list) => {
+                    let mut out: Vec<CliResp> = list.into_iter().map(CliResp::Snapshot).collect();
+                    out.push(CliResp::ListEnd);
+                    out
+                }
+                Err(e) => vec![CliResp::err(format!("{e:#}"))],
+            }
+        }
+        CliReq::ReloadConfig => match ops.reload_config() {
+            Ok(()) => vec![CliResp::Ok],
+            Err(e) => vec![CliResp::err(format!("{e:#}"))],
+        },
+    }
+}
+
+struct RingInner {
+    buf: VecDeque<u8>,
+    cap: usize,
+    closed: bool,
+}
+
+struct ByteRing {
+    state: Mutex<RingInner>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl ByteRing {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RingInner { buf: VecDeque::with_capacity(cap.min(64 * 1024)), cap, closed: false }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        })
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+/// Bounded in-process bidirectional byte pipe used by standalone `strata-cli` recovery when
+/// invoked outside `LocalSystem` (where `LocalService` AppContainer token creation is unavailable).
+pub struct MemoryPipeEnd {
+    rx: Arc<ByteRing>,
+    tx: Arc<ByteRing>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl MemoryPipeEnd {
+    pub fn pair(capacity: usize) -> (Self, Self) {
+        let a_to_b = ByteRing::new(capacity.max(4096));
+        let b_to_a = ByteRing::new(capacity.max(4096));
+        (
+            Self { rx: Arc::clone(&b_to_a), tx: Arc::clone(&a_to_b), cancel: None },
+            Self { rx: a_to_b, tx: b_to_a, cancel: None },
+        )
+    }
+
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire))
+    }
+}
+
+impl Read for MemoryPipeEnd {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.rx.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.buf.is_empty() && !st.closed {
+            if self.cancelled() {
+                return Err(io::Error::new(ErrorKind::Interrupted, "pipe read cancelled"));
+            }
+            let (guard, _) = self
+                .rx
+                .not_empty
+                .wait_timeout(st, std::time::Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        if st.buf.is_empty() {
+            return Ok(0);
+        }
+        let (a, b) = st.buf.as_slices();
+        let n1 = a.len().min(out.len());
+        out[..n1].copy_from_slice(&a[..n1]);
+        let mut total = n1;
+        if total < out.len() && !b.is_empty() {
+            let n2 = b.len().min(out.len() - total);
+            out[total..total + n2].copy_from_slice(&b[..n2]);
+            total += n2;
+        }
+        st.buf.drain(..total);
+        self.rx.not_full.notify_all();
+        Ok(total)
+    }
+}
+
+impl Write for MemoryPipeEnd {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.tx.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.buf.len() >= st.cap && !st.closed {
+            if self.cancelled() {
+                return Err(io::Error::new(ErrorKind::Interrupted, "pipe write cancelled"));
+            }
+            let (guard, _) = self
+                .tx
+                .not_full
+                .wait_timeout(st, std::time::Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        if st.closed {
+            return Err(io::Error::new(ErrorKind::BrokenPipe, "memory pipe closed"));
+        }
+        let avail = st.cap.saturating_sub(st.buf.len());
+        let n = avail.min(data.len());
+        st.buf.extend(&data[..n]);
+        self.tx.not_empty.notify_all();
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for MemoryPipeEnd {
+    fn drop(&mut self) {
+        self.tx.close();
+        self.rx.close();
+    }
+}
+
+#[cfg(windows)]
+pub use win_daemon::run_daemon;
+
+#[cfg(windows)]
+mod win_daemon {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use anyhow::{Context, bail};
+    use strata_proto::crypto::Ed25519Seed;
+    use strata_proto::msg::SnapshotInfo;
+    use strata_proto::names::unix_now;
+
+    use super::{BeginRunError, DaemonOps, ServiceState, dispatch_cli_request};
+    use crate::backup::{BlockBackupOutcome, ClientAuth, NetSession, ServerBusyError, SourceSummary};
+    use crate::config::SvcConfig;
+    use crate::ipc::{ADMIN_PIPE_NAME, CliResp, SourceStatus, recv_cli_req, send_cli_resp};
+    use crate::tracker::FullAllocatedTracker;
+    use crate::win::eventlog::EventLogger;
+    use crate::win::{ComGuard, appcontainer, dpapi, enable_privileges, pipe};
+
+    const MAX_CONCURRENT_CLI: usize = 16;
+    const SCHEDULER_POLL_MAX: Duration = Duration::from_millis(500);
+
+    struct ActiveCliGuard<'a>(&'a AtomicUsize);
+
+    impl Drop for ActiveCliGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    struct RunningGuard<'a> {
+        state: &'a Mutex<ServiceState>,
+        source: String,
+        armed: bool,
+    }
+
+    impl<'a> RunningGuard<'a> {
+        fn new(state: &'a Mutex<ServiceState>, source: String) -> Self {
+            Self { state, source, armed: true }
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for RunningGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.finish_cancelled(&self.source, unix_now());
+            }
+        }
+    }
+
+    struct DaemonRuntime<'a> {
+        config_path: PathBuf,
+        state: Mutex<ServiceState>,
+        seed: Mutex<Ed25519Seed>,
+        wake_lock: Mutex<()>,
+        wake_cv: Condvar,
+        cancel: Arc<AtomicBool>,
+        logger: &'a EventLogger,
+    }
+
+    impl DaemonRuntime<'_> {
+        fn run_backup_inner(&self, source: &str, scheduled: bool) -> anyhow::Result<Option<BlockBackupOutcome>> {
+            let cfg_snap = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match st.try_begin_run(source) {
+                    Ok(cfg) => cfg,
+                    Err(BeginRunError::NotFound) => bail!("no source {source:?} in service config"),
+                    Err(BeginRunError::AlreadyRunning) => {
+                        if scheduled {
+                            return Ok(None);
+                        }
+                        bail!("backup for source {source:?} is already running");
+                    }
+                }
+            };
+
+            let mut guard = RunningGuard::new(&self.state, source.to_string());
+            let seed_snap = self.seed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let _com = ComGuard::init()?;
+            let mut tracker = FullAllocatedTracker;
+
+            self.logger.info(&format!("starting backup for source '{source}'"));
+            let res = crate::backup::backup_volume_source(&cfg_snap, source, &mut tracker, &seed_snap, &self.cancel);
+            let now = unix_now();
+
+            match res {
+                Ok(out) => {
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).record_success(
+                        source,
+                        out.snapshot.clone(),
+                        now,
+                    );
+                    guard.disarm();
+                    self.logger.info(&format!(
+                        "backup completed for source '{source}': snapshot={} blocks_sent={} blocks_discarded={} bytes_sent={}",
+                        out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded, out.stats.bytes_sent
+                    ));
+                    Ok(Some(out))
+                }
+                Err(e) => {
+                    if self.cancel.load(Ordering::Acquire) {
+                        self.state.lock().unwrap_or_else(|e| e.into_inner()).finish_cancelled(source, now);
+                        guard.disarm();
+                        self.logger.warn(&format!("backup cancelled for source '{source}'"));
+                    } else if let Some(busy) = e.downcast_ref::<ServerBusyError>() {
+                        self.state.lock().unwrap_or_else(|e| e.into_inner()).record_busy(
+                            source,
+                            busy.retry_after_ms,
+                            now,
+                        );
+                        guard.disarm();
+                        self.logger.warn(&format!(
+                            "server busy for source '{source}' (retry_after_ms={}); rescheduled with jitter",
+                            busy.retry_after_ms
+                        ));
+                    } else {
+                        let msg = format!("{e:#}");
+                        self.state.lock().unwrap_or_else(|e| e.into_inner()).record_error(source, msg.clone(), now);
+                        guard.disarm();
+                        self.logger.error(&format!("backup failed for source '{source}': {msg}"));
+                    }
+                    Err(e)
+                }
+            }
+        }
+
+        fn with_net_session<T>(
+            &self,
+            f: impl FnOnce(&mut NetSession<&mut pipe::PipeEnd, &mut pipe::PipeEnd>) -> anyhow::Result<T>,
+        ) -> anyhow::Result<T> {
+            let (server, server_pubkey, name, compression) = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let cfg = st.config();
+                (cfg.server.clone(), cfg.server_pubkey()?, cfg.name.clone(), cfg.compression)
+            };
+            let seed = self.seed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let auth = ClientAuth::Seed(seed);
+            let mut child = appcontainer::spawn_net_child()?.with_cancel(Arc::clone(&self.cancel));
+            let (ctl, data) = child.pipes_mut();
+            let mut session = NetSession::connect(ctl, data, &server, server_pubkey, &name, compression, &auth)?;
+            session.set_cancel(Arc::clone(&self.cancel));
+            f(&mut session)
+        }
+    }
+
+    impl DaemonOps for DaemonRuntime<'_> {
+        fn status(&self) -> Vec<SourceStatus> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).statuses(unix_now())
+        }
+
+        fn run_backup(&self, source: &str) -> anyhow::Result<BlockBackupOutcome> {
+            self.run_backup_inner(source, false)?.context("backup skipped unexpectedly")
+        }
+
+        fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>> {
+            self.with_net_session(|s| s.list_sources())
+        }
+
+        fn list_snapshots(&self, source: &str) -> anyhow::Result<Vec<SnapshotInfo>> {
+            self.with_net_session(|s| s.list_snapshots(source))
+        }
+
+        fn reload_config(&self) -> anyhow::Result<()> {
+            let new_cfg = SvcConfig::load(&self.config_path)?;
+            let new_seed = dpapi::load_key_file(&new_cfg.key_file)?;
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.reload_config(new_cfg, unix_now())?;
+            }
+            *self.seed.lock().unwrap_or_else(|e| e.into_inner()) = new_seed;
+            self.wake_cv.notify_all();
+            self.logger.info(&format!("reloaded configuration from {}", self.config_path.display()));
+            Ok(())
+        }
+    }
+
+    fn serve_cli_client(mut client: pipe::PipeEnd, runtime: &DaemonRuntime<'_>) {
+        loop {
+            match recv_cli_req(&mut client) {
+                Ok(Some(req)) => {
+                    for resp in dispatch_cli_request(req, runtime) {
+                        if let Err(e) = send_cli_resp(&mut client, &resp) {
+                            log::debug!("admin pipe write ended: {e:#}");
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if !runtime.cancel.load(Ordering::Acquire) {
+                        log::debug!("admin pipe read ended: {e:#}");
+                    }
+                    break;
+                }
+            }
+        }
+        client.disconnect_server();
+    }
+
+    pub fn run_daemon(config_path: &Path, cancel: Arc<AtomicBool>, logger: &EventLogger) -> anyhow::Result<()> {
+        enable_privileges().context("enabling SeBackupPrivilege and SeManageVolumePrivilege")?;
+        let _com = ComGuard::init().context("initializing COM MTA for strata-svc")?;
+
+        let cfg = SvcConfig::load(config_path)?;
+        let seed = dpapi::load_key_file(&cfg.key_file)?;
+        let state = ServiceState::new(cfg, unix_now())?;
+        let initial_pipe = pipe::create_admin_pipe_server(ADMIN_PIPE_NAME)
+            .with_context(|| format!("creating admin pipe {ADMIN_PIPE_NAME}"))?;
+
+        let runtime = DaemonRuntime {
+            config_path: config_path.to_path_buf(),
+            state: Mutex::new(state),
+            seed: Mutex::new(seed),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            cancel: Arc::clone(&cancel),
+            logger,
+        };
+
+        logger.info(&format!("MesaStrata service started (config={})", config_path.display()));
+
+        let active_cli = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let rt = &runtime;
+            let active = &active_cli;
+            scope.spawn(move || {
+                let mut next_server = Some(initial_pipe);
+                while !rt.cancel.load(Ordering::Acquire) {
+                    let server = match next_server.take() {
+                        Some(h) => h,
+                        None => match pipe::create_admin_pipe_instance(ADMIN_PIPE_NAME) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                rt.logger.error(&format!("admin pipe instance creation failed: {e:#}"));
+                                std::thread::sleep(Duration::from_millis(500));
+                                continue;
+                            }
+                        },
+                    };
+                    match pipe::accept_admin_client(server, &rt.cancel) {
+                        Ok(None) => break,
+                        Ok(Some(client_pipe)) => {
+                            next_server = pipe::create_admin_pipe_instance(ADMIN_PIPE_NAME).ok();
+                            let prev = active.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_CONCURRENT_CLI {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                let mut rejected = client_pipe;
+                                let _ =
+                                    send_cli_resp(&mut rejected, &CliResp::err("too many concurrent CLI connections"));
+                                rejected.disconnect_server();
+                                continue;
+                            }
+                            let cancel_ref = Arc::clone(&rt.cancel);
+                            scope.spawn(move || {
+                                let _guard = ActiveCliGuard(active);
+                                serve_cli_client(client_pipe.with_cancel(cancel_ref), rt);
+                            });
+                        }
+                        Err(e) => {
+                            if rt.cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            rt.logger.warn(&format!("admin pipe accept error: {e:#}"));
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                }
+            });
+
+            while !runtime.cancel.load(Ordering::Acquire) {
+                let due = runtime.state.lock().unwrap_or_else(|e| e.into_inner()).due_sources(unix_now());
+                for source in due {
+                    if runtime.cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = runtime.run_backup_inner(&source, true);
+                }
+                if runtime.cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let sleep_dur = runtime
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .next_wakeup_secs(unix_now())
+                    .map(Duration::from_secs)
+                    .map_or(SCHEDULER_POLL_MAX, |d| d.min(SCHEDULER_POLL_MAX));
+                if !sleep_dur.is_zero() {
+                    let g = runtime.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = runtime.wake_cv.wait_timeout(g, sleep_dur);
+                }
+            }
+        });
+
+        logger.info("MesaStrata service stopped cleanly");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::bail;
+    use strata_blockio::resync::ResyncStats;
+    use strata_proto::crypto::Ed25519Seed;
+    use strata_proto::msg::SourceKind;
+
+    fn sample_config() -> SvcConfig {
+        let spk = Ed25519Seed::generate().public_key().encode();
+        serde_json::from_value(serde_json::json!({
+            "server": "backup.lan:7420",
+            "serverPubkey": spk,
+            "name": "win11",
+            "sources": {
+                "sys": { "volume": "C:\\", "interval": "15m" },
+                "data": { "volume": "D:\\", "interval": "1h" }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn service_state_scheduling_busy_retry_and_reload_preservation() {
+        let cfg = sample_config();
+        let mut st = ServiceState::new(cfg.clone(), 10_000).unwrap();
+
+        // Both sources are immediately due at startup.
+        assert_eq!(st.due_sources(10_000), vec!["data", "sys"]);
+
+        // Beginning a run locks out concurrent triggers on the same source.
+        assert!(st.try_begin_run("sys").is_ok());
+        assert_eq!(st.try_begin_run("sys").unwrap_err(), BeginRunError::AlreadyRunning);
+        assert_eq!(st.try_begin_run("missing").unwrap_err(), BeginRunError::NotFound);
+        assert_eq!(st.due_sources(10_000), vec!["data"]);
+
+        // Busy response schedules a jittered retry and exposes Error state until resolved.
+        assert!(st.try_begin_run("data").is_ok());
+        st.record_busy("data", 10_000, 10_005);
+        let data_st = st.source("data").unwrap();
+        assert!(!data_st.running);
+        assert!((10_015..=10_020).contains(&data_st.next_due_unix));
+        assert!(data_st.last_error.as_deref().is_some_and(|e| e.contains("server busy")));
+        assert!(st.due_sources(10_010).is_empty());
+        assert_eq!(st.due_sources(10_025), vec!["data"]);
+
+        // Reload while "sys" is running preserves active running state, adds "extra", drops "data".
+        let mut reloaded = cfg;
+        reloaded.sources.remove("data");
+        reloaded.sources.insert(
+            "extra".into(),
+            VolumeSource {
+                volume: r"E:\".into(),
+                interval: "30m".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
+        st.reload_config(reloaded, 10_030).unwrap();
+        assert!(st.source("sys").unwrap().running);
+        assert_eq!(st.try_begin_run("sys").unwrap_err(), BeginRunError::AlreadyRunning);
+        assert!(st.source("data").is_none());
+        assert!(st.source("extra").is_some());
+        assert_eq!(st.due_sources(10_030), vec!["extra"]);
+
+        // Recording success after reload updates snapshot and resumes normal cadence + sleep catch-up.
+        st.record_success("sys", "strata-20261220T010000Z-g1".into(), 10_050);
+        let sys_st = st.source("sys").unwrap();
+        assert!(!sys_st.running);
+        assert_eq!(sys_st.last_snapshot.as_deref(), Some("strata-20261220T010000Z-g1"));
+        assert!((10_950..=11_040).contains(&sys_st.next_due_unix));
+        // 10h hibernate wakes at 46_050 and schedules a single immediate catch-up.
+        assert_eq!(st.due_sources(46_050), vec!["extra", "sys"]);
+    }
+
+    #[test]
+    fn cli_request_dispatch_covers_all_variants() {
+        struct FakeOps {
+            state: Mutex<ServiceState>,
+            reloads: Mutex<u32>,
+        }
+        impl DaemonOps for FakeOps {
+            fn status(&self) -> Vec<SourceStatus> {
+                self.state.lock().unwrap().statuses(10_000)
+            }
+            fn run_backup(&self, source: &str) -> anyhow::Result<BlockBackupOutcome> {
+                if source != "sys" {
+                    bail!("unknown source {source}");
+                }
+                Ok(BlockBackupOutcome {
+                    snapshot: "strata-20261220T010000Z-g2".into(),
+                    server_gen: 1,
+                    in_progress: false,
+                    stats: ResyncStats {
+                        blocks_sent: 10,
+                        blocks_discarded: 2,
+                        bytes_sent: 655_360,
+                        ..Default::default()
+                    },
+                })
+            }
+            fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>> {
+                Ok(vec![SourceSummary { name: "sys".into(), kind: SourceKind::Block, snapshots: 2, newest: None }])
+            }
+            fn list_snapshots(&self, _source: &str) -> anyhow::Result<Vec<SnapshotInfo>> {
+                Ok(vec![SnapshotInfo {
+                    name: "strata-20261220T010000Z-g2".into(),
+                    guid: 7,
+                    generation: 2,
+                    unix_time: 10_000,
+                    used_bytes: 655_360,
+                }])
+            }
+            fn reload_config(&self) -> anyhow::Result<()> {
+                *self.reloads.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
+
+        let ops =
+            FakeOps { state: Mutex::new(ServiceState::new(sample_config(), 10_000).unwrap()), reloads: Mutex::new(0) };
+
+        let status = dispatch_cli_request(CliReq::Status, &ops);
+        assert_eq!(status.len(), 3);
+        assert!(matches!(status[0], CliResp::SourceStatus(_)));
+        assert_eq!(status[2], CliResp::ListEnd);
+
+        let done = dispatch_cli_request(CliReq::RunBackup { source: "sys".into() }, &ops);
+        assert_eq!(
+            done,
+            vec![CliResp::BackupDone {
+                source: "sys".into(),
+                snapshot: "strata-20261220T010000Z-g2".into(),
+                blocks_sent: 10,
+                blocks_discarded: 2,
+                bytes_sent: 655_360,
+            }]
+        );
+
+        let bad_name = dispatch_cli_request(CliReq::RunBackup { source: "_bad".into() }, &ops);
+        assert!(matches!(bad_name.as_slice(), [CliResp::Err { .. }]));
+
+        let srcs = dispatch_cli_request(CliReq::ListSources, &ops);
+        assert_eq!(srcs.len(), 2);
+        assert!(matches!(srcs[0], CliResp::Source { ref name, snapshots: 2, .. } if name == "sys"));
+        assert_eq!(srcs[1], CliResp::ListEnd);
+
+        let snaps = dispatch_cli_request(CliReq::ListSnapshots { source: "sys".into() }, &ops);
+        assert_eq!(snaps.len(), 2);
+        assert!(matches!(snaps[0], CliResp::Snapshot(ref s) if s.generation == 2));
+        assert_eq!(snaps[1], CliResp::ListEnd);
+
+        assert_eq!(dispatch_cli_request(CliReq::ReloadConfig, &ops), vec![CliResp::Ok]);
+        assert_eq!(*ops.reloads.lock().unwrap(), 1);
+    }
+}

@@ -2,7 +2,9 @@
 //! and Windows VSS + QD=32 IOCP + AppContainer volume backup orchestrator (`backup_volume_source`).
 
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::{GROUP_BLOCKS, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, valid_block_size};
@@ -11,12 +13,34 @@ use strata_blockio::resync::{DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, Res
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role, TlsEkm, client_auth_message};
 use strata_proto::msg::{BlockGeometry, SnapshotInfo, SourceKind};
 use strata_proto::session::Compression;
+use thiserror::Error;
 
 use crate::ipc::{BlockRestoreMode, WReq, WResp, recv_wresp, send_wreq};
 
 const MAX_BACKUP_BUSY_RETRIES: u32 = 40;
 const MAX_RESTORE_BUSY_RETRIES: u32 = 20;
 const MAX_HASH_RANGE_REQ: u32 = 4096;
+const BUSY_SLEEP_SLICE: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[error("server stayed busy (retry_after_ms={retry_after_ms})")]
+pub struct ServerBusyError {
+    pub retry_after_ms: u32,
+}
+
+fn sleep_cancellable(wait: Duration, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!("operation cancelled while waiting to retry");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep((deadline - now).min(BUSY_SLEEP_SLICE));
+    }
+}
 
 pub enum ClientAuth {
     Seed(Ed25519Seed),
@@ -59,6 +83,7 @@ pub struct NetSession<C: Read + Write, D: Read + Write> {
     role: Role,
     in_block_write: bool,
     busy_retry_scale: f64,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
@@ -95,11 +120,15 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
             other => bail!("unexpected reply to Init: {other:?}"),
         };
 
-        Ok(Self { ctl, data, role, in_block_write: false, busy_retry_scale: 1.0 })
+        Ok(Self { ctl, data, role, in_block_write: false, busy_retry_scale: 1.0, cancel: None })
     }
 
     pub fn set_busy_retry_scale(&mut self, scale: f64) {
         self.busy_retry_scale = scale;
+    }
+
+    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = Some(cancel);
     }
 
     pub fn role(&self) -> Role {
@@ -165,9 +194,9 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                         retry_after_ms as f64 / 1000.0 * (1.0 + jitter) * self.busy_retry_scale,
                     );
                     log::info!("server busy; retrying backup in {:.0?} (attempt {})", wait, attempt + 1);
-                    std::thread::sleep(wait);
+                    sleep_cancellable(wait, self.cancel.as_deref())?;
                 }
-                WResp::Busy { .. } => bail!("server stayed busy during BeginBlockBackup"),
+                WResp::Busy { retry_after_ms } => return Err(ServerBusyError { retry_after_ms }.into()),
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to BeginBlockBackup: {other:?}"),
             }
@@ -312,9 +341,9 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                     let wait =
                         Duration::from_secs_f64(base_ms as f64 / 1000.0 * (1.0 + jitter) * self.busy_retry_scale);
                     log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, attempt + 1);
-                    std::thread::sleep(wait);
+                    sleep_cancellable(wait, self.cancel.as_deref())?;
                 }
-                WResp::Busy { .. } => bail!("server stayed busy during restore"),
+                WResp::Busy { retry_after_ms } => return Err(ServerBusyError { retry_after_ms }.into()),
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to BeginBlockRestore: {other:?}"),
             }
@@ -502,6 +531,16 @@ impl<S: ResyncSource> ResyncSource for CancellableSource<'_, S> {
 }
 
 #[cfg(windows)]
+pub struct DynResyncSource<'a>(&'a mut dyn ResyncSource);
+
+#[cfg(windows)]
+impl ResyncSource for DynResyncSource<'_> {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+}
+
+#[cfg(windows)]
 pub fn backup_volume_source(
     cfg: &crate::config::SvcConfig,
     source_name: &str,
@@ -509,17 +548,37 @@ pub fn backup_volume_source(
     seed: &Ed25519Seed,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<BlockBackupOutcome> {
-    use std::sync::Arc;
-
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
 
+    let server_pubkey = cfg.server_pubkey()?;
+    backup_volume_source_with(cfg, source_name, tracker, cancel, |geom, interval_secs, src| {
+        let mut child = crate::win::appcontainer::spawn_net_child()?.with_cancel(Arc::clone(cancel));
+        let auth = ClientAuth::Seed(seed.clone());
+        let (ctl, data) = child.pipes_mut();
+        let mut session =
+            NetSession::connect(ctl, data, &cfg.server, server_pubkey, &cfg.name, cfg.compression, &auth)?;
+        session.set_cancel(Arc::clone(cancel));
+        run_block_backup(&mut session, source_name, geom, interval_secs, src, DEFAULT_CHECKPOINT_BYTES)
+    })
+}
+
+#[cfg(windows)]
+pub fn backup_volume_source_with<F>(
+    cfg: &crate::config::SvcConfig,
+    source_name: &str,
+    tracker: &mut dyn crate::tracker::ChangeTracker,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    run_transfer: F,
+) -> anyhow::Result<BlockBackupOutcome>
+where
+    F: FnOnce(BlockGeometry, Option<u64>, &mut DynResyncSource<'_>) -> anyhow::Result<BlockBackupOutcome>,
+{
     use crate::config::volume_drive_letter;
-    use crate::win::{appcontainer, enable_privileges, exclusions_win, iocp_reader, refusals, vss};
+    use crate::win::{enable_privileges, exclusions_win, iocp_reader, refusals, vss};
 
     let src = cfg.source(source_name)?;
     let block_size = src.resolved_block_size();
     let interval_secs = Some(src.effective_interval_secs()?);
-    let server_pubkey = cfg.server_pubkey()?;
     let norm_vol = src.normalized_volume()?;
     let drive_letter = volume_drive_letter(&norm_vol);
 
@@ -548,26 +607,14 @@ pub fn backup_volume_source(
     let mut reader =
         iocp_reader::IocpVolumeReader::open(snapshot.device_object(), block_size, change_map.dirty_blocks, exclusions)?;
 
-    let mut child = appcontainer::spawn_net_child()?.with_cancel(Arc::clone(cancel));
-    let auth = ClientAuth::Seed(seed.clone());
     let outcome = {
-        let (ctl, data) = child.pipes_mut();
-        let mut session =
-            NetSession::connect(ctl, data, &cfg.server, server_pubkey, &cfg.name, cfg.compression, &auth)?;
         let mut src_reader = CancellableSource { inner: &mut reader, cancel: cancel.as_ref() };
-        run_block_backup(
-            &mut session,
-            source_name,
-            BlockGeometry { size_bytes: geom.logical_size, block_size },
-            interval_secs,
-            &mut src_reader,
-            DEFAULT_CHECKPOINT_BYTES,
-        )?
+        let mut dyn_src = DynResyncSource(&mut src_reader);
+        run_transfer(BlockGeometry { size_bytes: geom.logical_size, block_size }, interval_secs, &mut dyn_src)?
     };
 
     // Close the shadow-copy volume handle before `VssSnapshot::complete` deletes the shadow copy.
     drop(reader);
-    drop(child);
 
     snapshot.complete_cancellable(true, cancel)?;
     // Acknowledge commit to the change tracker strictly after server `Committed` succeeded.
