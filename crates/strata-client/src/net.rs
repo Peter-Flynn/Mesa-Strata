@@ -21,6 +21,7 @@ use strata_proto::session::{Compression, RestoreChunk, RestoreStreamOutcome, Ses
 use crate::ipc::{BlockRestoreMode, CReq, CResp};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Settings {
     pub server: String,
@@ -104,6 +105,19 @@ fn handle_hash_range(
 fn recover_write_err(s: &mut Session, err: strata_proto::Error) -> CResp {
     let (code, msg) = s.recover_write_err(err);
     CResp::error(code, msg)
+}
+
+// Waits for clean server EOF after Msg::Abort so callers (notably block_backup's stat.json
+// restore) only treat the abort as complete once strata-netd has finished ZReq::Abort.
+fn abort_session(s: &mut Session) -> CResp {
+    if let Err(e) = s.writer.send_now(&Msg::Abort) {
+        return CResp::error(ErrorCode::Internal, format!("sending Abort: {e}"));
+    }
+    match s.reader.recv_timeout(ABORT_WAIT_TIMEOUT) {
+        Err(strata_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => CResp::Ok,
+        Ok(other) => CResp::error(ErrorCode::Internal, format!("unexpected reply to Abort: {other:?}")),
+        Err(e) => CResp::error(ErrorCode::Internal, format!("waiting for Abort completion: {e}")),
+    }
 }
 
 fn process_write_op(
@@ -270,8 +284,8 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
             }
             CReq::Abort => {
                 drop(pipe.take());
-                let _ = s.writer.send_now(&Msg::Abort);
-                reply(local, CResp::Ok)?;
+                let resp = abort_session(s);
+                reply(local, resp)?;
                 return Ok(false);
             }
             other => bail!("unexpected request during block backup: {other:?}"),
@@ -494,9 +508,9 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         other => reply(&local, msg_to_resp(other))?,
                     },
                     CReq::Abort => {
-                        let _ = s.writer.send_now(&Msg::Abort);
+                        let resp = abort_session(s);
                         sess = None;
-                        reply(&local, CResp::Ok)?;
+                        reply(&local, resp)?;
                     }
                     CReq::Restore { source, snapshot, from } => {
                         let fd = fds.pop().context("Restore needs a descriptor")?;

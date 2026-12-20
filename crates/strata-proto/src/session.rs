@@ -175,12 +175,43 @@ impl Compression {
     }
 }
 
+const NO_IDLE_TIMEOUT: u64 = u64::MAX;
+
+fn encode_idle_timeout(timeout: Option<Duration>) -> u64 {
+    match timeout {
+        Some(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX - 1).clamp(1, u64::MAX - 1),
+        None => NO_IDLE_TIMEOUT,
+    }
+}
+
 struct TlsCore {
     conn: Mutex<rustls::Connection>,
     write_sock: Mutex<BufWriter<SharedTcp>>,
+    base: Instant,
+    last_io_ms: AtomicU64,
+    idle_timeout_ms: AtomicU64,
 }
 
 impl TlsCore {
+    fn record_io(&self) {
+        let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_io_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    fn set_idle_timeout(&self, timeout: Option<Duration>) {
+        self.idle_timeout_ms.store(encode_idle_timeout(timeout), Ordering::Relaxed);
+    }
+
+    fn is_io_recent(&self) -> bool {
+        let limit_ms = self.idle_timeout_ms.load(Ordering::Relaxed);
+        if limit_ms == NO_IDLE_TIMEOUT {
+            return false;
+        }
+        let now_ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_ms = self.last_io_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(last_ms) < limit_ms
+    }
+
     fn flush_tls_out(&self, ct_buf: &mut Vec<u8>, flush_sock: bool) -> io::Result<()> {
         let mut sock = self.write_sock.lock().unwrap();
         {
@@ -193,6 +224,7 @@ impl TlsCore {
         if !ct_buf.is_empty() {
             sock.write_all(ct_buf)?;
             ct_buf.clear();
+            self.record_io();
         }
         if flush_sock {
             sock.flush()?;
@@ -220,9 +252,11 @@ impl TlsCore {
             if !ct_buf.is_empty() {
                 sock.write_all(ct_buf)?;
                 ct_buf.clear();
+                self.record_io();
             }
             if data.is_empty() && flush_sock {
                 sock.flush()?;
+                self.record_io();
             }
         }
         Ok(())
@@ -281,7 +315,10 @@ impl Read for TlsReadHalf {
                         self.eof = true;
                         return Ok(0);
                     }
-                    Ok(n) => return Ok(n),
+                    Ok(n) => {
+                        self.core.record_io();
+                        return Ok(n);
+                    }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     Err(e) => return Err(e),
                 }
@@ -292,11 +329,29 @@ impl Read for TlsReadHalf {
                 return Ok(0);
             }
 
-            let raw_buf = self.read_sock.fill_buf()?;
+            let raw_buf = match self.read_sock.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if self.closed.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    // Keep the reader alive across long unidirectional writes (e.g. >15 min
+                    // backups/restores) as long as either direction made progress within the
+                    // socket's idle timeout.
+                    if self.core.is_io_recent() {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             if raw_buf.is_empty() {
                 self.eof = true;
                 return Ok(0);
             }
+            self.core.record_io();
             let (consumed, got, wants_write, peer_closed) = {
                 let mut conn = self.core.conn.lock().unwrap();
                 let mut slice = raw_buf;
@@ -437,10 +492,14 @@ impl TlsPreAuth {
     ) -> io::Result<Session> {
         let stream = self.io.into_inner();
         configure_session_socket(&stream, read_timeout)?;
+        let idle_timeout = stream.read_timeout().ok().flatten().or(read_timeout);
         let shared_tcp = SharedTcp(Arc::clone(&stream));
         let core = Arc::new(TlsCore {
             conn: Mutex::new(self.conn),
             write_sock: Mutex::new(BufWriter::with_capacity(IO_BUF_SIZE, shared_tcp.clone())),
+            base: Instant::now(),
+            last_io_ms: AtomicU64::new(0),
+            idle_timeout_ms: AtomicU64::new(encode_idle_timeout(idle_timeout)),
         });
         let read = TlsReadHalf {
             core: Arc::clone(&core),
@@ -1172,7 +1231,10 @@ pub struct Session {
 
 impl Session {
     pub fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
-        self.stream.set_read_timeout(t)
+        self.stream.set_read_timeout(t)?;
+        self.core.set_idle_timeout(self.stream.read_timeout().ok().flatten().or(t));
+        self.core.record_io();
+        Ok(())
     }
 
     pub fn close(mut self) -> Result<()> {
@@ -1281,6 +1343,15 @@ mod tests {
     use std::net::TcpListener;
 
     fn tls_pair(c_mode: Compression, s_mode: Compression) -> (Session, Session) {
+        tls_pair_with_timeouts(c_mode, s_mode, None, None)
+    }
+
+    fn tls_pair_with_timeouts(
+        c_mode: Compression,
+        s_mode: Compression,
+        c_timeout: Option<Duration>,
+        s_timeout: Option<Duration>,
+    ) -> (Session, Session) {
         let srv_seed = Ed25519Seed::generate();
         let srv_pk = srv_seed.public_key();
         let scfg = server_tls_config(srv_pk, move |m| Ok(srv_seed.sign(m)));
@@ -1296,7 +1367,7 @@ mod tests {
             while conn.is_handshaking() {
                 conn.complete_io(&mut io).unwrap();
             }
-            TlsPreAuth::new(io, conn).into_session(s_mode, 2, None).unwrap()
+            TlsPreAuth::new(io, conn).into_session(s_mode, 2, s_timeout).unwrap()
         });
         let ctcp = TcpStream::connect(addr).unwrap();
         let mut cio = DeadlineTcp::new(ctcp, deadline);
@@ -1311,7 +1382,7 @@ mod tests {
             cconn.negotiated_cipher_suite().map(|c| c.suite()),
             Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
         );
-        let cs = TlsPreAuth::new(cio, cconn).into_session(c_mode, 2, None).unwrap();
+        let cs = TlsPreAuth::new(cio, cconn).into_session(c_mode, 2, c_timeout).unwrap();
         (cs, st.join().unwrap())
     }
 
@@ -1506,5 +1577,40 @@ mod tests {
         let (code, _) = b.recover_write_err(Error::Io(io::Error::new(ErrorKind::TimedOut, "stall")));
         assert_eq!(code, ErrorCode::Internal);
         assert!(t1.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn unidirectional_writes_keep_reader_alive_until_idle() {
+        let idle = Duration::from_millis(150);
+        let (mut a, mut b) = tls_pair_with_timeouts(Compression::Off, Compression::Off, Some(idle), None);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let chunks = 14usize;
+        let peer = std::thread::spawn(move || {
+            for _ in 0..chunks {
+                assert!(matches!(b.reader.recv().unwrap(), Msg::ZfsChunk(d) if d.len() == 1024));
+            }
+            b.writer.send_now(&Msg::CheckpointAck { seq: 42 }).unwrap();
+            let _ = stop_rx.recv();
+            drop(b);
+        });
+
+        let payload = vec![0xAB; 1024];
+        for _ in 0..chunks {
+            a.writer.send_now(&Msg::ZfsChunk(payload.clone())).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(a.reader.recv().unwrap(), Msg::CheckpointAck { seq: 42 });
+
+        let t_idle = Instant::now();
+        let err = a.reader.recv().unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+            "expected idle timeout once both sides stop, got {err:?}"
+        );
+        assert!(t_idle.elapsed() >= Duration::from_millis(100), "expired too early: {:?}", t_idle.elapsed());
+        assert!(t_idle.elapsed() < Duration::from_secs(2), "expired too slowly: {:?}", t_idle.elapsed());
+
+        let _ = stop_tx.send(());
+        peer.join().unwrap();
     }
 }

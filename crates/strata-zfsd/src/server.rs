@@ -1161,6 +1161,15 @@ impl Conn {
         }
     }
 
+    fn has_active_pipe_transfer(&self) -> bool {
+        self.restore.is_some()
+            || matches!(
+                self.backup,
+                Some(Backup::Dataset(DatasetBackup { recv: Some(_), .. }))
+                    | Some(Backup::Block(BlockBackup { state: BlockWriteState::Running(_), .. }))
+            )
+    }
+
     fn run(&mut self) -> anyhow::Result<()> {
         self.sock.set_send_timeout(Some(IPC_SEND_TIMEOUT))?;
         let pre_auth_deadline = Instant::now() + PRE_AUTH_TIMEOUT;
@@ -1173,13 +1182,17 @@ impl Conn {
                     anyhow::bail!("pre-auth deadline exceeded");
                 }
                 self.sock.set_recv_timeout(Some(rem))?;
+            } else if self.has_active_pipe_transfer() {
+                // Unidirectional pipe transfers send no zfsd.sock RPCs while streaming; netd
+                // enforces TCP idle timeouts and zfsd.sock still observes immediate EOF if netd exits.
+                self.sock.set_recv_timeout(None)?;
             } else {
                 let now = Instant::now();
                 let idle_rem = POST_AUTH_IDLE_TIMEOUT.saturating_sub(now.saturating_duration_since(last_activity));
                 if idle_rem < Duration::from_micros(1) {
                     anyhow::bail!("post-auth idle timeout exceeded");
                 }
-                let timeout = if self.restore.is_none() && !self.ro_clones.is_empty() {
+                let timeout = if !self.ro_clones.is_empty() {
                     let earliest_clone_ttl_rem = self
                         .ro_clones
                         .values()
@@ -1204,7 +1217,7 @@ impl Conn {
                     if self.restore.is_none() {
                         self.expire_ro_clones(now);
                     }
-                    if last_activity.elapsed() < POST_AUTH_IDLE_TIMEOUT {
+                    if self.has_active_pipe_transfer() || last_activity.elapsed() < POST_AUTH_IDLE_TIMEOUT {
                         continue;
                     }
                     return Err(e.into());

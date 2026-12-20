@@ -59,18 +59,8 @@ pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>, sd_fds: Vec<(Option<String>, Owne
             _ => {}
         }
     }
-    let listener = match data_listener {
-        Some(l) => l,
-        None => {
-            let path = cfg.socket.as_ref().context("no socket passed by systemd and no \"socket\" in the config")?;
-            LocalListener::bind(path)?
-        }
-    };
-    if admin_listener.is_none() && (cfg.admin_socket.is_some() || cfg.socket.is_some()) {
-        let admin_path = cfg.resolved_admin_socket();
-        let l = LocalListener::bind(&admin_path)?;
-        let _ = std::fs::set_permissions(&admin_path, std::fs::Permissions::from_mode(0o600));
-        admin_listener = Some(l);
+    if data_listener.is_none() && cfg.socket.is_none() {
+        anyhow::bail!("no socket passed by systemd and no \"socket\" in the config");
     }
     let server_seed = cfg.read_server_key()?;
     let client_keys = cfg.client_keys()?;
@@ -80,5 +70,22 @@ pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>, sd_fds: Vec<(Option<String>, Owne
         cfg.pool,
         server_seed.public_key()
     );
-    server::serve_with_admin(server::Server::new(cfg, zfs, server_seed, client_keys), listener, admin_listener)
+    // Construct Server (running startup sweep_clones) before binding listeners so callers
+    // observing socket readiness never race against the clone sweep.
+    let srv = server::Server::new(cfg, zfs, server_seed, client_keys);
+    let listener = match data_listener {
+        Some(l) => l,
+        None => {
+            let path =
+                srv.cfg.socket.as_ref().context("no socket passed by systemd and no \"socket\" in the config")?;
+            LocalListener::bind(path)?
+        }
+    };
+    if admin_listener.is_none() && (srv.cfg.admin_socket.is_some() || srv.cfg.socket.is_some()) {
+        let admin_path = srv.cfg.resolved_admin_socket();
+        let l = LocalListener::bind(&admin_path)?;
+        let _ = std::fs::set_permissions(&admin_path, std::fs::Permissions::from_mode(0o600));
+        admin_listener = Some(l);
+    }
+    server::serve_with_admin(srv, listener, admin_listener)
 }

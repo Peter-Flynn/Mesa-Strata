@@ -29,13 +29,10 @@ fn role_main(role: &str) -> anyhow::Result<()> {
             let zfs = Arc::new(Fake::open(env("STRATA_E2E_ZFS")?)?);
             let server_seed = cfg.read_server_key()?;
             let client_keys = cfg.client_keys()?;
-            let listener = LocalListener::bind(cfg.socket.as_ref().unwrap())?;
-            let admin_listener = LocalListener::bind(&cfg.resolved_admin_socket())?;
-            strata_zfsd::server::serve_with_admin(
-                strata_zfsd::server::Server::new(cfg, zfs, server_seed, client_keys),
-                listener,
-                Some(admin_listener),
-            )
+            let srv = strata_zfsd::server::Server::new(cfg, zfs, server_seed, client_keys);
+            let listener = LocalListener::bind(srv.cfg.socket.as_ref().unwrap())?;
+            let admin_listener = LocalListener::bind(&srv.cfg.resolved_admin_socket())?;
+            strata_zfsd::server::serve_with_admin(srv, listener, Some(admin_listener))
         }
         "client" => client_role(),
         _ => bail!("unknown role {role}"),
@@ -1147,23 +1144,21 @@ fn begin_block_backup(
     })?)
 }
 
-fn block_backup_image(
+fn block_backup_after_ready(
     sess: &mut strata_proto::session::Session,
-    source: &str,
+    server_gen: u64,
+    has_head: bool,
+    in_progress: bool,
     image: &[u8],
     bs: u32,
     checkpoint_bytes: u64,
-) -> anyhow::Result<(String, bool, strata_blockio::resync::ResyncStats)> {
+) -> anyhow::Result<(String, strata_blockio::resync::ResyncStats)> {
     use strata_proto::msg::{CommitMeta, Msg};
-    let (server_gen, head, in_progress) = match begin_block_backup(sess, source, image.len() as u64, bs)? {
-        Msg::Ready { server_gen, head, in_progress, .. } => (server_gen, head, in_progress),
-        other => bail!("expected Ready for block backup, got {other:?}"),
-    };
     let mut cfg = strata_blockio::resync::ResyncConfig::new(image.len() as u64);
     cfg.block_size = bs;
     cfg.window_bytes = (bs as usize) * 32;
     cfg.checkpoint_bytes = checkpoint_bytes;
-    cfg.server_has_data = head.is_some() || in_progress;
+    cfg.server_has_data = has_head || in_progress;
     let mut src = MemImage(image.to_vec());
     let mut sink = WireSink { session: sess };
     let stats = strata_blockio::resync::resync(&mut src, &mut sink, &cfg)?;
@@ -1172,6 +1167,23 @@ fn block_backup_image(
         Msg::Committed { snapshot } => snapshot,
         other => bail!("expected Committed, got {other:?}"),
     };
+    Ok((snap, stats))
+}
+
+fn block_backup_image(
+    sess: &mut strata_proto::session::Session,
+    source: &str,
+    image: &[u8],
+    bs: u32,
+    checkpoint_bytes: u64,
+) -> anyhow::Result<(String, bool, strata_blockio::resync::ResyncStats)> {
+    use strata_proto::msg::Msg;
+    let (server_gen, head, in_progress) = match begin_block_backup(sess, source, image.len() as u64, bs)? {
+        Msg::Ready { server_gen, head, in_progress, .. } => (server_gen, head, in_progress),
+        other => bail!("expected Ready for block backup, got {other:?}"),
+    };
+    let (snap, stats) =
+        block_backup_after_ready(sess, server_gen, head.is_some(), in_progress, image, bs, checkpoint_bytes)?;
     Ok((snap, in_progress, stats))
 }
 
@@ -1495,9 +1507,19 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
         "power cut should leave strata:in_progress set"
     );
 
-    // Overwrite hashes.l1 with S1's stale L1 while block 1 in data/hashes holds B; if reopen
-    // failed to rebuild L1 from L0, resync would match group 0 against reverted A and leave B.
+    // 1) Overwrite working hashes.l1 with S1's stale L1 and snapshot @ckpt-2 so stale L1
+    //    survives zfs.rollback (independently falsifying rebuild_l1_from_l0() and exercising
+    //    destroy_ckpt_snapshots(..., keep_newest=true) pruning @ckpt-1).
+    // 2) Corrupt untouched block 32 (group 2) in working data after @ckpt-2 so group 2 is
+    //    skipped on resume and only zfs.rollback restores its checkpointed bytes.
     std::fs::write(ds_dir.join("hashes.l1"), &stale_l1)?;
+    w.server.snapshot(&["tank/strata/nas/blk/disk0@ckpt-2".into()], &[])?;
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(ds_dir.join("data"))?;
+        f.seek(SeekFrom::Start(32 * bs as u64))?;
+        f.write_all(&vec![0x5A; bs as usize])?;
+    }
     w.server.clone_snapshot(&format!("tank/strata/nas/blk/disk0@{s1}"), "tank/strata/_clones/stray1", &[])?;
     ensure!(w.server.exists("tank/strata/_clones/stray1")?);
 
@@ -1507,12 +1529,26 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
     let mut img2 = img1.clone();
     img2[20 * 4096..21 * 4096].fill(0xDD);
     let (mut s2, _) = connect_block_session(&w, "nas", &rw_seed)?;
-    let (s2_snap, was_in_progress, stats) = block_backup_image(&mut s2, "disk0", &img2, bs, 256 * 1024)?;
+    let (server_gen, head, was_in_progress) = match begin_block_backup(&mut s2, "disk0", img2.len() as u64, bs)? {
+        Msg::Ready { server_gen, head, in_progress, .. } => (server_gen, head, in_progress),
+        other => bail!("expected Ready for resumed block backup, got {other:?}"),
+    };
     ensure!(was_in_progress, "resumed backup should report in_progress=true");
+    let resume_snaps: Vec<String> =
+        w.server.snapshots("tank/strata/nas/blk/disk0", &[])?.into_iter().map(|s| s.name).collect();
+    ensure!(
+        resume_snaps == vec![s1.clone(), "ckpt-2".to_string()],
+        "resume should prune @ckpt-1 while keeping @ckpt-2, got {resume_snaps:?}"
+    );
+    let (s2_snap, stats) =
+        block_backup_after_ready(&mut s2, server_gen, head.is_some(), was_in_progress, &img2, bs, 256 * 1024)?;
     ensure!(stats.blocks_sent == 2, "expected block 1 (repaired via rebuilt L1) + block 20, got {stats:?}");
+    let post_snaps: Vec<String> =
+        w.server.snapshots("tank/strata/nas/blk/disk0", &[])?.into_iter().map(|s| s.name).collect();
+    ensure!(post_snaps == vec![s1, s2_snap.clone()], "commit should remove @ckpt-2, got {post_snaps:?}");
 
     let (restored, _, _, _) = block_restore_into(&mut s2, "disk0", &s2_snap, RestoreMode::Full, Vec::new())?;
-    ensure!(restored == img2, "resumed backup image corrupted (L1 rebuild missed reverted block 1)");
+    ensure!(restored == img2, "resumed backup image corrupted (rollback or L1 rebuild failed)");
     drop(s2);
 
     let (mut s3, _) = connect_block_session(&w, "nas", &rw_seed)?;

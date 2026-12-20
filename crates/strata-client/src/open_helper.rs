@@ -1115,6 +1115,25 @@ fn capture_file_lvm(
     finish_file_snapshot(&root, rel, pre_meta, unreliable_mtime, guard)
 }
 
+fn accept_resilient(listener: &LocalListener) -> io::Result<LocalSock> {
+    loop {
+        match listener.accept() {
+            Ok(sock) => return Ok(sock),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let errno = e.raw_os_error().map(Errno::from_raw_os_error);
+                if matches!(errno, Some(Errno::BADF | Errno::INVAL | Errno::NOTSOCK | Errno::OPNOTSUPP)) {
+                    return Err(e);
+                }
+                log::warn!("strata-open accept failed: {e}");
+                if matches!(errno, Some(Errno::MFILE | Errno::NFILE)) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
 pub struct OpenServer {
     config_path: PathBuf,
     client_uid: u32,
@@ -1131,19 +1150,21 @@ impl OpenServer {
             sweep_stale_mounts();
         }
         loop {
-            let sock = listener.accept()?;
+            let sock = accept_resilient(&listener)?;
             let Some(permit) = self.sem.try_acquire() else {
                 log::warn!("strata-open connection cap ({}) reached; dropping connection", self.sem.max());
                 drop(sock);
                 continue;
             };
             let srv = self.clone();
-            std::thread::spawn(move || {
+            if let Err(e) = std::thread::Builder::new().spawn(move || {
                 let _permit = permit;
                 if let Err(e) = srv.serve_conn(&sock) {
                     log::warn!("strata-open connection error: {e:#}");
                 }
-            });
+            }) {
+                log::error!("spawning strata-open handler thread failed: {e}");
+            }
         }
     }
 
