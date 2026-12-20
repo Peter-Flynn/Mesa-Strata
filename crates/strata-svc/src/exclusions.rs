@@ -211,11 +211,7 @@ fn sanitize_relative_pattern(raw: &str) -> Option<String> {
 }
 
 fn strip_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    s.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix)).then(|| &s[prefix.len()..])
 }
 
 fn resolve_target_relative(path: &str, target_drive: Option<char>) -> Option<String> {
@@ -271,17 +267,13 @@ where
     }
 
     // Strip trailing ` /s` before normalizing `/` to `\` so the flag is not turned into `\s`.
-    let (body, recursive) = if trimmed.len() >= 3 {
-        let tail = &trimmed[trimmed.len() - 2..];
-        let before = &trimmed[..trimmed.len() - 2];
-        if tail.eq_ignore_ascii_case("/s") && before.ends_with(char::is_whitespace) {
-            (before.trim_end(), true)
-        } else {
-            (trimmed, false)
-        }
-    } else {
-        (trimmed, false)
-    };
+    let (body, recursive) =
+        match trimmed.len().checked_sub(2).and_then(|c| Some((trimmed.get(..c)?, trimmed.get(c..)?))) {
+            Some((before, tail)) if tail.eq_ignore_ascii_case("/s") && before.ends_with(char::is_whitespace) => {
+                (before.trim_end(), true)
+            }
+            _ => (trimmed, false),
+        };
 
     let Some(expanded) = expand_env_vars(body, &expand_env) else {
         return Vec::new();
@@ -401,6 +393,24 @@ mod tests {
         assert!(parse_files_not_to_snapshot_entry(r"%MISSING%\foo\*", Some('C'), &profiles, env).is_empty());
         assert!(parse_files_not_to_snapshot_entry(r"\\server\share\foo\*", Some('C'), &profiles, env).is_empty());
         assert!(parse_files_not_to_snapshot_entry(r"C:\Temp\..\Windows\*", Some('C'), &profiles, env).is_empty());
+
+        // Non-ASCII paths straddling prefix or trailing `/s` byte offsets must not panic.
+        assert_eq!(
+            parse_files_not_to_snapshot_entry(r"C:\Users\Joé", Some('C'), &profiles, env),
+            vec![SnapshotExclusionRule { relative_pattern: r"Users\Joé".into(), recursive: false }]
+        );
+        assert_eq!(
+            parse_files_not_to_snapshot_entry(r"C:\Users\太郎", Some('C'), &profiles, env),
+            vec![SnapshotExclusionRule { relative_pattern: r"Users\太郎".into(), recursive: false }]
+        );
+        assert_eq!(
+            parse_files_not_to_snapshot_entry(r"C:\Users\太郎\*.tmp /s", Some('C'), &profiles, env),
+            vec![SnapshotExclusionRule { relative_pattern: r"Users\太郎\*.tmp".into(), recursive: true }]
+        );
+        assert_eq!(
+            parse_files_not_to_snapshot_entry(r"C:\Temp\🚀", Some('C'), &profiles, env),
+            vec![SnapshotExclusionRule { relative_pattern: r"Temp\🚀".into(), recursive: false }]
+        );
 
         assert!(BUILTIN_VOLUME_EXCLUSIONS.contains(&r"Memory.dmp"));
         assert!(BUILTIN_VOLUME_EXCLUSIONS.contains(&r"Windows\Memory.dmp"));

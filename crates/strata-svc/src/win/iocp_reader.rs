@@ -269,11 +269,16 @@ fn query_volume_bitmap(
             }
         }
 
-        if !more || valid_bytes == 0 {
-            break;
-        }
         let advanced = actual_start_u64.saturating_add((valid_bytes as u64).saturating_mul(8)) & !7u64;
-        if advanced <= aligned_lcn || advanced >= geom.total_clusters {
+        if more && (valid_bytes == 0 || advanced <= aligned_lcn) {
+            bail!(
+                "FSCTL_GET_VOLUME_BITMAP made no progress with ERROR_MORE_DATA \
+                 (aligned_lcn={aligned_lcn}, actual_start_u64={actual_start_u64}, \
+                  valid_bytes={valid_bytes}, total_clusters={})",
+                geom.total_clusters
+            );
+        }
+        if !more || advanced >= geom.total_clusters {
             break;
         }
         next_lcn = advanced;

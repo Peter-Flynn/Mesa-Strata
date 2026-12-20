@@ -214,11 +214,41 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         }
     }
 
+    fn finish_block_write_best_effort(&mut self) {
+        if self.in_block_write {
+            self.in_block_write = false;
+            let _ = WriteOp::Finish.write_to(&mut self.data);
+            let _ = self.data.flush();
+        }
+    }
+
+    fn recover_pipe_err(&mut self, err: strata_blockio::Error) -> strata_blockio::Error {
+        let broken = matches!(
+            &err,
+            strata_blockio::Error::Io(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                )
+        );
+        if broken
+            && let Ok(WResp::Error { code, message }) =
+                self.call(&WReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 0 })
+        {
+            return strata_blockio::Error::Transport(format!("server: {code:?}: {message}"));
+        }
+        err
+    }
+
     pub fn finish_block_write(&mut self) -> anyhow::Result<()> {
         if self.in_block_write {
             self.in_block_write = false;
-            WriteOp::Finish.write_to(&mut self.data)?;
-            self.data.flush()?;
+            WriteOp::Finish
+                .write_to(&mut self.data)
+                .and_then(|()| self.data.flush().map_err(strata_blockio::Error::Io))
+                .map_err(|e| self.recover_pipe_err(e))?;
         }
         Ok(())
     }
@@ -276,13 +306,13 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                 data.len()
             )));
         }
-        WriteOp::write_extent_to(offset, hashes, data, &mut self.data)
+        WriteOp::write_extent_to(offset, hashes, data, &mut self.data).map_err(|e| self.recover_pipe_err(e))
     }
 
     pub fn write_discard(&mut self, mut offset: u64, mut len: u64) -> strata_blockio::Result<()> {
         while len > 0 {
             let chunk = len.min(MAX_DISCARD_BYTES);
-            (WriteOp::Discard { offset, len: chunk }).write_to(&mut self.data)?;
+            (WriteOp::Discard { offset, len: chunk }).write_to(&mut self.data).map_err(|e| self.recover_pipe_err(e))?;
             offset = offset
                 .checked_add(chunk)
                 .ok_or_else(|| strata_blockio::Error::InvalidGeometry("discard offset overflow".into()))?;
@@ -292,8 +322,10 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
     }
 
     pub fn checkpoint(&mut self, seq: u64) -> anyhow::Result<()> {
-        (WriteOp::Checkpoint { seq }).write_to(&mut self.data)?;
-        self.data.flush()?;
+        (WriteOp::Checkpoint { seq })
+            .write_to(&mut self.data)
+            .and_then(|()| self.data.flush().map_err(strata_blockio::Error::Io))
+            .map_err(|e| self.recover_pipe_err(e))?;
         match self.call(&WReq::BlockCheckpoint { seq })? {
             WResp::CheckpointAck { seq: ack } if ack == seq => Ok(()),
             WResp::CheckpointAck { seq: ack } => {
@@ -358,7 +390,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
     }
 
     pub fn abort(&mut self) -> anyhow::Result<()> {
-        let _ = self.finish_block_write();
+        self.finish_block_write_best_effort();
         match self.call(&WReq::Abort)? {
             WResp::Ok => Ok(()),
             WResp::Error { code, message } => bail!("abort failed ({code:?}): {message}"),
@@ -435,7 +467,7 @@ where
         Ok(st) => st,
         Err(e) => {
             // Unblock `net_child`'s scoped data-reader thread cleanly on early error.
-            let _ = session.finish_block_write();
+            session.finish_block_write_best_effort();
             return Err(e.into());
         }
     };
@@ -587,4 +619,77 @@ where
         log::warn!("post-commit VSS completion warning for {source_name}: {e:#}");
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, ErrorKind, Read, Write};
+
+    use strata_proto::crypto::{Ed25519Seed, Role, TlsEkm};
+    use strata_proto::msg::ErrorCode;
+    use strata_proto::session::Compression;
+
+    use super::{ClientAuth, NetSession};
+    use crate::daemon::MemoryPipeEnd;
+    use crate::ipc::{WReq, WResp, recv_wreq, send_wresp};
+
+    struct FailWritePipe(ErrorKind);
+
+    impl Read for FailWritePipe {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for FailWritePipe {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "data pipe failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn data_pipe_write_error_recovers_structured_server_error() {
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted] {
+            let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
+            let child = std::thread::spawn(move || {
+                assert!(matches!(recv_wreq(&mut c_ctl).unwrap(), Some(WReq::Init { .. })));
+                send_wresp(&mut c_ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
+                assert!(matches!(recv_wreq(&mut c_ctl).unwrap(), Some(WReq::AuthSignature { .. })));
+                send_wresp(&mut c_ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
+                assert_eq!(recv_wreq(&mut c_ctl).unwrap(), Some(WReq::StartBlockWrite));
+                send_wresp(&mut c_ctl, &WResp::Ok).unwrap();
+                assert_eq!(
+                    recv_wreq(&mut c_ctl).unwrap(),
+                    Some(WReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 0 })
+                );
+                send_wresp(&mut c_ctl, &WResp::error(ErrorCode::Validation, "block 3 hash mismatch")).unwrap();
+            });
+
+            let seed = Ed25519Seed::generate();
+            let spk = Ed25519Seed::generate().public_key();
+            let mut sess = NetSession::connect(
+                p_ctl,
+                FailWritePipe(kind),
+                "127.0.0.1:7420",
+                spk,
+                "win11",
+                Compression::Fast,
+                &ClientAuth::Seed(seed),
+            )
+            .unwrap();
+            sess.start_block_write().unwrap();
+
+            let err = sess.write_extent(0, &[0u8; 4096], &[[0u8; 16]]).unwrap_err();
+            assert!(
+                matches!(&err, strata_blockio::Error::Transport(m) if m.contains("Validation") && m.contains("block 3 hash mismatch")),
+                "kind={kind:?}: unexpected err {err:?}"
+            );
+            drop(sess);
+            child.join().unwrap();
+        }
+    }
 }

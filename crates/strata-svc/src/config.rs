@@ -115,7 +115,10 @@ pub fn normalize_volume(raw: &str) -> anyhow::Result<String> {
 
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         let rest = rest.strip_suffix('\\').unwrap_or(rest);
-        if rest.len() == "Volume{".len() + 36 + 1 && rest[..7].eq_ignore_ascii_case("Volume{") && rest.ends_with('}') {
+        if rest.len() == "Volume{".len() + 36 + 1
+            && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
+            && rest.ends_with('}')
+        {
             let uuid = &rest[7..rest.len() - 1];
             if is_uuid(uuid) {
                 return Ok(format!(r"\\?\Volume{{{}}}\", uuid.to_ascii_lowercase()));
@@ -285,6 +288,9 @@ mod tests {
         assert!(normalize_volume(r"C:\Windows").is_err());
         assert!(normalize_volume(r"\\server\share").is_err());
         assert!(normalize_volume(r"\\?\Volume{not-a-guid}\").is_err());
+        assert!(normalize_volume(&format!(r"\\?\Volumeé{}}}", "0".repeat(35))).is_err());
+        assert!(normalize_volume(r"C:\Users\Joé").is_err());
+        assert!(normalize_volume(r"C:\Users\太郎").is_err());
         assert!(normalize_volume("").is_err());
 
         assert_eq!(parse_volume_target(r"E:\").as_deref(), Some(r"E:\"));

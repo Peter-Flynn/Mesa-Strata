@@ -76,7 +76,7 @@ fn handle_hash_range<C: Read + Write>(
     level: u8,
     start_index: u64,
     count: u32,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut cur = start_index;
     let mut rem = count;
     while rem > 0 {
@@ -87,8 +87,8 @@ fn handle_hash_range<C: Read + Write>(
             level,
             start_index: cur,
             count: chunk,
-        })? {
-            Msg::HashRangeReply { hashes } => {
+        }) {
+            Ok(Msg::HashRangeReply { hashes }) => {
                 let got = hashes.len() as u32;
                 for piece in hashes.chunks(HASH_CHUNK_MAX) {
                     send_wresp(ctl, &WResp::HashChunk { hashes: piece.to_vec() })?;
@@ -99,14 +99,18 @@ fn handle_hash_range<C: Read + Write>(
                     break;
                 }
             }
-            other => {
+            Ok(other) => {
                 send_wresp(ctl, &msg_to_wresp(other))?;
-                return Ok(());
+                return Ok(false);
+            }
+            Err(e) => {
+                send_wresp(ctl, &write_err_wresp(s, e))?;
+                return Ok(false);
             }
         }
     }
     send_wresp(ctl, &WResp::ListEnd)?;
-    Ok(())
+    Ok(true)
 }
 
 struct BlockWriteShared<'a> {
@@ -202,10 +206,8 @@ where
                                     cv.notify_all();
                                 }
                                 Err(e) => {
-                                    st.set_fatal(WResp::error(
-                                        ErrorCode::Internal,
-                                        format!("checkpoint failed: {e:#}"),
-                                    ));
+                                    let err = write_err_wresp(st.sess, e);
+                                    st.set_fatal(err);
                                     cv.notify_all();
                                 }
                             },
@@ -238,13 +240,16 @@ where
                         send_wresp(ctl, &err)?;
                         return Ok(false);
                     }
-                    if let Err(e) = handle_hash_range(ctl, st.sess, source, snapshot, level, start_index, count) {
-                        st.failed = true;
-                        drop(st);
-                        // Reply on `ctl` so the parent unblocks and sends `WriteOp::Finish` to join the reader thread.
-                        let _ =
-                            send_wresp(ctl, &WResp::error(ErrorCode::Internal, format!("hash range failed: {e:#}")));
-                        return Ok(false);
+                    match handle_hash_range(ctl, st.sess, source, snapshot, level, start_index, count) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            st.failed = true;
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            st.failed = true;
+                            return Err(e);
+                        }
                     }
                 }
                 WReq::BlockCheckpoint { seq } => {
@@ -318,10 +323,10 @@ where
                             return Ok(false);
                         }
                         Err(e) => {
+                            let err = write_err_wresp(st.sess, e);
                             st.failed = true;
                             drop(st);
-                            let _ =
-                                send_wresp(ctl, &WResp::error(ErrorCode::Internal, format!("commit failed: {e:#}")));
+                            let _ = send_wresp(ctl, &err);
                             return Ok(false);
                         }
                     }
@@ -479,7 +484,9 @@ where
                         other => send_wresp(ctl, &msg_to_wresp(other))?,
                     },
                     WReq::HashRange { source, snapshot, level, start_index, count } => {
-                        handle_hash_range(ctl, s, source, snapshot, level, start_index, count)?;
+                        if !handle_hash_range(ctl, s, source, snapshot, level, start_index, count)? {
+                            sess = None;
+                        }
                     }
                     WReq::StartBlockWrite => {
                         send_wresp(ctl, &WResp::Ok)?;
@@ -495,11 +502,16 @@ where
                         )?;
                     }
                     WReq::BlockCommit { generation, interval_secs } => {
-                        match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
-                            Msg::Committed { snapshot } => send_wresp(ctl, &WResp::Committed { snapshot })?,
-                            other => {
+                        match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
+                            Ok(Msg::Committed { snapshot }) => send_wresp(ctl, &WResp::Committed { snapshot })?,
+                            Ok(other) => {
                                 sess = None;
                                 send_wresp(ctl, &msg_to_wresp(other))?;
+                            }
+                            Err(e) => {
+                                let err = write_err_wresp(s, e);
+                                sess = None;
+                                send_wresp(ctl, &err)?;
                             }
                         }
                     }

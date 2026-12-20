@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use strata_proto::local::sanitize_text;
 use strata_proto::msg::SnapshotInfo;
 use strata_proto::names::check_name;
 
@@ -137,7 +138,7 @@ impl SourceRuntimeStatus {
             last_run_unix: self.last_run_unix,
             next_run_unix,
             last_snapshot: self.last_snapshot.clone(),
-            last_error: self.last_error.clone(),
+            last_error: self.last_error.as_deref().map(sanitize_text),
         }
     }
 }
@@ -281,7 +282,7 @@ impl ServiceState {
             let retry_at = now_unix.saturating_add(delay);
             st.retry_at_unix = Some(retry_at);
             st.next_due_unix = retry_at;
-            st.last_error = Some(err);
+            st.last_error = Some(sanitize_text(err));
         }
     }
 
@@ -1057,5 +1058,25 @@ mod tests {
 
         assert!(recv_cli_req(&mut a).is_err());
         assert!(send_cli_req(&mut a, &CliReq::Status).is_err());
+    }
+
+    #[test]
+    fn record_error_sanitizes_long_nul_error_for_status_ipc() {
+        let mut st = ServiceState::new(sample_config(), 10_000).unwrap();
+        let long_err = format!("prefix\0{}", "é".repeat(400));
+        st.record_error("sys", long_err, 10_010);
+
+        let sys = st.source("sys").unwrap();
+        let stored = sys.last_error.as_deref().unwrap();
+        assert!(stored.len() <= strata_proto::local::TEXT_MAX);
+        assert!(!stored.contains('\0'));
+
+        let mut direct = sys.clone();
+        direct.last_error = Some(format!("raw\0{}", "x".repeat(strata_proto::local::TEXT_MAX + 128)));
+        for status in [sys.to_ipc_status(10_015), direct.to_ipc_status(10_015)] {
+            let resp = CliResp::SourceStatus(status);
+            let wire = resp.encode().expect("SourceStatus must encode cleanly");
+            assert_eq!(CliResp::decode(&wire).unwrap(), resp);
+        }
     }
 }

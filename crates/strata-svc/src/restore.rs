@@ -16,15 +16,91 @@ use crate::ipc::BlockRestoreMode;
 
 const FILE_ZERO_BUF_BYTES: usize = 64 * 1024;
 
+#[cfg(windows)]
+fn set_file_sparse(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    let mut returned = 0u32;
+    // SAFETY: `file` is a valid synchronous writable handle; `FSCTL_SET_SPARSE` accepts null
+    // input/output buffers to enable the sparse attribute, and `returned` is a writable stack local.
+    let ok = unsafe {
+        DeviceIoControl(file.as_raw_handle(), FSCTL_SET_SPARSE, null(), 0, null_mut(), 0, &mut returned, null_mut())
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = crate::win::last_win32_error();
+    if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER) {
+        log::debug!("FSCTL_SET_SPARSE unsupported on restore target (win32 error {err}); using dense zero writes");
+        return Ok(false);
+    }
+    Err(crate::win::win32_io_error(err))
+}
+
+#[cfg(windows)]
+fn set_zero_data(file: &File, offset: u64, len: u64) -> io::Result<bool> {
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
+
+    let end =
+        offset.checked_add(len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "zero_range overflow"))?;
+    let file_offset =
+        i64::try_from(offset).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zero_range offset overflow"))?;
+    let beyond_final_zero =
+        i64::try_from(end).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zero_range end overflow"))?;
+    let info = FILE_ZERO_DATA_INFORMATION { FileOffset: file_offset, BeyondFinalZero: beyond_final_zero };
+    let mut returned = 0u32;
+    // SAFETY: `file` is a valid synchronous writable handle, `info` is an initialized
+    // `FILE_ZERO_DATA_INFORMATION` passed read-only to `FSCTL_SET_ZERO_DATA`, and `returned` is writable.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_ZERO_DATA,
+            (&raw const info).cast(),
+            size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = crate::win::last_win32_error();
+    if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER) {
+        return Ok(false);
+    }
+    Err(crate::win::win32_io_error(err))
+}
+
 pub struct FileRestoreTarget {
     path: PathBuf,
     file: Option<File>,
+    #[cfg(windows)]
+    sparse: bool,
     zero_buf: Vec<u8>,
 }
 
 impl FileRestoreTarget {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), file: None, zero_buf: vec![0u8; FILE_ZERO_BUF_BYTES] }
+        Self {
+            path: path.into(),
+            file: None,
+            #[cfg(windows)]
+            sparse: false,
+            zero_buf: vec![0u8; FILE_ZERO_BUF_BYTES],
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -46,8 +122,15 @@ impl RestoreTarget for FileRestoreTarget {
             std::fs::create_dir_all(parent)?;
         }
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(!delta).open(&self.path)?;
+        // Mark sparse before `set_len` so pre-extended zero regions remain unallocated on NTFS.
+        #[cfg(windows)]
+        let sparse = set_file_sparse(&f)?;
         if !delta {
             f.set_len(size_bytes)?;
+        }
+        #[cfg(windows)]
+        {
+            self.sparse = sparse;
         }
         self.file = Some(f);
         Ok(())
@@ -78,6 +161,14 @@ impl RestoreTarget for FileRestoreTarget {
     }
 
     fn zero_range(&mut self, offset: u64, mut len: u64) -> strata_blockio::Result<()> {
+        #[cfg(windows)]
+        if self.sparse && len > 0 {
+            let f = self.file_mut()?;
+            if set_zero_data(f, offset, len)? {
+                return Ok(());
+            }
+            self.sparse = false;
+        }
         let f = self
             .file
             .as_mut()

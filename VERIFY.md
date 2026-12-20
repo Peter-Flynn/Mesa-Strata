@@ -59,7 +59,7 @@ Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a r
 3. **Zero-subprocess refusals:** `strata.exe add` immediately refuses BitLocker-encrypted volumes (both active and Win11 24H2/25H2 clear-key Auto-DE "Waiting for Activation" via WMI + raw `"-FVE-FS-"`), USB/SD/removable-MMC drives, and TCG Opal drives with locking enabled, while permitting internal VHDX SCSI/NVMe NTFS/ReFS and Dynamic-Disk (LDM) volumes (noting LDM as Volume-only).
 4. **VSS, exclusions, `$BadClus`, and partition-end backup boot sector:** `strata.exe backup data` creates a `VSS_BT_COPY` (`bBackupBootableSystemState=true`, auto-recovery) shadow copy, skips/zeroes `pagefile.sys` (tolerating `ERROR_FILE_NOT_FOUND`), `swapfile.sys`, `hiberfil.sys`, VSS diff-area, volume-handle `$BadClus:$Bad`, `DumpStack.log.tmp`, `Memory.dmp`, `Windows\Memory.dmp`, `FilesNotToSnapshot`, and sub-64 KiB shared-block slices without corrupting adjacent user clusters, reads the partition-end NTFS backup boot sector via `FSCTL_ALLOW_EXTENDED_DASD_IO` at QD=32 `IoPriorityLow`, and leaves zero leaked shadow copies (`vssadmin list shadows`) on both success and mid-run `Stop-Service`.
 5. **Incremental resync & `Discard` propagation:** Deleting and modifying files on the test NTFS volume followed by a second `strata.exe backup data` sends only changed 64 KiB blocks and emits `Discard` for newly unallocated/zeroed clusters.
-6. **Full & `--delta` restore (including `Role::RestoreOnly`):** Restoring a snapshot both to a raw target VHDX volume (`--to E:\ --yes`, exercising `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` and rejecting missing `--yes`, unrecognized device paths like `\\.\PhysicalDrive0`, or `--replace` under `--restore-token`) and incrementally with `--delta --yes` passes `chkdsk E: /scan` with zero errors and matches source file SHA-256 hashes (plus raw partition-end backup boot sector bytes).
+6. **Full & `--delta` restore (including `Role::RestoreOnly`):** Restoring a snapshot both to a raw target VHDX volume (`--to E:\ --yes`, exercising `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` and rejecting missing `--yes`, unrecognized device paths like `\\.\PhysicalDrive0`, or `--replace` under `--restore-token`) and incrementally with `--delta --yes` passes `chkdsk E: /scan` with zero errors and matches source file SHA-256 hashes (plus raw partition-end backup boot sector bytes), and file-target restores preserve NTFS sparse holes (`FSCTL_SET_SPARSE` / `FSCTL_SET_ZERO_DATA`).
 7. **ReFS fallback:** Adding and backing up a ReFS-formatted test VHDX volume falls back cleanly to full-allocated capture if `FSCTL_GET_VOLUME_BITMAP` returns unsupported and restores cleanly.
 
 The Linux dev sandbox has no Windows kernel, SCM, Session-0 AppContainer, WMI/BitLocker, VSS service, or Hyper-V Gen 2 VM.
@@ -77,8 +77,14 @@ $pub = Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     $bin = "C:\Program Files\Strata" # contains MSVC-built strata-svc.exe and strata.exe (strata-cli.exe)
     dumpbin /imports "$bin\strata-svc.exe" | Select-String -Pattern "user32|gdi32|shell32" | ForEach-Object { throw "Forbidden GUI DLL import: $_" }
 
-    $key = (& "$bin\strata.exe" init --server $Server --server-pubkey $ServerPubKey --name win11-hv).Trim()
+    try {
+        $ErrorActionPreference = "Continue"
+        $rawKey = & "$bin\strata.exe" init --server $Server --server-pubkey $ServerPubKey --name win11-hv
+    } finally {
+        $ErrorActionPreference = "Stop"
+    }
     if ($LASTEXITCODE -ne 0) { throw "strata init failed ($LASTEXITCODE)" }
+    $key = ($rawKey | Out-String).Trim()
     icacls C:\ProgramData\Strata | Out-Host
     $key
 } -ArgumentList $Server, $ServerPubKey
@@ -93,21 +99,31 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     $ErrorActionPreference = "Stop"
     $bin = "C:\Program Files\Strata"
 
-    & "$bin\strata.exe" service install
+    function Invoke-Native([scriptblock]$Cmd) {
+        try {
+            $ErrorActionPreference = "Continue"
+            & $Cmd
+        } finally {
+            $ErrorActionPreference = "Stop"
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Cmd" }
+    }
+
+    Invoke-Native { & "$bin\strata.exe" service install }
     Start-Service MesaStrata
-    & "$bin\strata.exe" status
+    Invoke-Native { & "$bin\strata.exe" status }
     Get-WinEvent -LogName Application -ProviderName MesaStrata -MaxEvents 5
 
     # Refusals (BitLocker/Auto-DE volume X:, USB/VHD-USB Y: must exit non-zero):
     # & "$bin\strata.exe" add bl --volume X:\ --interval 15m
     # NTFS test VHDX D:\ (add, full backup, mutate+delete, incremental Discard backup, check zero VSS leaks):
-    & "$bin\strata.exe" add data --volume D:\ --interval 15m --exclude "Temp\*"
-    & "$bin\strata.exe" backup data
-    vssadmin list shadows
+    Invoke-Native { & "$bin\strata.exe" add data --volume D:\ --interval 15m --exclude "Temp\*" }
+    Invoke-Native { & "$bin\strata.exe" backup data }
+    Invoke-Native { vssadmin list shadows }
     Remove-Item D:\discard-me.bin -Force -ErrorAction SilentlyContinue
     Set-Content D:\mutated.txt "m3-gen2"
-    & "$bin\strata.exe" backup data
-    & "$bin\strata.exe" snapshots data
+    Invoke-Native { & "$bin\strata.exe" backup data }
+    Invoke-Native { & "$bin\strata.exe" snapshots data }
 
     # Negative restore guards (missing --yes, unrecognized device path, and Role::RestoreOnly --replace must fail):
     try {
@@ -120,18 +136,18 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     }
 
     # Full + --delta restore onto clean target VHDX E:\:
-    & "$bin\strata.exe" restore data latest --to E:\ --yes
-    chkdsk E: /scan
-    & "$bin\strata.exe" restore data latest --to E:\ --delta --yes --restore-token $RestoreToken
-    chkdsk E: /scan
+    Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --yes }
+    Invoke-Native { chkdsk E: /scan }
+    Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --delta --yes --restore-token $RestoreToken }
+    Invoke-Native { chkdsk E: /scan }
 
     # ReFS test VHDX R:\ fallback backup:
-    & "$bin\strata.exe" add refs_data --volume R:\ --interval 1h
-    & "$bin\strata.exe" backup refs_data
+    Invoke-Native { & "$bin\strata.exe" add refs_data --volume R:\ --interval 1h }
+    Invoke-Native { & "$bin\strata.exe" backup refs_data }
 
     Stop-Service MesaStrata
     if (Get-Process strata-svc -ErrorAction SilentlyContinue) { throw "Orphan strata-svc process remained after stop" }
-    & "$bin\strata.exe" service uninstall
+    Invoke-Native { & "$bin\strata.exe" service uninstall }
 } -ArgumentList $RestoreToken
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m3" -Confirm:$false
 ```
