@@ -1,9 +1,9 @@
 //! Client-side block backup pipeline for Linux `file` and `device` sources.
 //!
 //! Opens the source via `OpenClient` (`strata-open` socket or direct mode), skips unchanged
-//! regular files whose cached `stat.json` matches `(server_gen, dev, ino, size, mtime, ctime)`
-//! with a 1-second mtime tick guard, and otherwise runs single-pass two-step checksum resync
-//! streaming `WriteOp`s over a 1 MiB pipe to the unprivileged network half.
+//! regular files whose cached `stat.json` matches `(server_gen, head_snapshot, dev, ino, size,
+//! mtime, ctime)` with a 1-second mtime tick guard, and otherwise runs single-pass two-step
+//! checksum resync streaming `WriteOp`s over a 1 MiB pipe to the unprivileged network half.
 
 use std::fs::File;
 use std::os::fd::AsFd;
@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, GROUP_BLOCKS};
 use strata_blockio::pipe::WriteOp;
 use strata_blockio::resync::{
-    DEFAULT_CHECKPOINT_BYTES, DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, resync,
+    BlockWriteSink, DEFAULT_CHECKPOINT_BYTES, DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource,
+    ResyncStats, resync,
 };
 use strata_proto::BusyBackoff;
 use strata_proto::crypto::Role;
@@ -29,13 +30,14 @@ use crate::config::{DEFAULT_STATE_DIR, SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp};
 use crate::net::NetClient;
 use crate::open_helper::{FileStatMeta, OpenClient};
-use crate::restore::list_snapshots;
 
 const MAX_LIVE_FILE_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatCache {
     pub server_gen: u64,
+    #[serde(default)]
+    pub head_snapshot: Option<String>,
     pub meta: FileStatMeta,
 }
 
@@ -99,17 +101,27 @@ fn mtime_older_than_one_tick(meta: &FileStatMeta, now: SystemTime) -> bool {
     meta.mtime_sec < cutoff_sec || (meta.mtime_sec == cutoff_sec && meta.mtime_nsec <= cutoff_nsec)
 }
 
+fn check_block_head(net: &NetClient, source: &str) -> anyhow::Result<(u64, Option<String>, bool)> {
+    match net.call(&CReq::CheckBlockHead { source: source.into() })? {
+        CResp::BlockReady { server_gen, head_snapshot, in_progress } => Ok((server_gen, head_snapshot, in_progress)),
+        CResp::Error { code, message } => bail!("server: {code:?}: {message}"),
+        other => bail!("unexpected reply {other:?}"),
+    }
+}
+
 fn begin_block(
     net: &NetClient,
     source: &str,
     geometry: BlockGeometry,
     base_gen: Option<u64>,
     retry_scale: f64,
-) -> anyhow::Result<(u64, bool)> {
+) -> anyhow::Result<(u64, Option<String>, bool)> {
     let mut backoff = BusyBackoff::backup(retry_scale);
     loop {
         match net.call(&CReq::BeginBlockBackup { source: source.into(), geometry, base_gen })? {
-            CResp::BlockReady { server_gen, in_progress } => return Ok((server_gen, in_progress)),
+            CResp::BlockReady { server_gen, head_snapshot, in_progress } => {
+                return Ok((server_gen, head_snapshot, in_progress));
+            }
             CResp::Busy { retry_after_ms } => {
                 let Some(wait) = backoff.next_delay(retry_after_ms) else {
                     bail!("server stayed busy");
@@ -212,7 +224,6 @@ impl ResyncSource for FileResyncSource<'_> {
 struct NetResyncSink<'a> {
     net: &'a NetClient,
     pipe: File,
-    cp_seq: u64,
 }
 
 impl NetResyncSink<'_> {
@@ -232,13 +243,7 @@ impl NetResyncSink<'_> {
     }
 }
 
-impl ResyncSink for NetResyncSink<'_> {
-    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
-        self.net
-            .hash_range(None, None, level, start_index, count)
-            .map_err(|e| strata_blockio::Error::Transport(format!("{e:#}")))
-    }
-
+impl BlockWriteSink for NetResyncSink<'_> {
     fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
         WriteOp::write_extent_to(offset, hashes, data, &mut self.pipe).map_err(|e| self.recover_pipe_err(e))
     }
@@ -247,9 +252,7 @@ impl ResyncSink for NetResyncSink<'_> {
         (WriteOp::Discard { offset, len }).write_to(&mut self.pipe).map_err(|e| self.recover_pipe_err(e))
     }
 
-    fn checkpoint(&mut self, _seq: u64) -> strata_blockio::Result<()> {
-        self.cp_seq += 1;
-        let seq = self.cp_seq;
+    fn checkpoint(&mut self, seq: u64) -> strata_blockio::Result<()> {
         (WriteOp::Checkpoint { seq }).write_to(&mut self.pipe).map_err(|e| self.recover_pipe_err(e))?;
         match self.net.call(&CReq::BlockCheckpoint { seq }) {
             Ok(CResp::CheckpointAck { seq: ack }) if ack == seq => {
@@ -265,6 +268,14 @@ impl ResyncSink for NetResyncSink<'_> {
             Ok(other) => Err(strata_blockio::Error::Transport(format!("unexpected checkpoint reply: {other:?}"))),
             Err(e) => Err(strata_blockio::Error::Transport(format!("{e:#}"))),
         }
+    }
+}
+
+impl ResyncSink for NetResyncSink<'_> {
+    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
+        self.net
+            .hash_range(None, None, level, start_index, count)
+            .map_err(|e| strata_blockio::Error::Transport(format!("{e:#}")))
     }
 }
 
@@ -290,12 +301,16 @@ pub fn backup_block(
         && net.role() != Some(Role::RestoreOnly)
         && let Some(cache) = &cached
         && cache.server_gen > 0
+        && cache.head_snapshot.is_some()
         && let Ok((force_resync, meta)) = open_client.stat_file(source, src)
         && !force_resync
         && meta == cache.meta
         && mtime_older_than_one_tick(&meta, SystemTime::now())
-        && let Ok(snaps) = list_snapshots(net, source)
-        && snaps.last().is_some_and(|s| s.generation == cache.server_gen)
+        && let Ok((server_gen, head_snapshot, in_progress)) = check_block_head(net, source)
+        && !in_progress
+        && server_gen == cache.server_gen
+        && head_snapshot.is_some()
+        && head_snapshot == cache.head_snapshot
     {
         log::info!("{source}: unchanged since gen {}; skipping backup", cache.server_gen);
         return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
@@ -309,7 +324,7 @@ pub fn backup_block(
     }
 
     let geom = BlockGeometry { size_bytes: opened.size_bytes, block_size: opts.block_size };
-    let (server_gen, in_progress) =
+    let (server_gen, head_snapshot, in_progress) =
         begin_block(net, source, geom, cached.as_ref().map(|c| c.server_gen), opts.busy_retry_scale)?;
 
     // Fallback unchanged-file guard when pre-check did not run (e.g. stat_file unavailable).
@@ -320,6 +335,8 @@ pub fn backup_block(
         && let Some(meta) = opened.stat_meta
         && let Some(cache) = &cached
         && cache.server_gen == server_gen
+        && head_snapshot.is_some()
+        && head_snapshot == cache.head_snapshot
         && cache.meta == meta
         && mtime_older_than_one_tick(&meta, SystemTime::now())
     {
@@ -339,7 +356,7 @@ pub fn backup_block(
         other => bail!("unexpected reply to StartBlockWrite: {other:?}"),
     }
 
-    let mut sink = NetResyncSink { net, pipe: File::from(pipe_w), cp_seq: 0 };
+    let mut sink = NetResyncSink { net, pipe: File::from(pipe_w) };
     let mut cfg = ResyncConfig {
         logical_size: opened.size_bytes,
         block_size: opts.block_size,
@@ -422,7 +439,11 @@ pub fn backup_block(
         && !opened.force_resync
         && let Some(meta) = consistent_meta
     {
-        if let Err(e) = save_stat_cache(&opts.state_dir, source, &StatCache { server_gen: committed_gen, meta }) {
+        if let Err(e) = save_stat_cache(
+            &opts.state_dir,
+            source,
+            &StatCache { server_gen: committed_gen, head_snapshot: Some(snapshot.clone()), meta },
+        ) {
             log::warn!("{source}: saving stat cache: {e:#}");
         }
     } else if is_file {

@@ -52,18 +52,16 @@ pub fn interval_secs(spec: &str) -> Option<u64> {
     out.status.success().then(|| parse_calendar_output(&String::from_utf8_lossy(&out.stdout)))?
 }
 
-/// Server staleness triggers at `now - newest > 2 * interval`, so `stale_after_secs` maps
-/// to `ceil(stale_after_secs / 2)`.
 pub fn effective_interval_secs(
     interval: Option<&str>,
     randomized_delay_secs: Option<u64>,
     stale_after_secs: Option<u64>,
 ) -> Option<u64> {
     if let Some(sa) = stale_after_secs {
-        return Some(sa.div_ceil(2).max(1));
+        return Some(strata_proto::names::effective_interval_secs(0, 0, Some(sa)));
     }
     let base = interval.and_then(interval_secs)?;
-    Some(base.saturating_add(randomized_delay_secs.unwrap_or(0)))
+    Some(strata_proto::names::effective_interval_secs(base, randomized_delay_secs.unwrap_or(0), None))
 }
 
 #[cfg(test)]

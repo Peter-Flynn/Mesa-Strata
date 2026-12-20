@@ -1365,6 +1365,19 @@ impl Session {
         (ErrorCode::Internal, format!("sending block data: {err}"))
     }
 
+    /// Sends `Msg::Abort` and waits up to `timeout` for clean server EOF so callers only treat
+    /// the abort as complete once `strata-netd`/`strata-zfsd` have finished rollback and released
+    /// the per-source session slot.
+    pub fn abort_and_wait(&mut self, timeout: Duration) -> Result<()> {
+        self.writer.send_now(&Msg::Abort)?;
+        match self.reader.recv_timeout(timeout) {
+            Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => Ok(()),
+            Ok(Msg::Error { code, message }) => Err(Error::Remote { code, message }),
+            Ok(other) => Err(Error::Protocol(format!("unexpected reply to Abort: {other:?}"))),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn forward_restore_stream<E>(
         &mut self,
         mut on_chunk: impl FnMut(RestoreChunk) -> std::result::Result<(), E>,
@@ -1701,5 +1714,30 @@ mod tests {
 
         let _ = stop_tx.send(());
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn abort_and_wait_handles_clean_eof_timeout_and_unexpected_reply() {
+        let (mut c, mut s) = tls_pair(Compression::Off, Compression::Off);
+        let peer = std::thread::spawn(move || {
+            assert_eq!(s.reader.recv().unwrap(), Msg::Abort);
+            s.close().unwrap();
+        });
+        c.abort_and_wait(Duration::from_secs(2)).unwrap();
+        peer.join().unwrap();
+
+        let (mut c2, mut s2) = tls_pair(Compression::Off, Compression::Off);
+        let peer2 = std::thread::spawn(move || {
+            assert_eq!(s2.reader.recv().unwrap(), Msg::Abort);
+            s2.writer.send_now(&Msg::Error { code: ErrorCode::Conflict, message: "busy".into() }).unwrap();
+            s2
+        });
+        let err = c2.abort_and_wait(Duration::from_secs(2)).unwrap_err();
+        assert!(matches!(err, Error::Remote { code: ErrorCode::Conflict, .. }), "{err:?}");
+        drop(peer2.join().unwrap());
+
+        let (mut c3, _silent) = tls_pair(Compression::Off, Compression::Off);
+        let terr = c3.abort_and_wait(Duration::from_millis(80)).unwrap_err();
+        assert!(matches!(terr, Error::Io(ref e) if e.kind() == ErrorKind::TimedOut), "{terr:?}");
     }
 }

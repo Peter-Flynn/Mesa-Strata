@@ -1045,18 +1045,7 @@ struct WireSink<'a> {
     session: &'a mut strata_proto::session::Session,
 }
 
-impl strata_blockio::resync::ResyncSink for WireSink<'_> {
-    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
-        match self
-            .session
-            .call_raw(&strata_proto::msg::Msg::HashRange { source: None, snapshot: None, level, start_index, count })
-            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))?
-        {
-            strata_proto::msg::Msg::HashRangeReply { hashes } => Ok(hashes),
-            other => Err(strata_blockio::Error::Io(std::io::Error::other(format!("HashRange failed: {other:?}")))),
-        }
-    }
-
+impl strata_blockio::resync::BlockWriteSink for WireSink<'_> {
     fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
         self.session
             .writer
@@ -1079,6 +1068,19 @@ impl strata_blockio::resync::ResyncSink for WireSink<'_> {
         {
             strata_proto::msg::Msg::CheckpointAck { seq: got } if got == seq => Ok(()),
             other => Err(strata_blockio::Error::Io(std::io::Error::other(format!("Checkpoint failed: {other:?}")))),
+        }
+    }
+}
+
+impl strata_blockio::resync::ResyncSink for WireSink<'_> {
+    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
+        match self
+            .session
+            .call_raw(&strata_proto::msg::Msg::HashRange { source: None, snapshot: None, level, start_index, count })
+            .map_err(|e| strata_blockio::Error::Io(std::io::Error::other(e.to_string())))?
+        {
+            strata_proto::msg::Msg::HashRangeReply { hashes } => Ok(hashes),
+            other => Err(strata_blockio::Error::Io(std::io::Error::other(format!("HashRange failed: {other:?}")))),
         }
     }
 }
@@ -1848,6 +1850,84 @@ fn t_client_block_replace_and_rebase() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()> {
+    use strata_proto::crypto::Role;
+    use strata_proto::msg::Msg;
+
+    let w = World::new()?;
+    let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
+    let vm_path = w.path("vm-rebase-skip.img");
+    write_file_client_cfg(&w, "rb-skip.json", &vm_path, None)?;
+
+    let img1 = make_block_image(18 * bs + 4_096, bs, 0x21);
+    let mut img2 = img1.clone();
+    img2[2 * bs..3 * bs].fill(0x7E);
+
+    std::fs::write(&vm_path, &img1)?;
+    backdate_mtime(&vm_path, 20)?;
+    let s1 = w.backup_as("rb-skip.json", "vm1")?;
+    ensure!(s1.ends_with("-g1"), "expected -g1, got {s1:?}");
+
+    std::fs::write(&vm_path, &img2)?;
+    backdate_mtime(&vm_path, 10)?;
+    let s2 = w.backup_as("rb-skip.json", "vm1")?;
+    ensure!(s2.ends_with("-g2"), "expected -g2, got {s2:?}");
+
+    let cache = strata_client::block_backup::load_stat_cache(&w.path("client-state"), "vm1")
+        .context("missing vm1.stat.json after g2")?;
+    ensure!(cache.server_gen == 2 && cache.head_snapshot.as_deref() == Some(s2.as_str()));
+
+    // Before rebase, unchanged file + matching stat cache skips cleanly.
+    let (st, out, err) = w.client_cmd("rb-skip.json", &["backup", "vm1"])?;
+    ensure!(st.success() && out.trim().is_empty(), "expected clean skip before rebase: {out}{err}");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
+
+    // Trigger server Rebase onto s1 out-of-band while s2 still exists and vm1.stat.json + vm_path
+    // remain untouched.
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let (mut rw_s, rw_role) = connect_block_session(&w, "nas", &rw_seed)?;
+    ensure!(rw_role == Role::ReadWrite);
+    ensure!(matches!(rw_s.call_raw(&Msg::Rebase { source: "vm1".into(), snapshot: s1.clone() })?, Msg::Rebased));
+    // Read-only CheckBlockHead reports the pending rebase target for both ReadWrite and RestoreOnly.
+    ensure!(
+        rw_s.call_raw(&Msg::CheckBlockHead { source: "vm1".into() })?
+            == Msg::BlockHead { server_gen: 2, head: Some(s1.clone()), in_progress: false }
+    );
+    drop(rw_s);
+
+    let ro_seed = load_seed(&w.path("nas-recovery.key"))?;
+    let (mut ro_s, ro_role) = connect_block_session(&w, "nas", &ro_seed)?;
+    ensure!(ro_role == Role::RestoreOnly);
+    ensure!(
+        ro_s.call_raw(&Msg::CheckBlockHead { source: "vm1".into() })?
+            == Msg::BlockHead { server_gen: 2, head: Some(s1), in_progress: false }
+    );
+    drop(ro_s);
+    w.reap_netds();
+
+    // Next backup must NOT falsely skip: it executes the rebase into sibling vm1.g3 and commits g3.
+    let (st, out, err) = w.client_cmd("rb-skip.json", &["backup", "vm1"])?;
+    ensure!(st.success(), "post-rebase backup failed: {err}");
+    let s3 = out.trim().to_string();
+    ensure!(s3.ends_with("-g3"), "expected -g3 after rebase, got {s3:?} (err={err})");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "false");
+    ensure!(parse_stat_field(&err, "BSTATS", "sent")? == "1", "expected 1 block differing from s1: {err}");
+    ensure!(w.server.exists("tank/strata/nas/blk/vm1.g3")?, "missing rebased sibling vm1.g3");
+    ensure!(w.server.get_prop("tank/strata/nas/blk/vm1.g3", "origin")?.is_none(), "vm1.g3 must not be a clone");
+    ensure!(w.server.get_prop("tank/strata/nas/blk", "strata:rebase:vm1")?.is_none(), "rebase marker left behind");
+
+    let restored = w.path("vm-rebase-skip-g3.img");
+    let (st, _, err) = w.client_cmd("rb-skip.json", &["restore", "vm1", &s3, "--to", restored.to_str().unwrap()])?;
+    ensure!(st.success(), "restore of rebased g3 failed: {err}");
+    ensure!(std::fs::read(&restored)? == img2, "restored g3 content mismatch");
+
+    // Once stat cache records g3 + s3, a subsequent run skips cleanly again.
+    let (st, out, err) = w.client_cmd("rb-skip.json", &["backup", "vm1"])?;
+    ensure!(st.success() && out.trim().is_empty(), "expected clean skip after g3: {out}{err}");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
+    Ok(())
+}
+
 fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
     let mut w = World::new()?;
     let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
@@ -2212,6 +2292,7 @@ fn main() {
         ("block_independent_sibling_rebase", t_block_independent_sibling_rebase),
         ("client_block_file_lifecycle_and_delta_restore", t_client_block_file_lifecycle_and_delta_restore),
         ("client_block_replace_and_rebase", t_client_block_replace_and_rebase),
+        ("client_block_file_does_not_skip_after_server_rebase", t_client_block_file_does_not_skip_after_server_rebase),
         ("client_block_crash_after_checkpoint_resumes", t_client_block_crash_after_checkpoint_resumes),
         ("svc_net_child_block_backup_and_restore", t_svc_net_child_block_backup_and_restore),
     ];

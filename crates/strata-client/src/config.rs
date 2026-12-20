@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -198,14 +197,7 @@ impl ClientConfig {
         restore_token: Option<&str>,
     ) -> anyhow::Result<Ed25519Seed> {
         if let Some(tok) = restore_token {
-            let text = if tok == "-" {
-                let mut s = Zeroizing::new(String::new());
-                std::io::stdin().read_to_string(&mut s)?;
-                s
-            } else {
-                Zeroizing::new(tok.to_string())
-            };
-            let parsed = RestoreToken::parse(&text).map_err(anyhow::Error::msg)?;
+            let parsed = RestoreToken::parse_cli_arg(tok).map_err(anyhow::Error::msg)?;
             return Ok(parsed.derive_seed());
         }
         let path = if let Some(p) = key_file_override {

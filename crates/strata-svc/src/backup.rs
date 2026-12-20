@@ -12,7 +12,9 @@ use strata_blockio::hash::{
     canonical_hash, valid_block_size,
 };
 use strata_blockio::pipe::WriteOp;
-use strata_blockio::resync::{DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, resync};
+use strata_blockio::resync::{
+    BlockWriteSink, DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, resync,
+};
 use strata_proto::BusyBackoff;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role, TlsEkm, client_auth_message};
 use strata_proto::local::MAX_CLIENT_HASH_RANGE;
@@ -419,7 +421,20 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
 
 struct SessionResyncSink<'a, C: Read + Write, D: Read + Write> {
     session: &'a mut NetSession<C, D>,
-    cp_seq: u64,
+}
+
+impl<C: Read + Write, D: Read + Write> BlockWriteSink for SessionResyncSink<'_, C, D> {
+    fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
+        self.session.write_extent(offset, data, hashes)
+    }
+
+    fn discard(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        self.session.write_discard(offset, len)
+    }
+
+    fn checkpoint(&mut self, seq: u64) -> strata_blockio::Result<()> {
+        self.session.checkpoint(seq).map_err(|e| strata_blockio::Error::Transport(format!("{e:#}")))
+    }
 }
 
 impl<C: Read + Write, D: Read + Write> ResyncSink for SessionResyncSink<'_, C, D> {
@@ -435,20 +450,6 @@ impl<C: Read + Write, D: Read + Write> ResyncSink for SessionResyncSink<'_, C, D
             )));
         }
         Ok(hashes)
-    }
-
-    fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
-        self.session.write_extent(offset, data, hashes)
-    }
-
-    fn discard(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-        self.session.write_discard(offset, len)
-    }
-
-    fn checkpoint(&mut self, _seq: u64) -> strata_blockio::Result<()> {
-        self.cp_seq += 1;
-        let seq = self.cp_seq;
-        self.session.checkpoint(seq).map_err(|e| strata_blockio::Error::Transport(format!("{e:#}")))
     }
 }
 
@@ -478,7 +479,7 @@ where
     };
 
     let resync_res = {
-        let mut sink = SessionResyncSink { session, cp_seq: 0 };
+        let mut sink = SessionResyncSink { session };
         resync(source, &mut sink, &cfg)
     };
     let stats = match resync_res {
@@ -758,7 +759,7 @@ where
             server_has_data: server_gen > 0 || in_progress,
         };
         let res = {
-            let mut sink = SessionResyncSink { session, cp_seq: 0 };
+            let mut sink = SessionResyncSink { session };
             resync(&mut source, &mut sink, &cfg)
         };
         drop(source);

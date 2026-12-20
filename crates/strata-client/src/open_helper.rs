@@ -24,7 +24,7 @@ use strata_blockio::store::AlignedBuf;
 pub use strata_proto::fs::lookup_user;
 use strata_proto::local::{
     ConnSemaphore, Dec, Enc, LOCAL_MSG, LocalBuf, LocalListener, LocalSock, Malformed, NAME_MAX, TEXT_MAX,
-    sanitize_text,
+    accept_resilient, sanitize_text,
 };
 use strata_proto::names::valid_name;
 use tempfile::TempDir;
@@ -1115,25 +1115,6 @@ fn capture_file_lvm(
     finish_file_snapshot(&root, rel, pre_meta, unreliable_mtime, guard)
 }
 
-fn accept_resilient(listener: &LocalListener) -> io::Result<LocalSock> {
-    loop {
-        match listener.accept() {
-            Ok(sock) => return Ok(sock),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let errno = e.raw_os_error().map(Errno::from_raw_os_error);
-                if matches!(errno, Some(Errno::BADF | Errno::INVAL | Errno::NOTSOCK | Errno::OPNOTSUPP)) {
-                    return Err(e);
-                }
-                log::warn!("strata-open accept failed: {e}");
-                if matches!(errno, Some(Errno::MFILE | Errno::NFILE)) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
-    }
-}
-
 pub struct OpenServer {
     config_path: PathBuf,
     client_uid: u32,
@@ -1150,7 +1131,7 @@ impl OpenServer {
             sweep_stale_mounts();
         }
         loop {
-            let sock = accept_resilient(&listener)?;
+            let sock = accept_resilient(|| listener.accept(), |e| log::warn!("strata-open accept failed: {e}"))?;
             let Some(permit) = self.sem.try_acquire() else {
                 log::warn!("strata-open connection cap ({}) reached; dropping connection", self.sem.max());
                 drop(sock);

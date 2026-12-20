@@ -164,6 +164,72 @@ impl ManifestHeader {
     }
 }
 
+pub(crate) struct L1HashCache {
+    total_groups: u64,
+    start: u64,
+    buf: Vec<[u8; 16]>,
+}
+
+impl L1HashCache {
+    pub(crate) fn new(total_groups: u64) -> Self {
+        Self { total_groups, start: 0, buf: Vec::new() }
+    }
+
+    /// Returns remote L1 hashes for `start_group..start_group + count`, prefetching in
+    /// `MAX_HASH_RANGE` (4,096-group = 64 KiB = 4 GiB) chunks to avoid per-window RTTs.
+    pub(crate) fn get_range(
+        &mut self,
+        start_group: u64,
+        count: usize,
+        mut fetch: impl FnMut(u64, u32) -> Result<Vec<[u8; 16]>>,
+    ) -> Result<&[[u8; 16]]> {
+        if count == 0 {
+            return Ok(&[]);
+        }
+        let end_group = start_group
+            .checked_add(count as u64)
+            .ok_or_else(|| Error::InvalidGeometry("L1 group range overflow".into()))?;
+        if end_group > self.total_groups {
+            return Err(Error::InvalidGeometry(format!(
+                "L1 group range {start_group}..{end_group} exceeds total groups {}",
+                self.total_groups
+            )));
+        }
+        let cached_end = self.start + self.buf.len() as u64;
+        if start_group < self.start || end_group > cached_end {
+            if start_group < self.start {
+                self.buf.clear();
+            } else {
+                let keep_from = start_group - self.start;
+                if keep_from < self.buf.len() as u64 {
+                    self.buf.drain(..keep_from as usize);
+                } else {
+                    self.buf.clear();
+                }
+            }
+            self.start = start_group;
+            while self.start + (self.buf.len() as u64) < end_group {
+                let fetch_start = self.start + self.buf.len() as u64;
+                let fetch_count = (self.total_groups - fetch_start).min(u64::from(MAX_HASH_RANGE)) as u32;
+                let fetched = fetch(fetch_start, fetch_count)?;
+                if fetched.len() != fetch_count as usize {
+                    return Err(Error::Transport(format!(
+                        "truncated L1 HashRangeReply: expected {fetch_count} entries, got {}",
+                        fetched.len()
+                    )));
+                }
+                if self.buf.is_empty() {
+                    self.buf = fetched;
+                } else {
+                    self.buf.extend_from_slice(&fetched);
+                }
+            }
+        }
+        let off = (start_group - self.start) as usize;
+        Ok(&self.buf[off..off + count])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +275,40 @@ mod tests {
 
         assert_eq!(group_hash(&[HASH_ZERO; 16]), HASH_ZERO);
         assert_ne!(group_hash(&[HASH_ZERO, h_tail]), HASH_ZERO);
+    }
+
+    #[test]
+    fn l1_hash_cache_prefetches_across_boundary_and_rejects_truncation() {
+        let total = u64::from(MAX_HASH_RANGE) + 10;
+        let mut cache = L1HashCache::new(total);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let make = |idx: u64| {
+            let mut h = [0u8; 16];
+            h[..8].copy_from_slice(&idx.to_le_bytes());
+            h
+        };
+        let mut fetch = |start: u64, count: u32| -> Result<Vec<[u8; 16]>> {
+            calls.borrow_mut().push((start, count));
+            Ok((start..start + u64::from(count)).map(make).collect())
+        };
+
+        // First window prefetches full MAX_HASH_RANGE; second stays served from cache.
+        let r1 = cache.get_range(0, 8, &mut fetch).unwrap().to_vec();
+        let r2 = cache.get_range(8, 8, &mut fetch).unwrap().to_vec();
+        assert_eq!(*calls.borrow(), vec![(0, MAX_HASH_RANGE)]);
+        assert_eq!(r1[0], make(0));
+        assert_eq!(r2[7], make(15));
+
+        // Window straddling the 4096 boundary retains tail entries and fetches only the remaining 10.
+        let straddle = u64::from(MAX_HASH_RANGE) - 4;
+        let r3 = cache.get_range(straddle, 14, &mut fetch).unwrap().to_vec();
+        assert_eq!(*calls.borrow(), vec![(0, MAX_HASH_RANGE), (u64::from(MAX_HASH_RANGE), 10)]);
+        assert_eq!(r3.len(), 14);
+        assert_eq!(r3[0], make(straddle));
+        assert_eq!(r3[13], make(total - 1));
+
+        let mut bad_cache = L1HashCache::new(4);
+        let err = bad_cache.get_range(0, 4, |_, _| Ok(vec![[1; 16]; 3])).unwrap_err();
+        assert!(matches!(err, Error::Transport(ref m) if m.contains("truncated L1 HashRangeReply")));
     }
 }

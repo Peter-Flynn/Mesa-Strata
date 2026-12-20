@@ -113,6 +113,15 @@ pub fn parse_duration_secs(spec: &str) -> Result<u64, DurationError> {
     Ok(total)
 }
 
+/// Server staleness triggers at `now - newest > 2 * interval`, so `stale_after` maps to
+/// `ceil(stale_after / 2)` and regular schedules include `jitter`.
+pub fn effective_interval_secs(interval: u64, jitter: u64, stale_after: Option<u64>) -> u64 {
+    if let Some(sa) = stale_after {
+        return sa.div_ceil(2).max(1);
+    }
+    interval.saturating_add(jitter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +162,8 @@ mod tests {
         assert_eq!(parse_duration_secs(""), Err(DurationError::Invalid));
         assert_eq!(parse_duration_secs("5bogus"), Err(DurationError::Invalid));
         assert_eq!(parse_duration_secs("99999999999999999999w"), Err(DurationError::Overflow));
+        assert_eq!(effective_interval_secs(3_600, 300, None), 3_900);
+        assert_eq!(effective_interval_secs(3_600, 300, Some(7_200)), 3_600);
+        assert_eq!(effective_interval_secs(3_600, 300, Some(1)), 1);
     }
 }

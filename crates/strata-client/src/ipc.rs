@@ -30,6 +30,7 @@ pub enum CReq {
     BlockCheckpoint { seq: u64 },
     BlockCommit { generation: u64, interval_secs: Option<u64> },
     StartBlockRestore { source: String, snapshot: String, mode: BlockRestoreMode },
+    CheckBlockHead { source: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +46,7 @@ pub enum CResp {
     Committed { snapshot: String },
     Restored,
     Error { code: ErrorCode, message: String },
-    BlockReady { server_gen: u64, in_progress: bool },
+    BlockReady { server_gen: u64, head_snapshot: Option<String>, in_progress: bool },
     HashChunk { hashes: Vec<[u8; 16]> },
     CheckpointAck { seq: u64 },
     BlockRestoreReady { size_bytes: u64, block_size: u32 },
@@ -91,6 +92,7 @@ impl CReq {
             CReq::StartBlockRestore { source, snapshot, mode } => {
                 Enc::new(18).str(source, NAME_MAX).str(snapshot, SNAP_MAX).block_restore_mode(mode).finish()
             }
+            CReq::CheckBlockHead { source } => Enc::new(19).str(source, NAME_MAX).finish(),
         }
     }
 
@@ -134,6 +136,7 @@ impl CReq {
                 snapshot: d.str(SNAP_MAX)?,
                 mode: d.block_restore_mode()?,
             },
+            19 => CReq::CheckBlockHead { source: d.str(NAME_MAX)? },
             _ => return Err(Malformed("unknown request tag")),
         };
         d.finish()?;
@@ -166,7 +169,9 @@ impl CResp {
             CResp::Restored => Enc::new(9).finish(),
             CResp::Error { code, message } => Enc::new(10).code(*code).str(message, TEXT_MAX).finish(),
             CResp::Authenticated { role } => Enc::new(11).role(*role).finish(),
-            CResp::BlockReady { server_gen, in_progress } => Enc::new(12).u64(*server_gen).bool(*in_progress).finish(),
+            CResp::BlockReady { server_gen, head_snapshot, in_progress } => {
+                Enc::new(12).u64(*server_gen).opt_str(head_snapshot.as_deref(), SNAP_MAX).bool(*in_progress).finish()
+            }
             CResp::HashChunk { hashes } => Enc::new(13).hash_chunk(hashes).finish(),
             CResp::CheckpointAck { seq } => Enc::new(14).u64(*seq).finish(),
             CResp::BlockRestoreReady { size_bytes, block_size } => {
@@ -202,7 +207,9 @@ impl CResp {
             9 => CResp::Restored,
             10 => CResp::Error { code: d.code()?, message: d.str(TEXT_MAX)? },
             11 => CResp::Authenticated { role: d.role()? },
-            12 => CResp::BlockReady { server_gen: d.u64()?, in_progress: d.bool()? },
+            12 => {
+                CResp::BlockReady { server_gen: d.u64()?, head_snapshot: d.opt_str(SNAP_MAX)?, in_progress: d.bool()? }
+            }
             13 => CResp::HashChunk { hashes: d.hash_chunk()? },
             14 => CResp::CheckpointAck { seq: d.u64()? },
             15 => CResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
@@ -259,6 +266,7 @@ mod tests {
                 snapshot: "s2".into(),
                 mode: BlockRestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 8, 2)).collect() },
             },
+            CReq::CheckBlockHead { source: "vm1".into() },
         ];
         for r in reqs {
             assert_eq!(CReq::decode(&r.encode().unwrap()).unwrap(), r);
@@ -270,7 +278,8 @@ mod tests {
             CResp::Busy { retry_after_ms: 5 },
             CResp::Committed { snapshot: "s".into() },
             CResp::error(ErrorCode::Forbidden, "nope"),
-            CResp::BlockReady { server_gen: 7, in_progress: true },
+            CResp::BlockReady { server_gen: 7, head_snapshot: Some("strata-x-g7".into()), in_progress: true },
+            CResp::BlockReady { server_gen: 0, head_snapshot: None, in_progress: false },
             CResp::HashChunk { hashes: vec![[0xAB; 16]; HASH_CHUNK_MAX] },
             CResp::CheckpointAck { seq: 5 },
             CResp::BlockRestoreReady { size_bytes: 1 << 24, block_size: 65_536 },

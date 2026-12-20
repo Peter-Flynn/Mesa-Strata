@@ -59,16 +59,21 @@ impl From<BlockRestoreMode> for RestoreMode {
     }
 }
 
-pub fn sanitize_text(message: impl Into<String>) -> String {
-    let mut m: String = message.into().replace('\0', " ");
-    if m.len() > TEXT_MAX {
-        let mut cut = TEXT_MAX;
+pub fn sanitize_bounded(s: &str, max_bytes: usize) -> String {
+    let mut m = s.replace('\0', " ");
+    if m.len() > max_bytes {
+        let mut cut = max_bytes;
         while !m.is_char_boundary(cut) {
             cut -= 1;
         }
         m.truncate(cut);
     }
     m
+}
+
+pub fn sanitize_text(message: impl Into<String>) -> String {
+    let msg = message.into();
+    sanitize_bounded(&msg, TEXT_MAX)
 }
 
 const EMPTY_RESUME: ResumePoint = ResumePoint { fromguid: 0, toguid: 0, object: 0, offset: 0, raw: false };
@@ -676,6 +681,37 @@ impl LocalListener {
     }
 }
 
+#[cfg(unix)]
+pub fn accept_resilient<T>(
+    mut accept: impl FnMut() -> io::Result<T>,
+    mut on_transient: impl FnMut(&io::Error),
+) -> io::Result<T> {
+    loop {
+        match accept() {
+            Ok(v) => return Ok(v),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let errno = e.raw_os_error().map(rustix::io::Errno::from_raw_os_error);
+                if matches!(
+                    errno,
+                    Some(
+                        rustix::io::Errno::BADF
+                            | rustix::io::Errno::INVAL
+                            | rustix::io::Errno::NOTSOCK
+                            | rustix::io::Errno::OPNOTSUPP
+                    )
+                ) {
+                    return Err(e);
+                }
+                on_transient(&e);
+                if matches!(errno, Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +720,11 @@ mod tests {
     fn codec_roundtrip_and_strictness() {
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<LocalBuf>();
+
+        assert_eq!(sanitize_bounded("a\0b", 10), "a b");
+        // Multi-byte UTF-8 truncation must fall back to a valid char boundary.
+        assert_eq!(sanitize_bounded("ab€cd", 4), "ab");
+        assert_eq!(sanitize_bounded("ab€cd", 5), "ab€");
 
         let msg = Enc::new(7)
             .u64(42)
@@ -714,6 +755,34 @@ mod tests {
         assert!(d.finish().is_err());
 
         assert!(Enc::new(1).str(&"x".repeat(65), 64).finish().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accept_resilient_retries_transient_and_propagates_fatal() {
+        let mut step = 0u8;
+        let mut transients = 0usize;
+        let val = accept_resilient(
+            || {
+                step += 1;
+                match step {
+                    1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                    2 => Err(io::Error::from_raw_os_error(rustix::io::Errno::CONNABORTED.raw_os_error())),
+                    _ => Ok(42u32),
+                }
+            },
+            |_| transients += 1,
+        )
+        .unwrap();
+        assert_eq!(val, 42);
+        assert_eq!(transients, 1);
+
+        let err = accept_resilient::<()>(
+            || Err(io::Error::from_raw_os_error(rustix::io::Errno::BADF.raw_os_error())),
+            |_| panic!("fatal errno must not invoke on_transient"),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(rustix::io::Errno::BADF.raw_os_error()));
     }
 
     #[cfg(unix)]

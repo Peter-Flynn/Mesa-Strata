@@ -4,6 +4,10 @@ pub mod restore;
 pub mod resync;
 pub mod store;
 
+pub use resync::{
+    BlockWriteBatcher, BlockWriteSink, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, WindowBatcher, resync,
+};
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]

@@ -7,9 +7,9 @@
 //!       -> Challenge (5s TTL, single-use) -> VerifyClient -> Authenticated(client, Role)
 //! ```
 //!
-//! `Role::RestoreOnly` permits only `ListSources`, `ListSnapshots`, `HashRange` (snapshot),
-//! `BeginRestore`, `BeginBlockRanges`, `RestoreStatus`, and `Abort`; all mutating operations
-//! require `Role::ReadWrite`.
+//! `Role::RestoreOnly` permits only `ListSources`, `ListSnapshots`, `CheckBlockHead`, `HashRange`
+//! (snapshot), `BeginRestore`, `BeginBlockRanges`, `RestoreStatus`, and `Abort`; all mutating
+//! operations require `Role::ReadWrite`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -41,9 +41,9 @@ use crate::config::{ClientKeys, ServerConfig};
 use crate::mountd::MountClient;
 use crate::ops::{
     BlockOpenError, IN_PROGRESS_PROP, ListSourcesError, LocatedSource, RoClone, SourceSet, SourceTree,
-    destroy_ckpt_snapshots, finalize_block_rebase, finalize_head, finalize_rebase, full, is_ancestor, kind_matches,
-    kind_of, list_client_sources, locate_source, open_block_write, prune, rollback_block_member, set_block_rebase,
-    set_rebase, sibling, snapshot_info, sweep_clones, take_ckpt_snapshot,
+    check_block_head_of, destroy_ckpt_snapshots, finalize_block_rebase, finalize_head, finalize_rebase, full,
+    is_ancestor, kind_matches, kind_of, list_client_sources, locate_source, open_block_write, prune,
+    rollback_block_member, set_block_rebase, set_rebase, sibling, snapshot_info, sweep_clones, take_ckpt_snapshot,
 };
 
 const BUSY_RETRY_MS: u32 = 30_000;
@@ -1447,6 +1447,7 @@ impl Conn {
             }
             ZReq::ListSources => self.list_sources(),
             ZReq::ListSnapshots { source } => self.list_snapshots(&source),
+            ZReq::CheckBlockHead { source } => self.check_block_head(&source),
             ZReq::BeginBackup { source, kind, raw, geometry, base_gen } => {
                 self.begin_backup(source, kind, raw, geometry, base_gen)
             }
@@ -1677,6 +1678,33 @@ impl Conn {
         let mut out: Reply = set.snaps.iter().map(|(_, s)| (ZResp::Snapshot(snapshot_info(s)), None)).collect();
         out.push((ZResp::ListEnd, None));
         Ok(out)
+    }
+
+    fn check_block_head(&self, source: &str) -> Result<Reply, String> {
+        let client = self.authed()?.0.to_string();
+        let loc = match self.locate(source)? {
+            Ok(l) => l,
+            Err(r) => return Ok(r),
+        };
+        match loc {
+            LocatedSource::None => one(ZResp::BlockHead { server_gen: 0, head: None, in_progress: false }),
+            LocatedSource::Dataset(_) => err(
+                ErrorCode::Conflict,
+                format!("source {source} already exists as a dataset source; names must be disjoint"),
+            ),
+            LocatedSource::Block(set) => {
+                let client_blk = self.srv.cfg.client_blk(&client);
+                match check_block_head_of(&*self.srv.zfs, &client_blk, &set) {
+                    Ok(info) => one(ZResp::BlockHead {
+                        server_gen: info.server_gen,
+                        head: info.head,
+                        in_progress: info.in_progress,
+                    }),
+                    Err(e) => err(ErrorCode::Internal, e.to_string()),
+                }
+            }
+            LocatedSource::Collision { .. } => unreachable!(),
+        }
     }
 
     fn ready_dataset(&mut self) -> Result<Reply, String> {

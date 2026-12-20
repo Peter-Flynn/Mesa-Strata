@@ -107,16 +107,11 @@ fn recover_write_err(s: &mut Session, err: strata_proto::Error) -> CResp {
     CResp::error(code, msg)
 }
 
-// Waits for clean server EOF after Msg::Abort so callers (notably block_backup's stat.json
-// restore) only treat the abort as complete once strata-netd has finished ZReq::Abort.
-fn abort_session(s: &mut Session) -> CResp {
-    if let Err(e) = s.writer.send_now(&Msg::Abort) {
-        return CResp::error(ErrorCode::Internal, format!("sending Abort: {e}"));
-    }
-    match s.reader.recv_timeout(ABORT_WAIT_TIMEOUT) {
-        Err(strata_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => CResp::Ok,
-        Ok(other) => CResp::error(ErrorCode::Internal, format!("unexpected reply to Abort: {other:?}")),
-        Err(e) => CResp::error(ErrorCode::Internal, format!("waiting for Abort completion: {e}")),
+fn abort_resp(res: strata_proto::Result<()>) -> CResp {
+    match res {
+        Ok(()) => CResp::Ok,
+        Err(strata_proto::Error::Remote { code, message }) => CResp::error(code, message),
+        Err(e) => CResp::error(ErrorCode::Internal, format!("abort failed: {e}")),
     }
 }
 
@@ -284,7 +279,7 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
             }
             CReq::Abort => {
                 drop(pipe.take());
-                let resp = abort_session(s);
+                let resp = abort_resp(s.abort_and_wait(ABORT_WAIT_TIMEOUT));
                 reply(local, resp)?;
                 return Ok(false);
             }
@@ -373,6 +368,12 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         }
                         reply(&local, ready(r))?;
                     }
+                    CReq::CheckBlockHead { source } => match s.call_raw(&Msg::CheckBlockHead { source })? {
+                        Msg::BlockHead { server_gen: g, head, in_progress } => {
+                            reply(&local, CResp::BlockReady { server_gen: g, head_snapshot: head, in_progress })?;
+                        }
+                        other => reply(&local, msg_to_resp(other))?,
+                    },
                     CReq::BeginBlockBackup { source, geometry, base_gen } => {
                         s.writer.set_compression(st.compression);
                         let r = s.call_raw(&Msg::BeginBackup {
@@ -383,9 +384,16 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                             base_gen,
                         })?;
                         match r {
-                            Msg::Ready { server_gen: g, in_progress, .. } => {
+                            Msg::Ready { server_gen: g, head, in_progress, .. } => {
                                 server_gen = g;
-                                reply(&local, CResp::BlockReady { server_gen: g, in_progress })?;
+                                reply(
+                                    &local,
+                                    CResp::BlockReady {
+                                        server_gen: g,
+                                        head_snapshot: head.map(|h| h.name),
+                                        in_progress,
+                                    },
+                                )?;
                             }
                             other => reply(&local, msg_to_resp(other))?,
                         }
@@ -508,7 +516,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         other => reply(&local, msg_to_resp(other))?,
                     },
                     CReq::Abort => {
-                        let resp = abort_session(s);
+                        let resp = abort_resp(s.abort_and_wait(ABORT_WAIT_TIMEOUT));
                         sess = None;
                         reply(&local, resp)?;
                     }

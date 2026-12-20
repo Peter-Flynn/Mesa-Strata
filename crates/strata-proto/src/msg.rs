@@ -204,6 +204,14 @@ pub enum Msg {
         snapshot: String,
     },
     Rebased,
+    CheckBlockHead {
+        source: String,
+    },
+    BlockHead {
+        server_gen: u64,
+        head: Option<String>,
+        in_progress: bool,
+    },
 }
 
 pub const MAX_MSG: usize = 1 << 20;
@@ -221,6 +229,14 @@ pub fn encode(msg: &Msg, out: &mut Vec<u8>) {
 
 pub fn decode(bytes: &[u8]) -> Result<Msg, postcard::Error> {
     postcard::from_bytes(bytes)
+}
+
+pub fn select_snapshot<'a>(snaps: &'a [SnapshotInfo], source: &str, want: &str) -> Result<&'a SnapshotInfo, String> {
+    if want == "latest" {
+        snaps.last().ok_or_else(|| format!("the server has no snapshots of {source:?}"))
+    } else {
+        snaps.iter().find(|s| s.name == want).ok_or_else(|| format!("no snapshot {want} of {source}"))
+    }
 }
 
 pub fn format_sources_table(rows: &[SourceInfo]) -> String {
@@ -304,6 +320,9 @@ mod tests {
                 resume: Some(ResumePoint { fromguid: 1, toguid: 2, object: 3, offset: 4, raw: false }),
                 in_progress: true,
             },
+            Msg::CheckBlockHead { source: "vm1".into() },
+            Msg::BlockHead { server_gen: 7, head: Some("strata-x-g7".into()), in_progress: false },
+            Msg::BlockHead { server_gen: 0, head: None, in_progress: false },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -316,5 +335,17 @@ mod tests {
             rest = &rest[4 + len..];
         }
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn select_snapshot_latest_named_and_missing() {
+        let snaps = vec![
+            SnapshotInfo { name: "s1".into(), guid: 1, generation: 1, unix_time: 10, used_bytes: 0 },
+            SnapshotInfo { name: "s2".into(), guid: 2, generation: 2, unix_time: 20, used_bytes: 0 },
+        ];
+        assert_eq!(select_snapshot(&snaps, "vm1", "latest").unwrap().name, "s2");
+        assert_eq!(select_snapshot(&snaps, "vm1", "s1").unwrap().name, "s1");
+        assert!(select_snapshot(&snaps, "vm1", "missing").is_err());
+        assert!(select_snapshot(&[], "vm1", "latest").is_err());
     }
 }

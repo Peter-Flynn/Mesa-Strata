@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 
 use crate::hash::{
-    GROUP_BLOCKS, HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES, block_count,
-    block_len, canonical_hash, group_count, group_hash, valid_block_size,
+    GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
+    block_count, block_len, canonical_hash, group_count, group_hash, valid_block_size,
 };
 use crate::pipe::ReadOp;
 use crate::{Error, Result};
@@ -398,8 +398,7 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     let mut read_buf = vec![0u8; blocks_per_read * bs_u];
     let mut local_l0: Vec<[u8; 16]> = Vec::with_capacity((DELTA_WINDOW_GROUPS * gb) as usize);
     let mut local_l1: Vec<[u8; 16]> = Vec::with_capacity(DELTA_WINDOW_GROUPS as usize);
-    let mut remote_l1_buf: Vec<[u8; 16]> = Vec::new();
-    let mut remote_l1_start = 0u64;
+    let mut remote_l1_cache = L1HashCache::new(n_groups);
     let mut diff_ranges: Vec<(u64, u32)> = Vec::new();
     let mut expected_blocks: BTreeMap<u64, [u8; 16]> = BTreeMap::new();
     let mut pending_zero: Option<(u64, u64)> = None;
@@ -435,34 +434,8 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             local_l1.push(group_hash(&local_l0[b_start..b_end]));
         }
 
-        // Prefetch remote L1 hashes in MAX_HASH_RANGE (4,096-group = 64 KiB = 4 GiB) chunks
-        // across 256-group scan windows while keeping delta RAM strictly below 1 MiB.
-        let cached_end = remote_l1_start + remote_l1_buf.len() as u64;
-        if win_end_g > cached_end {
-            let keep_from = (win_start_g.saturating_sub(remote_l1_start)) as usize;
-            if keep_from < remote_l1_buf.len() {
-                remote_l1_buf.drain(..keep_from);
-            } else {
-                remote_l1_buf.clear();
-            }
-            remote_l1_start = win_start_g;
-            let fetch_start = remote_l1_start + remote_l1_buf.len() as u64;
-            let fetch_count = (n_groups - fetch_start).min(u64::from(MAX_HASH_RANGE)) as u32;
-            let fetched = transport.hash_range(1, fetch_start, fetch_count)?;
-            if fetched.len() != fetch_count as usize {
-                return Err(Error::Transport(format!(
-                    "truncated L1 HashRangeReply from server: expected {fetch_count} entries, got {}",
-                    fetched.len()
-                )));
-            }
-            if remote_l1_buf.is_empty() {
-                remote_l1_buf = fetched;
-            } else {
-                remote_l1_buf.extend_from_slice(&fetched);
-            }
-        }
-        let l1_off = (win_start_g - remote_l1_start) as usize;
-        let remote_l1 = &remote_l1_buf[l1_off..l1_off + g_count];
+        let remote_l1 =
+            remote_l1_cache.get_range(win_start_g, g_count, |start, count| transport.hash_range(1, start, count))?;
 
         let mut gi = 0usize;
         while gi < g_count {

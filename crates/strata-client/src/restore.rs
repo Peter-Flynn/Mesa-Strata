@@ -65,12 +65,7 @@ pub(crate) fn select_snapshot<'a>(
     source: &str,
     want: Option<&str>,
 ) -> anyhow::Result<&'a SnapshotInfo> {
-    let want = want.unwrap_or("latest");
-    if want == "latest" {
-        snaps.last().context("the server has no snapshots of this source")
-    } else {
-        snaps.iter().find(|s| s.name == want).with_context(|| format!("no snapshot {want} of {source}"))
-    }
+    strata_proto::msg::select_snapshot(snaps, source, want.unwrap_or("latest")).map_err(anyhow::Error::msg)
 }
 
 pub fn source_kind(net: &NetClient, source: &str) -> anyhow::Result<Option<strata_proto::msg::SourceKind>> {

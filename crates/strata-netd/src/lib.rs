@@ -222,6 +222,20 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 };
                 s.writer.send_now(&reply)?;
             }
+            Msg::CheckBlockHead { source } => {
+                if !valid_name(&source) {
+                    s.writer
+                        .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: "invalid source name".into() })?;
+                    continue;
+                }
+                let reply = match z.call(&ZReq::CheckBlockHead { source })? {
+                    ZResp::BlockHead { server_gen, head, in_progress } => {
+                        Msg::BlockHead { server_gen, head, in_progress }
+                    }
+                    other => zresp_to_msg(other),
+                };
+                s.writer.send_now(&reply)?;
+            }
             Msg::BeginBackup { source, kind, raw, geometry, base_gen } => {
                 if backup.is_some() {
                     bail!("BeginBackup during a backup");
@@ -715,29 +729,10 @@ pub fn accept_loop(
         if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Ok(());
         }
-        let (tcp, peer) = match listener.accept() {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let errno = e.raw_os_error().map(rustix::io::Errno::from_raw_os_error);
-                if matches!(
-                    errno,
-                    Some(
-                        rustix::io::Errno::BADF
-                            | rustix::io::Errno::INVAL
-                            | rustix::io::Errno::NOTSOCK
-                            | rustix::io::Errno::OPNOTSUPP
-                    )
-                ) {
-                    return Err(e.into());
-                }
-                log::warn!("strata-netd accept failed: {e}");
-                if matches!(errno, Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                continue;
-            }
-        };
+        let (tcp, peer) = strata_proto::local::accept_resilient(
+            || listener.accept(),
+            |e| log::warn!("strata-netd accept failed: {e}"),
+        )?;
         if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Ok(());
         }

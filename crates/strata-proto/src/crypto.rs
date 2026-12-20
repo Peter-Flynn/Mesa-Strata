@@ -336,6 +336,20 @@ impl RestoreToken {
         Ok(Self(out))
     }
 
+    pub fn parse_cli_arg(spec: &str) -> Result<Self, String> {
+        Self::parse_cli_arg_from(spec, std::io::stdin().lock())
+    }
+
+    fn parse_cli_arg_from(spec: &str, mut stdin: impl std::io::Read) -> Result<Self, String> {
+        if spec == "-" {
+            let mut text = Zeroizing::new(String::new());
+            stdin.read_to_string(&mut text).map_err(|e| format!("reading restore token from stdin: {e}"))?;
+            Self::parse(&text)
+        } else {
+            Self::parse(spec)
+        }
+    }
+
     pub fn derive_seed(&self) -> Ed25519Seed {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, RESTORE_HKDF_SALT);
         let prk = salt.extract(&self.0);
@@ -560,6 +574,13 @@ mod tests {
 
         let relaxed = enc.to_lowercase().replace('-', " ").replace('0', "o").replace('1', "l");
         assert_eq!(RestoreToken::parse(&relaxed).unwrap().derive_public_key(), tok.derive_public_key());
+        assert_eq!(RestoreToken::parse_cli_arg(&enc).unwrap().derive_public_key(), tok.derive_public_key());
+        assert_eq!(
+            RestoreToken::parse_cli_arg_from("-", format!("  {}\n", enc.as_str()).as_bytes())
+                .unwrap()
+                .derive_public_key(),
+            tok.derive_public_key()
+        );
 
         let mut bad = enc.as_bytes().to_vec();
         bad[0] = if bad[0] == b'A' { b'B' } else { b'A' };

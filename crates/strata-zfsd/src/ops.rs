@@ -359,16 +359,62 @@ pub fn set_block_rebase(zfs: &dyn Zfs, mount: &MountClient, set: &SourceSet, nam
     Ok(())
 }
 
+pub enum BlockRebaseState {
+    None,
+    Stale,
+    Pending { origin_snap: String, head: Option<(String, u64)> },
+}
+
+/// Read-only inspection of `strata:rebase:<source>` on `<client>/blk` against an already-loaded
+/// `SourceSet` (zero ZFS property mutations). Shared by `check_block_head_of` and `open_block_write`
+/// so both report identical effective head state.
+pub fn inspect_block_rebase(zfs: &dyn Zfs, client_blk: &str, set: &SourceSet) -> Result<BlockRebaseState, ZfsError> {
+    let Some((recorded, origin_snap)) = read_block_rebase(zfs, client_blk, &set.source)? else {
+        return Ok(BlockRebaseState::None);
+    };
+    if set.generation() > recorded {
+        return Ok(BlockRebaseState::Stale);
+    }
+    let head = set.snaps.iter().find(|(m, s)| full(m, &s.name) == origin_snap).map(|(_, s)| (s.name.clone(), s.guid));
+    Ok(BlockRebaseState::Pending { origin_snap, head })
+}
+
+pub struct BlockHeadInfo {
+    pub server_gen: u64,
+    pub head: Option<String>,
+    pub in_progress: bool,
+}
+
+/// Strictly read-only head check for a block source (zero ZFS TXGs or mounts). Reports the
+/// pending rebase target's bare snapshot name when a pending rebase exists (`None` if the target
+/// snapshot vanished) so callers never mistake a pending rebase for an unchanged head.
+pub fn check_block_head_of(zfs: &dyn Zfs, client_blk: &str, set: &SourceSet) -> Result<BlockHeadInfo, ZfsError> {
+    let mut in_progress = false;
+    for m in &set.members {
+        if zfs.get_prop(m, IN_PROGRESS_PROP)?.is_some() {
+            in_progress = true;
+            break;
+        }
+    }
+    let head = match inspect_block_rebase(zfs, client_blk, set)? {
+        BlockRebaseState::Pending { head, .. } => head.map(|(name, _)| name),
+        BlockRebaseState::None | BlockRebaseState::Stale => set.head().map(|(_, s)| s.name.clone()),
+    };
+    Ok(BlockHeadInfo { server_gen: set.generation(), head, in_progress })
+}
+
 /// Clears `strata:rebase:<source>` on `blk/` once a generation newer than the recorded rebase
 /// generation has committed. Returns `Some(origin_snap)` while the rebase is still pending.
 pub fn finalize_block_rebase(zfs: &dyn Zfs, client_blk: &str, source: &str) -> anyhow::Result<Option<String>> {
-    let Some((recorded, target)) = read_block_rebase(zfs, client_blk, source)? else { return Ok(None) };
     let set = SourceSet::load(zfs, client_blk, source)?;
-    if set.generation() <= recorded {
-        return Ok(Some(target));
+    match inspect_block_rebase(zfs, client_blk, &set)? {
+        BlockRebaseState::None => Ok(None),
+        BlockRebaseState::Pending { origin_snap, .. } => Ok(Some(origin_snap)),
+        BlockRebaseState::Stale => {
+            zfs.inherit(client_blk, &marker_prop(source))?;
+            Ok(None)
+        }
     }
-    zfs.inherit(client_blk, &marker_prop(source))?;
-    Ok(None)
 }
 
 pub fn sweep_clones(zfs: &dyn Zfs, mount: &MountClient, clones_root: &str) -> anyhow::Result<usize> {
@@ -561,8 +607,15 @@ pub fn open_block_write(
             "no block dataset tree for client {client}; strata-init creates it"
         )));
     }
-    let rebase_target = finalize_block_rebase(zfs, &client_blk, source)?;
     let set = SourceSet::load(zfs, &client_blk, source)?;
+    let pending_rebase = match inspect_block_rebase(zfs, &client_blk, &set)? {
+        BlockRebaseState::None => None,
+        BlockRebaseState::Stale => {
+            zfs.inherit(&client_blk, &marker_prop(source))?;
+            None
+        }
+        BlockRebaseState::Pending { origin_snap, head } => Some((origin_snap, head)),
+    };
     if let Err(e) = finalize_head(zfs, &set) {
         log::warn!("{client_blk}/{source}: repairing holds: {e}");
     }
@@ -640,14 +693,15 @@ pub fn open_block_write(
                         drop(dir_fd);
                         return Err(e.into());
                     }
-                    let rebase_pending = rebase_target.is_some();
-                    let rebase_head = rebase_target.as_deref().and_then(|orig| {
-                        set.snaps.iter().find(|(m, s)| full(m, &s.name) == orig).map(|(_, s)| (s.name.clone(), s.guid))
-                    });
+                    let rebase_pending = pending_rebase.is_some();
+                    let head = match pending_rebase {
+                        Some((_, rebase_head)) => rebase_head,
+                        None => head_ref,
+                    };
                     return Ok(OpenedBlockWrite {
                         target_ds: ip_ds,
                         generation: server_gen,
-                        head: if rebase_pending { rebase_head } else { head_ref },
+                        head,
                         in_progress: has_ckpt,
                         rebase_pending,
                         dir_fd,
@@ -665,11 +719,10 @@ pub fn open_block_write(
         }
     }
 
-    if let Some(origin_snap) = rebase_target {
-        let Some((_, origin_s)) = set.snaps.iter().find(|(m, s)| full(m, &s.name) == origin_snap) else {
+    if let Some((origin_snap, rebase_head)) = pending_rebase {
+        let Some(rebase_head) = rebase_head else {
             return Err(BlockOpenError::NotFound(format!("rebase target {origin_snap} no longer exists")));
         };
-        let rebase_head = (origin_s.name.clone(), origin_s.guid);
         let target_ds = sibling(&client_blk, source, next_gen);
         if zfs.exists(&target_ds)? {
             // Leftover sibling from a crash during copy_to or between inherit and snapshot.
@@ -1114,5 +1167,49 @@ mod tests {
         assert_eq!(g3.store.read_block(1, &mut out).unwrap(), h1);
         let names: Vec<String> = z.snapshots(&ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["strata-20260101T000000Z-g1", "strata-20260101T000001Z-g2"]);
+    }
+
+    #[test]
+    fn check_block_head_reports_head_rebase_and_in_progress_read_only() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/nas", &[]).unwrap();
+        z.create("tank/strata/nas/blk", &[]).unwrap();
+        z.create("tank/strata/nas/blk/vm1", &[]).unwrap();
+        let s1 = "strata-20260101T000000Z-g1";
+        let s2 = "strata-20260101T000001Z-g2";
+        z.snapshot(&[full("tank/strata/nas/blk/vm1", s1)], &[]).unwrap();
+        z.snapshot(&[full("tank/strata/nas/blk/vm1", s2)], &[]).unwrap();
+
+        let set = SourceSet::load(&z, "tank/strata/nas/blk", "vm1").unwrap();
+        let info = check_block_head_of(&z, "tank/strata/nas/blk", &set).unwrap();
+        assert_eq!((info.server_gen, info.head.as_deref(), info.in_progress), (2, Some(s2), false));
+
+        // Active pending rebase onto s1 reports s1 without mutating properties.
+        let marker = format!("2 {}", full("tank/strata/nas/blk/vm1", s1));
+        z.set_props("tank/strata/nas/blk", &[("strata:rebase:vm1", marker.as_str())]).unwrap();
+        let info = check_block_head_of(&z, "tank/strata/nas/blk", &set).unwrap();
+        assert_eq!((info.server_gen, info.head.as_deref(), info.in_progress), (2, Some(s1), false));
+        assert_eq!(z.get_prop("tank/strata/nas/blk", "strata:rebase:vm1").unwrap().as_deref(), Some(marker.as_str()));
+
+        // Pending rebase whose target snapshot vanished fails closed with head=None.
+        let missing = "2 tank/strata/nas/blk/vm1@strata-20260101T000000Z-g99";
+        z.set_props("tank/strata/nas/blk", &[("strata:rebase:vm1", missing)]).unwrap();
+        let info = check_block_head_of(&z, "tank/strata/nas/blk", &set).unwrap();
+        assert_eq!((info.server_gen, info.head, info.in_progress), (2, None, false));
+
+        // Stale rebase marker (recorded_gen < current gen) reports active head and stays untouched.
+        let stale = format!("1 {}", full("tank/strata/nas/blk/vm1", s1));
+        z.set_props("tank/strata/nas/blk", &[("strata:rebase:vm1", stale.as_str())]).unwrap();
+        let info = check_block_head_of(&z, "tank/strata/nas/blk", &set).unwrap();
+        assert_eq!((info.server_gen, info.head.as_deref(), info.in_progress), (2, Some(s2), false));
+        assert_eq!(z.get_prop("tank/strata/nas/blk", "strata:rebase:vm1").unwrap().as_deref(), Some(stale.as_str()));
+
+        // strata:in_progress on any member sets in_progress=true.
+        z.set_props("tank/strata/nas/blk/vm1", &[(IN_PROGRESS_PROP, "3")]).unwrap();
+        let info = check_block_head_of(&z, "tank/strata/nas/blk", &set).unwrap();
+        assert!(info.in_progress);
     }
 }

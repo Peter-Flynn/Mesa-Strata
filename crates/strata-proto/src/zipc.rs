@@ -35,6 +35,7 @@ pub enum ZReq {
     BlockCheckpoint { seq: u64 },
     HashRange { source: Option<String>, snapshot: Option<String>, level: u8, start_index: u64, count: u32 },
     BeginBlockRanges { source: String, snapshot: String, ranges: Vec<(u64, u32)> },
+    CheckBlockHead { source: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +59,7 @@ pub enum ZResp {
     CheckpointAck { seq: u64 },
     HashChunk { hashes: Vec<[u8; 16]> },
     BlockRestoreReady { size_bytes: u64, block_size: u32 },
+    BlockHead { server_gen: u64, head: Option<String>, in_progress: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +146,7 @@ impl ZReq {
             ZReq::BeginBlockRanges { source, snapshot, ranges } => {
                 Enc::new(20).str(source, NAME_MAX).str(snapshot, SNAP_MAX).block_ranges(ranges).finish()
             }
+            ZReq::CheckBlockHead { source } => Enc::new(21).str(source, NAME_MAX).finish(),
         }
     }
 
@@ -194,6 +197,7 @@ impl ZReq {
                 snapshot: d.str(SNAP_MAX)?,
                 ranges: d.block_ranges()?,
             },
+            21 => ZReq::CheckBlockHead { source: d.str(NAME_MAX)? },
             _ => return Err(Malformed("unknown request tag")),
         };
         d.finish()?;
@@ -237,6 +241,9 @@ impl ZResp {
             ZResp::BlockRestoreReady { size_bytes, block_size } => {
                 Enc::new(19).u64(*size_bytes).u32(*block_size).finish()
             }
+            ZResp::BlockHead { server_gen, head, in_progress } => {
+                Enc::new(20).u64(*server_gen).opt_str(head.as_deref(), SNAP_MAX).bool(*in_progress).finish()
+            }
         }
     }
 
@@ -277,6 +284,7 @@ impl ZResp {
             17 => ZResp::CheckpointAck { seq: d.u64()? },
             18 => ZResp::HashChunk { hashes: d.hash_chunk()? },
             19 => ZResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
+            20 => ZResp::BlockHead { server_gen: d.u64()?, head: d.opt_str(SNAP_MAX)?, in_progress: d.bool()? },
             _ => return Err(Malformed("unknown response tag")),
         };
         d.finish()?;
@@ -385,6 +393,7 @@ mod tests {
                 snapshot: "strata-x-g1".into(),
                 ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect(),
             },
+            ZReq::CheckBlockHead { source: "vm1".into() },
         ];
         for r in reqs {
             assert_eq!(ZReq::decode(&r.encode().unwrap()).unwrap(), r);
@@ -413,6 +422,8 @@ mod tests {
             ZResp::CheckpointAck { seq: 11 },
             ZResp::HashChunk { hashes: vec![[0xAA; 16]; HASH_CHUNK_MAX] },
             ZResp::BlockRestoreReady { size_bytes: 1 << 24, block_size: 65_536 },
+            ZResp::BlockHead { server_gen: 7, head: Some("strata-x-g7".into()), in_progress: false },
+            ZResp::BlockHead { server_gen: 0, head: None, in_progress: true },
         ];
         for r in resps {
             assert_eq!(ZResp::decode(&r.encode().unwrap()).unwrap(), r);
