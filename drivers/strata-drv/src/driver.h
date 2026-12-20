@@ -11,12 +11,15 @@
  *   volumes; zero allocations on the I/O hot path).
  * - Lock order:
  *   - g_Global.BootGuardLock is a leaf lock serializing StrataBootReinit and
- *     StrataResetBootStrikes (never nested with VolumeListLock or StateLock).
+ *     StrataResetBootStrikes (never nested with VolumeListLock, ReconcileLock, or StateLock).
  *   - g_Global.VolumeListLock is a leaf lock protecting VolumeList (sorted by ascending
  *     InstanceId) and AttachedVolumeCount. VolumeListLock is NEVER held while acquiring
- *     vol->StateLock or calling StrataDrainWritePath(); callers WdfObjectReference
- *     vol->Device under VolumeListLock, release it, then acquire vol->StateLock.
- * - Neither VolumeListLock nor StateLock is touched in StrataPreprocessWrite or
+ *     vol->ReconcileLock, vol->StateLock, or calling StrataDrainWritePath(); callers
+ *     WdfObjectReference vol->Device under VolumeListLock, release it, then acquire locks.
+ *   - vol->ReconcileLock -> vol->StateLock serializes StrataReconcileVolumeSize. ReconcileLock
+ *     is NEVER acquired in StrataEvtSelfManagedIoCleanup or while holding TeardownRundown,
+ *     and is released before acquiring VolumeListLock or calling StrataFreeBitmapState().
+ * - Neither VolumeListLock, ReconcileLock, nor StateLock is touched in StrataPreprocessWrite or
  *   StrataPreprocessDeviceControl (<= DISPATCH_LEVEL).
  * - Write-path synchronization uses one permanent TeardownRundown (run down strictly once
  *   in StrataEvtSelfManagedIoCleanup) paired with a monotonic 64-bit ActiveGen and per-CPU
@@ -61,8 +64,10 @@ typedef struct _STRATA_GLOBAL_CTX {
 extern STRATA_GLOBAL_CTX g_Global;
 
 typedef struct _STRATA_CPU_SLOT {
-    DECLSPEC_CACHEALIGN volatile LONG Ref[2];
+    volatile LONG Ref[2];
+    UCHAR Pad[SYSTEM_CACHE_ALIGNMENT_SIZE - (2u * sizeof(LONG))];
 } STRATA_CPU_SLOT, *PSTRATA_CPU_SLOT;
+C_ASSERT(sizeof(STRATA_CPU_SLOT) == SYSTEM_CACHE_ALIGNMENT_SIZE);
 
 typedef struct _STRATA_WRITE_GUARD {
     ULONG Cpu;
@@ -81,6 +86,7 @@ typedef struct _STRATA_VOLUME_CTX {
     /* STRATA_BITMAP_STATE *, published via WritePointerRelease / ReadPointerAcquire. */
     PVOID volatile ActiveState;
     KMUTEX StateLock;
+    KMUTEX ReconcileLock;
     WDFWORKITEM ResizeWorkItem;
     volatile LONG ResizePending;
     volatile LONG64 VolsnapFlushSeq;
@@ -107,11 +113,27 @@ _IRQL_requires_max_(PASSIVE_LEVEL) _Acquires_lock_(Vol->StateLock) STRATA_INLINE
     _Analysis_assume_lock_acquired_(Vol->StateLock);
 }
 
-_IRQL_requires_max_(PASSIVE_LEVEL) _Releases_lock_(Vol->StateLock) STRATA_INLINE VOID
+_IRQL_requires_max_(PASSIVE_LEVEL) _Requires_lock_held_(Vol->StateLock)
+_Releases_lock_(Vol->StateLock) STRATA_INLINE VOID
     StrataUnlockVolumeState(_Inout_ PSTRATA_VOLUME_CTX Vol)
 {
     (VOID) KeReleaseMutex(&Vol->StateLock, FALSE);
     _Analysis_assume_lock_released_(Vol->StateLock);
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL) _Acquires_lock_(Vol->ReconcileLock) STRATA_INLINE VOID
+    StrataLockReconcile(_Inout_ PSTRATA_VOLUME_CTX Vol)
+{
+    (VOID) KeWaitForSingleObject(&Vol->ReconcileLock, Executive, KernelMode, FALSE, NULL);
+    _Analysis_assume_lock_acquired_(Vol->ReconcileLock);
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL) _Requires_lock_held_(Vol->ReconcileLock)
+_Releases_lock_(Vol->ReconcileLock) STRATA_INLINE VOID
+    StrataUnlockReconcile(_Inout_ PSTRATA_VOLUME_CTX Vol)
+{
+    (VOID) KeReleaseMutex(&Vol->ReconcileLock, FALSE);
+    _Analysis_assume_lock_released_(Vol->ReconcileLock);
 }
 
 DRIVER_INITIALIZE DriverEntry;

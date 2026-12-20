@@ -24,7 +24,7 @@ CPPCHECK_COMMON := --std=c11 --enable=warning,style,performance,portability \
 
 CPPCHECK_WDK_DEFS := -D_KERNEL_MODE \
                      -D'WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(t,f)=' \
-                     -D'DECLSPEC_CACHEALIGN=' \
+                     -D'SYSTEM_CACHE_ALIGNMENT_SIZE=64' \
                      -D'_IRQL_requires_(x)=' -D'_IRQL_requires_max_(x)=' \
                      -D'_Requires_lock_held_(x)=' -D'_Acquires_lock_(x)=' -D'_Releases_lock_(x)=' \
                      -D'_Analysis_assume_lock_acquired_(x)=' \

@@ -30,8 +30,8 @@ _Use_decl_annotations_ NTSTATUS StrataAllocBitmapState(STRATA_U64 VolumeSizeByte
         return STATUS_INTEGER_OVERFLOW;
     }
 
-    STRATA_BITMAP_STATE *state =
-        (STRATA_BITMAP_STATE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, totalBytes, STRATA_POOL_TAG);
+    STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, totalBytes, STRATA_POOL_TAG);
     if (state == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -230,14 +230,41 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
         return;
     }
 
+    BOOLEAN activated = FALSE;
+    STRATA_BITMAP_STATE *oldState = NULL;
+    STRATA_BITMAP_STATE *unusedNew = NULL;
+
+    StrataLockReconcile(Vol);
+
+    /* Hold TeardownRundown across StrataQueryVolumeLength so WDFIOTARGET cannot tear down. */
+    PEX_RUNDOWN_REF_CACHE_AWARE rundown = NULL;
+    StrataLockVolumeState(Vol);
+    if (ReadAcquire(&Vol->TrackingEligible) != 0 && Vol->TeardownRundown != NULL) {
+        PEX_RUNDOWN_REF_CACHE_AWARE candidate = Vol->TeardownRundown;
+        if (ExAcquireRundownProtectionCacheAware(candidate)) {
+            rundown = candidate;
+        }
+    }
+    StrataUnlockVolumeState(Vol);
+
+    if (rundown == NULL) {
+        StrataUnlockReconcile(Vol);
+        return;
+    }
+
     ULONG64 curSize = 0ULL;
-    if (!NT_SUCCESS(StrataQueryVolumeLength(Vol->Device, &curSize))) {
+    NTSTATUS lenStatus = StrataQueryVolumeLength(Vol->Device, &curSize);
+    /* Release rundown before StateLock; SelfManagedIoCleanup waits on rundown under StateLock. */
+    ExReleaseRundownProtectionCacheAware(rundown);
+    if (!NT_SUCCESS(lenStatus)) {
+        StrataUnlockReconcile(Vol);
         return;
     }
 
     StrataLockVolumeState(Vol);
     if (ReadAcquire(&Vol->TrackingEligible) == 0) {
         StrataUnlockVolumeState(Vol);
+        StrataUnlockReconcile(Vol);
         return;
     }
     STRATA_BITMAP_STATE *cur = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
@@ -247,6 +274,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     StrataUnlockVolumeState(Vol);
 
     if (!needsAlloc) {
+        StrataUnlockReconcile(Vol);
         return;
     }
 
@@ -258,43 +286,47 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
             StrataCbtMarkResyncRequired(cur);
         }
         StrataUnlockVolumeState(Vol);
+        StrataUnlockReconcile(Vol);
         return;
     }
-
-    BOOLEAN activated = FALSE;
-    STRATA_BITMAP_STATE *oldState = NULL;
 
     StrataLockVolumeState(Vol);
     if (ReadAcquire(&Vol->TrackingEligible) == 0) {
-        StrataUnlockVolumeState(Vol);
-        StrataFreeBitmapState(newState);
-        return;
-    }
-    oldState = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
-    if (oldState == NULL && ReadAcquire(&Vol->TrackingActive) == 0) {
-        WritePointerRelease(&Vol->ActiveState, newState);
-        WriteRelease(&Vol->TrackingActive, 1);
-        activated = TRUE;
-    } else if (oldState != NULL && ReadAcquire(&Vol->TrackingActive) != 0 &&
-               oldState->VolumeSizeBytes != curSize) {
-        /* Publish newState and drain old writers BEFORE CopyForResize reads oldState. */
-        WritePointerRelease(&Vol->ActiveState, newState);
-        StrataDrainWritePath(Vol);
-        StrataCbtCopyForResize(newState, oldState);
-        if (ReadAcquire(&Vol->Suppressed) == 0) {
-            Vol->OwnerFile = NULL;
-        }
+        unusedNew = newState;
     } else {
-        StrataUnlockVolumeState(Vol);
-        StrataFreeBitmapState(newState);
-        return;
+        STRATA_BITMAP_STATE *existing =
+            (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
+        if (existing == NULL && ReadAcquire(&Vol->TrackingActive) == 0) {
+            WritePointerRelease(&Vol->ActiveState, newState);
+            WriteRelease(&Vol->TrackingActive, 1);
+            activated = TRUE;
+        } else if (existing != NULL && ReadAcquire(&Vol->TrackingActive) != 0 &&
+                   existing->VolumeSizeBytes != curSize) {
+            /* Publish newState and drain old writers BEFORE CopyForResize reads existing. */
+            WritePointerRelease(&Vol->ActiveState, newState);
+            StrataDrainWritePath(Vol);
+            StrataCbtCopyForResize(newState, existing);
+            if (ReadAcquire(&Vol->Suppressed) == 0) {
+                Vol->OwnerFile = NULL;
+            }
+            oldState = existing;
+        } else {
+            unusedNew = newState;
+        }
     }
     StrataUnlockVolumeState(Vol);
+    StrataUnlockReconcile(Vol);
+
+    if (unusedNew != NULL) {
+        StrataFreeBitmapState(unusedNew);
+        return;
+    }
 
     if (activated) {
         /* Assign InstanceId under VolumeListLock so VolumeList stays sorted by ascending ID. */
         WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
-        if (!Vol->InVolumeList && ReadAcquire(&Vol->TrackingActive) != 0) {
+        if (!Vol->InVolumeList && ReadAcquire(&Vol->TrackingEligible) != 0 &&
+            ReadAcquire(&Vol->TrackingActive) != 0) {
             Vol->InstanceId = (ULONG64)InterlockedIncrement64(&g_Global.NextInstanceId);
             InsertTailList(&g_Global.VolumeList, &Vol->ListEntry);
             g_Global.AttachedVolumeCount++;
@@ -350,6 +382,7 @@ _Use_decl_annotations_ NTSTATUS StrataEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_
     vol->Device = device;
     InitializeListHead(&vol->ListEntry);
     KeInitializeMutex(&vol->StateLock, 0u);
+    KeInitializeMutex(&vol->ReconcileLock, 0u);
 
     /* Never fail DeviceAdd on OOM after WdfDeviceCreate (fail open to avoid boot 0x7B). */
     if (g_Global.PassthroughMode) {
@@ -366,8 +399,8 @@ _Use_decl_annotations_ NTSTATUS StrataEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_
         return STATUS_SUCCESS;
     }
 
-    PSTRATA_CPU_SLOT slots =
-        (PSTRATA_CPU_SLOT)ExAllocatePool2(POOL_FLAG_NON_PAGED, slotsBytes, STRATA_POOL_TAG);
+    PSTRATA_CPU_SLOT slots = (PSTRATA_CPU_SLOT)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, slotsBytes, STRATA_POOL_TAG);
     if (slots == NULL) {
         return STATUS_SUCCESS;
     }
@@ -441,7 +474,7 @@ _Use_decl_annotations_ VOID StrataEvtSelfManagedIoCleanup(WDFDEVICE Device)
 
     /*
      * TeardownRundown is now permanently run down, so no new ResizeWorkItem can be enqueued.
-     * Flush outside StateLock because StrataResizeWorkItem acquires StateLock.
+     * Flush outside StateLock because StrataResizeWorkItem acquires ReconcileLock and StateLock.
      */
     if (vol->ResizeWorkItem != NULL) {
         WdfWorkItemFlush(vol->ResizeWorkItem);
@@ -466,15 +499,26 @@ _Use_decl_annotations_ VOID StrataEvtSelfManagedIoCleanup(WDFDEVICE Device)
 _Use_decl_annotations_ VOID StrataEvtVolumeCleanup(WDFOBJECT Object)
 {
     PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(Object);
-    STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-    if (state != NULL) {
-        WritePointerRelease(&vol->ActiveState, NULL);
-        StrataFreeBitmapState(state);
-    }
+    STRATA_BITMAP_STATE *state = NULL;
+
     /* WDF invokes EvtCleanupCallback for WDFDEVICE objects at PASSIVE_LEVEL. */
-    if (KeGetCurrentIrql() <= APC_LEVEL && vol->TeardownRundown != NULL) {
-        ExFreeCacheAwareRundownProtection(vol->TeardownRundown);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        PEX_RUNDOWN_REF_CACHE_AWARE rundown = NULL;
+        StrataLockVolumeState(vol);
+        state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
+        WritePointerRelease(&vol->ActiveState, NULL);
+        rundown = vol->TeardownRundown;
         vol->TeardownRundown = NULL;
+        StrataUnlockVolumeState(vol);
+        if (rundown != NULL) {
+            ExFreeCacheAwareRundownProtection(rundown);
+        }
+    } else {
+        state = (STRATA_BITMAP_STATE *)InterlockedExchangePointer(&vol->ActiveState, NULL);
+    }
+
+    if (state != NULL) {
+        StrataFreeBitmapState(state);
     }
 }
 

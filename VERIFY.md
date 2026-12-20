@@ -351,7 +351,7 @@ Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
 Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     $ErrorActionPreference = "Stop"
     sc.exe delete strata_drv
-    $oem = (pnputil /enum-drivers | Select-String -Context 0,3 'strata_drv\.inf' | Select-String 'oem\d+\.inf' | ForEach-Object { $_.Matches.Value } | Select-Object -First 1)
+    $oem = (pnputil /enum-drivers | Select-String -Context 1,0 'strata_drv\.inf' | ForEach-Object { $_.Context.PreContext } | Select-String 'oem\d+\.inf' | ForEach-Object { $_.Matches.Value } | Select-Object -First 1)
     if ($oem) { pnputil /delete-driver $oem }
 }
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m4" -Confirm:$false

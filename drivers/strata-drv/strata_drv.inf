@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: CC0-1.0
-; MesaStrata CBT KMDF 1.33+ Volume Class UpperFilter INF (DCH / DIRID 13)
+; MesaStrata CBT KMDF 1.33+ Volume Class UpperFilter INF (Desktop primitive / DIRID 13)
 
 [Version]
 Signature   = "$Windows NT$"
@@ -21,7 +21,6 @@ StrataDrv.CopyFiles = 13
 strata_drv.sys = 1,,
 
 [DefaultInstall.NTamd64]
-OptionDesc = %ServiceDesc%
 CopyFiles  = StrataDrv.CopyFiles
 AddReg     = StrataDrv.UpperFilter.AddReg
 

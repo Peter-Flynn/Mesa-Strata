@@ -100,9 +100,8 @@ _Use_decl_annotations_ VOID StrataBootReinit(PDRIVER_OBJECT DriverObject, PVOID 
     if (ReadAcquire(&g_Global.CheckedIn) == 0) {
         LONG cur = ReadAcquire(&g_Global.BootStrikeCount);
         LONG next = (cur < (LONG)STRATA_MAX_BOOT_STRIKES) ? (cur + 1) : cur;
-        if (next > 0) {
+        if (next > 0 && NT_SUCCESS(StrataWriteBootStrikeCount((ULONG)next))) {
             InterlockedExchange(&g_Global.BootStrikeCount, next);
-            (VOID) StrataWriteBootStrikeCount((ULONG)next);
         }
     }
     WdfWaitLockRelease(g_Global.BootGuardLock);
