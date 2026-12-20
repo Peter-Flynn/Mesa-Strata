@@ -102,6 +102,7 @@ pub const ZIO_CHECKSUM_FUNCTIONS: u8 = 15;
 pub const ZIO_COMPRESS_INHERIT: u8 = 0;
 pub const ZIO_COMPRESS_ON: u8 = 1;
 pub const ZIO_COMPRESS_OFF: u8 = 2;
+pub const ZIO_COMPRESS_EMPTY: u8 = 4;
 pub const ZIO_COMPRESS_LZ4: u8 = 15;
 pub const ZIO_COMPRESS_ZSTD: u8 = 16;
 pub const ZIO_COMPRESS_FUNCTIONS: u8 = 17;

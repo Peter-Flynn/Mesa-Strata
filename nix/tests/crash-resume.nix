@@ -217,12 +217,17 @@ in
         assert mid_snaps == ["tank/strata/client/blk/blkbig@ckpt-1"], mid_snaps
 
     with subtest("block resume rebuilds stale hashes.l1, repairs reverted blocks, and commits intact"):
-        # Simulate a crash strictly between fdatasync(hashes) and fdatasync(hashes.l1) by
-        # zeroing group 0 in hashes.l1 while hashes+data still hold 'A', and simultaneously
-        # zero group 0 (first 1 MiB) + mutate block 16 on the client. Without rebuild_l1_from_l0()
-        # on resume, group 0 would falsely match HASH_ZERO and silently corrupt the backup.
+        # 1) Zero group 0 in working hashes.l1, sync, and snapshot @ckpt-2 so stale L1 survives
+        #    lzc_rollback (independently falsifying rebuild_l1_from_l0() and exercising
+        #    destroy_ckpt_snapshots(..., keep_newest=true) pruning @ckpt-1).
+        # 2) Corrupt block 32 (2 MiB, group 2 — untouched on client) in working data after @ckpt-2
+        #    so group 2 is skipped on resume and only lzc_rollback restores its 'A' bytes.
         server.succeed(
-            "dd if=/dev/zero of=/var/lib/strata/blk/client/blkbig/hashes.l1 bs=1 seek=64 count=16 conv=notrunc status=none"
+            "dd if=/dev/zero of=/var/lib/strata/blk/client/blkbig/hashes.l1 bs=1 seek=64 count=16 conv=notrunc status=none",
+            "sync",
+            "zfs snapshot tank/strata/client/blk/blkbig@ckpt-2",
+            "dd if=/dev/urandom of=/var/lib/strata/blk/client/blkbig/data bs=64K seek=32 count=1 conv=notrunc status=none",
+            "sync",
         )
         client.succeed(
             "dd if=/dev/zero of=/rpool/blkbig/vm.img bs=64K count=16 conv=notrunc status=none",

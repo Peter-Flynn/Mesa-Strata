@@ -1200,7 +1200,13 @@ impl Session {
         let broken = matches!(
             &err,
             Error::Io(ioe)
-                if matches!(ioe.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof)
+                if matches!(
+                    ioe.kind(),
+                    ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::UnexpectedEof
+                )
         );
         if broken && let Ok(Msg::Error { code, message }) = self.reader.recv_timeout(RECOVER_ERR_TIMEOUT) {
             return (code, message);
@@ -1488,10 +1494,14 @@ mod tests {
         assert!(matches!(terr, Error::Io(ref e) if e.kind() == ErrorKind::TimedOut));
         assert!(t0.elapsed() < Duration::from_secs(1));
 
-        // Queued Msg::Error is recovered immediately on BrokenPipe; TimedOut skips waiting.
+        // Queued Msg::Error is recovered immediately on BrokenPipe/ConnectionAborted; TimedOut skips waiting.
         a.writer.send_now(&Msg::Error { code: ErrorCode::Validation, message: "bad block".into() }).unwrap();
         let (code, msg) = b.recover_write_err(Error::Io(io::Error::new(ErrorKind::BrokenPipe, "closed")));
         assert_eq!((code, msg.as_str()), (ErrorCode::Validation, "bad block"));
+        a.writer.send_now(&Msg::Error { code: ErrorCode::Validation, message: "aborted".into() }).unwrap();
+        let (code, msg) =
+            b.recover_write_err(Error::Io(io::Error::new(ErrorKind::ConnectionAborted, "wsaeconnaborted")));
+        assert_eq!((code, msg.as_str()), (ErrorCode::Validation, "aborted"));
         let t1 = Instant::now();
         let (code, _) = b.recover_write_err(Error::Io(io::Error::new(ErrorKind::TimedOut, "stall")));
         assert_eq!(code, ErrorCode::Internal);

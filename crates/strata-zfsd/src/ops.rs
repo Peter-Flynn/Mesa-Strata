@@ -533,6 +533,20 @@ pub struct OpenedBlockWrite {
     pub store: BlockStore,
 }
 
+/// Destroys a leftover uncommitted block dataset (carrying at most ephemeral `@ckpt-*`
+/// snapshots) from a crash before `strata:in_progress` was set or between `inherit` and `snapshot`.
+fn destroy_uncommitted_block_ds(zfs: &dyn Zfs, mount: &MountClient, ds: &str) -> Result<(), BlockOpenError> {
+    if zfs.snapshots(ds, &[])?.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_none()) {
+        return Err(BlockOpenError::Internal(anyhow::anyhow!(
+            "uncommitted block dataset {ds} already exists with snapshots"
+        )));
+    }
+    destroy_ckpt_snapshots(zfs, ds, false)?;
+    mount.unmount(zfs, ds)?;
+    zfs.destroy(ds)?;
+    Ok(())
+}
+
 pub fn open_block_write(
     zfs: &dyn Zfs,
     mount: &MountClient,
@@ -658,15 +672,8 @@ pub fn open_block_write(
         let rebase_head = (origin_s.name.clone(), origin_s.guid);
         let target_ds = sibling(&client_blk, source, next_gen);
         if zfs.exists(&target_ds)? {
-            // Leftover sibling from a crash during copy_to before strata:in_progress was set.
-            if zfs.snapshots(&target_ds, &[])?.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_none()) {
-                return Err(BlockOpenError::Internal(anyhow::anyhow!(
-                    "rebase sibling {target_ds} already exists with snapshots"
-                )));
-            }
-            destroy_ckpt_snapshots(zfs, &target_ds, false)?;
-            mount.unmount(zfs, &target_ds)?;
-            zfs.destroy(&target_ds)?;
+            // Leftover sibling from a crash during copy_to or between inherit and snapshot.
+            destroy_uncommitted_block_ds(zfs, mount, &target_ds)?;
         }
         ensure_block_dataset(zfs, cfg, client, source, &target_ds)?;
         let setup_res = (|| -> Result<(OwnedFd, BlockStore), BlockOpenError> {
@@ -721,7 +728,21 @@ pub fn open_block_write(
         None => (format!("{client_blk}/{source}"), false),
     };
     if !is_existing_head {
+        if zfs.exists(&target_ds)? {
+            // Leftover Gen-1 dataset from a crash before strata:in_progress or between inherit and snapshot.
+            destroy_uncommitted_block_ds(zfs, mount, &target_ds)?;
+        }
         ensure_block_dataset(zfs, cfg, client, source, &target_ds)?;
+    } else {
+        let snaps = zfs.snapshots(&target_ds, &[])?;
+        if snaps.last().is_some_and(|s| parse_ckpt_snapshot_name(&s.name).is_some()) {
+            // Previous session cleared strata:in_progress after a checkpoint but crashed before
+            // taking the committed snapshot; roll back to the committed head.
+            rollback_block_member(zfs, mount, &target_ds, false)?;
+        } else if snaps.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_some()) {
+            // Committed snapshot landed, then crashed before destroying older @ckpt-* snapshots.
+            destroy_ckpt_snapshots(zfs, &target_ds, false)?;
+        }
     }
     let setup_res = (|| -> Result<(OwnedFd, BlockStore), BlockOpenError> {
         let dir_fd = mount.mount_open(zfs, &target_ds, false)?;
@@ -1020,5 +1041,78 @@ mod tests {
         assert!(!reinit.in_progress);
         assert_eq!(reinit.store.read_block(0, &mut out).unwrap(), strata_blockio::hash::HASH_ZERO);
         assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn open_block_write_cleans_gen1_uncommitted_and_stale_ckpt() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/nas", &[]).unwrap();
+        z.create("tank/strata/nas/blk", &[]).unwrap();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "clients": {"nas": {"publicKeys": [strata_proto::crypto::Ed25519Seed::generate().public_key().encode()]}}
+        }))
+        .unwrap();
+        let mount = MountClient::Direct;
+        let geom = BlockGeometry { size_bytes: 8192, block_size: 4096 };
+        let b0 = vec![0xAAu8; 4096];
+        let h0 = strata_blockio::hash::canonical_hash(&b0);
+        let b1 = vec![0xBBu8; 4096];
+        let h1 = strata_blockio::hash::canonical_hash(&b1);
+        let mut out = Vec::new();
+
+        // 1. Gen-1 crash between inherit(strata:in_progress) and snapshot leaves dataset + @ckpt-1.
+        let mut g1 = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
+        let ds = g1.target_ds.clone();
+        g1.store.write_extent(0, &b0, &[h0]).unwrap();
+        g1.store.checkpoint().unwrap();
+        take_ckpt_snapshot(&z, &ds).unwrap();
+        drop(g1);
+        z.inherit(&ds, IN_PROGRESS_PROP).unwrap();
+
+        let mut clean = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
+        assert!(!clean.in_progress);
+        assert!(z.snapshots(&ds, &[]).unwrap().is_empty());
+        assert_eq!(clean.store.read_block(0, &mut out).unwrap(), strata_blockio::hash::HASH_ZERO);
+        assert!(out.iter().all(|&b| b == 0));
+
+        // Commit gen 1 with block 0.
+        clean.store.write_extent(0, &b0, &[h0]).unwrap();
+        clean.store.checkpoint().unwrap();
+        drop(clean);
+        z.inherit(&ds, IN_PROGRESS_PROP).unwrap();
+        z.snapshot(&[full(&ds, "strata-20260101T000000Z-g1")], &[]).unwrap();
+
+        // 2. Existing-head crash after @ckpt-1 + inherit before g2 snapshot rolls back to g1.
+        let mut g2 = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
+        g2.store.write_extent(4096, &b1, &[h1]).unwrap();
+        g2.store.checkpoint().unwrap();
+        take_ckpt_snapshot(&z, &ds).unwrap();
+        drop(g2);
+        z.inherit(&ds, IN_PROGRESS_PROP).unwrap();
+
+        let mut g2_retry = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
+        assert!(!g2_retry.in_progress);
+        assert_eq!(g2_retry.store.read_block(0, &mut out).unwrap(), h0);
+        assert_eq!(g2_retry.store.read_block(1, &mut out).unwrap(), strata_blockio::hash::HASH_ZERO);
+        let names: Vec<String> = z.snapshots(&ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["strata-20260101T000000Z-g1"]);
+
+        // 3. Existing-head crash after g2 snapshot before destroying older @ckpt-1 prunes @ckpt-1.
+        g2_retry.store.write_extent(4096, &b1, &[h1]).unwrap();
+        g2_retry.store.checkpoint().unwrap();
+        take_ckpt_snapshot(&z, &ds).unwrap();
+        drop(g2_retry);
+        z.inherit(&ds, IN_PROGRESS_PROP).unwrap();
+        z.snapshot(&[full(&ds, "strata-20260101T000001Z-g2")], &[]).unwrap();
+
+        let mut g3 = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
+        assert_eq!(g3.generation, 2);
+        assert_eq!(g3.store.read_block(1, &mut out).unwrap(), h1);
+        let names: Vec<String> = z.snapshots(&ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["strata-20260101T000000Z-g1", "strata-20260101T000001Z-g2"]);
     }
 }

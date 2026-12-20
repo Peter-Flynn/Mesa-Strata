@@ -306,7 +306,7 @@ impl Validator {
                 if checksumtype >= ZIO_CHECKSUM_FUNCTIONS {
                     return invalid(format!("DRR_OBJECT invalid checksum type {checksumtype}"));
                 }
-                if compress >= ZIO_COMPRESS_FUNCTIONS {
+                if compress >= ZIO_COMPRESS_FUNCTIONS || compress == ZIO_COMPRESS_EMPTY {
                     return invalid(format!("DRR_OBJECT invalid compression type {compress}"));
                 }
                 if bonuslen > DN_MAX_BONUSLEN {
@@ -385,14 +385,22 @@ impl Validator {
                 let compressed_size = u64_at(h, 96);
 
                 check_object_id(object, "DRR_WRITE")?;
-                if !(SPA_MINBLOCKSIZE..=MAX_BLOCK).contains(&logical_size) {
-                    return invalid(format!("DRR_WRITE logical_size {logical_size} out of range"));
+                let max_write = if feat & FEATURE_LARGE_BLOCKS != 0 { MAX_BLOCK } else { SPA_OLD_MAXBLOCKSIZE };
+                if !(SPA_MINBLOCKSIZE..=MAX_BLOCK).contains(&logical_size)
+                    || !logical_size.is_multiple_of(SPA_MINBLOCKSIZE)
+                {
+                    return invalid(format!("DRR_WRITE logical_size {logical_size} out of range or unaligned"));
                 }
                 if logical_size > SPA_OLD_MAXBLOCKSIZE && feat & FEATURE_LARGE_BLOCKS == 0 {
                     return invalid("DRR_WRITE > 128 KiB requires FEATURE_LARGE_BLOCKS");
                 }
                 if raw {
-                    if compressed_size == 0 || comp >= ZIO_COMPRESS_FUNCTIONS || comp == ZIO_COMPRESS_ON {
+                    if !(SPA_MINBLOCKSIZE..=max_write).contains(&compressed_size)
+                        || !compressed_size.is_multiple_of(SPA_MINBLOCKSIZE)
+                        || comp >= ZIO_COMPRESS_FUNCTIONS
+                        || comp == ZIO_COMPRESS_ON
+                        || comp == ZIO_COMPRESS_EMPTY
+                    {
                         return invalid("raw DRR_WRITE invalid compressed_size or compressiontype");
                     }
                     check_compress_feature(comp, feat, "DRR_WRITE")?;
@@ -406,8 +414,13 @@ impl Validator {
                     if feat & FEATURE_COMPRESSED == 0 {
                         return invalid("compressed DRR_WRITE without FEATURE_COMPRESSED");
                     }
-                    if comp >= ZIO_COMPRESS_FUNCTIONS || comp == ZIO_COMPRESS_ON || compressed_size == 0 {
-                        return invalid("compressed DRR_WRITE invalid compressiontype or zero compressed_size");
+                    if comp >= ZIO_COMPRESS_FUNCTIONS
+                        || comp == ZIO_COMPRESS_ON
+                        || comp == ZIO_COMPRESS_EMPTY
+                        || !(SPA_MINBLOCKSIZE..=max_write).contains(&compressed_size)
+                        || !compressed_size.is_multiple_of(SPA_MINBLOCKSIZE)
+                    {
+                        return invalid("compressed DRR_WRITE invalid compressiontype or compressed_size");
                     }
                     check_compress_feature(comp, feat, "DRR_WRITE")?;
                     if comp == ZIO_COMPRESS_OFF {
@@ -459,7 +472,11 @@ impl Validator {
                 if psize == 0 || psize > MAX_EMBEDDED_PSIZE {
                     return invalid(format!("DRR_WRITE_EMBEDDED psize {psize} out of range"));
                 }
-                if comp >= ZIO_COMPRESS_FUNCTIONS || comp == ZIO_COMPRESS_INHERIT || comp == ZIO_COMPRESS_ON {
+                if comp >= ZIO_COMPRESS_FUNCTIONS
+                    || comp == ZIO_COMPRESS_INHERIT
+                    || comp == ZIO_COMPRESS_ON
+                    || comp == ZIO_COMPRESS_EMPTY
+                {
                     return invalid(format!("DRR_WRITE_EMBEDDED invalid compression {comp}"));
                 }
                 check_compress_feature(comp, feat, "DRR_WRITE_EMBEDDED")?;
@@ -493,8 +510,8 @@ impl Validator {
                     return invalid(format!("DRR_SPILL invalid type {drr_type}"));
                 }
                 let max_spill = if feat & FEATURE_LARGE_BLOCKS != 0 { MAX_BLOCK } else { SPA_OLD_MAXBLOCKSIZE };
-                if !(SPA_MINBLOCKSIZE..=max_spill).contains(&length) {
-                    return invalid(format!("DRR_SPILL length {length} out of range"));
+                if !(SPA_MINBLOCKSIZE..=max_spill).contains(&length) || !length.is_multiple_of(SPA_MINBLOCKSIZE) {
+                    return invalid(format!("DRR_SPILL length {length} out of range or unaligned"));
                 }
                 if raw && compressed_size == 0 {
                     return invalid("raw DRR_SPILL requires nonzero compressed_size");
@@ -503,7 +520,12 @@ impl Validator {
                     return invalid("non-raw DRR_SPILL must have compressed_size == 0");
                 }
                 if compressed_size != 0 {
-                    if compressed_size > max_spill || comp >= ZIO_COMPRESS_FUNCTIONS || comp == ZIO_COMPRESS_ON {
+                    if !(SPA_MINBLOCKSIZE..=max_spill).contains(&compressed_size)
+                        || !compressed_size.is_multiple_of(SPA_MINBLOCKSIZE)
+                        || comp >= ZIO_COMPRESS_FUNCTIONS
+                        || comp == ZIO_COMPRESS_ON
+                        || comp == ZIO_COMPRESS_EMPTY
+                    {
                         return invalid("DRR_SPILL invalid compressed_size or compressiontype");
                     }
                     check_compress_feature(comp, feat, "DRR_SPILL")?;
@@ -856,26 +878,39 @@ mod tests {
         assert!(run(&make_spills(&[5, 5]), ex(0), 256).is_err());
         assert!(run(&make_spills(&[6, 5]), ex(0), 256).is_err());
 
-        // Raw DRR_SPILL rejects ZIO_COMPRESS_ON and mismatched uncompressed sizes.
+        // Raw DRR_SPILL rejects ZIO_COMPRESS_ON, ZIO_COMPRESS_EMPTY, mismatched and unaligned sizes.
         let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
-        for (comp, csize, ok) in [
-            (ZIO_COMPRESS_INHERIT, 512, true),
-            (ZIO_COMPRESS_INHERIT, 256, false),
-            (ZIO_COMPRESS_OFF, 512, true),
-            (ZIO_COMPRESS_OFF, 256, false),
-            (ZIO_COMPRESS_ON, 512, false),
+        for (len, comp, csize, ok) in [
+            (512, ZIO_COMPRESS_INHERIT, 512, true),
+            (512, ZIO_COMPRESS_INHERIT, 256, false),
+            (512, ZIO_COMPRESS_OFF, 512, true),
+            (512, ZIO_COMPRESS_OFF, 256, false),
+            (512, ZIO_COMPRESS_ON, 512, false),
+            (512, ZIO_COMPRESS_EMPTY, 512, false),
+            (1024, ZIO_COMPRESS_LZ4, 512, true),
+            (1024, ZIO_COMPRESS_LZ4, 256, false),
+            (1024, ZIO_COMPRESS_LZ4, 516, false),
+            (516, ZIO_COMPRESS_OFF, 516, false),
         ] {
             let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
             let mut h = [0u8; HEADER];
             put_u32(&mut h, 0, DRR_SPILL);
             put_u64(&mut h, 8, 1);
-            put_u64(&mut h, 16, 512);
+            put_u64(&mut h, 16, len);
             put_u64(&mut h, 24, 77);
             h[33] = comp;
             put_u64(&mut h, 40, csize);
             w.raw_record(h, &vec![0u8; csize as usize]).unwrap();
-            assert_eq!(run(&w.end().unwrap(), allow.clone(), 256).is_ok(), ok, "comp={comp} csize={csize}");
+            assert_eq!(run(&w.end().unwrap(), allow.clone(), 256).is_ok(), ok, "len={len} comp={comp} csize={csize}");
         }
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        let mut h = [0u8; HEADER];
+        put_u32(&mut h, 0, DRR_SPILL);
+        put_u64(&mut h, 8, 1);
+        put_u64(&mut h, 16, 516);
+        put_u64(&mut h, 24, 77);
+        w.raw_record(h, &[0u8; 516]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
     }
 
     #[test]
@@ -942,41 +977,74 @@ mod tests {
 
     #[test]
     fn rejects_write_zero_compressed_and_bad_embedded() {
-        let write_rec = |raw_mode: bool, comp: u8, csize: u64| {
-            let b = if raw_mode { raw_begin(true) } else { Begin::new(77, 0, "p/f@s") };
+        let write_rec = |raw_mode: bool, lsize: u64, comp: u8, csize: u64| {
+            let mut b = if raw_mode { raw_begin(true) } else { Begin::new(77, 0, "p/f@s") };
+            b.features |= FEATURE_LZ4;
             let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
             let mut h = [0u8; HEADER];
             put_u32(&mut h, 0, DRR_WRITE);
             put_u64(&mut h, 8, 1);
             put_u32(&mut h, 16, DMU_OT_PLAIN_FILE_CONTENTS);
-            put_u64(&mut h, 32, 4096);
+            put_u64(&mut h, 32, lsize);
             put_u64(&mut h, 40, 77);
             h[50] = comp;
             put_u64(&mut h, 96, csize);
-            let payload_len = if comp != 0 { csize } else { 4096 } as usize;
+            let payload_len = if comp != 0 { csize } else { lsize } as usize;
             w.raw_record(h, &vec![0u8; payload_len]).unwrap();
             w.end().unwrap()
         };
         let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
-        assert!(run(&write_rec(false, ZIO_COMPRESS_OFF, 0), ex(0), 256).is_err());
-        assert!(run(&write_rec(false, ZIO_COMPRESS_OFF, 2048), ex(0), 256).is_err());
-        assert!(run(&write_rec(false, ZIO_COMPRESS_ON, 4096), ex(0), 256).is_err());
-        run(&write_rec(false, ZIO_COMPRESS_OFF, 4096), ex(0), 256).unwrap();
-        assert!(run(&write_rec(true, ZIO_COMPRESS_ON, 4096), allow.clone(), 256).is_err());
-        assert!(run(&write_rec(true, ZIO_COMPRESS_OFF, 2048), allow.clone(), 256).is_err());
-        run(&write_rec(true, ZIO_COMPRESS_OFF, 4096), allow, 256).unwrap();
+        assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_OFF, 0), ex(0), 256).is_err());
+        assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_OFF, 2048), ex(0), 256).is_err());
+        assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_ON, 4096), ex(0), 256).is_err());
+        assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_EMPTY, 512), ex(0), 256).is_err());
+        assert!(run(&write_rec(false, 516, ZIO_COMPRESS_INHERIT, 0), ex(0), 256).is_err());
+        assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_LZ4, 256), ex(0), 256).is_err());
+        assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_LZ4, 516), ex(0), 256).is_err());
+        run(&write_rec(false, 4096, ZIO_COMPRESS_LZ4, 512), ex(0), 256).unwrap();
+        run(&write_rec(false, 4096, ZIO_COMPRESS_OFF, 4096), ex(0), 256).unwrap();
+        assert!(run(&write_rec(true, 4096, ZIO_COMPRESS_ON, 4096), allow.clone(), 256).is_err());
+        assert!(run(&write_rec(true, 4096, ZIO_COMPRESS_EMPTY, 512), allow.clone(), 256).is_err());
+        assert!(run(&write_rec(true, 4096, ZIO_COMPRESS_OFF, 2048), allow.clone(), 256).is_err());
+        assert!(run(&write_rec(true, 4096, ZIO_COMPRESS_LZ4, 256), allow.clone(), 256).is_err());
+        assert!(run(&write_rec(true, 4096, ZIO_COMPRESS_LZ4, 516), allow.clone(), 256).is_err());
+        run(&write_rec(true, 4096, ZIO_COMPRESS_LZ4, 512), allow.clone(), 256).unwrap();
+        run(&write_rec(true, 4096, ZIO_COMPRESS_OFF, 4096), allow, 256).unwrap();
 
-        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
-        let mut h = [0u8; HEADER];
-        put_u32(&mut h, 0, DRR_WRITE_EMBEDDED);
-        put_u64(&mut h, 8, 1);
-        put_u64(&mut h, 24, 512);
-        put_u64(&mut h, 32, 77);
-        h[40] = ZIO_COMPRESS_ON;
-        put_u32(&mut h, 48, 16);
-        put_u32(&mut h, 52, 8);
-        w.raw_record(h, &[0u8; 8]).unwrap();
-        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+        let obj_empty = {
+            let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, DMU_OT_NONE);
+            put_u32(&mut o, 24, 4096);
+            o[33] = ZIO_COMPRESS_EMPTY;
+            put_u64(&mut o, 40, 77);
+            w.raw_record(o, &[]).unwrap();
+            w.end().unwrap()
+        };
+        assert!(run(&obj_empty, ex(0), 256).is_err());
+
+        let embedded = |comp: u8, lsize: u32, psize: u32| {
+            let mut b = Begin::new(77, 0, "p/f@s");
+            b.features |= FEATURE_LZ4;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_WRITE_EMBEDDED);
+            put_u64(&mut h, 8, 1);
+            put_u64(&mut h, 24, 512);
+            put_u64(&mut h, 32, 77);
+            h[40] = comp;
+            put_u32(&mut h, 48, lsize);
+            put_u32(&mut h, 52, psize);
+            w.raw_record(h, &vec![0u8; (psize as usize).div_ceil(8) * 8]).unwrap();
+            w.end().unwrap()
+        };
+        assert!(run(&embedded(ZIO_COMPRESS_ON, 16, 8), ex(0), 256).is_err());
+        assert!(run(&embedded(ZIO_COMPRESS_EMPTY, 16, 8), ex(0), 256).is_err());
+        run(&embedded(ZIO_COMPRESS_OFF, 13, 13), ex(0), 256).unwrap();
+        run(&embedded(ZIO_COMPRESS_LZ4, 20, 13), ex(0), 256).unwrap();
     }
 
     #[test]

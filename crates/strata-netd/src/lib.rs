@@ -711,20 +711,36 @@ pub fn accept_loop(
     limiter: Arc<Mutex<RateLimiter>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> anyhow::Result<()> {
-    for conn in listener.incoming() {
+    loop {
         if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Ok(());
         }
-        let tcp = match conn {
-            Ok(t) => t,
+        let (tcp, peer) = match listener.accept() {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                log::warn!("accept failed: {e}");
+                let errno = e.raw_os_error().map(rustix::io::Errno::from_raw_os_error);
+                if matches!(
+                    errno,
+                    Some(
+                        rustix::io::Errno::BADF
+                            | rustix::io::Errno::INVAL
+                            | rustix::io::Errno::NOTSOCK
+                            | rustix::io::Errno::OPNOTSUPP
+                    )
+                ) {
+                    return Err(e.into());
+                }
+                log::warn!("strata-netd accept failed: {e}");
+                if matches!(errno, Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 continue;
             }
         };
-        let Ok(peer) = tcp.peer_addr() else {
-            continue;
-        };
+        if stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
         let Some(permit) = PreAuthPermit::acquire(&limiter, peer.ip(), Instant::now()) else {
             log::warn!("{peer}: dropped by pre-auth rate limit");
             continue;
@@ -772,5 +788,4 @@ pub fn accept_loop(
             }
         }
     }
-    Ok(())
 }

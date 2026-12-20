@@ -414,15 +414,33 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                     CReq::Stream => {
                         let fd = fds.pop().context("Stream needs a descriptor")?;
                         let mut pipe = File::from(fd);
-                        let mut buf = vec![0u8; ZFS_CHUNK];
+                        let mut chunk = Msg::ZfsChunk(vec![0u8; ZFS_CHUNK]);
                         let mut send_err = None;
                         loop {
-                            let n = pipe.read(&mut buf)?;
-                            if n == 0 {
+                            let filled = {
+                                let Msg::ZfsChunk(ref mut buf) = chunk else { unreachable!() };
+                                let mut filled = 0;
+                                while filled < ZFS_CHUNK {
+                                    match pipe.read(&mut buf[filled..]) {
+                                        Ok(0) => break,
+                                        Ok(n) => filled += n,
+                                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                        Err(e) => return Err(e.into()),
+                                    }
+                                }
+                                if filled == 0 {
+                                    break;
+                                }
+                                if filled < ZFS_CHUNK {
+                                    buf.truncate(filled);
+                                }
+                                filled
+                            };
+                            if let Err(e) = s.writer.send(&chunk) {
+                                send_err = Some(e);
                                 break;
                             }
-                            if let Err(e) = s.writer.send(&Msg::ZfsChunk(buf[..n].to_vec())) {
-                                send_err = Some(e);
+                            if filled < ZFS_CHUNK {
                                 break;
                             }
                         }

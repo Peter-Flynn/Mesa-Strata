@@ -215,6 +215,23 @@ struct NetResyncSink<'a> {
     cp_seq: u64,
 }
 
+impl NetResyncSink<'_> {
+    fn recover_pipe_err(&self, err: strata_blockio::Error) -> strata_blockio::Error {
+        let broken = matches!(&err, strata_blockio::Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe);
+        if broken
+            && let Ok(CResp::Error { code, message }) =
+                self.net.call(&CReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 0 })
+        {
+            return strata_blockio::Error::Transport(format!("server: {code:?}: {message}"));
+        }
+        err
+    }
+
+    fn finish(&mut self) -> strata_blockio::Result<()> {
+        WriteOp::Finish.write_to(&mut self.pipe).map_err(|e| self.recover_pipe_err(e))
+    }
+}
+
 impl ResyncSink for NetResyncSink<'_> {
     fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
         self.net
@@ -223,17 +240,17 @@ impl ResyncSink for NetResyncSink<'_> {
     }
 
     fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
-        WriteOp::write_extent_to(offset, hashes, data, &mut self.pipe)
+        WriteOp::write_extent_to(offset, hashes, data, &mut self.pipe).map_err(|e| self.recover_pipe_err(e))
     }
 
     fn discard(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-        (WriteOp::Discard { offset, len }).write_to(&mut self.pipe)
+        (WriteOp::Discard { offset, len }).write_to(&mut self.pipe).map_err(|e| self.recover_pipe_err(e))
     }
 
     fn checkpoint(&mut self, _seq: u64) -> strata_blockio::Result<()> {
         self.cp_seq += 1;
         let seq = self.cp_seq;
-        (WriteOp::Checkpoint { seq }).write_to(&mut self.pipe)?;
+        (WriteOp::Checkpoint { seq }).write_to(&mut self.pipe).map_err(|e| self.recover_pipe_err(e))?;
         match self.net.call(&CReq::BlockCheckpoint { seq }) {
             Ok(CResp::CheckpointAck { seq: ack }) if ack == seq => {
                 fault::point("client.block.checkpoint");
@@ -307,8 +324,9 @@ pub fn backup_block(
         && mtime_older_than_one_tick(&meta, SystemTime::now())
     {
         log::info!("{source}: unchanged since gen {server_gen}; skipping backup");
-        let _ = save_stat_cache(&opts.state_dir, source, cache);
-        let _ = net.call(&CReq::Abort);
+        if matches!(net.call(&CReq::Abort), Ok(CResp::Ok)) {
+            let _ = save_stat_cache(&opts.state_dir, source, cache);
+        }
         return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
     }
 
@@ -389,7 +407,7 @@ pub fn backup_block(
         total_stats = resync(&mut rsrc, &mut sink, &cfg)?;
     }
 
-    WriteOp::Finish.write_to(&mut sink.pipe)?;
+    sink.finish()?;
     drop(sink);
 
     let next_gen = server_gen + 1;

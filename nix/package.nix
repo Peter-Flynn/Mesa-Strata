@@ -40,14 +40,19 @@ rustPlatform.buildRustPackage {
     "strata-zfsd/lzc"
     "strata-client/lzc"
   ];
-  # The tests run against the fake ZFS, so they need neither libzfs_core nor a pool.
+  # Run tests in debug profile so strata-e2e's fault-injection feature and lzc-free
+  # checkFeatures never overwrite release artifacts before installPhase.
+  checkType = "debug";
   checkFeatures = [ ];
   cargoTestFlags = [ "--workspace" ];
 
   postInstall = ''
     for bin in strata strata-init strata-mountd strata-netd strata-open strata-server strata-zfsd strata-zvalidate; do
       test -x "$out/bin/$bin"
+      ! grep -qa STRATA_FAULT "$out/bin/$bin"
     done
+    readelf -d "$out/bin/strata-zfsd" | grep -q libzfs_core
+    readelf -d "$out/bin/strata" | grep -q libzfs_core
   '';
 
   meta = {

@@ -310,7 +310,7 @@ impl BlockWriterHandle {
         rustix::fs::fcntl_setfl(&pipe_r, fl | OFlags::NONBLOCK)?;
         let (wake_r, wake_w) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
-        let (cp_tx, cp_rx) = mpsc::channel();
+        let (cp_tx, cp_rx) = mpsc::sync_channel(1);
         let aborted = Arc::new(AtomicBool::new(false));
         let wait_gen = Arc::new(AtomicU64::new(0));
         let reader =
@@ -505,7 +505,7 @@ fn block_writer_thread(
     mut reader: CancelPipeReader,
     wait_gen: Arc<AtomicU64>,
     ctrl_rx: Receiver<HashRangeCtrl>,
-    cp_tx: Sender<(u64, Result<(), BlockError>)>,
+    cp_tx: SyncSender<(u64, Result<(), BlockError>)>,
 ) -> Result<(), BlockError> {
     const ZERO_TS: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
     let mut stall: Option<(u64, Instant)> = None;
@@ -570,12 +570,24 @@ fn block_writer_thread(
                     store.discard(offset, len).map_err(|e| BlockError::from_blockio(&e))?;
                 }
                 Ok(Some(WriteOp::Checkpoint { seq })) => match store.checkpoint() {
-                    Ok(()) => {
-                        let _ = cp_tx.send((seq, Ok(())));
-                    }
+                    Ok(()) => match cp_tx.try_send((seq, Ok(()))) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            return Err(BlockError {
+                                code: ErrorCode::Validation,
+                                message: "unexpected pipelined checkpoint".into(),
+                            });
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            return Err(BlockError {
+                                code: ErrorCode::Validation,
+                                message: "block writer aborted".into(),
+                            });
+                        }
+                    },
                     Err(e) => {
                         let be = BlockError::from_blockio(&e);
-                        let _ = cp_tx.send((seq, Err(be.clone())));
+                        let _ = cp_tx.try_send((seq, Err(be.clone())));
                         return Err(be);
                     }
                 },
@@ -655,7 +667,8 @@ impl io::Write for CancelPipeWriter {
 struct BlockReaderHandle {
     cancelled: Arc<AtomicBool>,
     cancel_w: Option<OwnedFd>,
-    thread: Option<JoinHandle<Result<(), BlockError>>>,
+    res_rx: Receiver<Result<(), BlockError>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl BlockReaderHandle {
@@ -666,23 +679,35 @@ impl BlockReaderHandle {
         let fl = rustix::fs::fcntl_getfl(&pipe_w)?;
         rustix::fs::fcntl_setfl(&pipe_w, fl | OFlags::NONBLOCK)?;
         let (cancel_r, cancel_w) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
+        let (res_tx, res_rx) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_flag = cancelled.clone();
         let thread = std::thread::Builder::new().spawn(move || {
             let writer = CancelPipeWriter { pipe_w, cancel_r, cancelled: cancel_flag.clone() };
-            block_reader_thread(store, plan, writer, &cancel_flag)
+            let res = block_reader_thread(store, plan, writer, &cancel_flag);
+            let _ = res_tx.send(res);
         })?;
-        Ok((Self { cancelled, cancel_w: Some(cancel_w), thread: Some(thread) }, pipe_r))
+        Ok((Self { cancelled, cancel_w: Some(cancel_w), res_rx, thread: Some(thread) }, pipe_r))
     }
 
     fn join_finish(mut self) -> Result<(), BlockError> {
-        let res = match self.thread.take() {
-            Some(t) => t.join().unwrap_or_else(|_| {
+        let res = match self.res_rx.recv_timeout(BLOCK_PIPE_STALL_TIMEOUT) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.cancelled.store(true, Ordering::Relaxed);
+                // Dropping cancel_w triggers POLLHUP on cancel_r so the reader unblocks and drops
+                // its BlockStore fds before close_ro_clones unmounts.
+                self.cancel_w.take();
+                Err(BlockError { code: ErrorCode::Validation, message: "block restore pipe stalled".into() })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(BlockError { code: ErrorCode::Internal, message: "block reader thread panicked".into() })
-            }),
-            None => Ok(()),
+            }
         };
         self.cancel_w.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
         res
     }
 
@@ -1139,7 +1164,7 @@ impl Conn {
     fn run(&mut self) -> anyhow::Result<()> {
         self.sock.set_send_timeout(Some(IPC_SEND_TIMEOUT))?;
         let pre_auth_deadline = Instant::now() + PRE_AUTH_TIMEOUT;
-        let mut post_auth_timeout_set = false;
+        let mut last_activity = Instant::now();
         loop {
             if self.authed.is_none() {
                 let rem = pre_auth_deadline.saturating_duration_since(Instant::now());
@@ -1148,14 +1173,42 @@ impl Conn {
                     anyhow::bail!("pre-auth deadline exceeded");
                 }
                 self.sock.set_recv_timeout(Some(rem))?;
-            } else if !post_auth_timeout_set {
-                self.sock.set_recv_timeout(Some(POST_AUTH_IDLE_TIMEOUT))?;
-                post_auth_timeout_set = true;
+            } else {
+                let now = Instant::now();
+                let idle_rem = POST_AUTH_IDLE_TIMEOUT.saturating_sub(now.saturating_duration_since(last_activity));
+                if idle_rem < Duration::from_micros(1) {
+                    anyhow::bail!("post-auth idle timeout exceeded");
+                }
+                let timeout = if self.restore.is_none() && !self.ro_clones.is_empty() {
+                    let earliest_clone_ttl_rem = self
+                        .ro_clones
+                        .values()
+                        .map(|c| RO_CLONE_IDLE_TTL.saturating_sub(now.saturating_duration_since(c.last_used_at)))
+                        .min()
+                        .unwrap_or(Duration::ZERO);
+                    idle_rem.min(earliest_clone_ttl_rem.max(Duration::from_millis(1)))
+                } else {
+                    idle_rem
+                };
+                self.sock.set_recv_timeout(Some(timeout))?;
             }
             let rcv = match self.sock.recv() {
                 Ok(Some(r)) => r,
                 Ok(None) => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if self.authed.is_some()
+                        && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                {
+                    let now = Instant::now();
+                    if self.restore.is_none() {
+                        self.expire_ro_clones(now);
+                    }
+                    if last_activity.elapsed() < POST_AUTH_IDLE_TIMEOUT {
+                        continue;
+                    }
+                    return Err(e.into());
+                }
                 Err(e) => return Err(e.into()),
             };
             let req = ZReq::decode(&rcv.msg)?;
@@ -1169,6 +1222,7 @@ impl Conn {
             for (resp, fd) in replies {
                 self.send(resp, fd)?;
             }
+            last_activity = Instant::now();
         }
         Ok(())
     }
@@ -1408,7 +1462,7 @@ impl Conn {
                 let _ = self.authed()?;
                 let r = self.restore.take().ok_or("no restore running")?;
                 match r.job {
-                    RestoreJob::Zfs(j) => match j.wait() {
+                    RestoreJob::Zfs(j) => match j.wait_graceful(GRACEFUL_WAIT) {
                         Ok(()) => one(ZResp::Ok),
                         Err(e) => err(ErrorCode::Internal, format!("send failed: {e}")),
                     },
@@ -2058,8 +2112,8 @@ impl Conn {
             Ok(c) => c,
             Err(r) => return Ok(r),
         };
-        self.clear_ro_clones();
         let b = self.backup.take().ok_or("no backup session")?;
+        self.clear_ro_clones();
         match b {
             Backup::Dataset(db) => self.commit_dataset(&client, db, generation, interval),
             Backup::Block(bb) => self.commit_block(&client, bb, generation, interval),
@@ -2074,7 +2128,7 @@ impl Conn {
         interval: Option<u64>,
     ) -> Result<Reply, String> {
         let mut r = b.recv.take().ok_or("nothing was received")?;
-        match r.zval.wait() {
+        match r.zval.wait_graceful(GRACEFUL_WAIT) {
             Ok(ZValidateStatus::Ok) => {}
             Ok(ZValidateStatus::Invalid(msg)) => {
                 r.job.kill();
