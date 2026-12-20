@@ -3,7 +3,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::bail;
 use strata_blockio::pipe::ReadOp;
@@ -15,6 +17,7 @@ use crate::backup::NetSession;
 use crate::ipc::BlockRestoreMode;
 
 const FILE_ZERO_BUF_BYTES: usize = 64 * 1024;
+static FILE_ZERO_BUF: [u8; FILE_ZERO_BUF_BYTES] = [0; FILE_ZERO_BUF_BYTES];
 
 #[cfg(windows)]
 fn set_file_sparse(file: &File) -> io::Result<bool> {
@@ -89,7 +92,7 @@ pub struct FileRestoreTarget {
     file: Option<File>,
     #[cfg(windows)]
     sparse: bool,
-    zero_buf: Vec<u8>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl FileRestoreTarget {
@@ -99,23 +102,34 @@ impl FileRestoreTarget {
             file: None,
             #[cfg(windows)]
             sparse: false,
-            zero_buf: vec![0u8; FILE_ZERO_BUF_BYTES],
+            cancel: None,
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
-    fn file_mut(&mut self) -> strata_blockio::Result<&mut File> {
-        self.file
-            .as_mut()
-            .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget::prepare not called")))
+    fn check_cancel(&self) -> strata_blockio::Result<()> {
+        check_cancel_flag(self.cancel.as_deref())
     }
+}
+
+fn check_cancel_flag(cancel: Option<&AtomicBool>) -> strata_blockio::Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(strata_blockio::Error::Io(io::Error::other("restore cancelled")));
+    }
+    Ok(())
+}
+
+fn require_file(file: &mut Option<File>) -> strata_blockio::Result<&mut File> {
+    file.as_mut().ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget::prepare not called")))
 }
 
 impl RestoreTarget for FileRestoreTarget {
     fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -137,9 +151,12 @@ impl RestoreTarget for FileRestoreTarget {
     }
 
     fn read_padded(&mut self, offset: u64, mut buf: &mut [u8]) -> strata_blockio::Result<()> {
-        let f = self.file_mut()?;
+        let cancel = self.cancel.as_deref();
+        check_cancel_flag(cancel)?;
+        let f = require_file(&mut self.file)?;
         f.seek(SeekFrom::Start(offset))?;
         while !buf.is_empty() {
+            check_cancel_flag(cancel)?;
             match f.read(buf) {
                 Ok(0) => {
                     buf.fill(0);
@@ -154,36 +171,37 @@ impl RestoreTarget for FileRestoreTarget {
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-        let f = self.file_mut()?;
+        self.check_cancel()?;
+        let f = require_file(&mut self.file)?;
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(data)?;
         Ok(())
     }
 
     fn zero_range(&mut self, offset: u64, mut len: u64) -> strata_blockio::Result<()> {
+        let cancel = self.cancel.as_deref();
+        check_cancel_flag(cancel)?;
         #[cfg(windows)]
         if self.sparse && len > 0 {
-            let f = self.file_mut()?;
+            let f = require_file(&mut self.file)?;
             if set_zero_data(f, offset, len)? {
                 return Ok(());
             }
             self.sparse = false;
         }
-        let f = self
-            .file
-            .as_mut()
-            .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget::prepare not called")))?;
+        let f = require_file(&mut self.file)?;
         f.seek(SeekFrom::Start(offset))?;
         while len > 0 {
-            let n = usize::try_from(len.min(self.zero_buf.len() as u64)).unwrap_or(self.zero_buf.len());
-            f.write_all(&self.zero_buf[..n])?;
+            check_cancel_flag(cancel)?;
+            let n = usize::try_from(len.min(FILE_ZERO_BUF.len() as u64)).unwrap_or(FILE_ZERO_BUF.len());
+            f.write_all(&FILE_ZERO_BUF[..n])?;
             len -= n as u64;
         }
         Ok(())
     }
 
     fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
-        let f = self.file_mut()?;
+        let f = require_file(&mut self.file)?;
         f.set_len(size_bytes)?;
         f.sync_data()?;
         Ok(())
@@ -283,6 +301,8 @@ pub use win_volume::VolumeRestoreTarget;
 mod win_volume {
     use std::io;
     use std::ptr::null_mut;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use anyhow::{Context, bail, ensure};
@@ -300,6 +320,7 @@ mod win_volume {
     };
 
     use super::RestoreTarget;
+    use crate::backup::sleep_cancellable;
     use crate::config::volume_device_path;
     use crate::win::{
         OwnedHandle, PageAlignedBuf, ioctl_no_data, last_os_error, open_device, query_disk_length, query_sector_size,
@@ -315,10 +336,37 @@ mod win_volume {
     fn seek_to(handle: HANDLE, offset: u64) -> anyhow::Result<()> {
         let pos = i64::try_from(offset).context("volume seek offset overflows i64")?;
         let mut new_pos = 0i64;
-        // SAFETY: `handle` is valid and `new_pos` is a writable stack local.
+        // SAFETY: `handle` is an open volume handle and `new_pos` is a writable stack local.
         if unsafe { SetFilePointerEx(handle, pos, &mut new_pos, FILE_BEGIN) } == 0 {
             return Err(last_os_error()).with_context(|| format!("SetFilePointerEx({offset})"));
         }
+        Ok(())
+    }
+
+    fn write_aligned_slice(
+        handle: HANDLE,
+        device_path: &str,
+        offset: u64,
+        buf: &PageAlignedBuf,
+        aligned_len: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            aligned_len <= buf.len(),
+            "aligned write length {aligned_len} exceeds {}-byte buffer on {device_path}",
+            buf.len()
+        );
+        seek_to(handle, offset)?;
+        let mut written = 0u32;
+        // SAFETY: `handle` is an open writable volume handle, `buf` is 64 KiB-aligned via
+        // `VirtualAlloc`, `aligned_len <= buf.len()` was verified above, and `written` is writable.
+        if unsafe { WriteFile(handle, buf.as_ptr(), aligned_len as u32, &mut written, null_mut()) } == 0 {
+            return Err(last_os_error())
+                .with_context(|| format!("WriteFile({device_path}, offset={offset}, len={aligned_len})"));
+        }
+        ensure!(
+            written as usize == aligned_len,
+            "short volume write on {device_path} at offset {offset}: wrote {written} of {aligned_len} bytes"
+        );
         Ok(())
     }
 
@@ -332,6 +380,7 @@ mod win_volume {
         suppression: Option<crate::win::cbt::RestoreSuppressionGuard>,
         io_buf: PageAlignedBuf,
         zero_buf: PageAlignedBuf,
+        cancel: Option<Arc<AtomicBool>>,
     }
 
     impl VolumeRestoreTarget {
@@ -364,13 +413,33 @@ mod win_volume {
                 suppression: None,
                 io_buf,
                 zero_buf,
+                cancel: None,
             })
         }
 
+        pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+            self.cancel = Some(cancel);
+            self
+        }
+
+        fn check_cancel(&self) -> anyhow::Result<()> {
+            if self.cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                bail!("volume restore cancelled");
+            }
+            Ok(())
+        }
+
         fn read_aligned_into_io_buf(&mut self, offset: u64, aligned_len: usize) -> anyhow::Result<usize> {
+            ensure!(
+                aligned_len <= self.io_buf.len(),
+                "aligned read length {aligned_len} exceeds {}-byte buffer on {}",
+                self.io_buf.len(),
+                self.device_path
+            );
             seek_to(self.handle.as_raw(), offset)?;
             let mut got = 0u32;
-            // SAFETY: `offset` and `aligned_len` are sector-aligned, and `self.io_buf` is 64 KiB-aligned.
+            // SAFETY: `self.handle` is open, `offset` and `aligned_len` are sector-aligned,
+            // `self.io_buf` is 64 KiB-aligned, and `aligned_len <= self.io_buf.len()` was verified above.
             if unsafe {
                 ReadFile(self.handle.as_raw(), self.io_buf.as_mut_ptr(), aligned_len as u32, &mut got, null_mut())
             } == 0
@@ -381,23 +450,8 @@ mod win_volume {
             Ok(got as usize)
         }
 
-        fn write_aligned_slice(&mut self, offset: u64, ptr: *const u8, aligned_len: usize) -> anyhow::Result<()> {
-            seek_to(self.handle.as_raw(), offset)?;
-            let mut written = 0u32;
-            // SAFETY: Caller supplies a 64 KiB-aligned buffer readable for sector-aligned `aligned_len` bytes.
-            if unsafe { WriteFile(self.handle.as_raw(), ptr, aligned_len as u32, &mut written, null_mut()) } == 0 {
-                return Err(last_os_error())
-                    .with_context(|| format!("WriteFile({}, offset={offset}, len={aligned_len})", self.device_path));
-            }
-            ensure!(
-                written as usize == aligned_len,
-                "short volume write on {} at offset {offset}: wrote {written} of {aligned_len} bytes",
-                self.device_path
-            );
-            Ok(())
-        }
-
         fn prepare_inner(&mut self, size_bytes: u64) -> anyhow::Result<()> {
+            self.check_cancel()?;
             ensure!(
                 self.volume_size >= size_bytes,
                 "target volume {} ({} bytes) is smaller than snapshot ({size_bytes} bytes)",
@@ -423,6 +477,7 @@ mod win_volume {
 
             let mut lock_err = 0u32;
             for attempt in 0..=LOCK_RETRIES {
+                self.check_cancel()?;
                 match ioctl_no_data(&self.handle, FSCTL_LOCK_VOLUME, None) {
                     Ok(()) => {
                         self.locked = true;
@@ -432,7 +487,7 @@ mod win_volume {
                         if attempt < LOCK_RETRIES =>
                     {
                         lock_err = e;
-                        std::thread::sleep(LOCK_RETRY_WAIT);
+                        sleep_cancellable(LOCK_RETRY_WAIT, self.cancel.as_deref())?;
                     }
                     Err(e) => {
                         bail!("FSCTL_LOCK_VOLUME({}) failed (win32 error {e}): volume may be in use", self.device_path);
@@ -474,10 +529,12 @@ mod win_volume {
         }
 
         fn read_padded_inner(&mut self, mut offset: u64, mut buf: &mut [u8]) -> anyhow::Result<()> {
+            self.check_cancel()?;
             let sector = self.bytes_per_sector;
             ensure!(offset.is_multiple_of(sector as u64), "unaligned volume read offset {offset}");
             let max_chunk = (self.io_buf.len() / sector) * sector;
             while !buf.is_empty() {
+                self.check_cancel()?;
                 if offset >= self.volume_size {
                     buf.fill(0);
                     return Ok(());
@@ -502,10 +559,12 @@ mod win_volume {
         }
 
         fn write_at_inner(&mut self, mut offset: u64, mut data: &[u8]) -> anyhow::Result<()> {
+            self.check_cancel()?;
             let sector = self.bytes_per_sector;
             ensure!(offset.is_multiple_of(sector as u64), "unaligned volume write offset {offset}");
             let max_chunk = (self.io_buf.len() / sector) * sector;
             while !data.is_empty() {
+                self.check_cancel()?;
                 let chunk_len = data.len().min(max_chunk);
                 let aligned_len = chunk_len.next_multiple_of(sector);
                 ensure!(
@@ -514,12 +573,12 @@ mod win_volume {
                     offset.saturating_add(aligned_len as u64),
                     self.volume_size
                 );
+                let io_slice = self.io_buf.as_mut_slice();
+                io_slice[..chunk_len].copy_from_slice(&data[..chunk_len]);
                 if aligned_len > chunk_len {
-                    self.io_buf.as_mut_slice()[..aligned_len].fill(0);
+                    io_slice[chunk_len..aligned_len].fill(0);
                 }
-                self.io_buf.as_mut_slice()[..chunk_len].copy_from_slice(&data[..chunk_len]);
-                let ptr = self.io_buf.as_ptr();
-                self.write_aligned_slice(offset, ptr, aligned_len)?;
+                write_aligned_slice(self.handle.as_raw(), &self.device_path, offset, &self.io_buf, aligned_len)?;
                 offset += chunk_len as u64;
                 data = &data[chunk_len..];
             }
@@ -527,10 +586,12 @@ mod win_volume {
         }
 
         fn zero_range_inner(&mut self, mut offset: u64, mut len: u64) -> anyhow::Result<()> {
+            self.check_cancel()?;
             let sector = self.bytes_per_sector;
             ensure!(offset.is_multiple_of(sector as u64), "unaligned volume discard offset {offset}");
             let max_chunk = (self.zero_buf.len() / sector) * sector;
             while len > 0 {
+                self.check_cancel()?;
                 let chunk_len = usize::try_from(len.min(max_chunk as u64)).unwrap_or(max_chunk);
                 let aligned_len = chunk_len.next_multiple_of(sector);
                 ensure!(
@@ -539,8 +600,7 @@ mod win_volume {
                     offset.saturating_add(aligned_len as u64),
                     self.volume_size
                 );
-                let ptr = self.zero_buf.as_ptr();
-                self.write_aligned_slice(offset, ptr, aligned_len)?;
+                write_aligned_slice(self.handle.as_raw(), &self.device_path, offset, &self.zero_buf, aligned_len)?;
                 offset += chunk_len as u64;
                 len -= chunk_len as u64;
             }
@@ -603,5 +663,31 @@ mod win_volume {
                 self.locked = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_restore_target_honors_cancellation() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let path = std::env::temp_dir().join(format!("strata-restore-cancel-{}.img", hex::encode(rnd)));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut target = FileRestoreTarget::new(&path).with_cancel(Arc::clone(&cancel));
+        target.prepare(8192, false).unwrap();
+        target.write_at(0, &[0xAB; 4096]).unwrap();
+
+        cancel.store(true, Ordering::Release);
+        let mut buf = [0u8; 4096];
+        assert!(target.read_padded(0, &mut buf).is_err());
+        assert!(target.write_at(4096, &[0xCD; 4096]).is_err());
+        assert!(target.zero_range(0, 4096).is_err());
+
+        drop(target);
+        let _ = std::fs::remove_file(&path);
     }
 }

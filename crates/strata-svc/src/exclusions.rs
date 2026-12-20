@@ -1,11 +1,13 @@
 //! Sub-64 KiB cluster-level exclusion masking and `FilesNotToSnapshot` rule parsing.
 //!
-//! Excluded file extents are normalized into sorted, merged byte ranges clipped to
-//! `0..logical_size`. Blocks completely covered by excluded ranges are classified `FullSkip`
-//! (skipped on disk and treated as zero), while blocks sharing a 64 KiB slot with live user
-//! clusters are classified `Partial` so only the overlapping sub-slices are zeroed in memory.
+//! Excluded file extents are normalized into sorted, merged, disjoint byte ranges clipped to
+//! `0..logical_size`. Blocks completely covered by a single merged range are skipped on disk
+//! (`is_full_skip` / `clear_full_skip_blocks`), while blocks sharing a 64 KiB slot with live
+//! user clusters zero only overlapping sub-slices in-place (`mask_range`).
 
 use std::ops::Range;
+
+use crate::bitmap::BlockMask;
 
 /// Volume-relative paths excluded by default in addition to `$BadClus:$Bad` (queried via the
 /// volume handle) and `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot`.
@@ -18,13 +20,6 @@ pub const BUILTIN_VOLUME_EXCLUSIONS: &[&str] = &[
     r"Windows\Memory.dmp",
     r"System Volume Information\*{3808876b-c176-4e48-b7ae-04046e6cc752}",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BlockExclusion {
-    Keep,
-    FullSkip,
-    Partial(Vec<Range<usize>>),
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExclusionSet {
@@ -68,41 +63,48 @@ impl ExclusionSet {
         self.ranges.is_empty()
     }
 
-    pub fn classify_block(&self, block_idx: u64, block_size: u32, logical_size: u64) -> BlockExclusion {
-        if self.ranges.is_empty() || block_size == 0 {
-            return BlockExclusion::Keep;
+    pub fn is_full_skip(&self, block_start: u64, block_len: u64) -> bool {
+        if self.ranges.is_empty() || block_len == 0 {
+            return false;
         }
-        let bs = u64::from(block_size);
-        let start = block_idx.saturating_mul(bs);
-        if start >= logical_size {
-            return BlockExclusion::Keep;
-        }
-        let end = start.saturating_add(bs).min(logical_size);
-
-        let mut idx = self.ranges.partition_point(|r| r.end <= start);
-        let mut slices = Vec::new();
-        while idx < self.ranges.len() && self.ranges[idx].start < end {
-            let ov_start = self.ranges[idx].start.max(start);
-            let ov_end = self.ranges[idx].end.min(end);
-            if ov_start == start && ov_end == end {
-                return BlockExclusion::FullSkip;
-            }
-            slices.push((ov_start - start) as usize..(ov_end - start) as usize);
-            idx += 1;
-        }
-        if slices.is_empty() { BlockExclusion::Keep } else { BlockExclusion::Partial(slices) }
+        let Some(block_end) = block_start.checked_add(block_len) else {
+            return false;
+        };
+        let idx = self.ranges.partition_point(|r| r.end <= block_start);
+        self.ranges.get(idx).is_some_and(|r| r.start <= block_start && r.end >= block_end)
     }
 
-    pub fn apply_mask(&self, block_idx: u64, block_size: u32, logical_size: u64, buf: &mut [u8]) {
-        match self.classify_block(block_idx, block_size, logical_size) {
-            BlockExclusion::Keep => {}
-            BlockExclusion::FullSkip => buf.fill(0),
-            BlockExclusion::Partial(slices) => {
-                for r in slices {
-                    let s = r.start.min(buf.len());
-                    let e = r.end.min(buf.len());
-                    buf[s..e].fill(0);
-                }
+    pub fn mask_range(&self, byte_offset: u64, buf: &mut [u8]) {
+        if self.ranges.is_empty() || buf.is_empty() {
+            return;
+        }
+        let end = byte_offset.saturating_add(buf.len() as u64);
+        let mut idx = self.ranges.partition_point(|r| r.end <= byte_offset);
+        while let Some(r) = self.ranges.get(idx) {
+            if r.start >= end {
+                break;
+            }
+            let ov_start = r.start.max(byte_offset);
+            let ov_end = r.end.min(end);
+            buf[(ov_start - byte_offset) as usize..(ov_end - byte_offset) as usize].fill(0);
+            idx += 1;
+        }
+    }
+
+    pub fn clear_full_skip_blocks(&self, mask: &mut BlockMask, block_size: u32, logical_size: u64) {
+        if self.ranges.is_empty() || block_size == 0 || logical_size == 0 {
+            return;
+        }
+        let bs = u64::from(block_size);
+        let last_blk = (logical_size - 1) / bs;
+        for r in &self.ranges {
+            let first_full = r.start.div_ceil(bs);
+            let end_full = r.end / bs;
+            if first_full < end_full {
+                mask.clear_range(first_full, end_full);
+            }
+            if r.end == logical_size && r.start <= last_blk * bs {
+                mask.clear(last_blk);
             }
         }
     }
@@ -112,36 +114,6 @@ impl ExclusionSet {
 pub struct SnapshotExclusionRule {
     pub relative_pattern: String,
     pub recursive: bool,
-}
-
-impl SnapshotExclusionRule {
-    pub fn matches_relative_path(&self, rel_path: &str) -> bool {
-        let norm_path = rel_path.replace('/', "\\");
-        let path_segs: Vec<&str> = norm_path.split('\\').filter(|s| !s.is_empty()).collect();
-        let pat_segs: Vec<&str> = self.relative_pattern.split('\\').filter(|s| !s.is_empty()).collect();
-        if pat_segs.is_empty() || path_segs.len() < pat_segs.len() {
-            return false;
-        }
-        let parent_len = pat_segs.len() - 1;
-        for (p, s) in pat_segs[..parent_len].iter().zip(&path_segs[..parent_len]) {
-            if !wildcard_match_ci(p, s) {
-                return false;
-            }
-        }
-        let leaf = pat_segs[parent_len];
-        let rest = &path_segs[parent_len..];
-        let match_leaf = |seg: &str| leaf == "*.*" || wildcard_match_ci(leaf, seg);
-        if rest.len() == 1 {
-            return match_leaf(rest[0]);
-        }
-        if !self.recursive {
-            return false;
-        }
-        if leaf == "*" || leaf == "*.*" || match_leaf(rest[0]) {
-            return true;
-        }
-        match_leaf(rest[rest.len() - 1])
-    }
 }
 
 /// Case-insensitive `*` and `?` wildcard match using O(n*m) worst-case iterative matching.
@@ -305,31 +277,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exclusion_set_merges_and_preserves_adjacent_clusters() {
+    fn exclusion_set_merges_masks_and_clears_full_skip_blocks() {
         let bs = 65_536u32;
-        let logical_size = 4 * u64::from(bs) + 8_192;
+        let bs_u64 = u64::from(bs);
+        let logical_size = 4 * bs_u64 + 8_192;
 
-        // Adjacent 4 KiB clusters covering all of block 0 merge into FullSkip.
+        // Adjacent 4 KiB clusters covering all of block 0 merge into a full-skip range.
         // Block 1 has two sub-slices (4..8 KiB and 12..16 KiB) leaving user bytes intact.
         // Final tail block 4 (8 KiB) is completely covered past logical_size and clips cleanly.
         let mut ranges: Vec<Range<u64>> = (0..16).map(|i| (i * 4_096)..((i + 1) * 4_096)).collect();
-        ranges.push(65_536 + 4_096..65_536 + 8_192);
-        ranges.push(65_536 + 12_288..65_536 + 16_384);
-        ranges.push(4 * 65_536..4 * 65_536 + 65_536);
+        ranges.push(bs_u64 + 4_096..bs_u64 + 8_192);
+        ranges.push(bs_u64 + 12_288..bs_u64 + 16_384);
+        ranges.push(4 * bs_u64..4 * bs_u64 + bs_u64);
 
         let set = ExclusionSet::from_ranges(ranges, logical_size);
         assert_eq!(set.ranges().len(), 4);
-        assert_eq!(set.classify_block(0, bs, logical_size), BlockExclusion::FullSkip);
-        assert_eq!(
-            set.classify_block(1, bs, logical_size),
-            BlockExclusion::Partial(vec![4_096..8_192, 12_288..16_384])
-        );
-        assert_eq!(set.classify_block(2, bs, logical_size), BlockExclusion::Keep);
-        assert_eq!(set.classify_block(4, bs, logical_size), BlockExclusion::FullSkip);
+        assert!(set.is_full_skip(0, bs_u64));
+        assert!(!set.is_full_skip(bs_u64, bs_u64));
+        assert!(!set.is_full_skip(2 * bs_u64, bs_u64));
+        assert!(set.is_full_skip(4 * bs_u64, 8_192));
+
+        let mut mask = BlockMask::all_allocated(logical_size, bs);
+        set.clear_full_skip_blocks(&mut mask, bs, logical_size);
+        assert_eq!(mask.iter_set().collect::<Vec<_>>(), vec![1, 2, 3]);
+
+        // Partial tail exclusion must NOT clear the tail block.
+        let partial_tail = ExclusionSet::from_ranges(std::iter::once(4 * bs_u64 + 4_096..logical_size), logical_size);
+        let mut mask_pt = BlockMask::all_allocated(logical_size, bs);
+        partial_tail.clear_full_skip_blocks(&mut mask_pt, bs, logical_size);
+        assert!(mask_pt.get(4));
 
         // Partial mask zeroes only excluded bytes while leaving neighboring clusters untouched.
         let mut buf = vec![0xABu8; bs as usize];
-        set.apply_mask(1, bs, logical_size, &mut buf);
+        set.mask_range(bs_u64, &mut buf);
         assert!(buf[..4_096].iter().all(|&b| b == 0xAB));
         assert!(buf[4_096..8_192].iter().all(|&b| b == 0));
         assert!(buf[8_192..12_288].iter().all(|&b| b == 0xAB));
@@ -351,17 +331,17 @@ mod tests {
             r_c,
             vec![SnapshotExclusionRule { relative_pattern: r"Windows\Minidump\*.dmp".into(), recursive: true }]
         );
-        assert!(r_c[0].matches_relative_path(r"windows\minidump\crash1.DMP"));
-        assert!(r_c[0].matches_relative_path(r"Windows\Minidump\sub\crash2.dmp"));
-        assert!(!r_c[0].matches_relative_path(r"Windows\Minidump\sub\keep.txt"));
+        assert!(wildcard_match_ci("*.dmp", "crash1.DMP"));
+        assert!(!wildcard_match_ci("*.dmp", "keep.txt"));
         assert!(parse_files_not_to_snapshot_entry(r"%SystemRoot%\Minidump\* /s", Some('D'), &profiles, env).is_empty());
 
-        // Non-recursive rule does not descend into subdirectories.
         let non_rec = parse_files_not_to_snapshot_entry(r"C:\Temp\file?.tmp", Some('c'), &profiles, env);
-        assert_eq!(non_rec.len(), 1);
-        assert!(!non_rec[0].recursive);
-        assert!(non_rec[0].matches_relative_path(r"temp\FILE1.TMP"));
-        assert!(!non_rec[0].matches_relative_path(r"temp\sub\FILE1.TMP"));
+        assert_eq!(
+            non_rec,
+            vec![SnapshotExclusionRule { relative_pattern: r"Temp\file?.tmp".into(), recursive: false }]
+        );
+        assert!(wildcard_match_ci("file?.tmp", "FILE1.TMP"));
+        assert!(!wildcard_match_ci("file?.tmp", "FILE12.TMP"));
 
         // $AllVolumes$ applies regardless of target drive letter (including GUID-only volumes).
         let all_vol = parse_files_not_to_snapshot_entry(
@@ -370,10 +350,17 @@ mod tests {
             &profiles,
             env,
         );
-        assert_eq!(all_vol.len(), 1);
-        assert!(
-            all_vol[0].matches_relative_path(r"System Volume Information\{abc}{3808876B-C176-4E48-B7AE-04046E6CC752}")
+        assert_eq!(
+            all_vol,
+            vec![SnapshotExclusionRule {
+                relative_pattern: r"System Volume Information\*{3808876b-c176-4e48-b7ae-04046e6cc752}".into(),
+                recursive: false,
+            }]
         );
+        assert!(wildcard_match_ci(
+            "*{3808876b-c176-4e48-b7ae-04046e6cc752}",
+            "{abc}{3808876B-C176-4E48-B7AE-04046E6CC752}"
+        ));
 
         // $UserProfile$ expands only profiles residing on the target volume; empty list disables it.
         let up_c =

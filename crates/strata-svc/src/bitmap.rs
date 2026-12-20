@@ -128,12 +128,36 @@ impl BlockMask {
         let bs = u64::from(block_size);
         let max_bits = (bitmap_bytes.len() as u64).saturating_mul(8);
         let limit = total_clusters.saturating_sub(start_lcn).min(max_bits);
+        if limit == 0 {
+            return;
+        }
 
-        for (byte_idx, &byte) in bitmap_bytes.iter().enumerate() {
+        // Standard 4K/8K clusters with 64K/128K blocks map an exact whole number of bitmap bytes
+        // onto each full Strata block, letting us test each block with a single slice check and
+        // leaving only any trailing partial block for the per-bit fallback loop below.
+        let mut fast_bytes = 0usize;
+        if bs >= cluster_bytes && bs.is_multiple_of(cluster_bytes) {
+            let clusters_per_block = bs / cluster_bytes;
+            if clusters_per_block.is_multiple_of(8) && start_lcn.is_multiple_of(clusters_per_block) {
+                let bytes_per_block = (clusters_per_block / 8) as usize;
+                let start_blk = start_lcn / clusters_per_block;
+                let full_blocks =
+                    (limit / clusters_per_block).min((logical_size / bs).saturating_sub(start_blk)) as usize;
+                fast_bytes = full_blocks * bytes_per_block;
+                for (i, chunk) in bitmap_bytes[..fast_bytes].chunks_exact(bytes_per_block).enumerate() {
+                    if chunk.iter().any(|&b| b != 0) {
+                        self.set(start_blk + i as u64);
+                    }
+                }
+            }
+        }
+
+        let bs_shift = block_size.is_power_of_two().then(|| block_size.trailing_zeros());
+        for (rel_idx, &byte) in bitmap_bytes[fast_bytes..].iter().enumerate() {
             if byte == 0 {
                 continue;
             }
-            let base_bit = (byte_idx as u64) * 8;
+            let base_bit = ((fast_bytes + rel_idx) as u64) * 8;
             if base_bit >= limit {
                 break;
             }
@@ -148,11 +172,13 @@ impl BlockMask {
                 let lcn = start_lcn.saturating_add(bit);
                 let byte_start = lcn.saturating_mul(cluster_bytes);
                 if byte_start >= logical_size {
-                    continue;
+                    return;
                 }
                 let byte_end = byte_start.saturating_add(cluster_bytes).min(logical_size);
-                let first_blk = byte_start / bs;
-                let last_blk = (byte_end - 1) / bs;
+                let (first_blk, last_blk) = match bs_shift {
+                    Some(sh) => (byte_start >> sh, (byte_end - 1) >> sh),
+                    None => (byte_start / bs, (byte_end - 1) / bs),
+                };
                 self.set_range(first_blk, last_blk.saturating_add(1));
             }
         }
@@ -235,21 +261,35 @@ impl BlockMask {
         }
 
         self.words[first_word] |= u64::MAX << start_bit;
-        for w in &mut self.words[first_word + 1..last_word] {
-            *w = u64::MAX;
-        }
+        self.words[first_word + 1..last_word].fill(u64::MAX);
         self.words[last_word] |= u64::MAX >> (63 - end_bit);
+    }
+
+    pub fn clear_range(&mut self, start_block: u64, end_block_exclusive: u64) {
+        let start = start_block.min(self.block_count);
+        let end = end_block_exclusive.min(self.block_count);
+        if start >= end {
+            return;
+        }
+        let first_word = (start / 64) as usize;
+        let last_word = ((end - 1) / 64) as usize;
+        let start_bit = (start % 64) as u32;
+        let end_bit = ((end - 1) % 64) as u32;
+
+        if first_word == last_word {
+            let low_mask = u64::MAX << start_bit;
+            let high_mask = u64::MAX >> (63 - end_bit);
+            self.words[first_word] &= !(low_mask & high_mask);
+            return;
+        }
+
+        self.words[first_word] &= !(u64::MAX << start_bit);
+        self.words[first_word + 1..last_word].fill(0);
+        self.words[last_word] &= !(u64::MAX >> (63 - end_bit));
     }
 
     pub fn count_set(&self) -> u64 {
         self.words.iter().map(|w| u64::from(w.count_ones())).sum()
-    }
-
-    pub fn union_with(&mut self, other: &BlockMask) {
-        for (dst, src) in self.words.iter_mut().zip(other.words.iter()) {
-            *dst |= *src;
-        }
-        self.clear_tail_bits();
     }
 
     pub fn intersect_with(&mut self, other: &BlockMask) {
@@ -309,6 +349,31 @@ impl Iterator for SetBitsIter<'_> {
 mod tests {
     use super::*;
 
+    fn mark_ntfs_reference(
+        bitmap_bytes: &[u8],
+        start_lcn: u64,
+        cluster_bytes: u64,
+        total_clusters: u64,
+        logical_size: u64,
+        block_size: u32,
+    ) -> BlockMask {
+        let mut mask = BlockMask::empty(block_count(logical_size, block_size));
+        let bs = u64::from(block_size);
+        let limit = total_clusters.saturating_sub(start_lcn).min((bitmap_bytes.len() as u64) * 8);
+        for bit in 0..limit {
+            if (bitmap_bytes[(bit / 8) as usize] & (1 << (bit % 8))) == 0 {
+                continue;
+            }
+            let byte_start = (start_lcn + bit) * cluster_bytes;
+            if byte_start >= logical_size {
+                continue;
+            }
+            let byte_end = (byte_start + cluster_bytes).min(logical_size);
+            mask.set_range(byte_start / bs, (byte_end - 1) / bs + 1);
+        }
+        mask
+    }
+
     #[test]
     fn ntfs_cluster_mapping_and_backup_boot_sector() {
         // 4 KiB clusters mapped onto 64 KiB Strata blocks (16 clusters per block).
@@ -339,6 +404,36 @@ mod tests {
         let large = BlockMask::from_ntfs_volume_bitmap(&[0b1111_0001], 1, 262_144, 4, 4 * 262_144, bs);
         // LCN 1 -> blocks 4..=7, plus unconditional final sector block 15.
         assert_eq!(large.iter_set().collect::<Vec<_>>(), vec![4, 5, 6, 7, 15]);
+    }
+
+    #[test]
+    fn ntfs_fast_path_matches_general_and_clear_range_handles_word_boundaries() {
+        // 4K and 8K clusters with 64K and 128K blocks, aligned non-zero start_lcn, trailing
+        // partial block, and padding bits past both total_clusters and logical_size.
+        let cases = [
+            (4_096u64, 65_536u32, 0u64, 37u64, 37 * 4_096 + 512, &[0x00, 0x80, 0x00, 0x00, 0xFF][..]),
+            (4_096, 65_536, 16, 40, 2 * 65_536 + 8_192, &[0x01, 0x00, 0xF0, 0xFF]),
+            (8_192, 65_536, 8, 29, 29 * 8_192, &[0x00, 0x04, 0xE0]),
+            (4_096, 131_072, 32, 70, 70 * 4_096 + 1_024, &[0x00, 0x00, 0x00, 0x02, 0x80, 0xFF]),
+        ];
+        for (cluster_bytes, bs, start_lcn, total_clusters, logical_size, raw) in cases {
+            let mut fast = BlockMask::empty(block_count(logical_size, bs));
+            fast.mark_ntfs_clusters(raw, start_lcn, cluster_bytes, total_clusters, logical_size, bs);
+            let expected = mark_ntfs_reference(raw, start_lcn, cluster_bytes, total_clusters, logical_size, bs);
+            assert_eq!(fast, expected, "mismatch for cluster={cluster_bytes} bs={bs} start_lcn={start_lcn}");
+        }
+
+        // Single-word, adjacent-word, multi-word, empty, and clamped clear_range cases.
+        let mut m = BlockMask::all_set(200);
+        m.clear_range(5, 10); // single word
+        m.clear_range(60, 70); // crosses word 0 -> 1
+        m.clear_range(63, 193); // spans words 0, 1, 2, 3
+        m.clear_range(198, 500); // clamped past block_count
+        m.clear_range(50, 50); // empty no-op
+        let mut expected: Vec<u64> = (0..5).collect();
+        expected.extend(10..60);
+        expected.extend(193..198);
+        assert_eq!(m.iter_set().collect::<Vec<_>>(), expected);
     }
 
     #[test]

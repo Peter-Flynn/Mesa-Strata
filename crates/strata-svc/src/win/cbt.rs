@@ -25,12 +25,12 @@ use crate::cbt_ioctl::{
     STRATA_VOL_FLAG_NO_FLUSH_BARRIER, STRATA_VOL_FLAG_OVERFLOW, STRATA_VOL_FLAG_RESYNC_REQUIRED,
     STRATA_VOL_FLAG_SUPPRESSED, STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn, StrataArmOut, StrataDriverInfoOut,
     StrataFreezeIn, StrataFreezeOut, StrataReadBitmapIn, StrataVolumeInfoOut, StrataVolumeNameIn, cbt_expected_layout,
-    encode_nt_device_name, format_boot_id, format_driver_flags, format_volume_flags,
+    encode_nt_device_name, format_driver_flags, format_volume_flags,
 };
-use crate::tracker::{ArmedEpoch, ChangeMap, ChangeTracker, PersistedCbtState, TrackMode};
+use crate::tracker::{ArmedEpoch, ChangeMap, ChangeTracker, PersistedCbtState};
 use crate::win::{OwnedHandle, device_io_control, last_win32_error, open_existing_raw, to_wide, win32_io_error};
 
-// 1 MiB chunk size for `METHOD_OUT_DIRECT` bitmap reads from `strata_drv.sys`.
+// 1 MiB chunk matches `strata_drv.sys`'s `METHOD_OUT_DIRECT` MDL read window.
 const READ_BITMAP_CHUNK_BYTES: usize = 1024 * 1024;
 const DOS_DEVICE_INIT_CHARS: usize = 512;
 const DOS_DEVICE_MAX_CHARS: usize = 8192;
@@ -41,18 +41,6 @@ fn is_missing_device_error(code: u32) -> bool {
 
 fn is_untracked_volume_error(code: u32) -> bool {
     matches!(code, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND | ERROR_DEVICE_REMOVED | ERROR_DEV_NOT_EXIST)
-}
-
-enum IoctlErr {
-    Win32(u32),
-    Other(anyhow::Error),
-}
-
-fn map_ioctl_err(err: IoctlErr, op_name: &str) -> anyhow::Error {
-    match err {
-        IoctlErr::Win32(code) => anyhow::Error::new(win32_io_error(code)).context(op_name.to_string()),
-        IoctlErr::Other(e) => e,
-    }
 }
 
 pub struct KernelCbtClient {
@@ -77,7 +65,7 @@ impl KernelCbtClient {
         input: Option<&In>,
         abi_version: impl FnOnce(&Out) -> u32,
         op_name: &str,
-    ) -> Result<Out, IoctlErr> {
+    ) -> anyhow::Result<Out> {
         let mut out = Out::default();
         let (in_ptr, in_len) = match input {
             Some(v) => ((v as *const In).cast(), size_of::<In>() as u32),
@@ -88,19 +76,17 @@ impl KernelCbtClient {
         let returned = unsafe {
             device_io_control(&self.handle, None, code, in_ptr, in_len, (&raw mut out).cast(), size_of::<Out>() as u32)
         }
-        .map_err(|(err, _)| IoctlErr::Win32(err))?;
-        if returned as usize != size_of::<Out>() {
-            return Err(IoctlErr::Other(anyhow::anyhow!(
-                "{op_name} returned {returned} bytes, expected {}",
-                size_of::<Out>()
-            )));
-        }
+        .map_err(|(err, _)| anyhow::Error::new(win32_io_error(err)).context(op_name.to_string()))?;
+        ensure!(
+            returned as usize == size_of::<Out>(),
+            "{op_name} returned {returned} bytes, expected {}",
+            size_of::<Out>()
+        );
         let got_abi = abi_version(&out);
-        if got_abi != STRATA_CBT_ABI_VERSION {
-            return Err(IoctlErr::Other(anyhow::anyhow!(
-                "{op_name} ABI mismatch: driver reported {got_abi}, expected {STRATA_CBT_ABI_VERSION}"
-            )));
-        }
+        ensure!(
+            got_abi == STRATA_CBT_ABI_VERSION,
+            "{op_name} ABI mismatch: driver reported {got_abi}, expected {STRATA_CBT_ABI_VERSION}"
+        );
         Ok(out)
     }
 
@@ -111,12 +97,10 @@ impl KernelCbtClient {
             |o| o.abi_version,
             "IOCTL_STRATA_GET_DRIVER_INFO",
         )
-        .map_err(|e| map_ioctl_err(e, "IOCTL_STRATA_GET_DRIVER_INFO"))
     }
 
     pub fn checkin(&self) -> anyhow::Result<StrataDriverInfoOut> {
         self.ioctl_out::<(), StrataDriverInfoOut>(IOCTL_STRATA_CHECKIN, None, |o| o.abi_version, "IOCTL_STRATA_CHECKIN")
-            .map_err(|e| map_ioctl_err(e, "IOCTL_STRATA_CHECKIN"))
     }
 
     pub fn resolve_nt_device_name(volume_guid: &str) -> anyhow::Result<String> {
@@ -139,7 +123,6 @@ impl KernelCbtClient {
                 let first = String::from_utf16(&raw[..end])
                     .with_context(|| format!("QueryDosDeviceW({dos_name}) returned invalid UTF-16"))?;
                 ensure!(first.starts_with('\\'), "QueryDosDeviceW({dos_name}) returned unexpected NT target {first:?}");
-                // Validate up front that the resolved NT PDO name fits the driver IOCTL ABI.
                 let _ = encode_nt_device_name(&first)?;
                 return Ok(first);
             }
@@ -158,8 +141,15 @@ impl KernelCbtClient {
         let op = format!("IOCTL_STRATA_QUERY_VOLUME({nt_name})");
         match self.ioctl_out(IOCTL_STRATA_QUERY_VOLUME, Some(&input), |o: &StrataVolumeInfoOut| o.abi_version, &op) {
             Ok(info) => Ok(Some(info)),
-            Err(IoctlErr::Win32(code)) if is_untracked_volume_error(code) => Ok(None),
-            Err(err) => Err(map_ioctl_err(err, &op)),
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error)
+                    .is_some_and(|code| is_untracked_volume_error(code as u32)) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -168,7 +158,6 @@ impl KernelCbtClient {
         let input = StrataArmIn { abi_version: STRATA_CBT_ABI_VERSION, name_chars, expected_instance_id, pdo_name };
         let op = format!("IOCTL_STRATA_ARM_SNAPSHOT({nt_name})");
         self.ioctl_out(IOCTL_STRATA_ARM_SNAPSHOT, Some(&input), |o: &StrataArmOut| o.abi_version, &op)
-            .map_err(|e| map_ioctl_err(e, &op))
     }
 
     pub fn freeze_epoch(
@@ -187,7 +176,6 @@ impl KernelCbtClient {
         };
         let op = format!("IOCTL_STRATA_FREEZE_EPOCH({nt_name})");
         self.ioctl_out(IOCTL_STRATA_FREEZE_EPOCH, Some(&input), |o: &StrataFreezeOut| o.abi_version, &op)
-            .map_err(|e| map_ioctl_err(e, &op))
     }
 
     pub fn read_bitmap(
@@ -274,9 +262,6 @@ impl KernelCbtClient {
         Ok(())
     }
 
-    /// Opens a dedicated driver handle and enters restore write-tracking suppression for
-    /// `volume_guid`. Returns `Ok(None)` cleanly if `strata-drv` is absent, in passthrough mode,
-    /// or not tracking this volume.
     pub fn begin_restore_suppression(volume_guid: &str) -> anyhow::Result<Option<RestoreSuppressionGuard>> {
         let Some(client) = Self::open_optional(false)? else {
             return Ok(None);
@@ -297,10 +282,8 @@ impl KernelCbtClient {
     }
 }
 
-/// RAII guard holding a dedicated `\\.\MesaStrataCbt` handle while restore writes are suppressed.
-///
-/// If dropped without calling `finish_reset_baseline`, closing the handle triggers the driver's
-/// `EvtFileCleanup` handler, which unsuppresses the volume and marks `STRATA_VOL_FLAG_RESYNC_REQUIRED`.
+/// Holds a dedicated `\\.\MesaStrataCbt` handle while restore writes are suppressed so dropping
+/// without `finish_reset_baseline` triggers driver `EvtFileCleanup` (`RESYNC_REQUIRED`).
 pub struct RestoreSuppressionGuard {
     client: KernelCbtClient,
     nt_name: String,
@@ -341,12 +324,6 @@ struct CommittedCursor {
     next_epoch_id: u64,
 }
 
-/// Kernel CBT `ChangeTracker` backed by `strata_drv.sys`.
-///
-/// Fails closed to Model 1A full resync on any driver absence, passthrough state, flag anomaly,
-/// geometry mismatch, boot/instance/epoch discontinuity, or IOCTL error while still establishing
-/// a clean baseline epoch via `ARM -> FREEZE -> ACK_COMMIT` whenever the volume is actively
-/// tracked across the `volsnap` flush barrier.
 pub struct KernelCbtTracker {
     client: Option<KernelCbtClient>,
     driver_info: Option<StrataDriverInfoOut>,
@@ -404,18 +381,14 @@ impl KernelCbtTracker {
                 act.frozen_epoch_id.unwrap_or(0),
                 STRATA_ACK_ABORT_MERGE,
             );
-            // If `FREEZE_EPOCH` had already incremented the driver's `CurrentEpochId` and
-            // `ABORT_MERGE` cleanly merged the frozen epoch back into live, record the new
-            // `next_epoch_id` so the next backup retains CBT continuity without a full resync.
+            // Advance `next_epoch_id` only when `FREEZE_EPOCH` had passed all baseline-validity
+            // checks and `ABORT_MERGE` cleanly merged the frozen epoch back into live tracking.
             if res.is_ok()
+                && act.can_establish_baseline
                 && let (Some(frozen_id), Some(info), Some(prev)) =
                     (act.frozen_epoch_id, &self.driver_info, &self.expected_prev)
                 && frozen_id > 0
-                && prev.boot_id == info.boot_id
-                && prev.volume_instance_id == act.instance_id
-                && prev.next_epoch_id == frozen_id
-                && prev.server_gen > 0
-                && prev.head_snapshot.is_some()
+                && prev.mismatch_reason(info.boot_id, act.instance_id, frozen_id).is_none()
             {
                 self.aborted_next_epoch_id = Some(frozen_id.saturating_add(1));
             }
@@ -423,36 +396,36 @@ impl KernelCbtTracker {
     }
 
     fn resync_map(allocated: BlockMask) -> ChangeMap {
-        ChangeMap { dirty_blocks: allocated, allocated_blocks: None, trim_blocks: None, full_resync: true }
+        ChangeMap { dirty_blocks: allocated, allocated_blocks: None, full_resync: true }
     }
 }
 
 impl ChangeTracker for KernelCbtTracker {
-    fn prepare_volume(&mut self, volume: &str, block_size: u32) -> anyhow::Result<TrackMode> {
+    fn prepare_volume(&mut self, volume: &str, block_size: u32) -> anyhow::Result<()> {
         self.abort_active_best_effort();
         self.committed_cursor = None;
         self.aborted_next_epoch_id = None;
         self.block_size = block_size;
 
-        let (Some(client), Some(info)) = (&self.client, &self.driver_info) else {
-            return Ok(TrackMode::FullAllocated);
+        let Some(client) = &self.client else {
+            return Ok(());
         };
         let nt_name = match KernelCbtClient::resolve_nt_device_name(volume) {
             Ok(name) => name,
             Err(e) => {
                 log::warn!("failed to resolve NT device name for {volume} ({e:#}); falling back to full resync");
-                return Ok(TrackMode::FullAllocated);
+                return Ok(());
             }
         };
         let vol = match client.query_volume_optional(&nt_name) {
             Ok(Some(v)) => v,
             Ok(None) => {
                 log::info!("volume {volume} ({nt_name}) is not tracked by strata-drv; using full resync");
-                return Ok(TrackMode::FullAllocated);
+                return Ok(());
             }
             Err(e) => {
                 log::warn!("strata-drv query_volume({nt_name}) failed ({e:#}); falling back to full resync");
-                return Ok(TrackMode::FullAllocated);
+                return Ok(());
             }
         };
 
@@ -465,7 +438,7 @@ impl ChangeTracker for KernelCbtTracker {
                 format_volume_flags(vol.volume_flags),
                 vol.block_size
             );
-            return Ok(TrackMode::FullAllocated);
+            return Ok(());
         }
 
         self.active = Some(ActiveVolumeCbt {
@@ -475,16 +448,7 @@ impl ChangeTracker for KernelCbtTracker {
             frozen_epoch_id: None,
             can_establish_baseline: false,
         });
-
-        let flags_clean = (vol.volume_flags & (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) == 0;
-        let prev_matches = self.expected_prev.as_ref().is_some_and(|p| {
-            p.boot_id == info.boot_id
-                && p.volume_instance_id == vol.instance_id
-                && p.next_epoch_id == vol.current_epoch_id
-                && p.server_gen > 0
-                && p.head_snapshot.is_some()
-        });
-        if flags_clean && prev_matches { Ok(TrackMode::Incremental) } else { Ok(TrackMode::FullAllocated) }
+        Ok(())
     }
 
     fn arm_snapshot(&mut self, _volume: &str) -> anyhow::Result<ArmedEpoch> {
@@ -547,8 +511,6 @@ impl ChangeTracker for KernelCbtTracker {
             act.frozen_epoch_id = Some(freeze.epoch_id);
         }
 
-        // Baseline-breaking anomalies: abort-merge so dirty bits are never discarded and refuse
-        // to establish a CBT baseline cursor on this backup.
         let expected_layout = cbt_expected_layout(logical_size);
         let baseline_invalid_reason: Option<String> = if (freeze.epoch_flags & STRATA_VOL_FLAG_TRACKING) == 0
             || (freeze.epoch_flags & STRATA_VOL_FLAG_FROZEN) == 0
@@ -576,8 +538,8 @@ impl ChangeTracker for KernelCbtTracker {
             return Ok(Self::resync_map(allocated));
         }
 
-        // Driver tracked cleanly across the VSS flush barrier for `logical_size`; ACK_COMMIT after
-        // server Commit will establish a clean baseline even if this run requires Model 1A resync.
+        // Driver tracked cleanly across the VSS flush barrier for `logical_size`; `ACK_COMMIT`
+        // after server commit establishes a clean baseline even when this run performs a resync.
         if let Some(act) = self.active.as_mut() {
             act.can_establish_baseline = true;
         }
@@ -589,19 +551,7 @@ impl ChangeTracker for KernelCbtTracker {
         } else {
             match &self.expected_prev {
                 None => Some("no persisted CBT baseline cursor".into()),
-                Some(prev) if prev.boot_id != boot_id => {
-                    Some(format!("BootId changed ({} -> {})", format_boot_id(&prev.boot_id), format_boot_id(&boot_id)))
-                }
-                Some(prev) if prev.volume_instance_id != instance_id => {
-                    Some(format!("VolumeInstanceId changed ({} -> {instance_id})", prev.volume_instance_id))
-                }
-                Some(prev) if prev.next_epoch_id != freeze.epoch_id => Some(format!(
-                    "CBT epoch discontinuity (expected {}, driver at {})",
-                    prev.next_epoch_id, freeze.epoch_id
-                )),
-                Some(prev) if prev.server_gen == 0 => Some("persisted CBT server_gen is 0".into()),
-                Some(prev) if prev.head_snapshot.is_none() => Some("persisted CBT head_snapshot is missing".into()),
-                Some(_) => None,
+                Some(prev) => prev.mismatch_reason(boot_id, instance_id, freeze.epoch_id),
             }
         };
 
@@ -625,7 +575,7 @@ impl ChangeTracker for KernelCbtTracker {
         };
 
         let dirty_blocks = BlockMask::from_cbt_64k_bytes(&raw_bitmap, logical_size, self.block_size);
-        Ok(ChangeMap { dirty_blocks, allocated_blocks: Some(allocated), trim_blocks: None, full_resync: false })
+        Ok(ChangeMap { dirty_blocks, allocated_blocks: Some(allocated), full_resync: false })
     }
 
     fn ack_commit(&mut self, _volume: &str, epoch: ArmedEpoch) -> anyhow::Result<()> {
@@ -635,28 +585,22 @@ impl ChangeTracker for KernelCbtTracker {
         let (Some(client), Some(info)) = (&self.client, &self.driver_info) else {
             return Ok(());
         };
-        if !act.can_establish_baseline {
-            let _ = client.ack_epoch(
-                &act.nt_name,
-                act.instance_id,
-                act.frozen_epoch_id.unwrap_or(0),
-                STRATA_ACK_ABORT_MERGE,
-            );
-            return Ok(());
-        }
-        let Some(frozen_id) = act.frozen_epoch_id else {
-            let _ = client.ack_epoch(&act.nt_name, act.instance_id, 0, STRATA_ACK_ABORT_MERGE);
-            return Ok(());
+        let frozen_id = match act.frozen_epoch_id {
+            Some(id) if act.can_establish_baseline && id == epoch.epoch_id => id,
+            other => {
+                if act.can_establish_baseline
+                    && let Some(id) = other
+                {
+                    log::warn!(
+                        "strata-drv ack_commit epoch mismatch for {} (expected {id}, got {}); abort-merging",
+                        act.nt_name,
+                        epoch.epoch_id
+                    );
+                }
+                let _ = client.ack_epoch(&act.nt_name, act.instance_id, other.unwrap_or(0), STRATA_ACK_ABORT_MERGE);
+                return Ok(());
+            }
         };
-        if frozen_id != epoch.epoch_id {
-            log::warn!(
-                "strata-drv ack_commit epoch mismatch for {} (expected {frozen_id}, got {}); abort-merging",
-                act.nt_name,
-                epoch.epoch_id
-            );
-            let _ = client.ack_epoch(&act.nt_name, act.instance_id, frozen_id, STRATA_ACK_ABORT_MERGE);
-            return Ok(());
-        }
 
         match client.ack_epoch(&act.nt_name, act.instance_id, frozen_id, STRATA_ACK_COMMIT) {
             Ok(()) => {
@@ -668,8 +612,7 @@ impl ChangeTracker for KernelCbtTracker {
                 });
             }
             Err(e) => {
-                // Server already committed this backup; log and fail closed (no cursor persisted)
-                // so the next backup self-heals via Model 1A resync.
+                // Server already committed this backup; omit the cursor so the next run self-heals via resync.
                 log::warn!(
                     "strata-drv ACK_COMMIT failed for {} after server commit ({e:#}); next backup will resync",
                     act.nt_name

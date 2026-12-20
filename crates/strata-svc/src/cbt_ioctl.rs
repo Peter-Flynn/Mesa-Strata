@@ -79,12 +79,6 @@ pub struct StrataVolumeNameIn {
     pub pdo_name: [u16; STRATA_CBT_MAX_NAME_CHARS],
 }
 
-impl Default for StrataVolumeNameIn {
-    fn default() -> Self {
-        Self { abi_version: 0, name_chars: 0, pdo_name: [0; STRATA_CBT_MAX_NAME_CHARS] }
-    }
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StrataVolumeInfoOut {
@@ -108,12 +102,6 @@ pub struct StrataArmIn {
     pub pdo_name: [u16; STRATA_CBT_MAX_NAME_CHARS],
 }
 
-impl Default for StrataArmIn {
-    fn default() -> Self {
-        Self { abi_version: 0, name_chars: 0, expected_instance_id: 0, pdo_name: [0; STRATA_CBT_MAX_NAME_CHARS] }
-    }
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StrataArmOut {
@@ -133,18 +121,6 @@ pub struct StrataFreezeIn {
     pub expected_instance_id: u64,
     pub arm_token: u64,
     pub pdo_name: [u16; STRATA_CBT_MAX_NAME_CHARS],
-}
-
-impl Default for StrataFreezeIn {
-    fn default() -> Self {
-        Self {
-            abi_version: 0,
-            name_chars: 0,
-            expected_instance_id: 0,
-            arm_token: 0,
-            pdo_name: [0; STRATA_CBT_MAX_NAME_CHARS],
-        }
-    }
 }
 
 #[repr(C)]
@@ -169,19 +145,6 @@ pub struct StrataReadBitmapIn {
     pub pdo_name: [u16; STRATA_CBT_MAX_NAME_CHARS],
 }
 
-impl Default for StrataReadBitmapIn {
-    fn default() -> Self {
-        Self {
-            abi_version: 0,
-            name_chars: 0,
-            expected_instance_id: 0,
-            epoch_id: 0,
-            byte_offset: 0,
-            pdo_name: [0; STRATA_CBT_MAX_NAME_CHARS],
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StrataAckIn {
@@ -192,20 +155,6 @@ pub struct StrataAckIn {
     pub action: u32,
     pub reserved0: u32,
     pub pdo_name: [u16; STRATA_CBT_MAX_NAME_CHARS],
-}
-
-impl Default for StrataAckIn {
-    fn default() -> Self {
-        Self {
-            abi_version: 0,
-            name_chars: 0,
-            expected_instance_id: 0,
-            epoch_id: 0,
-            action: 0,
-            reserved0: 0,
-            pdo_name: [0; STRATA_CBT_MAX_NAME_CHARS],
-        }
-    }
 }
 
 const _: () = {
@@ -297,44 +246,39 @@ pub fn format_boot_id(boot_id: &[u8; 16]) -> String {
     hex::encode(boot_id)
 }
 
-pub fn format_driver_flags(flags: u32) -> String {
-    let mut parts = Vec::new();
-    if (flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 {
-        parts.push("PASSTHROUGH");
-    }
-    if (flags & STRATA_DRV_FLAG_DISABLED_REG) != 0 {
-        parts.push("DISABLED_REG");
-    }
-    if (flags & STRATA_DRV_FLAG_STRIKE_TRIPPED) != 0 {
-        parts.push("STRIKE_TRIPPED");
-    }
+pub fn driver_state_str(flags: u32) -> &'static str {
+    if (flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 { "passthrough" } else { "tracking" }
+}
+
+fn format_flags(flags: u32, table: &[(u32, &str)]) -> String {
+    let parts: Vec<&str> = table.iter().filter(|&&(bit, _)| (flags & bit) != 0).map(|&(_, name)| name).collect();
     if parts.is_empty() { "none".to_string() } else { parts.join("|") }
 }
 
+pub fn format_driver_flags(flags: u32) -> String {
+    format_flags(
+        flags,
+        &[
+            (STRATA_DRV_FLAG_PASSTHROUGH, "PASSTHROUGH"),
+            (STRATA_DRV_FLAG_DISABLED_REG, "DISABLED_REG"),
+            (STRATA_DRV_FLAG_STRIKE_TRIPPED, "STRIKE_TRIPPED"),
+        ],
+    )
+}
+
 pub fn format_volume_flags(flags: u32) -> String {
-    let mut parts = Vec::new();
-    if (flags & STRATA_VOL_FLAG_TRACKING) != 0 {
-        parts.push("TRACKING");
-    }
-    if (flags & STRATA_VOL_FLAG_OVERFLOW) != 0 {
-        parts.push("OVERFLOW");
-    }
-    if (flags & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0 {
-        parts.push("RESYNC_REQUIRED");
-    }
-    if (flags & STRATA_VOL_FLAG_SUPPRESSED) != 0 {
-        parts.push("SUPPRESSED");
-    }
-    if (flags & STRATA_VOL_FLAG_ARMED) != 0 {
-        parts.push("ARMED");
-    }
-    if (flags & STRATA_VOL_FLAG_FROZEN) != 0 {
-        parts.push("FROZEN");
-    }
-    if (flags & STRATA_VOL_FLAG_NO_FLUSH_BARRIER) != 0 {
-        parts.push("NO_FLUSH_BARRIER");
-    }
-    if parts.is_empty() { "none".to_string() } else { parts.join("|") }
+    format_flags(
+        flags,
+        &[
+            (STRATA_VOL_FLAG_TRACKING, "TRACKING"),
+            (STRATA_VOL_FLAG_OVERFLOW, "OVERFLOW"),
+            (STRATA_VOL_FLAG_RESYNC_REQUIRED, "RESYNC_REQUIRED"),
+            (STRATA_VOL_FLAG_SUPPRESSED, "SUPPRESSED"),
+            (STRATA_VOL_FLAG_ARMED, "ARMED"),
+            (STRATA_VOL_FLAG_FROZEN, "FROZEN"),
+            (STRATA_VOL_FLAG_NO_FLUSH_BARRIER, "NO_FLUSH_BARRIER"),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -378,5 +322,14 @@ mod tests {
         assert_eq!(cbt_expected_layout(0), None);
         assert_eq!(cbt_expected_layout(1 << 40), Some((1 << 24, 2 << 20)));
         assert_eq!(cbt_expected_layout(STRATA_CBT_MAX_VOLUME_BYTES + 1), None);
+
+        assert_eq!(driver_state_str(0), "tracking");
+        assert_eq!(driver_state_str(STRATA_DRV_FLAG_PASSTHROUGH), "passthrough");
+        assert_eq!(format_driver_flags(0), "none");
+        assert_eq!(
+            format_driver_flags(STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED),
+            "PASSTHROUGH|STRIKE_TRIPPED"
+        );
+        assert_eq!(format_volume_flags(STRATA_VOL_FLAG_TRACKING | STRATA_VOL_FLAG_FROZEN), "TRACKING|FROZEN");
     }
 }

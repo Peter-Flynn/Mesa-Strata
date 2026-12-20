@@ -37,7 +37,7 @@ use windows_sys::Win32::System::Threading::{INFINITE, ResetEvent};
 
 use crate::bitmap::BlockMask;
 use crate::coalesce::{DEFAULT_MAX_GAP_BYTES, DEFAULT_MAX_RUN_BYTES, ReadRun, coalesce_runs};
-use crate::exclusions::{BlockExclusion, ExclusionSet};
+use crate::exclusions::ExclusionSet;
 use crate::win::{
     FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, create_manual_reset_event, device_io_control, ioctl_no_data,
     last_os_error, last_win32_error, open_device, query_disk_length, query_sector_size, set_low_io_priority,
@@ -148,7 +148,7 @@ fn query_geometry(handle: &OwnedHandle, event: &OwnedHandle, shadow_dev: &str) -
     let logical_size = query_disk_length(handle, Some(event), shadow_dev)?;
 
     let mut ntfs = NTFS_VOLUME_DATA_BUFFER::default();
-    // SAFETY: `ntfs` is a writable `NTFS_VOLUME_DATA_BUFFER` for `FSCTL_GET_NTFS_VOLUME_DATA`.
+    // SAFETY: `handle` is open and `ntfs` is a writable `NTFS_VOLUME_DATA_BUFFER` matching `FSCTL_GET_NTFS_VOLUME_DATA`.
     match unsafe {
         device_io_control(
             handle,
@@ -161,7 +161,14 @@ fn query_geometry(handle: &OwnedHandle, event: &OwnedHandle, shadow_dev: &str) -
         )
     } {
         Ok(returned) if (returned as usize) >= size_of::<NTFS_VOLUME_DATA_BUFFER>() => {
-            let bytes_per_sector = ntfs.BytesPerSector.max(512);
+            let bytes_per_sector = if ntfs.BytesPerSector >= 512
+                && ntfs.BytesPerSector.is_power_of_two()
+                && ntfs.BytesPerSector <= SLOT_BUF_BYTES as u32
+            {
+                ntfs.BytesPerSector
+            } else {
+                4096
+            };
             let bytes_per_cluster = u64::from(ntfs.BytesPerCluster);
             let total_clusters = u64::try_from(ntfs.TotalClusters).unwrap_or(0);
             Ok(VolumeGeometry { logical_size, bytes_per_sector, bytes_per_cluster, total_clusters, is_ntfs: true })
@@ -232,9 +239,9 @@ fn query_volume_bitmap(
             bail!("FSCTL_GET_VOLUME_BITMAP returned truncated header ({returned} bytes)");
         }
         let base = out_words.as_ptr().cast::<u8>();
-        // SAFETY: `returned >= header_len` (16 bytes), covering `StartingLcn` and `BitmapSize`.
+        // SAFETY: `out_words` holds `out_len >= returned >= header_len` (16 bytes), covering `StartingLcn` at offset 0.
         let actual_start = unsafe { std::ptr::read_unaligned(base.cast::<i64>()) };
-        // SAFETY: Offset 8 holds `BitmapSize: i64` (remaining clusters from `actual_start` to volume end).
+        // SAFETY: `BitmapSize` (`i64`) occupies bytes 8..16, within `header_len <= returned <= out_len`.
         let bitmap_clusters = unsafe { std::ptr::read_unaligned(base.add(8).cast::<i64>()) };
         if actual_start < 0 || bitmap_clusters < 0 {
             bail!("FSCTL_GET_VOLUME_BITMAP returned negative metadata ({actual_start}, {bitmap_clusters})");
@@ -243,7 +250,7 @@ fn query_volume_bitmap(
         let max_buf_bytes = returned - header_len;
         let remaining_bytes = usize::try_from((bitmap_clusters as u64).div_ceil(8)).unwrap_or(max_buf_bytes);
         let valid_bytes = max_buf_bytes.min(remaining_bytes);
-        // SAFETY: `header_len + valid_bytes <= returned <= out_len`.
+        // SAFETY: `base` points into `out_words` and `header_len + valid_bytes <= returned <= out_len`.
         let chunk = unsafe { std::slice::from_raw_parts(base.add(header_len), valid_bytes) };
 
         match &mut mask {
@@ -351,26 +358,20 @@ fn split_media_error_read(
             return Err("volume read cancelled during media-error split".into());
         }
         let blk = run.start_block + rel;
-        if !ctx.allocated_mask.get(blk)
-            || matches!(
-                ctx.exclusions.classify_block(blk, ctx.block_size, ctx.geom.logical_size),
-                BlockExclusion::FullSkip
-            )
+        let blk_off = blk * bs;
+        let blk_logical_u64 = ctx.geom.logical_size.saturating_sub(blk_off).min(bs);
+        if blk_logical_u64 == 0 || !ctx.allocated_mask.get(blk) || ctx.exclusions.is_full_skip(blk_off, blk_logical_u64)
         {
             continue;
         }
-        let blk_off = blk * bs;
-        let blk_logical = ctx.geom.logical_size.saturating_sub(blk_off).min(bs) as usize;
-        if blk_logical == 0 {
-            continue;
-        }
+        let blk_logical = blk_logical_u64 as usize;
         let blk_read = blk_logical.next_multiple_of(sector);
         let dst_off = (rel as usize) * (ctx.block_size as usize);
         if dst_off + blk_read > buf.len() {
             return Err(format!("split read buffer overflow at byte offset {blk_off}"));
         }
 
-        // SAFETY: `split_event` is a valid manual-reset event.
+        // SAFETY: `ctx.split_event` is an owned manual-reset event handle.
         unsafe {
             ResetEvent(ctx.split_event.as_raw());
         }
@@ -380,12 +381,14 @@ fn split_media_error_read(
         let ov = UnsafeCell::new(ov_init);
         let ov_ptr = ov.get();
 
-        // SAFETY: `dst_off` is a multiple of `block_size` (64 KiB/128 KiB) inside 64 KiB-aligned `buf`,
-        // `blk_read` is sector-aligned, and `ov` stays pinned behind `UnsafeCell` until `GetOverlappedResult` completes.
+        // SAFETY: `dst_off` is block-aligned inside 64 KiB-aligned `buf`, `dst_off + blk_read <= buf.len()`
+        // was verified above, `blk_read` is sector-aligned, and `ov` stays pinned behind `UnsafeCell`
+        // until `GetOverlappedResult` completes below.
         let ok = unsafe { ReadFile(file_handle, buf.as_mut_ptr().add(dst_off), blk_read as u32, null_mut(), ov_ptr) };
         let mut transferred = 0u32;
         let read_res = if ok != 0 {
-            // SAFETY: Retrieve transferred byte count for the completed overlapped op via raw pointer.
+            // SAFETY: `file_handle` is open, `ov_ptr` points to the pinned `UnsafeCell<OVERLAPPED>`
+            // passed to `ReadFile` above, and `transferred` is a writable stack local.
             if unsafe { GetOverlappedResult(file_handle, ov_ptr, &mut transferred, 1) } != 0 {
                 Ok(transferred as usize)
             } else {
@@ -394,7 +397,8 @@ fn split_media_error_read(
         } else {
             let err = last_win32_error();
             if err == ERROR_IO_PENDING {
-                // SAFETY: Block until the kernel completes this single-block read.
+                // SAFETY: `file_handle` is open, `ov_ptr` remains pinned in `UnsafeCell` until
+                // `GetOverlappedResult(..., bWait = 1)` returns, and `transferred` is a writable stack local.
                 if unsafe { GetOverlappedResult(file_handle, ov_ptr, &mut transferred, 1) } != 0 {
                     Ok(transferred as usize)
                 } else {
@@ -456,11 +460,11 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
             let logical_len = run.byte_len(ctx.block_size, ctx.geom.logical_size) as usize;
             let read_len = logical_len.next_multiple_of(sector);
             if read_len > buf.len() {
+                let cap = buf.len();
                 ctx.shared.mu.lock().expect("iocp queue lock").free_bufs.push(buf);
                 free_slot_ids.push(slot_idx);
-                fatal_err = Some(format!(
-                    "coalesced read size {read_len} exceeds {SLOT_BUF_BYTES}-byte slot buffer at offset {byte_off}"
-                ));
+                fatal_err =
+                    Some(format!("coalesced read size {read_len} exceeds {cap}-byte slot buffer at offset {byte_off}"));
                 break;
             }
 
@@ -477,16 +481,17 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
             in_flight_slots[slot_idx] = Some(InFlightSlot { run_idx: next_submit, run, logical_len, buf });
 
             let buf_ptr = in_flight_slots[slot_idx].as_mut().expect("just inserted").buf.as_mut_ptr();
-            // SAFETY: `file` is valid, `buf_ptr` points to 64 KiB-aligned memory owned by `in_flight_slots[slot_idx]`,
-            // `read_len` is sector-aligned, and `ov_ptr` is heap-pinned inside `UnsafeCell` for the I/O duration.
+            // SAFETY: `ctx.file` is open, `buf_ptr` points to 64 KiB-aligned memory owned by
+            // `in_flight_slots[slot_idx]` with `read_len <= buf.len()` checked above, `read_len` is
+            // sector-aligned, and `ov_ptr` is heap-pinned inside `ovs` until completion or drain.
             let ok = unsafe { ReadFile(ctx.file.as_raw(), buf_ptr, read_len as u32, null_mut(), ov_ptr) };
             // Without `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, both synchronous `ok != 0` and
             // `ERROR_IO_PENDING` post a completion packet to `iocp`.
-            if ok != 0 || last_win32_error() == ERROR_IO_PENDING {
+            let err = if ok != 0 { 0 } else { last_win32_error() };
+            if ok != 0 || err == ERROR_IO_PENDING {
                 in_flight += 1;
                 next_submit += 1;
             } else {
-                let err = last_win32_error();
                 let mut slot = in_flight_slots[slot_idx].take().expect("just inserted");
                 free_slot_ids.push(slot_idx);
                 if is_media_error(err) {
@@ -532,7 +537,7 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
             let mut transferred = 0u32;
             let mut key = 0usize;
             let mut ov_ptr: *mut OVERLAPPED = null_mut();
-            // SAFETY: `iocp` is a valid completion port; output pointers are valid stack locals.
+            // SAFETY: `ctx.iocp` is an open completion port and output pointers are writable stack locals.
             let ok = unsafe {
                 GetQueuedCompletionStatus(ctx.iocp.as_raw(), &mut transferred, &mut key, &mut ov_ptr, INFINITE)
             };
@@ -544,7 +549,8 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
                 break;
             }
             in_flight -= 1;
-            // SAFETY: Every `OVERLAPPED` submitted to `iocp` is field 0 of `SlotOverlapped` inside `ovs`.
+            // SAFETY: `ov_ptr` is non-null, points to field 0 (`offset_of! == 0`) of a live
+            // `SlotOverlapped` in `ovs`, and kernel ownership of this slot ended on dequeue.
             let slot_idx = unsafe { (*ov_ptr.cast::<SlotOverlapped>()).slot_idx };
             let mut slot = in_flight_slots[slot_idx].take().expect("completed slot must be in flight");
             free_slot_ids.push(slot_idx);
@@ -599,7 +605,7 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
 
     // Drain any remaining in-flight kernel I/O before releasing `ovs` and `PageAlignedBuf` buffers.
     if in_flight > 0 {
-        // SAFETY: `file` is valid; canceling all pending overlapped ops on this handle before draining.
+        // SAFETY: `ctx.file` is an open Win32 handle; null `lpOverlapped` cancels all pending I/O on it.
         unsafe {
             CancelIoEx(ctx.file.as_raw(), null());
         }
@@ -607,13 +613,14 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
             let mut transferred = 0u32;
             let mut key = 0usize;
             let mut ov_ptr: *mut OVERLAPPED = null_mut();
-            // SAFETY: `iocp` is live until all completions drain.
+            // SAFETY: `ctx.iocp` is an open completion port and output pointers are writable stack locals.
             let ok = unsafe {
                 GetQueuedCompletionStatus(ctx.iocp.as_raw(), &mut transferred, &mut key, &mut ov_ptr, INFINITE)
             };
             if !ov_ptr.is_null() {
                 in_flight -= 1;
-                // SAFETY: Every `OVERLAPPED` submitted to `iocp` is field 0 of `SlotOverlapped` inside `ovs`.
+                // SAFETY: `ov_ptr` is non-null, points to field 0 (`offset_of! == 0`) of a live
+                // `SlotOverlapped` in `ovs`, and kernel ownership of this slot ended on dequeue.
                 let slot_idx = unsafe { (*ov_ptr.cast::<SlotOverlapped>()).slot_idx };
                 in_flight_slots[slot_idx] = None;
             } else if ok == 0 && key != WAKE_KEY {
@@ -638,8 +645,8 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
     }
 
     let mut st = ctx.shared.mu.lock().expect("iocp queue lock");
-    while let Some(done) = reordered.remove(&next_deliver) {
-        if fatal_err.is_none() && !ctx.shared.cancel.load(Ordering::Acquire) {
+    if fatal_err.is_none() && !ctx.shared.cancel.load(Ordering::Acquire) {
+        while let Some(done) = reordered.remove(&next_deliver) {
             st.ready.push_back(done);
             next_deliver += 1;
         }
@@ -660,7 +667,7 @@ pub struct IocpVolumeReader {
     zero_run_cursor: usize,
     shared: Arc<SharedState>,
     file: Arc<ThreadSafeHandle>,
-    iocp: Arc<ThreadSafeHandle>,
+    iocp: Option<Arc<ThreadSafeHandle>>,
     worker: Option<JoinHandle<()>>,
     current: Option<CompletedRun>,
     cursor: u64,
@@ -686,21 +693,53 @@ impl IocpVolumeReader {
             DEFAULT_MAX_GAP_BYTES,
         ));
 
-        // SAFETY: Associates the overlapped shadow handle with a new IOCP (`NumberOfConcurrentThreads = 1`).
-        let raw_iocp = unsafe { CreateIoCompletionPort(handle.as_raw(), null_mut(), READ_KEY, 1) };
+        let file = Arc::new(ThreadSafeHandle(handle));
+        let allocated_mask = Arc::new(allocated_mask);
+        let exclusions = Arc::new(exclusions);
+
+        if runs.is_empty() {
+            let shared = Arc::new(SharedState {
+                mu: Mutex::new(QueueState { free_bufs: Vec::new(), ready: VecDeque::new(), eof: true, error: None }),
+                cv: Condvar::new(),
+                cancel: AtomicBool::new(false),
+            });
+            return Ok(Self {
+                geometry,
+                block_size,
+                allocated_mask,
+                exclusions,
+                runs,
+                zero_run_cursor: 0,
+                shared,
+                file,
+                iocp: None,
+                worker: None,
+                current: None,
+                cursor: 0,
+            });
+        }
+
+        // SAFETY: `file` is an open `FILE_FLAG_OVERLAPPED` handle not yet bound to an IOCP;
+        // null `ExistingCompletionPort` creates a new completion port.
+        let raw_iocp = unsafe { CreateIoCompletionPort(file.as_raw(), null_mut(), READ_KEY, 1) };
         // SAFETY: `CreateIoCompletionPort` returns null on failure or a newly owned IOCP handle.
         let iocp_handle = unsafe { OwnedHandle::from_raw(raw_iocp) }
             .ok_or_else(|| anyhow::Error::new(last_os_error()).context("CreateIoCompletionPort"))?;
 
-        let mut free_bufs = Vec::with_capacity(QUEUE_DEPTH);
-        for _ in 0..QUEUE_DEPTH {
-            free_bufs.push(PageAlignedBuf::new(SLOT_BUF_BYTES).context("allocating 1 MiB IOCP slot buffer")?);
+        let sector = geometry.bytes_per_sector as usize;
+        let slot_count = runs.len().min(QUEUE_DEPTH);
+        let max_run_read_len = runs
+            .iter()
+            .map(|r| (r.byte_len(block_size, geometry.logical_size) as usize).next_multiple_of(sector))
+            .max()
+            .unwrap_or(0)
+            .clamp(sector, SLOT_BUF_BYTES);
+        let mut free_bufs = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            free_bufs.push(PageAlignedBuf::new(max_run_read_len).context("allocating IOCP slot buffer")?);
         }
 
-        let file = Arc::new(ThreadSafeHandle(handle));
         let iocp = Arc::new(ThreadSafeHandle(iocp_handle));
-        let allocated_mask = Arc::new(allocated_mask);
-        let exclusions = Arc::new(exclusions);
         let shared = Arc::new(SharedState {
             mu: Mutex::new(QueueState { free_bufs, ready: VecDeque::new(), eof: false, error: None }),
             cv: Condvar::new(),
@@ -734,7 +773,7 @@ impl IocpVolumeReader {
             zero_run_cursor: 0,
             shared,
             file,
-            iocp,
+            iocp: Some(iocp),
             worker: Some(worker),
             current: None,
             cursor: 0,
@@ -749,10 +788,11 @@ impl IocpVolumeReader {
             self.shared.cv.notify_all();
             was_empty
         };
-        if should_wake {
-            // SAFETY: `self.iocp` is live until `Drop` joins the worker thread.
+        if should_wake && let Some(iocp) = &self.iocp {
+            // SAFETY: `iocp` is a valid completion port kept alive until `Drop` joins the worker;
+            // null `OVERLAPPED` is valid for `WAKE_KEY`.
             unsafe {
-                PostQueuedCompletionStatus(self.iocp.as_raw(), 0, WAKE_KEY, null());
+                PostQueuedCompletionStatus(iocp.as_raw(), 0, WAKE_KEY, null());
             }
         }
     }
@@ -861,21 +901,12 @@ impl ResyncSource for IocpVolumeReader {
             {
                 let cur = self.current.as_ref().expect("checked Some");
                 let src_bytes = cur.buf.as_slice();
-                for blk in cur.run.start_block..cur.run.end_block() {
+                let start_blk = cur.run.start_block.max(offset / bs);
+                let end_blk = cur.run.end_block().min(req_end.div_ceil(bs));
+                for blk in start_blk..end_blk {
                     let blk_start = blk * bs;
                     let blk_end = blk_start.saturating_add(bs).min(logical_size);
-                    if blk_end <= offset {
-                        continue;
-                    }
-                    if blk_start >= req_end {
-                        break;
-                    }
-                    if !self.allocated_mask.get(blk) {
-                        continue;
-                    }
-
-                    let excl = self.exclusions.classify_block(blk, self.block_size, logical_size);
-                    if matches!(excl, BlockExclusion::FullSkip) {
+                    if !self.allocated_mask.get(blk) || self.exclusions.is_full_skip(blk_start, blk_end - blk_start) {
                         continue;
                     }
 
@@ -889,18 +920,7 @@ impl ResyncSource for IocpVolumeReader {
                     }
                     let dst = &mut buf[dst_off..dst_off + copy_len];
                     dst.copy_from_slice(&src_bytes[src_off..src_off + copy_len]);
-
-                    if let BlockExclusion::Partial(slices) = excl {
-                        let rel_start = (ov_start - blk_start) as usize;
-                        let rel_end = (ov_end - blk_start) as usize;
-                        for r in slices {
-                            let s = r.start.max(rel_start);
-                            let e = r.end.min(rel_end);
-                            if s < e {
-                                dst[s - rel_start..e - rel_start].fill(0);
-                            }
-                        }
-                    }
+                    self.exclusions.mask_range(ov_start, dst);
                     filled_to = dst_off + copy_len;
                 }
             }
@@ -923,6 +943,9 @@ impl ResyncSource for IocpVolumeReader {
 
 impl Drop for IocpVolumeReader {
     fn drop(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
         // Hold `shared.mu` across setting `cancel` and notifying `cv` so the worker cannot miss
         // the wakeup between checking `cancel` and entering `cv.wait` when `free_bufs` is empty.
         {
@@ -933,11 +956,13 @@ impl Drop for IocpVolumeReader {
             }
             self.shared.cv.notify_all();
         }
-        // SAFETY: Canceling pending I/O and posting a wake packet guarantees the reader thread exits and
-        // drains `in_flight == 0` before `self.file` and `self.iocp` are closed.
+        // SAFETY: `self.file` and `iocp` are valid Win32 handles kept alive until `worker.join()`
+        // confirms the worker thread has drained all in-flight I/O.
         unsafe {
             CancelIoEx(self.file.as_raw(), null());
-            PostQueuedCompletionStatus(self.iocp.as_raw(), 0, WAKE_KEY, null());
+            if let Some(iocp) = &self.iocp {
+                PostQueuedCompletionStatus(iocp.as_raw(), 0, WAKE_KEY, null());
+            }
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

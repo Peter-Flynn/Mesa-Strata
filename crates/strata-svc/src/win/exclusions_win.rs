@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use std::mem::{offset_of, size_of};
 use std::ops::Range;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use anyhow::bail;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA,
     ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
@@ -59,14 +61,14 @@ impl FindHandle {
     }
 
     fn next(&self, data: &mut WIN32_FIND_DATAW) -> bool {
-        // SAFETY: `self.0` is a valid search handle from `FindFirstFileExW`.
+        // SAFETY: `self.0` is a valid search handle from `FindFirstFileExW` and `data` is a writable stack local.
         unsafe { FindNextFileW(self.0, data) != 0 }
     }
 }
 
 impl Drop for FindHandle {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is a valid search handle closed once with `FindClose`.
+        // SAFETY: `self.0` is a uniquely owned search handle closed once via `FindClose`.
         unsafe {
             FindClose(self.0);
         }
@@ -78,7 +80,7 @@ fn expand_env_string(raw: &str) -> Option<String> {
     let mut cap = 260usize;
     loop {
         let mut buf = vec![0u16; cap];
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` holds `cap` `u16` elements.
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `buf` holds `cap` writable `u16` elements.
         let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
         if needed == 0 {
             return None;
@@ -120,7 +122,8 @@ fn query_reg_dword(key: &OwnedRegKey, value_name: PCWSTR) -> Option<u32> {
     let mut val_type = 0u32;
     let mut val = 0u32;
     let mut cb = size_of::<u32>() as u32;
-    // SAFETY: `key` is valid, `value_name` is NUL-terminated UTF-16, and `val` has size 4 bytes.
+    // SAFETY: `key` is an open `HKEY`, `value_name` is NUL-terminated UTF-16, and `val`/`val_type`/`cb`
+    // are writable stack locals (`cb == size_of::<u32>()`).
     let status =
         unsafe { RegQueryValueExW(key.as_raw(), value_name, null(), &mut val_type, (&raw mut val).cast(), &mut cb) };
     if status == ERROR_SUCCESS && val_type == REG_DWORD && cb == 4 { Some(val) } else { None }
@@ -129,13 +132,14 @@ fn query_reg_dword(key: &OwnedRegKey, value_name: PCWSTR) -> Option<u32> {
 fn query_reg_string(key: &OwnedRegKey, value_name: PCWSTR) -> Option<String> {
     let mut val_type = 0u32;
     let mut cb = 0u32;
-    // SAFETY: Sizing query with null output buffer.
+    // SAFETY: `key` is an open `HKEY`, `value_name` is NUL-terminated UTF-16, `lpData` is null
+    // for a sizing query, and `val_type`/`cb` are writable stack locals.
     let status = unsafe { RegQueryValueExW(key.as_raw(), value_name, null(), &mut val_type, null_mut(), &mut cb) };
     if status != ERROR_SUCCESS || cb == 0 || cb > 65_536 || !matches!(val_type, REG_SZ | REG_EXPAND_SZ) {
         return None;
     }
     let mut buf = vec![0u8; cb as usize];
-    // SAFETY: `buf` is writable for `cb` bytes.
+    // SAFETY: `key` is open, `value_name` is NUL-terminated UTF-16, and `buf` is writable for `cb` bytes.
     let status =
         unsafe { RegQueryValueExW(key.as_raw(), value_name, null(), &mut val_type, buf.as_mut_ptr(), &mut cb) };
     if status != ERROR_SUCCESS {
@@ -163,7 +167,7 @@ fn collect_user_profiles() -> Vec<String> {
 
     loop {
         let mut name_len = name_buf.len() as u32;
-        // SAFETY: `profile_list` is open and `name_buf` holds `name_len` UTF-16 code units.
+        // SAFETY: `profile_list` is an open `HKEY` and `name_buf` is writable for `name_len` UTF-16 units.
         let status = unsafe {
             RegEnumKeyExW(
                 profile_list.as_raw(),
@@ -216,7 +220,7 @@ fn read_files_not_to_snapshot_entries() -> Vec<String> {
         let mut name_len = name_buf.len() as u32;
         let mut data_len = data_buf.len() as u32;
         let mut val_type = 0u32;
-        // SAFETY: `key` is open; `name_buf` and `data_buf` are writable for their reported lengths.
+        // SAFETY: `key` is an open `HKEY`; `name_buf` and `data_buf` are writable for `name_len`/`data_len`.
         let status = unsafe {
             RegEnumValueW(
                 key.as_raw(),
@@ -265,127 +269,320 @@ fn read_files_not_to_snapshot_entries() -> Vec<String> {
     entries
 }
 
-fn query_retrieval_pointers(handle: &OwnedHandle, cluster_bytes: u64, ranges: &mut Vec<Range<u64>>) -> Result<(), u32> {
-    let header_len = offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents);
-    let elem_len = size_of::<RETRIEVAL_POINTERS_BUFFER_0>();
-    let mut out_words = vec![0u64; RETRIEVAL_BUF_WORDS];
-    let mut input = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
+enum RetrievalErr {
+    Cancelled,
+    Win32(u32),
+}
 
-    loop {
-        // SAFETY: `input` is initialized and `out_words` is 8-byte aligned and writable.
-        let (returned, more) = match unsafe {
-            device_io_control(
-                handle,
-                None,
-                FSCTL_GET_RETRIEVAL_POINTERS,
-                (&raw const input).cast(),
-                size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
-                out_words.as_mut_ptr().cast(),
-                (out_words.len() * size_of::<u64>()) as u32,
-            )
-        } {
-            Ok(n) => (n, false),
-            Err((ERROR_HANDLE_EOF, _)) => return Ok(()),
-            Err((ERROR_MORE_DATA, n)) => (n, true),
-            Err((err, _)) => return Err(err),
-        };
+struct ExclusionCollector<'a> {
+    shadow_root: &'a str,
+    cluster_bytes: u64,
+    scratch: Vec<u64>,
+    ranges: Vec<Range<u64>>,
+    cancel: &'a AtomicBool,
+}
 
-        if (returned as usize) < header_len {
-            break;
+impl<'a> ExclusionCollector<'a> {
+    fn new(shadow_root: &'a str, cluster_bytes: u64, cancel: &'a AtomicBool) -> Self {
+        Self { shadow_root, cluster_bytes, scratch: vec![0u64; RETRIEVAL_BUF_WORDS], ranges: Vec::new(), cancel }
+    }
+
+    fn check_cancel(&self) -> anyhow::Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            bail!("volume exclusion collection cancelled");
         }
-        let base = out_words.as_ptr().cast::<u8>();
-        // SAFETY: `returned >= header_len` (16 bytes on x64), so `ExtentCount` and `StartingVcn` are valid.
-        let extent_count = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) } as usize;
-        // SAFETY: `StartingVcn` lies at `offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn) < header_len`.
-        let starting_vcn = unsafe {
-            std::ptr::read_unaligned(base.add(offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn)).cast::<i64>())
-        };
-        let max_fit = (returned as usize - header_len) / elem_len;
-        let n = extent_count.min(max_fit);
+        Ok(())
+    }
 
-        let mut prev_vcn = starting_vcn;
-        for i in 0..n {
-            // SAFETY: `header_len + (i + 1) * elem_len <= returned <= buffer byte length`.
-            let ext = unsafe {
-                std::ptr::read_unaligned(base.add(header_len + i * elem_len).cast::<RETRIEVAL_POINTERS_BUFFER_0>())
+    fn query_retrieval_pointers(&mut self, handle: &OwnedHandle) -> Result<(), RetrievalErr> {
+        let header_len = offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents);
+        let elem_len = size_of::<RETRIEVAL_POINTERS_BUFFER_0>();
+        let buf_bytes = self.scratch.len() * size_of::<u64>();
+        let mut input = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
+
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(RetrievalErr::Cancelled);
+            }
+            // SAFETY: `input` is initialized and `self.scratch` is 8-byte aligned and writable for `buf_bytes`.
+            let (returned, more) = match unsafe {
+                device_io_control(
+                    handle,
+                    None,
+                    FSCTL_GET_RETRIEVAL_POINTERS,
+                    (&raw const input).cast(),
+                    size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
+                    self.scratch.as_mut_ptr().cast(),
+                    buf_bytes as u32,
+                )
+            } {
+                Ok(n) => (n, false),
+                Err((ERROR_HANDLE_EOF, _)) => return Ok(()),
+                Err((ERROR_MORE_DATA, n)) => (n, true),
+                Err((err, _)) => return Err(RetrievalErr::Win32(err)),
             };
-            let run_clusters = ext.NextVcn.saturating_sub(prev_vcn);
-            if ext.Lcn >= 0 && run_clusters > 0 {
-                let start = (ext.Lcn as u64).saturating_mul(cluster_bytes);
-                let len = (run_clusters as u64).saturating_mul(cluster_bytes);
-                let end = start.saturating_add(len);
-                if end > start {
-                    ranges.push(start..end);
+
+            let returned = (returned as usize).min(buf_bytes);
+            if returned < header_len {
+                break;
+            }
+            let base = self.scratch.as_ptr().cast::<u8>();
+            // SAFETY: `self.scratch` has length `buf_bytes >= returned >= header_len` (16 bytes on x64),
+            // covering `ExtentCount` (offset 0, `u32`).
+            let extent_count = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) } as usize;
+            // SAFETY: `offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn) + size_of::<i64>() <= header_len <= returned <= buf_bytes`.
+            let starting_vcn = unsafe {
+                std::ptr::read_unaligned(base.add(offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn)).cast::<i64>())
+            };
+            let max_fit = (returned - header_len) / elem_len;
+            let n = extent_count.min(max_fit);
+
+            let mut prev_vcn = starting_vcn;
+            for i in 0..n {
+                // SAFETY: `i < n <= max_fit` implies `header_len + (i + 1) * elem_len <= returned <= buf_bytes`.
+                let ext = unsafe {
+                    std::ptr::read_unaligned(base.add(header_len + i * elem_len).cast::<RETRIEVAL_POINTERS_BUFFER_0>())
+                };
+                let run_clusters = ext.NextVcn.saturating_sub(prev_vcn);
+                if ext.Lcn >= 0 && run_clusters > 0 {
+                    let start = (ext.Lcn as u64).saturating_mul(self.cluster_bytes);
+                    let len = (run_clusters as u64).saturating_mul(self.cluster_bytes);
+                    let end = start.saturating_add(len);
+                    if end > start {
+                        self.ranges.push(start..end);
+                    }
+                }
+                prev_vcn = ext.NextVcn;
+            }
+
+            if !more || n == 0 || prev_vcn <= input.StartingVcn {
+                break;
+            }
+            input.StartingVcn = prev_vcn;
+        }
+        Ok(())
+    }
+
+    fn collect_bad_clusters(&mut self, live_vol_dev: &str) -> anyhow::Result<()> {
+        self.check_cancel()?;
+        // NTFS forbids `CreateFileW` on `\$BadClus:$Bad`; issuing `FSCTL_GET_RETRIEVAL_POINTERS`
+        // directly on the volume handle with `SeManageVolumePrivilege` returns `$BadClus:$Bad` extents.
+        let shadow_err = match open_existing_raw(self.shadow_root, GENERIC_READ, FILE_SHARE_ALL, 0) {
+            Ok(h) => match self.query_retrieval_pointers(&h) {
+                Ok(()) => return Ok(()),
+                Err(RetrievalErr::Cancelled) => bail!("volume exclusion collection cancelled"),
+                Err(RetrievalErr::Win32(err)) => err,
+            },
+            Err(err) => err,
+        };
+
+        self.check_cancel()?;
+        let live_trimmed = live_vol_dev.trim_end_matches('\\');
+        match open_existing_raw(live_trimmed, GENERIC_READ, FILE_SHARE_ALL, 0) {
+            Ok(h) => match self.query_retrieval_pointers(&h) {
+                Ok(()) => {}
+                Err(RetrievalErr::Cancelled) => bail!("volume exclusion collection cancelled"),
+                Err(RetrievalErr::Win32(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) => {
+                    log::debug!("volume {live_trimmed} does not support volume-handle $BadClus query (non-NTFS)");
+                }
+                Err(RetrievalErr::Win32(err)) => {
+                    log::warn!(
+                        "FSCTL_GET_RETRIEVAL_POINTERS($BadClus:$Bad) failed on both shadow (win32 error {shadow_err}) and live volume {live_trimmed} (win32 error {err})"
+                    );
+                }
+            },
+            Err(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => {
+                log::debug!("volume {live_trimmed} does not support volume-handle $BadClus query (non-NTFS)");
+            }
+            Err(err) => {
+                log::warn!(
+                    "FSCTL_GET_RETRIEVAL_POINTERS($BadClus:$Bad) failed on both shadow (win32 error {shadow_err}) and live volume {live_trimmed} (win32 error {err})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Collects file cluster extents for `full_path`, skipping reparse points.
+    /// Returns `Ok(true)` if `full_path` is a non-reparse directory (closing its handle before return).
+    fn collect_file_extents(&mut self, full_path: &str) -> anyhow::Result<bool> {
+        self.check_cancel()?;
+        // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following symlinks/junctions out of the shadow copy.
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let open_res = open_existing_raw(full_path, GENERIC_READ, FILE_SHARE_ALL, flags).or_else(|err| {
+            if err == ERROR_ACCESS_DENIED {
+                open_existing_raw(full_path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, flags)
+            } else {
+                Err(err)
+            }
+        });
+        let handle = match open_res {
+            Ok(h) => h,
+            Err(err) => {
+                if !matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+                    log::debug!("skipping exclusion file {full_path}: CreateFileW error {err}");
+                }
+                return Ok(false);
+            }
+        };
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is an open Win32 file/directory handle and `info` is a writable stack local.
+        if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+            log::debug!("GetFileInformationByHandle({full_path}) failed: error {}", last_win32_error());
+            return Ok(false);
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(false);
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Ok(true);
+        }
+
+        match self.query_retrieval_pointers(&handle) {
+            Ok(()) => {}
+            Err(RetrievalErr::Cancelled) => bail!("volume exclusion collection cancelled"),
+            Err(RetrievalErr::Win32(err))
+                if !matches!(
+                    err,
+                    ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION
+                ) =>
+            {
+                log::debug!("FSCTL_GET_RETRIEVAL_POINTERS({full_path}) error {err}");
+            }
+            Err(RetrievalErr::Win32(_)) => {}
+        }
+        Ok(false)
+    }
+
+    fn walk_all_files(&mut self, rel_dir: &str, depth: usize) -> anyhow::Result<()> {
+        self.check_cancel()?;
+        if depth >= MAX_WALK_DEPTH {
+            return Ok(());
+        }
+        let pattern = to_wide(&format!(r"{}\*", join_shadow(self.shadow_root, rel_dir)));
+        let mut data = WIN32_FIND_DATAW::default();
+        let Ok(find) = FindHandle::open(&pattern, &mut data) else {
+            return Ok(());
+        };
+
+        loop {
+            self.check_cancel()?;
+            let name = from_wide(&data.cFileName);
+            if name != "." && name != ".." && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                let child_rel = join_rel(rel_dir, &name);
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    self.walk_all_files(&child_rel, depth + 1)?;
+                } else {
+                    let _ = self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
                 }
             }
-            prev_vcn = ext.NextVcn;
-        }
-
-        if !more || n == 0 || prev_vcn <= input.StartingVcn {
-            break;
-        }
-        input.StartingVcn = prev_vcn;
-    }
-    Ok(())
-}
-
-fn collect_bad_clusters(shadow_root: &str, live_vol_dev: &str, cluster_bytes: u64, ranges: &mut Vec<Range<u64>>) {
-    // NTFS forbids `CreateFileW` on `\$BadClus:$Bad`; issuing `FSCTL_GET_RETRIEVAL_POINTERS`
-    // directly on the volume handle with `SeManageVolumePrivilege` returns `$BadClus:$Bad` extents.
-    let shadow_attempt = open_existing_raw(shadow_root, GENERIC_READ, FILE_SHARE_ALL, 0)
-        .and_then(|h| query_retrieval_pointers(&h, cluster_bytes, ranges));
-    if shadow_attempt.is_ok() {
-        return;
-    }
-
-    let live_trimmed = live_vol_dev.trim_end_matches('\\');
-    match open_existing_raw(live_trimmed, GENERIC_READ, FILE_SHARE_ALL, 0)
-        .and_then(|h| query_retrieval_pointers(&h, cluster_bytes, ranges))
-    {
-        Ok(()) => {}
-        Err(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => {
-            log::debug!("volume {live_trimmed} does not support volume-handle $BadClus query (non-NTFS)");
-        }
-        Err(err) => {
-            log::warn!(
-                "FSCTL_GET_RETRIEVAL_POINTERS($BadClus:$Bad) failed on both shadow ({shadow_attempt:?}) and live volume {live_trimmed} (win32 error {err})"
-            );
-        }
-    }
-}
-
-fn collect_file_extents(full_path: &str, cluster_bytes: u64, ranges: &mut Vec<Range<u64>>) {
-    // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following symlinks/junctions out of the shadow copy.
-    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
-    let open_res = open_existing_raw(full_path, GENERIC_READ, FILE_SHARE_ALL, flags).or_else(|err| {
-        if err == ERROR_ACCESS_DENIED {
-            open_existing_raw(full_path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, flags)
-        } else {
-            Err(err)
-        }
-    });
-    let handle = match open_res {
-        Ok(h) => h,
-        Err(err) => {
-            if !matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
-                log::debug!("skipping exclusion file {full_path}: CreateFileW error {err}");
+            if !find.next(&mut data) {
+                let err = last_win32_error();
+                if err != ERROR_NO_MORE_FILES {
+                    log::debug!("FindNextFileW under {rel_dir}: error {err}");
+                }
+                break;
             }
-            return;
         }
-    };
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is valid and `info` is writable.
-    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } != 0
-        && (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
-    {
-        return;
+        Ok(())
     }
 
-    if let Err(err) = query_retrieval_pointers(&handle, cluster_bytes, ranges)
-        && !matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
-    {
-        log::debug!("FSCTL_GET_RETRIEVAL_POINTERS({full_path}) error {err}");
+    fn walk_leaf(&mut self, rel_dir: &str, leaf: &str, recursive: bool, depth: usize) -> anyhow::Result<()> {
+        self.check_cancel()?;
+        if depth >= MAX_WALK_DEPTH {
+            return Ok(());
+        }
+        if !has_wildcard(leaf) {
+            // Direct-probe literal leaves even when `recursive` is true so rules like
+            // `%SystemRoot%\System32\dhcp\backup /s` do not enumerate the entire parent directory.
+            let child_rel = join_rel(rel_dir, leaf);
+            let target = join_shadow(self.shadow_root, &child_rel);
+            if self.collect_file_extents(&target)? && recursive {
+                self.walk_all_files(&child_rel, depth + 1)?;
+            }
+            return Ok(());
+        }
+
+        let pattern = to_wide(&format!(r"{}\*", join_shadow(self.shadow_root, rel_dir)));
+        let mut data = WIN32_FIND_DATAW::default();
+        let Ok(find) = FindHandle::open(&pattern, &mut data) else {
+            return Ok(());
+        };
+
+        loop {
+            self.check_cancel()?;
+            let name = from_wide(&data.cFileName);
+            if name != "." && name != ".." && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                let child_rel = join_rel(rel_dir, &name);
+                let matches = leaf == "*.*" || wildcard_match_ci(leaf, &name);
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    if recursive {
+                        if leaf == "*" || leaf == "*.*" || matches {
+                            self.walk_all_files(&child_rel, depth + 1)?;
+                        } else {
+                            self.walk_leaf(&child_rel, leaf, true, depth + 1)?;
+                        }
+                    }
+                } else if matches {
+                    let _ = self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
+                }
+            }
+            if !find.next(&mut data) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_rule(&mut self, rel_dir: &str, segs: &[&str], recursive: bool, depth: usize) -> anyhow::Result<()> {
+        self.check_cancel()?;
+        if depth >= MAX_WALK_DEPTH || segs.is_empty() {
+            return Ok(());
+        }
+        if segs.len() == 1 {
+            return self.walk_leaf(rel_dir, segs[0], recursive, depth);
+        }
+
+        let seg = segs[0];
+        let rest = &segs[1..];
+        if !has_wildcard(seg) {
+            let next_rel = join_rel(rel_dir, seg);
+            let full = join_shadow(self.shadow_root, &next_rel);
+            let wide = to_wide(&full);
+            // SAFETY: `wide` is a NUL-terminated UTF-16 path string valid for this call.
+            let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+            if attrs != INVALID_FILE_ATTRIBUTES
+                && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            {
+                self.walk_rule(&next_rel, rest, recursive, depth + 1)?;
+            }
+            return Ok(());
+        }
+
+        let pattern = to_wide(&format!(r"{}\*", join_shadow(self.shadow_root, rel_dir)));
+        let mut data = WIN32_FIND_DATAW::default();
+        let Ok(find) = FindHandle::open(&pattern, &mut data) else {
+            return Ok(());
+        };
+        loop {
+            self.check_cancel()?;
+            let name = from_wide(&data.cFileName);
+            if name != "."
+                && name != ".."
+                && (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                && wildcard_match_ci(seg, &name)
+            {
+                let next_rel = join_rel(rel_dir, &name);
+                self.walk_rule(&next_rel, rest, recursive, depth + 1)?;
+            }
+            if !find.next(&mut data) {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -399,145 +596,6 @@ fn join_rel(dir: &str, child: &str) -> String {
 
 fn has_wildcard(seg: &str) -> bool {
     seg.contains('*') || seg.contains('?')
-}
-
-fn walk_all_files(shadow_root: &str, rel_dir: &str, depth: usize, cluster_bytes: u64, ranges: &mut Vec<Range<u64>>) {
-    if depth >= MAX_WALK_DEPTH {
-        return;
-    }
-    let pattern = to_wide(&format!(r"{}\*", join_shadow(shadow_root, rel_dir)));
-    let mut data = WIN32_FIND_DATAW::default();
-    let Ok(find) = FindHandle::open(&pattern, &mut data) else {
-        return;
-    };
-
-    loop {
-        let name = from_wide(&data.cFileName);
-        if name != "." && name != ".." && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-            let child_rel = join_rel(rel_dir, &name);
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                walk_all_files(shadow_root, &child_rel, depth + 1, cluster_bytes, ranges);
-            } else {
-                collect_file_extents(&join_shadow(shadow_root, &child_rel), cluster_bytes, ranges);
-            }
-        }
-        if !find.next(&mut data) {
-            let err = last_win32_error();
-            if err != ERROR_NO_MORE_FILES {
-                log::debug!("FindNextFileW under {rel_dir}: error {err}");
-            }
-            break;
-        }
-    }
-}
-
-fn walk_leaf(
-    shadow_root: &str,
-    rel_dir: &str,
-    leaf: &str,
-    recursive: bool,
-    depth: usize,
-    cluster_bytes: u64,
-    ranges: &mut Vec<Range<u64>>,
-) {
-    if depth >= MAX_WALK_DEPTH {
-        return;
-    }
-    if !recursive && !has_wildcard(leaf) {
-        let target = join_shadow(shadow_root, &join_rel(rel_dir, leaf));
-        let wide = to_wide(&target);
-        // SAFETY: `wide` is NUL-terminated UTF-16.
-        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0
-        {
-            collect_file_extents(&target, cluster_bytes, ranges);
-        }
-        return;
-    }
-
-    let pattern = to_wide(&format!(r"{}\*", join_shadow(shadow_root, rel_dir)));
-    let mut data = WIN32_FIND_DATAW::default();
-    let Ok(find) = FindHandle::open(&pattern, &mut data) else {
-        return;
-    };
-
-    loop {
-        let name = from_wide(&data.cFileName);
-        if name != "." && name != ".." && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-            let child_rel = join_rel(rel_dir, &name);
-            let matches = leaf == "*.*" || wildcard_match_ci(leaf, &name);
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                if recursive {
-                    if leaf == "*" || leaf == "*.*" || matches {
-                        walk_all_files(shadow_root, &child_rel, depth + 1, cluster_bytes, ranges);
-                    } else {
-                        walk_leaf(shadow_root, &child_rel, leaf, true, depth + 1, cluster_bytes, ranges);
-                    }
-                }
-            } else if matches {
-                collect_file_extents(&join_shadow(shadow_root, &child_rel), cluster_bytes, ranges);
-            }
-        }
-        if !find.next(&mut data) {
-            break;
-        }
-    }
-}
-
-fn walk_rule(
-    shadow_root: &str,
-    rel_dir: &str,
-    segs: &[&str],
-    recursive: bool,
-    depth: usize,
-    cluster_bytes: u64,
-    ranges: &mut Vec<Range<u64>>,
-) {
-    if depth >= MAX_WALK_DEPTH || segs.is_empty() {
-        return;
-    }
-    if segs.len() == 1 {
-        walk_leaf(shadow_root, rel_dir, segs[0], recursive, depth, cluster_bytes, ranges);
-        return;
-    }
-
-    let seg = segs[0];
-    let rest = &segs[1..];
-    if !has_wildcard(seg) {
-        let next_rel = join_rel(rel_dir, seg);
-        let full = join_shadow(shadow_root, &next_rel);
-        let wide = to_wide(&full);
-        // SAFETY: `wide` is NUL-terminated UTF-16.
-        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attrs != INVALID_FILE_ATTRIBUTES
-            && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
-            && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-        {
-            walk_rule(shadow_root, &next_rel, rest, recursive, depth + 1, cluster_bytes, ranges);
-        }
-        return;
-    }
-
-    let pattern = to_wide(&format!(r"{}\*", join_shadow(shadow_root, rel_dir)));
-    let mut data = WIN32_FIND_DATAW::default();
-    let Ok(find) = FindHandle::open(&pattern, &mut data) else {
-        return;
-    };
-    loop {
-        let name = from_wide(&data.cFileName);
-        if name != "."
-            && name != ".."
-            && (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-            && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-            && wildcard_match_ci(seg, &name)
-        {
-            let next_rel = join_rel(rel_dir, &name);
-            walk_rule(shadow_root, &next_rel, rest, recursive, depth + 1, cluster_bytes, ranges);
-        }
-        if !find.next(&mut data) {
-            break;
-        }
-    }
 }
 
 fn parse_extra_glob(raw: &str, drive_letter: Option<char>, user_profiles: &[String]) -> Vec<SnapshotExclusionRule> {
@@ -564,7 +622,8 @@ fn resolve_volume_drive_letters(volume_guid: &str) -> Vec<char> {
     loop {
         let mut buf = vec![0u16; cap];
         let mut returned = 0u32;
-        // SAFETY: `wide_guid` is NUL-terminated UTF-16 and `buf` holds `cap` `u16` elements.
+        // SAFETY: `wide_guid` is NUL-terminated UTF-16, `buf` holds `cap` writable `u16` units,
+        // and `returned` is a writable stack local.
         let ok = unsafe {
             GetVolumePathNamesForVolumeNameW(wide_guid.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut returned)
         };
@@ -598,14 +657,17 @@ pub fn collect_volume_exclusions(
     cluster_bytes: u64,
     logical_size: u64,
     extra_globs: &[String],
+    cancel: &AtomicBool,
 ) -> anyhow::Result<ExclusionSet> {
+    if cancel.load(Ordering::Acquire) {
+        bail!("volume exclusion collection cancelled");
+    }
     if cluster_bytes == 0 || logical_size == 0 {
         return Ok(ExclusionSet::empty());
     }
     let shadow_root = shadow_dev.trim_end_matches('\\');
-    let mut ranges: Vec<Range<u64>> = Vec::new();
-
-    collect_bad_clusters(shadow_root, volume_guid, cluster_bytes, &mut ranges);
+    let mut collector = ExclusionCollector::new(shadow_root, cluster_bytes, cancel);
+    collector.collect_bad_clusters(volume_guid)?;
 
     let mut rules: Vec<SnapshotExclusionRule> = BUILTIN_VOLUME_EXCLUSIONS
         .iter()
@@ -634,13 +696,14 @@ pub fn collect_volume_exclusions(
 
     let mut seen: BTreeSet<(String, bool)> = BTreeSet::new();
     for rule in rules {
+        collector.check_cancel()?;
         let key = (rule.relative_pattern.to_ascii_lowercase(), rule.recursive);
         if !seen.insert(key) {
             continue;
         }
         let segs: Vec<&str> = rule.relative_pattern.split('\\').filter(|s| !s.is_empty()).collect();
-        walk_rule(shadow_root, "", &segs, rule.recursive, 0, cluster_bytes, &mut ranges);
+        collector.walk_rule("", &segs, rule.recursive, 0)?;
     }
 
-    Ok(ExclusionSet::from_ranges(ranges, logical_size))
+    Ok(ExclusionSet::from_ranges(collector.ranges, logical_size))
 }

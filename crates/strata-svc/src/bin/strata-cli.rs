@@ -725,7 +725,7 @@ mod win_cli {
         let cancel = Arc::new(AtomicBool::new(false));
         let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
 
-        let (resolved_snap, stats) = with_direct_session(&resolved, cancel, |session| {
+        let (resolved_snap, stats) = with_direct_session(&resolved, Arc::clone(&cancel), |session| {
             if replace && session.role() == Role::RestoreOnly {
                 bail!(
                     "--replace requires a ReadWrite key to rebase server history; \
@@ -742,11 +742,11 @@ mod win_cli {
             let stats = match &target_spec {
                 RestoreTargetSpec::Volume(vol) => {
                     let _ = enable_privileges();
-                    let mut target = VolumeRestoreTarget::open(vol)?;
+                    let mut target = VolumeRestoreTarget::open(vol)?.with_cancel(Arc::clone(&cancel));
                     run_block_restore(session, &source, &snap_name, &mut target, delta, replace)?
                 }
                 RestoreTargetSpec::File(path) => {
-                    let mut target = FileRestoreTarget::new(path.clone());
+                    let mut target = FileRestoreTarget::new(path.clone()).with_cancel(Arc::clone(&cancel));
                     run_block_restore(session, &source, &snap_name, &mut target, delta, replace)?
                 }
             };

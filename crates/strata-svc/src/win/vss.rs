@@ -52,7 +52,8 @@ pub struct VSS_SNAPSHOT_PROP {
 
 impl Default for VSS_SNAPSHOT_PROP {
     fn default() -> Self {
-        // SAFETY: All-zeros is a valid initial state for `VSS_SNAPSHOT_PROP` out-param.
+        // SAFETY: All fields of `VSS_SNAPSHOT_PROP` (GUIDs, integers, nullable pointers) accept
+        // all-zero bit patterns as an initial out-parameter value.
         unsafe { std::mem::zeroed() }
     }
 }
@@ -159,7 +160,8 @@ struct RawModule(HMODULE);
 impl Drop for RawModule {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` was obtained from `LoadLibraryExW` and is freed once after all VSS COM objects drop.
+            // SAFETY: `self.0` is a valid module handle from `LoadLibraryExW`, freed once after
+            // all VSS COM objects drop (enforced by `VssSnapshot` field declaration order).
             unsafe {
                 FreeLibrary(self.0);
             }
@@ -175,23 +177,26 @@ struct VssApiLib {
 
 impl VssApiLib {
     fn load() -> anyhow::Result<Self> {
-        // SAFETY: `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts loading strictly to System32, preventing DLL hijacking.
+        // SAFETY: `w!("vssapi.dll")` is a static NUL-terminated UTF-16 string and `hFile` is null
+        // as required by `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
         let module = unsafe { LoadLibraryExW(w!("vssapi.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() {
             return Err(last_os_error()).context("LoadLibraryExW(vssapi.dll)");
         }
         let guard = RawModule(module);
 
-        // SAFETY: `module` is a valid loaded handle to `vssapi.dll`; export names are NUL-terminated C symbols.
+        // SAFETY: `guard.0` is a loaded `vssapi.dll` handle and the symbol name is NUL-terminated ASCII.
         let create_raw = unsafe { GetProcAddress(guard.0, c"CreateVssBackupComponentsInternal".as_ptr().cast()) }
             .context("vssapi.dll missing export CreateVssBackupComponentsInternal")?;
-        // SAFETY: Same loaded module, C-linkage export verified in `vsbackup.h`.
+        // SAFETY: `guard.0` is a loaded `vssapi.dll` handle and the symbol name is NUL-terminated ASCII.
         let free_raw = unsafe { GetProcAddress(guard.0, c"VssFreeSnapshotPropertiesInternal".as_ptr().cast()) }
             .context("vssapi.dll missing export VssFreeSnapshotPropertiesInternal")?;
 
-        // SAFETY: Export signatures match `vsbackup.h` (`STDAPICALLTYPE` / `APIENTRY`).
+        // SAFETY: `CreateVssBackupComponentsInternal` in `vsbackup.h` has C-linkage `STDAPICALLTYPE`
+        // signature matching `CreateVssBackupComponentsFn`.
         let create_bc: CreateVssBackupComponentsFn = unsafe { std::mem::transmute(create_raw) };
-        // SAFETY: Export signature matches `vsbackup.h`.
+        // SAFETY: `VssFreeSnapshotPropertiesInternal` in `vsbackup.h` has C-linkage `STDAPICALLTYPE`
+        // signature matching `VssFreeSnapshotPropertiesFn`.
         let free_props: VssFreeSnapshotPropertiesFn = unsafe { std::mem::transmute(free_raw) };
 
         Ok(Self { _module: guard, create_bc, free_props })
@@ -205,8 +210,8 @@ struct SnapshotPropGuard {
 
 impl Drop for SnapshotPropGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.prop` was populated by `GetSnapshotProperties` and `self.free_fn` points to
-        // `VssFreeSnapshotPropertiesInternal` in the still-loaded `vssapi.dll`.
+        // SAFETY: `self.prop` was initialized by `GetSnapshotProperties`, and `self.free_fn` points
+        // into the still-loaded `vssapi.dll` owned by `VssSnapshot._lib`.
         unsafe {
             (self.free_fn)(&mut self.prop);
         }
@@ -219,7 +224,8 @@ struct WriterMetadataGuard<'a> {
 
 impl Drop for WriterMetadataGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: `self.bc` is a valid `IVssBackupComponents` pointer.
+        // SAFETY: `self.bc` is a live `IVssBackupComponents` COM pointer whose vtable slot layout
+        // is compile-time asserted against `vsbackup.h`.
         unsafe {
             let vtbl = (*self.bc.as_raw()).vtbl;
             ((*vtbl).free_writer_metadata)(self.bc.as_raw());
@@ -237,7 +243,7 @@ fn check_hr(hr: HRESULT, label: &str) -> anyhow::Result<()> {
 fn wait_vss_async(async_obj: ComPtr<IVssAsync>, cancel: &AtomicBool, step: &str) -> anyhow::Result<()> {
     loop {
         if cancel.load(Ordering::Acquire) {
-            // SAFETY: `async_obj` is a valid `IVssAsync` pointer.
+            // SAFETY: `async_obj` is a live `IVssAsync` COM pointer with compile-time asserted `cancel` slot.
             unsafe {
                 let vtbl = (*async_obj.as_raw()).vtbl;
                 ((*vtbl).cancel)(async_obj.as_raw());
@@ -245,7 +251,7 @@ fn wait_vss_async(async_obj: ComPtr<IVssAsync>, cancel: &AtomicBool, step: &str)
             bail!("VSS {step} cancelled");
         }
 
-        // SAFETY: `async_obj` is a valid `IVssAsync` pointer.
+        // SAFETY: `async_obj` is a live `IVssAsync` COM pointer with compile-time asserted `wait` slot.
         let wait_hr = unsafe {
             let vtbl = (*async_obj.as_raw()).vtbl;
             ((*vtbl).wait)(async_obj.as_raw(), VSS_ASYNC_POLL_MS)
@@ -253,7 +259,8 @@ fn wait_vss_async(async_obj: ComPtr<IVssAsync>, cancel: &AtomicBool, step: &str)
         check_hr(wait_hr, &format!("{step}::Wait"))?;
 
         let mut status_hr: HRESULT = 0;
-        // SAFETY: `async_obj` is valid and `status_hr` is a writable `HRESULT`; `pReserved` must be null.
+        // SAFETY: `async_obj` is a live `IVssAsync` COM pointer, `status_hr` is a writable stack
+        // local, and `pReserved` is null per `IVssAsync::QueryStatus`.
         let query_hr = unsafe {
             let vtbl = (*async_obj.as_raw()).vtbl;
             ((*vtbl).query_status)(async_obj.as_raw(), &mut status_hr, null_mut())
@@ -282,14 +289,14 @@ fn run_vss_async(
     step: &str,
 ) -> anyhow::Result<()> {
     let mut raw_async: *mut IVssAsync = null_mut();
-    // SAFETY: `bc` is a valid `IVssBackupComponents` pointer and `method` selects a COM vtable entry
-    // returning a newly owned `IVssAsync` reference in `raw_async`.
+    // SAFETY: `bc` is a live `IVssBackupComponents` COM pointer, `method` selects a compile-time
+    // asserted vtable slot, and `raw_async` is a writable out-pointer.
     let hr = unsafe {
         let vtbl = &*(*bc.as_raw()).vtbl;
         (method(vtbl))(bc.as_raw(), &mut raw_async)
     };
     check_hr(hr, step)?;
-    // SAFETY: `step` succeeded and transferred one `IVssAsync` reference.
+    // SAFETY: `step` succeeded and transferred one owned `IVssAsync` COM reference (inherits `IUnknown`).
     let async_obj =
         unsafe { ComPtr::from_raw(raw_async) }.with_context(|| format!("{step} returned null IVssAsync"))?;
     wait_vss_async(async_obj, cancel, step)
@@ -311,6 +318,9 @@ pub struct VssSnapshot {
 
 impl VssSnapshot {
     pub fn create(vol_guid_trailing_slash: &str, cancel: &AtomicBool) -> anyhow::Result<Self> {
+        if cancel.load(Ordering::Acquire) {
+            bail!("VSS snapshot creation cancelled");
+        }
         if !vol_guid_trailing_slash.ends_with('\\') {
             bail!("VSS volume path must include trailing backslash, got {vol_guid_trailing_slash:?}");
         }
@@ -318,13 +328,15 @@ impl VssSnapshot {
         let lib = VssApiLib::load()?;
 
         let mut raw_bc: *mut IVssBackupComponents = null_mut();
-        // SAFETY: COM is initialized and `lib.create_bc` is `CreateVssBackupComponentsInternal`.
+        // SAFETY: COM MTA is initialized by `com`, `lib.create_bc` is `CreateVssBackupComponentsInternal`,
+        // and `raw_bc` is a writable out-pointer.
         let hr = unsafe { (lib.create_bc)(&mut raw_bc) };
         check_hr(hr, "CreateVssBackupComponentsInternal")?;
-        // SAFETY: `CreateVssBackupComponentsInternal` succeeded and transferred one reference.
+        // SAFETY: `CreateVssBackupComponentsInternal` succeeded and transferred one owned
+        // `IVssBackupComponents` COM reference (inherits `IUnknown`).
         let bc = unsafe { ComPtr::from_raw(raw_bc) }.context("CreateVssBackupComponentsInternal returned null")?;
 
-        // SAFETY: `bc` is valid; null XML initializes a fresh backup state.
+        // SAFETY: `bc` is a live `IVssBackupComponents` pointer; null `BSTR` selects fresh backup state.
         let hr = unsafe {
             let vtbl = (*bc.as_raw()).vtbl;
             ((*vtbl).initialize_for_backup)(bc.as_raw(), null())
@@ -332,14 +344,15 @@ impl VssSnapshot {
         check_hr(hr, "InitializeForBackup")?;
 
         // `VSS_CTX_BACKUP` (0) creates an auto-release writer-involved snapshot with auto-recovery enabled.
-        // SAFETY: `bc` is initialized for backup.
+        // SAFETY: `bc` is a live `IVssBackupComponents` pointer initialized for backup.
         let hr = unsafe {
             let vtbl = (*bc.as_raw()).vtbl;
             ((*vtbl).set_context)(bc.as_raw(), VSS_CTX_BACKUP)
         };
         check_hr(hr, "SetContext(VSS_CTX_BACKUP)")?;
 
-        // SAFETY: `bSelectComponents=0`, `bBackupBootableSystemState=1`, `VSS_BT_COPY=5`, `bPartialFileSupport=0`.
+        // SAFETY: `bc` is a live `IVssBackupComponents` pointer; `set_backup_state` takes 1-byte
+        // `rpcndr.h` booleans (`bSelectComponents=0`, `bBackupBootableSystemState=1`, `bPartialFileSupport=0`).
         let hr = unsafe {
             let vtbl = (*bc.as_raw()).vtbl;
             ((*vtbl).set_backup_state)(bc.as_raw(), 0, 1, VSS_BT_COPY, 0)
@@ -352,7 +365,7 @@ impl VssSnapshot {
         }
 
         let mut snap_set_id = GUID_NULL;
-        // SAFETY: `bc` is initialized and `snap_set_id` is a valid writable `GUID`.
+        // SAFETY: `bc` is a live `IVssBackupComponents` pointer and `snap_set_id` is a writable `GUID`.
         let hr = unsafe {
             let vtbl = (*bc.as_raw()).vtbl;
             ((*vtbl).start_snapshot_set)(bc.as_raw(), &mut snap_set_id)
@@ -372,8 +385,8 @@ impl VssSnapshot {
 
         let mut vol_wide = to_wide(vol_guid_trailing_slash);
         let mut snap_id = GUID_NULL;
-        // SAFETY: `vol_wide` is NUL-terminated UTF-16 (`VSS_PWSZ`), `VssId(GUID_NULL)` is 16-byte aligned on x64
-        // and selects the default system provider.
+        // SAFETY: `snap.bc` is live, `vol_wide` is NUL-terminated UTF-16 (`VSS_PWSZ`), `VssId(GUID_NULL)`
+        // enforces Win64 16-byte stack alignment, and `snap_id` is a writable stack local.
         let hr = unsafe {
             let vtbl = (*snap.bc.as_raw()).vtbl;
             ((*vtbl).add_to_snapshot_set)(snap.bc.as_raw(), vol_wide.as_mut_ptr(), VssId(GUID_NULL), &mut snap_id)
@@ -384,8 +397,8 @@ impl VssSnapshot {
         run_vss_async(&snap.bc, |v| v.do_snapshot_set, cancel, "DoSnapshotSet")?;
 
         let mut prop_guard = SnapshotPropGuard { prop: VSS_SNAPSHOT_PROP::default(), free_fn: snap._lib.free_props };
-        // SAFETY: `snap_id` was created by `DoSnapshotSet`; `VssId` enforces Win64 16-byte stack alignment
-        // and `prop_guard` frees all allocated strings on drop.
+        // SAFETY: `snap.bc` is live, `VssId(snap_id)` enforces Win64 16-byte stack alignment, and
+        // `prop_guard.prop` is a writable `VSS_SNAPSHOT_PROP` freed on drop.
         let hr = unsafe {
             let vtbl = (*snap.bc.as_raw()).vtbl;
             ((*vtbl).get_snapshot_properties)(snap.bc.as_raw(), VssId(snap_id), &mut prop_guard.prop)
@@ -394,7 +407,8 @@ impl VssSnapshot {
         if prop_guard.prop.m_pwszSnapshotDeviceObject.is_null() {
             bail!("VSS GetSnapshotProperties returned null m_pwszSnapshotDeviceObject");
         }
-        // SAFETY: `m_pwszSnapshotDeviceObject` is a valid NUL-terminated UTF-16 string owned by `prop_guard`.
+        // SAFETY: `GetSnapshotProperties` succeeded and populated non-null NUL-terminated UTF-16
+        // `m_pwszSnapshotDeviceObject`, which remains valid until `prop_guard` drops.
         snap.device_object = unsafe { from_wide_ptr(prop_guard.prop.m_pwszSnapshotDeviceObject) };
         drop(prop_guard);
 
@@ -405,54 +419,27 @@ impl VssSnapshot {
         &self.device_object
     }
 
-    pub fn complete(self, succeeded: bool) -> anyhow::Result<()> {
+    pub fn complete(mut self) -> anyhow::Result<()> {
         let never_cancel = AtomicBool::new(false);
-        self.complete_cancellable(succeeded, &never_cancel)
-    }
-
-    pub fn complete_cancellable(mut self, succeeded: bool, cancel: &AtomicBool) -> anyhow::Result<()> {
-        let mut first_err: Option<anyhow::Error> = None;
-
-        if succeeded {
-            if let Err(e) = run_vss_async(&self.bc, |v| v.backup_complete, cancel, "BackupComplete") {
-                first_err = Some(e);
-            }
-            self.completed = true;
-        } else {
-            // SAFETY: `self.bc` is valid; aborting notifies writers that backup did not succeed.
-            let hr = unsafe {
-                let vtbl = (*self.bc.as_raw()).vtbl;
-                ((*vtbl).abort_backup)(self.bc.as_raw())
-            };
-            if let Err(e) = check_hr(hr, "AbortBackup") {
-                log::warn!("{e}");
-            }
-            self.completed = true;
-        }
+        let res = run_vss_async(&self.bc, |v| v.backup_complete, &never_cancel, "BackupComplete");
+        self.completed = true;
 
         if let Some(set_id) = self.snapshot_set_id.take()
             && let Err(e) = self.delete_snapshot_set(set_id)
         {
-            if succeeded {
-                // Auto-release `VSS_CTX_BACKUP` snapshots may already be released after `BackupComplete`
-                // (`VSS_E_OBJECT_NOT_FOUND`), so log cleanup errors without failing a committed backup.
-                log::warn!("post-BackupComplete VSS DeleteSnapshots warning: {e}");
-            } else if first_err.is_none() {
-                first_err = Some(e);
-            }
+            // Auto-release `VSS_CTX_BACKUP` snapshots may already be released after `BackupComplete`
+            // (`VSS_E_OBJECT_NOT_FOUND`), so log cleanup errors without failing a committed backup.
+            log::warn!("post-BackupComplete VSS DeleteSnapshots warning: {e}");
         }
 
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        res
     }
 
     fn delete_snapshot_set(&self, set_id: GUID) -> anyhow::Result<()> {
         let mut deleted = 0i32;
         let mut nondeleted = GUID_NULL;
-        // SAFETY: `self.bc` is valid; `VssId` enforces Win64 16-byte stack alignment and
-        // `bForceDelete = 1` (`TRUE`) ensures cleanup of the entire snapshot set.
+        // SAFETY: `self.bc` is live, `VssId(set_id)` enforces Win64 16-byte stack alignment, and
+        // `deleted`/`nondeleted` are writable stack locals.
         let hr = unsafe {
             let vtbl = (*self.bc.as_raw()).vtbl;
             ((*vtbl).delete_snapshots)(
@@ -471,7 +458,8 @@ impl VssSnapshot {
 impl Drop for VssSnapshot {
     fn drop(&mut self) {
         if !self.completed {
-            // SAFETY: `self.bc` is still live because `Drop::drop` runs before struct fields are dropped.
+            // SAFETY: `self.bc` is still live because `Drop::drop` runs before struct fields
+            // (`bc`, `_com`, `_lib`) are dropped.
             let hr = unsafe {
                 let vtbl = (*self.bc.as_raw()).vtbl;
                 ((*vtbl).abort_backup)(self.bc.as_raw())

@@ -7,7 +7,7 @@
 use strata_blockio::hash::block_count;
 
 use crate::bitmap::BlockMask;
-use crate::exclusions::{BlockExclusion, ExclusionSet};
+use crate::exclusions::ExclusionSet;
 
 pub const DEFAULT_MAX_RUN_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_GAP_BYTES: u64 = 256 * 1024;
@@ -57,7 +57,9 @@ pub fn coalesce_runs(
         if blk >= n_blocks {
             break;
         }
-        if matches!(exclusions.classify_block(blk, block_size, logical_size), BlockExclusion::FullSkip) {
+        let blk_start = blk * bs;
+        let blk_len = logical_size.saturating_sub(blk_start).min(bs);
+        if exclusions.is_full_skip(blk_start, blk_len) {
             continue;
         }
         match current {

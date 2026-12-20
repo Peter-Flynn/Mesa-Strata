@@ -2209,7 +2209,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
 
     // 4. ReadWrite --delta --replace restores S1 and records server rebase marker.
     {
-        let (mut rw_sess, rw_child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed))?;
+        let (mut rw_sess, rw_child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
         let replace_path = w.path("svc-rw-replace.img");
         std::fs::write(&replace_path, &img2)?;
         let mut target = FileRestoreTarget::new(&replace_path);
@@ -2221,6 +2221,233 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         );
         drop(rw_sess);
         rw_child.join().expect("rw net_child thread panicked")?;
+    }
+
+    // 5. Real-server CBT incremental path via `run_planned_block_backup` / `upload_incremental_blocks`:
+    //    (a) 0-dirty commit (`BlockWriteState::Idle`), (b) non-contiguous sparse Extent/Discard,
+    //    (c) unaligned final tail Extent & Discard, and (d) grow + shrink resize with full restore.
+    {
+        use strata_blockio::hash::block_count;
+        use strata_svc::backup::run_planned_block_backup;
+        use strata_svc::bitmap::BlockMask;
+        use strata_svc::exclusions::ExclusionSet;
+        use strata_svc::tracker::{ChangeMap, PersistedCbtState};
+
+        let cbt_bs = 65_536u32;
+        let cbt_bs_u = cbt_bs as usize;
+        let size1 = 16 * u64::from(cbt_bs) + 1_234;
+        let n1 = block_count(size1, cbt_bs);
+        let geom1 = BlockGeometry { size_bytes: size1, block_size: cbt_bs };
+
+        let mut img = make_block_image(size1 as usize, cbt_bs_u, 0x41);
+        let mut allocated = BlockMask::all_allocated(size1, cbt_bs);
+        let make_cursor = |server_gen: u64, snap: &str| PersistedCbtState {
+            boot_id: [0x22; 16],
+            volume_instance_id: 1,
+            server_gen,
+            head_snapshot: Some(snap.to_string()),
+            next_epoch_id: server_gen + 1,
+        };
+        let verify_restore = |sess: &mut NetSession<DuplexPipe, DuplexPipe>,
+                              snap: &str,
+                              expected: &[u8],
+                              label: &str|
+         -> anyhow::Result<()> {
+            let p = w.path(&format!("svc-cbt-{label}.img"));
+            let mut target = FileRestoreTarget::new(&p);
+            run_block_restore(sess, "wincbt", snap, &mut target, false, false)?;
+            ensure!(std::fs::read(&p)? == expected, "CBT restore mismatch for {label}");
+            Ok(())
+        };
+
+        let (mut sess, child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed))?;
+
+        // Baseline resync (gen 1).
+        let out1 = run_planned_block_backup(
+            &mut sess,
+            "wincbt",
+            geom1,
+            Some(900),
+            ChangeMap { dirty_blocks: allocated.clone(), allocated_blocks: None, full_resync: true },
+            ExclusionSet::empty(),
+            None,
+            256 * 1024,
+            |_mask, _excl| Ok(SliceSrc(&img)),
+        )?;
+        ensure!(!out1.used_cbt && out1.server_gen == 1);
+        let mut cursor = make_cursor(out1.server_gen, &out1.snapshot);
+
+        // (a) 0-dirty-blocks incremental CBT commit (commits on server from `BlockWriteState::Idle`).
+        let out_idle = run_planned_block_backup(
+            &mut sess,
+            "wincbt",
+            geom1,
+            Some(900),
+            ChangeMap {
+                dirty_blocks: BlockMask::empty(n1),
+                allocated_blocks: Some(allocated.clone()),
+                full_resync: false,
+            },
+            ExclusionSet::empty(),
+            Some(&cursor),
+            256 * 1024,
+            |mask, _excl| {
+                ensure!(mask.count_set() == 0);
+                Ok(SliceSrc(&img))
+            },
+        )?;
+        ensure!(
+            out_idle.used_cbt
+                && out_idle.server_gen == 2
+                && out_idle.stats.blocks_sent == 0
+                && out_idle.stats.blocks_discarded == 0
+                && out_idle.stats.blocks_unchanged == n1,
+            "unexpected 0-dirty CBT outcome: {out_idle:?}"
+        );
+        verify_restore(&mut sess, &out_idle.snapshot, &img, "idle")?;
+        cursor = make_cursor(out_idle.server_gen, &out_idle.snapshot);
+
+        // (b) Non-contiguous sparse Extent/Discard offsets + (c) unaligned final tail Extent.
+        img[cbt_bs_u..2 * cbt_bs_u].fill(0xA1);
+        img[4 * cbt_bs_u..5 * cbt_bs_u].fill(0);
+        allocated.clear(7);
+        img[7 * cbt_bs_u..8 * cbt_bs_u].fill(0xFF);
+        img[11 * cbt_bs_u..12 * cbt_bs_u].fill(0xB2);
+        img[12 * cbt_bs_u..13 * cbt_bs_u].fill(0xB3);
+        img[16 * cbt_bs_u..].fill(0xEE);
+        let excl_sparse = ExclusionSet::from_ranges(
+            [
+                (14 * u64::from(cbt_bs))..(15 * u64::from(cbt_bs)),
+                (11 * u64::from(cbt_bs) + 4_096)..(11 * u64::from(cbt_bs) + 8_192),
+            ],
+            size1,
+        );
+        let mut dirty_sparse = BlockMask::empty(n1);
+        for b in [1, 4, 7, 11, 12, 14, 16] {
+            dirty_sparse.set(b);
+        }
+        let out_sparse = run_planned_block_backup(
+            &mut sess,
+            "wincbt",
+            geom1,
+            Some(900),
+            ChangeMap { dirty_blocks: dirty_sparse, allocated_blocks: Some(allocated.clone()), full_resync: false },
+            excl_sparse,
+            Some(&cursor),
+            128 * 1024,
+            |mask, excl| {
+                ensure!(excl.is_empty());
+                ensure!(mask.iter_set().collect::<Vec<_>>() == vec![1, 4, 11, 12, 16]);
+                Ok(SliceSrc(&img))
+            },
+        )?;
+        ensure!(
+            out_sparse.used_cbt
+                && out_sparse.server_gen == 3
+                && out_sparse.stats.blocks_sent == 4
+                && out_sparse.stats.blocks_discarded == 3,
+            "unexpected sparse CBT outcome: {out_sparse:?}"
+        );
+        let mut expected_sparse = img.clone();
+        expected_sparse[7 * cbt_bs_u..8 * cbt_bs_u].fill(0);
+        expected_sparse[14 * cbt_bs_u..15 * cbt_bs_u].fill(0);
+        expected_sparse[11 * cbt_bs_u + 4_096..11 * cbt_bs_u + 8_192].fill(0);
+        verify_restore(&mut sess, &out_sparse.snapshot, &expected_sparse, "sparse-tail-extent")?;
+        cursor = make_cursor(out_sparse.server_gen, &out_sparse.snapshot);
+
+        // (c) Unaligned final tail Discard (block 16 zeroed).
+        img = expected_sparse;
+        img[16 * cbt_bs_u..].fill(0);
+        let mut dirty_tail_discard = BlockMask::empty(n1);
+        dirty_tail_discard.set(16);
+        let out_tail_disc = run_planned_block_backup(
+            &mut sess,
+            "wincbt",
+            geom1,
+            Some(900),
+            ChangeMap {
+                dirty_blocks: dirty_tail_discard,
+                allocated_blocks: Some(allocated.clone()),
+                full_resync: false,
+            },
+            ExclusionSet::empty(),
+            Some(&cursor),
+            256 * 1024,
+            |_mask, _excl| Ok(SliceSrc(&img)),
+        )?;
+        ensure!(
+            out_tail_disc.used_cbt
+                && out_tail_disc.server_gen == 4
+                && out_tail_disc.stats.blocks_sent == 0
+                && out_tail_disc.stats.blocks_discarded == 1,
+            "unexpected tail-discard CBT outcome: {out_tail_disc:?}"
+        );
+        verify_restore(&mut sess, &out_tail_disc.snapshot, &img, "tail-discard")?;
+        cursor = make_cursor(out_tail_disc.server_gen, &out_tail_disc.snapshot);
+
+        // (d) Grow volume resize (16*64K+1234 -> 20*64K+777), post-grow CBT, then shrink (10*64K+333).
+        let size_grow = 20 * u64::from(cbt_bs) + 777;
+        img.resize(size_grow as usize, 0);
+        img[16 * cbt_bs_u..17 * cbt_bs_u].fill(0xC1);
+        img[18 * cbt_bs_u..19 * cbt_bs_u].fill(0xC2);
+        img[20 * cbt_bs_u..].fill(0xC3);
+        let alloc_grow = BlockMask::all_allocated(size_grow, cbt_bs);
+        let out_grow = run_planned_block_backup(
+            &mut sess,
+            "wincbt",
+            BlockGeometry { size_bytes: size_grow, block_size: cbt_bs },
+            Some(900),
+            ChangeMap { dirty_blocks: alloc_grow.clone(), allocated_blocks: None, full_resync: true },
+            ExclusionSet::empty(),
+            Some(&cursor),
+            256 * 1024,
+            |_mask, _excl| Ok(SliceSrc(&img)),
+        )?;
+        ensure!(!out_grow.used_cbt && out_grow.server_gen == 5);
+        verify_restore(&mut sess, &out_grow.snapshot, &img, "grow")?;
+        let grown_img = img.clone();
+        cursor = make_cursor(out_grow.server_gen, &out_grow.snapshot);
+
+        img[19 * cbt_bs_u..20 * cbt_bs_u].fill(0xD1);
+        img[20 * cbt_bs_u..].fill(0xD2);
+        let mut dirty_post_grow = BlockMask::empty(block_count(size_grow, cbt_bs));
+        dirty_post_grow.set(19);
+        dirty_post_grow.set(20);
+        let out_post_grow = run_planned_block_backup(
+            &mut sess,
+            "wincbt",
+            BlockGeometry { size_bytes: size_grow, block_size: cbt_bs },
+            Some(900),
+            ChangeMap { dirty_blocks: dirty_post_grow, allocated_blocks: Some(alloc_grow), full_resync: false },
+            ExclusionSet::empty(),
+            Some(&cursor),
+            256 * 1024,
+            |_mask, _excl| Ok(SliceSrc(&img)),
+        )?;
+        ensure!(out_post_grow.used_cbt && out_post_grow.server_gen == 6 && out_post_grow.stats.blocks_sent == 2);
+        verify_restore(&mut sess, &out_post_grow.snapshot, &img, "post-grow-cbt")?;
+
+        let size_shrink = 10 * u64::from(cbt_bs) + 333;
+        img.truncate(size_shrink as usize);
+        img[10 * cbt_bs_u..].fill(0xE4);
+        let alloc_shrink = BlockMask::all_allocated(size_shrink, cbt_bs);
+        let out_shrink = run_planned_block_backup(
+            &mut sess,
+            "wincbt",
+            BlockGeometry { size_bytes: size_shrink, block_size: cbt_bs },
+            Some(900),
+            ChangeMap { dirty_blocks: alloc_shrink, allocated_blocks: None, full_resync: true },
+            ExclusionSet::empty(),
+            None,
+            256 * 1024,
+            |_mask, _excl| Ok(SliceSrc(&img)),
+        )?;
+        ensure!(!out_shrink.used_cbt && out_shrink.server_gen == 7);
+        verify_restore(&mut sess, &out_shrink.snapshot, &img, "shrink")?;
+        verify_restore(&mut sess, &out_grow.snapshot, &grown_img, "grow-after-shrink")?;
+
+        drop(sess);
+        child.join().expect("cbt net_child thread panicked")?;
     }
 
     w.reap_netds();
