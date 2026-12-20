@@ -41,6 +41,12 @@ const WRITE_STALL: Duration = Duration::from_secs(15 * 60);
 const RECOVER_ERR_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const SHUTDOWN_IO_TIMEOUT: Duration = Duration::from_millis(50);
+// Bounded poll slice so drop/close unblocks within 50 ms without setting SO_RCVTIMEO.
+#[cfg(windows)]
+const WSAPOLL_SLICE_MS: u64 = 50;
+// winsock2.h: POLLRDNORM
+#[cfg(windows)]
+const POLLRDNORM: i16 = 0x0100;
 
 #[derive(Clone)]
 struct SharedTcp(Arc<TcpStream>);
@@ -140,6 +146,20 @@ fn cancel_socket_io(sock: &TcpStream) {
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct WsaPollFd {
+    fd: usize,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(windows)]
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Compression {
@@ -202,14 +222,14 @@ impl TlsCore {
         self.idle_timeout_ms.store(encode_idle_timeout(timeout), Ordering::Relaxed);
     }
 
-    fn is_io_recent(&self) -> bool {
+    fn remaining_idle_ms(&self) -> Option<u64> {
         let limit_ms = self.idle_timeout_ms.load(Ordering::Relaxed);
         if limit_ms == NO_IDLE_TIMEOUT {
-            return false;
+            return None;
         }
         let now_ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
         let last_ms = self.last_io_ms.load(Ordering::Relaxed);
-        now_ms.saturating_sub(last_ms) < limit_ms
+        Some(limit_ms.saturating_sub(now_ms.saturating_sub(last_ms)))
     }
 
     fn flush_tls_out(&self, ct_buf: &mut Vec<u8>, flush_sock: bool) -> io::Result<()> {
@@ -298,6 +318,53 @@ pub(crate) struct TlsReadHalf {
     closed: Option<Arc<AtomicBool>>,
 }
 
+impl TlsReadHalf {
+    fn is_closed(&self) -> bool {
+        self.closed.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    // Winsock2 leaves a TCP socket in an indeterminate state after `SO_RCVTIMEO`
+    // (`WSAETIMEDOUT`) due to `afd.sys` IRP cancellation, which corrupts TLS 1.3 record
+    // framing if reading resumes. Poll non-destructively in <=50 ms slices instead so live
+    // Windows sockets never set `SO_RCVTIMEO`.
+    #[cfg(windows)]
+    fn wait_readable(&self) -> io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+
+        let fd = self.read_sock.get_ref().0.as_raw_socket() as usize;
+        loop {
+            if self.is_closed() {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "session closed"));
+            }
+            let slice_ms = match self.core.remaining_idle_ms() {
+                Some(rem) => rem.min(WSAPOLL_SLICE_MS) as i32,
+                None => WSAPOLL_SLICE_MS as i32,
+            };
+            let mut pfd = WsaPollFd { fd, events: POLLRDNORM, revents: 0 };
+            // SAFETY: `self.read_sock` holds an `Arc<TcpStream>` keeping `fd` valid for the
+            // entire `WSAPoll` call, `WsaPollFd` matches Winsock2 `WSAPOLLFD` (`#[repr(C)]`,
+            // `SOCKET = usize`, `short = i16`), and `&mut pfd` points to 1 valid element.
+            let rc = unsafe { WSAPoll(&mut pfd, 1, slice_ms) };
+            let err = if rc < 0 { Some(io::Error::last_os_error()) } else { None };
+            if self.is_closed() {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "session closed"));
+            }
+            if let Some(err) = err {
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc > 0 {
+                return Ok(());
+            }
+            if self.core.remaining_idle_ms() == Some(0) {
+                return Err(io::Error::new(ErrorKind::TimedOut, "session idle timeout"));
+            }
+        }
+    }
+}
+
 impl Read for TlsReadHalf {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
@@ -324,23 +391,29 @@ impl Read for TlsReadHalf {
                 }
             }
 
-            if self.closed.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            if self.is_closed() {
                 self.eof = true;
                 return Ok(0);
+            }
+
+            #[cfg(windows)]
+            if self.read_sock.buffer().is_empty() {
+                self.wait_readable()?;
             }
 
             let raw_buf = match self.read_sock.fill_buf() {
                 Ok(b) => b,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                #[cfg(not(windows))]
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if self.closed.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    if self.is_closed() {
                         self.eof = true;
                         return Ok(0);
                     }
                     // Keep the reader alive across long unidirectional writes (e.g. >15 min
                     // backups/restores) as long as either direction made progress within the
                     // socket's idle timeout.
-                    if self.core.is_io_recent() {
+                    if self.core.remaining_idle_ms().is_some_and(|rem| rem > 0) {
                         continue;
                     }
                     return Err(e);
@@ -491,8 +564,7 @@ impl TlsPreAuth {
         read_timeout: Option<Duration>,
     ) -> io::Result<Session> {
         let stream = self.io.into_inner();
-        configure_session_socket(&stream, read_timeout)?;
-        let idle_timeout = stream.read_timeout().ok().flatten().or(read_timeout);
+        let idle_timeout = configure_session_socket(&stream, read_timeout)?;
         let shared_tcp = SharedTcp(Arc::clone(&stream));
         let core = Arc::new(TlsCore {
             conn: Mutex::new(self.conn),
@@ -520,7 +592,25 @@ impl TlsPreAuth {
     }
 }
 
-fn configure_session_socket(stream: &TcpStream, read_timeout: Option<Duration>) -> io::Result<()> {
+fn apply_session_read_timeout(stream: &TcpStream, timeout: Option<Duration>) -> io::Result<Option<Duration>> {
+    #[cfg(not(windows))]
+    {
+        stream.set_read_timeout(timeout)?;
+        Ok(stream.read_timeout().ok().flatten().or(timeout))
+    }
+    #[cfg(windows)]
+    {
+        if matches!(timeout, Some(d) if d.is_zero()) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "cannot set a 0 duration timeout"));
+        }
+        // Clear any pre-auth `DeadlineTcp` `SO_RCVTIMEO` and keep it unset on live Windows
+        // sockets; `TlsReadHalf::wait_readable` enforces `idle_timeout` via `WSAPoll`.
+        stream.set_read_timeout(None)?;
+        Ok(timeout)
+    }
+}
+
+fn configure_session_socket(stream: &TcpStream, read_timeout: Option<Duration>) -> io::Result<Option<Duration>> {
     stream.set_nodelay(true).ok();
     #[cfg(unix)]
     {
@@ -536,8 +626,7 @@ fn configure_session_socket(stream: &TcpStream, read_timeout: Option<Duration>) 
     // Keepalive probes only run while nothing is unacknowledged, and a peer that stops
     // reading keeps acknowledging. Without a send timeout the writer thread would block forever.
     stream.set_write_timeout(Some(WRITE_STALL))?;
-    stream.set_read_timeout(read_timeout)?;
-    Ok(())
+    apply_session_read_timeout(stream, read_timeout)
 }
 
 // Leaf lock (never held across I/O or other locks) bounding cached batch buffers to `max_inflight`
@@ -1231,8 +1320,8 @@ pub struct Session {
 
 impl Session {
     pub fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
-        self.stream.set_read_timeout(t)?;
-        self.core.set_idle_timeout(self.stream.read_timeout().ok().flatten().or(t));
+        let idle = apply_session_read_timeout(&self.stream, t)?;
+        self.core.set_idle_timeout(idle);
         self.core.record_io();
         Ok(())
     }
