@@ -18,9 +18,10 @@ use strata_proto::local::MAX_CLIENT_HASH_RANGE;
 use strata_proto::msg::{CommitMeta, ErrorCode, Msg, SourceKind};
 use strata_proto::session::{Compression, RestoreChunk, RestoreStreamOutcome, Session};
 
-use crate::ipc::{BlockRestoreMode, HASH_CHUNK_MAX, WReq, WResp, recv_wreq, send_wresp};
+use crate::ipc::{BlockRestoreMode, HASH_CHUNK_MAX, WReq, WResp, recv_msg, send_msg, write_local_frame};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn msg_to_wresp(m: Msg) -> WResp {
     match m {
@@ -35,6 +36,46 @@ fn write_err_wresp(s: &mut Session, err: strata_proto::Error) -> WResp {
     WResp::error(code, message)
 }
 
+fn abort_wresp(res: strata_proto::Result<()>) -> WResp {
+    match res {
+        Ok(()) => WResp::Ok,
+        Err(strata_proto::Error::Remote { code, message }) => WResp::error(code, message),
+        Err(e) => WResp::error(ErrorCode::Internal, format!("abort failed: {e}")),
+    }
+}
+
+fn call_server<C: Read + Write>(ctl: &mut C, s: &mut Session, msg: &Msg) -> anyhow::Result<Option<Msg>> {
+    match s.call_raw(msg) {
+        Ok(reply) => Ok(Some(reply)),
+        Err(e) => {
+            send_msg(ctl, &write_err_wresp(s, e))?;
+            Ok(None)
+        }
+    }
+}
+
+fn send_block_ready<C: Read + Write>(ctl: &mut C, reply: Msg) -> anyhow::Result<bool> {
+    match reply {
+        Msg::Ready { server_gen, head, in_progress, .. } => {
+            let resp = WResp::BlockReady { server_gen, head_snapshot: head.map(|h| h.name), in_progress };
+            match resp.encode() {
+                Ok(buf) => {
+                    write_local_frame(ctl, &buf)?;
+                    Ok(true)
+                }
+                Err(e) => {
+                    send_msg(ctl, &WResp::error(ErrorCode::Internal, format!("invalid Ready from server: {e}")))?;
+                    Ok(false)
+                }
+            }
+        }
+        other => {
+            send_msg(ctl, &msg_to_wresp(other))?;
+            Ok(true)
+        }
+    }
+}
+
 fn connect_and_auth<C: Read + Write>(
     ctl: &mut C,
     server: &str,
@@ -46,10 +87,10 @@ fn connect_and_auth<C: Read + Write>(
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
 
     client_handshake(tcp, server_pubkey, client, compression, threads, Some(IDLE_TIMEOUT), |tls_ekm, nonce| {
-        send_wresp(ctl, &WResp::SignAuth { tls_ekm: tls_ekm.clone(), nonce: *nonce })
+        send_msg(ctl, &WResp::SignAuth { tls_ekm: tls_ekm.clone(), nonce: *nonce })
             .map_err(|e| strata_proto::Error::Protocol(format!("sending SignAuth: {e:#}")))?;
-        let Some(req) =
-            recv_wreq(ctl).map_err(|e| strata_proto::Error::Protocol(format!("reading AuthSignature: {e:#}")))?
+        let Some(req) = recv_msg::<_, WReq>(ctl)
+            .map_err(|e| strata_proto::Error::Protocol(format!("reading AuthSignature: {e:#}")))?
         else {
             return Err(strata_proto::Error::Protocol("parent closed ctl pipe during auth signing".into()));
         };
@@ -79,19 +120,30 @@ fn handle_hash_range<C: Read + Write>(
 ) -> anyhow::Result<bool> {
     let mut cur = start_index;
     let mut rem = count;
-    while rem > 0 {
+    // Always forward `count == 0` probes so async server write errors surface via `recover_pipe_err`.
+    let mut first = true;
+    while first || rem > 0 {
+        first = false;
         let chunk = rem.min(MAX_CLIENT_HASH_RANGE);
-        match s.call_raw(&Msg::HashRange {
-            source: source.clone(),
-            snapshot: snapshot.clone(),
-            level,
-            start_index: cur,
-            count: chunk,
-        }) {
-            Ok(Msg::HashRangeReply { hashes }) => {
+        let Some(reply) = call_server(
+            ctl,
+            s,
+            &Msg::HashRange {
+                source: source.clone(),
+                snapshot: snapshot.clone(),
+                level,
+                start_index: cur,
+                count: chunk,
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        match reply {
+            Msg::HashRangeReply { hashes } => {
                 let got = hashes.len() as u32;
                 for piece in hashes.chunks(HASH_CHUNK_MAX) {
-                    send_wresp(ctl, &WResp::HashChunk { hashes: piece.to_vec() })?;
+                    send_msg(ctl, &WResp::HashChunk { hashes: piece.to_vec() })?;
                 }
                 cur = cur.saturating_add(u64::from(got));
                 rem = rem.saturating_sub(got);
@@ -99,23 +151,19 @@ fn handle_hash_range<C: Read + Write>(
                     break;
                 }
             }
-            Ok(other) => {
-                send_wresp(ctl, &msg_to_wresp(other))?;
-                return Ok(false);
-            }
-            Err(e) => {
-                send_wresp(ctl, &write_err_wresp(s, e))?;
+            other => {
+                send_msg(ctl, &msg_to_wresp(other))?;
                 return Ok(false);
             }
         }
     }
-    send_wresp(ctl, &WResp::ListEnd)?;
+    send_msg(ctl, &WResp::ListEnd)?;
     Ok(true)
 }
 
 struct BlockWriteShared<'a> {
     sess: &'a mut Session,
-    pending_cp: Option<(u64, WResp)>,
+    pending_cp: Option<(u64, u64)>,
     fatal_err: Option<WResp>,
     // Sticky once set: survives `fatal_err.take()` so the data-reader thread continues draining
     // remaining `WriteOp`s without touching `sess` until the parent sends `WriteOp::Finish`.
@@ -198,7 +246,7 @@ where
                             }
                             WriteOp::Checkpoint { seq } => match st.sess.call_raw(&Msg::Checkpoint { seq }) {
                                 Ok(Msg::CheckpointAck { seq: ack }) => {
-                                    st.pending_cp = Some((seq, WResp::CheckpointAck { seq: ack }));
+                                    st.pending_cp = Some((seq, ack));
                                     cv.notify_all();
                                 }
                                 Ok(other) => {
@@ -219,7 +267,7 @@ where
         });
 
         loop {
-            let req = match recv_wreq(ctl) {
+            let req = match recv_msg::<_, WReq>(ctl) {
                 Ok(Some(req)) => req,
                 Ok(None) => {
                     // Parent vanished (crash): exit without `Msg::Abort` so server preserves `strata:in_progress`.
@@ -237,7 +285,7 @@ where
                     if st.failed {
                         let err = st.take_fatal();
                         drop(st);
-                        send_wresp(ctl, &err)?;
+                        send_msg(ctl, &err)?;
                         return Ok(false);
                     }
                     match handle_hash_range(ctl, st.sess, source, snapshot, level, start_index, count) {
@@ -260,26 +308,19 @@ where
                     if st.failed {
                         let err = st.take_fatal();
                         drop(st);
-                        send_wresp(ctl, &err)?;
+                        send_msg(ctl, &err)?;
                         return Ok(false);
                     }
                     let cp = st.pending_cp.take();
                     match cp {
-                        Some((got_seq, resp)) if got_seq == seq => {
-                            let ok = matches!(resp, WResp::CheckpointAck { .. });
-                            if !ok {
-                                st.failed = true;
-                            }
+                        Some((got_seq, ack)) if got_seq == seq => {
                             drop(st);
-                            send_wresp(ctl, &resp)?;
-                            if !ok {
-                                return Ok(false);
-                            }
+                            send_msg(ctl, &WResp::CheckpointAck { seq: ack })?;
                         }
                         Some((got_seq, _)) => {
                             st.failed = true;
                             drop(st);
-                            send_wresp(
+                            send_msg(
                                 ctl,
                                 &WResp::error(
                                     ErrorCode::Validation,
@@ -291,7 +332,7 @@ where
                         None => {
                             st.failed = true;
                             drop(st);
-                            send_wresp(
+                            send_msg(
                                 ctl,
                                 &WResp::error(ErrorCode::Internal, "block write pipe closed before checkpoint"),
                             )?;
@@ -307,42 +348,42 @@ where
                     if st.failed {
                         let err = st.take_fatal();
                         drop(st);
-                        send_wresp(ctl, &err)?;
+                        send_msg(ctl, &err)?;
                         return Ok(false);
                     }
                     match st.sess.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
                         Ok(Msg::Committed { snapshot }) => {
                             drop(st);
-                            send_wresp(ctl, &WResp::Committed { snapshot })?;
+                            send_msg(ctl, &WResp::Committed { snapshot })?;
                             return Ok(true);
                         }
                         Ok(other) => {
                             st.failed = true;
                             drop(st);
-                            send_wresp(ctl, &msg_to_wresp(other))?;
+                            send_msg(ctl, &msg_to_wresp(other))?;
                             return Ok(false);
                         }
                         Err(e) => {
                             let err = write_err_wresp(st.sess, e);
                             st.failed = true;
                             drop(st);
-                            let _ = send_wresp(ctl, &err);
+                            let _ = send_msg(ctl, &err);
                             return Ok(false);
                         }
                     }
                 }
                 WReq::Abort => {
-                    {
+                    let resp = {
                         let mut st = shared.lock().expect("block write state lock");
                         st.failed = true;
-                        let _ = st.sess.writer.send_now(&Msg::Abort);
-                    }
-                    send_wresp(ctl, &WResp::Ok)?;
+                        abort_wresp(st.sess.abort_and_wait(ABORT_WAIT_TIMEOUT))
+                    };
+                    send_msg(ctl, &resp)?;
                     return Ok(false);
                 }
                 other => {
                     shared.lock().expect("block write state lock").failed = true;
-                    send_wresp(
+                    send_msg(
                         ctl,
                         &WResp::error(ErrorCode::Internal, format!("unexpected WReq during block backup: {other:?}")),
                     )?;
@@ -361,39 +402,46 @@ fn handle_block_restore<C: Read + Write, D: Read + Write>(
     snapshot: String,
     mode: BlockRestoreMode,
 ) -> anyhow::Result<bool> {
-    s.writer.send_now(&Msg::BeginRestore { source, snapshot, mode: mode.into() })?;
-    match s.reader.recv()? {
+    let Some(reply) = call_server(ctl, s, &Msg::BeginRestore { source, snapshot, mode: mode.into() })? else {
+        return Ok(false);
+    };
+    match reply {
         Msg::BlockRestoreReady { size_bytes, block_size } => {
-            send_wresp(ctl, &WResp::BlockRestoreReady { size_bytes, block_size })?;
+            send_msg(ctl, &WResp::BlockRestoreReady { size_bytes, block_size })?;
             match s.forward_restore_stream(|chunk| match chunk {
                 RestoreChunk::Extent { offset, data: bytes, hashes } => {
                     (ReadOp::Extent { offset, hashes, data: bytes }).write_to(data)
                 }
                 RestoreChunk::Discard { offset, len } => (ReadOp::Discard { offset, len }).write_to(data),
-            })? {
-                RestoreStreamOutcome::Done => {
+            }) {
+                Ok(RestoreStreamOutcome::Done) => {
                     ReadOp::Done.write_to(data)?;
                     data.flush()?;
-                    send_wresp(ctl, &WResp::Restored)?;
+                    send_msg(ctl, &WResp::Restored)?;
                     Ok(true)
                 }
-                RestoreStreamOutcome::SinkError(e) => {
-                    let _ =
-                        send_wresp(ctl, &WResp::error(ErrorCode::Internal, format!("restore data pipe closed: {e}")));
+                Ok(RestoreStreamOutcome::SinkError(e)) => {
+                    let _ = send_msg(ctl, &WResp::error(ErrorCode::Internal, format!("restore data pipe closed: {e}")));
                     Ok(false)
                 }
-                RestoreStreamOutcome::Unexpected(other) => {
+                Ok(RestoreStreamOutcome::Unexpected(other)) => {
                     // Terminate parent's `ReadOp` stream before sending `WResp::Error` on `ctl`
                     // because the long-lived `data` pipe stays open across requests.
                     let _ = ReadOp::Done.write_to(data);
                     let _ = data.flush();
-                    send_wresp(ctl, &msg_to_wresp(other))?;
+                    send_msg(ctl, &msg_to_wresp(other))?;
+                    Ok(false)
+                }
+                Err(e) => {
+                    let _ = ReadOp::Done.write_to(data);
+                    let _ = data.flush();
+                    send_msg(ctl, &write_err_wresp(s, e))?;
                     Ok(false)
                 }
             }
         }
         other => {
-            send_wresp(ctl, &msg_to_wresp(other))?;
+            send_msg(ctl, &msg_to_wresp(other))?;
             Ok(true)
         }
     }
@@ -404,90 +452,83 @@ where
     C: Read + Write,
     D: Read + Write + Send,
 {
-    let Some(first) = recv_wreq(ctl)? else {
+    let Some(first) = recv_msg::<_, WReq>(ctl)? else {
         return Ok(());
     };
     let WReq::Init { server, server_pubkey, client, compression } = first else {
-        send_wresp(ctl, &WResp::error(ErrorCode::BadRequest, "first WReq must be Init"))?;
+        send_msg(ctl, &WResp::error(ErrorCode::BadRequest, "first WReq must be Init"))?;
         return Ok(());
     };
 
     let mut sess = match connect_and_auth(ctl, &server, Ed25519PublicKey(server_pubkey), &client, compression) {
         Ok((s, role)) => {
-            send_wresp(ctl, &WResp::AuthOk { role })?;
+            send_msg(ctl, &WResp::AuthOk { role })?;
             Some(s)
         }
         Err((code, msg)) => {
-            let _ = send_wresp(ctl, &WResp::error(code, msg));
+            let _ = send_msg(ctl, &WResp::error(code, msg));
             return Ok(());
         }
     };
 
-    while let Some(req) = recv_wreq(ctl)? {
+    while let Some(req) = recv_msg::<_, WReq>(ctl)? {
         match req {
             WReq::Init { .. } | WReq::AuthSignature { .. } => {
-                send_wresp(ctl, &WResp::error(ErrorCode::BadRequest, "unexpected handshake request after auth"))?;
+                send_msg(ctl, &WResp::error(ErrorCode::BadRequest, "unexpected handshake request after auth"))?;
                 break;
             }
             other => {
                 let Some(s) = sess.as_mut() else {
-                    send_wresp(ctl, &WResp::error(ErrorCode::Internal, "network session already closed"))?;
+                    send_msg(ctl, &WResp::error(ErrorCode::Internal, "network session already closed"))?;
                     break;
                 };
                 match other {
                     WReq::Init { .. } | WReq::AuthSignature { .. } => unreachable!(),
-                    WReq::ListSources => match s.call_raw(&Msg::ListSources)? {
-                        Msg::Sources(v) => {
+                    WReq::ListSources => match call_server(ctl, s, &Msg::ListSources)? {
+                        Some(Msg::Sources(v)) => {
                             for i in v {
-                                send_wresp(
-                                    ctl,
-                                    &WResp::Source {
-                                        name: i.name,
-                                        kind: i.kind,
-                                        snapshots: i.snapshots,
-                                        newest: i.newest,
-                                    },
-                                )?;
+                                send_msg(ctl, &WResp::Source(i))?;
                             }
-                            send_wresp(ctl, &WResp::ListEnd)?;
+                            send_msg(ctl, &WResp::ListEnd)?;
                         }
-                        other => send_wresp(ctl, &msg_to_wresp(other))?,
+                        Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
+                        None => sess = None,
                     },
-                    WReq::ListSnapshots { source } => match s.call_raw(&Msg::ListSnapshots { source })? {
-                        Msg::Snapshots(v) => {
+                    WReq::ListSnapshots { source } => match call_server(ctl, s, &Msg::ListSnapshots { source })? {
+                        Some(Msg::Snapshots(v)) => {
                             for i in v {
-                                send_wresp(ctl, &WResp::Snapshot(i))?;
+                                send_msg(ctl, &WResp::Snapshot(i))?;
                             }
-                            send_wresp(ctl, &WResp::ListEnd)?;
+                            send_msg(ctl, &WResp::ListEnd)?;
                         }
-                        other => send_wresp(ctl, &msg_to_wresp(other))?,
+                        Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
+                        None => sess = None,
                     },
                     WReq::BeginBlockBackup { source, geometry, base_gen } => {
                         s.writer.set_compression(compression);
-                        match s.call_raw(&Msg::BeginBackup {
+                        let msg = Msg::BeginBackup {
                             source,
                             kind: SourceKind::Block,
                             raw: false,
                             geometry: Some(geometry),
                             base_gen,
-                        })? {
-                            Msg::Ready { server_gen, head, in_progress, .. } => {
-                                send_wresp(
-                                    ctl,
-                                    &WResp::BlockReady { server_gen, head_snapshot: head.map(|h| h.name), in_progress },
-                                )?;
+                        };
+                        match call_server(ctl, s, &msg)? {
+                            Some(reply) => {
+                                if !send_block_ready(ctl, reply)? {
+                                    sess = None;
+                                }
                             }
-                            other => send_wresp(ctl, &msg_to_wresp(other))?,
+                            None => sess = None,
                         }
                     }
-                    WReq::DiscardResume => match s.call_raw(&Msg::DiscardResume)? {
-                        Msg::Ready { server_gen, head, in_progress, .. } => {
-                            send_wresp(
-                                ctl,
-                                &WResp::BlockReady { server_gen, head_snapshot: head.map(|h| h.name), in_progress },
-                            )?;
+                    WReq::DiscardResume => match call_server(ctl, s, &Msg::DiscardResume)? {
+                        Some(reply) => {
+                            if !send_block_ready(ctl, reply)? {
+                                sess = None;
+                            }
                         }
-                        other => send_wresp(ctl, &msg_to_wresp(other))?,
+                        None => sess = None,
                     },
                     WReq::HashRange { source, snapshot, level, start_index, count } => {
                         if !handle_hash_range(ctl, s, source, snapshot, level, start_index, count)? {
@@ -495,30 +536,23 @@ where
                         }
                     }
                     WReq::StartBlockWrite => {
-                        send_wresp(ctl, &WResp::Ok)?;
+                        send_msg(ctl, &WResp::Ok)?;
                         let alive = serve_block_write(ctl, data, s)?;
                         if !alive {
                             sess = None;
                         }
                     }
                     WReq::BlockCheckpoint { .. } => {
-                        send_wresp(
-                            ctl,
-                            &WResp::error(ErrorCode::BadRequest, "BlockCheckpoint without StartBlockWrite"),
-                        )?;
+                        send_msg(ctl, &WResp::error(ErrorCode::BadRequest, "BlockCheckpoint without StartBlockWrite"))?;
                     }
                     WReq::BlockCommit { generation, interval_secs } => {
-                        match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
-                            Ok(Msg::Committed { snapshot }) => send_wresp(ctl, &WResp::Committed { snapshot })?,
-                            Ok(other) => {
+                        match call_server(ctl, s, &Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
+                            Some(Msg::Committed { snapshot }) => send_msg(ctl, &WResp::Committed { snapshot })?,
+                            Some(other) => {
                                 sess = None;
-                                send_wresp(ctl, &msg_to_wresp(other))?;
+                                send_msg(ctl, &msg_to_wresp(other))?;
                             }
-                            Err(e) => {
-                                let err = write_err_wresp(s, e);
-                                sess = None;
-                                send_wresp(ctl, &err)?;
-                            }
+                            None => sess = None,
                         }
                     }
                     WReq::BeginBlockRestore { source, snapshot, mode } => {
@@ -527,14 +561,17 @@ where
                             sess = None;
                         }
                     }
-                    WReq::Rebase { source, snapshot } => match s.call_raw(&Msg::Rebase { source, snapshot })? {
-                        Msg::Rebased => send_wresp(ctl, &WResp::Ok)?,
-                        other => send_wresp(ctl, &msg_to_wresp(other))?,
-                    },
+                    WReq::Rebase { source, snapshot } => {
+                        match call_server(ctl, s, &Msg::Rebase { source, snapshot })? {
+                            Some(Msg::Rebased) => send_msg(ctl, &WResp::Ok)?,
+                            Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
+                            None => sess = None,
+                        }
+                    }
                     WReq::Abort => {
-                        let _ = s.writer.send_now(&Msg::Abort);
+                        let resp = abort_wresp(s.abort_and_wait(ABORT_WAIT_TIMEOUT));
                         sess = None;
-                        send_wresp(ctl, &WResp::Ok)?;
+                        send_msg(ctl, &resp)?;
                     }
                 }
             }

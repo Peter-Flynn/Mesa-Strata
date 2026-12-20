@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -7,6 +8,7 @@ use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE};
 use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::names::check_name;
 use strata_proto::session::Compression;
+use zeroize::Zeroizing;
 
 use crate::schedule::{self, default_max_jitter_secs};
 
@@ -14,6 +16,7 @@ pub const DEFAULT_CONFIG_PATH: &str = r"C:\ProgramData\Strata\config.json";
 pub const DEFAULT_KEY_FILE: &str = r"C:\ProgramData\Strata\client.key.dpapi";
 pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\Strata\state";
 pub const MAX_SERVER_LEN: usize = 255;
+pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 
 fn default_key_file() -> PathBuf {
     PathBuf::from(DEFAULT_KEY_FILE)
@@ -203,6 +206,19 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     strata_proto::fs::atomic_write_file(path, bytes, 0o600).with_context(|| format!("writing {}", path.display()))
+}
+
+pub fn read_bounded_key_file(path: &Path, max_bytes: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(max_bytes as u64 + 1).read_to_end(&mut raw).with_context(|| format!("reading {}", path.display()))?;
+    if raw.is_empty() {
+        bail!("key file {} is empty", path.display());
+    }
+    if raw.len() > max_bytes {
+        bail!("key file {} exceeds maximum size of {max_bytes} bytes", path.display());
+    }
+    Ok(raw)
 }
 
 impl SvcConfig {

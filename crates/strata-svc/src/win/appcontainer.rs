@@ -11,10 +11,12 @@
 
 use std::mem::{size_of, size_of_val};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
+use strata_proto::crypto::Ed25519PublicKey;
+use strata_proto::session::Compression;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
@@ -33,26 +35,34 @@ use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_UILIMIT_ALL, SE_GROU
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::core::{HRESULT, w};
 
+use crate::backup::{ClientAuth, DynPipe, NetSession};
 use crate::win::pipe::{PipeEnd, create_session_pipe_pair};
-use crate::win::{OwnedHandle, WellKnownSid, format_hresult, last_os_error, last_win32_error, to_wide_os};
+use crate::win::{
+    OwnedHandle, WellKnownSid, format_hresult, last_os_error, last_win32_error, open_process_token,
+    resolve_svc_exe_path, to_wide_os,
+};
 
 const CTL_PIPE_BUF_BYTES: u32 = 64 * 1024;
 const DATA_PIPE_BUF_BYTES: u32 = 1024 * 1024;
+// Brief pre-kill grace window lets `--net-child` flush TLS `close_notify` after pipe EOF.
+const CHILD_GRACEFUL_EXIT_MS: u32 = 250;
 const CHILD_DROP_WAIT_MS: u32 = 2_000;
 const HRESULT_ALREADY_EXISTS: HRESULT = (0x8007_0000_u32 | ERROR_ALREADY_EXISTS) as HRESULT;
+
+static PROFILE_LOCK: Mutex<()> = Mutex::new(());
 
 struct ImpersonationGuard;
 
 impl ImpersonationGuard {
-    fn enter(token: HANDLE) -> anyhow::Result<Self> {
+    fn enter(token: &OwnedHandle) -> anyhow::Result<Self> {
         // SAFETY: `token` is a valid primary logon token from `LogonUserW`.
-        if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+        if unsafe { ImpersonateLoggedOnUser(token.as_raw()) } == 0 {
             return Err(last_os_error()).context("ImpersonateLoggedOnUser(LocalService)");
         }
         Ok(Self)
@@ -91,10 +101,10 @@ impl Drop for OwnedSid {
 struct EnvBlockGuard(*mut core::ffi::c_void);
 
 impl EnvBlockGuard {
-    fn create(token: HANDLE) -> anyhow::Result<Self> {
+    fn create(token: &OwnedHandle) -> anyhow::Result<Self> {
         let mut raw: *mut core::ffi::c_void = null_mut();
         // SAFETY: `token` is a valid `LocalService` token; `bInherit = 0` builds a clean default environment.
-        if unsafe { CreateEnvironmentBlock(&mut raw, token, 0) } == 0 || raw.is_null() {
+        if unsafe { CreateEnvironmentBlock(&mut raw, token.as_raw(), 0) } == 0 || raw.is_null() {
             return Err(last_os_error()).context("CreateEnvironmentBlock(LocalService)");
         }
         Ok(Self(raw))
@@ -171,7 +181,8 @@ impl Drop for ProcThreadAttrList {
     }
 }
 
-fn ensure_appcontainer_sid(local_service_token: HANDLE) -> anyhow::Result<OwnedSid> {
+fn ensure_appcontainer_sid(local_service_token: &OwnedHandle) -> anyhow::Result<OwnedSid> {
+    let _profile_guard = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _impersonate = ImpersonationGuard::enter(local_service_token)?;
     let name = w!("MesaStrata.NetChild");
     let display = w!("MesaStrata Network Worker");
@@ -235,14 +246,8 @@ fn create_sandbox_job() -> anyhow::Result<OwnedHandle> {
     Ok(job)
 }
 
-fn verify_suspended_child(process: HANDLE, job: HANDLE) -> anyhow::Result<()> {
-    let mut raw_token: HANDLE = null_mut();
-    // SAFETY: `process` is a valid process handle from `CreateProcessAsUserW`.
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) } == 0 {
-        return Err(last_os_error()).context("OpenProcessToken(net-child)");
-    }
-    // SAFETY: `OpenProcessToken` succeeded and returned a newly owned token handle.
-    let token = unsafe { OwnedHandle::from_raw(raw_token) }.context("OpenProcessToken returned null")?;
+fn verify_suspended_child(process: &OwnedHandle, job: &OwnedHandle) -> anyhow::Result<()> {
+    let token = open_process_token(Some(process), TOKEN_QUERY).context("OpenProcessToken(net-child)")?;
 
     let mut is_appcontainer = 0u32;
     let mut ret_len = 0u32;
@@ -265,7 +270,7 @@ fn verify_suspended_child(process: HANDLE, job: HANDLE) -> anyhow::Result<()> {
 
     let mut in_job = 0i32;
     // SAFETY: `process` and `job` are valid handles and `in_job` is a writable `BOOL`.
-    if unsafe { IsProcessInJob(process, job, &mut in_job) } == 0 {
+    if unsafe { IsProcessInJob(process.as_raw(), job.as_raw(), &mut in_job) } == 0 {
         return Err(last_os_error()).context("IsProcessInJob(net-child)");
     }
     if in_job == 0 {
@@ -280,6 +285,7 @@ pub struct NetChildHandle {
     job: Option<OwnedHandle>,
     ctl: Option<PipeEnd>,
     data: Option<PipeEnd>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl NetChildHandle {
@@ -292,23 +298,32 @@ impl NetChildHandle {
             self.ctl = Some(ctl.with_cancel(Arc::clone(&cancel)));
         }
         if let Some(data) = self.data.take() {
-            self.data = Some(data.with_cancel(cancel));
+            self.data = Some(data.with_cancel(Arc::clone(&cancel)));
         }
+        self.cancel = Some(cancel);
         self
     }
 }
 
 impl Drop for NetChildHandle {
     fn drop(&mut self) {
-        // Close parent pipe ends first so a well-behaved child can observe EOF, then close the
-        // `KILL_ON_JOB_CLOSE` Job Object to terminate the child immediately and reap briefly.
+        // Close parent pipe ends first so `--net-child` sees EOF and flushes TLS `close_notify`.
         drop(self.ctl.take());
         drop(self.data.take());
+        let cancelled = self.cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire));
+        let exited = if !cancelled {
+            // SAFETY: `self.process` is a valid process handle; brief wait allows clean TLS shutdown.
+            unsafe { WaitForSingleObject(self.process.as_raw(), CHILD_GRACEFUL_EXIT_MS) == WAIT_OBJECT_0 }
+        } else {
+            false
+        };
         drop(self.job.take());
-        // SAFETY: `self.process` is a valid process handle; bounded wait prevents hanging shutdown.
-        let wait = unsafe { WaitForSingleObject(self.process.as_raw(), CHILD_DROP_WAIT_MS) };
-        if wait != WAIT_OBJECT_0 {
-            log::debug!("net-child process wait on drop returned {wait}");
+        if !exited {
+            // SAFETY: `self.process` is a valid process handle; bounded wait reaps after Job kill.
+            let wait = unsafe { WaitForSingleObject(self.process.as_raw(), CHILD_DROP_WAIT_MS) };
+            if wait != WAIT_OBJECT_0 {
+                log::debug!("net-child process wait on drop returned {wait}");
+            }
         }
     }
 }
@@ -359,7 +374,7 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
 
     // Impersonation ends as soon as `ensure_appcontainer_sid` returns so `CreateProcessAsUserW`
     // executes under `LocalSystem` with `SE_ASSIGNPRIMARYTOKEN_NAME`.
-    let app_sid = ensure_appcontainer_sid(h_ls.as_raw())?;
+    let app_sid = ensure_appcontainer_sid(&h_ls)?;
 
     let mut sid_inet = WellKnownSid::new(WinCapabilityInternetClientSid, "WinCapabilityInternetClientSid")?;
     let mut sid_priv =
@@ -377,7 +392,7 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     };
 
     let job = create_sandbox_job()?;
-    let env_block = EnvBlockGuard::create(h_ls.as_raw())?;
+    let env_block = EnvBlockGuard::create(&h_ls)?;
     // `%SystemRoot%\System32` grants `ALL APPLICATION PACKAGES` RX on all Windows installations,
     // unlike hardcoded `C:\`.
     let cwd_w = system32_dir_wide()?;
@@ -385,17 +400,7 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     let handle_list = [ctl_client.as_raw(), data_client.as_raw()];
     let job_list = [job.as_raw()];
 
-    let cur_exe = std::env::current_exe().context("resolving current executable path")?;
-    let exe_path =
-        if cur_exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("strata-svc.exe")) {
-            cur_exe
-        } else {
-            let sibling = cur_exe.with_file_name("strata-svc.exe");
-            if !sibling.is_file() {
-                bail!("strata-svc.exe not found adjacent to {} (expected {})", cur_exe.display(), sibling.display());
-            }
-            sibling
-        };
+    let exe_path = resolve_svc_exe_path()?;
     let exe_w = to_wide_os(exe_path.as_os_str());
     let args_suffix = format!(
         "\" --net-child --ctl-handle {} --data-handle {}",
@@ -464,7 +469,7 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     drop(ctl_client);
     drop(data_client);
 
-    if let Err(e) = verify_suspended_child(process.as_raw(), job.as_raw()) {
+    if let Err(e) = verify_suspended_child(&process, &job) {
         // SAFETY: Fail-closed termination of a suspended child that did not satisfy sandbox invariants.
         unsafe {
             TerminateProcess(process.as_raw(), 1);
@@ -483,5 +488,22 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     }
     drop(thread);
 
-    Ok(NetChildHandle { process, job: Some(job), ctl: Some(ctl_server), data: Some(data_server) })
+    Ok(NetChildHandle { process, job: Some(job), ctl: Some(ctl_server), data: Some(data_server), cancel: None })
+}
+
+pub fn with_net_session<T>(
+    server: &str,
+    server_pubkey: Ed25519PublicKey,
+    client: &str,
+    compression: Compression,
+    auth: &ClientAuth,
+    cancel: Arc<AtomicBool>,
+    f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut child = spawn_net_child()?.with_cancel(Arc::clone(&cancel));
+    let (ctl, data) = child.pipes_mut();
+    let mut session =
+        NetSession::connect(DynPipe(ctl), DynPipe(data), server, server_pubkey, client, compression, auth)?;
+    session.set_cancel(cancel);
+    f(&mut session)
 }

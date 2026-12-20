@@ -55,7 +55,7 @@ Latest result: not run yet.
 
 Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a reachable NixOS Strata server from a clean `Checkpoint-VM` baseline on a Windows 11 Enterprise Hyper-V Gen 2 VM via PowerShell Direct (`Invoke-Command -VMName`):
 1. **Install, ACLs, DPAPI, SCM, and Event Log:** Install binaries under `C:\Program Files\Strata` (grants `ALL APPLICATION PACKAGES` / `S-1-15-2-1` RX by default; `strata.exe service install` also ensures RX for `S-1-15-2-1` on `strata-svc.exe`, or run `icacls "$bin\strata-svc.exe" /grant "*S-1-15-2-1:(RX)"` when testing outside `Program Files`). `strata.exe init` creates `C:\ProgramData\Strata` and `state` with protected DACL `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (`icacls`), wraps the Ed25519 key with `CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`, `strata.exe service install` registers `MesaStrata` (`LocalSystem`, restart-on-failure) and Event Log source `MesaStrata`, `Start-Service MesaStrata` reaches `Running` only after config/DPAPI/admin-pipe init succeeds, `strata.exe status` responds over `\\.\pipe\strata-svc` (`SYSTEM + Administrators`, non-admin denied), and `Get-WinEvent -LogName Application -ProviderName MesaStrata` records service start/backup events.
-2. **Session-0 `LocalService` AppContainer sandbox:** `dumpbin /imports strata-svc.exe` lists zero `user32.dll`, `gdi32.dll`, or `shell32.dll`; during an active transfer, `--net-child` runs under `NT AUTHORITY\LOCAL SERVICE` (`TokenIsAppContainer=1`, `MesaStrata.NetChild`, only `InternetClient` + `PrivateNetworkClientServer`, cwd `%SystemRoot%\System32`), fails a negative probe opening `C:\ProgramData\Strata\client.key.dpapi` / `\\.\C:`, unblocks `Session` reader/writer threads cleanly via `CancelIoEx` on drop/close without hanging, and terminates immediately when the `KILL_ON_JOB_CLOSE` Job Object closes on `Stop-Service MesaStrata` (leaving zero orphan `strata-svc.exe` processes).
+2. **Session-0 `LocalService` AppContainer sandbox:** `dumpbin /imports strata-svc.exe` and `dumpbin /imports strata.exe` on the build host list zero `user32.dll`, `gdi32.dll`, or `shell32.dll`; during an active transfer, `--net-child` runs under `NT AUTHORITY\LOCAL SERVICE` (`TokenIsAppContainer=1`, `MesaStrata.NetChild`, only `InternetClient` + `PrivateNetworkClientServer`, cwd `%SystemRoot%\System32`), fails a negative probe opening `C:\ProgramData\Strata\client.key.dpapi` / `\\.\C:`, unblocks `Session` reader/writer threads cleanly via `CancelIoEx` on drop/close without hanging, and terminates immediately when the `KILL_ON_JOB_CLOSE` Job Object closes on `Stop-Service MesaStrata` (leaving zero orphan `strata-svc.exe` processes).
 3. **Zero-subprocess refusals:** `strata.exe add` immediately refuses BitLocker-encrypted volumes (both active and Win11 24H2/25H2 clear-key Auto-DE "Waiting for Activation" via WMI + raw `"-FVE-FS-"`), USB/SD/removable-MMC drives, and TCG Opal drives with locking enabled, while permitting internal VHDX SCSI/NVMe NTFS/ReFS and Dynamic-Disk (LDM) volumes (noting LDM as Volume-only).
 4. **VSS, exclusions, `$BadClus`, and partition-end backup boot sector:** `strata.exe backup data` creates a `VSS_BT_COPY` (`bBackupBootableSystemState=true`, auto-recovery) shadow copy, skips/zeroes `pagefile.sys` (tolerating `ERROR_FILE_NOT_FOUND`), `swapfile.sys`, `hiberfil.sys`, VSS diff-area, volume-handle `$BadClus:$Bad`, `DumpStack.log.tmp`, `Memory.dmp`, `Windows\Memory.dmp`, `FilesNotToSnapshot`, and sub-64 KiB shared-block slices without corrupting adjacent user clusters, reads the partition-end NTFS backup boot sector via `FSCTL_ALLOW_EXTENDED_DASD_IO` at QD=32 `IoPriorityLow`, and leaves zero leaked shadow copies (`vssadmin list shadows`) on both success and mid-run `Stop-Service`.
 5. **Incremental resync & `Discard` propagation:** Deleting and modifying files on the test NTFS volume followed by a second `strata.exe backup data` sends only changed 64 KiB blocks and emits `Discard` for newly unallocated/zeroed clusters.
@@ -65,65 +65,85 @@ Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a r
 The Linux dev sandbox has no Windows kernel, SCM, Session-0 AppContainer, WMI/BitLocker, VSS service, or Hyper-V Gen 2 VM.
 
 ```powershell
-# Run from the Hyper-V host (replace $VM, $Cred, $Server, and $ServerPubKey):
+# Step 0 — On Windows 11 x64 build host (x64 Native Tools Command Prompt), verify zero GUI DLL imports:
+foreach ($exe in @("strata-svc.exe", "strata.exe")) {
+    $bad = dumpbin /imports ".\target\release\$exe" | Select-String -Pattern "user32|gdi32|shell32"
+    if ($bad) { throw "Forbidden GUI DLL import in ${exe}: $bad" }
+}
+
+# Steps 1–2 — On Hyper-V host (replace $VM, $Cred, $Server, and $ServerPubKey;
+# copy MSVC-built strata-svc.exe and strata.exe to C:\Program Files\Strata inside $VM first):
 Checkpoint-VM -Name $VM -SnapshotName "pre-strata-m3"
 
-# Step 1: verify zero GUI DLL imports, initialize protected ProgramData dir + DPAPI key, and return client pubkey:
-$pub = Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+function Invoke-VM([scriptblock]$Body, [object[]]$ArgumentList = @()) {
+    Invoke-Command -VMName $VM -Credential $Cred -ArgumentList @($Body.ToString(), $ArgumentList) -ScriptBlock {
+        param($Src, $PassedArgs)
+        $ErrorActionPreference = "Stop"
+        $bin = "C:\Program Files\Strata"
+        function Invoke-Native([scriptblock]$Cmd, [int[]]$OkCodes = @(0)) {
+            try {
+                $ErrorActionPreference = "Continue"
+                $global:LASTEXITCODE = 0
+                $out = & $Cmd
+            } finally {
+                $ErrorActionPreference = "Stop"
+            }
+            if ($OkCodes -notcontains $LASTEXITCODE) { throw "Command failed ($LASTEXITCODE): $Cmd`n$out" }
+            ($out | Out-String)
+        }
+        & ([scriptblock]::Create($Src)) @PassedArgs
+    }
+}
+
+# Step 1: initialize protected ProgramData dir + DPAPI key, and return client pubkey:
+$pub = Invoke-VM -ArgumentList @($Server, $ServerPubKey) -Body {
     param($Server, $ServerPubKey)
-    $ErrorActionPreference = "Stop"
     # C:\Program Files\Strata grants ALL APPLICATION PACKAGES (S-1-15-2-1) RX by default;
     # if testing outside Program Files, `strata.exe service install` (or `icacls "$bin\strata-svc.exe" /grant "*S-1-15-2-1:(RX)"`) ensures RX.
-    $bin = "C:\Program Files\Strata" # contains MSVC-built strata-svc.exe and strata.exe (strata-cli.exe)
-    dumpbin /imports "$bin\strata-svc.exe" | Select-String -Pattern "user32|gdi32|shell32" | ForEach-Object { throw "Forbidden GUI DLL import: $_" }
-
-    try {
-        $ErrorActionPreference = "Continue"
-        $rawKey = & "$bin\strata.exe" init --server $Server --server-pubkey $ServerPubKey --name win11-hv
-    } finally {
-        $ErrorActionPreference = "Stop"
-    }
-    if ($LASTEXITCODE -ne 0) { throw "strata init failed ($LASTEXITCODE)" }
-    $key = ($rawKey | Out-String).Trim()
-    icacls C:\ProgramData\Strata | Out-Host
+    $key = (Invoke-Native { & "$bin\strata.exe" init --server $Server --server-pubkey $ServerPubKey --name win11-hv }).Trim()
+    Invoke-Native { icacls C:\ProgramData\Strata } | Out-Host
     $key
-} -ArgumentList $Server, $ServerPubKey
+}
 Write-Host "Enroll client pubkey for 'win11-hv' on the NixOS server: $pub"
 # On the NixOS server: add $pub to services.strata.server.clients.win11-hv.publicKeys, rebuild,
 # then mint an ephemeral restore token: `strata-server restore-token win11-hv --ttl 30m`
 # Set $RestoreToken = "<token>" on the Hyper-V host before running Step 2.
 
 # Step 2: install/start service, verify refusals, NTFS + ReFS backups, negative restore guards, full/--delta restores, and clean stop/uninstall:
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+Invoke-VM -ArgumentList @($RestoreToken) -Body {
     param($RestoreToken)
-    $ErrorActionPreference = "Stop"
-    $bin = "C:\Program Files\Strata"
 
-    function Invoke-Native([scriptblock]$Cmd) {
-        try {
-            $ErrorActionPreference = "Continue"
-            & $Cmd
-        } finally {
-            $ErrorActionPreference = "Stop"
-        }
-        if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Cmd" }
+    function Assert-NoVssShadows {
+        $shadows = Invoke-Native { vssadmin list shadows }
+        if ($shadows -match 'Shadow Copy ID:') { throw "Leaked VSS shadow copy:`n$shadows" }
     }
 
-    Invoke-Native { & "$bin\strata.exe" service install }
+    Invoke-Native { & "$bin\strata.exe" service install } | Out-Host
     Start-Service MesaStrata
-    Invoke-Native { & "$bin\strata.exe" status }
+    Invoke-Native { & "$bin\strata.exe" status } | Out-Host
     Get-WinEvent -LogName Application -ProviderName MesaStrata -MaxEvents 5
 
     # Refusals (BitLocker/Auto-DE volume X:, USB/VHD-USB Y: must exit non-zero):
     # & "$bin\strata.exe" add bl --volume X:\ --interval 15m
-    # NTFS test VHDX D:\ (add, full backup, mutate+delete, incremental Discard backup, check zero VSS leaks):
-    Invoke-Native { & "$bin\strata.exe" add data --volume D:\ --interval 15m --exclude "Temp\*" }
-    Invoke-Native { & "$bin\strata.exe" backup data }
-    Invoke-Native { vssadmin list shadows }
-    Remove-Item D:\discard-me.bin -Force -ErrorAction SilentlyContinue
+    # Seed D:\ before backup #1 so deleting D:\discard-me.bin exercises real incremental Discard:
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $buf = New-Object byte[] (4MB)
+    $rng.GetBytes($buf)
+    [IO.File]::WriteAllBytes("D:\discard-me.bin", $buf)
+    Set-Content D:\keep.txt "m3-keep"
+
+    Invoke-Native { & "$bin\strata.exe" add data --volume D:\ --interval 15m --exclude "Temp\*" } | Out-Host
+    Invoke-Native { & "$bin\strata.exe" backup data } | Out-Host
+    Assert-NoVssShadows
+
+    Remove-Item D:\discard-me.bin -Force
     Set-Content D:\mutated.txt "m3-gen2"
-    Invoke-Native { & "$bin\strata.exe" backup data }
-    Invoke-Native { & "$bin\strata.exe" snapshots data }
+    $hKeep = (Get-FileHash D:\keep.txt -Algorithm SHA256).Hash
+    $hMut = (Get-FileHash D:\mutated.txt -Algorithm SHA256).Hash
+
+    Invoke-Native { & "$bin\strata.exe" backup data } | Out-Host
+    Assert-NoVssShadows
+    Invoke-Native { & "$bin\strata.exe" snapshots data } | Out-Host
 
     # Negative restore guards (missing --yes, unrecognized device path, and Role::RestoreOnly --replace must fail):
     try {
@@ -135,24 +155,34 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
         $ErrorActionPreference = "Stop"
     }
 
+    function Assert-RestoredE {
+        Invoke-Native { chkdsk E: /scan } | Out-Host
+        if ((Get-FileHash E:\keep.txt -Algorithm SHA256).Hash -ne $hKeep -or
+            (Get-FileHash E:\mutated.txt -Algorithm SHA256).Hash -ne $hMut) {
+            throw "Restored file SHA-256 mismatch on E:\"
+        }
+        if (Test-Path E:\discard-me.bin) { throw "Deleted file unexpectedly present on E:\" }
+    }
+
     # Full + --delta restore onto clean target VHDX E:\:
-    Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --yes }
-    Invoke-Native { chkdsk E: /scan }
-    Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --delta --yes --restore-token $RestoreToken }
-    Invoke-Native { chkdsk E: /scan }
+    Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --yes } | Out-Host
+    Assert-RestoredE
+    Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --delta --yes --restore-token $RestoreToken } | Out-Host
+    Assert-RestoredE
 
     # ReFS test VHDX R:\ fallback backup:
-    Invoke-Native { & "$bin\strata.exe" add refs_data --volume R:\ --interval 1h }
-    Invoke-Native { & "$bin\strata.exe" backup refs_data }
+    Invoke-Native { & "$bin\strata.exe" add refs_data --volume R:\ --interval 1h } | Out-Host
+    Invoke-Native { & "$bin\strata.exe" backup refs_data } | Out-Host
+    Assert-NoVssShadows
 
     Stop-Service MesaStrata
     if (Get-Process strata-svc -ErrorAction SilentlyContinue) { throw "Orphan strata-svc process remained after stop" }
-    Invoke-Native { & "$bin\strata.exe" service uninstall }
-} -ArgumentList $RestoreToken
+    Invoke-Native { & "$bin\strata.exe" service uninstall } | Out-Host
+}
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m3" -Confirm:$false
 ```
 
-Expected: zero `user32`/`gdi32`/`shell32` imports; `C:\ProgramData\Strata` non-reparse directory owned by `SYSTEM`/`BUILTIN\Administrators` with protected ACL restricted to `SYSTEM` + `BUILTIN\Administrators`; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS fallback (zero LCN exclusion corruption, `FSCTL_ALLOW_EXTENDED_DASD_IO` tolerated) succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, `\\.\PhysicalDrive0`, and `Role::RestoreOnly --replace`; full and `--delta` restores pass `chkdsk E: /scan` and match file SHA-256 + backup boot sector bytes.
+Expected: zero `user32`/`gdi32`/`shell32` imports on `strata-svc.exe` and `strata.exe`; `C:\ProgramData\Strata` non-reparse directory owned by `SYSTEM`/`BUILTIN\Administrators` with protected ACL restricted to `SYSTEM` + `BUILTIN\Administrators`; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS fallback (zero LCN exclusion corruption, `FSCTL_ALLOW_EXTENDED_DASD_IO` tolerated) succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, `\\.\PhysicalDrive0`, and `Role::RestoreOnly --replace`; full and `--delta` restores pass `chkdsk E: /scan` and match file SHA-256 + backup boot sector bytes.
 
 Latest result: not run yet.
 
@@ -162,13 +192,13 @@ Verifies the hardened C KMDF 1.33+ Volume `UpperFilter` (`drivers/strata-drv`, `
 
 1. **WDK build & static analysis gates:** Release|x64 build with `/W4 /WX /KERNEL /guard:cf /Qspectre /CETCOMPAT /INTEGRITYCHECK`, MSVC `/analyze` (PREfast, 0 warnings), Static Driver Verifier (`msbuild /t:sdv /p:Inputs="/check:*"`), CodeQL Windows Driver recommended query suite (`windows_driver_recommended.qls`), and Desktop primitive INF validation (`infverif /v /d strata_drv.inf`).
 2. **External signing (owner-managed):** `strata_drv.vcxproj` leaves `<SignMode>Off</SignMode>`. Before installing in a test-signing Hyper-V Gen 2 VM (Secure Boot off, `bcdedit /set testsigning on`) or production WHQL/Attestation deployment, sign `strata_drv.sys` and `strata_drv.cat` externally with an owner-managed certificate (`signtool sign /fd sha256 ...`).
-3. **Checkpoint, `kdnet` WinDbg, Driver Verifier & safe install order:** Snapshot the VM (`Checkpoint-VM`) before loading the boot-start storage filter, attach `kdnet` WinDbg, enable Driver Verifier Code Integrity (`verifier /flags 0x02000000 /driver strata_drv.sys`) + WDF Verifier, install via `pnputil /add-driver ... /install`, verify `Volume\UpperFilters` lists `volsnap` strictly **before** `strata_drv` before rebooting, reboot, and confirm `strata.exe driver status` reports `state: tracking`, `BootStrikeCount: 0` (after `MesaStrata` check-in), and `fsutil bypassio state C:` shows read BypassIO remains enabled.
+3. **Checkpoint, `kdnet` WinDbg, Driver Verifier & safe install order:** Snapshot the VM (`Checkpoint-VM`) before loading the boot-start storage filter, attach `kdnet` WinDbg, install via `pnputil /add-driver ... /install`, enable WDF Verifier (`Wdf\VerifierOn`) and Driver Verifier Code Integrity (`verifier /flags 0x02000000 /driver strata_drv.sys`), verify `Volume\UpperFilters` lists `volsnap` strictly **before** `strata_drv` before rebooting, reboot, and confirm `strata.exe driver status` reports `state: tracking`, `BootStrikeCount: 0` (after `MesaStrata` check-in), and `fsutil bypassio state C:` shows read BypassIO remains enabled.
 4. **Functional E2E kernel CBT tests (Hyper-V Gen 2):**
    - **Baseline + incremental CBT + restore:** First `strata.exe backup data` runs `mode=resync` and establishes the CBT epoch baseline; writing 10 MiB across 2 files followed by a second `strata.exe backup data` runs `mode=cbt` with `blocks_sent` reflecting only dirty blocks (~160–200 blocks), restores cleanly to target VHDX `E:\` (exercising `STRATA_ACK_SUPPRESS_START` -> `STRATA_ACK_RESET_BASELINE` before unlock), passes `chkdsk E: /scan`, and matches file SHA-256 hashes byte-for-byte.
    - **Concurrent heavy write stress:** Parallel writes (`diskspd` or multi-job PowerShell writers) across `D:\` during VSS `DoSnapshotSet` + incremental CBT backup produce a clean restore with zero missed writes across the `IOCTL_VOLSNAP_FLUSH_AND_HOLD_WRITES` dual-mark barrier.
    - **TRIM / `Discard` propagation:** Deleting a multi-MiB file and running `Optimize-Volume -DriveLetter D -ReTrim` followed by `strata.exe backup data` runs `mode=cbt` with `blocks_discarded > 0` and zero shadow reads for unallocated clusters.
-   - **Live volume extend:** Extending `D:\` online (`Resize-Partition`) reallocates the `NonPagedNx` bitmap via `StrataResizeWorkItem` with zero BSOD/Verifier hits and triggers an automatic self-healing `mode=resync` capturing the grown region; the next backup returns to `mode=cbt`.
-   - **Cold reboot (Model 1A):** `Restart-Computer` rotates `BootId` and sets `RESYNC_REQUIRED`; the first post-boot backup runs `mode=resync`, and the second post-boot backup runs `mode=cbt`.
+   - **Live volume extend:** Ensuring ≥256 MiB unallocated space after `D:\` (via host `Resize-VHD` + guest `Update-Disk`) and extending `D:\` online (`Resize-Partition`) reallocates the `NonPagedNx` bitmap via `StrataResizeWorkItem` with zero BSOD/Verifier hits and triggers an automatic self-healing `mode=resync` capturing the grown region; the next backup returns to `mode=cbt`.
+   - **Cold reboot (Model 1A):** Rebooting rotates `BootId` and sets `RESYNC_REQUIRED`; the first post-boot backup runs `mode=resync`, and the second post-boot backup runs `mode=cbt`.
    - **3-strike fail-open boot guard & `DisableTracking` kill switch:** Stopping `MesaStrata` (`Set-Service MesaStrata -StartupType Disabled`) and rebooting 3 times without `IOCTL_STRATA_CHECKIN` trips `STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED` cleanly on the 4th boot without stalling boot; re-enabling and starting `MesaStrata` resets `BootStrikeCount` to `0` so the following reboot resumes `tracking`. Setting `Parameters\DisableTracking = 1` (`REG_DWORD`) forces passthrough on next boot (`DISABLED_REG`), and clearing it to `0` restores `state: tracking` on the next boot.
 5. **Safe uninstall order:** Remove `strata_drv` from `Volume\UpperFilters` **first** (leaving `volsnap` intact), verify removal, reboot so `strata_drv.sys` detaches cleanly, then delete the service (`sc.exe delete strata_drv`) and remove the staged package (`pnputil /delete-driver <oemXX.inf>`).
 
@@ -188,48 +218,78 @@ codeql database analyze strata_drv_db windows_driver_recommended.qls --format=sa
 # Part B — On Hyper-V host (assumes pre-configured M3 VM $VM with $Cred, D:\ NTFS source 'data', E:\ target):
 Checkpoint-VM -Name $VM -SnapshotName "pre-strata-m4"
 
-# B1. Enable kdnet (configure host IP/port/key), Driver Verifier + WDF Verifier, stage & install driver:
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    $ErrorActionPreference = "Stop"
+function Invoke-VM([scriptblock]$Body, [object[]]$ArgumentList = @()) {
+    Invoke-Command -VMName $VM -Credential $Cred -ArgumentList @($Body.ToString(), $ArgumentList) -ScriptBlock {
+        param($Src, $PassedArgs)
+        $ErrorActionPreference = "Stop"
+        $bin = "C:\Program Files\Strata"
+        function Invoke-Native([scriptblock]$Cmd, [int[]]$OkCodes = @(0)) {
+            try {
+                $ErrorActionPreference = "Continue"
+                $global:LASTEXITCODE = 0
+                $out = & $Cmd
+            } finally {
+                $ErrorActionPreference = "Stop"
+            }
+            if ($OkCodes -notcontains $LASTEXITCODE) { throw "Command failed ($LASTEXITCODE): $Cmd`n$out" }
+            ($out | Out-String)
+        }
+        & ([scriptblock]::Create($Src)) @PassedArgs
+    }
+}
+
+function Restart-StrataVM([int]$TimeoutSec = 180) {
+    $prevBoot = try {
+        Invoke-Command -VMName $VM -Credential $Cred -ErrorAction Stop -ScriptBlock {
+            (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToFileTimeUtc()
+        }
+    } catch { 0 }
+    Restart-VM -Name $VM -Force
+    Wait-VM -Name $VM -For Heartbeat
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $ready = Invoke-Command -VMName $VM -Credential $Cred -ArgumentList $prevBoot -ErrorAction Stop -ScriptBlock {
+                param($Prev)
+                $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToFileTimeUtc()
+                if ($boot -eq $Prev) { return $false }
+                $svc = Get-Service MesaStrata -ErrorAction SilentlyContinue
+                if ($svc -and $svc.StartType -eq 'Automatic') { return ($svc.Status -eq 'Running') }
+                $true
+            }
+            if ($ready) { return }
+        } catch {}
+        Start-Sleep -Seconds 2
+    }
+    throw "Timed out waiting for VM '$VM' to finish rebooting"
+}
+
+# B1. Enable kdnet (configure host IP/port/key), stage & install driver, enable WDF Verifier + Driver Verifier:
+Invoke-VM {
     # bcdedit /debug on; bcdedit /dbgsettings net hostip:<HOST_IP> port:50000 key:<KEY>
-    verifier /flags 0x02000000 /driver strata_drv.sys
+    Invoke-Native { pnputil /add-driver 'C:\StrataDrv\strata_drv.inf' /install } -OkCodes @(0, 3010) | Out-Host
     New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters\Wdf' -Force | Out-Null
     Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters\Wdf' -Name VerifierOn -Type DWord -Value 1
+    Invoke-Native { verifier /flags 0x02000000 /driver strata_drv.sys } -OkCodes @(0, 2) | Out-Host
 
-    pnputil /add-driver 'C:\StrataDrv\strata_drv.inf' /install
-    if ($LASTEXITCODE -ne 0) { throw "pnputil install failed ($LASTEXITCODE)" }
     $filters = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}').UpperFilters
     Write-Host "UpperFilters: $($filters -join ', ')"
     $vIdx = [Array]::IndexOf($filters, 'volsnap')
     $sIdx = [Array]::IndexOf($filters, 'strata_drv')
     if ($vIdx -lt 0 -or $sIdx -le $vIdx) { throw "Invalid UpperFilters ordering: $($filters -join ', ')" }
 }
-Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
+Restart-StrataVM
 
 # B2. Verify tracking, BootStrikeCount == 0, read BypassIO, baseline + incremental CBT + concurrent stress + TRIM + resize:
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    $ErrorActionPreference = "Stop"
-    $bin = "C:\Program Files\Strata"
-    function Run-Strata([string[]]$CliArgs) {
-        try {
-            $ErrorActionPreference = "Continue"
-            $out = & "$bin\strata.exe" @CliArgs 2>&1
-        } finally {
-            $ErrorActionPreference = "Stop"
-        }
-        if ($LASTEXITCODE -ne 0) { throw "strata $($CliArgs -join ' ') failed ($LASTEXITCODE): $out" }
-        ($out | Out-String)
-    }
-
-    $drv = Run-Strata @("driver", "status")
-    Write-Host $drv
+Invoke-VM {
+    $drv = Invoke-Native { & "$bin\strata.exe" driver status }; Write-Host $drv
     if ($drv -notmatch 'state:\s+tracking' -or $drv -notmatch 'BootStrikeCount:\s+0') {
         throw "Unexpected driver status after check-in: $drv"
     }
-    fsutil bypassio state C: | Out-Host
+    Invoke-Native { fsutil bypassio state C: } | Out-Host
 
     # 1. Baseline (resync) -> write 10 MiB to 2 files -> incremental (cbt) -> restore & verify:
-    $b1 = Run-Strata @("backup", "data"); Write-Host $b1
+    $b1 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b1
     if ($b1 -notmatch 'mode=resync') { throw "Expected baseline resync: $b1" }
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     $buf = New-Object byte[] (5MB)
@@ -238,12 +298,12 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     $hA = (Get-FileHash D:\cbt_a.bin -Algorithm SHA256).Hash
     $hB = (Get-FileHash D:\cbt_b.bin -Algorithm SHA256).Hash
 
-    $b2 = Run-Strata @("backup", "data"); Write-Host $b2
+    $b2 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b2
     if ($b2 -notmatch 'mode=cbt' -or $b2 -notmatch 'blocks_sent=(\d+)' -or [int]$Matches[1] -gt 512) {
         throw "Expected sparse incremental CBT backup: $b2"
     }
-    Run-Strata @("restore", "data", "latest", "--to", "E:\", "--yes") | Out-Host
-    chkdsk E: /scan | Out-Host
+    Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --yes } | Out-Host
+    Invoke-Native { chkdsk E: /scan } | Out-Host
     if ((Get-FileHash E:\cbt_a.bin -Algorithm SHA256).Hash -ne $hA -or
         (Get-FileHash E:\cbt_b.bin -Algorithm SHA256).Hash -ne $hB) {
         throw "Restored CBT file hash mismatch"
@@ -257,14 +317,14 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
             [IO.File]::WriteAllBytes("D:\stress_$($i % 8).bin", $data)
         }
     }
-    $b3 = Run-Strata @("backup", "data"); Write-Host $b3
+    $b3 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b3
     Wait-Job $writer | Receive-Job | Out-Null; Remove-Job $writer
     if ($b3 -notmatch 'mode=cbt') { throw "Expected CBT during concurrent stress: $b3" }
     # Follow-up quiet CBT backup captures all remaining post-snapshot stress writes cleanly:
-    $b4 = Run-Strata @("backup", "data"); Write-Host $b4
+    $b4 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b4
     if ($b4 -notmatch 'mode=cbt') { throw "Expected CBT after stress: $b4" }
-    Run-Strata @("restore", "data", "latest", "--to", "E:\", "--yes") | Out-Host
-    chkdsk E: /scan | Out-Host
+    Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --yes } | Out-Host
+    Invoke-Native { chkdsk E: /scan } | Out-Host
     0..7 | ForEach-Object {
         if ((Get-FileHash "E:\stress_$_.bin" -Algorithm SHA256).Hash -ne (Get-FileHash "D:\stress_$_.bin" -Algorithm SHA256).Hash) {
             throw "Stress file $_ mismatch after restore"
@@ -274,40 +334,44 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     # 3. Delete + TRIM -> incremental CBT Discard propagation:
     Remove-Item D:\cbt_a.bin, D:\cbt_b.bin -Force
     Optimize-Volume -DriveLetter D -ReTrim -Verbose
-    $b5 = Run-Strata @("backup", "data"); Write-Host $b5
+    $b5 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b5
     if ($b5 -notmatch 'mode=cbt' -or $b5 -notmatch 'blocks_discarded=(\d+)' -or [int]$Matches[1] -le 0) {
         throw "Expected CBT Discard propagation after TRIM: $b5"
     }
 
     # 4. Live volume extend -> bitmap realloc + self-healing resync -> return to CBT:
+    # Requires >= 256 MiB unallocated space after D:\ on its VHDX (grow online on the Hyper-V host via
+    # `Resize-VHD -Path <D-vhdx> -SizeBytes ((Get-VHD <D-vhdx>).Size + 512MB)` beforehand if needed):
     $part = Get-Partition -DriveLetter D
-    Resize-Partition -DriveLetter D -Size ($part.Size + 256MB)
-    $b6 = Run-Strata @("backup", "data"); Write-Host $b6
+    Update-Disk -Number $part.DiskNumber
+    $targetSize = $part.Size + 256MB
+    $maxSize = (Get-PartitionSupportedSize -DriveLetter D).SizeMax
+    if ($maxSize -lt $targetSize) {
+        throw "D:\ needs >= 256 MiB unallocated space to test live extend (SizeMax=$maxSize, need=$targetSize); run Resize-VHD on the host first."
+    }
+    Resize-Partition -DriveLetter D -Size $targetSize
+    $b6 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b6
     if ($b6 -notmatch 'mode=resync') { throw "Expected self-healing resync after live extend: $b6" }
-    $b7 = Run-Strata @("backup", "data"); Write-Host $b7
+    $b7 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b7
     if ($b7 -notmatch 'mode=cbt') { throw "Expected return to CBT after resize resync: $b7" }
 }
 
 # B3. Cold reboot (Model 1A) -> BootId rotation forces resync, next backup returns to CBT:
-Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    $ErrorActionPreference = "Stop"
-    $bin = "C:\Program Files\Strata"
-    $b8 = (& "$bin\strata.exe" backup data | Out-String); Write-Host $b8
-    if ($LASTEXITCODE -ne 0 -or $b8 -notmatch 'mode=resync') { throw "Expected post-reboot Model 1A resync: $b8" }
-    $b9 = (& "$bin\strata.exe" backup data | Out-String); Write-Host $b9
-    if ($LASTEXITCODE -ne 0 -or $b9 -notmatch 'mode=cbt') { throw "Expected CBT on 2nd post-reboot backup: $b9" }
+Restart-StrataVM
+Invoke-VM {
+    $b8 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b8
+    if ($b8 -notmatch 'mode=resync') { throw "Expected post-reboot Model 1A resync: $b8" }
+    $b9 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b9
+    if ($b9 -notmatch 'mode=cbt') { throw "Expected CBT on 2nd post-reboot backup: $b9" }
 }
 
 # B4. 3-strike fail-open guard + DisableTracking kill switch:
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+Invoke-VM {
     Stop-Service MesaStrata; Set-Service MesaStrata -StartupType Disabled
 }
-1..4 | ForEach-Object { Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25 }
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    $ErrorActionPreference = "Stop"
-    $bin = "C:\Program Files\Strata"
-    $drv = (& "$bin\strata.exe" driver status | Out-String); Write-Host $drv
+1..4 | ForEach-Object { Restart-StrataVM }
+Invoke-VM {
+    $drv = Invoke-Native { & "$bin\strata.exe" driver status }; Write-Host $drv
     if ($drv -notmatch 'state:\s+passthrough' -or $drv -notmatch 'STRIKE_TRIPPED') {
         throw "Expected 3-strike passthrough mode: $drv"
     }
@@ -315,29 +379,24 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     # Also test DisableTracking = 1 kill switch on next boot:
     Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters' -Name DisableTracking -Type DWord -Value 1
 }
-Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    $ErrorActionPreference = "Stop"
-    $bin = "C:\Program Files\Strata"
-    $drv = (& "$bin\strata.exe" driver status | Out-String); Write-Host $drv
+Restart-StrataVM
+Invoke-VM {
+    $drv = Invoke-Native { & "$bin\strata.exe" driver status }; Write-Host $drv
     if ($drv -notmatch 'state:\s+passthrough' -or $drv -notmatch 'DISABLED_REG') {
         throw "Expected DisableTracking passthrough: $drv"
     }
     Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters' -Name DisableTracking -Type DWord -Value 0
 }
-Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    $ErrorActionPreference = "Stop"
-    $bin = "C:\Program Files\Strata"
-    $drv = (& "$bin\strata.exe" driver status | Out-String); Write-Host $drv
-    if ($LASTEXITCODE -ne 0 -or $drv -notmatch 'state:\s+tracking') {
+Restart-StrataVM
+Invoke-VM {
+    $drv = Invoke-Native { & "$bin\strata.exe" driver status }; Write-Host $drv
+    if ($drv -notmatch 'state:\s+tracking') {
         throw "Expected tracking state after clearing DisableTracking=0: $drv"
     }
 }
 
 # B5. Safe uninstall (strict order: remove from UpperFilters FIRST, verify, reboot, then delete service & package):
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    $ErrorActionPreference = "Stop"
+Invoke-VM {
     $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}'
     $filters = (Get-ItemProperty $path).UpperFilters | Where-Object { $_ -ne 'strata_drv' }
     Set-ItemProperty $path -Name UpperFilters -Value ([string[]]$filters)
@@ -345,14 +404,15 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
     if (($after -contains 'strata_drv') -or -not ($after -contains 'volsnap')) {
         throw "Unsafe UpperFilters state before uninstall: $($after -join ', ')"
     }
-    verifier /reset
+    Invoke-Native { verifier /reset } -OkCodes @(0, 2) | Out-Host
 }
-Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
-Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
-    $ErrorActionPreference = "Stop"
-    sc.exe delete strata_drv
-    $oem = (pnputil /enum-drivers | Select-String -Context 1,0 'strata_drv\.inf' | ForEach-Object { $_.Context.PreContext } | Select-String 'oem\d+\.inf' | ForEach-Object { $_.Matches.Value } | Select-Object -First 1)
-    if ($oem) { pnputil /delete-driver $oem }
+Restart-StrataVM
+Invoke-VM {
+    Invoke-Native { sc.exe delete strata_drv } | Out-Host
+    $drivers = Invoke-Native { pnputil /enum-drivers }
+    if ($drivers -match 'Published Name\s*:\s*(oem\d+\.inf)\r?\n\s*Original Name\s*:\s*strata_drv\.inf') {
+        Invoke-Native { pnputil /delete-driver $Matches[1] } -OkCodes @(0, 3010) | Out-Host
+    }
 }
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m4" -Confirm:$false
 ```
@@ -360,5 +420,3 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
 Expected: zero `/analyze`, SDV, CodeQL, and `infverif` errors; zero Driver Verifier / WDF Verifier / `kdnet` bugchecks across install, CBT incrementals, concurrent write stress, TRIM discard, live volume extend, cold reboot, 3-strike passthrough, `DisableTracking` kill switch, and safe uninstall; `Volume\UpperFilters` lists `volsnap` before `strata_drv`; read BypassIO remains enabled on `C:`; baseline/post-resize/post-reboot backups self-heal in `mode=resync` and immediately transition to sparse `mode=cbt` with exact restored file hashes and zero `chkdsk` errors.
 
 Latest result: not run yet.
-
-

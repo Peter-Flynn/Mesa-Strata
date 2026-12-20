@@ -114,14 +114,7 @@ pub fn compute_next_run(
     }
 }
 
-/// Server staleness triggers at `now - newest > 2 * interval`, so `stale_after_secs` maps
-/// to `ceil(stale_after_secs / 2)` and regular schedules include `max_jitter_secs`.
-pub fn effective_interval_secs(interval_secs: u64, max_jitter_secs: u64, stale_after_secs: Option<u64>) -> u64 {
-    if let Some(sa) = stale_after_secs {
-        return sa.div_ceil(2).max(1);
-    }
-    interval_secs.saturating_add(max_jitter_secs)
-}
+pub use strata_proto::names::effective_interval_secs;
 
 #[cfg(test)]
 mod tests {

@@ -11,7 +11,7 @@ pub use strata_proto::local::{
     ADDR_MAX, BLOCK_RANGES_MAX, BlockRestoreMode, HASH_CHUNK_MAX, NAME_MAX, SNAP_MAX, TEXT_MAX,
 };
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, sanitize_text};
-use strata_proto::msg::{BlockGeometry, ErrorCode, SnapshotInfo, SourceKind};
+use strata_proto::msg::{BlockGeometry, ErrorCode, SnapshotInfo, SourceInfo};
 use strata_proto::session::Compression;
 use zeroize::Zeroizing;
 
@@ -41,7 +41,7 @@ pub enum WResp {
     Ok,
     SignAuth { tls_ekm: TlsEkm, nonce: [u8; 32] },
     AuthOk { role: Role },
-    Source { name: String, kind: SourceKind, snapshots: u32, newest: Option<SnapshotInfo> },
+    Source(SourceInfo),
     Snapshot(SnapshotInfo),
     ListEnd,
     BlockReady { server_gen: u64, head_snapshot: Option<String>, in_progress: bool },
@@ -97,12 +97,7 @@ pub enum CliResp {
         blocks_discarded: u64,
         bytes_sent: u64,
     },
-    Source {
-        name: String,
-        kind: SourceKind,
-        snapshots: u32,
-        newest: Option<SnapshotInfo>,
-    },
+    Source(SourceInfo),
     Snapshot(SnapshotInfo),
     ListEnd,
 }
@@ -122,6 +117,14 @@ fn state_from(v: u8) -> Result<SourceRunState, Malformed> {
         2 => Ok(SourceRunState::Error),
         _ => Err(Malformed("bad source run state")),
     }
+}
+
+fn encode_source(tag: u16, s: &SourceInfo) -> Result<LocalBuf, Malformed> {
+    Enc::new(tag).str(&s.name, NAME_MAX).kind(s.kind).u32(s.snapshots).opt_snapshot(s.newest.as_ref()).finish()
+}
+
+fn decode_source(d: &mut Dec<'_>) -> Result<SourceInfo, Malformed> {
+    Ok(SourceInfo { name: d.str(NAME_MAX)?, kind: d.kind()?, snapshots: d.u32()?, newest: d.opt_snapshot()? })
 }
 
 impl WReq {
@@ -212,9 +215,7 @@ impl WResp {
             WResp::Ok => Enc::new(1).finish(),
             WResp::SignAuth { tls_ekm, nonce } => Enc::new(2).bytes(&tls_ekm.0).bytes(nonce).finish(),
             WResp::AuthOk { role } => Enc::new(3).role(*role).finish(),
-            WResp::Source { name, kind, snapshots, newest } => {
-                Enc::new(4).str(name, NAME_MAX).kind(*kind).u32(*snapshots).opt_snapshot(newest.as_ref()).finish()
-            }
+            WResp::Source(s) => encode_source(4, s),
             WResp::Snapshot(s) => Enc::new(5).snapshot(s).finish(),
             WResp::ListEnd => Enc::new(6).finish(),
             WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
@@ -238,12 +239,7 @@ impl WResp {
             1 => WResp::Ok,
             2 => WResp::SignAuth { tls_ekm: TlsEkm(d.array()?), nonce: d.array()? },
             3 => WResp::AuthOk { role: d.role()? },
-            4 => WResp::Source {
-                name: d.str(NAME_MAX)?,
-                kind: d.kind()?,
-                snapshots: d.u32()?,
-                newest: d.opt_snapshot()?,
-            },
+            4 => WResp::Source(decode_source(&mut d)?),
             5 => WResp::Snapshot(d.snapshot()?),
             6 => WResp::ListEnd,
             7 => {
@@ -316,9 +312,7 @@ impl CliResp {
                 .u64(*blocks_discarded)
                 .u64(*bytes_sent)
                 .finish(),
-            CliResp::Source { name, kind, snapshots, newest } => {
-                Enc::new(5).str(name, NAME_MAX).kind(*kind).u32(*snapshots).opt_snapshot(newest.as_ref()).finish()
-            }
+            CliResp::Source(s) => encode_source(5, s),
             CliResp::Snapshot(s) => Enc::new(6).snapshot(s).finish(),
             CliResp::ListEnd => Enc::new(7).finish(),
         }
@@ -347,12 +341,7 @@ impl CliResp {
                 blocks_discarded: d.u64()?,
                 bytes_sent: d.u64()?,
             },
-            5 => CliResp::Source {
-                name: d.str(NAME_MAX)?,
-                kind: d.kind()?,
-                snapshots: d.u32()?,
-                newest: d.opt_snapshot()?,
-            },
+            5 => CliResp::Source(decode_source(&mut d)?),
             6 => CliResp::Snapshot(d.snapshot()?),
             7 => CliResp::ListEnd,
             _ => return Err(Malformed("unknown CliResp tag")),
@@ -361,6 +350,28 @@ impl CliResp {
         Ok(resp)
     }
 }
+
+pub trait LocalMsg: Sized {
+    fn encode(&self) -> Result<LocalBuf, Malformed>;
+    fn decode(buf: &[u8; LOCAL_MSG]) -> Result<Self, Malformed>;
+}
+
+macro_rules! impl_local_msg {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl LocalMsg for $ty {
+                fn encode(&self) -> Result<LocalBuf, Malformed> {
+                    <$ty>::encode(self)
+                }
+                fn decode(buf: &[u8; LOCAL_MSG]) -> Result<Self, Malformed> {
+                    <$ty>::decode(buf)
+                }
+            }
+        )+
+    };
+}
+
+impl_local_msg!(WReq, WResp, CliReq, CliResp);
 
 pub fn write_local_frame<W: Write + ?Sized>(w: &mut W, buf: &LocalBuf) -> io::Result<()> {
     let mut frame = Zeroizing::new([0u8; 4 + LOCAL_MSG]);
@@ -387,62 +398,23 @@ pub fn read_local_frame<R: Read + ?Sized>(r: &mut R) -> io::Result<Option<LocalB
         }
     }
     let len = u32::from_le_bytes(hdr) as usize;
-    if len == 0 || len > LOCAL_MSG {
+    if len != LOCAL_MSG {
         return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid local frame length {len}")));
     }
     let mut buf = LocalBuf::zeroed();
-    r.read_exact(&mut buf[..len])?;
+    r.read_exact(&mut buf[..])?;
     Ok(Some(buf))
 }
 
-pub fn send_wreq<W: Write + ?Sized>(w: &mut W, req: &WReq) -> anyhow::Result<()> {
-    let buf = req.encode()?;
+pub fn send_msg<W: Write + ?Sized, M: LocalMsg>(w: &mut W, msg: &M) -> anyhow::Result<()> {
+    let buf = msg.encode()?;
     write_local_frame(w, &buf)?;
     Ok(())
 }
 
-pub fn recv_wreq<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<WReq>> {
+pub fn recv_msg<R: Read + ?Sized, M: LocalMsg>(r: &mut R) -> anyhow::Result<Option<M>> {
     match read_local_frame(r)? {
-        Some(buf) => Ok(Some(WReq::decode(&buf)?)),
-        None => Ok(None),
-    }
-}
-
-pub fn send_wresp<W: Write + ?Sized>(w: &mut W, resp: &WResp) -> anyhow::Result<()> {
-    let buf = resp.encode()?;
-    write_local_frame(w, &buf)?;
-    Ok(())
-}
-
-pub fn recv_wresp<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<WResp>> {
-    match read_local_frame(r)? {
-        Some(buf) => Ok(Some(WResp::decode(&buf)?)),
-        None => Ok(None),
-    }
-}
-
-pub fn send_cli_req<W: Write + ?Sized>(w: &mut W, req: &CliReq) -> anyhow::Result<()> {
-    let buf = req.encode()?;
-    write_local_frame(w, &buf)?;
-    Ok(())
-}
-
-pub fn recv_cli_req<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<CliReq>> {
-    match read_local_frame(r)? {
-        Some(buf) => Ok(Some(CliReq::decode(&buf)?)),
-        None => Ok(None),
-    }
-}
-
-pub fn send_cli_resp<W: Write + ?Sized>(w: &mut W, resp: &CliResp) -> anyhow::Result<()> {
-    let buf = resp.encode()?;
-    write_local_frame(w, &buf)?;
-    Ok(())
-}
-
-pub fn recv_cli_resp<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<CliResp>> {
-    match read_local_frame(r)? {
-        Some(buf) => Ok(Some(CliResp::decode(&buf)?)),
+        Some(buf) => Ok(Some(M::decode(&buf)?)),
         None => Ok(None),
     }
 }
@@ -451,6 +423,7 @@ pub fn recv_cli_resp<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<CliRe
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use strata_proto::msg::SourceKind;
 
     #[test]
     fn worker_and_cli_ipc_roundtrip_and_strictness() {
@@ -461,6 +434,9 @@ mod tests {
             unix_time: 1_797_728_400,
             used_bytes: 1_048_576,
         };
+        let src_sys =
+            SourceInfo { name: "sys".into(), kind: SourceKind::Block, snapshots: 12, newest: Some(snap.clone()) };
+        let src_empty = SourceInfo { name: "empty".into(), kind: SourceKind::Block, snapshots: 0, newest: None };
 
         let w_reqs = vec![
             WReq::Init {
@@ -511,8 +487,8 @@ mod tests {
             WResp::Ok,
             WResp::SignAuth { tls_ekm: TlsEkm([0x44; 32]), nonce: [0x55; 32] },
             WResp::AuthOk { role: Role::ReadWrite },
-            WResp::Source { name: "sys".into(), kind: SourceKind::Block, snapshots: 12, newest: Some(snap.clone()) },
-            WResp::Source { name: "empty".into(), kind: SourceKind::Block, snapshots: 0, newest: None },
+            WResp::Source(src_sys.clone()),
+            WResp::Source(src_empty),
             WResp::Snapshot(snap.clone()),
             WResp::ListEnd,
             WResp::BlockReady { server_gen: 7, head_snapshot: Some(snap.name.clone()), in_progress: true },
@@ -563,7 +539,7 @@ mod tests {
                 blocks_discarded: 15,
                 bytes_sent: 120 * 65_536,
             },
-            CliResp::Source { name: "sys".into(), kind: SourceKind::Block, snapshots: 12, newest: Some(snap.clone()) },
+            CliResp::Source(src_sys),
             CliResp::Snapshot(snap),
             CliResp::ListEnd,
         ];
@@ -595,23 +571,21 @@ mod tests {
         let mut wire = Vec::new();
         let r1 = WReq::ListSources;
         let r2 = WReq::Abort;
-        send_wreq(&mut wire, &r1).unwrap();
-        send_wreq(&mut wire, &r2).unwrap();
+        send_msg(&mut wire, &r1).unwrap();
+        send_msg(&mut wire, &r2).unwrap();
 
         let mut cur = Cursor::new(&wire);
-        assert_eq!(recv_wreq(&mut cur).unwrap(), Some(r1));
-        assert_eq!(recv_wreq(&mut cur).unwrap(), Some(r2));
-        assert_eq!(recv_wreq(&mut cur).unwrap(), None);
+        assert_eq!(recv_msg::<_, WReq>(&mut cur).unwrap(), Some(r1));
+        assert_eq!(recv_msg::<_, WReq>(&mut cur).unwrap(), Some(r2));
+        assert_eq!(recv_msg::<_, WReq>(&mut cur).unwrap(), None);
 
-        // Reject zero-length, oversized, and truncated frames.
-        assert_eq!(
-            read_local_frame(&mut Cursor::new(0u32.to_le_bytes())).err().unwrap().kind(),
-            ErrorKind::InvalidData
-        );
-        assert_eq!(
-            read_local_frame(&mut Cursor::new(((LOCAL_MSG + 1) as u32).to_le_bytes())).err().unwrap().kind(),
-            ErrorKind::InvalidData
-        );
+        // Reject zero-length, non-canonical short, oversized, and truncated frames.
+        for bad_len in [0u32, 1, (LOCAL_MSG - 1) as u32, (LOCAL_MSG + 1) as u32] {
+            assert_eq!(
+                read_local_frame(&mut Cursor::new(bad_len.to_le_bytes())).err().unwrap().kind(),
+                ErrorKind::InvalidData
+            );
+        }
         assert_eq!(read_local_frame(&mut Cursor::new([1u8, 2])).err().unwrap().kind(), ErrorKind::UnexpectedEof);
     }
 }

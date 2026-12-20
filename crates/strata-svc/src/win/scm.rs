@@ -59,7 +59,11 @@ type WorkerFn = Box<dyn FnOnce(Arc<AtomicBool>, MarkRunningFn) -> anyhow::Result
 struct ScHandle(SC_HANDLE);
 
 impl ScHandle {
-    fn from_raw(raw: SC_HANDLE) -> Option<Self> {
+    /// # Safety
+    ///
+    /// `raw` must be null or a valid, uniquely owned `SC_HANDLE` that can be closed once via
+    /// `CloseServiceHandle`.
+    unsafe fn from_raw(raw: SC_HANDLE) -> Option<Self> {
         if raw.is_null() { None } else { Some(Self(raw)) }
     }
 
@@ -266,11 +270,12 @@ pub fn run_service(
 
     // SAFETY: `table` is null-terminated by the default sentinel entry and `name_w` outlives the call.
     let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
-    let dispatch_err = if ok == 0 { Some((last_win32_error(), last_os_error())) } else { None };
+    let dispatch_err = if ok == 0 { Some(last_win32_error()) } else { None };
 
     let worker_res = SCM_SLOT.lock().unwrap_or_else(|e| e.into_inner()).take().and_then(|s| s.result);
 
-    if let Some((code, err)) = dispatch_err {
+    if let Some(code) = dispatch_err {
+        let err = win32_io_error(code);
         if code == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
             return Err(err).context(
                 "StartServiceCtrlDispatcherW failed (not started by Windows SCM; use --foreground in a console)",
@@ -343,8 +348,11 @@ fn ensure_appcontainer_exe_acl(svc_exe: &Path) -> anyhow::Result<()> {
     // SAFETY: `ea` points to live `sid_buf`, `old_dacl` points inside live `raw_sd`, and `new_dacl`
     // is freed via `LocalFreePtr` below.
     let status = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
-    if status != ERROR_SUCCESS || new_dacl.is_null() {
+    if status != ERROR_SUCCESS {
         return Err(win32_io_error(status)).context("SetEntriesInAclW(S-1-15-2-1 RX)");
+    }
+    if new_dacl.is_null() {
+        bail!("SetEntriesInAclW(S-1-15-2-1 RX) returned null DACL");
     }
     // SAFETY: `SetEntriesInAclW` succeeded and allocated `new_dacl` via `LocalAlloc`.
     let _acl_guard = unsafe { LocalFreePtr::from_raw(new_dacl.cast()) };
@@ -374,7 +382,8 @@ pub fn install_service(svc_exe: &Path, config_path: &Path) -> anyhow::Result<()>
 
     // SAFETY: Local machine active SCM database opened with `SC_MANAGER_CREATE_SERVICE`.
     let raw_scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT) };
-    let scm = ScHandle::from_raw(raw_scm)
+    // SAFETY: `OpenSCManagerW` returns null on failure or a newly owned `SC_HANDLE`.
+    let scm = unsafe { ScHandle::from_raw(raw_scm) }
         .ok_or_else(|| anyhow::Error::new(last_os_error()).context("OpenSCManagerW(SC_MANAGER_CREATE_SERVICE)"))?;
 
     let name_w = to_wide(SERVICE_NAME);
@@ -399,13 +408,13 @@ pub fn install_service(svc_exe: &Path, config_path: &Path) -> anyhow::Result<()>
             null(),
         )
     };
-    let Some(svc) = ScHandle::from_raw(raw_svc) else {
+    // SAFETY: `CreateServiceW` returns null on failure or a newly owned `SC_HANDLE`.
+    let Some(svc) = (unsafe { ScHandle::from_raw(raw_svc) }) else {
         let code = last_win32_error();
-        let err = last_os_error();
         if code == ERROR_SERVICE_EXISTS {
             bail!("service {SERVICE_NAME:?} already exists (run `strata service uninstall` first)");
         }
-        return Err(err).context("CreateServiceW(MesaStrata)");
+        return Err(win32_io_error(code)).context("CreateServiceW(MesaStrata)");
     };
 
     let post_create = (|| -> anyhow::Result<()> {
@@ -463,13 +472,15 @@ pub fn install_service(svc_exe: &Path, config_path: &Path) -> anyhow::Result<()>
 pub fn uninstall_service() -> anyhow::Result<()> {
     // SAFETY: Local machine active SCM database opened with `SC_MANAGER_CONNECT`.
     let raw_scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
-    let scm = ScHandle::from_raw(raw_scm)
+    // SAFETY: `OpenSCManagerW` returns null on failure or a newly owned `SC_HANDLE`.
+    let scm = unsafe { ScHandle::from_raw(raw_scm) }
         .ok_or_else(|| anyhow::Error::new(last_os_error()).context("OpenSCManagerW(SC_MANAGER_CONNECT)"))?;
 
     let name_w = to_wide(SERVICE_NAME);
     // SAFETY: `scm` is valid and `name_w` is NUL-terminated UTF-16.
     let raw_svc = unsafe { OpenServiceW(scm.as_raw(), name_w.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE) };
-    let svc = ScHandle::from_raw(raw_svc)
+    // SAFETY: `OpenServiceW` returns null on failure or a newly owned `SC_HANDLE`.
+    let svc = unsafe { ScHandle::from_raw(raw_svc) }
         .ok_or_else(|| anyhow::Error::new(last_os_error()).context("OpenServiceW(MesaStrata)"))?;
 
     let mut status = SERVICE_STATUS::default();
@@ -484,7 +495,7 @@ pub fn uninstall_service() -> anyhow::Result<()> {
             if unsafe { ControlService(svc.as_raw(), SERVICE_CONTROL_STOP, &mut status) } == 0 {
                 let code = last_win32_error();
                 if code != ERROR_SERVICE_NOT_ACTIVE {
-                    return Err(last_os_error()).context("ControlService(SERVICE_CONTROL_STOP)");
+                    return Err(win32_io_error(code)).context("ControlService(SERVICE_CONTROL_STOP)");
                 }
             }
         }
@@ -506,7 +517,7 @@ pub fn uninstall_service() -> anyhow::Result<()> {
     if unsafe { DeleteService(svc.as_raw()) } == 0 {
         let code = last_win32_error();
         if code != ERROR_SERVICE_MARKED_FOR_DELETE {
-            return Err(last_os_error()).context("DeleteService(MesaStrata)");
+            return Err(win32_io_error(code)).context("DeleteService(MesaStrata)");
         }
     }
     eventlog::unregister_event_source()?;

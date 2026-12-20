@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use strata_proto::local::sanitize_text;
+use strata_proto::local::{sanitize_bounded, sanitize_text};
 use strata_proto::msg::SnapshotInfo;
 use strata_proto::names::check_name;
 
@@ -24,18 +24,6 @@ pub const SCHEDULE_STATE_FILE: &str = "schedule.json";
 const MIN_ERROR_BACKOFF_SECS: u64 = 60;
 const MAX_ERROR_BACKOFF_EXP: u32 = 10;
 
-fn sanitize_bounded(s: &str, max_bytes: usize) -> String {
-    let clean = s.replace('\0', "?");
-    if clean.len() <= max_bytes {
-        return clean;
-    }
-    let mut end = max_bytes;
-    while !clean.is_char_boundary(end) {
-        end -= 1;
-    }
-    clean[..end].to_string()
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedSourceState {
@@ -47,6 +35,35 @@ pub struct PersistedSourceState {
     pub last_mode: Option<String>,
     #[serde(default)]
     pub cbt: Option<PersistedCbtState>,
+}
+
+impl PersistedSourceState {
+    pub fn is_empty(&self) -> bool {
+        self.last_run_unix.is_none() && self.last_snapshot.is_none() && self.last_mode.is_none() && self.cbt.is_none()
+    }
+
+    pub fn record_success(
+        &mut self,
+        snapshot: String,
+        mode: Option<String>,
+        cbt: Option<PersistedCbtState>,
+        now_unix: i64,
+    ) {
+        self.last_run_unix = Some(now_unix);
+        self.last_snapshot = Some(snapshot);
+        self.last_mode = mode;
+        self.cbt = cbt;
+    }
+
+    pub fn advance_aborted_cbt_epoch(&mut self, next_epoch_id: u64) -> bool {
+        if let Some(cbt) = self.cbt.as_mut()
+            && next_epoch_id > cbt.next_epoch_id
+        {
+            cbt.next_epoch_id = next_epoch_id;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +93,21 @@ impl PersistedScheduleState {
         bytes.push(b'\n');
         atomic_write_bytes(&state_dir.join(SCHEDULE_STATE_FILE), &bytes)
     }
+
+    pub fn record_success(
+        &mut self,
+        source: &str,
+        snapshot: String,
+        mode: Option<String>,
+        cbt: Option<PersistedCbtState>,
+        now_unix: i64,
+    ) {
+        self.sources.entry(source.to_string()).or_default().record_success(snapshot, mode, cbt, now_unix);
+    }
+
+    pub fn advance_aborted_cbt_epoch(&mut self, source: &str, next_epoch_id: u64) -> bool {
+        self.sources.get_mut(source).is_some_and(|s| s.advance_aborted_cbt_epoch(next_epoch_id))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,13 +115,11 @@ pub struct SourceRuntimeStatus {
     pub name: String,
     pub config: VolumeSource,
     pub running: bool,
-    pub last_run_unix: Option<i64>,
+    pub persisted: PersistedSourceState,
     pub next_due_unix: i64,
-    pub last_snapshot: Option<String>,
-    pub last_mode: Option<String>,
-    pub cbt: Option<PersistedCbtState>,
     pub last_error: Option<String>,
     pub busy_attempts: u32,
+    identity: u64,
     retry_at_unix: Option<i64>,
     // Set when a brand-new source arrives via `reload_config` so its first automatic backup waits
     // for its normal interval + jitter instead of racing with an immediate `strata backup <source>`.
@@ -97,14 +127,11 @@ pub struct SourceRuntimeStatus {
 }
 
 impl SourceRuntimeStatus {
-    #[allow(clippy::too_many_arguments)]
-    fn with_history(
+    fn new(
         name: String,
         config: VolumeSource,
-        last_run_unix: Option<i64>,
-        last_snapshot: Option<String>,
-        last_mode: Option<String>,
-        cbt: Option<PersistedCbtState>,
+        persisted: PersistedSourceState,
+        identity: u64,
         added_at_unix: Option<i64>,
         now_unix: i64,
     ) -> Self {
@@ -112,13 +139,11 @@ impl SourceRuntimeStatus {
             name,
             config,
             running: false,
-            last_run_unix,
+            persisted,
             next_due_unix: now_unix,
-            last_snapshot,
-            last_mode,
-            cbt,
             last_error: None,
             busy_attempts: 0,
+            identity,
             retry_at_unix: None,
             added_at_unix,
         };
@@ -142,7 +167,7 @@ impl SourceRuntimeStatus {
             }
             return retry_at;
         }
-        let basis = self.last_run_unix.or(self.added_at_unix);
+        let basis = self.persisted.last_run_unix.or(self.added_at_unix);
         compute_next_run(&self.name, interval, jitter, basis, now_unix).run_at_unix
     }
 
@@ -159,11 +184,11 @@ impl SourceRuntimeStatus {
             name: self.name.clone(),
             volume: self.config.normalized_volume().unwrap_or_else(|_| self.config.volume.clone()),
             state,
-            last_run_unix: self.last_run_unix,
+            last_run_unix: self.persisted.last_run_unix,
             next_run_unix,
-            last_snapshot: self.last_snapshot.as_deref().map(|s| sanitize_bounded(s, SNAP_MAX)),
+            last_snapshot: self.persisted.last_snapshot.as_deref().map(|s| sanitize_bounded(s, SNAP_MAX)),
             last_error: self.last_error.as_deref().map(sanitize_text),
-            mode: self.last_mode.as_deref().map(|s| sanitize_bounded(s, MODE_MAX)),
+            mode: self.persisted.last_mode.as_deref().map(|s| sanitize_bounded(s, MODE_MAX)),
         }
     }
 }
@@ -179,6 +204,7 @@ pub struct ServiceState {
     cfg: SvcConfig,
     sources: BTreeMap<String, SourceRuntimeStatus>,
     running_sources: BTreeSet<String>,
+    next_identity: u64,
 }
 
 impl ServiceState {
@@ -188,37 +214,29 @@ impl ServiceState {
 
     pub fn with_persisted(cfg: SvcConfig, persisted: &PersistedScheduleState, now_unix: i64) -> anyhow::Result<Self> {
         cfg.validate()?;
+        let mut next_identity = 1u64;
         let mut sources = BTreeMap::new();
         for (name, src) in &cfg.sources {
-            let prev = persisted.sources.get(name);
-            let st = SourceRuntimeStatus::with_history(
-                name.clone(),
-                src.clone(),
-                prev.and_then(|p| p.last_run_unix),
-                prev.and_then(|p| p.last_snapshot.clone()),
-                prev.and_then(|p| p.last_mode.clone()),
-                prev.and_then(|p| p.cbt.clone()),
-                None,
-                now_unix,
-            );
+            let prev = persisted.sources.get(name).cloned().unwrap_or_default();
+            let id = next_identity;
+            next_identity = next_identity.wrapping_add(1);
+            let st = SourceRuntimeStatus::new(name.clone(), src.clone(), prev, id, None, now_unix);
             sources.insert(name.clone(), st);
         }
-        Ok(Self { cfg, sources, running_sources: BTreeSet::new() })
+        Ok(Self { cfg, sources, running_sources: BTreeSet::new(), next_identity })
+    }
+
+    fn alloc_identity(&mut self) -> u64 {
+        let id = self.next_identity;
+        self.next_identity = self.next_identity.wrapping_add(1);
+        id
     }
 
     pub fn persisted_state(&self) -> PersistedScheduleState {
         let mut sources = BTreeMap::new();
         for (name, st) in &self.sources {
-            if st.last_run_unix.is_some() || st.last_snapshot.is_some() || st.last_mode.is_some() || st.cbt.is_some() {
-                sources.insert(
-                    name.clone(),
-                    PersistedSourceState {
-                        last_run_unix: st.last_run_unix,
-                        last_snapshot: st.last_snapshot.clone(),
-                        last_mode: st.last_mode.clone(),
-                        cbt: st.cbt.clone(),
-                    },
-                );
+            if !st.persisted.is_empty() {
+                sources.insert(name.clone(), st.persisted.clone());
             }
         }
         PersistedScheduleState { sources }
@@ -259,7 +277,7 @@ impl ServiceState {
             .min()
     }
 
-    pub fn try_begin_run(&mut self, source: &str) -> Result<SvcConfig, BeginRunError> {
+    pub fn try_begin_run(&mut self, source: &str) -> Result<(SvcConfig, u64), BeginRunError> {
         let Some(st) = self.sources.get_mut(source) else {
             return Err(BeginRunError::NotFound);
         };
@@ -267,12 +285,13 @@ impl ServiceState {
             return Err(BeginRunError::AlreadyRunning);
         }
         st.running = true;
-        Ok(self.cfg.clone())
+        Ok((self.cfg.clone(), st.identity))
     }
 
     pub fn record_success(
         &mut self,
         source: &str,
+        run_identity: u64,
         snapshot: String,
         mode: Option<String>,
         cbt: Option<PersistedCbtState>,
@@ -281,69 +300,70 @@ impl ServiceState {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
-            st.last_run_unix = Some(now_unix);
-            st.last_snapshot = Some(snapshot);
-            st.last_mode = mode;
-            st.cbt = cbt;
-            st.last_error = None;
-            st.busy_attempts = 0;
-            st.retry_at_unix = None;
-            st.added_at_unix = None;
-            st.next_due_unix = st.effective_next_due(now_unix);
+            if st.identity == run_identity {
+                st.persisted.record_success(snapshot, mode, cbt, now_unix);
+                st.last_error = None;
+                st.busy_attempts = 0;
+                st.retry_at_unix = None;
+                st.added_at_unix = None;
+                st.next_due_unix = st.effective_next_due(now_unix);
+            }
         }
     }
 
-    pub fn record_busy(&mut self, source: &str, retry_after_ms: u32, now_unix: i64) {
+    pub fn record_busy(&mut self, source: &str, run_identity: u64, retry_after_ms: u32, now_unix: i64) {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
-            st.busy_attempts = st.busy_attempts.saturating_add(1);
-            let base_secs = u64::from(retry_after_ms).div_ceil(1000).max(1);
-            let jitter_cap = (base_secs / 2).max(1);
-            let jitter = deterministic_jitter_secs(source, u64::from(st.busy_attempts), jitter_cap);
-            let delay = base_secs.saturating_add(jitter).min(i64::MAX as u64) as i64;
-            let retry_at = now_unix.saturating_add(delay);
-            st.retry_at_unix = Some(retry_at);
-            st.next_due_unix = retry_at;
-            st.last_error = Some(format!("server busy; retry in {delay}s"));
+            if st.identity == run_identity {
+                st.busy_attempts = st.busy_attempts.saturating_add(1);
+                let base_secs = u64::from(retry_after_ms).div_ceil(1000).max(1);
+                let jitter_cap = (base_secs / 2).max(1);
+                let jitter = deterministic_jitter_secs(source, u64::from(st.busy_attempts), jitter_cap);
+                let delay = base_secs.saturating_add(jitter).min(i64::MAX as u64) as i64;
+                let retry_at = now_unix.saturating_add(delay);
+                st.retry_at_unix = Some(retry_at);
+                st.next_due_unix = retry_at;
+                st.last_error = Some(format!("server busy; retry in {delay}s"));
+            }
         }
     }
 
-    pub fn record_error(&mut self, source: &str, err: String, now_unix: i64) {
+    pub fn record_error(&mut self, source: &str, run_identity: u64, err: String, now_unix: i64) {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
-            st.busy_attempts = st.busy_attempts.saturating_add(1);
-            let (interval, _) = st.interval_and_jitter();
-            let shift = st.busy_attempts.saturating_sub(1).min(MAX_ERROR_BACKOFF_EXP);
-            let base = MIN_ERROR_BACKOFF_SECS.saturating_mul(1u64 << shift).min(interval);
-            let jitter_cap = (base / 4).max(1);
-            let jitter = deterministic_jitter_secs(source, u64::from(st.busy_attempts), jitter_cap);
-            let delay = base.saturating_add(jitter).min(interval).min(i64::MAX as u64) as i64;
-            let retry_at = now_unix.saturating_add(delay);
-            st.retry_at_unix = Some(retry_at);
-            st.next_due_unix = retry_at;
-            st.last_error = Some(sanitize_text(err));
+            if st.identity == run_identity {
+                st.busy_attempts = st.busy_attempts.saturating_add(1);
+                let (interval, _) = st.interval_and_jitter();
+                let shift = st.busy_attempts.saturating_sub(1).min(MAX_ERROR_BACKOFF_EXP);
+                let base = MIN_ERROR_BACKOFF_SECS.saturating_mul(1u64 << shift).min(interval);
+                let jitter_cap = (base / 4).max(1);
+                let jitter = deterministic_jitter_secs(source, u64::from(st.busy_attempts), jitter_cap);
+                let delay = base.saturating_add(jitter).min(interval).min(i64::MAX as u64) as i64;
+                let retry_at = now_unix.saturating_add(delay);
+                st.retry_at_unix = Some(retry_at);
+                st.next_due_unix = retry_at;
+                st.last_error = Some(sanitize_text(err));
+            }
         }
     }
 
-    pub fn finish_cancelled(&mut self, source: &str, now_unix: i64) {
+    pub fn finish_cancelled(&mut self, source: &str, run_identity: u64, now_unix: i64) {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
-            st.next_due_unix = st.effective_next_due(now_unix);
+            if st.identity == run_identity {
+                st.next_due_unix = st.effective_next_due(now_unix);
+            }
         }
     }
 
-    pub fn advance_aborted_cbt_epoch(&mut self, source: &str, next_epoch_id: u64) -> bool {
-        if let Some(st) = self.sources.get_mut(source)
-            && let Some(cbt) = st.cbt.as_mut()
-            && next_epoch_id > cbt.next_epoch_id
-        {
-            cbt.next_epoch_id = next_epoch_id;
-            return true;
-        }
-        false
+    pub fn advance_aborted_cbt_epoch(&mut self, source: &str, run_identity: u64, next_epoch_id: u64) -> bool {
+        self.sources
+            .get_mut(source)
+            .filter(|st| st.identity == run_identity)
+            .is_some_and(|st| st.persisted.advance_aborted_cbt_epoch(next_epoch_id))
     }
 
     /// Replaces the configuration while preserving runtime history and in-flight running status
@@ -351,12 +371,15 @@ impl ServiceState {
     /// interval + jitter rather than immediately at `now_unix`.
     pub fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<()> {
         new_cfg.validate()?;
+        let target_changed = self.cfg.server != new_cfg.server || self.cfg.name != new_cfg.name;
         let mut next_sources = BTreeMap::new();
         for (name, src) in &new_cfg.sources {
-            let mut st = match self.sources.remove(name) {
+            let st = match self.sources.remove(name) {
                 Some(mut prev) => {
-                    if prev.config.normalized_volume().ok() != src.normalized_volume().ok() {
-                        prev.cbt = None;
+                    let vol_changed = prev.config.normalized_volume().ok() != src.normalized_volume().ok();
+                    if target_changed || vol_changed {
+                        prev.persisted.cbt = None;
+                        prev.identity = self.alloc_identity();
                     }
                     prev.config = src.clone();
                     prev.running = self.running_sources.contains(name);
@@ -364,13 +387,12 @@ impl ServiceState {
                     prev
                 }
                 None => {
-                    let mut fresh = SourceRuntimeStatus::with_history(
+                    let id = self.alloc_identity();
+                    let mut fresh = SourceRuntimeStatus::new(
                         name.clone(),
                         src.clone(),
-                        None,
-                        None,
-                        None,
-                        None,
+                        PersistedSourceState::default(),
+                        id,
                         Some(now_unix),
                         now_unix,
                     );
@@ -378,9 +400,6 @@ impl ServiceState {
                     fresh
                 }
             };
-            if !st.running {
-                st.next_due_unix = st.effective_next_due(now_unix);
-            }
             next_sources.insert(name.clone(), st);
         }
         self.cfg = new_cfg;
@@ -422,10 +441,7 @@ pub fn dispatch_cli_request(req: CliReq, ops: &dyn DaemonOps) -> Vec<CliResp> {
         }
         CliReq::ListSources => match ops.list_sources() {
             Ok(list) => {
-                let mut out: Vec<CliResp> = list
-                    .into_iter()
-                    .map(|s| CliResp::Source { name: s.name, kind: s.kind, snapshots: s.snapshots, newest: s.newest })
-                    .collect();
+                let mut out: Vec<CliResp> = list.into_iter().map(CliResp::Source).collect();
                 out.push(CliResp::ListEnd);
                 out
             }
@@ -605,10 +621,10 @@ mod win_daemon {
     use strata_proto::names::unix_now;
 
     use super::{BeginRunError, DaemonOps, PersistedScheduleState, ServiceState, dispatch_cli_request};
-    use crate::backup::{BlockBackupOutcome, ClientAuth, NetSession, ServerBusyError, SourceSummary};
-    use crate::cbt_ioctl::{STRATA_DRV_FLAG_PASSTHROUGH, format_boot_id, format_driver_flags};
+    use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError, SourceSummary};
+    use crate::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
     use crate::config::SvcConfig;
-    use crate::ipc::{ADMIN_PIPE_NAME, CliResp, SourceStatus, recv_cli_req, send_cli_resp};
+    use crate::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_msg, send_msg};
     use crate::tracker::ChangeTracker;
     use crate::win::cbt::{KernelCbtClient, KernelCbtTracker};
     use crate::win::eventlog::EventLogger;
@@ -624,15 +640,21 @@ mod win_daemon {
         }
     }
 
+    struct RuntimeInner {
+        state: ServiceState,
+        seed: Ed25519Seed,
+    }
+
     struct RunningGuard<'a> {
-        state: &'a Mutex<ServiceState>,
+        inner: &'a Mutex<RuntimeInner>,
         source: String,
+        run_identity: u64,
         armed: bool,
     }
 
     impl<'a> RunningGuard<'a> {
-        fn new(state: &'a Mutex<ServiceState>, source: String) -> Self {
-            Self { state, source, armed: true }
+        fn new(inner: &'a Mutex<RuntimeInner>, source: String, run_identity: u64) -> Self {
+            Self { inner, source, run_identity, armed: true }
         }
 
         fn disarm(&mut self) {
@@ -643,16 +665,18 @@ mod win_daemon {
     impl Drop for RunningGuard<'_> {
         fn drop(&mut self) {
             if self.armed {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.finish_cancelled(&self.source, unix_now());
+                let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                rt.state.finish_cancelled(&self.source, self.run_identity, unix_now());
             }
         }
     }
 
     struct DaemonRuntime<'a> {
         config_path: PathBuf,
-        state: Mutex<ServiceState>,
-        seed: Mutex<Ed25519Seed>,
+        inner: Mutex<RuntimeInner>,
+        // Serializes `schedule.json` atomic saves (lock order: `persist_lock` -> `inner`) so
+        // concurrent completions/reloads cannot overwrite a newer state snapshot with an older one.
+        persist_lock: Mutex<()>,
         wake_lock: Mutex<()>,
         wake_cv: Condvar,
         cancel: Arc<AtomicBool>,
@@ -660,13 +684,24 @@ mod win_daemon {
     }
 
     impl DaemonRuntime<'_> {
+        fn persist_state(&self, what: &str) {
+            let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (state_dir, persisted) = {
+                let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (rt.state.config().state_dir.clone(), rt.state.persisted_state())
+            };
+            if let Err(e) = persisted.save_atomic(&state_dir) {
+                self.logger.warn(&format!("failed to persist {what}: {e:#}"));
+            }
+        }
+
         fn run_backup_inner(&self, source: &str, scheduled: bool) -> anyhow::Result<Option<BlockBackupOutcome>> {
-            let (cfg_snap, prev_cbt) = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                match st.try_begin_run(source) {
-                    Ok(cfg) => {
-                        let cbt = st.source(source).and_then(|s| s.cbt.clone());
-                        (cfg, cbt)
+            let (cfg_snap, seed_snap, run_identity, prev_cbt) = {
+                let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                match rt.state.try_begin_run(source) {
+                    Ok((cfg, id)) => {
+                        let cbt = rt.state.source(source).and_then(|s| s.persisted.cbt.clone());
+                        (cfg, rt.seed.clone(), id, cbt)
                     }
                     Err(BeginRunError::NotFound) => bail!("no source {source:?} in service config"),
                     Err(BeginRunError::AlreadyRunning) => {
@@ -678,8 +713,7 @@ mod win_daemon {
                 }
             };
 
-            let mut guard = RunningGuard::new(&self.state, source.to_string());
-            let seed_snap = self.seed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut guard = RunningGuard::new(&self.inner, source.to_string(), run_identity);
             let _com = ComGuard::init()?;
             let mut tracker = KernelCbtTracker::open(prev_cbt);
 
@@ -690,15 +724,19 @@ mod win_daemon {
             match res {
                 Ok(out) => {
                     let mode = out.mode_str().to_string();
-                    let (state_dir, persisted) = {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.record_success(source, out.snapshot.clone(), Some(mode.clone()), out.cbt_state.clone(), now);
-                        (st.config().state_dir.clone(), st.persisted_state())
-                    };
-                    guard.disarm();
-                    if let Err(e) = persisted.save_atomic(&state_dir) {
-                        self.logger.warn(&format!("failed to persist schedule state: {e:#}"));
+                    {
+                        let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        rt.state.record_success(
+                            source,
+                            run_identity,
+                            out.snapshot.clone(),
+                            Some(mode.clone()),
+                            out.cbt_state.clone(),
+                            now,
+                        );
                     }
+                    guard.disarm();
+                    self.persist_state("schedule state");
                     self.logger.info(&format!(
                         "backup completed for source '{source}': mode={mode} snapshot={} blocks_sent={} blocks_discarded={} bytes_sent={}",
                         out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded, out.stats.bytes_sent
@@ -708,24 +746,22 @@ mod win_daemon {
                 Err(e) => {
                     let cancelled = self.cancel.load(Ordering::Acquire);
                     let aborted_next = tracker.aborted_next_epoch_id();
-                    let persist_after_abort = {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let advanced =
-                            aborted_next.is_some_and(|next_id| st.advance_aborted_cbt_epoch(source, next_id));
+                    let advanced = {
+                        let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let advanced = aborted_next
+                            .is_some_and(|next_id| rt.state.advance_aborted_cbt_epoch(source, run_identity, next_id));
                         if cancelled {
-                            st.finish_cancelled(source, now);
+                            rt.state.finish_cancelled(source, run_identity, now);
                         } else if let Some(busy) = e.downcast_ref::<ServerBusyError>() {
-                            st.record_busy(source, busy.retry_after_ms, now);
+                            rt.state.record_busy(source, run_identity, busy.retry_after_ms, now);
                         } else {
-                            st.record_error(source, format!("{e:#}"), now);
+                            rt.state.record_error(source, run_identity, format!("{e:#}"), now);
                         }
-                        if advanced { Some((st.config().state_dir.clone(), st.persisted_state())) } else { None }
+                        advanced
                     };
                     guard.disarm();
-                    if let Some((state_dir, persisted)) = persist_after_abort
-                        && let Err(pe) = persisted.save_atomic(&state_dir)
-                    {
-                        self.logger.warn(&format!("failed to persist aborted CBT epoch advance: {pe:#}"));
+                    if advanced {
+                        self.persist_state("aborted CBT epoch advance");
                     }
                     if cancelled {
                         self.logger.warn(&format!("backup cancelled for source '{source}'"));
@@ -744,26 +780,29 @@ mod win_daemon {
 
         fn with_net_session<T>(
             &self,
-            f: impl FnOnce(&mut NetSession<&mut pipe::PipeEnd, &mut pipe::PipeEnd>) -> anyhow::Result<T>,
+            f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
         ) -> anyhow::Result<T> {
-            let (server, server_pubkey, name, compression) = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let cfg = st.config();
-                (cfg.server.clone(), cfg.server_pubkey()?, cfg.name.clone(), cfg.compression)
+            let (server, server_pubkey, name, compression, seed) = {
+                let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let cfg = rt.state.config();
+                (cfg.server.clone(), cfg.server_pubkey()?, cfg.name.clone(), cfg.compression, rt.seed.clone())
             };
-            let seed = self.seed.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let auth = ClientAuth::Seed(seed);
-            let mut child = appcontainer::spawn_net_child()?.with_cancel(Arc::clone(&self.cancel));
-            let (ctl, data) = child.pipes_mut();
-            let mut session = NetSession::connect(ctl, data, &server, server_pubkey, &name, compression, &auth)?;
-            session.set_cancel(Arc::clone(&self.cancel));
-            f(&mut session)
+            appcontainer::with_net_session(
+                &server,
+                server_pubkey,
+                &name,
+                compression,
+                &auth,
+                Arc::clone(&self.cancel),
+                f,
+            )
         }
     }
 
     impl DaemonOps for DaemonRuntime<'_> {
         fn status(&self) -> Vec<SourceStatus> {
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).statuses(unix_now())
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.statuses(unix_now())
         }
 
         fn run_backup(&self, source: &str) -> anyhow::Result<BlockBackupOutcome> {
@@ -781,15 +820,12 @@ mod win_daemon {
         fn reload_config(&self) -> anyhow::Result<()> {
             let new_cfg = SvcConfig::load(&self.config_path)?;
             let new_seed = dpapi::load_key_file(&new_cfg.key_file)?;
-            let (state_dir, persisted) = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.reload_config(new_cfg, unix_now())?;
-                (st.config().state_dir.clone(), st.persisted_state())
-            };
-            *self.seed.lock().unwrap_or_else(|e| e.into_inner()) = new_seed;
-            if let Err(e) = persisted.save_atomic(&state_dir) {
-                self.logger.warn(&format!("failed to persist schedule state after reload: {e:#}"));
+            {
+                let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                rt.state.reload_config(new_cfg, unix_now())?;
+                rt.seed = new_seed;
             }
+            self.persist_state("schedule state after reload");
             self.wake_cv.notify_all();
             self.logger.info(&format!("reloaded configuration from {}", self.config_path.display()));
             Ok(())
@@ -798,10 +834,10 @@ mod win_daemon {
 
     fn serve_cli_client(mut client: pipe::PipeEnd, runtime: &DaemonRuntime<'_>) {
         loop {
-            match recv_cli_req(&mut client) {
+            match recv_msg::<_, CliReq>(&mut client) {
                 Ok(Some(req)) => {
                     for resp in dispatch_cli_request(req, runtime) {
-                        if let Err(e) = send_cli_resp(&mut client, &resp) {
+                        if let Err(e) = send_msg(&mut client, &resp) {
                             log::debug!("admin pipe write ended: {e:#}");
                             break;
                         }
@@ -823,10 +859,9 @@ mod win_daemon {
         match KernelCbtClient::open_optional(false) {
             Ok(Some(client)) => match client.checkin() {
                 Ok(info) => {
-                    let state =
-                        if (info.driver_flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 { "passthrough" } else { "tracking" };
                     logger.info(&format!(
-                        "strata-drv check-in succeeded: state={state} flags={} boot_id={} boot_strike_count={} attached_volumes={}",
+                        "strata-drv check-in succeeded: state={} flags={} boot_id={} boot_strike_count={} attached_volumes={}",
+                        driver_state_str(info.driver_flags),
                         format_driver_flags(info.driver_flags),
                         format_boot_id(&info.boot_id),
                         info.boot_strike_count,
@@ -868,8 +903,8 @@ mod win_daemon {
 
         let runtime = DaemonRuntime {
             config_path: config_path.to_path_buf(),
-            state: Mutex::new(state),
-            seed: Mutex::new(seed),
+            inner: Mutex::new(RuntimeInner { state, seed }),
+            persist_lock: Mutex::new(()),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
             cancel: Arc::clone(&cancel),
@@ -906,9 +941,10 @@ mod win_daemon {
                             if prev >= pipe::MAX_CONCURRENT_CLI {
                                 active.fetch_sub(1, Ordering::AcqRel);
                                 let mut rejected = client_pipe.with_cancel(Arc::clone(&rt.cancel));
-                                let _ =
-                                    send_cli_resp(&mut rejected, &CliResp::err("too many concurrent CLI connections"));
-                                rejected.disconnect_server();
+                                let _ = send_msg(&mut rejected, &CliResp::err("too many concurrent CLI connections"));
+                                // Drop (`CloseHandle`) without `DisconnectNamedPipe` so the kernel keeps the
+                                // buffered `CliResp::Err` readable by the CLI instead of failing with `ERROR_BROKEN_PIPE`.
+                                drop(rejected);
                                 continue;
                             }
                             let cancel_ref = Arc::clone(&rt.cancel);
@@ -929,7 +965,7 @@ mod win_daemon {
             });
 
             while !runtime.cancel.load(Ordering::Acquire) {
-                let due = runtime.state.lock().unwrap_or_else(|e| e.into_inner()).due_sources(unix_now());
+                let due = runtime.inner.lock().unwrap_or_else(|e| e.into_inner()).state.due_sources(unix_now());
                 for source in due {
                     if runtime.cancel.load(Ordering::Acquire) {
                         break;
@@ -940,9 +976,10 @@ mod win_daemon {
                     break;
                 }
                 let sleep_dur = runtime
-                    .state
+                    .inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .state
                     .next_wakeup_secs(unix_now())
                     .map(Duration::from_secs)
                     .map_or(SCHEDULER_POLL_MAX, |d| d.min(SCHEDULER_POLL_MAX));
@@ -989,14 +1026,14 @@ mod tests {
         assert_eq!(st.due_sources(10_000), vec!["data", "sys"]);
 
         // Beginning a run locks out concurrent triggers on the same source.
-        assert!(st.try_begin_run("sys").is_ok());
+        let (_, sys_id) = st.try_begin_run("sys").unwrap();
         assert_eq!(st.try_begin_run("sys").unwrap_err(), BeginRunError::AlreadyRunning);
         assert_eq!(st.try_begin_run("missing").unwrap_err(), BeginRunError::NotFound);
         assert_eq!(st.due_sources(10_000), vec!["data"]);
 
         // Busy response schedules a jittered retry and exposes Error state until resolved.
-        assert!(st.try_begin_run("data").is_ok());
-        st.record_busy("data", 10_000, 10_005);
+        let (_, data_id) = st.try_begin_run("data").unwrap();
+        st.record_busy("data", data_id, 10_000, 10_005);
         let data_st = st.source("data").unwrap();
         assert!(!data_st.running);
         assert!((10_015..=10_020).contains(&data_st.next_due_unix));
@@ -1023,19 +1060,78 @@ mod tests {
         assert_eq!(st.try_begin_run("sys").unwrap_err(), BeginRunError::AlreadyRunning);
         assert!(st.source("data").is_none());
         let extra_st = st.source("extra").unwrap();
-        assert_eq!(extra_st.last_run_unix, None);
+        assert_eq!(extra_st.persisted.last_run_unix, None);
         assert!((11_830..=12_010).contains(&extra_st.next_due_unix));
         assert!(st.due_sources(10_030).is_empty());
 
         // Recording success after reload updates snapshot and resumes normal cadence + sleep catch-up.
-        st.record_success("sys", "strata-20261220T010000Z-g1".into(), Some("resync".into()), None, 10_050);
+        st.record_success("sys", sys_id, "strata-20261220T010000Z-g1".into(), Some("resync".into()), None, 10_050);
         let sys_st = st.source("sys").unwrap();
         assert!(!sys_st.running);
-        assert_eq!(sys_st.last_snapshot.as_deref(), Some("strata-20261220T010000Z-g1"));
-        assert_eq!(sys_st.last_mode.as_deref(), Some("resync"));
+        assert_eq!(sys_st.persisted.last_snapshot.as_deref(), Some("strata-20261220T010000Z-g1"));
+        assert_eq!(sys_st.persisted.last_mode.as_deref(), Some("resync"));
         assert!((10_950..=11_040).contains(&sys_st.next_due_unix));
         // 10h hibernate wakes at 46_050 and schedules a single immediate catch-up.
         assert_eq!(st.due_sources(46_050), vec!["extra", "sys"]);
+    }
+
+    #[test]
+    fn concurrent_reload_volume_or_target_change_discards_stale_inflight_updates() {
+        let cfg = sample_config();
+        let mut st = ServiceState::new(cfg.clone(), 10_000).unwrap();
+        let stale_cbt = PersistedCbtState {
+            boot_id: [0x55; 16],
+            volume_instance_id: 9,
+            server_gen: 3,
+            head_snapshot: Some("strata-20261220T010000Z-g3".into()),
+            next_epoch_id: 4,
+        };
+
+        // Start a run on "sys" (C:\), then concurrently reconfigure "sys" to F:\ via reload_config.
+        let (_, old_id) = st.try_begin_run("sys").unwrap();
+        let mut vol_reloaded = cfg.clone();
+        vol_reloaded.sources.get_mut("sys").unwrap().volume = r"F:\".into();
+        st.reload_config(vol_reloaded.clone(), 10_020).unwrap();
+        assert!(st.source("sys").unwrap().running);
+
+        // Stale completion from C:\ must clear `running` without injecting CBT or history onto F:\.
+        assert!(!st.advance_aborted_cbt_epoch("sys", old_id, 5));
+        st.record_success(
+            "sys",
+            old_id,
+            "strata-20261220T010000Z-g3".into(),
+            Some("cbt".into()),
+            Some(stale_cbt.clone()),
+            10_030,
+        );
+        let sys_after = st.source("sys").unwrap();
+        assert!(!sys_after.running);
+        assert!(sys_after.persisted.is_empty());
+        assert_eq!(sys_after.last_error, None);
+
+        // A fresh run on F:\ receives a new identity and persists its own state normally.
+        let (_, new_id) = st.try_begin_run("sys").unwrap();
+        assert_ne!(new_id, old_id);
+        st.record_success(
+            "sys",
+            new_id,
+            "strata-20261220T020000Z-g1".into(),
+            Some("resync".into()),
+            Some(stale_cbt.clone()),
+            10_040,
+        );
+        assert_eq!(st.source("sys").unwrap().persisted.cbt.as_ref(), Some(&stale_cbt));
+
+        // Changing server or client name during an in-flight run also clears CBT and ignores stale error/busy updates.
+        let (_, run_before_server_change) = st.try_begin_run("sys").unwrap();
+        let mut srv_reloaded = vol_reloaded;
+        srv_reloaded.server = "backup2.lan:7420".into();
+        st.reload_config(srv_reloaded, 10_050).unwrap();
+        assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
+        assert!(st.source("sys").unwrap().running);
+        st.record_error("sys", run_before_server_change, "old server error".into(), 10_060);
+        assert!(!st.source("sys").unwrap().running);
+        assert_eq!(st.source("sys").unwrap().last_error, None);
     }
 
     #[test]
@@ -1058,7 +1154,7 @@ mod tests {
 
         let cfg = sample_config();
         let mut st = ServiceState::new(cfg.clone(), 20_000).unwrap();
-        assert!(st.try_begin_run("sys").is_ok());
+        let (_, sys_id) = st.try_begin_run("sys").unwrap();
         let cbt = PersistedCbtState {
             boot_id: [0x42; 16],
             volume_instance_id: 7,
@@ -1066,7 +1162,14 @@ mod tests {
             head_snapshot: Some("strata-20261220T050000Z-g4".into()),
             next_epoch_id: 5,
         };
-        st.record_success("sys", "strata-20261220T050000Z-g4".into(), Some("cbt".into()), Some(cbt.clone()), 20_100);
+        st.record_success(
+            "sys",
+            sys_id,
+            "strata-20261220T050000Z-g4".into(),
+            Some("cbt".into()),
+            Some(cbt.clone()),
+            20_100,
+        );
         st.persisted_state().save_atomic(&state_dir).unwrap();
 
         // Service restart 2 minutes later preserves last_run_unix/last_snapshot/last_mode/cbt so
@@ -1074,18 +1177,22 @@ mod tests {
         let loaded = PersistedScheduleState::load(&state_dir).unwrap();
         let mut restarted = ServiceState::with_persisted(cfg.clone(), &loaded, 20_220).unwrap();
         let sys = restarted.source("sys").unwrap();
-        assert_eq!(sys.last_run_unix, Some(20_100));
-        assert_eq!(sys.last_snapshot.as_deref(), Some("strata-20261220T050000Z-g4"));
-        assert_eq!(sys.last_mode.as_deref(), Some("cbt"));
-        assert_eq!(sys.cbt.as_ref(), Some(&cbt));
+        assert_eq!(sys.persisted.last_run_unix, Some(20_100));
+        assert_eq!(sys.persisted.last_snapshot.as_deref(), Some("strata-20261220T050000Z-g4"));
+        assert_eq!(sys.persisted.last_mode.as_deref(), Some("cbt"));
+        assert_eq!(sys.persisted.cbt.as_ref(), Some(&cbt));
         assert!((21_000..=21_090).contains(&sys.next_due_unix));
         assert_eq!(restarted.due_sources(20_220), vec!["data"]);
         assert_eq!(restarted.due_sources(21_100), vec!["data", "sys"]);
 
         // ABORT_MERGE after FREEZE_EPOCH advances next_epoch_id while preserving server_gen/head_snapshot.
-        assert!(!restarted.advance_aborted_cbt_epoch("sys", 5));
-        assert!(!restarted.advance_aborted_cbt_epoch("data", 2));
-        assert!(restarted.advance_aborted_cbt_epoch("sys", 6));
+        let (_, restarted_sys_id) = restarted.try_begin_run("sys").unwrap();
+        let (_, restarted_data_id) = restarted.try_begin_run("data").unwrap();
+        assert!(!restarted.advance_aborted_cbt_epoch("sys", restarted_sys_id, 5));
+        assert!(!restarted.advance_aborted_cbt_epoch("data", restarted_data_id, 2));
+        assert!(restarted.advance_aborted_cbt_epoch("sys", restarted_sys_id, 6));
+        restarted.finish_cancelled("sys", restarted_sys_id, 20_230);
+        restarted.finish_cancelled("data", restarted_data_id, 20_230);
         restarted.persisted_state().save_atomic(&state_dir).unwrap();
         let reloaded_abort = PersistedScheduleState::load(&state_dir).unwrap();
         let sys_after_abort = reloaded_abort.sources["sys"].cbt.as_ref().unwrap();
@@ -1099,7 +1206,7 @@ mod tests {
         let mut changed_vol = cfg;
         changed_vol.sources.get_mut("sys").unwrap().volume = r"F:\".into();
         restarted.reload_config(changed_vol, 20_250).unwrap();
-        assert_eq!(restarted.source("sys").unwrap().cbt, None);
+        assert_eq!(restarted.source("sys").unwrap().persisted.cbt, None);
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }
@@ -1176,7 +1283,7 @@ mod tests {
 
         let srcs = dispatch_cli_request(CliReq::ListSources, &ops);
         assert_eq!(srcs.len(), 2);
-        assert!(matches!(srcs[0], CliResp::Source { ref name, snapshots: 2, .. } if name == "sys"));
+        assert!(matches!(srcs[0], CliResp::Source(ref s) if s.name == "sys" && s.snapshots == 2));
         assert_eq!(srcs[1], CliResp::ListEnd);
 
         let snaps = dispatch_cli_request(CliReq::ListSnapshots { source: "sys".into() }, &ops);
@@ -1190,21 +1297,22 @@ mod tests {
 
     #[test]
     fn cancelled_memory_pipe_returns_err_immediately() {
-        use crate::ipc::{recv_cli_req, send_cli_req};
+        use crate::ipc::{recv_msg, send_msg};
 
         let cancel = Arc::new(AtomicBool::new(true));
         let (a, _b) = MemoryPipeEnd::pair(4096);
         let mut a = a.with_cancel(cancel);
 
-        assert!(recv_cli_req(&mut a).is_err());
-        assert!(send_cli_req(&mut a, &CliReq::Status).is_err());
+        assert!(recv_msg::<_, CliReq>(&mut a).is_err());
+        assert!(send_msg(&mut a, &CliReq::Status).is_err());
     }
 
     #[test]
     fn record_error_sanitizes_long_nul_error_for_status_ipc() {
         let mut st = ServiceState::new(sample_config(), 10_000).unwrap();
+        let (_, sys_id) = st.try_begin_run("sys").unwrap();
         let long_err = format!("prefix\0{}", "é".repeat(400));
-        st.record_error("sys", long_err, 10_010);
+        st.record_error("sys", sys_id, long_err, 10_010);
 
         let sys = st.source("sys").unwrap();
         let stored = sys.last_error.as_deref().unwrap();
@@ -1213,8 +1321,8 @@ mod tests {
 
         let mut direct = sys.clone();
         direct.last_error = Some(format!("raw\0{}", "x".repeat(strata_proto::local::TEXT_MAX + 128)));
-        direct.last_snapshot = Some(format!("snap\0{}", "é".repeat(SNAP_MAX)));
-        direct.last_mode = Some(format!("mode\0{}", "é".repeat(MODE_MAX)));
+        direct.persisted.last_snapshot = Some(format!("snap\0{}", "é".repeat(SNAP_MAX)));
+        direct.persisted.last_mode = Some(format!("mode\0{}", "é".repeat(MODE_MAX)));
         for status in [sys.to_ipc_status(10_015), direct.to_ipc_status(10_015)] {
             assert!(status.last_snapshot.as_deref().is_none_or(|s| s.len() <= SNAP_MAX && !s.contains('\0')));
             assert!(status.mode.as_deref().is_none_or(|s| s.len() <= MODE_MAX && !s.contains('\0')));

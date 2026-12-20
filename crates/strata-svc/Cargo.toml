@@ -50,6 +50,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    # Required by `windows-sys` to expose `Win32::System::Variant::{VARIANT, VariantInit, VariantClear}`.
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",

@@ -659,28 +659,34 @@ fn check_bitlocker_wmi(volume_guid: &str) -> anyhow::Result<bool> {
         let path_var = unsafe { wmi_get(&obj, w!("__PATH"), "__PATH") }?;
         let obj_path = path_var.as_bstr().context("Win32_EncryptableVolume.__PATH is not a non-null BSTR")?;
 
-        let conv = exec_wmi_u32_method(
-            services.as_raw(),
-            obj_path,
-            m_conversion.as_raw(),
-            "GetConversionStatus",
-            w!("ConversionStatus"),
-            volume_guid,
-        )?;
+        // SAFETY: `obj_path` points into live `path_var` and `w!("ConversionStatus")` is static UTF-16.
+        let conv = unsafe {
+            exec_wmi_u32_method(
+                &services,
+                obj_path,
+                &m_conversion,
+                "GetConversionStatus",
+                w!("ConversionStatus"),
+                volume_guid,
+            )
+        }?;
         if conv != 0 {
             bail!(
                 "refusing volume {volume_guid}: BitLocker encryption active or pending (ConversionStatus={conv}; includes Win11 clear-key Auto-DE)"
             );
         }
 
-        let prot = exec_wmi_u32_method(
-            services.as_raw(),
-            obj_path,
-            m_protection.as_raw(),
-            "GetProtectionStatus",
-            w!("ProtectionStatus"),
-            volume_guid,
-        )?;
+        // SAFETY: `obj_path` points into live `path_var` and `w!("ProtectionStatus")` is static UTF-16.
+        let prot = unsafe {
+            exec_wmi_u32_method(
+                &services,
+                obj_path,
+                &m_protection,
+                "GetProtectionStatus",
+                w!("ProtectionStatus"),
+                volume_guid,
+            )
+        }?;
         if prot != 0 {
             bail!("refusing volume {volume_guid}: BitLocker protection is enabled or locked (ProtectionStatus={prot})");
         }
@@ -711,20 +717,34 @@ unsafe fn wmi_get(obj: &ComPtr<IWbemClassObject>, prop: PCWSTR, label: &str) -> 
     Ok(var)
 }
 
-fn exec_wmi_u32_method(
-    services: *mut IWbemServices,
+/// # Safety
+///
+/// `obj_path` must be a valid non-null `BSTR` WMI object path, and `out_prop` must point to a
+/// valid NUL-terminated UTF-16 WMI output property name.
+unsafe fn exec_wmi_u32_method(
+    services: &ComPtr<IWbemServices>,
     obj_path: BSTR,
-    method: BSTR,
+    method: &BStr,
     method_label: &str,
     out_prop: PCWSTR,
     volume_guid: &str,
 ) -> anyhow::Result<u32> {
     let mut raw_out: *mut IWbemClassObject = null_mut();
-    // SAFETY: `services`, `obj_path`, and `method` are valid COM/BSTR pointers; `pInParams = null` is valid
-    // for `Win32_EncryptableVolume::GetConversionStatus` and `GetProtectionStatus`.
+    // SAFETY: `services` and `method` are valid COM/BSTR wrappers; caller guarantees `obj_path` is a
+    // valid `BSTR`; `pInParams = null` is valid for `Win32_EncryptableVolume::GetConversionStatus`
+    // and `GetProtectionStatus`.
     let hr = unsafe {
-        let vtbl = (*services).vtbl;
-        ((*vtbl).exec_method)(services, obj_path, method, 0, null_mut(), null_mut(), &mut raw_out, null_mut())
+        let vtbl = (*services.as_raw()).vtbl;
+        ((*vtbl).exec_method)(
+            services.as_raw(),
+            obj_path,
+            method.as_raw(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut raw_out,
+            null_mut(),
+        )
     };
     if hr == FVE_E_LOCKED_VOLUME {
         bail!("refusing volume {volume_guid}: BitLocker volume is locked (FVE_E_LOCKED_VOLUME)");
@@ -747,7 +767,7 @@ fn exec_wmi_u32_method(
         bail!("WMI {method_label} failed with ReturnValue 0x{ret_val:08X}");
     }
 
-    // SAFETY: `out_prop` is a static NUL-terminated UTF-16 literal passed by `check_bitlocker_wmi`.
+    // SAFETY: Caller guarantees `out_prop` is a valid NUL-terminated UTF-16 WMI property name.
     let val_var = unsafe { wmi_get(&out_obj, out_prop, method_label) }?;
     val_var.as_u32().with_context(|| format!("WMI {method_label} output property has unexpected VARIANT type"))
 }

@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetHandleInformation,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -28,6 +28,7 @@ use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
 use crate::win::{
     OwnedHandle, SecurityDescriptor, create_manual_reset_event, last_os_error, last_win32_error, to_wide,
+    win32_io_error,
 };
 
 pub const MAX_CONCURRENT_CLI: usize = 16;
@@ -239,7 +240,7 @@ impl Read for PipeEnd {
             Ok(n) => Ok(n as usize),
             Err(ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF) => Ok(0),
             Err(ERROR_OPERATION_ABORTED) if self.is_cancelled() => Err(io::Error::other("pipe read cancelled")),
-            Err(err) => Err(io::Error::from_raw_os_error(err as i32)),
+            Err(err) => Err(win32_io_error(err)),
         }
     }
 }
@@ -275,7 +276,7 @@ impl Write for PipeEnd {
                 Err(io::Error::new(ErrorKind::BrokenPipe, "named pipe closed by peer"))
             }
             Err(ERROR_OPERATION_ABORTED) if self.is_cancelled() => Err(io::Error::other("pipe write cancelled")),
-            Err(err) => Err(io::Error::from_raw_os_error(err as i32)),
+            Err(err) => Err(win32_io_error(err)),
         }
     }
 
@@ -446,10 +447,21 @@ pub fn accept_admin_client(server: OwnedHandle, cancel: &AtomicBool) -> anyhow::
                 }
             }
             Err(ERROR_OPERATION_ABORTED) if cancel.load(Ordering::Acquire) => Ok(None),
-            Err(err) => Err(io::Error::from_raw_os_error(err as i32)).context("ConnectNamedPipe(admin)"),
+            Err(err) => Err(win32_io_error(err)).context("ConnectNamedPipe(admin)"),
         },
-        err => Err(io::Error::from_raw_os_error(err as i32)).context("ConnectNamedPipe(admin)"),
+        err => Err(win32_io_error(err)).context("ConnectNamedPipe(admin)"),
     }
+}
+
+/// Non-connecting probe for whether the `strata-svc` admin pipe exists (returns `false` only
+/// when `WaitNamedPipeW` fails with `ERROR_FILE_NOT_FOUND`).
+pub fn admin_pipe_exists(name: &str) -> bool {
+    let name_w = to_wide(name);
+    // SAFETY: `name_w` is NUL-terminated UTF-16; 1 ms timeout probes without opening a connection.
+    if unsafe { WaitNamedPipeW(name_w.as_ptr(), 1) } != 0 {
+        return true;
+    }
+    last_win32_error() != ERROR_FILE_NOT_FOUND
 }
 
 /// Connects to the `strata-svc` admin named pipe, retrying briefly on `ERROR_PIPE_BUSY`.
@@ -478,7 +490,7 @@ pub fn connect_admin_pipe(name: &str) -> anyhow::Result<PipeEnd> {
             let _ = unsafe { WaitNamedPipeW(name_w.as_ptr(), ADMIN_WAIT_MS) };
             continue;
         }
-        return Err(io::Error::from_raw_os_error(err as i32)).with_context(|| format!("CreateFileW({name})"));
+        return Err(win32_io_error(err)).with_context(|| format!("CreateFileW({name})"));
     }
     bail!("timed out waiting for admin pipe {name}")
 }

@@ -1,16 +1,14 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+#[cfg(not(windows))]
+use anyhow::bail;
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use strata_proto::crypto::Ed25519Seed;
 use strata_proto::names::utc_readable;
 use strata_proto::session::Compression;
-use strata_svc::config::{DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, SvcConfig};
+use strata_svc::config::{DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, MAX_KEY_FILE_BYTES, SvcConfig, read_bounded_key_file};
 use strata_svc::ipc::{SourceRunState, SourceStatus};
-use zeroize::Zeroizing;
-
-const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum CompressionArg {
@@ -167,11 +165,7 @@ enum DriverCmd {
 }
 
 fn load_seed_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
-    let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if meta.len() == 0 || meta.len() > MAX_KEY_BYTES {
-        bail!("key file {} has unexpected size {} bytes", path.display(), meta.len());
-    }
-    let raw = Zeroizing::new(std::fs::read(path).with_context(|| format!("reading {}", path.display()))?);
+    let raw = read_bounded_key_file(path, MAX_KEY_FILE_BYTES)?;
     if let Ok(text) = std::str::from_utf8(&raw)
         && text.trim_start().starts_with("ed25519-priv:")
     {
@@ -179,6 +173,7 @@ fn load_seed_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
     }
     #[cfg(windows)]
     {
+        use anyhow::Context as _;
         strata_svc::win::dpapi::unprotect_seed(&raw).with_context(|| format!("unprotecting {}", path.display()))
     }
     #[cfg(not(windows))]
@@ -218,7 +213,7 @@ fn format_status_table(rows: &[SourceStatus]) -> String {
 #[cfg(windows)]
 mod win_cli {
     use std::collections::BTreeMap;
-    use std::io::{self, Read, Write};
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -226,50 +221,31 @@ mod win_cli {
     use anyhow::{Context, bail};
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
     use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role};
-    use strata_proto::msg::{SnapshotInfo, format_snapshots_table, format_sources_table};
+    use strata_proto::msg::{SnapshotInfo, format_snapshots_table, format_sources_table, select_snapshot};
     use strata_proto::names::{check_name, unix_now};
     use strata_proto::session::Compression;
-    use strata_svc::backup::{ClientAuth, NetSession, SourceSummary, backup_volume_source, backup_volume_source_with};
+    use strata_svc::backup::{ClientAuth, DynPipe, NetSession, backup_volume_source_with};
     use strata_svc::cbt_ioctl::{
-        STRATA_DRV_FLAG_PASSTHROUGH, STRATA_VOL_FLAG_TRACKING, format_boot_id, format_driver_flags, format_volume_flags,
+        STRATA_DRV_FLAG_DISABLED_REG, STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STRIKE_TRIPPED,
+        STRATA_VOL_FLAG_TRACKING, driver_state_str, format_boot_id, format_driver_flags, format_volume_flags,
     };
     use strata_svc::config::{RestoreTargetSpec, SvcConfig, VolumeSource, normalize_volume, parse_restore_target};
-    use strata_svc::daemon::{MemoryPipeEnd, PersistedScheduleState, PersistedSourceState};
-    use strata_svc::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_cli_resp, send_cli_req};
+    use strata_svc::daemon::{MemoryPipeEnd, PersistedScheduleState};
+    use strata_svc::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_msg, send_msg};
     use strata_svc::net_child::run_net_child;
     use strata_svc::restore::{FileRestoreTarget, VolumeRestoreTarget, run_block_restore};
     use strata_svc::tracker::ChangeTracker;
     use strata_svc::win::cbt::{KernelCbtClient, KernelCbtTracker};
     use strata_svc::win::{
-        ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, pipe, refusals, scm,
+        ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, pipe, refusals,
+        resolve_svc_exe_path, scm,
     };
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use zeroize::Zeroizing;
 
     use super::{CompressionArg, ConnectArgs, DriverCmd, ServiceCmd, format_status_table, load_seed_file};
 
     const CTL_MEM_CAP: usize = 64 * 1024;
     const DATA_MEM_CAP: usize = 1024 * 1024;
-
-    trait ReadWrite: Read + Write {}
-    impl<T: Read + Write + ?Sized> ReadWrite for T {}
-
-    struct DynPipe<'a>(&'a mut dyn ReadWrite);
-
-    impl Read for DynPipe<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0.read(buf)
-        }
-    }
-
-    impl Write for DynPipe<'_> {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.write(buf)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.flush()
-        }
-    }
 
     struct ResolvedConn {
         server: String,
@@ -283,43 +259,49 @@ mod win_cli {
         if conn.restore_token.is_some() && conn.key_file.is_some() {
             bail!("specify either --restore-token or --key-file, not both");
         }
-        let cfg = SvcConfig::load(config_path).ok();
+        let (cfg, cfg_err) = match SvcConfig::load(config_path) {
+            Ok(c) => (Some(c), None),
+            Err(e) => {
+                let not_found = e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<io::Error>())
+                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound);
+                (None, (!not_found).then_some(e))
+            }
+        };
+        let missing = |flag: &str| -> anyhow::Error {
+            match &cfg_err {
+                Some(e) => anyhow::anyhow!("missing {flag} and failed to load {}: {e:#}", config_path.display()),
+                None => anyhow::anyhow!("missing {flag} (and {} not found)", config_path.display()),
+            }
+        };
+
         let server = conn
             .server
             .clone()
             .or_else(|| cfg.as_ref().map(|c| c.server.clone()))
-            .context("missing --server (and no readable config.json)")?;
+            .ok_or_else(|| missing("--server"))?;
         let spk_str = conn
             .server_pubkey
             .clone()
             .or_else(|| cfg.as_ref().map(|c| c.server_pubkey.clone()))
-            .context("missing --server-pubkey (and no readable config.json)")?;
+            .ok_or_else(|| missing("--server-pubkey"))?;
         let server_pubkey =
             Ed25519PublicKey::parse(&spk_str).map_err(|e| anyhow::anyhow!("bad --server-pubkey: {e}"))?;
-        let client = conn
-            .client
-            .clone()
-            .or_else(|| cfg.as_ref().map(|c| c.name.clone()))
-            .context("missing --client (and no readable config.json)")?;
+        let client =
+            conn.client.clone().or_else(|| cfg.as_ref().map(|c| c.name.clone())).ok_or_else(|| missing("--client"))?;
         check_name("client", &client).map_err(anyhow::Error::msg)?;
         let compression =
             conn.compression.map(Compression::from).or_else(|| cfg.as_ref().map(|c| c.compression)).unwrap_or_default();
 
         let auth = if let Some(tok) = &conn.restore_token {
-            let text = if tok == "-" {
-                let mut s = Zeroizing::new(String::new());
-                io::stdin().read_to_string(&mut s)?;
-                s
-            } else {
-                Zeroizing::new(tok.clone())
-            };
-            ClientAuth::RestoreToken(RestoreToken::parse(&text).map_err(anyhow::Error::msg)?)
+            ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(tok).map_err(anyhow::Error::msg)?)
         } else {
             let key_path = conn
                 .key_file
                 .clone()
                 .or_else(|| cfg.as_ref().map(|c| c.key_file.clone()))
-                .context("missing --key-file / --restore-token (and no readable config.json)")?;
+                .ok_or_else(|| missing("--key-file / --restore-token"))?;
             ClientAuth::Seed(load_seed_file(&key_path)?)
         };
 
@@ -332,19 +314,15 @@ mod win_cli {
         f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         if strata_svc::win::is_local_system() {
-            let mut child = appcontainer::spawn_net_child()?.with_cancel(Arc::clone(&cancel));
-            let (ctl, data) = child.pipes_mut();
-            let mut session = NetSession::connect(
-                DynPipe(ctl),
-                DynPipe(data),
+            return appcontainer::with_net_session(
                 &conn.server,
                 conn.server_pubkey,
                 &conn.client,
                 conn.compression,
                 &conn.auth,
-            )?;
-            session.set_cancel(cancel);
-            return f(&mut session);
+                cancel,
+                f,
+            );
         }
 
         // Interactive Administrator / standalone recovery does not hold `SE_ASSIGNPRIMARYTOKEN_NAME`
@@ -373,7 +351,11 @@ mod win_cli {
         drop(p_data);
         // Do not block Ctrl-C teardown on a worker thread stuck in a synchronous TCP syscall.
         if !cancel.load(Ordering::Acquire) {
-            let _ = worker.join();
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => log::warn!("in-process network worker exited with error: {e:#}"),
+                Err(_) => log::warn!("in-process network worker panicked"),
+            }
         }
         res
     }
@@ -381,10 +363,10 @@ mod win_cli {
     fn admin_call_list(req: &CliReq) -> anyhow::Result<Vec<CliResp>> {
         let mut p = pipe::connect_admin_pipe(ADMIN_PIPE_NAME)
             .context("connecting to strata-svc (is the MesaStrata service running?)")?;
-        send_cli_req(&mut p, req)?;
+        send_msg(&mut p, req)?;
         let mut out = Vec::new();
         loop {
-            let Some(resp) = recv_cli_resp(&mut p)? else {
+            let Some(resp) = recv_msg::<_, CliResp>(&mut p)? else {
                 bail!("strata-svc closed admin pipe unexpectedly");
             };
             match resp {
@@ -398,8 +380,8 @@ mod win_cli {
     fn admin_call_one(req: &CliReq) -> anyhow::Result<CliResp> {
         let mut p = pipe::connect_admin_pipe(ADMIN_PIPE_NAME)
             .context("connecting to strata-svc (is the MesaStrata service running?)")?;
-        send_cli_req(&mut p, req)?;
-        let Some(resp) = recv_cli_resp(&mut p)? else {
+        send_msg(&mut p, req)?;
+        let Some(resp) = recv_msg::<_, CliResp>(&mut p)? else {
             bail!("strata-svc closed admin pipe unexpectedly");
         };
         match resp {
@@ -409,18 +391,12 @@ mod win_cli {
     }
 
     fn notify_service_reload() -> anyhow::Result<()> {
-        match pipe::connect_admin_pipe(ADMIN_PIPE_NAME) {
-            Ok(mut p) => {
-                send_cli_req(&mut p, &CliReq::ReloadConfig)?;
-                match recv_cli_resp(&mut p)? {
-                    Some(CliResp::Ok) => {
-                        eprintln!("Reloaded running strata-svc configuration.");
-                        Ok(())
-                    }
-                    Some(CliResp::Err { message }) => bail!("strata-svc reload failed: {message}"),
-                    other => bail!("unexpected reload reply from strata-svc: {other:?}"),
-                }
+        match admin_call_one(&CliReq::ReloadConfig) {
+            Ok(CliResp::Ok) => {
+                eprintln!("Reloaded running strata-svc configuration.");
+                Ok(())
             }
+            Ok(other) => bail!("unexpected reload reply from strata-svc: {other:?}"),
             Err(e) => {
                 let not_running = e
                     .chain()
@@ -433,6 +409,40 @@ mod win_cli {
                     Err(e).context("notifying strata-svc to reload config")
                 }
             }
+        }
+    }
+
+    fn print_backup_done(
+        source: &str,
+        snapshot: &str,
+        mode: &str,
+        blocks_sent: u64,
+        blocks_discarded: u64,
+        bytes_sent: u64,
+    ) {
+        println!(
+            "{source}: committed {snapshot} (mode={mode}, blocks_sent={blocks_sent}, blocks_discarded={blocks_discarded}, bytes_sent={bytes_sent})"
+        );
+    }
+
+    fn update_standalone_schedule_state(
+        state_dir: &Path,
+        what: &str,
+        mutate: impl FnOnce(&mut PersistedScheduleState) -> bool,
+    ) {
+        // Never overwrite `schedule.json` with a default state when load fails so a transient
+        // read/parse error cannot wipe other sources' persisted history or CBT cursors.
+        let mut latest = match PersistedScheduleState::load(state_dir) {
+            Ok(st) => st,
+            Err(e) => {
+                log::warn!("skipping {what} persistence because {} could not be read: {e:#}", state_dir.display());
+                return;
+            }
+        };
+        if mutate(&mut latest)
+            && let Err(e) = latest.save_atomic(state_dir)
+        {
+            log::warn!("failed to persist {what}: {e:#}");
         }
     }
 
@@ -562,9 +572,7 @@ mod win_cli {
         if !standalone {
             match admin_call_one(&CliReq::RunBackup { source: source.clone() })? {
                 CliResp::BackupDone { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent } => {
-                    println!(
-                        "{source}: committed {snapshot} (mode={mode}, blocks_sent={blocks_sent}, blocks_discarded={blocks_discarded}, bytes_sent={bytes_sent})"
-                    );
+                    print_backup_done(&source, &snapshot, &mode, blocks_sent, blocks_discarded, bytes_sent);
                     return Ok(());
                 }
                 other => bail!("unexpected backup reply from strata-svc: {other:?}"),
@@ -577,57 +585,47 @@ mod win_cli {
         let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
         let _com = ComGuard::init()?;
 
-        let prev_cbt = PersistedScheduleState::load(&cfg.state_dir)
-            .unwrap_or_default()
-            .sources
-            .get(&source)
-            .and_then(|s| s.cbt.clone());
+        let prev_cbt = match PersistedScheduleState::load(&cfg.state_dir) {
+            Ok(st) => st.sources.get(&source).and_then(|s| s.cbt.clone()),
+            Err(e) => {
+                log::warn!("ignoring unreadable schedule state in {}: {e:#}", cfg.state_dir.display());
+                None
+            }
+        };
         let mut tracker = KernelCbtTracker::open(prev_cbt);
 
-        let backup_res = if strata_svc::win::is_local_system() {
-            backup_volume_source(&cfg, &source, &mut tracker, &seed, &cancel)
-        } else {
+        if !strata_svc::win::is_local_system() {
             log::warn!(
                 "--standalone invoked outside LocalSystem; using in-process network transport instead of AppContainer"
             );
-            let conn = ResolvedConn {
-                server: cfg.server.clone(),
-                server_pubkey: cfg.server_pubkey()?,
-                client: cfg.name.clone(),
-                compression: cfg.compression,
-                auth: ClientAuth::Seed(seed),
-            };
-            backup_volume_source_with(&cfg, &source, &mut tracker, &cancel, |prepared| {
-                with_direct_session(&conn, Arc::clone(&cancel), |session| {
-                    prepared.execute(session, DEFAULT_CHECKPOINT_BYTES)
-                })
-            })
+        }
+        let conn = ResolvedConn {
+            server: cfg.server.clone(),
+            server_pubkey: cfg.server_pubkey()?,
+            client: cfg.name.clone(),
+            compression: cfg.compression,
+            auth: ClientAuth::Seed(seed),
         };
+        let backup_res = backup_volume_source_with(&cfg, &source, &mut tracker, &cancel, |prepared| {
+            with_direct_session(&conn, Arc::clone(&cancel), |session| {
+                prepared.execute(session, DEFAULT_CHECKPOINT_BYTES)
+            })
+        });
 
         // Persist updated CBT state only when strata-svc is stopped so standalone runs do not
         // clobber live in-memory daemon state, reloading schedule.json right before writing to
         // preserve concurrent standalone runs for other sources.
-        let svc_stopped = matches!(
-            pipe::connect_admin_pipe(ADMIN_PIPE_NAME),
-            Err(e) if e
-                .chain()
-                .find_map(|c| c.downcast_ref::<io::Error>())
-                .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))
-        );
+        let svc_stopped = !pipe::admin_pipe_exists(ADMIN_PIPE_NAME);
 
         let out = match backup_res {
             Ok(out) => out,
             Err(e) => {
                 if svc_stopped && let Some(next_epoch_id) = tracker.aborted_next_epoch_id() {
-                    let mut latest = PersistedScheduleState::load(&cfg.state_dir).unwrap_or_default();
-                    if let Some(cbt) = latest.sources.get_mut(&source).and_then(|s| s.cbt.as_mut())
-                        && next_epoch_id > cbt.next_epoch_id
-                    {
-                        cbt.next_epoch_id = next_epoch_id;
-                        if let Err(pe) = latest.save_atomic(&cfg.state_dir) {
-                            log::warn!("failed to persist aborted standalone CBT epoch advance: {pe:#}");
-                        }
-                    }
+                    update_standalone_schedule_state(
+                        &cfg.state_dir,
+                        "aborted standalone CBT epoch advance",
+                        |latest| latest.advance_aborted_cbt_epoch(&source, next_epoch_id),
+                    );
                 }
                 return Err(e);
             }
@@ -635,24 +633,25 @@ mod win_cli {
 
         let mode = out.mode_str();
         if svc_stopped {
-            let mut latest = PersistedScheduleState::load(&cfg.state_dir).unwrap_or_default();
-            latest.sources.insert(
-                source.clone(),
-                PersistedSourceState {
-                    last_run_unix: Some(unix_now()),
-                    last_snapshot: Some(out.snapshot.clone()),
-                    last_mode: Some(mode.to_string()),
-                    cbt: out.cbt_state.clone(),
-                },
-            );
-            if let Err(e) = latest.save_atomic(&cfg.state_dir) {
-                log::warn!("failed to persist standalone schedule state: {e:#}");
-            }
+            update_standalone_schedule_state(&cfg.state_dir, "standalone schedule state", |latest| {
+                latest.record_success(
+                    &source,
+                    out.snapshot.clone(),
+                    Some(mode.to_string()),
+                    out.cbt_state.clone(),
+                    unix_now(),
+                );
+                true
+            });
         }
 
-        println!(
-            "{source}: committed {} (mode={mode}, blocks_sent={}, blocks_discarded={}, bytes_sent={})",
-            out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded, out.stats.bytes_sent
+        print_backup_done(
+            &source,
+            &out.snapshot,
+            mode,
+            out.stats.blocks_sent,
+            out.stats.blocks_discarded,
+            out.stats.bytes_sent,
         );
         Ok(())
     }
@@ -667,9 +666,7 @@ mod win_cli {
             admin_call_list(&CliReq::ListSources)?
                 .into_iter()
                 .filter_map(|r| match r {
-                    CliResp::Source { name, kind, snapshots, newest } => {
-                        Some(SourceSummary { name, kind, snapshots, newest })
-                    }
+                    CliResp::Source(s) => Some(s),
                     _ => None,
                 })
                 .collect()
@@ -732,12 +729,8 @@ mod win_cli {
                      restore without --replace or authenticate with a ReadWrite key"
                 );
             }
-            let snap_name = if snapshot == "latest" {
-                let snaps = session.list_snapshots(&source)?;
-                snaps.last().with_context(|| format!("server has no snapshots for source {source:?}"))?.name.clone()
-            } else {
-                snapshot.clone()
-            };
+            let snaps = session.list_snapshots(&source)?;
+            let snap_name = select_snapshot(&snaps, &source, &snapshot).map_err(anyhow::Error::msg)?.name.clone();
 
             let stats = match &target_spec {
                 RestoreTargetSpec::Volume(vol) => {
@@ -773,11 +766,7 @@ mod win_cli {
     pub fn cmd_service(config_path: &Path, action: ServiceCmd) -> anyhow::Result<()> {
         match action {
             ServiceCmd::Install => {
-                let cur = std::env::current_exe().context("resolving current CLI path")?;
-                let svc_exe = cur.with_file_name("strata-svc.exe");
-                if !svc_exe.is_file() {
-                    bail!("strata-svc.exe not found next to {} (expected {})", cur.display(), svc_exe.display());
-                }
+                let svc_exe = resolve_svc_exe_path()?;
                 let abs_cfg = std::path::absolute(config_path)
                     .with_context(|| format!("resolving absolute path for {}", config_path.display()))?;
                 scm::install_service(&svc_exe, &abs_cfg)?;
@@ -804,6 +793,10 @@ mod win_cli {
         }
     }
 
+    fn flatten_err(e: &anyhow::Error) -> String {
+        format!("{e:#}").replace(['\r', '\n'], " ")
+    }
+
     fn cmd_driver_status(config_path: &Path) -> anyhow::Result<()> {
         let Some(client) = KernelCbtClient::open_optional(true)
             .context("opening strata-drv control device (requires Administrator privileges)")?
@@ -813,18 +806,32 @@ mod win_cli {
         };
 
         let info = client.driver_info()?;
-        let state = if (info.driver_flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 { "passthrough" } else { "tracking" };
         println!("driver:           strata_drv (ABI v{})", info.abi_version);
-        println!("state:            {state}");
+        println!("state:            {}", driver_state_str(info.driver_flags));
         println!("flags:            {}", format_driver_flags(info.driver_flags));
         println!("BootId:           {}", format_boot_id(&info.boot_id));
         println!("BootStrikeCount:  {}", info.boot_strike_count);
         println!("attached_volumes: {}", info.attached_volume_count);
+        if (info.driver_flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 {
+            let mut notes = Vec::new();
+            if (info.driver_flags & STRATA_DRV_FLAG_DISABLED_REG) != 0 {
+                notes.push("DisableTracking=1 in registry (clear to 0 and reboot to re-enable)");
+            }
+            if (info.driver_flags & STRATA_DRV_FLAG_STRIKE_TRIPPED) != 0 {
+                notes.push("3-strike boot guard tripped (start MesaStrata to reset BootStrikeCount, then reboot)");
+            }
+            let note = if notes.is_empty() {
+                "passthrough active; backups will use Model 1A full resync".to_string()
+            } else {
+                notes.join("; ")
+            };
+            println!("note:             {note}");
+        }
 
         let cfg = match SvcConfig::load(config_path) {
             Ok(c) => c,
             Err(e) => {
-                println!("sources:          unavailable ({e:#})");
+                println!("sources:          unavailable ({})", flatten_err(&e));
                 return Ok(());
             }
         };
@@ -840,14 +847,23 @@ mod win_cli {
         );
         for (name, src) in &cfg.sources {
             let vol_display = src.normalized_volume().unwrap_or_else(|_| src.volume.clone());
-            let resolved = refusals::resolve_volume_guid(&src.volume)
-                .and_then(|guid| KernelCbtClient::resolve_nt_device_name(&guid));
+            let guid_res = refusals::resolve_volume_guid(&src.volume)
+                .or_else(|e| normalize_volume(&src.volume).ok().filter(|v| v.starts_with(r"\\?\Volume{")).ok_or(e));
+            let resolved = guid_res.and_then(|guid| KernelCbtClient::resolve_nt_device_name(&guid));
             let nt_name = match resolved {
                 Ok(n) => n,
                 Err(e) => {
                     println!(
-                        "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} resolve-error: {e}",
-                        name, vol_display, "-", "error", "-", "-", "-", "-"
+                        "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} resolve-error: {}",
+                        name,
+                        vol_display,
+                        "-",
+                        "error",
+                        "-",
+                        "-",
+                        "-",
+                        "-",
+                        flatten_err(&e),
                     );
                     continue;
                 }
@@ -876,8 +892,16 @@ mod win_cli {
                 }
                 Err(e) => {
                     println!(
-                        "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} query-error: {e}",
-                        name, vol_display, nt_name, "error", "-", "-", "-", "-"
+                        "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} query-error: {}",
+                        name,
+                        vol_display,
+                        nt_name,
+                        "error",
+                        "-",
+                        "-",
+                        "-",
+                        "-",
+                        flatten_err(&e),
                     );
                 }
             }

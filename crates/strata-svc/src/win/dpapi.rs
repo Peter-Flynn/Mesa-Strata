@@ -24,6 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::core::w;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::config::{MAX_KEY_FILE_BYTES, read_bounded_key_file};
 use crate::win::{
     FILE_SHARE_ALL, LocalFreePtr, OwnedHandle, SecurityDescriptor, WellKnownSid, last_os_error, last_win32_error,
     to_wide_os, win32_io_error,
@@ -32,7 +33,6 @@ use crate::win::{
 const PROTECTED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const DPAPI_ENTROPY: &[u8; 21] = b"strata-ed25519-key-v1";
 const DPAPI_FLAGS: u32 = CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN;
-const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 
 struct DpapiBlob {
     ptr: *mut u8,
@@ -274,10 +274,6 @@ pub fn save_key_file(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {
 }
 
 pub fn load_key_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
-    let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if meta.len() == 0 || meta.len() > MAX_KEY_FILE_BYTES as u64 {
-        bail!("key file {} has unexpected size {} bytes", path.display(), meta.len());
-    }
-    let blob = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let blob = read_bounded_key_file(path, MAX_KEY_FILE_BYTES)?;
     unprotect_seed(&blob).with_context(|| format!("unprotecting {}", path.display()))
 }

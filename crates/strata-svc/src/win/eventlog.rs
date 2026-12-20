@@ -71,14 +71,7 @@ impl EventLogger {
         if self.handle.is_null() {
             return;
         }
-        let mut clean = msg.replace('\0', " ");
-        if clean.len() > MAX_EVENT_MSG_BYTES {
-            let mut cut = MAX_EVENT_MSG_BYTES;
-            while !clean.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            clean.truncate(cut);
-        }
+        let clean = strata_proto::local::sanitize_bounded(msg, MAX_EVENT_MSG_BYTES);
         let wide = to_wide(&clean);
         let strings: [PCWSTR; 1] = [wide.as_ptr()];
         // SAFETY: `self.handle` is a valid event source handle and `strings` holds one NUL-terminated UTF-16 string.

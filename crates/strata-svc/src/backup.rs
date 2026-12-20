@@ -25,8 +25,29 @@ use thiserror::Error;
 
 use crate::bitmap::BlockMask;
 use crate::exclusions::ExclusionSet;
-use crate::ipc::{BlockRestoreMode, WReq, WResp, recv_wresp, send_wreq};
+use crate::ipc::{BlockRestoreMode, WReq, WResp, recv_msg, send_msg};
 use crate::tracker::{ChangeMap, PersistedCbtState};
+
+pub trait ReadWrite: Read + Write {}
+impl<T: Read + Write + ?Sized> ReadWrite for T {}
+
+pub struct DynPipe<'a>(pub &'a mut dyn ReadWrite);
+
+impl Read for DynPipe<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for DynPipe<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
 
 const BUSY_SLEEP_SLICE: Duration = Duration::from_millis(100);
 
@@ -106,7 +127,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         compression: Compression,
         auth: &ClientAuth,
     ) -> anyhow::Result<Self> {
-        send_wreq(
+        send_msg(
             &mut ctl,
             &WReq::Init {
                 server: server.to_string(),
@@ -119,7 +140,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         let role = match Self::recv_from(&mut ctl)? {
             WResp::SignAuth { tls_ekm, nonce } => {
                 let (pubkey, sig) = auth.sign_challenge(&server_pubkey, &tls_ekm, &nonce);
-                send_wreq(&mut ctl, &WReq::AuthSignature { pubkey, sig })?;
+                send_msg(&mut ctl, &WReq::AuthSignature { pubkey, sig })?;
                 match Self::recv_from(&mut ctl)? {
                     WResp::AuthOk { role } => role,
                     WResp::Error { code, message } => bail!("auth failed ({code:?}): {message}"),
@@ -154,11 +175,11 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
     }
 
     fn recv_from(ctl: &mut C) -> anyhow::Result<WResp> {
-        recv_wresp(ctl)?.context("network child closed control pipe")
+        recv_msg(ctl)?.context("network child closed control pipe")
     }
 
     fn call(&mut self, req: &WReq) -> anyhow::Result<WResp> {
-        send_wreq(&mut self.ctl, req)?;
+        send_msg(&mut self.ctl, req)?;
         Self::recv_from(&mut self.ctl)
     }
 
@@ -168,9 +189,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         loop {
             match resp {
                 WResp::ListEnd => return Ok(out),
-                WResp::Source { name, kind, snapshots, newest } => {
-                    out.push(SourceSummary { name, kind, snapshots, newest });
-                }
+                WResp::Source(s) => out.push(s),
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to ListSources: {other:?}"),
             }
@@ -766,14 +785,17 @@ pub fn backup_volume_source(
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
 
     let server_pubkey = cfg.server_pubkey()?;
+    let auth = ClientAuth::Seed(seed.clone());
     backup_volume_source_with(cfg, source_name, tracker, cancel, |prepared| {
-        let mut child = crate::win::appcontainer::spawn_net_child()?.with_cancel(Arc::clone(cancel));
-        let auth = ClientAuth::Seed(seed.clone());
-        let (ctl, data) = child.pipes_mut();
-        let mut session =
-            NetSession::connect(ctl, data, &cfg.server, server_pubkey, &cfg.name, cfg.compression, &auth)?;
-        session.set_cancel(Arc::clone(cancel));
-        prepared.execute(&mut session, DEFAULT_CHECKPOINT_BYTES)
+        crate::win::appcontainer::with_net_session(
+            &cfg.server,
+            server_pubkey,
+            &cfg.name,
+            cfg.compression,
+            &auth,
+            Arc::clone(cancel),
+            |session| prepared.execute(session, DEFAULT_CHECKPOINT_BYTES),
+        )
     })
 }
 
@@ -889,7 +911,7 @@ mod tests {
     use crate::bitmap::BlockMask;
     use crate::daemon::MemoryPipeEnd;
     use crate::exclusions::ExclusionSet;
-    use crate::ipc::{HASH_CHUNK_MAX, WReq, WResp, recv_wreq, send_wresp};
+    use crate::ipc::{HASH_CHUNK_MAX, WReq, WResp, recv_msg, send_msg};
     use crate::restore::{FileRestoreTarget, run_block_restore};
     use crate::tracker::{ChangeMap, PersistedCbtState};
 
@@ -926,17 +948,17 @@ mod tests {
         for kind in [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted] {
             let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
             let child = std::thread::spawn(move || {
-                assert!(matches!(recv_wreq(&mut c_ctl).unwrap(), Some(WReq::Init { .. })));
-                send_wresp(&mut c_ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
-                assert!(matches!(recv_wreq(&mut c_ctl).unwrap(), Some(WReq::AuthSignature { .. })));
-                send_wresp(&mut c_ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
-                assert_eq!(recv_wreq(&mut c_ctl).unwrap(), Some(WReq::StartBlockWrite));
-                send_wresp(&mut c_ctl, &WResp::Ok).unwrap();
+                assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::Init { .. })));
+                send_msg(&mut c_ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
+                assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::AuthSignature { .. })));
+                send_msg(&mut c_ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
+                assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::StartBlockWrite));
+                send_msg(&mut c_ctl, &WResp::Ok).unwrap();
                 assert_eq!(
-                    recv_wreq(&mut c_ctl).unwrap(),
+                    recv_msg::<_, WReq>(&mut c_ctl).unwrap(),
                     Some(WReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 0 })
                 );
-                send_wresp(&mut c_ctl, &WResp::error(ErrorCode::Validation, "block 3 hash mismatch")).unwrap();
+                send_msg(&mut c_ctl, &WResp::error(ErrorCode::Validation, "block 3 hash mismatch")).unwrap();
             });
 
             let seed = Ed25519Seed::generate();
@@ -961,6 +983,89 @@ mod tests {
             drop(sess);
             child.join().unwrap();
         }
+    }
+
+    #[test]
+    fn net_child_count_zero_hash_range_probe_recovers_async_server_error() {
+        use std::net::TcpListener;
+        use strata_proto::crypto::{client_auth_message, random32};
+        use strata_proto::hs::server_handshake;
+        use strata_proto::msg::{Msg, PROTOCOL_VERSION};
+
+        let srv_seed = Ed25519Seed::generate();
+        let srv_pk = srv_seed.public_key();
+        let cli_seed = Ed25519Seed::generate();
+        let cli_pk = cli_seed.public_key();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let nonce = random32();
+            let sign_seed = srv_seed.clone();
+            let mut authed = server_handshake(
+                tcp,
+                srv_pk,
+                move |payload| Ok(sign_seed.sign(payload)),
+                || Ok(nonce),
+                move |_ver, _client, ekm, pk, sig| {
+                    let msg = client_auth_message(&srv_pk, &ekm, &nonce);
+                    assert_eq!(pk, cli_pk.0);
+                    cli_pk.verify(msg.as_slice(), &sig).unwrap();
+                    Ok(Ok((PROTOCOL_VERSION, Role::ReadWrite)))
+                },
+                Compression::Off,
+                1,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+            assert!(matches!(authed.session.reader.recv().unwrap(), Msg::BeginBackup { .. }));
+            authed
+                .session
+                .writer
+                .send_now(&Msg::Ready { server_gen: 0, head: None, in_progress: false, resume: None })
+                .unwrap();
+
+            assert!(matches!(authed.session.reader.recv().unwrap(), Msg::HashRange { count: 0, .. }));
+            authed
+                .session
+                .writer
+                .send_now(&Msg::Error { code: ErrorCode::Validation, message: "async server hash mismatch".into() })
+                .unwrap();
+            let _ = authed.session.close();
+        });
+
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (unused_data, mut c_data) = MemoryPipeEnd::pair(64 * 1024);
+        let net_child = std::thread::spawn(move || crate::net_child::run_net_child(&mut c_ctl, &mut c_data));
+
+        let mut sess = NetSession::connect(
+            p_ctl,
+            FailWritePipe(ErrorKind::BrokenPipe),
+            &addr,
+            srv_pk,
+            "win11",
+            Compression::Off,
+            &ClientAuth::Seed(cli_seed),
+        )
+        .unwrap();
+        let geom = BlockGeometry { size_bytes: 65_536, block_size: 65_536 };
+        assert_eq!(sess.begin_block_backup("data", geom, None).unwrap(), (0, None, false));
+        sess.start_block_write().unwrap();
+
+        let err = sess.write_extent(0, &[0xAB; 65_536], &[[0x11; 16]]).unwrap_err();
+        assert!(
+            matches!(&err, strata_blockio::Error::Transport(m) if m.contains("Validation") && m.contains("async server hash mismatch")),
+            "expected structured server error from count==0 probe, got {err:?}"
+        );
+
+        drop(sess);
+        drop(unused_data);
+        net_child.join().unwrap().unwrap();
+        server.join().unwrap();
     }
 
     struct CountingMaskedSource<'a> {
@@ -1014,13 +1119,13 @@ mod tests {
         let mut server_gen = 0u64;
         let mut head_snapshot: Option<String> = None;
 
-        while let Some(req) = recv_wreq(&mut ctl).unwrap() {
+        while let Some(req) = recv_msg::<_, WReq>(&mut ctl).unwrap() {
             match req {
                 WReq::Init { .. } => {
-                    send_wresp(&mut ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
+                    send_msg(&mut ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
                 }
                 WReq::AuthSignature { .. } => {
-                    send_wresp(&mut ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
+                    send_msg(&mut ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
                 }
                 WReq::BeginBlockBackup { geometry, .. } => {
                     let s = match store.take() {
@@ -1038,22 +1143,22 @@ mod tests {
                     store = Some(s);
                     let in_progress = force_in_progress.swap(false, Ordering::AcqRel);
                     let reported_head = force_head_override.lock().unwrap().take().or_else(|| head_snapshot.clone());
-                    send_wresp(&mut ctl, &WResp::BlockReady { server_gen, head_snapshot: reported_head, in_progress })
+                    send_msg(&mut ctl, &WResp::BlockReady { server_gen, head_snapshot: reported_head, in_progress })
                         .unwrap();
                 }
                 WReq::StartBlockWrite => {
-                    send_wresp(&mut ctl, &WResp::Ok).unwrap();
+                    send_msg(&mut ctl, &WResp::Ok).unwrap();
                 }
                 WReq::Abort => {
                     abort_count.fetch_add(1, Ordering::AcqRel);
-                    send_wresp(&mut ctl, &WResp::Ok).unwrap();
+                    send_msg(&mut ctl, &WResp::Ok).unwrap();
                 }
                 WReq::HashRange { level, start_index, count, .. } => {
                     let hashes = store.as_mut().unwrap().read_hash_range(level, start_index, count).unwrap();
                     for chunk in hashes.chunks(HASH_CHUNK_MAX) {
-                        send_wresp(&mut ctl, &WResp::HashChunk { hashes: chunk.to_vec() }).unwrap();
+                        send_msg(&mut ctl, &WResp::HashChunk { hashes: chunk.to_vec() }).unwrap();
                     }
-                    send_wresp(&mut ctl, &WResp::ListEnd).unwrap();
+                    send_msg(&mut ctl, &WResp::ListEnd).unwrap();
                 }
                 WReq::BlockCheckpoint { seq } => {
                     let s = store.as_mut().unwrap();
@@ -1069,7 +1174,7 @@ mod tests {
                             WriteOp::Finish => panic!("unexpected Finish before Checkpoint"),
                         }
                     }
-                    send_wresp(&mut ctl, &WResp::CheckpointAck { seq }).unwrap();
+                    send_msg(&mut ctl, &WResp::CheckpointAck { seq }).unwrap();
                 }
                 WReq::BlockCommit { generation, .. } => {
                     let s = store.as_mut().unwrap();
@@ -1087,13 +1192,13 @@ mod tests {
                     server_gen = generation;
                     let snap = format!("strata-test-g{generation}");
                     head_snapshot = Some(snap.clone());
-                    send_wresp(&mut ctl, &WResp::Committed { snapshot: snap }).unwrap();
+                    send_msg(&mut ctl, &WResp::Committed { snapshot: snap }).unwrap();
                 }
                 WReq::BeginBlockRestore { .. } => {
                     let s = store.as_mut().unwrap();
                     let size_bytes = s.logical_size();
                     let bs = s.block_size();
-                    send_wresp(&mut ctl, &WResp::BlockRestoreReady { size_bytes, block_size: bs }).unwrap();
+                    send_msg(&mut ctl, &WResp::BlockRestoreReady { size_bytes, block_size: bs }).unwrap();
                     let mut buf = Vec::new();
                     for b in 0..block_count(size_bytes, bs) {
                         let off = b * u64::from(bs);
@@ -1110,7 +1215,7 @@ mod tests {
                     }
                     ReadOp::Done.write_to(&mut data).unwrap();
                     data.flush().unwrap();
-                    send_wresp(&mut ctl, &WResp::Restored).unwrap();
+                    send_msg(&mut ctl, &WResp::Restored).unwrap();
                 }
                 other => panic!("unexpected WReq in test server: {other:?}"),
             }

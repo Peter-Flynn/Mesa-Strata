@@ -25,24 +25,19 @@ fn set_file_sparse(file: &File) -> io::Result<bool> {
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
-    use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 
-    let mut returned = 0u32;
-    // SAFETY: `file` is a valid synchronous writable handle; `FSCTL_SET_SPARSE` accepts null
-    // input/output buffers to enable the sparse attribute, and `returned` is a writable stack local.
-    let ok = unsafe {
-        DeviceIoControl(file.as_raw_handle(), FSCTL_SET_SPARSE, null(), 0, null_mut(), 0, &mut returned, null_mut())
-    };
-    if ok != 0 {
-        return Ok(true);
+    // SAFETY: `file` is a valid synchronous writable handle; `FSCTL_SET_SPARSE` accepts null buffers.
+    match unsafe {
+        crate::win::device_io_control_raw(file.as_raw_handle(), None, FSCTL_SET_SPARSE, null(), 0, null_mut(), 0)
+    } {
+        Ok(_) => Ok(true),
+        Err((err @ (ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER), _)) => {
+            log::debug!("FSCTL_SET_SPARSE unsupported on restore target (win32 error {err}); using dense zero writes");
+            Ok(false)
+        }
+        Err((err, _)) => Err(crate::win::win32_io_error(err)),
     }
-    let err = crate::win::last_win32_error();
-    if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER) {
-        log::debug!("FSCTL_SET_SPARSE unsupported on restore target (win32 error {err}); using dense zero writes");
-        return Ok(false);
-    }
-    Err(crate::win::win32_io_error(err))
 }
 
 #[cfg(windows)]
@@ -52,7 +47,6 @@ fn set_zero_data(file: &File, offset: u64, len: u64) -> io::Result<bool> {
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
-    use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
 
     let end =
@@ -62,29 +56,23 @@ fn set_zero_data(file: &File, offset: u64, len: u64) -> io::Result<bool> {
     let beyond_final_zero =
         i64::try_from(end).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zero_range end overflow"))?;
     let info = FILE_ZERO_DATA_INFORMATION { FileOffset: file_offset, BeyondFinalZero: beyond_final_zero };
-    let mut returned = 0u32;
-    // SAFETY: `file` is a valid synchronous writable handle, `info` is an initialized
-    // `FILE_ZERO_DATA_INFORMATION` passed read-only to `FSCTL_SET_ZERO_DATA`, and `returned` is writable.
-    let ok = unsafe {
-        DeviceIoControl(
+    // SAFETY: `file` is a valid synchronous writable handle and `info` is an initialized
+    // `FILE_ZERO_DATA_INFORMATION` passed read-only to `FSCTL_SET_ZERO_DATA`.
+    match unsafe {
+        crate::win::device_io_control_raw(
             file.as_raw_handle(),
+            None,
             FSCTL_SET_ZERO_DATA,
             (&raw const info).cast(),
             size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
             null_mut(),
             0,
-            &mut returned,
-            null_mut(),
         )
-    };
-    if ok != 0 {
-        return Ok(true);
+    } {
+        Ok(_) => Ok(true),
+        Err((ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER, _)) => Ok(false),
+        Err((err, _)) => Err(crate::win::win32_io_error(err)),
     }
-    let err = crate::win::last_win32_error();
-    if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER) {
-        return Ok(false);
-    }
-    Err(crate::win::win32_io_error(err))
 }
 
 pub struct FileRestoreTarget {
@@ -309,7 +297,7 @@ mod win_volume {
     use strata_blockio::hash::MAX_EXTENT_BYTES;
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
-        ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, ReadFile,
@@ -333,18 +321,18 @@ mod win_volume {
         strata_blockio::Error::Io(io::Error::other(format!("{e:#}")))
     }
 
-    fn seek_to(handle: HANDLE, offset: u64) -> anyhow::Result<()> {
+    fn seek_to(handle: &OwnedHandle, offset: u64) -> anyhow::Result<()> {
         let pos = i64::try_from(offset).context("volume seek offset overflows i64")?;
         let mut new_pos = 0i64;
         // SAFETY: `handle` is an open volume handle and `new_pos` is a writable stack local.
-        if unsafe { SetFilePointerEx(handle, pos, &mut new_pos, FILE_BEGIN) } == 0 {
+        if unsafe { SetFilePointerEx(handle.as_raw(), pos, &mut new_pos, FILE_BEGIN) } == 0 {
             return Err(last_os_error()).with_context(|| format!("SetFilePointerEx({offset})"));
         }
         Ok(())
     }
 
     fn write_aligned_slice(
-        handle: HANDLE,
+        handle: &OwnedHandle,
         device_path: &str,
         offset: u64,
         buf: &PageAlignedBuf,
@@ -359,7 +347,7 @@ mod win_volume {
         let mut written = 0u32;
         // SAFETY: `handle` is an open writable volume handle, `buf` is 64 KiB-aligned via
         // `VirtualAlloc`, `aligned_len <= buf.len()` was verified above, and `written` is writable.
-        if unsafe { WriteFile(handle, buf.as_ptr(), aligned_len as u32, &mut written, null_mut()) } == 0 {
+        if unsafe { WriteFile(handle.as_raw(), buf.as_ptr(), aligned_len as u32, &mut written, null_mut()) } == 0 {
             return Err(last_os_error())
                 .with_context(|| format!("WriteFile({device_path}, offset={offset}, len={aligned_len})"));
         }
@@ -436,7 +424,7 @@ mod win_volume {
                 self.io_buf.len(),
                 self.device_path
             );
-            seek_to(self.handle.as_raw(), offset)?;
+            seek_to(&self.handle, offset)?;
             let mut got = 0u32;
             // SAFETY: `self.handle` is open, `offset` and `aligned_len` are sector-aligned,
             // `self.io_buf` is 64 KiB-aligned, and `aligned_len <= self.io_buf.len()` was verified above.
@@ -578,7 +566,7 @@ mod win_volume {
                 if aligned_len > chunk_len {
                     io_slice[chunk_len..aligned_len].fill(0);
                 }
-                write_aligned_slice(self.handle.as_raw(), &self.device_path, offset, &self.io_buf, aligned_len)?;
+                write_aligned_slice(&self.handle, &self.device_path, offset, &self.io_buf, aligned_len)?;
                 offset += chunk_len as u64;
                 data = &data[chunk_len..];
             }
@@ -600,7 +588,7 @@ mod win_volume {
                     offset.saturating_add(aligned_len as u64),
                     self.volume_size
                 );
-                write_aligned_slice(self.handle.as_raw(), &self.device_path, offset, &self.zero_buf, aligned_len)?;
+                write_aligned_slice(&self.handle, &self.device_path, offset, &self.zero_buf, aligned_len)?;
                 offset += chunk_len as u64;
                 len -= chunk_len as u64;
             }

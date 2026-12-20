@@ -424,9 +424,59 @@ pub fn open_device(path: &str, access: u32, share_mode: u32, flags: u32) -> anyh
         .map_err(|err| anyhow::Error::new(win32_io_error(err)).context(format!("CreateFileW({path})")))
 }
 
-/// Issues `DeviceIoControl`, executing synchronously when `overlapped_event` is `None` or
-/// waiting on the manual-reset event when `handle` was opened with `FILE_FLAG_OVERLAPPED`.
-/// Overlapped calls must run before associating `handle` with an IOCP.
+/// Issues `DeviceIoControl` on a raw Win32 `HANDLE`, executing synchronously when
+/// `overlapped_event` is `None` or waiting on the manual-reset event when `handle` was opened
+/// with `FILE_FLAG_OVERLAPPED`. Overlapped calls must run before associating `handle` with an IOCP.
+///
+/// # Safety
+///
+/// `handle` must be a valid open Win32 kernel handle compatible with `ioctl` (and opened with
+/// `FILE_FLAG_OVERLAPPED` when `overlapped_event` is `Some`). `in_buf` must be null (when
+/// `in_len == 0`) or readable for `in_len` bytes, and `out_buf` must be null (when `out_len == 0`)
+/// or writable for `out_len` bytes, satisfying the layout and alignment expected by `ioctl`.
+pub unsafe fn device_io_control_raw(
+    handle: HANDLE,
+    overlapped_event: Option<&OwnedHandle>,
+    ioctl: u32,
+    in_buf: *const c_void,
+    in_len: u32,
+    out_buf: *mut c_void,
+    out_len: u32,
+) -> Result<u32, (u32, u32)> {
+    let mut returned = 0u32;
+    let Some(event) = overlapped_event else {
+        // SAFETY: Caller guarantees `handle` and `in_buf`/`out_buf` satisfy `ioctl` for `in_len`/`out_len`.
+        let ok = unsafe { DeviceIoControl(handle, ioctl, in_buf, in_len, out_buf, out_len, &mut returned, null_mut()) };
+        return if ok != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) };
+    };
+
+    // SAFETY: `event` is a valid manual-reset event handle.
+    unsafe {
+        ResetEvent(event.as_raw());
+    }
+    let ov = UnsafeCell::new(OVERLAPPED { hEvent: event.as_raw(), ..Default::default() });
+    let ov_ptr = ov.get();
+    // Win32 requires `lpBytesReturned = NULL` on overlapped `DeviceIoControl`; actual byte count is
+    // retrieved from `OVERLAPPED` via `GetOverlappedResult`.
+    // SAFETY: Caller guarantees `handle` and `in_buf`/`out_buf` satisfy `ioctl`; `ov` stays pinned
+    // behind `UnsafeCell` until `GetOverlappedResult` completes below.
+    let ok = unsafe { DeviceIoControl(handle, ioctl, in_buf, in_len, out_buf, out_len, null_mut(), ov_ptr) };
+    let err = if ok != 0 { 0 } else { last_win32_error() };
+    if ok != 0 || err == ERROR_IO_PENDING {
+        // SAFETY: `handle` and `ov_ptr` are valid; `bWait = 1` blocks until the kernel finishes touching `ov`/buffers.
+        let res = unsafe { GetOverlappedResult(handle, ov_ptr, &mut returned, 1) };
+        return if res != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) };
+    }
+    if err == ERROR_MORE_DATA {
+        // SAFETY: Synchronous `ERROR_MORE_DATA` populates `ov.InternalHigh`; `bWait = 0` reads it without blocking.
+        unsafe {
+            GetOverlappedResult(handle, ov_ptr, &mut returned, 0);
+        }
+    }
+    Err((err, returned))
+}
+
+/// Issues `DeviceIoControl` on an `OwnedHandle`.
 ///
 /// # Safety
 ///
@@ -442,39 +492,8 @@ pub unsafe fn device_io_control(
     out_buf: *mut c_void,
     out_len: u32,
 ) -> Result<u32, (u32, u32)> {
-    let mut returned = 0u32;
-    let Some(event) = overlapped_event else {
-        // SAFETY: Caller guarantees `in_buf`/`out_buf` satisfy `ioctl` for `in_len`/`out_len`.
-        let ok = unsafe {
-            DeviceIoControl(handle.as_raw(), ioctl, in_buf, in_len, out_buf, out_len, &mut returned, null_mut())
-        };
-        return if ok != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) };
-    };
-
-    // SAFETY: `event` is a valid manual-reset event handle.
-    unsafe {
-        ResetEvent(event.as_raw());
-    }
-    let ov = UnsafeCell::new(OVERLAPPED { hEvent: event.as_raw(), ..Default::default() });
-    let ov_ptr = ov.get();
-    // Win32 requires `lpBytesReturned = NULL` on overlapped `DeviceIoControl`; actual byte count is
-    // retrieved from `OVERLAPPED` via `GetOverlappedResult`.
-    // SAFETY: Caller guarantees `in_buf`/`out_buf` satisfy `ioctl`; `ov` stays pinned behind
-    // `UnsafeCell` until `GetOverlappedResult` completes below.
-    let ok = unsafe { DeviceIoControl(handle.as_raw(), ioctl, in_buf, in_len, out_buf, out_len, null_mut(), ov_ptr) };
-    let err = if ok != 0 { 0 } else { last_win32_error() };
-    if ok != 0 || err == ERROR_IO_PENDING {
-        // SAFETY: `handle` and `ov_ptr` are valid; `bWait = 1` blocks until the kernel finishes touching `ov`/buffers.
-        let res = unsafe { GetOverlappedResult(handle.as_raw(), ov_ptr, &mut returned, 1) };
-        return if res != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) };
-    }
-    if err == ERROR_MORE_DATA {
-        // SAFETY: Synchronous `ERROR_MORE_DATA` populates `ov.InternalHigh`; `bWait = 0` reads it without blocking.
-        unsafe {
-            GetOverlappedResult(handle.as_raw(), ov_ptr, &mut returned, 0);
-        }
-    }
-    Err((err, returned))
+    // SAFETY: `handle` is an open `OwnedHandle` and caller guarantees buffer/ioctl invariants.
+    unsafe { device_io_control_raw(handle.as_raw(), overlapped_event, ioctl, in_buf, in_len, out_buf, out_len) }
 }
 
 pub fn ioctl_no_data(handle: &OwnedHandle, code: u32, overlapped_event: Option<&OwnedHandle>) -> Result<(), u32> {
@@ -582,7 +601,31 @@ pub fn format_hresult(hr: HRESULT) -> String {
     format!("0x{:08X}", hr as u32)
 }
 
-fn enable_single_privilege(token: HANDLE, name: PCWSTR, label: &str) -> anyhow::Result<()> {
+pub fn resolve_svc_exe_path() -> anyhow::Result<std::path::PathBuf> {
+    let cur_exe = std::env::current_exe().context("resolving current executable path")?;
+    if cur_exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("strata-svc.exe")) {
+        return Ok(cur_exe);
+    }
+    let sibling = cur_exe.with_file_name("strata-svc.exe");
+    if !sibling.is_file() {
+        bail!("strata-svc.exe not found adjacent to {} (expected {})", cur_exe.display(), sibling.display());
+    }
+    Ok(sibling)
+}
+
+pub fn open_process_token(process: Option<&OwnedHandle>, access: u32) -> anyhow::Result<OwnedHandle> {
+    // SAFETY: `process` is a valid owned process handle or `GetCurrentProcess()` pseudo-handle.
+    let proc_h = process.map_or_else(|| unsafe { GetCurrentProcess() }, OwnedHandle::as_raw);
+    let mut raw_token: HANDLE = null_mut();
+    // SAFETY: `proc_h` is a valid process handle and `raw_token` is a writable out-pointer.
+    if unsafe { OpenProcessToken(proc_h, access, &mut raw_token) } == 0 {
+        return Err(last_os_error()).context("OpenProcessToken");
+    }
+    // SAFETY: `OpenProcessToken` succeeded and returned a newly owned token handle.
+    unsafe { OwnedHandle::from_raw(raw_token) }.context("OpenProcessToken returned null handle")
+}
+
+fn enable_single_privilege(token: &OwnedHandle, name: PCWSTR, label: &str) -> anyhow::Result<()> {
     let mut luid = LUID { LowPart: 0, HighPart: 0 };
     // SAFETY: `name` is a static NUL-terminated privilege name and `luid` is a valid out-pointer.
     let ok = unsafe { LookupPrivilegeValueW(null(), name, &mut luid) };
@@ -595,7 +638,7 @@ fn enable_single_privilege(token: HANDLE, name: PCWSTR, label: &str) -> anyhow::
         Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
     };
     // SAFETY: `token` is a valid token handle opened with `TOKEN_ADJUST_PRIVILEGES` and `tp` is initialized.
-    let ok = unsafe { AdjustTokenPrivileges(token, 0, &tp, 0, null_mut(), null_mut()) };
+    let ok = unsafe { AdjustTokenPrivileges(token.as_raw(), 0, &tp, 0, null_mut(), null_mut()) };
     if ok == 0 {
         return Err(last_os_error()).with_context(|| format!("AdjustTokenPrivileges({label})"));
     }
@@ -606,17 +649,9 @@ fn enable_single_privilege(token: HANDLE, name: PCWSTR, label: &str) -> anyhow::
 }
 
 pub fn enable_privileges() -> anyhow::Result<()> {
-    let mut raw_token: HANDLE = null_mut();
-    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `raw_token` is a valid out-pointer.
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut raw_token) };
-    if ok == 0 {
-        return Err(last_os_error()).context("OpenProcessToken");
-    }
-    // SAFETY: `OpenProcessToken` succeeded and returned an owned token handle.
-    let token = unsafe { OwnedHandle::from_raw(raw_token) }.context("OpenProcessToken returned invalid handle")?;
-
-    enable_single_privilege(token.as_raw(), SE_BACKUP_NAME, "SeBackupPrivilege")?;
-    enable_single_privilege(token.as_raw(), SE_MANAGE_VOLUME_NAME, "SeManageVolumePrivilege")?;
+    let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
+    enable_single_privilege(&token, SE_BACKUP_NAME, "SeBackupPrivilege")?;
+    enable_single_privilege(&token, SE_MANAGE_VOLUME_NAME, "SeManageVolumePrivilege")?;
     Ok(())
 }
 
@@ -722,13 +757,7 @@ pub fn set_low_io_priority() {
 }
 
 pub fn is_local_system() -> bool {
-    let mut raw_token: HANDLE = null_mut();
-    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `raw_token` is writable.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
-        return false;
-    }
-    // SAFETY: `OpenProcessToken` succeeded and returned a newly owned token handle.
-    let Some(token) = (unsafe { OwnedHandle::from_raw(raw_token) }) else {
+    let Ok(token) = open_process_token(None, TOKEN_QUERY) else {
         return false;
     };
 
