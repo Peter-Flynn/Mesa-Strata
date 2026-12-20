@@ -146,6 +146,11 @@ enum Cmd {
         #[command(subcommand)]
         action: ServiceCmd,
     },
+    /// Inspects the strata-drv kernel CBT driver and tracked volume states.
+    Driver {
+        #[command(subcommand)]
+        action: DriverCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -153,6 +158,12 @@ enum ServiceCmd {
     Install,
     Uninstall,
     Run,
+}
+
+#[derive(Subcommand)]
+enum DriverCmd {
+    /// Displays strata-drv driver status and per-volume CBT tracking state.
+    Status,
 }
 
 fn load_seed_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
@@ -181,8 +192,8 @@ fn format_status_table(rows: &[SourceStatus]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<16} {:<10} {:<8} {:<20} {:<20} {:<30} ERROR",
-        "SOURCE", "VOLUME", "STATE", "LAST RUN", "NEXT RUN", "LAST SNAPSHOT"
+        "{:<16} {:<10} {:<8} {:<7} {:<20} {:<20} {:<30} ERROR",
+        "SOURCE", "VOLUME", "STATE", "MODE", "LAST RUN", "NEXT RUN", "LAST SNAPSHOT"
     );
     for st in rows {
         let state = match st.state {
@@ -190,14 +201,15 @@ fn format_status_table(rows: &[SourceStatus]) -> String {
             SourceRunState::Running => "running",
             SourceRunState::Error => "error",
         };
+        let mode = st.mode.as_deref().unwrap_or("-");
         let last_run = st.last_run_unix.map(utc_readable).unwrap_or_else(|| "-".into());
         let next_run = st.next_run_unix.map(utc_readable).unwrap_or_else(|| "-".into());
         let snap = st.last_snapshot.as_deref().unwrap_or("-");
         let err = st.last_error.as_deref().unwrap_or("");
         let _ = writeln!(
             out,
-            "{:<16} {:<10} {:<8} {:<20} {:<20} {:<30} {err}",
-            st.name, st.volume, state, last_run, next_run, snap
+            "{:<16} {:<10} {:<8} {:<7} {:<20} {:<20} {:<30} {err}",
+            st.name, st.volume, state, mode, last_run, next_run, snap
         );
     }
     out
@@ -215,24 +227,25 @@ mod win_cli {
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
     use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role};
     use strata_proto::msg::{SnapshotInfo, format_snapshots_table, format_sources_table};
-    use strata_proto::names::check_name;
+    use strata_proto::names::{check_name, unix_now};
     use strata_proto::session::Compression;
-    use strata_svc::backup::{
-        ClientAuth, NetSession, SourceSummary, backup_volume_source, backup_volume_source_with, run_block_backup,
+    use strata_svc::backup::{ClientAuth, NetSession, SourceSummary, backup_volume_source, backup_volume_source_with};
+    use strata_svc::cbt_ioctl::{
+        STRATA_DRV_FLAG_PASSTHROUGH, STRATA_VOL_FLAG_TRACKING, format_boot_id, format_driver_flags, format_volume_flags,
     };
     use strata_svc::config::{RestoreTargetSpec, SvcConfig, VolumeSource, normalize_volume, parse_restore_target};
-    use strata_svc::daemon::MemoryPipeEnd;
+    use strata_svc::daemon::{MemoryPipeEnd, PersistedScheduleState, PersistedSourceState};
     use strata_svc::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_cli_resp, send_cli_req};
     use strata_svc::net_child::run_net_child;
     use strata_svc::restore::{FileRestoreTarget, VolumeRestoreTarget, run_block_restore};
-    use strata_svc::tracker::FullAllocatedTracker;
+    use strata_svc::win::cbt::{KernelCbtClient, KernelCbtTracker};
     use strata_svc::win::{
         ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, pipe, refusals, scm,
     };
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use zeroize::Zeroizing;
 
-    use super::{CompressionArg, ConnectArgs, ServiceCmd, format_status_table, load_seed_file};
+    use super::{CompressionArg, ConnectArgs, DriverCmd, ServiceCmd, format_status_table, load_seed_file};
 
     const CTL_MEM_CAP: usize = 64 * 1024;
     const DATA_MEM_CAP: usize = 1024 * 1024;
@@ -547,9 +560,9 @@ mod win_cli {
         check_name("source", &source).map_err(anyhow::Error::msg)?;
         if !standalone {
             match admin_call_one(&CliReq::RunBackup { source: source.clone() })? {
-                CliResp::BackupDone { source, snapshot, blocks_sent, blocks_discarded, bytes_sent } => {
+                CliResp::BackupDone { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent } => {
                     println!(
-                        "{source}: committed {snapshot} (blocks_sent={blocks_sent}, blocks_discarded={blocks_discarded}, bytes_sent={bytes_sent})"
+                        "{source}: committed {snapshot} (mode={mode}, blocks_sent={blocks_sent}, blocks_discarded={blocks_discarded}, bytes_sent={bytes_sent})"
                     );
                     return Ok(());
                 }
@@ -562,7 +575,10 @@ mod win_cli {
         let cancel = Arc::new(AtomicBool::new(false));
         let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
         let _com = ComGuard::init()?;
-        let mut tracker = FullAllocatedTracker;
+
+        let mut persisted = PersistedScheduleState::load(&cfg.state_dir).unwrap_or_default();
+        let prev_cbt = persisted.sources.get(&source).and_then(|s| s.cbt.clone());
+        let mut tracker = KernelCbtTracker::open(prev_cbt);
 
         let out = if strata_svc::win::is_local_system() {
             backup_volume_source(&cfg, &source, &mut tracker, &seed, &cancel)?
@@ -577,15 +593,40 @@ mod win_cli {
                 compression: cfg.compression,
                 auth: ClientAuth::Seed(seed),
             };
-            backup_volume_source_with(&cfg, &source, &mut tracker, &cancel, |geom, interval_secs, src| {
+            backup_volume_source_with(&cfg, &source, &mut tracker, &cancel, |prepared| {
                 with_direct_session(&conn, Arc::clone(&cancel), |session| {
-                    run_block_backup(session, &source, geom, interval_secs, src, DEFAULT_CHECKPOINT_BYTES)
+                    prepared.execute(session, DEFAULT_CHECKPOINT_BYTES)
                 })
             })?
         };
 
+        let mode = out.mode_str();
+        // Persist updated CBT state only when strata-svc is stopped so standalone runs do not
+        // clobber live in-memory daemon state.
+        let svc_stopped = matches!(
+            pipe::connect_admin_pipe(ADMIN_PIPE_NAME),
+            Err(e) if e
+                .chain()
+                .find_map(|c| c.downcast_ref::<io::Error>())
+                .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))
+        );
+        if svc_stopped {
+            persisted.sources.insert(
+                source.clone(),
+                PersistedSourceState {
+                    last_run_unix: Some(unix_now()),
+                    last_snapshot: Some(out.snapshot.clone()),
+                    last_mode: Some(mode.to_string()),
+                    cbt: out.cbt_state.clone(),
+                },
+            );
+            if let Err(e) = persisted.save_atomic(&cfg.state_dir) {
+                log::warn!("failed to persist standalone schedule state: {e:#}");
+            }
+        }
+
         println!(
-            "{source}: committed {} (blocks_sent={}, blocks_discarded={}, bytes_sent={})",
+            "{source}: committed {} (mode={mode}, blocks_sent={}, blocks_discarded={}, bytes_sent={})",
             out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded, out.stats.bytes_sent
         );
         Ok(())
@@ -731,6 +772,93 @@ mod win_cli {
             }
         }
     }
+
+    pub fn cmd_driver(config_path: &Path, action: DriverCmd) -> anyhow::Result<()> {
+        match action {
+            DriverCmd::Status => cmd_driver_status(config_path),
+        }
+    }
+
+    fn cmd_driver_status(config_path: &Path) -> anyhow::Result<()> {
+        let Some(client) = KernelCbtClient::open_optional(true)
+            .context("opening strata-drv control device (requires Administrator privileges)")?
+        else {
+            println!("driver:           not installed (\\\\.\\MesaStrataCbt unavailable)");
+            return Ok(());
+        };
+
+        let info = client.driver_info()?;
+        let state = if (info.driver_flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 { "passthrough" } else { "tracking" };
+        println!("driver:           strata_drv (ABI v{})", info.abi_version);
+        println!("state:            {state}");
+        println!("flags:            {}", format_driver_flags(info.driver_flags));
+        println!("BootId:           {}", format_boot_id(&info.boot_id));
+        println!("BootStrikeCount:  {}", info.boot_strike_count);
+        println!("attached_volumes: {}", info.attached_volume_count);
+
+        let cfg = match SvcConfig::load(config_path) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("sources:          unavailable ({e:#})");
+                return Ok(());
+            }
+        };
+        if cfg.sources.is_empty() {
+            println!("sources:          none configured");
+            return Ok(());
+        }
+
+        println!();
+        println!(
+            "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} FLAGS",
+            "SOURCE", "VOLUME", "NT DEVICE", "STATE", "INSTANCE", "EPOCH", "SIZE", "FLUSHES"
+        );
+        for (name, src) in &cfg.sources {
+            let vol_display = src.normalized_volume().unwrap_or_else(|_| src.volume.clone());
+            let resolved = refusals::resolve_volume_guid(&src.volume)
+                .and_then(|guid| KernelCbtClient::resolve_nt_device_name(&guid));
+            let nt_name = match resolved {
+                Ok(n) => n,
+                Err(e) => {
+                    println!(
+                        "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} resolve-error: {e}",
+                        name, vol_display, "-", "error", "-", "-", "-", "-"
+                    );
+                    continue;
+                }
+            };
+            match client.query_volume_optional(&nt_name) {
+                Ok(Some(v)) => {
+                    let vstate = if (v.volume_flags & STRATA_VOL_FLAG_TRACKING) != 0 { "tracking" } else { "idle" };
+                    println!(
+                        "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} {}",
+                        name,
+                        vol_display,
+                        nt_name,
+                        vstate,
+                        v.instance_id,
+                        v.current_epoch_id,
+                        v.volume_size_bytes,
+                        v.volsnap_flush_seq,
+                        format_volume_flags(v.volume_flags),
+                    );
+                }
+                Ok(None) => {
+                    println!(
+                        "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} -",
+                        name, vol_display, nt_name, "not-tracked", "-", "-", "-", "-"
+                    );
+                }
+                Err(e) => {
+                    println!(
+                        "{:<16} {:<10} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} query-error: {e}",
+                        name, vol_display, nt_name, "error", "-", "-", "-", "-"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -782,6 +910,13 @@ fn main() -> anyhow::Result<()> {
         Cmd::Reload => win_cli::cmd_reload(),
         #[cfg(windows)]
         Cmd::Service { action } => win_cli::cmd_service(&cli.config, action),
+        #[cfg(windows)]
+        Cmd::Driver { action } => win_cli::cmd_driver(&cli.config, action),
+        #[cfg(not(windows))]
+        Cmd::Driver { action: DriverCmd::Status } => {
+            println!("strata-drv is Windows-only (kernel CBT driver is not available on this platform).");
+            Ok(())
+        }
         #[cfg(not(windows))]
         other => {
             let _ = (&cli.config, other);

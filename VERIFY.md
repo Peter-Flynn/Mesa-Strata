@@ -8,8 +8,8 @@ Quick full NixOS KVM suite:
 nix build -L .#checks.x86_64-linux.{fmt,clippy,package,vm-backup-restore,vm-crash-resume}
 ```
 
-Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + Windows cross-check):
-`cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo clippy -p strata-proto -p strata-blockio -p strata-svc --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/strata-svc.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `cargo check --manifest-path fuzz/Cargo.toml`.
+Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + C11 CBT driver core + Windows cross-check):
+`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo clippy -p strata-proto -p strata-blockio -p strata-svc --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 
@@ -155,4 +155,193 @@ Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
 Expected: zero `user32`/`gdi32`/`shell32` imports; `C:\ProgramData\Strata` non-reparse directory owned by `SYSTEM`/`BUILTIN\Administrators` with protected ACL restricted to `SYSTEM` + `BUILTIN\Administrators`; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS fallback (zero LCN exclusion corruption, `FSCTL_ALLOW_EXTENDED_DASD_IO` tolerated) succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, `\\.\PhysicalDrive0`, and `Role::RestoreOnly --replace`; full and `--delta` restores pass `chkdsk E: /scan` and match file SHA-256 + backup boot sector bytes.
 
 Latest result: not run yet.
+
+## Milestone 4 — `strata-drv` WDK Build, Static Analysis & Hyper-V Gen 2 Kernel Verification
+
+Verifies the hardened C KMDF 1.33+ Volume `UpperFilter` (`drivers/strata-drv`, `strata_drv.sys`) and its end-to-end integration with `strata-svc` (`KernelCbtTracker`, sparse incremental CBT upload, restore suppression/baseline reset, `strata.exe driver status`) on Windows 11 Enterprise x64 with WDK `10.0.26100+` and a checkpointed Hyper-V Gen 2 VM:
+
+1. **WDK build & static analysis gates:** Release|x64 build with `/W4 /WX /KERNEL /guard:cf /Qspectre /CETCOMPAT /INTEGRITYCHECK`, MSVC `/analyze` (PREfast, 0 warnings), Static Driver Verifier (`msbuild /t:sdv /p:Inputs="/check:*"`), CodeQL Windows Driver recommended query suite (`windows_driver_recommended.qls`), and DCH/DIRID 13 INF validation (`infverif /v strata_drv.inf`).
+2. **External signing (owner-managed):** `strata_drv.vcxproj` leaves `<SignMode>Off</SignMode>`. Before installing in a test-signing Hyper-V Gen 2 VM (Secure Boot off, `bcdedit /set testsigning on`) or production WHQL/Attestation deployment, sign `strata_drv.sys` and `strata_drv.cat` externally with an owner-managed certificate (`signtool sign /fd sha256 ...`).
+3. **Checkpoint, `kdnet` WinDbg, Driver Verifier & safe install order:** Snapshot the VM (`Checkpoint-VM`) before loading the boot-start storage filter, attach `kdnet` WinDbg, enable Driver Verifier Code Integrity (`verifier /flags 0x02000000 /driver strata_drv.sys`) + WDF Verifier, install via `pnputil /add-driver ... /install`, verify `Volume\UpperFilters` lists `volsnap` strictly **before** `strata_drv` before rebooting, reboot, and confirm `strata.exe driver status` reports `state: tracking`, `BootStrikeCount: 0` (after `MesaStrata` check-in), and `fsutil bypassio state C:` shows read BypassIO remains enabled.
+4. **Functional E2E kernel CBT tests (Hyper-V Gen 2):**
+   - **Baseline + incremental CBT + restore:** First `strata.exe backup data` runs `mode=resync` and establishes the CBT epoch baseline; writing 10 MiB across 2 files followed by a second `strata.exe backup data` runs `mode=cbt` with `blocks_sent` reflecting only dirty blocks (~160–200 blocks), restores cleanly to target VHDX `E:\` (exercising `STRATA_ACK_SUPPRESS_START` -> `STRATA_ACK_RESET_BASELINE` before unlock), passes `chkdsk E: /scan`, and matches file SHA-256 hashes byte-for-byte.
+   - **Concurrent heavy write stress:** Parallel writes (`diskspd` or multi-job PowerShell writers) across `D:\` during VSS `DoSnapshotSet` + incremental CBT backup produce a clean restore with zero missed writes across the `IOCTL_VOLSNAP_FLUSH_AND_HOLD_WRITES` dual-mark barrier.
+   - **TRIM / `Discard` propagation:** Deleting a multi-MiB file and running `Optimize-Volume -DriveLetter D -ReTrim` followed by `strata.exe backup data` runs `mode=cbt` with `blocks_discarded > 0` and zero shadow reads for unallocated clusters.
+   - **Live volume extend:** Extending `D:\` online (`Resize-Partition`) reallocates the `NonPagedNx` bitmap via `StrataResizeWorkItem` with zero BSOD/Verifier hits and triggers an automatic self-healing `mode=resync` capturing the grown region; the next backup returns to `mode=cbt`.
+   - **Cold reboot (Model 1A):** `Restart-Computer` rotates `BootId` and sets `RESYNC_REQUIRED`; the first post-boot backup runs `mode=resync`, and the second post-boot backup runs `mode=cbt`.
+   - **3-strike fail-open boot guard & `DisableTracking` kill switch:** Stopping `MesaStrata` (`Set-Service MesaStrata -StartupType Disabled`) and rebooting 3 times without `IOCTL_STRATA_CHECKIN` trips `STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED` cleanly on the 4th boot without stalling boot; re-enabling and starting `MesaStrata` resets `BootStrikeCount` to `0` so the following reboot resumes `tracking`. Setting `Parameters\DisableTracking = 1` (`REG_DWORD`) forces passthrough on next boot (`DISABLED_REG`), and clearing it restores tracking.
+5. **Safe uninstall order:** Remove `strata_drv` from `Volume\UpperFilters` **first** (leaving `volsnap` intact), verify removal, then uninstall the driver package (`pnputil /delete-driver <oemXX.inf> /uninstall`) and reboot.
+
+The Linux dev sandbox has no Windows WDK/MSVC toolchain, SDV/CodeQL driver rules, Windows kernel, Driver Verifier, or Hyper-V Gen 2 VM.
+
+```powershell
+# Part A — On Windows 11 x64 build host (x64 Native Tools Command Prompt in drivers\strata-drv):
+msbuild strata_drv.vcxproj /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=true
+infverif /v strata_drv.inf
+msbuild strata_drv.vcxproj /t:sdv /p:Inputs="/check:*" /p:Configuration=Release /p:Platform=x64
+codeql database create strata_drv_db --language=cpp --command="msbuild strata_drv.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=false"
+codeql database analyze strata_drv_db windows_driver_recommended.qls --format=sarif-latest --output=strata_drv.sarif
+# External signing (owner-managed test/WHQL cert):
+# signtool sign /fd sha256 /f <cert.pfx> /p <password> x64\Release\strata_drv\strata_drv.sys
+# signtool sign /fd sha256 /f <cert.pfx> /p <password> x64\Release\strata_drv\strata_drv.cat
+
+# Part B — On Hyper-V host (assumes pre-configured M3 VM $VM with $Cred, D:\ NTFS source 'data', E:\ target):
+Checkpoint-VM -Name $VM -SnapshotName "pre-strata-m4"
+
+# B1. Enable kdnet (configure host IP/port/key), Driver Verifier + WDF Verifier, stage & install driver:
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+    # bcdedit /debug on; bcdedit /dbgsettings net hostip:<HOST_IP> port:50000 key:<KEY>
+    verifier /flags 0x02000000 /driver strata_drv.sys
+    New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters\Wdf' -Force | Out-Null
+    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters\Wdf' -Name VerifierOn -Type DWord -Value 1
+
+    pnputil /add-driver 'C:\StrataDrv\strata_drv.inf' /install
+    if ($LASTEXITCODE -ne 0) { throw "pnputil install failed ($LASTEXITCODE)" }
+    $filters = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}').UpperFilters
+    Write-Host "UpperFilters: $($filters -join ', ')"
+    $vIdx = [Array]::IndexOf($filters, 'volsnap')
+    $sIdx = [Array]::IndexOf($filters, 'strata_drv')
+    if ($vIdx -lt 0 -or $sIdx -le $vIdx) { throw "Invalid UpperFilters ordering: $($filters -join ', ')" }
+}
+Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
+
+# B2. Verify tracking, BootStrikeCount == 0, read BypassIO, baseline + incremental CBT + concurrent stress + TRIM + resize:
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+    $bin = "C:\Program Files\Strata"
+    function Run-Strata([string[]]$Args) {
+        $out = & "$bin\strata.exe" @Args 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "strata $($Args -join ' ') failed ($LASTEXITCODE): $out" }
+        ($out | Out-String)
+    }
+
+    $drv = Run-Strata @("driver", "status")
+    Write-Host $drv
+    if ($drv -notmatch 'state:\s+tracking' -or $drv -notmatch 'BootStrikeCount:\s+0') {
+        throw "Unexpected driver status after check-in: $drv"
+    }
+    fsutil bypassio state C: | Out-Host
+
+    # 1. Baseline (resync) -> write 10 MiB to 2 files -> incremental (cbt) -> restore & verify:
+    $b1 = Run-Strata @("backup", "data"); Write-Host $b1
+    if ($b1 -notmatch 'mode=resync') { throw "Expected baseline resync: $b1" }
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $buf = New-Object byte[] (5MB)
+    $rng.GetBytes($buf); [IO.File]::WriteAllBytes("D:\cbt_a.bin", $buf)
+    $rng.GetBytes($buf); [IO.File]::WriteAllBytes("D:\cbt_b.bin", $buf)
+    $hA = (Get-FileHash D:\cbt_a.bin -Algorithm SHA256).Hash
+    $hB = (Get-FileHash D:\cbt_b.bin -Algorithm SHA256).Hash
+
+    $b2 = Run-Strata @("backup", "data"); Write-Host $b2
+    if ($b2 -notmatch 'mode=cbt' -or $b2 -notmatch 'blocks_sent=(\d+)' -or [int]$Matches[1] -gt 512) {
+        throw "Expected sparse incremental CBT backup: $b2"
+    }
+    Run-Strata @("restore", "data", "latest", "--to", "E:\", "--yes") | Out-Host
+    chkdsk E: /scan | Out-Host
+    if ((Get-FileHash E:\cbt_a.bin -Algorithm SHA256).Hash -ne $hA -or
+        (Get-FileHash E:\cbt_b.bin -Algorithm SHA256).Hash -ne $hB) {
+        throw "Restored CBT file hash mismatch"
+    }
+
+    # 2. Concurrent heavy write stress during VSS + incremental CBT backup:
+    $writer = Start-Job -ScriptBlock {
+        $data = New-Object byte[] (256KB)
+        for ($i = 0; $i -lt 400; $i++) {
+            $data[0] = [byte]($i % 251)
+            [IO.File]::WriteAllBytes("D:\stress_$($i % 8).bin", $data)
+        }
+    }
+    $b3 = Run-Strata @("backup", "data"); Write-Host $b3
+    Wait-Job $writer | Receive-Job | Out-Null; Remove-Job $writer
+    if ($b3 -notmatch 'mode=cbt') { throw "Expected CBT during concurrent stress: $b3" }
+    # Follow-up quiet CBT backup captures all remaining post-snapshot stress writes cleanly:
+    $b4 = Run-Strata @("backup", "data"); Write-Host $b4
+    if ($b4 -notmatch 'mode=cbt') { throw "Expected CBT after stress: $b4" }
+    Run-Strata @("restore", "data", "latest", "--to", "E:\", "--yes") | Out-Host
+    chkdsk E: /scan | Out-Host
+    0..7 | ForEach-Object {
+        if ((Get-FileHash "E:\stress_$_.bin" -Algorithm SHA256).Hash -ne (Get-FileHash "D:\stress_$_.bin" -Algorithm SHA256).Hash) {
+            throw "Stress file $_ mismatch after restore"
+        }
+    }
+
+    # 3. Delete + TRIM -> incremental CBT Discard propagation:
+    Remove-Item D:\cbt_a.bin, D:\cbt_b.bin -Force
+    Optimize-Volume -DriveLetter D -ReTrim -Verbose
+    $b5 = Run-Strata @("backup", "data"); Write-Host $b5
+    if ($b5 -notmatch 'mode=cbt' -or $b5 -notmatch 'blocks_discarded=(\d+)' -or [int]$Matches[1] -le 0) {
+        throw "Expected CBT Discard propagation after TRIM: $b5"
+    }
+
+    # 4. Live volume extend -> bitmap realloc + self-healing resync -> return to CBT:
+    $part = Get-Partition -DriveLetter D
+    Resize-Partition -DriveLetter D -Size ($part.Size + 256MB)
+    $b6 = Run-Strata @("backup", "data"); Write-Host $b6
+    if ($b6 -notmatch 'mode=resync') { throw "Expected self-healing resync after live extend: $b6" }
+    $b7 = Run-Strata @("backup", "data"); Write-Host $b7
+    if ($b7 -notmatch 'mode=cbt') { throw "Expected return to CBT after resize resync: $b7" }
+}
+
+# B3. Cold reboot (Model 1A) -> BootId rotation forces resync, next backup returns to CBT:
+Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+    $bin = "C:\Program Files\Strata"
+    $b8 = (& "$bin\strata.exe" backup data | Out-String); Write-Host $b8
+    if ($LASTEXITCODE -ne 0 -or $b8 -notmatch 'mode=resync') { throw "Expected post-reboot Model 1A resync: $b8" }
+    $b9 = (& "$bin\strata.exe" backup data | Out-String); Write-Host $b9
+    if ($LASTEXITCODE -ne 0 -or $b9 -notmatch 'mode=cbt') { throw "Expected CBT on 2nd post-reboot backup: $b9" }
+}
+
+# B4. 3-strike fail-open guard + DisableTracking kill switch:
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    Stop-Service MesaStrata; Set-Service MesaStrata -StartupType Disabled
+}
+1..4 | ForEach-Object { Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25 }
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+    $bin = "C:\Program Files\Strata"
+    $drv = (& "$bin\strata.exe" driver status | Out-String); Write-Host $drv
+    if ($drv -notmatch 'state:\s+passthrough' -or $drv -notmatch 'STRIKE_TRIPPED') {
+        throw "Expected 3-strike passthrough mode: $drv"
+    }
+    Set-Service MesaStrata -StartupType Automatic; Start-Service MesaStrata
+    # Also test DisableTracking = 1 kill switch on next boot:
+    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters' -Name DisableTracking -Type DWord -Value 1
+}
+Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+    $bin = "C:\Program Files\Strata"
+    $drv = (& "$bin\strata.exe" driver status | Out-String); Write-Host $drv
+    if ($drv -notmatch 'state:\s+passthrough' -or $drv -notmatch 'DISABLED_REG') {
+        throw "Expected DisableTracking passthrough: $drv"
+    }
+    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters' -Name DisableTracking -Type DWord -Value 0
+}
+Restart-VM -Name $VM -Force; Start-Sleep -Seconds 25
+
+# B5. Safe uninstall (strict order: remove from UpperFilters FIRST, verify, then delete driver package):
+Invoke-Command -VMName $VM -Credential $Cred -ScriptBlock {
+    $ErrorActionPreference = "Stop"
+    $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}'
+    $filters = (Get-ItemProperty $path).UpperFilters | Where-Object { $_ -ne 'strata_drv' }
+    Set-ItemProperty $path -Name UpperFilters -Value ([string[]]$filters)
+    $after = (Get-ItemProperty $path).UpperFilters
+    if (($after -contains 'strata_drv') -or -not ($after -contains 'volsnap')) {
+        throw "Unsafe UpperFilters state before uninstall: $($after -join ', ')"
+    }
+    $oem = (pnputil /enum-drivers | Select-String -Context 0,3 'strata_drv\.inf' | Select-String 'oem\d+\.inf' | ForEach-Object { $_.Matches.Value } | Select-Object -First 1)
+    if ($oem) { pnputil /delete-driver $oem /uninstall }
+    verifier /reset
+}
+Restart-VM -Name $VM -Force
+# Restore-VMSnapshot -VMName $VM -Name "pre-strata-m4" -Confirm:$false
+```
+
+Expected: zero `/analyze`, SDV, CodeQL, and `infverif` errors; zero Driver Verifier / WDF Verifier / `kdnet` bugchecks across install, CBT incrementals, concurrent write stress, TRIM discard, live volume extend, cold reboot, 3-strike passthrough, `DisableTracking` kill switch, and safe uninstall; `Volume\UpperFilters` lists `volsnap` before `strata_drv`; read BypassIO remains enabled on `C:`; baseline/post-resize/post-reboot backups self-heal in `mode=resync` and immediately transition to sparse `mode=cbt` with exact restored file hashes and zero `chkdsk` errors.
+
+Latest result: not run yet.
+
 

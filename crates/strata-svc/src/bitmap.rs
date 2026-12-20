@@ -3,6 +3,8 @@
 
 use strata_blockio::hash::block_count;
 
+use crate::cbt_ioctl::STRATA_CBT_BLOCK_SIZE;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockMask {
     words: Vec<u64>,
@@ -27,6 +29,71 @@ impl BlockMask {
             return Self::empty(0);
         }
         Self::all_set(block_count(logical_size, block_size))
+    }
+
+    pub fn from_cbt_64k_bytes(bytes: &[u8], logical_size: u64, block_size: u32) -> Self {
+        if logical_size == 0 || block_size == 0 {
+            return Self::empty(0);
+        }
+        let n_blocks = block_count(logical_size, block_size);
+        let mut mask = Self::empty(n_blocks);
+        if bytes.is_empty() {
+            return mask;
+        }
+
+        if block_size == STRATA_CBT_BLOCK_SIZE {
+            for (word_idx, dst) in mask.words.iter_mut().enumerate() {
+                let start = word_idx * 8;
+                if start >= bytes.len() {
+                    break;
+                }
+                let end = (start + 8).min(bytes.len());
+                let mut raw = [0u8; 8];
+                raw[..end - start].copy_from_slice(&bytes[start..end]);
+                *dst = u64::from_le_bytes(raw);
+            }
+            mask.clear_tail_bits();
+            return mask;
+        }
+
+        // Clamp strictly to CBT 64 KiB blocks covering `logical_size` before scaling so trailing
+        // padding bits in the final 64-bit driver word cannot taint the final scaled block.
+        let cbt_bs = u64::from(STRATA_CBT_BLOCK_SIZE);
+        let cbt_blocks = block_count(logical_size, STRATA_CBT_BLOCK_SIZE);
+        let max_bits = (bytes.len() as u64).saturating_mul(8);
+        let limit_cbt = cbt_blocks.min(max_bits);
+        let scale_down = block_size > STRATA_CBT_BLOCK_SIZE && block_size.is_multiple_of(STRATA_CBT_BLOCK_SIZE);
+        let ratio = u64::from(block_size / STRATA_CBT_BLOCK_SIZE);
+        let bs = u64::from(block_size);
+
+        for (byte_idx, &byte) in bytes.iter().enumerate() {
+            if byte == 0 {
+                continue;
+            }
+            let base_bit = (byte_idx as u64) * 8;
+            if base_bit >= limit_cbt {
+                break;
+            }
+            let mut rem = byte;
+            while rem != 0 {
+                let tz = u64::from(rem.trailing_zeros());
+                rem &= rem - 1;
+                let cbt_idx = base_bit + tz;
+                if cbt_idx >= limit_cbt {
+                    break;
+                }
+                if scale_down {
+                    mask.set(cbt_idx / ratio);
+                } else {
+                    let byte_start = cbt_idx * cbt_bs;
+                    let byte_end = byte_start.saturating_add(cbt_bs).min(logical_size);
+                    let first_blk = byte_start / bs;
+                    let last_blk = (byte_end - 1) / bs;
+                    mask.set_range(first_blk, last_blk.saturating_add(1));
+                }
+            }
+        }
+        mask
     }
 
     pub fn from_ntfs_volume_bitmap(
@@ -185,6 +252,22 @@ impl BlockMask {
         self.clear_tail_bits();
     }
 
+    pub fn intersect_with(&mut self, other: &BlockMask) {
+        let common = self.words.len().min(other.words.len());
+        for i in 0..common {
+            self.words[i] &= other.words[i];
+        }
+        self.words[common..].fill(0);
+        self.clear_tail_bits();
+    }
+
+    pub fn difference_with(&mut self, other: &BlockMask) {
+        for (dst, src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst &= !*src;
+        }
+        self.clear_tail_bits();
+    }
+
     pub fn iter_set(&self) -> SetBitsIter<'_> {
         SetBitsIter { words: &self.words, word_idx: 0, cur: self.words.first().copied().unwrap_or(0) }
     }
@@ -266,5 +349,46 @@ mod tests {
         assert_eq!(mask.iter_set().collect::<Vec<_>>(), vec![0, 1]);
         assert!(!mask.get(2));
         assert!(BlockMask::all_allocated(0, 65_536).is_empty());
+    }
+
+    #[test]
+    fn cbt_64k_mapping_pairing_padding_and_set_ops() {
+        // 64 KiB 1:1 with non-word-aligned block count (66 blocks = 65 * 64K + 1K) and padding bits set.
+        let size_66 = 65 * 65_536 + 1_024;
+        let mut raw = vec![0u8; 16];
+        raw[0] = 0b0000_0101; // blocks 0, 2
+        raw[8] = 0b1111_1111; // bits 64..71: only 64 and 65 are within logical_size
+        raw[9] = 0xFF; // padding beyond logical_size must be ignored
+        let m64 = BlockMask::from_cbt_64k_bytes(&raw, size_66, 65_536);
+        assert_eq!(m64.len(), 66);
+        assert_eq!(m64.iter_set().collect::<Vec<_>>(), vec![0, 2, 64, 65]);
+
+        // 128 KiB 2-to-1 OR pairing with odd trailing 64 KiB block (3 * 64K = 192K -> 2 blocks of 128K).
+        // CBT bit 3 is padding past logical_size and must NOT falsely mark 128K block 1 dirty.
+        let size_3x64 = 3 * 65_536;
+        let pad_only = BlockMask::from_cbt_64k_bytes(&[0b1111_1000], size_3x64, 131_072);
+        assert_eq!(pad_only.len(), 2);
+        assert_eq!(pad_only.count_set(), 0);
+
+        // CBT bit 1 (upper half of 128K block 0) and bit 2 (odd trailing 64K tail -> 128K block 1).
+        let paired = BlockMask::from_cbt_64k_bytes(&[0b1000_0110], size_3x64, 131_072);
+        assert_eq!(paired.iter_set().collect::<Vec<_>>(), vec![0, 1]);
+
+        // Set ops across differing mask lengths.
+        let mut a = BlockMask::empty(130);
+        a.set(1);
+        a.set(5);
+        a.set(70);
+        let mut b = BlockMask::empty(64);
+        b.set(5);
+        b.set(10);
+
+        let mut inter = a.clone();
+        inter.intersect_with(&b);
+        assert_eq!(inter.iter_set().collect::<Vec<_>>(), vec![5]);
+
+        let mut diff = a.clone();
+        diff.difference_with(&b);
+        assert_eq!(diff.iter_set().collect::<Vec<_>>(), vec![1, 70]);
     }
 }

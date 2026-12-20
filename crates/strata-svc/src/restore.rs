@@ -324,10 +324,12 @@ mod win_volume {
 
     pub struct VolumeRestoreTarget {
         device_path: String,
+        volume_guid: Option<String>,
         handle: OwnedHandle,
         volume_size: u64,
         bytes_per_sector: usize,
         locked: bool,
+        suppression: Option<crate::win::cbt::RestoreSuppressionGuard>,
         io_buf: PageAlignedBuf,
         zero_buf: PageAlignedBuf,
     }
@@ -335,6 +337,7 @@ mod win_volume {
     impl VolumeRestoreTarget {
         pub fn open(volume: &str) -> anyhow::Result<Self> {
             let device_path = volume_device_path(volume)?;
+            let volume_guid = crate::win::refusals::resolve_volume_guid(volume).ok();
             // `FILE_FLAG_NO_BUFFERING` without `FILE_FLAG_WRITE_THROUGH` avoids per-write FUA flushes;
             // `finish_inner` and `Drop` call `FlushFileBuffers` once all extents are written.
             let handle = open_device(
@@ -349,7 +352,17 @@ mod win_volume {
             let io_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating volume restore I/O buffer")?;
             let zero_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating volume restore zero buffer")?;
 
-            Ok(Self { device_path, handle, volume_size, bytes_per_sector, locked: false, io_buf, zero_buf })
+            Ok(Self {
+                device_path,
+                volume_guid,
+                handle,
+                volume_size,
+                bytes_per_sector,
+                locked: false,
+                suppression: None,
+                io_buf,
+                zero_buf,
+            })
         }
 
         fn read_aligned_into_io_buf(&mut self, offset: u64, aligned_len: usize) -> anyhow::Result<usize> {
@@ -434,6 +447,27 @@ mod win_volume {
             ioctl_no_data(&self.handle, FSCTL_DISMOUNT_VOLUME, None).map_err(|err| {
                 anyhow::anyhow!("FSCTL_DISMOUNT_VOLUME({}) failed (win32 error {err})", self.device_path)
             })?;
+
+            // Acquire CBT suppression only after the volume is locked and dismounted so no
+            // concurrent filesystem writes can be missed while tracking is suppressed.
+            if self.suppression.is_none()
+                && let Some(guid) = &self.volume_guid
+            {
+                match crate::win::cbt::KernelCbtClient::begin_restore_suppression(guid) {
+                    Ok(guard) => {
+                        if guard.is_some() {
+                            log::info!("suppressed strata-drv CBT tracking during restore to {}", self.device_path);
+                        }
+                        self.suppression = guard;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "could not suppress strata-drv CBT tracking for {} ({e:#}); continuing without suppression",
+                            self.device_path
+                        );
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -516,6 +550,15 @@ mod win_volume {
             if unsafe { FlushFileBuffers(self.handle.as_raw()) } == 0 {
                 return Err(last_os_error()).with_context(|| format!("FlushFileBuffers({})", self.device_path));
             }
+            // Reset CBT baseline after flushing writes and BEFORE `Drop` unlocks/remounts the volume.
+            if let Some(guard) = self.suppression.take()
+                && let Err(e) = guard.finish_reset_baseline()
+            {
+                log::warn!(
+                    "strata-drv baseline reset after restore to {} failed ({e:#}); next backup will resync",
+                    self.device_path
+                );
+            }
             Ok(())
         }
     }
@@ -545,10 +588,15 @@ mod win_volume {
     impl Drop for VolumeRestoreTarget {
         fn drop(&mut self) {
             if self.locked {
-                // SAFETY: Best-effort flush and unlock before closing the volume handle.
+                // SAFETY: Best-effort flush before releasing suppression and unlocking the volume.
                 unsafe {
                     FlushFileBuffers(self.handle.as_raw());
                 }
+            }
+            // Release any unfinished suppression guard BEFORE `FSCTL_UNLOCK_VOLUME` so `EvtFileCleanup`
+            // unsuppresses and marks RESYNC_REQUIRED before Windows remounts and writes to the volume.
+            drop(self.suppression.take());
+            if self.locked {
                 let _ = ioctl_no_data(&self.handle, FSCTL_UNLOCK_VOLUME, None);
                 self.locked = false;
             }

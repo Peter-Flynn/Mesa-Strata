@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use strata_blockio::hash::{GROUP_BLOCKS, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, valid_block_size};
+use strata_blockio::hash::{
+    GROUP_BLOCKS, HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, block_count, block_len,
+    canonical_hash, valid_block_size,
+};
 use strata_blockio::pipe::WriteOp;
 use strata_blockio::resync::{DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, resync};
 use strata_proto::BusyBackoff;
@@ -17,7 +20,10 @@ use strata_proto::msg::{BlockGeometry, SnapshotInfo, SourceInfo};
 use strata_proto::session::Compression;
 use thiserror::Error;
 
+use crate::bitmap::BlockMask;
+use crate::exclusions::{BlockExclusion, ExclusionSet};
 use crate::ipc::{BlockRestoreMode, WReq, WResp, recv_wresp, send_wreq};
+use crate::tracker::{ChangeMap, PersistedCbtState};
 
 const BUSY_SLEEP_SLICE: Duration = Duration::from_millis(100);
 
@@ -68,6 +74,14 @@ pub struct BlockBackupOutcome {
     pub server_gen: u64,
     pub in_progress: bool,
     pub stats: ResyncStats,
+    pub used_cbt: bool,
+    pub cbt_state: Option<PersistedCbtState>,
+}
+
+impl BlockBackupOutcome {
+    pub fn mode_str(&self) -> &'static str {
+        if self.used_cbt { "cbt" } else { "resync" }
+    }
 }
 
 pub struct NetSession<C: Read + Write, D: Read + Write> {
@@ -472,8 +486,286 @@ where
         }
     };
 
-    let snapshot = session.commit_block(server_gen + 1, interval_secs)?;
-    Ok(BlockBackupOutcome { snapshot, server_gen, in_progress, stats })
+    let new_gen = server_gen + 1;
+    let snapshot = session.commit_block(new_gen, interval_secs)?;
+    Ok(BlockBackupOutcome { snapshot, server_gen: new_gen, in_progress, stats, used_cbt: false, cbt_state: None })
+}
+
+struct IncrementalWriter<'a, C: Read + Write, D: Read + Write> {
+    session: &'a mut NetSession<C, D>,
+    bs: u64,
+    checkpoint_bytes: u64,
+    extent_buf: Vec<u8>,
+    extent_start: u64,
+    extent_len: usize,
+    extent_hashes: Vec<[u8; 16]>,
+    discard_pending: Option<(u64, u64)>,
+    bytes_since_cp: u64,
+    cp_seq: u64,
+    stats: ResyncStats,
+}
+
+impl<'a, C: Read + Write, D: Read + Write> IncrementalWriter<'a, C, D> {
+    fn new(session: &'a mut NetSession<C, D>, block_size: u32, n_blocks: u64, checkpoint_bytes: u64) -> Self {
+        let max_blocks = (MAX_EXTENT_BYTES / block_size as usize).max(1);
+        Self {
+            session,
+            bs: u64::from(block_size),
+            checkpoint_bytes,
+            extent_buf: vec![0u8; MAX_EXTENT_BYTES],
+            extent_start: 0,
+            extent_len: 0,
+            extent_hashes: Vec::with_capacity(max_blocks),
+            discard_pending: None,
+            bytes_since_cp: 0,
+            cp_seq: 0,
+            stats: ResyncStats { total_blocks: n_blocks, ..Default::default() },
+        }
+    }
+
+    fn maybe_checkpoint(&mut self) -> anyhow::Result<()> {
+        if self.checkpoint_bytes > 0 && self.bytes_since_cp >= self.checkpoint_bytes {
+            self.cp_seq += 1;
+            self.session.checkpoint(self.cp_seq)?;
+            self.stats.checkpoints += 1;
+            self.bytes_since_cp = 0;
+        }
+        Ok(())
+    }
+
+    fn flush_extent(&mut self) -> anyhow::Result<()> {
+        if self.extent_len == 0 {
+            return Ok(());
+        }
+        self.session.write_extent(self.extent_start, &self.extent_buf[..self.extent_len], &self.extent_hashes)?;
+        self.stats.blocks_sent += self.extent_hashes.len() as u64;
+        self.stats.bytes_sent += self.extent_len as u64;
+        self.bytes_since_cp += self.extent_len as u64;
+        self.extent_len = 0;
+        self.extent_hashes.clear();
+        self.maybe_checkpoint()
+    }
+
+    fn flush_discard(&mut self) -> anyhow::Result<()> {
+        if let Some((offset, len)) = self.discard_pending.take() {
+            self.session.write_discard(offset, len)?;
+            self.stats.blocks_discarded += len.div_ceil(self.bs);
+            self.bytes_since_cp += len;
+            self.maybe_checkpoint()?;
+        }
+        Ok(())
+    }
+
+    fn queue_discard(&mut self, blk_off: u64, blk_len: u64) -> anyhow::Result<()> {
+        self.flush_extent()?;
+        match &mut self.discard_pending {
+            Some((start, len)) if *start + *len == blk_off && *len + blk_len <= MAX_DISCARD_BYTES => {
+                *len += blk_len;
+            }
+            _ => {
+                self.flush_discard()?;
+                self.discard_pending = Some((blk_off, blk_len));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Uploads only dirty blocks identified by `dirty_blocks` in strict forward LBA order.
+///
+/// Unallocated and `FullSkip`-excluded blocks are coalesced into `WriteOp::Discard` (<= 64 MiB)
+/// with zero reads from `source`. Allocated non-excluded blocks are read directly into a reusable
+/// 512 KiB extent buffer, masked for `Partial` exclusions, hashed with XXH3-128, and emitted as
+/// `Discard` (for `HASH_ZERO`) or coalesced `WriteOp::Extent` (<= 512 KiB).
+#[allow(clippy::too_many_arguments)]
+pub fn upload_incremental_blocks<C, D, S>(
+    session: &mut NetSession<C, D>,
+    source: &mut S,
+    logical_size: u64,
+    block_size: u32,
+    dirty_blocks: &BlockMask,
+    allocated: &BlockMask,
+    exclusions: &ExclusionSet,
+    checkpoint_bytes: u64,
+) -> anyhow::Result<ResyncStats>
+where
+    C: Read + Write,
+    D: Read + Write,
+    S: ResyncSource,
+{
+    ensure!(valid_block_size(block_size), "invalid block_size {block_size}");
+    ensure!(logical_size <= MAX_BLOCK_SIZE_BYTES, "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}");
+    if logical_size == 0 {
+        return Ok(ResyncStats::default());
+    }
+
+    let n_blocks = block_count(logical_size, block_size);
+    let bs = u64::from(block_size);
+    let mut writer = IncrementalWriter::new(session, block_size, n_blocks, checkpoint_bytes);
+
+    for blk in dirty_blocks.iter_set() {
+        if blk >= n_blocks {
+            break;
+        }
+        let blk_off = blk * bs;
+        let blk_len = block_len(logical_size, block_size, blk);
+
+        if !allocated.get(blk) {
+            writer.queue_discard(blk_off, blk_len as u64)?;
+            continue;
+        }
+        let excl = exclusions.classify_block(blk, block_size, logical_size);
+        if matches!(excl, BlockExclusion::FullSkip) {
+            writer.queue_discard(blk_off, blk_len as u64)?;
+            continue;
+        }
+
+        let can_extend = writer.extent_len > 0
+            && writer.extent_start + writer.extent_len as u64 == blk_off
+            && writer.extent_len + blk_len <= MAX_EXTENT_BYTES;
+        if !can_extend && writer.extent_len > 0 {
+            writer.flush_extent()?;
+        }
+
+        // Read straight into the reusable extent buffer; if the block hashes to HASH_ZERO,
+        // `extent_len` stays unchanged so `flush_extent` only sends preceding non-zero blocks.
+        let slot = &mut writer.extent_buf[writer.extent_len..writer.extent_len + blk_len];
+        source.read_at(blk_off, slot)?;
+        if let BlockExclusion::Partial(slices) = excl {
+            for r in slices {
+                let s = r.start.min(blk_len);
+                let e = r.end.min(blk_len);
+                slot[s..e].fill(0);
+            }
+        }
+        let hash = canonical_hash(slot);
+
+        if hash == HASH_ZERO {
+            writer.queue_discard(blk_off, blk_len as u64)?;
+        } else {
+            writer.flush_discard()?;
+            if writer.extent_len == 0 {
+                writer.extent_start = blk_off;
+            }
+            writer.extent_len += blk_len;
+            writer.extent_hashes.push(hash);
+        }
+    }
+
+    writer.flush_extent()?;
+    writer.flush_discard()?;
+    writer.stats.blocks_unchanged = n_blocks.saturating_sub(writer.stats.blocks_sent + writer.stats.blocks_discarded);
+    Ok(writer.stats)
+}
+
+/// Runs `BeginBlockBackup` BEFORE opening the block reader (`open_source`) so server-side
+/// `in_progress` or generation mismatches fall back to full `allocated` resync without ever
+/// opening a sparse CBT reader.
+#[allow(clippy::too_many_arguments)]
+pub fn run_planned_block_backup<C, D, S, OpenSrc>(
+    session: &mut NetSession<C, D>,
+    source_name: &str,
+    geometry: BlockGeometry,
+    interval_secs: Option<u64>,
+    change_map: ChangeMap,
+    exclusions: ExclusionSet,
+    expected_cbt_server_gen: Option<u64>,
+    checkpoint_bytes: u64,
+    open_source: OpenSrc,
+) -> anyhow::Result<BlockBackupOutcome>
+where
+    C: Read + Write,
+    D: Read + Write,
+    S: ResyncSource,
+    OpenSrc: FnOnce(BlockMask, ExclusionSet) -> anyhow::Result<S>,
+{
+    let (server_gen, in_progress) = session.begin_block_backup(source_name, geometry, expected_cbt_server_gen)?;
+
+    let use_cbt = !change_map.full_resync
+        && !in_progress
+        && server_gen > 0
+        && expected_cbt_server_gen == Some(server_gen)
+        && change_map.allocated_blocks.is_some();
+
+    if !change_map.full_resync && !use_cbt {
+        log::info!(
+            "source {source_name}: server requires full resync (in_progress={in_progress}, server_gen={server_gen}, expected={expected_cbt_server_gen:?})"
+        );
+    }
+
+    let stats = if use_cbt {
+        let dirty = change_map.dirty_blocks;
+        let allocated = change_map.allocated_blocks.expect("checked Some");
+        let n_blocks = block_count(geometry.size_bytes, geometry.block_size);
+
+        // Pre-filter `read_mask = dirty & allocated & !FullSkip` and pass empty exclusions to the
+        // reader; `upload_incremental_blocks` handles `Partial` masking once before hashing.
+        let mut read_mask = dirty.clone();
+        read_mask.intersect_with(&allocated);
+        for blk in dirty.iter_set() {
+            if blk >= n_blocks {
+                break;
+            }
+            if read_mask.get(blk)
+                && matches!(
+                    exclusions.classify_block(blk, geometry.block_size, geometry.size_bytes),
+                    BlockExclusion::FullSkip
+                )
+            {
+                read_mask.clear(blk);
+            }
+        }
+
+        let mut source = open_source(read_mask, ExclusionSet::empty())?;
+        session.start_block_write()?;
+        let res = upload_incremental_blocks(
+            session,
+            &mut source,
+            geometry.size_bytes,
+            geometry.block_size,
+            &dirty,
+            &allocated,
+            &exclusions,
+            checkpoint_bytes,
+        );
+        drop(source);
+        match res {
+            Ok(st) => st,
+            Err(e) => {
+                session.finish_block_write_best_effort();
+                return Err(e);
+            }
+        }
+    } else {
+        let allocated = change_map.into_allocated();
+        let mut source = open_source(allocated, exclusions)?;
+        session.start_block_write()?;
+
+        let cfg = ResyncConfig {
+            logical_size: geometry.size_bytes,
+            block_size: geometry.block_size,
+            group_blocks: GROUP_BLOCKS,
+            window_bytes: DEFAULT_WINDOW_BYTES,
+            checkpoint_bytes,
+            server_has_data: server_gen > 0 || in_progress,
+        };
+        let res = {
+            let mut sink = SessionResyncSink { session, cp_seq: 0 };
+            resync(&mut source, &mut sink, &cfg)
+        };
+        drop(source);
+        match res {
+            Ok(st) => st,
+            Err(e) => {
+                session.finish_block_write_best_effort();
+                return Err(e.into());
+            }
+        }
+    };
+
+    let new_gen = server_gen + 1;
+    let snapshot = session.commit_block(new_gen, interval_secs)?;
+    Ok(BlockBackupOutcome { snapshot, server_gen: new_gen, in_progress, stats, used_cbt: use_cbt, cbt_state: None })
 }
 
 #[cfg(windows)]
@@ -488,22 +780,22 @@ fn query_live_volume_size(volume_device: &str) -> anyhow::Result<u64> {
 }
 
 #[cfg(windows)]
-struct CancellableSource<'a, S> {
-    inner: &'a mut S,
-    cancel: &'a std::sync::atomic::AtomicBool,
+struct OwnedCancellableSource<S> {
+    inner: S,
+    cancel: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
-impl<S: ResyncSource> ResyncSource for CancellableSource<'_, S> {
+impl<S: ResyncSource> ResyncSource for OwnedCancellableSource<S> {
     fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
-        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
+        if self.cancel.load(Ordering::Acquire) {
             return Err(strata_blockio::Error::Io(std::io::Error::other("volume backup cancelled")));
         }
         self.inner.is_zero_range(offset, len)
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
+        if self.cancel.load(Ordering::Acquire) {
             return Err(strata_blockio::Error::Io(std::io::Error::other("volume backup cancelled")));
         }
         self.inner.read_at(offset, buf)
@@ -511,16 +803,62 @@ impl<S: ResyncSource> ResyncSource for CancellableSource<'_, S> {
 }
 
 #[cfg(windows)]
-pub struct DynResyncSource<'a>(&'a mut dyn ResyncSource);
+struct EpochGuard<'a> {
+    tracker: &'a mut dyn crate::tracker::ChangeTracker,
+    volume: String,
+    epoch: crate::tracker::ArmedEpoch,
+    armed: bool,
+}
 
 #[cfg(windows)]
-impl ResyncSource for DynResyncSource<'_> {
-    fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
-        self.0.is_zero_range(offset, len)
+impl Drop for EpochGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tracker.abort_snapshot(&self.volume, self.epoch);
+        }
     }
+}
 
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        self.0.read_at(offset, buf)
+#[cfg(windows)]
+pub struct PreparedVolumeBackup {
+    source_name: String,
+    geometry: BlockGeometry,
+    interval_secs: Option<u64>,
+    layout: crate::win::iocp_reader::OpenedVolumeLayout,
+    change_map: ChangeMap,
+    exclusions: ExclusionSet,
+    expected_cbt_server_gen: Option<u64>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl PreparedVolumeBackup {
+    pub fn execute<C, D>(
+        self,
+        session: &mut NetSession<C, D>,
+        checkpoint_bytes: u64,
+    ) -> anyhow::Result<BlockBackupOutcome>
+    where
+        C: Read + Write,
+        D: Read + Write,
+    {
+        let layout = self.layout;
+        let cancel = self.cancel;
+        run_planned_block_backup(
+            session,
+            &self.source_name,
+            self.geometry,
+            self.interval_secs,
+            self.change_map,
+            self.exclusions,
+            self.expected_cbt_server_gen,
+            checkpoint_bytes,
+            move |read_mask, reader_exclusions| {
+                let reader =
+                    crate::win::iocp_reader::IocpVolumeReader::open_from_layout(layout, read_mask, reader_exclusions)?;
+                Ok(OwnedCancellableSource { inner: reader, cancel })
+            },
+        )
     }
 }
 
@@ -530,19 +868,19 @@ pub fn backup_volume_source(
     source_name: &str,
     tracker: &mut dyn crate::tracker::ChangeTracker,
     seed: &Ed25519Seed,
-    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<BlockBackupOutcome> {
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
 
     let server_pubkey = cfg.server_pubkey()?;
-    backup_volume_source_with(cfg, source_name, tracker, cancel, |geom, interval_secs, src| {
+    backup_volume_source_with(cfg, source_name, tracker, cancel, |prepared| {
         let mut child = crate::win::appcontainer::spawn_net_child()?.with_cancel(Arc::clone(cancel));
         let auth = ClientAuth::Seed(seed.clone());
         let (ctl, data) = child.pipes_mut();
         let mut session =
             NetSession::connect(ctl, data, &cfg.server, server_pubkey, &cfg.name, cfg.compression, &auth)?;
         session.set_cancel(Arc::clone(cancel));
-        run_block_backup(&mut session, source_name, geom, interval_secs, src, DEFAULT_CHECKPOINT_BYTES)
+        prepared.execute(&mut session, DEFAULT_CHECKPOINT_BYTES)
     })
 }
 
@@ -551,14 +889,13 @@ pub fn backup_volume_source_with<F>(
     cfg: &crate::config::SvcConfig,
     source_name: &str,
     tracker: &mut dyn crate::tracker::ChangeTracker,
-    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: &Arc<AtomicBool>,
     run_transfer: F,
 ) -> anyhow::Result<BlockBackupOutcome>
 where
-    F: FnOnce(BlockGeometry, Option<u64>, &mut DynResyncSource<'_>) -> anyhow::Result<BlockBackupOutcome>,
+    F: FnOnce(PreparedVolumeBackup) -> anyhow::Result<BlockBackupOutcome>,
 {
     use crate::config::volume_drive_letter;
-    use crate::exclusions::ExclusionSet;
     use crate::win::{enable_privileges, exclusions_win, iocp_reader, refusals, vss};
 
     let src = cfg.source(source_name)?;
@@ -574,6 +911,7 @@ where
 
     let _mode = tracker.prepare_volume(&check.volume_guid, pre_size, block_size)?;
     let epoch = tracker.arm_snapshot(&check.volume_guid)?;
+    let mut epoch_guard = EpochGuard { tracker, volume: check.volume_guid.clone(), epoch, armed: true };
 
     let snapshot = vss::VssSnapshot::create(&check.volume_guid, cancel)?;
     let mut layout = iocp_reader::query_volume_layout(snapshot.device_object(), block_size)?;
@@ -595,23 +933,28 @@ where
     };
 
     let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
-    let change_map = tracker.dirty_bitmap(&check.volume_guid, epoch, allocated)?;
-    ensure!(change_map.full_resync, "incremental ChangeTracker mode requires M4 dirty-block upload support");
+    let change_map = epoch_guard.tracker.dirty_bitmap(&check.volume_guid, epoch, geom.logical_size, allocated)?;
+    let expected_cbt_server_gen = epoch_guard.tracker.expected_server_gen();
 
-    let mut reader = iocp_reader::IocpVolumeReader::open_from_layout(layout, change_map.dirty_blocks, exclusions)?;
-
-    let outcome = {
-        let mut src_reader = CancellableSource { inner: &mut reader, cancel: cancel.as_ref() };
-        let mut dyn_src = DynResyncSource(&mut src_reader);
-        run_transfer(BlockGeometry { size_bytes: geom.logical_size, block_size }, interval_secs, &mut dyn_src)?
+    let prepared = PreparedVolumeBackup {
+        source_name: source_name.to_string(),
+        geometry: BlockGeometry { size_bytes: geom.logical_size, block_size },
+        interval_secs,
+        layout,
+        change_map,
+        exclusions,
+        expected_cbt_server_gen,
+        cancel: Arc::clone(cancel),
     };
+    // `PreparedVolumeBackup::execute` drops `IocpVolumeReader` (closing the shadow-copy handle)
+    // before returning so `snapshot.complete(true)` below can cleanly delete the shadow copy.
+    let mut outcome = run_transfer(prepared)?;
 
     // Acknowledge commit immediately after server `Committed` succeeded so post-commit shadow
     // teardown or a concurrent service stop cannot skip epoch acknowledgement.
-    tracker.ack_commit(&check.volume_guid, epoch)?;
-
-    // Close the shadow-copy volume handle before `VssSnapshot::complete` deletes the shadow copy.
-    drop(reader);
+    epoch_guard.tracker.ack_commit(&check.volume_guid, epoch)?;
+    epoch_guard.armed = false;
+    outcome.cbt_state = epoch_guard.tracker.cbt_cursor(outcome.server_gen);
 
     // Non-cancellable completion so VSS writers receive `BackupComplete` after commit; any
     // non-fatal teardown warning is logged rather than failing an already-committed backup.
@@ -624,14 +967,25 @@ where
 #[cfg(test)]
 mod tests {
     use std::io::{self, ErrorKind, Read, Write};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use strata_blockio::hash::{HASH_ZERO, block_count, block_len};
+    use strata_blockio::pipe::{ReadOp, WriteOp};
+    use strata_blockio::resync::ResyncSource;
+    use strata_blockio::store::BlockStore;
     use strata_proto::crypto::{Ed25519Seed, Role, TlsEkm};
-    use strata_proto::msg::ErrorCode;
+    use strata_proto::msg::{BlockGeometry, ErrorCode};
     use strata_proto::session::Compression;
 
-    use super::{ClientAuth, NetSession};
+    use super::{ClientAuth, NetSession, run_planned_block_backup};
+    use crate::bitmap::BlockMask;
     use crate::daemon::MemoryPipeEnd;
-    use crate::ipc::{WReq, WResp, recv_wreq, send_wresp};
+    use crate::exclusions::ExclusionSet;
+    use crate::ipc::{HASH_CHUNK_MAX, WReq, WResp, recv_wreq, send_wresp};
+    use crate::restore::{FileRestoreTarget, run_block_restore};
+    use crate::tracker::ChangeMap;
 
     struct FailWritePipe(ErrorKind);
 
@@ -691,5 +1045,392 @@ mod tests {
             drop(sess);
             child.join().unwrap();
         }
+    }
+
+    struct CountingMaskedSource<'a> {
+        image: &'a [u8],
+        block_size: u32,
+        read_mask: BlockMask,
+        exclusions: ExclusionSet,
+        blocks_read: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    impl ResyncSource for CountingMaskedSource<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            let bs = u64::from(self.block_size);
+            let logical_size = self.image.len() as u64;
+            let first = offset / bs;
+            let last = (offset + buf.len() as u64 - 1) / bs;
+            let mut log = self.blocks_read.lock().unwrap();
+            for b in first..=last {
+                log.push(b);
+            }
+            drop(log);
+
+            buf.fill(0);
+            for b in first..=last {
+                if !self.read_mask.get(b) {
+                    continue;
+                }
+                let blk_start = b * bs;
+                let blk_end = blk_start.saturating_add(bs).min(logical_size);
+                let ov_start = blk_start.max(offset);
+                let ov_end = blk_end.min(offset + buf.len() as u64);
+                let dst_off = (ov_start - offset) as usize;
+                let len = (ov_end - ov_start) as usize;
+                let dst = &mut buf[dst_off..dst_off + len];
+                dst.copy_from_slice(&self.image[ov_start as usize..ov_end as usize]);
+                if ov_start == blk_start && ov_end == blk_end {
+                    self.exclusions.apply_mask(b, self.block_size, logical_size, dst);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn run_fake_block_server(
+        mut ctl: MemoryPipeEnd,
+        mut data: MemoryPipeEnd,
+        store_dir: PathBuf,
+        force_in_progress: Arc<AtomicBool>,
+    ) {
+        let mut store: Option<BlockStore> = None;
+        let mut server_gen = 0u64;
+
+        while let Some(req) = recv_wreq(&mut ctl).unwrap() {
+            match req {
+                WReq::Init { .. } => {
+                    send_wresp(&mut ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
+                }
+                WReq::AuthSignature { .. } => {
+                    send_wresp(&mut ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
+                }
+                WReq::BeginBlockBackup { geometry, .. } => {
+                    let s = match store.take() {
+                        Some(mut existing) => {
+                            if existing.logical_size() != geometry.size_bytes {
+                                existing.resize(geometry.size_bytes).unwrap();
+                            }
+                            existing
+                        }
+                        None => {
+                            BlockStore::open_path(&store_dir, false, Some((geometry.size_bytes, geometry.block_size)))
+                                .unwrap()
+                        }
+                    };
+                    store = Some(s);
+                    let in_progress = force_in_progress.swap(false, Ordering::AcqRel);
+                    send_wresp(&mut ctl, &WResp::BlockReady { server_gen, in_progress }).unwrap();
+                }
+                WReq::StartBlockWrite => {
+                    send_wresp(&mut ctl, &WResp::Ok).unwrap();
+                }
+                WReq::HashRange { level, start_index, count, .. } => {
+                    let hashes = store.as_mut().unwrap().read_hash_range(level, start_index, count).unwrap();
+                    for chunk in hashes.chunks(HASH_CHUNK_MAX) {
+                        send_wresp(&mut ctl, &WResp::HashChunk { hashes: chunk.to_vec() }).unwrap();
+                    }
+                    send_wresp(&mut ctl, &WResp::ListEnd).unwrap();
+                }
+                WReq::BlockCheckpoint { seq } => {
+                    let s = store.as_mut().unwrap();
+                    loop {
+                        match WriteOp::read_from(&mut data).unwrap().expect("WriteOp before Checkpoint") {
+                            WriteOp::Extent { offset, hashes, data } => s.write_extent(offset, &data, &hashes).unwrap(),
+                            WriteOp::Discard { offset, len } => s.discard(offset, len).unwrap(),
+                            WriteOp::Checkpoint { seq: got } => {
+                                assert_eq!(got, seq);
+                                s.checkpoint().unwrap();
+                                break;
+                            }
+                            WriteOp::Finish => panic!("unexpected Finish before Checkpoint"),
+                        }
+                    }
+                    send_wresp(&mut ctl, &WResp::CheckpointAck { seq }).unwrap();
+                }
+                WReq::BlockCommit { generation, .. } => {
+                    let s = store.as_mut().unwrap();
+                    loop {
+                        match WriteOp::read_from(&mut data).unwrap().expect("WriteOp before Finish") {
+                            WriteOp::Extent { offset, hashes, data } => s.write_extent(offset, &data, &hashes).unwrap(),
+                            WriteOp::Discard { offset, len } => s.discard(offset, len).unwrap(),
+                            WriteOp::Checkpoint { .. } => s.checkpoint().unwrap(),
+                            WriteOp::Finish => {
+                                s.checkpoint().unwrap();
+                                break;
+                            }
+                        }
+                    }
+                    server_gen = generation;
+                    send_wresp(&mut ctl, &WResp::Committed { snapshot: format!("strata-test-g{generation}") }).unwrap();
+                }
+                WReq::BeginBlockRestore { .. } => {
+                    let s = store.as_mut().unwrap();
+                    let size_bytes = s.logical_size();
+                    let bs = s.block_size();
+                    send_wresp(&mut ctl, &WResp::BlockRestoreReady { size_bytes, block_size: bs }).unwrap();
+                    let mut buf = Vec::new();
+                    for b in 0..block_count(size_bytes, bs) {
+                        let off = b * u64::from(bs);
+                        let h = s.read_block(b, &mut buf).unwrap();
+                        if h == HASH_ZERO {
+                            ReadOp::Discard { offset: off, len: block_len(size_bytes, bs, b) as u64 }
+                                .write_to(&mut data)
+                                .unwrap();
+                        } else {
+                            ReadOp::Extent { offset: off, hashes: vec![h], data: buf.clone() }
+                                .write_to(&mut data)
+                                .unwrap();
+                        }
+                    }
+                    ReadOp::Done.write_to(&mut data).unwrap();
+                    data.flush().unwrap();
+                    send_wresp(&mut ctl, &WResp::Restored).unwrap();
+                }
+                other => panic!("unexpected WReq in test server: {other:?}"),
+            }
+        }
+    }
+
+    fn expected_masked_image(
+        image: &[u8],
+        allocated: &BlockMask,
+        exclusions: &ExclusionSet,
+        block_size: u32,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; image.len()];
+        let logical_size = image.len() as u64;
+        let bs = u64::from(block_size);
+        for b in 0..block_count(logical_size, block_size) {
+            if !allocated.get(b) {
+                continue;
+            }
+            let start = (b * bs) as usize;
+            let end = start + block_len(logical_size, block_size, b);
+            out[start..end].copy_from_slice(&image[start..end]);
+            exclusions.apply_mask(b, block_size, logical_size, &mut out[start..end]);
+        }
+        out
+    }
+
+    #[test]
+    fn live_cbt_baseline_incremental_trim_exclusions_fallback_and_restore() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let tmp = std::env::temp_dir().join(format!("strata-cbt-e2e-{}", hex::encode(rnd)));
+        let store_dir = tmp.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let bs = 65_536u32;
+        let bs_u = bs as usize;
+        // 20 full 64 KiB blocks + 1234-byte unaligned tail (21 blocks total).
+        let logical_size = 20 * u64::from(bs) + 1_234;
+        let n_blocks = block_count(logical_size, bs);
+        let geom = BlockGeometry { size_bytes: logical_size, block_size: bs };
+
+        let mut image = vec![0u8; logical_size as usize];
+        for b in 0..n_blocks as usize {
+            let s = b * bs_u;
+            let e = (s + bs_u).min(image.len());
+            if matches!(b, 0 | 1 | 4 | 5 | 6 | 7 | 12 | 20) {
+                image[s..e].fill((b as u8) + 0x20);
+            }
+        }
+        let mut allocated = BlockMask::empty(n_blocks);
+        for b in [0, 1, 2, 3, 4, 5, 6, 7, 12, 20] {
+            allocated.set(b);
+        }
+        // Block 6 is FullSkip excluded; block 7 has a Partial excluded slice (4K..12K).
+        let exclusions = ExclusionSet::from_ranges(
+            [(6 * u64::from(bs))..(7 * u64::from(bs)), (7 * u64::from(bs) + 4_096)..(7 * u64::from(bs) + 12_288)],
+            logical_size,
+        );
+
+        let force_in_progress = Arc::new(AtomicBool::new(false));
+        let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, c_data) = MemoryPipeEnd::pair(4 * 1024 * 1024);
+        let server_flag = Arc::clone(&force_in_progress);
+        let server_dir = store_dir.clone();
+        let server = std::thread::spawn(move || run_fake_block_server(c_ctl, c_data, server_dir, server_flag));
+
+        let seed = Ed25519Seed::generate();
+        let spk = Ed25519Seed::generate().public_key();
+        let mut sess = NetSession::connect(
+            p_ctl,
+            p_data,
+            "127.0.0.1:7420",
+            spk,
+            "win11",
+            Compression::Off,
+            &ClientAuth::Seed(seed),
+        )
+        .unwrap();
+
+        // 1. Baseline resync (gen 1).
+        let reads1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out1 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap { dirty_blocks: allocated.clone(), allocated_blocks: None, trim_blocks: None, full_resync: true },
+            exclusions.clone(),
+            None,
+            128 * 1024,
+            |mask, excl| {
+                Ok(CountingMaskedSource {
+                    image: &image,
+                    block_size: bs,
+                    read_mask: mask,
+                    exclusions: excl,
+                    blocks_read: Arc::clone(&reads1),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!out1.used_cbt);
+        assert_eq!(out1.server_gen, 1);
+
+        // 2. Incremental CBT (gen 2):
+        //    - blocks 2, 3: newly written non-zero (coalesced Extent)
+        //    - block 4: allocated, overwritten with zeros (Discard after read)
+        //    - block 5: freed/TRIMmed (!allocated -> Discard with ZERO reads)
+        //    - block 6: dirty FullSkip excluded (Discard with ZERO reads)
+        //    - block 7: mutated with Partial exclusion slice (4K..12K zeroed, rest preserved)
+        image[2 * bs_u..3 * bs_u].fill(0xAA);
+        image[3 * bs_u..4 * bs_u].fill(0xBB);
+        image[4 * bs_u..5 * bs_u].fill(0x00);
+        allocated.clear(5);
+        image[7 * bs_u..8 * bs_u].fill(0xCC);
+        let mut dirty2 = BlockMask::empty(n_blocks);
+        for b in [2, 3, 4, 5, 6, 7] {
+            dirty2.set(b);
+        }
+
+        let reads2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_mask2 = Arc::new(std::sync::Mutex::new(None::<BlockMask>));
+        let seen_mask2_ref = Arc::clone(&seen_mask2);
+        let out2 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap {
+                dirty_blocks: dirty2,
+                allocated_blocks: Some(allocated.clone()),
+                trim_blocks: None,
+                full_resync: false,
+            },
+            exclusions.clone(),
+            Some(out1.server_gen),
+            128 * 1024,
+            |mask, excl| {
+                *seen_mask2_ref.lock().unwrap() = Some(mask.clone());
+                Ok(CountingMaskedSource {
+                    image: &image,
+                    block_size: bs,
+                    read_mask: mask,
+                    exclusions: excl,
+                    blocks_read: Arc::clone(&reads2),
+                })
+            },
+        )
+        .unwrap();
+        assert!(out2.used_cbt);
+        assert_eq!(out2.server_gen, 2);
+        assert_eq!(out2.stats.blocks_sent, 3);
+        assert_eq!(out2.stats.blocks_discarded, 3);
+        assert!(out2.stats.checkpoints >= 1);
+        assert_eq!(
+            *reads2.lock().unwrap(),
+            vec![2, 3, 4, 7],
+            "unallocated/FullSkip/clean blocks must incur zero reads"
+        );
+        assert_eq!(seen_mask2.lock().unwrap().as_ref().unwrap().iter_set().collect::<Vec<_>>(), vec![2, 3, 4, 7]);
+
+        // Restore after gen 2 and verify byte-for-byte equality (including partial exclusion mask).
+        let restore2_path = tmp.join("restore-g2.img");
+        let mut target2 = FileRestoreTarget::new(&restore2_path);
+        run_block_restore(&mut sess, "data", &out2.snapshot, &mut target2, false, false).unwrap();
+        assert_eq!(std::fs::read(&restore2_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
+
+        // 3. Server-forced resync fallback via `in_progress = true` (gen 3):
+        //    mutate block 12 WITHOUT marking it in dirty_blocks; resync must still receive full
+        //    `allocated` mask and capture block 12.
+        image[12 * bs_u..13 * bs_u].fill(0xDD);
+        force_in_progress.store(true, Ordering::Release);
+        let seen_mask3 = Arc::new(std::sync::Mutex::new(None::<BlockMask>));
+        let seen_mask3_ref = Arc::clone(&seen_mask3);
+        let out3 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap {
+                dirty_blocks: BlockMask::empty(n_blocks),
+                allocated_blocks: Some(allocated.clone()),
+                trim_blocks: None,
+                full_resync: false,
+            },
+            exclusions.clone(),
+            Some(out2.server_gen),
+            256 * 1024,
+            |mask, excl| {
+                *seen_mask3_ref.lock().unwrap() = Some(mask.clone());
+                Ok(CountingMaskedSource {
+                    image: &image,
+                    block_size: bs,
+                    read_mask: mask,
+                    exclusions: excl,
+                    blocks_read: Arc::new(std::sync::Mutex::new(Vec::new())),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!out3.used_cbt);
+        assert!(out3.in_progress);
+        assert_eq!(out3.server_gen, 3);
+        assert_eq!(seen_mask3.lock().unwrap().as_ref(), Some(&allocated));
+
+        // 4. Server-forced resync fallback via `server_gen` mismatch (gen 4):
+        //    mutate unaligned tail block 20 without marking dirty_blocks; stale expected gen forces resync.
+        image[20 * bs_u..].fill(0xEE);
+        let out4 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap {
+                dirty_blocks: BlockMask::empty(n_blocks),
+                allocated_blocks: Some(allocated.clone()),
+                trim_blocks: None,
+                full_resync: false,
+            },
+            exclusions.clone(),
+            Some(999),
+            256 * 1024,
+            |mask, excl| {
+                assert_eq!(mask, allocated);
+                Ok(CountingMaskedSource {
+                    image: &image,
+                    block_size: bs,
+                    read_mask: mask,
+                    exclusions: excl,
+                    blocks_read: Arc::new(std::sync::Mutex::new(Vec::new())),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!out4.used_cbt);
+        assert_eq!(out4.server_gen, 4);
+
+        let restore4_path = tmp.join("restore-g4.img");
+        let mut target4 = FileRestoreTarget::new(&restore4_path);
+        run_block_restore(&mut sess, "data", &out4.snapshot, &mut target4, false, false).unwrap();
+        assert_eq!(std::fs::read(&restore4_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
+
+        drop(sess);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

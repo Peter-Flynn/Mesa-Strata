@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 pub const ADMIN_PIPE_NAME: &str = r"\\.\pipe\strata-svc";
 pub const VOLUME_MAX: usize = 128;
+pub const MODE_MAX: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WReq {
@@ -69,6 +70,7 @@ pub struct SourceStatus {
     pub next_run_unix: Option<i64>,
     pub last_snapshot: Option<String>,
     pub last_error: Option<String>,
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,10 +85,24 @@ pub enum CliReq {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliResp {
     Ok,
-    Err { message: String },
+    Err {
+        message: String,
+    },
     SourceStatus(SourceStatus),
-    BackupDone { source: String, snapshot: String, blocks_sent: u64, blocks_discarded: u64, bytes_sent: u64 },
-    Source { name: String, kind: SourceKind, snapshots: u32, newest: Option<SnapshotInfo> },
+    BackupDone {
+        source: String,
+        snapshot: String,
+        mode: String,
+        blocks_sent: u64,
+        blocks_discarded: u64,
+        bytes_sent: u64,
+    },
+    Source {
+        name: String,
+        kind: SourceKind,
+        snapshots: u32,
+        newest: Option<SnapshotInfo>,
+    },
     Snapshot(SnapshotInfo),
     ListEnd,
 }
@@ -286,10 +302,12 @@ impl CliResp {
                 .opt_i64(st.next_run_unix)
                 .opt_str(st.last_snapshot.as_deref(), SNAP_MAX)
                 .opt_str(st.last_error.as_deref(), TEXT_MAX)
+                .opt_str(st.mode.as_deref(), MODE_MAX)
                 .finish(),
-            CliResp::BackupDone { source, snapshot, blocks_sent, blocks_discarded, bytes_sent } => Enc::new(4)
+            CliResp::BackupDone { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent } => Enc::new(4)
                 .str(source, NAME_MAX)
                 .str(snapshot, SNAP_MAX)
+                .str(mode, MODE_MAX)
                 .u64(*blocks_sent)
                 .u64(*blocks_discarded)
                 .u64(*bytes_sent)
@@ -315,10 +333,12 @@ impl CliResp {
                 next_run_unix: d.opt_i64()?,
                 last_snapshot: d.opt_str(SNAP_MAX)?,
                 last_error: d.opt_str(TEXT_MAX)?,
+                mode: d.opt_str(MODE_MAX)?,
             }),
             4 => CliResp::BackupDone {
                 source: d.str(NAME_MAX)?,
                 snapshot: d.str(SNAP_MAX)?,
+                mode: d.str(MODE_MAX)?,
                 blocks_sent: d.u64()?,
                 blocks_discarded: d.u64()?,
                 bytes_sent: d.u64()?,
@@ -528,10 +548,12 @@ mod tests {
                 next_run_unix: Some(1_797_729_300),
                 last_snapshot: Some(snap.name.clone()),
                 last_error: None,
+                mode: Some("cbt".into()),
             }),
             CliResp::BackupDone {
                 source: "sys".into(),
                 snapshot: snap.name.clone(),
+                mode: "cbt".into(),
                 blocks_sent: 120,
                 blocks_discarded: 15,
                 bytes_sent: 120 * 65_536,

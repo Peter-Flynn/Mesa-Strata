@@ -6,6 +6,7 @@
 //! (required for Session-0 AppContainer).
 
 pub mod appcontainer;
+pub mod cbt;
 pub mod dpapi;
 pub mod eventlog;
 pub mod exclusions_win;
