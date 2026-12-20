@@ -29,8 +29,12 @@ AttributeMacros:
   - _Out_opt_
   - _Out_writes_
   - _Out_writes_bytes_
+  - _Out_writes_bytes_all_
   - _Out_writes_bytes_to_
   - _Out_writes_bytes_to_opt_
+  - _Outptr_
+  - _Post_invalid_
+  - _Requires_lock_held_
   - _Inout_
   - _Inout_opt_
 ...

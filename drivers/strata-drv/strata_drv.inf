@@ -1,0 +1,75 @@
+; SPDX-License-Identifier: CC0-1.0
+; MesaStrata CBT KMDF 1.33+ Volume Class UpperFilter INF (DCH / DIRID 13)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Volume
+ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
+Provider    = %ProviderName%
+CatalogFile = strata_drv.cat
+DriverVer   = 12/20/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+StrataDrv.CopyFiles = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+strata_drv.sys = 1,,
+
+[DefaultInstall.NTamd64]
+OptionDesc = %ServiceDesc%
+CopyFiles  = StrataDrv.CopyFiles
+AddReg     = StrataDrv.UpperFilter.AddReg
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,,StrataDrv.Service
+
+[DefaultInstall.NTamd64.Wdf]
+KmdfService = %ServiceName%, StrataDrv.WdfSect
+
+[StrataDrv.WdfSect]
+KmdfLibraryVersion = 1.33
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelReg          = StrataDrv.UpperFilter.DelReg
+
+[DefaultUninstall.NTamd64.Services]
+DelService = %ServiceName%,0x200
+
+[StrataDrv.CopyFiles]
+strata_drv.sys
+
+[StrataDrv.Service]
+DisplayName    = %ServiceDisplayName%
+Description    = %ServiceDesc%
+ServiceType    = 1              ; SERVICE_KERNEL_DRIVER
+StartType      = 0              ; SERVICE_BOOT_START
+ErrorControl   = 0              ; SERVICE_ERROR_IGNORE (never halt boot)
+ServiceBinary  = %13%\strata_drv.sys
+LoadOrderGroup = PnP Filter
+AddReg         = StrataDrv.Service.AddReg
+
+[StrataDrv.Service.AddReg]
+; StorageSupportedFeatures = 0x1 opts into BypassIO negotiation (read BypassIO passthrough).
+HKR, Parameters, StorageSupportedFeatures, 0x00010001, 0x00000001
+HKR, Parameters, DisableTracking,          0x00010001, 0x00000000
+HKR, Parameters, BootStrikeCount,          0x00010001, 0x00000000
+
+[StrataDrv.UpperFilter.AddReg]
+; 0x00010008 = REG_MULTI_SZ | FLG_ADDREG_APPEND (appends strictly above volsnap).
+HKLM, System\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}, UpperFilters, 0x00010008, %ServiceName%
+
+[StrataDrv.UpperFilter.DelReg]
+; 0x00018002 = FLG_DELREG_MULTI_SZ_DELSTRING (removes only strata_drv, leaving volsnap intact).
+HKLM, System\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}, UpperFilters, 0x00018002, %ServiceName%
+
+[Strings]
+ProviderName       = "MesaStrata"
+DiskName           = "MesaStrata CBT Driver Installation Media"
+ServiceName        = "strata_drv"
+ServiceDisplayName = "MesaStrata Volume CBT Filter"
+ServiceDesc        = "MesaStrata 64 KiB Changed Block Tracking Volume UpperFilter"
