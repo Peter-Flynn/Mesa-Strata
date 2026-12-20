@@ -24,25 +24,24 @@ use windows_sys::Win32::Foundation::{
     ERROR_CRC, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_IO_DEVICE, ERROR_IO_PENDING, ERROR_MORE_DATA,
     ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, ERROR_SECTOR_NOT_FOUND, GENERIC_READ, HANDLE,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING, ReadFile,
-};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, ReadFile};
 use windows_sys::Win32::System::IO::{
-    CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetOverlappedResult, GetQueuedCompletionStatus, OVERLAPPED,
+    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus, OVERLAPPED,
     PostQueuedCompletionStatus,
 };
 use windows_sys::Win32::System::Ioctl::{
-    DISK_GEOMETRY, FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_VOLUME_BITMAP,
-    GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO, NTFS_VOLUME_DATA_BUFFER,
+    FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_VOLUME_BITMAP, NTFS_VOLUME_DATA_BUFFER,
     STARTING_LCN_INPUT_BUFFER, VOLUME_BITMAP_BUFFER,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent};
+use windows_sys::Win32::System::Threading::{INFINITE, ResetEvent};
 
 use crate::bitmap::BlockMask;
 use crate::coalesce::{DEFAULT_MAX_GAP_BYTES, DEFAULT_MAX_RUN_BYTES, ReadRun, coalesce_runs};
 use crate::exclusions::{BlockExclusion, ExclusionSet};
-use crate::win::{OwnedHandle, PageAlignedBuf, last_os_error, last_win32_error, set_low_io_priority, to_wide};
+use crate::win::{
+    FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, create_manual_reset_event, device_io_control, ioctl_no_data,
+    last_os_error, last_win32_error, open_device, query_disk_length, query_sector_size, set_low_io_priority,
+};
 
 pub const QUEUE_DEPTH: usize = 32;
 const SLOT_BUF_BYTES: usize = DEFAULT_MAX_RUN_BYTES as usize;
@@ -57,6 +56,28 @@ pub struct VolumeGeometry {
     pub bytes_per_cluster: u64,
     pub total_clusters: u64,
     pub is_ntfs: bool,
+}
+
+pub struct OpenedVolumeLayout {
+    handle: OwnedHandle,
+    event: OwnedHandle,
+    geometry: VolumeGeometry,
+    block_size: u32,
+    allocated_mask: Option<BlockMask>,
+}
+
+impl OpenedVolumeLayout {
+    pub fn geometry(&self) -> VolumeGeometry {
+        self.geometry
+    }
+
+    pub fn block_size(&self) -> u32 {
+        self.block_size
+    }
+
+    pub fn take_allocated_mask(&mut self) -> Option<BlockMask> {
+        self.allocated_mask.take()
+    }
 }
 
 #[repr(C)]
@@ -107,108 +128,33 @@ struct InFlightSlot {
     buf: PageAlignedBuf,
 }
 
-fn create_manual_reset_event() -> anyhow::Result<OwnedHandle> {
-    // SAFETY: Anonymous manual-reset unsignaled event with default security attributes.
-    let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
-    // SAFETY: `CreateEventW` returns null on failure or a newly owned event handle.
-    unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(|| anyhow::Error::new(last_os_error()).context("CreateEventW"))
-}
-
-fn open_overlapped_shadow(shadow_dev: &str) -> anyhow::Result<OwnedHandle> {
+fn open_overlapped_shadow(shadow_dev: &str, event: &OwnedHandle) -> anyhow::Result<OwnedHandle> {
     let trimmed = shadow_dev.trim_end_matches('\\');
-    let wide = to_wide(trimmed);
-    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` is required for IOCP.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
-            null_mut(),
-        )
-    };
-    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned volume handle.
-    let handle = unsafe { OwnedHandle::from_raw(raw) }
-        .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("CreateFileW({trimmed})")))?;
+    let handle = open_device(trimmed, GENERIC_READ, FILE_SHARE_ALL, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)?;
 
     // Must be issued before reading past NTFS volume EOF to reach the partition-end backup boot sector.
-    let event = create_manual_reset_event()?;
-    device_io_control_overlapped(
-        handle.as_raw(),
-        event.as_raw(),
-        FSCTL_ALLOW_EXTENDED_DASD_IO,
-        null(),
-        0,
-        null_mut(),
-        0,
-    )
-    .map_err(|(err, _)| anyhow::anyhow!("FSCTL_ALLOW_EXTENDED_DASD_IO({trimmed}) failed (win32 error {err})"))?;
+    ioctl_no_data(&handle, FSCTL_ALLOW_EXTENDED_DASD_IO, Some(event))
+        .map_err(|err| anyhow::anyhow!("FSCTL_ALLOW_EXTENDED_DASD_IO({trimmed}) failed (win32 error {err})"))?;
 
     Ok(handle)
 }
 
-/// Runs `DeviceIoControl` synchronously on a `FILE_FLAG_OVERLAPPED` handle via a manual-reset event.
-/// Must be called before associating `handle` with an IOCP (or with the event's low bit set).
-fn device_io_control_overlapped(
-    handle: HANDLE,
-    event: HANDLE,
-    ioctl: u32,
-    in_buf: *const core::ffi::c_void,
-    in_len: u32,
-    out_buf: *mut core::ffi::c_void,
-    out_len: u32,
-) -> Result<u32, (u32, u32)> {
-    // SAFETY: `event` is a valid manual-reset event handle.
-    unsafe {
-        ResetEvent(event);
-    }
-    let ov = UnsafeCell::new(OVERLAPPED { hEvent: event, ..Default::default() });
-    let ov_ptr = ov.get();
-    let mut returned = 0u32;
-    // SAFETY: Caller supplies valid input/output pointers for `in_len`/`out_len`; `ov` stays pinned
-    // behind `UnsafeCell` until `GetOverlappedResult` completes below.
-    let ok = unsafe { DeviceIoControl(handle, ioctl, in_buf, in_len, out_buf, out_len, &mut returned, ov_ptr) };
-    if ok != 0 {
-        return Ok(returned);
-    }
-    let err = last_win32_error();
-    if err != ERROR_IO_PENDING {
-        return Err((err, returned));
-    }
-    // SAFETY: `handle` and `ov_ptr` are valid; `bWait = 1` blocks until the kernel finishes touching `ov`/buffers.
-    let ok = unsafe { GetOverlappedResult(handle, ov_ptr, &mut returned, 1) };
-    if ok != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) }
-}
-
-fn query_geometry(handle: HANDLE, event: HANDLE) -> anyhow::Result<VolumeGeometry> {
-    let mut len_info = GET_LENGTH_INFORMATION::default();
-    device_io_control_overlapped(
-        handle,
-        event,
-        IOCTL_DISK_GET_LENGTH_INFO,
-        null(),
-        0,
-        (&raw mut len_info).cast(),
-        size_of::<GET_LENGTH_INFORMATION>() as u32,
-    )
-    .map_err(|(err, _)| anyhow::anyhow!("IOCTL_DISK_GET_LENGTH_INFO failed (win32 error {err})"))?;
-    if len_info.Length < 0 {
-        bail!("IOCTL_DISK_GET_LENGTH_INFO returned negative length {}", len_info.Length);
-    }
-    let logical_size = len_info.Length as u64;
+fn query_geometry(handle: &OwnedHandle, event: &OwnedHandle, shadow_dev: &str) -> anyhow::Result<VolumeGeometry> {
+    let logical_size = query_disk_length(handle, Some(event), shadow_dev)?;
 
     let mut ntfs = NTFS_VOLUME_DATA_BUFFER::default();
-    match device_io_control_overlapped(
-        handle,
-        event,
-        FSCTL_GET_NTFS_VOLUME_DATA,
-        null(),
-        0,
-        (&raw mut ntfs).cast(),
-        size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
-    ) {
+    // SAFETY: `ntfs` is a writable `NTFS_VOLUME_DATA_BUFFER` for `FSCTL_GET_NTFS_VOLUME_DATA`.
+    match unsafe {
+        device_io_control(
+            handle,
+            Some(event),
+            FSCTL_GET_NTFS_VOLUME_DATA,
+            null(),
+            0,
+            (&raw mut ntfs).cast(),
+            size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+        )
+    } {
         Ok(returned) if (returned as usize) >= size_of::<NTFS_VOLUME_DATA_BUFFER>() => {
             let bytes_per_sector = ntfs.BytesPerSector.max(512);
             let bytes_per_cluster = u64::from(ntfs.BytesPerCluster);
@@ -217,19 +163,7 @@ fn query_geometry(handle: HANDLE, event: HANDLE) -> anyhow::Result<VolumeGeometr
         }
         Ok(returned) => bail!("FSCTL_GET_NTFS_VOLUME_DATA returned truncated buffer ({returned} bytes)"),
         Err((ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER, _)) => {
-            let mut geom = DISK_GEOMETRY::default();
-            let bytes_per_sector = match device_io_control_overlapped(
-                handle,
-                event,
-                IOCTL_DISK_GET_DRIVE_GEOMETRY,
-                null(),
-                0,
-                (&raw mut geom).cast(),
-                size_of::<DISK_GEOMETRY>() as u32,
-            ) {
-                Ok(_) if geom.BytesPerSector >= 512 && geom.BytesPerSector.is_power_of_two() => geom.BytesPerSector,
-                _ => 4096,
-            };
+            let bytes_per_sector = query_sector_size(handle, Some(event));
             Ok(VolumeGeometry {
                 logical_size,
                 bytes_per_sector,
@@ -243,8 +177,8 @@ fn query_geometry(handle: HANDLE, event: HANDLE) -> anyhow::Result<VolumeGeometr
 }
 
 fn query_volume_bitmap(
-    handle: HANDLE,
-    event: HANDLE,
+    handle: &OwnedHandle,
+    event: &OwnedHandle,
     geom: VolumeGeometry,
     block_size: u32,
 ) -> anyhow::Result<BlockMask> {
@@ -266,15 +200,18 @@ fn query_volume_bitmap(
         let aligned_lcn = next_lcn & !7u64;
         let input =
             STARTING_LCN_INPUT_BUFFER { StartingLcn: i64::try_from(aligned_lcn).context("StartingLcn overflows i64")? };
-        let (returned, more) = match device_io_control_overlapped(
-            handle,
-            event,
-            FSCTL_GET_VOLUME_BITMAP,
-            (&raw const input).cast(),
-            size_of::<STARTING_LCN_INPUT_BUFFER>() as u32,
-            out_words.as_mut_ptr().cast(),
-            out_len as u32,
-        ) {
+        // SAFETY: `input` is initialized and `out_words` is 8-byte aligned and writable for `out_len` bytes.
+        let (returned, more) = match unsafe {
+            device_io_control(
+                handle,
+                Some(event),
+                FSCTL_GET_VOLUME_BITMAP,
+                (&raw const input).cast(),
+                size_of::<STARTING_LCN_INPUT_BUFFER>() as u32,
+                out_words.as_mut_ptr().cast(),
+                out_len as u32,
+            )
+        } {
             Ok(n) => (n as usize, false),
             Err((ERROR_MORE_DATA, n)) => {
                 let bytes = if (n as usize) >= header_len { (n as usize).min(out_len) } else { out_len };
@@ -350,14 +287,12 @@ fn query_volume_bitmap(
     }))
 }
 
-/// Opens `shadow_dev` briefly to query `VolumeGeometry` and the NTFS allocated-cluster `BlockMask`
-/// (with `FSCTL_ALLOW_EXTENDED_DASD_IO` and unconditional NTFS backup boot sector inclusion).
-pub fn query_volume_layout(shadow_dev: &str, block_size: u32) -> anyhow::Result<(VolumeGeometry, BlockMask)> {
-    let handle = open_overlapped_shadow(shadow_dev)?;
-    let event = create_manual_reset_event()?;
-    let geom = query_geometry(handle.as_raw(), event.as_raw())?;
-    let mask = query_volume_bitmap(handle.as_raw(), event.as_raw(), geom, block_size)?;
-    Ok((geom, mask))
+pub fn query_volume_layout(shadow_dev: &str, block_size: u32) -> anyhow::Result<OpenedVolumeLayout> {
+    let event = create_manual_reset_event().context("CreateEventW")?;
+    let handle = open_overlapped_shadow(shadow_dev, &event)?;
+    let geometry = query_geometry(&handle, &event, shadow_dev)?;
+    let allocated_mask = query_volume_bitmap(&handle, &event, geometry, block_size)?;
+    Ok(OpenedVolumeLayout { handle, event, geometry, block_size, allocated_mask: Some(allocated_mask) })
 }
 
 fn is_media_error(err: u32) -> bool {
@@ -493,7 +428,6 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
     let sector = ctx.geom.bytes_per_sector as usize;
 
     while fatal_err.is_none() && !ctx.shared.cancel.load(Ordering::Acquire) {
-        // Fill up to QD=32 in-flight reads while runs and preallocated buffers remain available.
         while next_submit < runs.len() && !free_slot_ids.is_empty() && !ctx.shared.cancel.load(Ordering::Acquire) {
             let maybe_buf = {
                 let mut st = ctx.shared.mu.lock().expect("iocp queue lock");
@@ -564,7 +498,6 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
             }
         }
 
-        // Deliver any completed runs now contiguous in LBA order.
         if reordered.contains_key(&next_deliver) {
             let mut st = ctx.shared.mu.lock().expect("iocp queue lock");
             while let Some(done) = reordered.remove(&next_deliver) {
@@ -720,12 +653,18 @@ pub struct IocpVolumeReader {
 }
 
 impl IocpVolumeReader {
+    pub fn open_from_layout(
+        layout: OpenedVolumeLayout,
+        allocated_mask: BlockMask,
+        exclusions: ExclusionSet,
+    ) -> anyhow::Result<Self> {
+        Self::from_opened(layout.handle, layout.event, layout.geometry, layout.block_size, allocated_mask, exclusions)
+    }
+
     pub fn open_with_bitmap(shadow_dev: &str, block_size: u32, exclusions: ExclusionSet) -> anyhow::Result<Self> {
-        let handle = open_overlapped_shadow(shadow_dev)?;
-        let event = create_manual_reset_event()?;
-        let geometry = query_geometry(handle.as_raw(), event.as_raw())?;
-        let mask = query_volume_bitmap(handle.as_raw(), event.as_raw(), geometry, block_size)?;
-        Self::from_opened(handle, geometry, block_size, mask, exclusions)
+        let mut layout = query_volume_layout(shadow_dev, block_size)?;
+        let mask = layout.take_allocated_mask().expect("fresh layout contains allocated_mask");
+        Self::open_from_layout(layout, mask, exclusions)
     }
 
     pub fn open(
@@ -734,14 +673,15 @@ impl IocpVolumeReader {
         allocated_mask: BlockMask,
         exclusions: ExclusionSet,
     ) -> anyhow::Result<Self> {
-        let handle = open_overlapped_shadow(shadow_dev)?;
-        let event = create_manual_reset_event()?;
-        let geometry = query_geometry(handle.as_raw(), event.as_raw())?;
-        Self::from_opened(handle, geometry, block_size, allocated_mask, exclusions)
+        let event = create_manual_reset_event().context("CreateEventW")?;
+        let handle = open_overlapped_shadow(shadow_dev, &event)?;
+        let geometry = query_geometry(&handle, &event, shadow_dev)?;
+        Self::from_opened(handle, event, geometry, block_size, allocated_mask, exclusions)
     }
 
     fn from_opened(
         handle: OwnedHandle,
+        split_event: OwnedHandle,
         geometry: VolumeGeometry,
         block_size: u32,
         allocated_mask: BlockMask,
@@ -771,7 +711,6 @@ impl IocpVolumeReader {
             free_bufs.push(PageAlignedBuf::new(SLOT_BUF_BYTES).context("allocating 1 MiB IOCP slot buffer")?);
         }
 
-        let split_event = create_manual_reset_event()?;
         let file = Arc::new(ThreadSafeHandle(handle));
         let iocp = Arc::new(ThreadSafeHandle(iocp_handle));
         let allocated_mask = Arc::new(allocated_mask);
@@ -881,7 +820,6 @@ impl ResyncSource for IocpVolumeReader {
         }
         let bs = self.block_size;
         let logical_size = self.geometry.logical_size;
-        // Reset cursor via binary search only if queried behind the previous forward scan position.
         if self.zero_run_cursor > 0 {
             let prev = self.runs[self.zero_run_cursor - 1];
             if prev.byte_offset(bs) + prev.byte_len(bs, logical_size) > offset {

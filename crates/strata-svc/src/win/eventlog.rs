@@ -13,12 +13,12 @@ use windows_sys::Win32::System::EventLog::{
     ReportEventW,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, RegCloseKey,
-    RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, RegCreateKeyExW,
+    RegDeleteKeyW, RegSetValueExW,
 };
 use windows_sys::core::{PCWSTR, w};
 
-use crate::win::{last_os_error, to_wide, to_wide_os};
+use crate::win::{OwnedRegKey, last_os_error, to_wide, to_wide_os, win32_io_error};
 
 pub const EVENT_SOURCE_NAME: &str = "MesaStrata";
 const EVENT_LOG_SUBKEY: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Services\EventLog\Application\MesaStrata");
@@ -31,19 +31,6 @@ const MAX_EVENT_MSG_BYTES: usize = 16 * 1024;
 const EVENT_ID_INFO: u32 = 1000;
 const EVENT_ID_WARN: u32 = 2000;
 const EVENT_ID_ERROR: u32 = 3000;
-
-struct OwnedRegKey(HKEY);
-
-impl Drop for OwnedRegKey {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was opened/created by `RegCreateKeyExW` and is closed once.
-            unsafe {
-                RegCloseKey(self.0);
-            }
-        }
-    }
-}
 
 pub struct EventLogger {
     handle: HANDLE,
@@ -135,29 +122,31 @@ pub fn register_event_source(exe_path: &Path) -> anyhow::Result<()> {
             null_mut(),
         )
     };
-    if status != ERROR_SUCCESS || hkey.is_null() {
-        return Err(std::io::Error::from_raw_os_error(status as i32))
-            .context("RegCreateKeyExW(EventLog\\Application\\MesaStrata)");
+    if status != ERROR_SUCCESS {
+        return Err(win32_io_error(status)).context("RegCreateKeyExW(EventLog\\Application\\MesaStrata)");
     }
-    let key = OwnedRegKey(hkey);
+    // SAFETY: `RegCreateKeyExW` succeeded and returned an owned `HKEY`.
+    let key = unsafe { OwnedRegKey::from_raw(hkey) }
+        .context("RegCreateKeyExW(EventLog\\Application\\MesaStrata) returned null handle")?;
 
     let types_bytes = TYPES_SUPPORTED.to_le_bytes();
-    // SAFETY: `key.0` is an open registry key with `KEY_SET_VALUE` and `types_bytes` is a 4-byte `REG_DWORD`.
+    // SAFETY: `key` is an open registry key with `KEY_SET_VALUE` and `types_bytes` is a 4-byte `REG_DWORD`.
     let status = unsafe {
-        RegSetValueExW(key.0, w!("TypesSupported"), 0, REG_DWORD, types_bytes.as_ptr(), types_bytes.len() as u32)
+        RegSetValueExW(key.as_raw(), w!("TypesSupported"), 0, REG_DWORD, types_bytes.as_ptr(), types_bytes.len() as u32)
     };
     if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status as i32)).context("RegSetValueExW(TypesSupported)");
+        return Err(win32_io_error(status)).context("RegSetValueExW(TypesSupported)");
     }
 
     let exe_w = to_wide_os(exe_path.as_os_str());
     let byte_len =
         u32::try_from(exe_w.len().saturating_mul(2)).context("EventMessageFile path exceeds u32 byte length")?;
     // SAFETY: `exe_w` is NUL-terminated UTF-16 whose byte length (including terminating NUL) is `byte_len`.
-    let status =
-        unsafe { RegSetValueExW(key.0, w!("EventMessageFile"), 0, REG_EXPAND_SZ, exe_w.as_ptr().cast(), byte_len) };
+    let status = unsafe {
+        RegSetValueExW(key.as_raw(), w!("EventMessageFile"), 0, REG_EXPAND_SZ, exe_w.as_ptr().cast(), byte_len)
+    };
     if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status as i32)).context("RegSetValueExW(EventMessageFile)");
+        return Err(win32_io_error(status)).context("RegSetValueExW(EventMessageFile)");
     }
 
     Ok(())
@@ -167,8 +156,7 @@ pub fn unregister_event_source() -> anyhow::Result<()> {
     // SAFETY: `HKEY_LOCAL_MACHINE` is a predefined root handle and `EVENT_LOG_SUBKEY` is NUL-terminated UTF-16.
     let status = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, EVENT_LOG_SUBKEY) };
     if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-        return Err(std::io::Error::from_raw_os_error(status as i32))
-            .context("RegDeleteKeyW(EventLog\\Application\\MesaStrata)");
+        return Err(win32_io_error(status)).context("RegDeleteKeyW(EventLog\\Application\\MesaStrata)");
     }
     Ok(())
 }

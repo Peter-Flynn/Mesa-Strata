@@ -13,20 +13,17 @@ use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetFileAttributesW, GetFileInformationByHandle, GetVolumePathNamesForVolumeNameW,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW, GetFileInformationByHandle,
+    GetVolumePathNamesForVolumeNameW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_GET_RETRIEVAL_POINTERS, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0, STARTING_VCN_INPUT_BUFFER,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegCloseKey, RegEnumKeyExW,
-    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+    REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegEnumKeyExW, RegEnumValueW, RegQueryValueExW,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -34,43 +31,14 @@ use crate::exclusions::{
     BUILTIN_VOLUME_EXCLUSIONS, ExclusionSet, SnapshotExclusionRule, parse_files_not_to_snapshot_entry,
     wildcard_match_ci,
 };
-use crate::win::{OwnedHandle, from_wide, last_win32_error, to_wide};
+use crate::win::{
+    FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, device_io_control, from_wide, last_win32_error, open_existing_raw,
+    to_wide,
+};
 
 const MAX_WALK_DEPTH: usize = 64;
-const RETRIEVAL_BUF_WORDS: usize = 8_192; // 64 KiB, 8-byte aligned
-
-struct RegKey(HKEY);
-
-impl RegKey {
-    fn open_hklm(subkey: PCWSTR) -> Option<Self> {
-        let mut hkey: HKEY = null_mut();
-        // SAFETY: `HKEY_LOCAL_MACHINE` is a predefined root handle and `subkey` is NUL-terminated UTF-16.
-        let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &mut hkey) };
-        if status == ERROR_SUCCESS && !hkey.is_null() { Some(Self(hkey)) } else { None }
-    }
-
-    fn open_subkey(&self, name: &[u16]) -> Option<Self> {
-        let mut hkey: HKEY = null_mut();
-        // SAFETY: `self.0` is an open registry key and `name` is NUL-terminated UTF-16.
-        let status = unsafe { RegOpenKeyExW(self.0, name.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if status == ERROR_SUCCESS && !hkey.is_null() { Some(Self(hkey)) } else { None }
-    }
-
-    fn as_raw(&self) -> HKEY {
-        self.0
-    }
-}
-
-impl Drop for RegKey {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was opened via `RegOpenKeyExW` and is closed once.
-            unsafe {
-                RegCloseKey(self.0);
-            }
-        }
-    }
-}
+// 64 KiB, 8-byte aligned for `RETRIEVAL_POINTERS_BUFFER`.
+const RETRIEVAL_BUF_WORDS: usize = 8_192;
 
 struct FindHandle(HANDLE);
 
@@ -148,7 +116,7 @@ fn parse_reg_multi_sz(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-fn query_reg_dword(key: &RegKey, value_name: PCWSTR) -> Option<u32> {
+fn query_reg_dword(key: &OwnedRegKey, value_name: PCWSTR) -> Option<u32> {
     let mut val_type = 0u32;
     let mut val = 0u32;
     let mut cb = size_of::<u32>() as u32;
@@ -158,7 +126,7 @@ fn query_reg_dword(key: &RegKey, value_name: PCWSTR) -> Option<u32> {
     if status == ERROR_SUCCESS && val_type == REG_DWORD && cb == 4 { Some(val) } else { None }
 }
 
-fn query_reg_string(key: &RegKey, value_name: PCWSTR) -> Option<String> {
+fn query_reg_string(key: &OwnedRegKey, value_name: PCWSTR) -> Option<String> {
     let mut val_type = 0u32;
     let mut cb = 0u32;
     // SAFETY: Sizing query with null output buffer.
@@ -178,13 +146,14 @@ fn query_reg_string(key: &RegKey, value_name: PCWSTR) -> Option<String> {
 }
 
 fn collect_user_profiles() -> Vec<String> {
-    if let Some(settings) = RegKey::open_hklm(w!(r"SYSTEM\CurrentControlSet\Services\Vss\Settings"))
+    if let Some(settings) = OwnedRegKey::open_hklm_read(r"SYSTEM\CurrentControlSet\Services\Vss\Settings")
         && query_reg_dword(&settings, w!("DisableUserProfileExpansion")).unwrap_or(0) != 0
     {
         return Vec::new();
     }
 
-    let Some(profile_list) = RegKey::open_hklm(w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList")) else {
+    let Some(profile_list) = OwnedRegKey::open_hklm_read(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList")
+    else {
         return Vec::new();
     };
 
@@ -222,7 +191,7 @@ fn collect_user_profiles() -> Vec<String> {
         let mut subkey_wide = Vec::with_capacity(subkey_len + 1);
         subkey_wide.extend_from_slice(&name_buf[..subkey_len]);
         subkey_wide.push(0);
-        if let Some(sub) = profile_list.open_subkey(&subkey_wide)
+        if let Some(sub) = profile_list.open_subkey_read(&subkey_wide)
             && let Some(path) = query_reg_string(&sub, w!("ProfileImagePath"))
             && !path.is_empty()
         {
@@ -233,7 +202,8 @@ fn collect_user_profiles() -> Vec<String> {
 }
 
 fn read_files_not_to_snapshot_entries() -> Vec<String> {
-    let Some(key) = RegKey::open_hklm(w!(r"SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot")) else {
+    let Some(key) = OwnedRegKey::open_hklm_read(r"SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot")
+    else {
         return Vec::new();
     };
 
@@ -295,39 +265,29 @@ fn read_files_not_to_snapshot_entries() -> Vec<String> {
     entries
 }
 
-fn query_retrieval_pointers(handle: HANDLE, cluster_bytes: u64, ranges: &mut Vec<Range<u64>>) -> Result<(), u32> {
+fn query_retrieval_pointers(handle: &OwnedHandle, cluster_bytes: u64, ranges: &mut Vec<Range<u64>>) -> Result<(), u32> {
     let header_len = offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents);
     let elem_len = size_of::<RETRIEVAL_POINTERS_BUFFER_0>();
     let mut out_words = vec![0u64; RETRIEVAL_BUF_WORDS];
     let mut input = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
 
     loop {
-        let mut returned = 0u32;
-        // SAFETY: `handle` is valid, `input` is initialized, and `out_words` is 8-byte aligned and writable.
-        let ok = unsafe {
-            DeviceIoControl(
+        // SAFETY: `input` is initialized and `out_words` is 8-byte aligned and writable.
+        let (returned, more) = match unsafe {
+            device_io_control(
                 handle,
+                None,
                 FSCTL_GET_RETRIEVAL_POINTERS,
                 (&raw const input).cast(),
                 size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
                 out_words.as_mut_ptr().cast(),
                 (out_words.len() * size_of::<u64>()) as u32,
-                &mut returned,
-                null_mut(),
             )
-        };
-        let more = if ok != 0 {
-            false
-        } else {
-            let err = last_win32_error();
-            if err == ERROR_HANDLE_EOF {
-                return Ok(());
-            }
-            if err == ERROR_MORE_DATA {
-                true
-            } else {
-                return Err(err);
-            }
+        } {
+            Ok(n) => (n, false),
+            Err((ERROR_HANDLE_EOF, _)) => return Ok(()),
+            Err((ERROR_MORE_DATA, n)) => (n, true),
+            Err((err, _)) => return Err(err),
         };
 
         if (returned as usize) < header_len {
@@ -369,36 +329,18 @@ fn query_retrieval_pointers(handle: HANDLE, cluster_bytes: u64, ranges: &mut Vec
     Ok(())
 }
 
-fn open_volume_for_badclus(device_path: &str) -> Result<OwnedHandle, u32> {
-    let wide = to_wide(device_path);
-    // SAFETY: `wide` is NUL-terminated UTF-16.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            0,
-            null_mut(),
-        )
-    };
-    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned volume handle.
-    unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(last_win32_error)
-}
-
 fn collect_bad_clusters(shadow_root: &str, live_vol_dev: &str, cluster_bytes: u64, ranges: &mut Vec<Range<u64>>) {
     // NTFS forbids `CreateFileW` on `\$BadClus:$Bad`; issuing `FSCTL_GET_RETRIEVAL_POINTERS`
     // directly on the volume handle with `SeManageVolumePrivilege` returns `$BadClus:$Bad` extents.
-    let shadow_attempt =
-        open_volume_for_badclus(shadow_root).and_then(|h| query_retrieval_pointers(h.as_raw(), cluster_bytes, ranges));
+    let shadow_attempt = open_existing_raw(shadow_root, GENERIC_READ, FILE_SHARE_ALL, 0)
+        .and_then(|h| query_retrieval_pointers(&h, cluster_bytes, ranges));
     if shadow_attempt.is_ok() {
         return;
     }
 
     let live_trimmed = live_vol_dev.trim_end_matches('\\');
-    match open_volume_for_badclus(live_trimmed)
-        .and_then(|h| query_retrieval_pointers(h.as_raw(), cluster_bytes, ranges))
+    match open_existing_raw(live_trimmed, GENERIC_READ, FILE_SHARE_ALL, 0)
+        .and_then(|h| query_retrieval_pointers(&h, cluster_bytes, ranges))
     {
         Ok(()) => {}
         Err(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => {
@@ -413,41 +355,23 @@ fn collect_bad_clusters(shadow_root: &str, live_vol_dev: &str, cluster_bytes: u6
 }
 
 fn collect_file_extents(full_path: &str, cluster_bytes: u64, ranges: &mut Vec<Range<u64>>) {
-    let wide = to_wide(full_path);
+    // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following symlinks/junctions out of the shadow copy.
     let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
-    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` prevents following symlinks/junctions.
-    let mut raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            flags,
-            null_mut(),
-        )
-    };
-    if raw == INVALID_HANDLE_VALUE && last_win32_error() == ERROR_ACCESS_DENIED {
-        // SAFETY: Retry with `FILE_READ_ATTRIBUTES` for files with restrictive DACLs.
-        raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                null(),
-                OPEN_EXISTING,
-                flags,
-                null_mut(),
-            )
-        };
-    }
-    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned file handle.
-    let Some(handle) = (unsafe { OwnedHandle::from_raw(raw) }) else {
-        let err = last_win32_error();
-        if !matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
-            log::debug!("skipping exclusion file {full_path}: CreateFileW error {err}");
+    let open_res = open_existing_raw(full_path, GENERIC_READ, FILE_SHARE_ALL, flags).or_else(|err| {
+        if err == ERROR_ACCESS_DENIED {
+            open_existing_raw(full_path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, flags)
+        } else {
+            Err(err)
         }
-        return;
+    });
+    let handle = match open_res {
+        Ok(h) => h,
+        Err(err) => {
+            if !matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+                log::debug!("skipping exclusion file {full_path}: CreateFileW error {err}");
+            }
+            return;
+        }
     };
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -458,7 +382,7 @@ fn collect_file_extents(full_path: &str, cluster_bytes: u64, ranges: &mut Vec<Ra
         return;
     }
 
-    if let Err(err) = query_retrieval_pointers(handle.as_raw(), cluster_bytes, ranges)
+    if let Err(err) = query_retrieval_pointers(&handle, cluster_bytes, ranges)
         && !matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
     {
         log::debug!("FSCTL_GET_RETRIEVAL_POINTERS({full_path}) error {err}");
@@ -667,8 +591,6 @@ fn resolve_volume_drive_letters(volume_guid: &str) -> Vec<char> {
     }
 }
 
-/// Collects all excluded byte ranges on `shadow_dev`: `$BadClus:$Bad`, built-in paging/hibernation/
-/// VSS diff-area files, `FilesNotToSnapshot` registry rules, and user-configured `extra_globs`.
 pub fn collect_volume_exclusions(
     shadow_dev: &str,
     volume_guid: &str,

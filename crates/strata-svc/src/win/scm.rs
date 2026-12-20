@@ -16,7 +16,7 @@ use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
     ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR,
-    ERROR_SUCCESS, LocalFree, NO_ERROR,
+    ERROR_SUCCESS, NO_ERROR,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW,
@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Services::{
 };
 use windows_sys::core::{PWSTR, w};
 
-use crate::win::{eventlog, last_os_error, last_win32_error, to_wide, to_wide_os};
+use crate::win::{LocalFreePtr, eventlog, last_os_error, last_win32_error, to_wide, to_wide_os, win32_io_error};
 
 pub const SERVICE_NAME: &str = "MesaStrata";
 pub const DISPLAY_NAME: &str = "MesaStrata Backup Service";
@@ -72,19 +72,6 @@ impl Drop for ScHandle {
         // SAFETY: `self.0` is a valid non-null `SC_HANDLE` closed once.
         unsafe {
             CloseServiceHandle(self.0);
-        }
-    }
-}
-
-struct LocalFreeGuard(*mut c_void);
-
-impl Drop for LocalFreeGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `GetNamedSecurityInfoW` or `SetEntriesInAclW` and is freed once.
-            unsafe {
-                LocalFree(self.0);
-            }
         }
     }
 }
@@ -310,7 +297,7 @@ fn ensure_appcontainer_exe_acl(svc_exe: &Path) -> anyhow::Result<()> {
     let mut old_dacl: *mut ACL = null_mut();
     let mut raw_sd: PSECURITY_DESCRIPTOR = null_mut();
 
-    // SAFETY: `wide` is NUL-terminated UTF-16; `raw_sd` is freed via `LocalFreeGuard` below.
+    // SAFETY: `wide` is NUL-terminated UTF-16; `raw_sd` is freed via `LocalFreePtr` below.
     let status = unsafe {
         GetNamedSecurityInfoW(
             wide.as_ptr(),
@@ -327,10 +314,10 @@ fn ensure_appcontainer_exe_acl(svc_exe: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status as i32))
-            .with_context(|| format!("GetNamedSecurityInfoW({})", svc_exe.display()));
+        return Err(win32_io_error(status)).with_context(|| format!("GetNamedSecurityInfoW({})", svc_exe.display()));
     }
-    let _sd_guard = LocalFreeGuard(raw_sd);
+    // SAFETY: `GetNamedSecurityInfoW` succeeded and allocated `raw_sd` via `LocalAlloc`.
+    let _sd_guard = unsafe { LocalFreePtr::from_raw(raw_sd) };
     // A null DACL already grants full access to every principal, including AppContainers;
     // replacing it with a single ACE would lock out SYSTEM and Administrators.
     if old_dacl.is_null() {
@@ -359,12 +346,13 @@ fn ensure_appcontainer_exe_acl(svc_exe: &Path) -> anyhow::Result<()> {
     };
     let mut new_dacl: *mut ACL = null_mut();
     // SAFETY: `ea` points to live `sid_buf`, `old_dacl` points inside live `raw_sd`, and `new_dacl`
-    // is freed via `LocalFreeGuard` below.
+    // is freed via `LocalFreePtr` below.
     let status = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
     if status != ERROR_SUCCESS || new_dacl.is_null() {
-        return Err(std::io::Error::from_raw_os_error(status as i32)).context("SetEntriesInAclW(S-1-15-2-1 RX)");
+        return Err(win32_io_error(status)).context("SetEntriesInAclW(S-1-15-2-1 RX)");
     }
-    let _acl_guard = LocalFreeGuard(new_dacl.cast());
+    // SAFETY: `SetEntriesInAclW` succeeded and allocated `new_dacl` via `LocalAlloc`.
+    let _acl_guard = unsafe { LocalFreePtr::from_raw(new_dacl.cast()) };
 
     // SAFETY: `wide` is NUL-terminated UTF-16 and `new_dacl` stays live for the call.
     let status = unsafe {
@@ -379,8 +367,7 @@ fn ensure_appcontainer_exe_acl(svc_exe: &Path) -> anyhow::Result<()> {
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status as i32))
-            .with_context(|| format!("SetNamedSecurityInfoW({})", svc_exe.display()));
+        return Err(win32_io_error(status)).with_context(|| format!("SetNamedSecurityInfoW({})", svc_exe.display()));
     }
     Ok(())
 }

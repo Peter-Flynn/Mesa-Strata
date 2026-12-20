@@ -10,14 +10,14 @@ use std::ptr::{null, null_mut};
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_IO_DEVICE, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
-    FVE_E_LOCKED_VOLUME, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    FVE_E_LOCKED_VOLUME, GENERIC_READ, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
     BusTypeRAID, BusTypeSCM, BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUfs, BusTypeUsb,
-    BusTypeVirtual, BusTypeiScsi, CreateFileW, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
-    PARTITION_LDM_DATA_GUID, PARTITION_LDM_METADATA_GUID, ReadFile, STORAGE_BUS_TYPE, SetFilePointerEx,
+    BusTypeVirtual, BusTypeiScsi, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, GetVolumeNameForVolumeMountPointW,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, PARTITION_LDM_DATA_GUID, PARTITION_LDM_METADATA_GUID, ReadFile,
+    STORAGE_BUS_TYPE, SetFilePointerEx,
 };
 use windows_sys::Win32::Storage::IscsiDisc::{
     ATA_FLAGS_DATA_IN, ATA_FLAGS_USE_DMA, ATA_PASS_THROUGH_DIRECT, IOCTL_ATA_PASS_THROUGH_DIRECT,
@@ -27,7 +27,6 @@ use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
     RPC_C_IMP_LEVEL_IMPERSONATE,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DISK_EXTENT, DRIVE_LAYOUT_INFORMATION_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_STORAGE_QUERY_PROPERTY,
     PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
@@ -48,8 +47,8 @@ use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
 use crate::config::normalize_volume;
 use crate::opal_parse::parse_level0_discovery;
 use crate::win::{
-    BStr, ComGuard, ComPtr, OwnedHandle, PageAlignedBuf, format_hresult, from_wide, last_os_error, last_win32_error,
-    to_wide,
+    BStr, ComGuard, ComPtr, FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, device_io_control, format_hresult, from_wide,
+    last_os_error, open_device, to_wide, win32_io_error,
 };
 
 const FVE_SIGNATURE: &[u8; 8] = b"-FVE-FS-";
@@ -300,29 +299,10 @@ pub fn resolve_volume_guid(volume: &str) -> anyhow::Result<String> {
     resolve_canonical_volume_guid(volume).map(|(guid, _)| guid)
 }
 
-fn open_device(path: &str, access: u32, flags: u32) -> anyhow::Result<OwnedHandle> {
-    let wide = to_wide(path);
-    // SAFETY: `wide` is NUL-terminated UTF-16; no security attributes or template handle are passed.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            flags,
-            null_mut(),
-        )
-    };
-    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned kernel handle.
-    unsafe { OwnedHandle::from_raw(raw) }
-        .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("CreateFileW({path})")))
-}
-
 fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExtent>> {
     // `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` uses `FILE_ANY_ACCESS`, so `access = 0` works even on
     // locked volumes where `GENERIC_READ` would be denied before refusal checks complete.
-    let handle = open_device(volume_device, 0, 0)?;
+    let handle = open_device(volume_device, 0, FILE_SHARE_ALL, 0)?;
     let header_len = offset_of!(VOLUME_DISK_EXTENTS, Extents);
     let elem_len = size_of::<DISK_EXTENT>();
     let mut cap_extents = 8usize;
@@ -330,34 +310,36 @@ fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExtent>> 
     loop {
         let buf_len = header_len + cap_extents * elem_len;
         let mut words = vec![0u64; buf_len.div_ceil(8)];
-        let mut returned = 0u32;
         // SAFETY: `words` is 8-byte aligned and writable for `buf_len` bytes.
-        let ok = unsafe {
-            DeviceIoControl(
-                handle.as_raw(),
+        let res = unsafe {
+            device_io_control(
+                &handle,
+                None,
                 IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
                 null(),
                 0,
                 words.as_mut_ptr().cast(),
                 buf_len as u32,
-                &mut returned,
-                null_mut(),
             )
         };
         let bytes = words.as_ptr().cast::<u8>();
-        if ok == 0 {
-            let err = last_win32_error();
-            if err == ERROR_MORE_DATA && (returned as usize) >= size_of::<u32>() {
+        let returned = match res {
+            Ok(n) => n,
+            Err((ERROR_MORE_DATA, n)) if (n as usize) >= size_of::<u32>() => {
                 // SAFETY: `words` has at least 4 bytes written with `NumberOfDiskExtents`.
                 let needed = unsafe { std::ptr::read_unaligned(bytes.cast::<u32>()) } as usize;
                 if needed > cap_extents && needed <= 1024 {
                     cap_extents = needed;
                     continue;
                 }
+                return Err(win32_io_error(ERROR_MORE_DATA))
+                    .with_context(|| format!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device})"));
             }
-            return Err(last_os_error())
-                .with_context(|| format!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device})"));
-        }
+            Err((err, _)) => {
+                return Err(win32_io_error(err))
+                    .with_context(|| format!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device})"));
+            }
+        };
 
         if (returned as usize) < header_len {
             bail!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device}) returned truncated header ({returned} bytes)");
@@ -386,32 +368,29 @@ fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExtent>> 
     }
 }
 
-fn query_storage_device_bus(disk_handle: HANDLE, disk_number: u32) -> anyhow::Result<(STORAGE_BUS_TYPE, bool)> {
+fn query_storage_device_bus(disk_handle: &OwnedHandle, disk_number: u32) -> anyhow::Result<(STORAGE_BUS_TYPE, bool)> {
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceProperty,
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
     let mut buf = vec![0u8; 1024];
-    let mut returned = 0u32;
     // SAFETY: `query` is initialized and `buf` is writable for `buf.len()` bytes.
-    let ok = unsafe {
-        DeviceIoControl(
+    let returned = unsafe {
+        device_io_control(
             disk_handle,
+            None,
             IOCTL_STORAGE_QUERY_PROPERTY,
             (&raw const query).cast(),
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
             buf.as_mut_ptr().cast(),
             buf.len() as u32,
-            &mut returned,
-            null_mut(),
         )
-    };
-    if ok == 0 {
-        return Err(last_os_error()).with_context(|| {
-            format!("IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty, PhysicalDrive{disk_number})")
-        });
     }
+    .map_err(|(err, _)| {
+        anyhow::Error::new(win32_io_error(err))
+            .context(format!("IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty, PhysicalDrive{disk_number})"))
+    })?;
     let min_len = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType) + size_of::<STORAGE_BUS_TYPE>();
     if (returned as usize) < min_len {
         bail!("PhysicalDrive{disk_number}: truncated STORAGE_DEVICE_DESCRIPTOR ({returned} bytes)");
@@ -457,35 +436,33 @@ fn check_bus_type(disk_number: u32, bus_type: STORAGE_BUS_TYPE, removable_media:
     }
 }
 
-fn query_adapter_alignment(disk_handle: HANDLE) -> usize {
+fn query_adapter_alignment(disk_handle: &OwnedHandle) -> usize {
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageAdapterProperty,
         QueryType: PropertyStandardQuery,
         AdditionalParameters: [0],
     };
     let mut desc = STORAGE_ADAPTER_DESCRIPTOR::default();
-    let mut returned = 0u32;
     // SAFETY: `query` is initialized and `desc` is valid writable storage for its size.
-    let ok = unsafe {
-        DeviceIoControl(
+    let res = unsafe {
+        device_io_control(
             disk_handle,
+            None,
             IOCTL_STORAGE_QUERY_PROPERTY,
             (&raw const query).cast(),
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
             (&raw mut desc).cast(),
             size_of::<STORAGE_ADAPTER_DESCRIPTOR>() as u32,
-            &mut returned,
-            null_mut(),
         )
     };
     let min_len = offset_of!(STORAGE_ADAPTER_DESCRIPTOR, AlignmentMask) + size_of::<u32>();
-    if ok == 0 || (returned as usize) < min_len {
-        return 4096;
+    match res {
+        Ok(returned) if (returned as usize) >= min_len => (desc.AlignmentMask as usize).saturating_add(1).max(4096),
+        _ => 4096,
     }
-    (desc.AlignmentMask as usize).saturating_add(1).max(4096)
 }
 
-fn detect_dynamic_disk(disk_handle: HANDLE, disk_number: u32) -> anyhow::Result<bool> {
+fn detect_dynamic_disk(disk_handle: &OwnedHandle, disk_number: u32) -> anyhow::Result<bool> {
     let header_len = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
     let elem_len = size_of::<PARTITION_INFORMATION_EX>();
     let mut cap_parts = 16usize;
@@ -493,29 +470,28 @@ fn detect_dynamic_disk(disk_handle: HANDLE, disk_number: u32) -> anyhow::Result<
     loop {
         let buf_len = header_len + cap_parts * elem_len;
         let mut words = vec![0u64; buf_len.div_ceil(8)];
-        let mut returned = 0u32;
         // SAFETY: `words` is 8-byte aligned and writable for `buf_len` bytes.
-        let ok = unsafe {
-            DeviceIoControl(
+        let returned = match unsafe {
+            device_io_control(
                 disk_handle,
+                None,
                 IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
                 null(),
                 0,
                 words.as_mut_ptr().cast(),
                 buf_len as u32,
-                &mut returned,
-                null_mut(),
             )
-        };
-        if ok == 0 {
-            let err = last_win32_error();
-            if (err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) && cap_parts < 512 {
+        } {
+            Ok(n) => n,
+            Err((ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA, _)) if cap_parts < 512 => {
                 cap_parts *= 2;
                 continue;
             }
-            return Err(last_os_error())
-                .with_context(|| format!("IOCTL_DISK_GET_DRIVE_LAYOUT_EX(PhysicalDrive{disk_number})"));
-        }
+            Err((err, _)) => {
+                return Err(win32_io_error(err))
+                    .with_context(|| format!("IOCTL_DISK_GET_DRIVE_LAYOUT_EX(PhysicalDrive{disk_number})"));
+            }
+        };
 
         if (returned as usize) < header_len {
             bail!("IOCTL_DISK_GET_DRIVE_LAYOUT_EX(PhysicalDrive{disk_number}) returned truncated buffer");
@@ -561,9 +537,6 @@ fn detect_dynamic_disk(disk_handle: HANDLE, disk_number: u32) -> anyhow::Result<
     }
 }
 
-/// Applies WMI pkt-privacy impersonation security blanket to a COM proxy (`IWbemServices` or
-/// `IEnumWbemClassObject`).
-///
 /// # Safety
 ///
 /// `proxy` must be a valid non-null COM `IUnknown`-derived proxy pointer.
@@ -783,7 +756,7 @@ fn exec_wmi_u32_method(
 
 fn check_bitlocker_raw_boot_sector(volume_guid: &str, extent: DiskExtent) -> anyhow::Result<()> {
     let drive_path = format!(r"\\.\PhysicalDrive{}", extent.disk_number);
-    let handle = open_device(&drive_path, GENERIC_READ, FILE_FLAG_NO_BUFFERING)?;
+    let handle = open_device(&drive_path, GENERIC_READ, FILE_SHARE_ALL, FILE_FLAG_NO_BUFFERING)?;
 
     // Align down to 4 KiB for `FILE_FLAG_NO_BUFFERING` on both 512e and 4Kn disks.
     let aligned_off = extent.starting_offset & !4095u64;
@@ -821,7 +794,7 @@ enum PassthroughOutcome {
 }
 
 fn send_ata_trusted_receive(
-    handle: HANDLE,
+    handle: &OwnedHandle,
     dma_buf: &mut PageAlignedBuf,
     use_dma: bool,
 ) -> anyhow::Result<PassthroughOutcome> {
@@ -841,26 +814,22 @@ fn send_ata_trusted_receive(
     aptd.CurrentTaskFile[4] = 0x00;
     aptd.CurrentTaskFile[6] = if use_dma { ATA_CMD_TRUSTED_RECEIVE_DMA } else { ATA_CMD_TRUSTED_RECEIVE_PIO };
 
-    let mut returned = 0u32;
     // SAFETY: `aptd` has valid size and points to `dma_buf` aligned for the adapter and sized for 2048 bytes.
-    let ok = unsafe {
-        DeviceIoControl(
+    if let Err((err, _)) = unsafe {
+        device_io_control(
             handle,
+            None,
             IOCTL_ATA_PASS_THROUGH_DIRECT,
             (&raw const aptd).cast(),
             size_of::<ATA_PASS_THROUGH_DIRECT>() as u32,
             (&raw mut aptd).cast(),
             size_of::<ATA_PASS_THROUGH_DIRECT>() as u32,
-            &mut returned,
-            null_mut(),
         )
-    };
-    if ok == 0 {
-        let err = last_win32_error();
+    } {
         if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_IO_DEVICE) {
             return Ok(PassthroughOutcome::Unsupported);
         }
-        return Err(last_os_error()).context("IOCTL_ATA_PASS_THROUGH_DIRECT(TRUSTED RECEIVE)");
+        return Err(win32_io_error(err)).context("IOCTL_ATA_PASS_THROUGH_DIRECT(TRUSTED RECEIVE)");
     }
 
     let status = aptd.CurrentTaskFile[6];
@@ -887,7 +856,10 @@ fn scsi_sense_key(sense: &[u8]) -> Option<u8> {
     }
 }
 
-fn send_scsi_security_protocol_in(handle: HANDLE, dma_buf: &mut PageAlignedBuf) -> anyhow::Result<PassthroughOutcome> {
+fn send_scsi_security_protocol_in(
+    handle: &OwnedHandle,
+    dma_buf: &mut PageAlignedBuf,
+) -> anyhow::Result<PassthroughOutcome> {
     dma_buf.as_mut_slice().fill(0);
     let mut req = SptdWithSense {
         sptd: SCSI_PASS_THROUGH_DIRECT {
@@ -911,27 +883,23 @@ fn send_scsi_security_protocol_in(handle: HANDLE, dma_buf: &mut PageAlignedBuf) 
     let alloc_be = (OPAL_DISCOVERY_BYTES as u32).to_be_bytes();
     req.sptd.Cdb[6..10].copy_from_slice(&alloc_be);
 
-    let mut returned = 0u32;
     // SAFETY: `req` contains `SCSI_PASS_THROUGH_DIRECT` followed by its 64-byte sense buffer at `SenseInfoOffset`,
     // and `DataBuffer` points to `dma_buf` aligned to the adapter's `AlignmentMask` (>= 4 KiB).
-    let ok = unsafe {
-        DeviceIoControl(
+    if let Err((err, _)) = unsafe {
+        device_io_control(
             handle,
+            None,
             IOCTL_SCSI_PASS_THROUGH_DIRECT,
             (&raw const req).cast(),
             size_of::<SptdWithSense>() as u32,
             (&raw mut req).cast(),
             size_of::<SptdWithSense>() as u32,
-            &mut returned,
-            null_mut(),
         )
-    };
-    if ok == 0 {
-        let err = last_win32_error();
+    } {
         if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_IO_DEVICE) {
             return Ok(PassthroughOutcome::Unsupported);
         }
-        return Err(last_os_error()).context("IOCTL_SCSI_PASS_THROUGH_DIRECT(SECURITY PROTOCOL IN)");
+        return Err(win32_io_error(err)).context("IOCTL_SCSI_PASS_THROUGH_DIRECT(SECURITY PROTOCOL IN)");
     }
 
     match req.sptd.ScsiStatus {
@@ -961,20 +929,20 @@ fn check_tcg_opal(disk_number: u32, bus_type: STORAGE_BUS_TYPE, alignment: usize
 
     let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
     // `IOCTL_{ATA,SCSI}_PASS_THROUGH_DIRECT` require `FILE_READ_ACCESS | FILE_WRITE_ACCESS` in `ntddscsi.h`.
-    let handle = open_device(&drive_path, GENERIC_READ | GENERIC_WRITE, 0)?;
+    let handle = open_device(&drive_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_ALL, 0)?;
     let mut dma_buf = PageAlignedBuf::new_aligned(OPAL_DISCOVERY_BYTES, alignment)
         .with_context(|| format!("allocating TCG discovery DMA buffer for {drive_path}"))?;
 
     let outcome = if matches!(bus_type, BusTypeSata | BusTypeAta) {
-        match send_ata_trusted_receive(handle.as_raw(), &mut dma_buf, false)? {
+        match send_ata_trusted_receive(&handle, &mut dma_buf, false)? {
             PassthroughOutcome::Data(n) => PassthroughOutcome::Data(n),
-            PassthroughOutcome::Unsupported => match send_ata_trusted_receive(handle.as_raw(), &mut dma_buf, true)? {
+            PassthroughOutcome::Unsupported => match send_ata_trusted_receive(&handle, &mut dma_buf, true)? {
                 PassthroughOutcome::Data(n) => PassthroughOutcome::Data(n),
-                PassthroughOutcome::Unsupported => send_scsi_security_protocol_in(handle.as_raw(), &mut dma_buf)?,
+                PassthroughOutcome::Unsupported => send_scsi_security_protocol_in(&handle, &mut dma_buf)?,
             },
         }
     } else {
-        send_scsi_security_protocol_in(handle.as_raw(), &mut dma_buf)?
+        send_scsi_security_protocol_in(&handle, &mut dma_buf)?
     };
 
     let PassthroughOutcome::Data(n) = outcome else {
@@ -997,9 +965,6 @@ fn check_tcg_opal(disk_number: u32, bus_type: STORAGE_BUS_TYPE, alignment: usize
     Ok(())
 }
 
-/// Validates that `volume` (e.g. `C:\` or `\\?\Volume{uuid}\`) is eligible for Strata backup:
-/// refuses BitLocker (WMI + raw `-FVE-FS-`), USB/SD/removable-MMC buses, and active TCG Opal
-/// hardware locking, and reports physical extents plus dynamic-disk (LDM) status.
 pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
     let (volume_guid, volume_device) = resolve_canonical_volume_guid(volume)?;
     let extents = query_volume_extents(&volume_device)?;
@@ -1010,11 +975,11 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
 
     for &disk_number in &unique_disks {
         let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
-        let ro_handle = open_device(&drive_path, 0, 0)?;
-        let (bus_type, removable) = query_storage_device_bus(ro_handle.as_raw(), disk_number)?;
+        let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
+        let (bus_type, removable) = query_storage_device_bus(&ro_handle, disk_number)?;
         check_bus_type(disk_number, bus_type, removable)?;
-        let alignment = query_adapter_alignment(ro_handle.as_raw());
-        if detect_dynamic_disk(ro_handle.as_raw(), disk_number)? {
+        let alignment = query_adapter_alignment(&ro_handle);
+        if detect_dynamic_disk(&ro_handle, disk_number)? {
             is_dynamic = true;
         }
         disk_info.push((disk_number, bus_type, alignment));

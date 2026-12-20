@@ -446,58 +446,13 @@ where
 
 #[cfg(windows)]
 fn query_live_volume_size(volume_device: &str) -> anyhow::Result<u64> {
-    use std::mem::size_of;
-    use std::ptr::{null, null_mut};
-
     use windows_sys::Win32::Foundation::GENERIC_READ;
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO};
 
-    use crate::win::{OwnedHandle, last_os_error, to_wide};
+    use crate::win::{FILE_SHARE_ALL, open_device, query_disk_length};
 
     let trimmed = volume_device.trim_end_matches('\\');
-    let wide = to_wide(trimmed);
-    // SAFETY: `wide` is NUL-terminated UTF-16.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            0,
-            null_mut(),
-        )
-    };
-    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned volume handle.
-    let handle = unsafe { OwnedHandle::from_raw(raw) }
-        .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("CreateFileW({trimmed})")))?;
-
-    let mut len_info = GET_LENGTH_INFORMATION::default();
-    let mut returned = 0u32;
-    // SAFETY: `handle` is valid and `len_info` is a writable `GET_LENGTH_INFORMATION`.
-    if unsafe {
-        DeviceIoControl(
-            handle.as_raw(),
-            IOCTL_DISK_GET_LENGTH_INFO,
-            null(),
-            0,
-            (&raw mut len_info).cast(),
-            size_of::<GET_LENGTH_INFORMATION>() as u32,
-            &mut returned,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(last_os_error()).with_context(|| format!("IOCTL_DISK_GET_LENGTH_INFO({trimmed})"));
-    }
-    if len_info.Length < 0 {
-        bail!("IOCTL_DISK_GET_LENGTH_INFO({trimmed}) returned negative length {}", len_info.Length);
-    }
-    Ok(len_info.Length as u64)
+    let handle = open_device(trimmed, GENERIC_READ, FILE_SHARE_ALL, 0)?;
+    query_disk_length(&handle, None, trimmed)
 }
 
 #[cfg(windows)]
@@ -594,7 +549,8 @@ where
     let epoch = tracker.arm_snapshot(&check.volume_guid)?;
 
     let snapshot = vss::VssSnapshot::create(&check.volume_guid, cancel)?;
-    let (geom, allocated) = iocp_reader::query_volume_layout(snapshot.device_object(), block_size)?;
+    let mut layout = iocp_reader::query_volume_layout(snapshot.device_object(), block_size)?;
+    let geom = layout.geometry();
     let exclusions = exclusions_win::collect_volume_exclusions(
         snapshot.device_object(),
         &check.volume_guid,
@@ -604,11 +560,11 @@ where
         &src.exclude_globs,
     )?;
 
+    let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
     let change_map = tracker.dirty_bitmap(&check.volume_guid, epoch, allocated)?;
     ensure!(change_map.full_resync, "incremental ChangeTracker mode requires M4 dirty-block upload support");
 
-    let mut reader =
-        iocp_reader::IocpVolumeReader::open(snapshot.device_object(), block_size, change_map.dirty_blocks, exclusions)?;
+    let mut reader = iocp_reader::IocpVolumeReader::open_from_layout(layout, change_map.dirty_blocks, exclusions)?;
 
     let outcome = {
         let mut src_reader = CancellableSource { inner: &mut reader, cancel: cancel.as_ref() };

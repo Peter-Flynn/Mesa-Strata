@@ -191,8 +191,7 @@ pub use win_volume::VolumeRestoreTarget;
 #[cfg(windows)]
 mod win_volume {
     use std::io;
-    use std::mem::size_of;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use std::time::Duration;
 
     use anyhow::{Context, bail, ensure};
@@ -201,34 +200,24 @@ mod win_volume {
         ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FlushFileBuffers, OPEN_EXISTING, ReadFile, SetFilePointerEx, WriteFile,
+        FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FlushFileBuffers, ReadFile, SetFilePointerEx, WriteFile,
     };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
-        DISK_GEOMETRY, FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME,
-        GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
+        FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME,
     };
 
     use super::RestoreTarget;
     use crate::config::volume_device_path;
-    use crate::win::{OwnedHandle, PageAlignedBuf, last_os_error, last_win32_error, to_wide};
+    use crate::win::{
+        OwnedHandle, PageAlignedBuf, ioctl_no_data, last_os_error, open_device, query_disk_length, query_sector_size,
+    };
 
     const LOCK_RETRIES: usize = 5;
     const LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
 
     fn volume_err(e: anyhow::Error) -> strata_blockio::Error {
         strata_blockio::Error::Io(io::Error::other(format!("{e:#}")))
-    }
-
-    fn ioctl_no_data(handle: HANDLE, code: u32) -> Result<(), u32> {
-        let mut returned = 0u32;
-        // SAFETY: `handle` is a valid volume handle and `code` takes no input/output buffers.
-        if unsafe { DeviceIoControl(handle, code, null(), 0, null_mut(), 0, &mut returned, null_mut()) } != 0 {
-            Ok(())
-        } else {
-            Err(last_win32_error())
-        }
     }
 
     fn seek_to(handle: HANDLE, offset: u64) -> anyhow::Result<()> {
@@ -241,11 +230,6 @@ mod win_volume {
         Ok(())
     }
 
-    /// Raw Windows volume restore target (`\\?\Volume{...}` or `\\.\E:`).
-    ///
-    /// Checks `IOCTL_DISK_GET_LENGTH_INFO >= size_bytes` before issuing `FSCTL_ALLOW_EXTENDED_DASD_IO`,
-    /// `FSCTL_LOCK_VOLUME`, and `FSCTL_DISMOUNT_VOLUME`, writes sector/64K-aligned extents and zeroes
-    /// discards via `PageAlignedBuf`, and releases the volume lock cleanly on `Drop`.
     pub struct VolumeRestoreTarget {
         device_path: String,
         handle: OwnedHandle,
@@ -259,66 +243,14 @@ mod win_volume {
     impl VolumeRestoreTarget {
         pub fn open(volume: &str) -> anyhow::Result<Self> {
             let device_path = volume_device_path(volume)?;
-            let wide = to_wide(&device_path);
-            // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH`
-            // performs unbuffered sector-aligned writes directly to the dismounted volume.
-            let raw = unsafe {
-                CreateFileW(
-                    wide.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
-                    null_mut(),
-                )
-            };
-            // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned handle.
-            let handle = unsafe { OwnedHandle::from_raw(raw) }
-                .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("CreateFileW({device_path})")))?;
-
-            let mut len_info = GET_LENGTH_INFORMATION::default();
-            let mut returned = 0u32;
-            // SAFETY: `handle` is valid and `len_info` is writable.
-            if unsafe {
-                DeviceIoControl(
-                    handle.as_raw(),
-                    IOCTL_DISK_GET_LENGTH_INFO,
-                    null(),
-                    0,
-                    (&raw mut len_info).cast(),
-                    size_of::<GET_LENGTH_INFORMATION>() as u32,
-                    &mut returned,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(last_os_error()).with_context(|| format!("IOCTL_DISK_GET_LENGTH_INFO({device_path})"));
-            }
-            ensure!(len_info.Length >= 0, "negative volume length {}", len_info.Length);
-            let volume_size = len_info.Length as u64;
-
-            let mut geom = DISK_GEOMETRY::default();
-            // SAFETY: `handle` is valid and `geom` is writable.
-            let bytes_per_sector = if unsafe {
-                DeviceIoControl(
-                    handle.as_raw(),
-                    IOCTL_DISK_GET_DRIVE_GEOMETRY,
-                    null(),
-                    0,
-                    (&raw mut geom).cast(),
-                    size_of::<DISK_GEOMETRY>() as u32,
-                    &mut returned,
-                    null_mut(),
-                )
-            } != 0
-                && geom.BytesPerSector >= 512
-                && geom.BytesPerSector.is_power_of_two()
-            {
-                geom.BytesPerSector as usize
-            } else {
-                4096
-            };
+            let handle = open_device(
+                &device_path,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+            )?;
+            let volume_size = query_disk_length(&handle, None, &device_path)?;
+            let bytes_per_sector = query_sector_size(&handle, None) as usize;
 
             let io_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating volume restore I/O buffer")?;
             let zero_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating volume restore zero buffer")?;
@@ -371,13 +303,13 @@ mod win_volume {
                 return Ok(());
             }
 
-            ioctl_no_data(self.handle.as_raw(), FSCTL_ALLOW_EXTENDED_DASD_IO).map_err(|err| {
+            ioctl_no_data(&self.handle, FSCTL_ALLOW_EXTENDED_DASD_IO, None).map_err(|err| {
                 anyhow::anyhow!("FSCTL_ALLOW_EXTENDED_DASD_IO({}) failed (win32 error {err})", self.device_path)
             })?;
 
             let mut lock_err = 0u32;
             for attempt in 0..=LOCK_RETRIES {
-                match ioctl_no_data(self.handle.as_raw(), FSCTL_LOCK_VOLUME) {
+                match ioctl_no_data(&self.handle, FSCTL_LOCK_VOLUME, None) {
                     Ok(()) => {
                         self.locked = true;
                         break;
@@ -400,7 +332,7 @@ mod win_volume {
                 );
             }
 
-            ioctl_no_data(self.handle.as_raw(), FSCTL_DISMOUNT_VOLUME).map_err(|err| {
+            ioctl_no_data(&self.handle, FSCTL_DISMOUNT_VOLUME, None).map_err(|err| {
                 anyhow::anyhow!("FSCTL_DISMOUNT_VOLUME({}) failed (win32 error {err})", self.device_path)
             })?;
             Ok(())
@@ -514,7 +446,7 @@ mod win_volume {
                 unsafe {
                     FlushFileBuffers(self.handle.as_raw());
                 }
-                let _ = ioctl_no_data(self.handle.as_raw(), FSCTL_UNLOCK_VOLUME);
+                let _ = ioctl_no_data(&self.handle, FSCTL_UNLOCK_VOLUME, None);
                 self.locked = false;
             }
         }

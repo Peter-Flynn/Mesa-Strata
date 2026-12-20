@@ -15,6 +15,7 @@ pub mod refusals;
 pub mod scm;
 pub mod vss;
 
+use std::cell::UnsafeCell;
 use std::ffi::{OsStr, c_void};
 use std::marker::PhantomData;
 use std::mem::size_of;
@@ -25,8 +26,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
-    LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString,
+    SysFreeString,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -37,17 +39,25 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     WinLocalSystemSid,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
     RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
+use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Ioctl::{
+    DISK_GEOMETRY, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
+use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadPriority,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, ResetEvent, SetThreadPriority,
     THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
@@ -57,14 +67,14 @@ const THREAD_IO_PRIORITY: u32 = 22;
 const IO_PRIORITY_LOW: i32 = 1;
 const VIRTUAL_ALLOC_GRANULARITY: usize = 65_536;
 
+pub const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
 pub struct OwnedHandle(HANDLE);
 
 // SAFETY: Win32 kernel object handles are process-global opaque indices safe to move across threads.
 unsafe impl Send for OwnedHandle {}
 
 impl OwnedHandle {
-    /// Wraps a raw Win32 handle, returning `None` for null or `INVALID_HANDLE_VALUE`.
-    ///
     /// # Safety
     ///
     /// `raw` must either be null, `INVALID_HANDLE_VALUE`, or a valid, uniquely owned Win32 kernel
@@ -89,6 +99,83 @@ impl Drop for OwnedHandle {
         // SAFETY: `self.0` is a valid uniquely owned handle verified non-null and non-invalid on construction.
         unsafe {
             CloseHandle(self.0);
+        }
+    }
+}
+
+pub struct OwnedRegKey(HKEY);
+
+impl OwnedRegKey {
+    /// # Safety
+    ///
+    /// `raw` must be null or a valid, uniquely owned `HKEY` that can be closed with `RegCloseKey`.
+    pub unsafe fn from_raw(raw: HKEY) -> Option<Self> {
+        if raw.is_null() { None } else { Some(Self(raw)) }
+    }
+
+    pub fn open_hklm_read(subkey: &str) -> Option<Self> {
+        let wide = to_wide(subkey);
+        // SAFETY: `HKEY_LOCAL_MACHINE` is a predefined root handle and `wide` is NUL-terminated UTF-16.
+        unsafe { Self::open_read_raw(HKEY_LOCAL_MACHINE, wide.as_ptr()) }
+    }
+
+    pub fn open_subkey_read(&self, name_wide: &[u16]) -> Option<Self> {
+        if name_wide.last() != Some(&0) {
+            return None;
+        }
+        // SAFETY: `self.0` is an open registry key and `name_wide` is NUL-terminated UTF-16.
+        unsafe { Self::open_read_raw(self.0, name_wide.as_ptr()) }
+    }
+
+    /// # Safety
+    ///
+    /// `root` must be a valid open or predefined `HKEY` and `subkey` must point to a NUL-terminated UTF-16 string.
+    unsafe fn open_read_raw(root: HKEY, subkey: PCWSTR) -> Option<Self> {
+        let mut hkey: HKEY = null_mut();
+        // SAFETY: Caller guarantees `root` is valid and `subkey` is NUL-terminated UTF-16.
+        let status = unsafe { RegOpenKeyExW(root, subkey, 0, KEY_READ, &mut hkey) };
+        if status == ERROR_SUCCESS {
+            // SAFETY: `RegOpenKeyExW` succeeded and returned an owned registry key handle.
+            unsafe { Self::from_raw(hkey) }
+        } else {
+            None
+        }
+    }
+
+    pub fn as_raw(&self) -> HKEY {
+        self.0
+    }
+}
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid uniquely owned `HKEY` verified non-null on construction.
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+pub struct LocalFreePtr(NonNull<c_void>);
+
+impl LocalFreePtr {
+    /// # Safety
+    ///
+    /// `ptr` must be null or a valid, uniquely owned `LocalAlloc`-allocated pointer freed once via `LocalFree`.
+    pub unsafe fn from_raw(ptr: *mut c_void) -> Option<Self> {
+        NonNull::new(ptr).map(Self)
+    }
+
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for LocalFreePtr {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a uniquely owned `LocalAlloc` allocation freed once.
+        unsafe {
+            LocalFree(self.0.as_ptr());
         }
     }
 }
@@ -207,7 +294,6 @@ impl<T> Drop for ComPtr<T> {
     }
 }
 
-/// RAII wrapper around an OLE Automation `BSTR` freed with `SysFreeString`.
 pub struct BStr(BSTR);
 
 impl BStr {
@@ -237,27 +323,32 @@ impl Drop for BStr {
     }
 }
 
-pub struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+pub struct SecurityDescriptor(LocalFreePtr);
 
 impl SecurityDescriptor {
     pub fn from_sddl(sddl: &str) -> anyhow::Result<Self> {
         let wide = to_wide(sddl);
         let mut raw: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `raw` receives a `LocalAlloc` descriptor freed in `Drop`.
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `raw` receives a `LocalAlloc` descriptor freed by `LocalFreePtr`.
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), SDDL_REVISION_1, &mut raw, null_mut())
         };
-        if ok == 0 || raw.is_null() {
+        if ok == 0 {
             return Err(last_os_error())
                 .with_context(|| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW({sddl})"));
         }
-        Ok(Self(raw))
+        // SAFETY: `ConvertStringSecurityDescriptorToSecurityDescriptorW` succeeded and allocated `raw` via `LocalAlloc`.
+        let ptr = unsafe { LocalFreePtr::from_raw(raw) }.ok_or_else(|| {
+            anyhow::Error::new(last_os_error())
+                .context(format!("ConvertStringSecurityDescriptorToSecurityDescriptorW({sddl})"))
+        })?;
+        Ok(Self(ptr))
     }
 
     pub fn security_attributes(&self, inherit_handle: bool) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.0,
+            lpSecurityDescriptor: self.0.as_ptr(),
             bInheritHandle: i32::from(inherit_handle),
         }
     }
@@ -268,7 +359,7 @@ impl SecurityDescriptor {
         let mut dacl: *mut ACL = null_mut();
         let mut defaulted = 0i32;
         // SAFETY: `self.0` is a valid security descriptor allocated by Win32; out pointers are valid stack locals.
-        let ok = unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) };
+        let ok = unsafe { GetSecurityDescriptorDacl(self.0.as_ptr(), &mut present, &mut dacl, &mut defaulted) };
         if ok == 0 {
             return Err(last_os_error()).context("GetSecurityDescriptorDacl");
         }
@@ -279,22 +370,127 @@ impl SecurityDescriptor {
     }
 }
 
-impl Drop for SecurityDescriptor {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW` and is freed once.
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
-    }
-}
-
 pub fn create_manual_reset_event() -> std::io::Result<OwnedHandle> {
     // SAFETY: Anonymous manual-reset unsignaled event with default security attributes.
     let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
     // SAFETY: `CreateEventW` returns null on failure or a newly owned event handle.
     unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(last_os_error)
+}
+
+pub fn open_existing_raw(path: &str, access: u32, share_mode: u32, flags: u32) -> Result<OwnedHandle, u32> {
+    let wide = to_wide(path);
+    // SAFETY: `wide` is NUL-terminated UTF-16; no security attributes or template handle are passed.
+    let raw = unsafe { CreateFileW(wide.as_ptr(), access, share_mode, null(), OPEN_EXISTING, flags, null_mut()) };
+    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned kernel handle.
+    unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(last_win32_error)
+}
+
+pub fn open_device(path: &str, access: u32, share_mode: u32, flags: u32) -> anyhow::Result<OwnedHandle> {
+    open_existing_raw(path, access, share_mode, flags)
+        .map_err(|err| anyhow::Error::new(win32_io_error(err)).context(format!("CreateFileW({path})")))
+}
+
+/// Issues `DeviceIoControl`, executing synchronously when `overlapped_event` is `None` or
+/// waiting on the manual-reset event when `handle` was opened with `FILE_FLAG_OVERLAPPED`.
+/// Overlapped calls must run before associating `handle` with an IOCP.
+///
+/// # Safety
+///
+/// `in_buf` must be null (when `in_len == 0`) or readable for `in_len` bytes, and `out_buf`
+/// must be null (when `out_len == 0`) or writable for `out_len` bytes, satisfying the layout
+/// and alignment expected by `ioctl`.
+pub unsafe fn device_io_control(
+    handle: &OwnedHandle,
+    overlapped_event: Option<&OwnedHandle>,
+    ioctl: u32,
+    in_buf: *const c_void,
+    in_len: u32,
+    out_buf: *mut c_void,
+    out_len: u32,
+) -> Result<u32, (u32, u32)> {
+    let mut returned = 0u32;
+    let Some(event) = overlapped_event else {
+        // SAFETY: Caller guarantees `in_buf`/`out_buf` satisfy `ioctl` for `in_len`/`out_len`.
+        let ok = unsafe {
+            DeviceIoControl(handle.as_raw(), ioctl, in_buf, in_len, out_buf, out_len, &mut returned, null_mut())
+        };
+        return if ok != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) };
+    };
+
+    // SAFETY: `event` is a valid manual-reset event handle.
+    unsafe {
+        ResetEvent(event.as_raw());
+    }
+    let ov = UnsafeCell::new(OVERLAPPED { hEvent: event.as_raw(), ..Default::default() });
+    let ov_ptr = ov.get();
+    // SAFETY: Caller guarantees `in_buf`/`out_buf` satisfy `ioctl`; `ov` stays pinned behind
+    // `UnsafeCell` until `GetOverlappedResult` completes below.
+    let ok =
+        unsafe { DeviceIoControl(handle.as_raw(), ioctl, in_buf, in_len, out_buf, out_len, &mut returned, ov_ptr) };
+    if ok != 0 {
+        return Ok(returned);
+    }
+    let err = last_win32_error();
+    if err != ERROR_IO_PENDING {
+        return Err((err, returned));
+    }
+    // SAFETY: `handle` and `ov_ptr` are valid; `bWait = 1` blocks until the kernel finishes touching `ov`/buffers.
+    let ok = unsafe { GetOverlappedResult(handle.as_raw(), ov_ptr, &mut returned, 1) };
+    if ok != 0 { Ok(returned) } else { Err((last_win32_error(), returned)) }
+}
+
+pub fn ioctl_no_data(handle: &OwnedHandle, code: u32, overlapped_event: Option<&OwnedHandle>) -> Result<(), u32> {
+    // SAFETY: `code` takes no input or output buffers.
+    unsafe { device_io_control(handle, overlapped_event, code, null(), 0, null_mut(), 0) }
+        .map(|_| ())
+        .map_err(|(err, _)| err)
+}
+
+pub fn query_disk_length(
+    handle: &OwnedHandle,
+    overlapped_event: Option<&OwnedHandle>,
+    label: &str,
+) -> anyhow::Result<u64> {
+    let mut len_info = GET_LENGTH_INFORMATION::default();
+    // SAFETY: `len_info` is a writable `GET_LENGTH_INFORMATION` for `IOCTL_DISK_GET_LENGTH_INFO`.
+    unsafe {
+        device_io_control(
+            handle,
+            overlapped_event,
+            IOCTL_DISK_GET_LENGTH_INFO,
+            null(),
+            0,
+            (&raw mut len_info).cast(),
+            size_of::<GET_LENGTH_INFORMATION>() as u32,
+        )
+    }
+    .map_err(|(err, _)| {
+        anyhow::Error::new(win32_io_error(err)).context(format!("IOCTL_DISK_GET_LENGTH_INFO({label})"))
+    })?;
+    if len_info.Length < 0 {
+        bail!("IOCTL_DISK_GET_LENGTH_INFO({label}) returned negative length {}", len_info.Length);
+    }
+    Ok(len_info.Length as u64)
+}
+
+pub fn query_sector_size(handle: &OwnedHandle, overlapped_event: Option<&OwnedHandle>) -> u32 {
+    let mut geom = DISK_GEOMETRY::default();
+    // SAFETY: `geom` is a writable `DISK_GEOMETRY` for `IOCTL_DISK_GET_DRIVE_GEOMETRY`.
+    let res = unsafe {
+        device_io_control(
+            handle,
+            overlapped_event,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY,
+            null(),
+            0,
+            (&raw mut geom).cast(),
+            size_of::<DISK_GEOMETRY>() as u32,
+        )
+    };
+    match res {
+        Ok(_) if geom.BytesPerSector >= 512 && geom.BytesPerSector.is_power_of_two() => geom.BytesPerSector,
+        _ => 4096,
+    }
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -314,8 +510,6 @@ pub fn from_wide(slice: &[u16]) -> String {
     String::from_utf16_lossy(&slice[..end])
 }
 
-/// Copies a NUL-terminated UTF-16 string from a raw Win32 pointer.
-///
 /// # Safety
 ///
 /// `ptr` must be null or point to a valid, properly aligned, NUL-terminated UTF-16 string.
@@ -340,6 +534,10 @@ pub fn last_os_error() -> std::io::Error {
 pub fn last_win32_error() -> u32 {
     // SAFETY: `GetLastError` has no preconditions.
     unsafe { GetLastError() }
+}
+
+pub fn win32_io_error(code: u32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(code as i32)
 }
 
 pub fn format_hresult(hr: HRESULT) -> String {

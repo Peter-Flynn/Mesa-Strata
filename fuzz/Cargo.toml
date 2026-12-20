@@ -10,7 +10,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 postcard = { version = "1", features = ["alloc"] }
+strata-blockio = { path = "../crates/strata-blockio" }
 strata-proto = { path = "../crates/strata-proto" }
+strata-svc = { path = "../crates/strata-svc" }
 strata-zstream = { path = "../crates/strata-zstream" }
 strata-client = { path = "../crates/strata-client" }
 
@@ -54,6 +56,20 @@ bench = false
 [[bin]]
 name = "local_ipc"
 path = "fuzz_targets/local_ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_pipe"
+path = "fuzz_targets/block_pipe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opal_discovery"
+path = "fuzz_targets/opal_discovery.rs"
 test = false
 doc = false
 bench = false
