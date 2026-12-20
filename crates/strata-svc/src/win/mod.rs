@@ -1,0 +1,404 @@
+//! Shared Win32 RAII primitives, COM/privilege initialization, and I/O priority helpers.
+//!
+//! All imports stay strictly within `kernel32.dll`, `advapi32.dll`, `ole32.dll`, `oleaut32.dll`,
+//! and dynamically loaded `ntdll.dll` / `vssapi.dll` so `strata-svc.exe` carries zero static
+//! imports of `user32.dll`, `gdi32.dll`, or `shell32.dll` (required for Session-0 AppContainer).
+
+pub mod exclusions_win;
+pub mod iocp_reader;
+pub mod refusals;
+pub mod vss;
+
+use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::ptr::{NonNull, null, null_mut};
+use std::sync::OnceLock;
+
+use anyhow::{Context, bail};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, RPC_E_CHANGED_MODE,
+    RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
+};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_MANAGE_VOLUME_NAME,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
+    RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
+use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
+
+// NT `THREADINFOCLASS::ThreadIoPriority` and `IO_PRIORITY_HINT::IoPriorityLow`.
+const THREAD_IO_PRIORITY: u32 = 22;
+const IO_PRIORITY_LOW: i32 = 1;
+const VIRTUAL_ALLOC_GRANULARITY: usize = 65_536;
+
+pub struct OwnedHandle(HANDLE);
+
+// SAFETY: Win32 kernel object handles are process-global opaque indices safe to move across threads.
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    /// Wraps a raw Win32 handle, returning `None` for null or `INVALID_HANDLE_VALUE`.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must either be null, `INVALID_HANDLE_VALUE`, or a valid, uniquely owned Win32 kernel
+    /// handle that can be closed with `CloseHandle`.
+    pub unsafe fn from_raw(raw: HANDLE) -> Option<Self> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE { None } else { Some(Self(raw)) }
+    }
+
+    pub fn as_raw(&self) -> HANDLE {
+        self.0
+    }
+
+    pub fn into_raw(self) -> HANDLE {
+        let h = self.0;
+        std::mem::forget(self);
+        h
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid uniquely owned handle verified non-null and non-invalid on construction.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Page-aligned (minimum 64 KiB via `VirtualAlloc`) zero-initialized DMA/direct-I/O buffer.
+pub struct PageAlignedBuf {
+    base: NonNull<u8>,
+    data_offset: usize,
+    len: usize,
+}
+
+// SAFETY: `PageAlignedBuf` uniquely owns its `VirtualAlloc` region with no thread-local state.
+unsafe impl Send for PageAlignedBuf {}
+// SAFETY: Shared references only allow immutable reads of the owned memory region.
+unsafe impl Sync for PageAlignedBuf {}
+
+impl PageAlignedBuf {
+    pub fn new(len: usize) -> std::io::Result<Self> {
+        Self::new_aligned(len, 4096)
+    }
+
+    pub fn new_aligned(len: usize, align: usize) -> std::io::Result<Self> {
+        let req_align = align.max(4096);
+        let eff_align = if req_align.is_power_of_two() { req_align } else { req_align.next_power_of_two() };
+        let extra = if eff_align > VIRTUAL_ALLOC_GRANULARITY { eff_align } else { 0 };
+        let alloc_len = len
+            .max(1)
+            .checked_add(extra)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "buffer size overflow"))?;
+
+        // SAFETY: Passing `null()` lets the OS choose a committed, zero-filled, 64 KiB-aligned region.
+        let raw = unsafe { VirtualAlloc(null(), alloc_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        let Some(base) = NonNull::new(raw.cast::<u8>()) else {
+            return Err(last_os_error());
+        };
+        let addr = base.as_ptr() as usize;
+        let rem = addr & (eff_align - 1);
+        let data_offset = if rem == 0 { 0 } else { eff_align - rem };
+        Ok(Self { base, data_offset, len })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        // SAFETY: `data_offset + len` lies within the `VirtualAlloc` allocation.
+        unsafe { self.base.as_ptr().add(self.data_offset) }
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        // SAFETY: `data_offset + len` lies within the uniquely owned `VirtualAlloc` allocation.
+        unsafe { self.base.as_ptr().add(self.data_offset) }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `VirtualAlloc(MEM_COMMIT)` zero-initializes the entire region.
+        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self` uniquely owns the zero-initialized region of at least `self.len` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
+    }
+}
+
+impl Drop for PageAlignedBuf {
+    fn drop(&mut self) {
+        // SAFETY: `self.base` was returned by `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT, ...)` and
+        // `dwSize = 0` with `MEM_RELEASE` releases the entire allocation once.
+        unsafe {
+            VirtualFree(self.base.as_ptr().cast(), 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[repr(C)]
+struct IUnknownVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+/// Generic RAII wrapper for COM interface pointers whose first vtable entries match `IUnknown`.
+pub struct ComPtr<T>(NonNull<T>);
+
+impl<T> ComPtr<T> {
+    /// Takes ownership of an existing COM interface reference without calling `AddRef`.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be null or point to a valid COM object whose first field is a pointer to a
+    /// vtable starting with `IUnknown` (`QueryInterface`, `AddRef`, `Release`), and the caller
+    /// must transfer one reference count to this `ComPtr`.
+    pub unsafe fn from_raw(ptr: *mut T) -> Option<Self> {
+        NonNull::new(ptr).map(Self)
+    }
+
+    pub fn as_raw(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+}
+
+impl<T> Drop for ComPtr<T> {
+    fn drop(&mut self) {
+        // SAFETY: `from_raw` guarantees `self.0` points to a COM interface starting with an
+        // `IUnknown`-compatible vtable pointer and that we hold one reference to release.
+        unsafe {
+            let vtbl = *(self.0.as_ptr() as *const *const IUnknownVtbl);
+            ((*vtbl).release)(self.0.as_ptr().cast());
+        }
+    }
+}
+
+/// RAII wrapper around an OLE Automation `BSTR` freed with `SysFreeString`.
+pub struct BStr(BSTR);
+
+impl BStr {
+    pub fn new(s: &str) -> anyhow::Result<Self> {
+        let wide = to_wide(s);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+        let raw = unsafe { SysAllocString(wide.as_ptr()) };
+        if raw.is_null() {
+            bail!("SysAllocString failed (out of memory)");
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn as_raw(&self) -> BSTR {
+        self.0
+    }
+}
+
+impl Drop for BStr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `SysAllocString` and is freed exactly once.
+            unsafe {
+                SysFreeString(self.0);
+            }
+        }
+    }
+}
+
+pub fn to_wide(s: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = s.encode_utf16().collect();
+    out.push(0);
+    out
+}
+
+pub fn from_wide(slice: &[u16]) -> String {
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end])
+}
+
+/// Copies a NUL-terminated UTF-16 string from a raw Win32 pointer.
+///
+/// # Safety
+///
+/// `ptr` must be null or point to a valid, properly aligned, NUL-terminated UTF-16 string.
+pub unsafe fn from_wide_ptr(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: Caller guarantees `ptr` is valid through its terminating NUL code unit.
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `ptr` is valid for `len` contiguous `u16` elements.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice)
+}
+
+pub fn last_os_error() -> std::io::Error {
+    std::io::Error::last_os_error()
+}
+
+pub fn last_win32_error() -> u32 {
+    // SAFETY: `GetLastError` has no preconditions.
+    unsafe { GetLastError() }
+}
+
+pub fn format_hresult(hr: HRESULT) -> String {
+    format!("0x{:08X}", hr as u32)
+}
+
+fn enable_single_privilege(token: HANDLE, name: PCWSTR, label: &str) -> anyhow::Result<()> {
+    let mut luid = LUID { LowPart: 0, HighPart: 0 };
+    // SAFETY: `name` is a static NUL-terminated privilege name and `luid` is a valid out-pointer.
+    let ok = unsafe { LookupPrivilegeValueW(null(), name, &mut luid) };
+    if ok == 0 {
+        return Err(last_os_error()).with_context(|| format!("LookupPrivilegeValueW({label})"));
+    }
+
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+    };
+    // SAFETY: `token` is a valid token handle opened with `TOKEN_ADJUST_PRIVILEGES` and `tp` is initialized.
+    let ok = unsafe { AdjustTokenPrivileges(token, 0, &tp, 0, null_mut(), null_mut()) };
+    if ok == 0 {
+        return Err(last_os_error()).with_context(|| format!("AdjustTokenPrivileges({label})"));
+    }
+    if last_win32_error() == ERROR_NOT_ALL_ASSIGNED {
+        bail!("privilege {label} is not held by the current process token (ERROR_NOT_ALL_ASSIGNED)");
+    }
+    Ok(())
+}
+
+pub fn enable_privileges() -> anyhow::Result<()> {
+    let mut raw_token: HANDLE = null_mut();
+    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `raw_token` is a valid out-pointer.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut raw_token) };
+    if ok == 0 {
+        return Err(last_os_error()).context("OpenProcessToken");
+    }
+    // SAFETY: `OpenProcessToken` succeeded and returned an owned token handle.
+    let token = unsafe { OwnedHandle::from_raw(raw_token) }.context("OpenProcessToken returned invalid handle")?;
+
+    enable_single_privilege(token.as_raw(), SE_BACKUP_NAME, "SeBackupPrivilege")?;
+    enable_single_privilege(token.as_raw(), SE_MANAGE_VOLUME_NAME, "SeManageVolumePrivilege")?;
+    Ok(())
+}
+
+static COM_SECURITY_INIT: OnceLock<Result<(), HRESULT>> = OnceLock::new();
+
+fn init_com_security() -> anyhow::Result<()> {
+    let res = *COM_SECURITY_INIT.get_or_init(|| {
+        // SAFETY: Standard process-wide COM security setup with default server auth and dynamic cloaking.
+        let hr = unsafe {
+            CoInitializeSecurity(
+                null_mut(),
+                -1,
+                null(),
+                null(),
+                RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                null(),
+                EOAC_DYNAMIC_CLOAKING as u32,
+                null(),
+            )
+        };
+        if hr >= 0 || hr == RPC_E_TOO_LATE { Ok(()) } else { Err(hr) }
+    });
+    res.map_err(|hr| anyhow::anyhow!("CoInitializeSecurity failed with HRESULT {}", format_hresult(hr)))
+}
+
+/// Per-thread COM MTA initialization guard calling `CoUninitialize` only when this guard initialized COM.
+pub struct ComGuard {
+    should_uninit: bool,
+    // COM apartment lifetime is strictly thread-affine.
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl ComGuard {
+    pub fn init() -> anyhow::Result<Self> {
+        // SAFETY: Initializing COM in MTA mode on the current thread with reserved pointer null.
+        let hr = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
+        let should_uninit = match hr {
+            S_OK | S_FALSE => true,
+            // Thread already initialized COM in another apartment; Microsoft forbids calling CoUninitialize.
+            RPC_E_CHANGED_MODE => false,
+            other if other < 0 => {
+                bail!("CoInitializeEx(COINIT_MULTITHREADED) failed with HRESULT {}", format_hresult(other));
+            }
+            _ => true,
+        };
+        let guard = Self { should_uninit, _not_send: PhantomData };
+        init_com_security()?;
+        Ok(guard)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Matches the successful `CoInitializeEx` call on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Lowers thread CPU and I/O priority without using `THREAD_MODE_BACKGROUND_BEGIN` / `IoPriorityVeryLow`,
+/// which can starve on busy Windows volumes. Failures are non-fatal warnings.
+pub fn set_low_io_priority() {
+    type NtSetInformationThreadFn = unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
+
+    // SAFETY: `ntdll.dll` is permanently loaded in every Win32 process; `GetModuleHandleW` does not increment refcount.
+    let ntdll = unsafe { GetModuleHandleW(w!("ntdll.dll")) };
+    if ntdll.is_null() {
+        log::warn!("GetModuleHandleW(ntdll.dll) failed: {}", last_os_error());
+    } else {
+        // SAFETY: `ntdll` is a valid loaded module and the symbol name is NUL-terminated ASCII.
+        let proc = unsafe { GetProcAddress(ntdll, c"NtSetInformationThread".as_ptr().cast()) };
+        if let Some(raw_fn) = proc {
+            // SAFETY: `NtSetInformationThread` has the standard NT `extern "system"` 4-arg signature.
+            let nt_set_info: NtSetInformationThreadFn = unsafe { std::mem::transmute(raw_fn) };
+            let prio = IO_PRIORITY_LOW;
+            // SAFETY: Passing `ThreadIoPriority (22)` with a 4-byte `IO_PRIORITY_HINT` (`IoPriorityLow = 1`)
+            // on the current thread pseudo-handle.
+            let status = unsafe {
+                nt_set_info(
+                    GetCurrentThread(),
+                    THREAD_IO_PRIORITY,
+                    (&raw const prio).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                )
+            };
+            if status < 0 {
+                log::warn!("NtSetInformationThread(ThreadIoPriority=IoPriorityLow) returned 0x{:08X}", status as u32);
+            }
+        } else {
+            log::warn!("NtSetInformationThread export not found in ntdll.dll");
+        }
+    }
+
+    // SAFETY: `GetCurrentThread()` returns the current thread pseudo-handle; `THREAD_PRIORITY_BELOW_NORMAL` is valid.
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    if ok == 0 {
+        log::warn!("SetThreadPriority(THREAD_PRIORITY_BELOW_NORMAL) failed: {}", last_os_error());
+    }
+}

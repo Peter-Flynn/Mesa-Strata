@@ -9,7 +9,7 @@ nix build -L .#checks.x86_64-linux.{fmt,clippy,package,vm-backup-restore,vm-cras
 ```
 
 Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + Windows cross-check):
-`cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check -p strata-proto -p strata-blockio --target x86_64-pc-windows-gnu`, `cargo check --manifest-path fuzz/Cargo.toml`.
+`cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo clippy -p strata-proto -p strata-blockio -p strata-svc --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/strata-svc.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `cargo check --manifest-path fuzz/Cargo.toml`.
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 
@@ -48,5 +48,24 @@ nix build -L .#checks.x86_64-linux.vm-crash-resume
 ```
 
 Expected: exit status 0; all six subtests pass ("server power cut mid-stream leaves resumable state", "client power cut during the resumed run advances the resume token", "next run resumes and completes", "restored data matches", "block backup client power cut after checkpoint leaves strata:in_progress", and "block resume rebuilds stale hashes.l1, repairs reverted blocks, and commits intact").
+
+Latest result: not run yet.
+
+## Windows Win32 refusals, dynamic VSS COM, exclusions, and QD=32 IOCP volume reader
+
+Verifies `strata_svc::win` (`refusals`, `vss`, `exclusions_win`, `iocp_reader`) on a native Windows 11 Enterprise Hyper-V Gen 2 VM under `LocalSystem` / elevated Administrator:
+- **Refusals:** WMI `Win32_EncryptableVolume` + raw `\\.\PhysicalDriveN` `"-FVE-FS-"` refusal (including Win11 24H2/25H2 clear-key Auto-DE), USB/SD/removable-MMC bus refusal while permitting VHDX SCSI/NVMe/SATA/soldered eMMC, TCG Opal NVMe/SCSI `0xA2` and SATA `0x5C`/`0x5D` passthrough cleanly passing on non-TCG VHDX and refusing locked Opal devices, and MBR `0x42` / GPT LDM dynamic-disk detection.
+- **Dynamic VSS COM:** `LoadLibraryExW(vssapi.dll, LOAD_LIBRARY_SEARCH_SYSTEM32)`, `VSS_CTX_BACKUP` (auto-recovery ON), `VSS_BT_COPY` (`bBackupBootableSystemState = true`), `IVssAsync` polling + cancellation, `VssFreeSnapshotPropertiesInternal`, and zero leaked shadow copies (`vssadmin list shadows`) on both `complete(true)` and early `Drop`/error paths.
+- **Exclusions & QD=32 IOCP reader:** `SeBackupPrivilege` + `SeManageVolumePrivilege` volume-handle `$BadClus:$Bad`, `pagefile.sys` (`ERROR_FILE_NOT_FOUND` tolerated) / `swapfile.sys` / `hiberfil.sys` / VSS diff-area / `FilesNotToSnapshot` reparse-free walk, `FSCTL_ALLOW_EXTENDED_DASD_IO` reaching the partition-end NTFS backup boot sector, `FSCTL_GET_VOLUME_BITMAP` pagination + ReFS/FAT `all_allocated` fallback, `NtSetInformationThread(ThreadIoPriority=22, IoPriorityLow=1)` + `THREAD_PRIORITY_BELOW_NORMAL`, QD=32 LBA-ordered reads with sub-64 KiB partial exclusion zeroing, and 64 KiB error-split reporting on media errors.
+
+The Linux dev sandbox has no Windows kernel, WMI, VSS service, or Hyper-V Gen 2 VM.
+
+```powershell
+# Run on the Windows 11 Enterprise Hyper-V Gen 2 VM (elevated / LocalSystem) after building with MSVC:
+cargo test -p strata-svc --target x86_64-pc-windows-msvc
+vssadmin list shadows
+```
+
+Expected: zero leaked shadow copies after snapshot creation/completion/drop; BitLocker and USB/SD volumes refused; VHDX NTFS volume snapshot reads match live volume clusters including the partition-end backup boot sector with excluded extents zeroed.
 
 Latest result: not run yet.
