@@ -13,6 +13,10 @@ struct Args {
     console: bool,
     #[arg(long, hide = true)]
     net_child: bool,
+    #[arg(long, hide = true)]
+    ctl_handle: Option<usize>,
+    #[arg(long, hide = true)]
+    data_handle: Option<usize>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -27,11 +31,17 @@ fn main() -> anyhow::Result<()> {
 
     #[cfg(not(windows))]
     {
+        let _ = (args.ctl_handle, args.data_handle);
         bail!("strata-svc is only supported on Windows");
     }
 
     #[cfg(windows)]
     {
-        bail!("strata-svc Windows runtime is not yet wired");
+        if args.net_child {
+            let ctl = args.ctl_handle.ok_or_else(|| anyhow::anyhow!("--net-child requires --ctl-handle"))?;
+            let data = args.data_handle.ok_or_else(|| anyhow::anyhow!("--net-child requires --data-handle"))?;
+            return strata_svc::net_child::run_net_child_handles(ctl, data);
+        }
+        bail!("strata-svc Windows SCM runtime is not yet wired");
     }
 }

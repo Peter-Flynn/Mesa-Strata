@@ -1,27 +1,37 @@
 //! Shared Win32 RAII primitives, COM/privilege initialization, and I/O priority helpers.
 //!
-//! All imports stay strictly within `kernel32.dll`, `advapi32.dll`, `ole32.dll`, `oleaut32.dll`,
-//! and dynamically loaded `ntdll.dll` / `vssapi.dll` so `strata-svc.exe` carries zero static
-//! imports of `user32.dll`, `gdi32.dll`, or `shell32.dll` (required for Session-0 AppContainer).
+//! All imports stay strictly within `kernel32.dll`, `advapi32.dll`, `crypt32.dll`, `userenv.dll`,
+//! `ole32.dll`, `oleaut32.dll`, and dynamically loaded `ntdll.dll` / `vssapi.dll` so
+//! `strata-svc.exe` carries zero static imports of `user32.dll`, `gdi32.dll`, or `shell32.dll`
+//! (required for Session-0 AppContainer).
 
+pub mod appcontainer;
+pub mod dpapi;
 pub mod exclusions_win;
 pub mod iocp_reader;
+pub mod pipe;
 pub mod refusals;
 pub mod vss;
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::marker::PhantomData;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, RPC_E_CHANGED_MODE,
-    RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree,
+    RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_MANAGE_VOLUME_NAME,
-    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    ACL, AdjustTokenPrivileges, GetSecurityDescriptorDacl, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    PSECURITY_DESCRIPTOR, SE_BACKUP_NAME, SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
@@ -32,7 +42,8 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadPriority,
+    THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
 
@@ -221,8 +232,74 @@ impl Drop for BStr {
     }
 }
 
+pub struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl SecurityDescriptor {
+    pub fn from_sddl(sddl: &str) -> anyhow::Result<Self> {
+        let wide = to_wide(sddl);
+        let mut raw: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `raw` receives a `LocalAlloc` descriptor freed in `Drop`.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), SDDL_REVISION_1, &mut raw, null_mut())
+        };
+        if ok == 0 || raw.is_null() {
+            return Err(last_os_error())
+                .with_context(|| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW({sddl})"));
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn security_attributes(&self, inherit_handle: bool) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: i32::from(inherit_handle),
+        }
+    }
+
+    /// Returns the DACL pointer inside this security descriptor; valid only while `self` is alive.
+    pub fn dacl(&self) -> anyhow::Result<*mut ACL> {
+        let mut present = 0i32;
+        let mut dacl: *mut ACL = null_mut();
+        let mut defaulted = 0i32;
+        // SAFETY: `self.0` is a valid security descriptor allocated by Win32; out pointers are valid stack locals.
+        let ok = unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) };
+        if ok == 0 {
+            return Err(last_os_error()).context("GetSecurityDescriptorDacl");
+        }
+        if present == 0 || dacl.is_null() {
+            bail!("security descriptor does not contain a DACL");
+        }
+        Ok(dacl)
+    }
+}
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW` and is freed once.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+pub fn create_manual_reset_event() -> std::io::Result<OwnedHandle> {
+    // SAFETY: Anonymous manual-reset unsignaled event with default security attributes.
+    let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+    // SAFETY: `CreateEventW` returns null on failure or a newly owned event handle.
+    unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(last_os_error)
+}
+
 pub fn to_wide(s: &str) -> Vec<u16> {
     let mut out: Vec<u16> = s.encode_utf16().collect();
+    out.push(0);
+    out
+}
+
+pub fn to_wide_os(s: &OsStr) -> Vec<u16> {
+    let mut out: Vec<u16> = s.encode_wide().collect();
     out.push(0);
     out
 }

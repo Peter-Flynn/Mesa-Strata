@@ -1876,6 +1876,256 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use strata_blockio::resync::ResyncSource;
+    use strata_proto::crypto::{RestoreToken, Role};
+    use strata_proto::msg::{BlockGeometry, SourceKind};
+    use strata_proto::session::Compression;
+    use strata_svc::backup::{ClientAuth, NetSession, run_block_backup};
+    use strata_svc::net_child::run_net_child;
+    use strata_svc::restore::{FileRestoreTarget, run_block_restore};
+
+    struct DuplexPipe {
+        r: File,
+        w: File,
+    }
+
+    impl DuplexPipe {
+        fn pair() -> anyhow::Result<(Self, Self)> {
+            let (a_r, b_w) = strata_zfs::pipe()?;
+            let (b_r, a_w) = strata_zfs::pipe()?;
+            Ok((Self { r: File::from(a_r), w: File::from(a_w) }, Self { r: File::from(b_r), w: File::from(b_w) }))
+        }
+    }
+
+    impl Read for DuplexPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.r.read(buf)
+        }
+    }
+
+    impl Write for DuplexPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.w.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.w.flush()
+        }
+    }
+
+    struct SliceSrc<'a>(&'a [u8]);
+    impl ResyncSource for SliceSrc<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            let off = offset as usize;
+            buf.copy_from_slice(&self.0[off..off + buf.len()]);
+            Ok(())
+        }
+    }
+
+    // Flips one byte inside the payload of the first ReadOp::Extent frame on the data pipe
+    // to prove client-side XXH3-128 verification catches server-side data corruption.
+    struct CorruptFirstExtent<D> {
+        inner: D,
+        buf: Vec<u8>,
+        pos: usize,
+        corrupted: bool,
+    }
+
+    impl<D: Read + Write> Read for CorruptFirstExtent<D> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if !self.corrupted && self.pos == self.buf.len() {
+                let mut hdr = [0u8; 4];
+                self.inner.read_exact(&mut hdr)?;
+                let len = u32::from_le_bytes(hdr) as usize;
+                let mut body = vec![0u8; len];
+                self.inner.read_exact(&mut body)?;
+                // Tag 1 = ReadOp::Extent; flip the last byte (payload byte) so hash verification fails.
+                if body.first() == Some(&1) && body.len() > 16 {
+                    let last = body.len() - 1;
+                    body[last] ^= 0xFF;
+                    self.corrupted = true;
+                }
+                self.buf.clear();
+                self.buf.extend_from_slice(&hdr);
+                self.buf.extend_from_slice(&body);
+                self.pos = 0;
+            }
+            if self.pos < self.buf.len() {
+                let n = (self.buf.len() - self.pos).min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            self.inner.read(out)
+        }
+    }
+
+    impl<D: Read + Write> Write for CorruptFirstExtent<D> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    type SvcPipeSession = (NetSession<DuplexPipe, DuplexPipe>, std::thread::JoinHandle<anyhow::Result<()>>);
+
+    fn spawn_svc_session(w: &World, auth: &ClientAuth) -> anyhow::Result<SvcPipeSession> {
+        let (p_ctl, mut c_ctl) = DuplexPipe::pair()?;
+        let (p_data, mut c_data) = DuplexPipe::pair()?;
+        // Zero keys or restore tokens are moved into the sandboxed network worker thread.
+        let child = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+        let mut sess = NetSession::connect(
+            p_ctl,
+            p_data,
+            &format!("127.0.0.1:{}", w.port),
+            w.server_pubkey,
+            "nas",
+            Compression::Fast,
+            auth,
+        )?;
+        sess.set_busy_retry_scale(0.01);
+        Ok((sess, child))
+    }
+
+    let w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 4096u32;
+
+    // 1. ReadWrite session over OS pipes: full backup + checkpoint + incremental resync + discard.
+    let img1 = make_block_image(48 * bs as usize + 1234, bs as usize, 0x31);
+    let mut img2 = img1.clone();
+    img2.resize(64 * bs as usize + 500, 0);
+    img2[2 * bs as usize..3 * bs as usize].fill(0xAA);
+    img2[3 * bs as usize..4 * bs as usize].fill(0);
+    img2[52 * bs as usize..54 * bs as usize].fill(0x55);
+    img2[64 * bs as usize..].fill(0x77);
+
+    let (s1, s2) = {
+        let (mut sess, child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
+        ensure!(sess.role() == Role::ReadWrite);
+
+        let out1 = run_block_backup(
+            &mut sess,
+            "winvol",
+            BlockGeometry { size_bytes: img1.len() as u64, block_size: bs },
+            Some(900),
+            &mut SliceSrc(&img1),
+            64 * 1024,
+        )?;
+        ensure!(out1.stats.blocks_sent > 0 && out1.stats.checkpoints > 0, "expected blocks+checkpoints: {out1:?}");
+
+        let out2 = run_block_backup(
+            &mut sess,
+            "winvol",
+            BlockGeometry { size_bytes: img2.len() as u64, block_size: bs },
+            Some(900),
+            &mut SliceSrc(&img2),
+            256 * 1024,
+        )?;
+        ensure!(out2.stats.groups_matched >= 1, "expected unchanged L1 groups skipped: {out2:?}");
+        ensure!(out2.stats.blocks_discarded >= 1, "expected Discard on zeroed block: {out2:?}");
+
+        let sources = sess.list_sources()?;
+        ensure!(sources.iter().any(|s| s.name == "winvol" && s.kind == SourceKind::Block && s.snapshots == 2));
+        let snaps = sess.list_snapshots("winvol")?;
+        ensure!(snaps.len() == 2 && snaps[0].name == out1.snapshot && snaps[1].name == out2.snapshot);
+
+        // Full restore via FileRestoreTarget must match img2 byte for byte.
+        let full_path = w.path("svc-full.img");
+        let mut full_target = FileRestoreTarget::new(&full_path);
+        let full_st = run_block_restore(&mut sess, "winvol", &out2.snapshot, &mut full_target, false, false)?;
+        ensure!(full_st.size_bytes == img2.len() as u64 && full_st.blocks_written > 0);
+        ensure!(std::fs::read(&full_path)? == img2, "Full restore mismatch");
+
+        drop(sess);
+        child.join().expect("net_child thread panicked")?;
+        (out1.snapshot, out2.snapshot)
+    };
+
+    // 2. Role::RestoreOnly via ephemeral RestoreToken: reject --replace before mutating target,
+    //    succeed on --delta restore, and verify corrupted-block XXH3-128 rejection.
+    let tok_str = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let token = RestoreToken::parse(&tok_str).map_err(anyhow::Error::msg)?;
+    {
+        let (mut ro_sess, ro_child) = spawn_svc_session(&w, &ClientAuth::RestoreToken(token.clone()))?;
+        ensure!(ro_sess.role() == Role::RestoreOnly);
+
+        let sentinel = b"untouched-target-sentinel";
+        let replace_path = w.path("svc-ro-replace.img");
+        std::fs::write(&replace_path, sentinel)?;
+        let mut replace_target = FileRestoreTarget::new(&replace_path);
+        let err = run_block_restore(&mut ro_sess, "winvol", &s1, &mut replace_target, false, true)
+            .expect_err("RestoreOnly --replace must be rejected");
+        ensure!(err.to_string().contains("--replace requires a ReadWrite key"), "{err}");
+        ensure!(std::fs::read(&replace_path)? == sentinel, "RestoreOnly --replace mutated target");
+
+        // Delta restore starting from img1 with extra corruption must restore exact img2.
+        let delta_path = w.path("svc-ro-delta.img");
+        let mut local = img1.clone();
+        local[16 * bs as usize..17 * bs as usize].fill(0xEE);
+        std::fs::write(&delta_path, &local)?;
+        let mut delta_target = FileRestoreTarget::new(&delta_path);
+        let d_st = run_block_restore(&mut ro_sess, "winvol", &s2, &mut delta_target, true, false)?;
+        ensure!(d_st.blocks_unchanged > 0 && d_st.blocks_discarded >= 1, "expected delta savings: {d_st:?}");
+        ensure!(std::fs::read(&delta_path)? == img2, "RestoreOnly --delta mismatch");
+
+        drop(ro_sess);
+        ro_child.join().expect("ro net_child thread panicked")?;
+    }
+
+    // 3. Corrupted block over data pipe rejected via XXH3-128 before mutating target.
+    {
+        let (p_ctl, mut c_ctl) = DuplexPipe::pair()?;
+        let (p_data, mut c_data) = DuplexPipe::pair()?;
+        let bad_child = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+        let corrupt_data = CorruptFirstExtent { inner: p_data, buf: Vec::new(), pos: 0, corrupted: false };
+        let mut bad_sess = NetSession::connect(
+            p_ctl,
+            corrupt_data,
+            &format!("127.0.0.1:{}", w.port),
+            w.server_pubkey,
+            "nas",
+            Compression::Fast,
+            &ClientAuth::RestoreToken(token),
+        )?;
+        let corrupt_path = w.path("svc-corrupt.img");
+        let mut sentinel = img2.clone();
+        // Block 2 is non-zero (0xAA) in img2; mutating it forces a Ranges Extent fetch for block 2.
+        sentinel[2 * bs as usize..3 * bs as usize].fill(0x99);
+        std::fs::write(&corrupt_path, &sentinel)?;
+        let mut target = FileRestoreTarget::new(&corrupt_path);
+        let err = run_block_restore(&mut bad_sess, "winvol", &s2, &mut target, true, false)
+            .expect_err("corrupted block must fail XXH3-128 verification");
+        ensure!(err.to_string().contains("hash mismatch"), "{err}");
+        ensure!(std::fs::read(&corrupt_path)? == sentinel, "target mutated despite corrupted block");
+        drop(bad_sess);
+        let _ = bad_child.join();
+    }
+
+    // 4. ReadWrite --delta --replace restores S1 and records server rebase marker.
+    {
+        let (mut rw_sess, rw_child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed))?;
+        let replace_path = w.path("svc-rw-replace.img");
+        std::fs::write(&replace_path, &img2)?;
+        let mut target = FileRestoreTarget::new(&replace_path);
+        run_block_restore(&mut rw_sess, "winvol", &s1, &mut target, true, true)?;
+        ensure!(std::fs::read(&replace_path)? == img1, "ReadWrite --replace mismatch");
+        ensure!(
+            w.server.get_prop("tank/strata/nas/blk", "strata:rebase:winvol")?.is_some(),
+            "ReadWrite --replace did not record server rebase"
+        );
+        drop(rw_sess);
+        rw_child.join().expect("rw net_child thread panicked")?;
+    }
+
+    w.reap_netds();
+    Ok(())
+}
+
 fn parse_worker_fds() -> anyhow::Result<(std::os::fd::RawFd, std::os::fd::RawFd)> {
     let mut tcp = None;
     let mut zfsd = None;
@@ -1943,6 +2193,7 @@ fn main() {
         ("client_block_file_lifecycle_and_delta_restore", t_client_block_file_lifecycle_and_delta_restore),
         ("client_block_replace_and_rebase", t_client_block_replace_and_rebase),
         ("client_block_crash_after_checkpoint_resumes", t_client_block_crash_after_checkpoint_resumes),
+        ("svc_net_child_block_backup_and_restore", t_svc_net_child_block_backup_and_restore),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let mut failed = 0;

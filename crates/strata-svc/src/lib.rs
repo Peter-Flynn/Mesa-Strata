@@ -1,9 +1,12 @@
+pub mod backup;
 pub mod bitmap;
 pub mod coalesce;
 pub mod config;
 pub mod exclusions;
 pub mod ipc;
+pub mod net_child;
 pub mod opal_parse;
+pub mod restore;
 pub mod schedule;
 pub mod tracker;
 #[cfg(windows)]

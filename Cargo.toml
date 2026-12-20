@@ -26,6 +26,7 @@ strata-zfs = { path = "crates/strata-zfs" }
 strata-zfsd = { path = "crates/strata-zfsd" }
 strata-netd = { path = "crates/strata-netd" }
 strata-client = { path = "crates/strata-client" }
+strata-svc = { path = "crates/strata-svc" }
 
 anyhow = "1"
 aws-lc-rs = "1"

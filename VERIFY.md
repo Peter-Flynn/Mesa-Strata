@@ -69,3 +69,24 @@ vssadmin list shadows
 Expected: zero leaked shadow copies after snapshot creation/completion/drop; BitLocker and USB/SD volumes refused; VHDX NTFS volume snapshot reads match live volume clusters including the partition-end backup boot sector with excluded extents zeroed.
 
 Latest result: not run yet.
+
+## Windows Session-0 AppContainer sandbox, overlapped pipes, DPAPI custody, and volume backup/restore
+
+Verifies `strata_svc::win::{pipe, appcontainer, dpapi}`, `backup::backup_volume_source`, and `restore::VolumeRestoreTarget` on a native Windows 11 Enterprise Hyper-V Gen 2 VM under `LocalSystem` (Session 0):
+- **Overlapped pipes:** CSPRNG `\\.\pipe\strata-<hex>` session pipe pairs (`D:P(A;;GA;;;SY)`, `PIPE_REJECT_REMOTE_CLIENTS`, inherited client handle with `SECURITY_ANONYMOUS`) and `\\.\pipe\strata-svc` admin pipe (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`), `CancelIoEx` cancellation, and non-admin access denial.
+- **Session-0 `LocalService` AppContainer (`MesaStrata.NetChild`):** `LogonUserW("LocalService")` + `CreateAppContainerProfile` / `DeriveAppContainerSidFromAppContainerName`, strictly `WinCapabilityInternetClientSid` + `WinCapabilityPrivateNetworkClientServerSid`, `HANDLE_LIST` (2 pipe handles only), `JOB_LIST` (`KILL_ON_JOB_CLOSE | ACTIVE_PROCESS=1 | UILIMIT_ALL`), pre-resume `TokenIsAppContainer != 0` & `IsProcessInJob != 0` checks, zero static `user32`/`gdi32`/`shell32` imports (`dumpbin /imports strata-svc.exe`), and immediate child termination on `NetChildHandle` drop.
+- **DPAPI & protected ACLs:** `%ProgramData%\Strata` DACL (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` verified via `icacls`), `CryptProtectData`/`CryptUnprotectData` (`CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`, domain entropy), and atomic `MoveFileExW` key persistence.
+- **Volume backup & restore:** `backup_volume_source` end-to-end (refusal check -> `ChangeTracker` -> VSS `VSS_BT_COPY` -> exclusions -> QD=32 IOCP -> AppContainer `--net-child` -> server `Committed` -> `vss.complete(true)` -> `tracker.ack_commit()`), and `VolumeRestoreTarget` (`IOCTL_DISK_GET_LENGTH_INFO >= size_bytes`, `FSCTL_ALLOW_EXTENDED_DASD_IO`, `FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`, full and `--delta` restore, clean unlock on drop).
+
+The Linux dev sandbox cannot execute Windows Session-0 AppContainer tokens, DPAPI, or raw NTFS volume lock/dismount IOCTLs.
+
+```powershell
+# Run on the Windows 11 Enterprise Hyper-V Gen 2 VM (Session 0 LocalSystem / elevated) after MSVC build:
+dumpbin /imports target\x86_64-pc-windows-msvc\release\strata-svc.exe
+icacls C:\ProgramData\Strata
+cargo test -p strata-svc --target x86_64-pc-windows-msvc
+```
+
+Expected: `dumpbin /imports` lists zero `user32.dll`, `gdi32.dll`, or `shell32.dll` imports; `C:\ProgramData\Strata` grants access exclusively to `SYSTEM` and `BUILTIN\Administrators` with inheritance disabled; AppContainer `--net-child` runs with `TokenIsAppContainer=1`, completes TLS 1.3 + `SignAuth` backup/restore against the NixOS server, and exits immediately when the job closes; volume backup/restore matches byte for byte on a dedicated test VHDX volume.
+
+Latest result: not run yet.

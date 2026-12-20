@@ -4,11 +4,14 @@
 //!   (no long-term private keys or restore tokens ever cross into `--net-child`).
 //! - `CliReq` / `CliResp`: `strata-cli` <-> `strata-svc` over `\\.\pipe\strata-svc`.
 
+use std::io::{self, ErrorKind, Read, Write};
+
 use strata_proto::crypto::{Role, TlsEkm};
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed};
 use strata_proto::msg::{BlockGeometry, ErrorCode, SnapshotInfo, SourceKind};
 use strata_proto::names::MAX_NAME;
 use strata_proto::session::Compression;
+use zeroize::Zeroizing;
 
 pub const ADMIN_PIPE_NAME: &str = r"\\.\pipe\strata-svc";
 
@@ -556,9 +559,95 @@ impl CliResp {
     }
 }
 
+pub fn write_local_frame<W: Write + ?Sized>(w: &mut W, buf: &LocalBuf) -> io::Result<()> {
+    let mut frame = Zeroizing::new([0u8; 4 + LOCAL_MSG]);
+    frame[0..4].copy_from_slice(&(LOCAL_MSG as u32).to_le_bytes());
+    frame[4..].copy_from_slice(&buf[..]);
+    w.write_all(&*frame)?;
+    w.flush()
+}
+
+pub fn read_local_frame<R: Read + ?Sized>(r: &mut R) -> io::Result<Option<LocalBuf>> {
+    let mut hdr = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        match r.read(&mut hdr[got..]) {
+            Ok(0) => {
+                if got == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "truncated local frame length"));
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let len = u32::from_le_bytes(hdr) as usize;
+    if len == 0 || len > LOCAL_MSG {
+        return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid local frame length {len}")));
+    }
+    let mut buf = LocalBuf::zeroed();
+    r.read_exact(&mut buf[..len])?;
+    Ok(Some(buf))
+}
+
+pub fn send_wreq<W: Write + ?Sized>(w: &mut W, req: &WReq) -> anyhow::Result<()> {
+    let buf = req.encode()?;
+    write_local_frame(w, &buf)?;
+    Ok(())
+}
+
+pub fn recv_wreq<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<WReq>> {
+    match read_local_frame(r)? {
+        Some(buf) => Ok(Some(WReq::decode(&buf)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn send_wresp<W: Write + ?Sized>(w: &mut W, resp: &WResp) -> anyhow::Result<()> {
+    let buf = resp.encode()?;
+    write_local_frame(w, &buf)?;
+    Ok(())
+}
+
+pub fn recv_wresp<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<WResp>> {
+    match read_local_frame(r)? {
+        Some(buf) => Ok(Some(WResp::decode(&buf)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn send_cli_req<W: Write + ?Sized>(w: &mut W, req: &CliReq) -> anyhow::Result<()> {
+    let buf = req.encode()?;
+    write_local_frame(w, &buf)?;
+    Ok(())
+}
+
+pub fn recv_cli_req<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<CliReq>> {
+    match read_local_frame(r)? {
+        Some(buf) => Ok(Some(CliReq::decode(&buf)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn send_cli_resp<W: Write + ?Sized>(w: &mut W, resp: &CliResp) -> anyhow::Result<()> {
+    let buf = resp.encode()?;
+    write_local_frame(w, &buf)?;
+    Ok(())
+}
+
+pub fn recv_cli_resp<R: Read + ?Sized>(r: &mut R) -> anyhow::Result<Option<CliResp>> {
+    match read_local_frame(r)? {
+        Some(buf) => Ok(Some(CliResp::decode(&buf)?)),
+        None => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn worker_and_cli_ipc_roundtrip_and_strictness() {
@@ -693,5 +782,30 @@ mod tests {
             .encode()
             .is_err()
         );
+    }
+
+    #[test]
+    fn local_frame_io_roundtrip_and_bounds() {
+        let mut wire = Vec::new();
+        let r1 = WReq::ListSources;
+        let r2 = WReq::Abort;
+        send_wreq(&mut wire, &r1).unwrap();
+        send_wreq(&mut wire, &r2).unwrap();
+
+        let mut cur = Cursor::new(&wire);
+        assert_eq!(recv_wreq(&mut cur).unwrap(), Some(r1));
+        assert_eq!(recv_wreq(&mut cur).unwrap(), Some(r2));
+        assert_eq!(recv_wreq(&mut cur).unwrap(), None);
+
+        // Reject zero-length, oversized, and truncated frames.
+        assert_eq!(
+            read_local_frame(&mut Cursor::new(0u32.to_le_bytes())).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_local_frame(&mut Cursor::new(((LOCAL_MSG + 1) as u32).to_le_bytes())).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(read_local_frame(&mut Cursor::new([1u8, 2])).err().unwrap().kind(), ErrorKind::UnexpectedEof);
     }
 }
