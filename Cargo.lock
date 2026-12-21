@@ -886,6 +886,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-restore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger",
+ "log",
+ "serde",
+ "serde_json",
+ "strata-blockio",
+ "strata-disk",
+ "strata-proto",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "strata-svc"
 version = "0.1.0"
 dependencies = [

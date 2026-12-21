@@ -2687,6 +2687,657 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn strata_restore_bin() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe().context("current_exe")?;
+    let name = format!("strata-restore{}", std::env::consts::EXE_SUFFIX);
+    for anc in exe.ancestors().skip(1).take(6) {
+        let cand = anc.join(&name);
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    bail!(
+        "compiled {name} binary not found near {} (run `cargo build --workspace` or `cargo test --workspace`)",
+        exe.display()
+    )
+}
+
+fn make_four_part_disk_fixture(bs: u32) -> (strata_disk::DiskLayout, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    use strata_disk::layout::{
+        DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_MSR, GPT_TYPE_WINRE, ONE_MIB,
+        PartitionRecord, PartitionRole, PartitionStyle,
+    };
+
+    let bs_u = bs as usize;
+    let mut p1_esp = make_block_image(ONE_MIB as usize, bs_u, 0x11);
+    p1_esp[3 * bs_u..4 * bs_u].fill(0);
+
+    // 2 MiB (2 L1 groups of 16 * 64 KiB blocks) so checkpoint/resume tests can span group 0 & group 1.
+    let mut p2_msr = make_block_image((2 * ONE_MIB) as usize, bs_u, 0x22);
+    p2_msr[5 * bs_u..6 * bs_u].fill(0);
+
+    let mut p3_os = make_block_image((2 * ONE_MIB) as usize, bs_u, 0x33);
+    p3_os[2 * bs_u..4 * bs_u].fill(0);
+
+    let mut p4_winre = make_block_image(ONE_MIB as usize, bs_u, 0x44);
+    p4_winre[bs_u..2 * bs_u].fill(0);
+
+    let layout = DiskLayout {
+        version: DISK_LAYOUT_VERSION,
+        style: PartitionStyle::Gpt,
+        disk_size_bytes: 16 * ONE_MIB,
+        logical_sector_size: 512,
+        physical_sector_size: 4096,
+        disk_guid: Some([0x71; 16]),
+        mbr_signature: None,
+        was_dynamic_system_disk: false,
+        partitions: vec![
+            PartitionRecord {
+                part_name: "p1_esp".into(),
+                partition_number: 1,
+                role: PartitionRole::Esp,
+                start_offset: ONE_MIB,
+                length_bytes: p1_esp.len() as u64,
+                filesystem: Some("FAT32".into()),
+                gpt_type_guid: Some(GPT_TYPE_ESP),
+                gpt_part_guid: Some([0x81; 16]),
+                gpt_attributes: 0,
+                gpt_name: "EFI system partition".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            },
+            PartitionRecord {
+                part_name: "p2_msr".into(),
+                partition_number: 2,
+                role: PartitionRole::Msr,
+                start_offset: 2 * ONE_MIB,
+                length_bytes: p2_msr.len() as u64,
+                filesystem: None,
+                gpt_type_guid: Some(GPT_TYPE_MSR),
+                gpt_part_guid: Some([0x82; 16]),
+                gpt_attributes: 0x8000_0000_0000_0000,
+                gpt_name: "Microsoft reserved partition".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            },
+            PartitionRecord {
+                part_name: "p3_os".into(),
+                partition_number: 3,
+                role: PartitionRole::WindowsOs,
+                start_offset: 4 * ONE_MIB,
+                length_bytes: p3_os.len() as u64,
+                filesystem: Some("NTFS".into()),
+                gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
+                gpt_part_guid: Some([0x83; 16]),
+                gpt_attributes: 0,
+                gpt_name: "Basic data partition".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            },
+            PartitionRecord {
+                part_name: "p4_winre".into(),
+                partition_number: 4,
+                role: PartitionRole::WinRe,
+                start_offset: 6 * ONE_MIB,
+                length_bytes: p4_winre.len() as u64,
+                filesystem: Some("NTFS".into()),
+                gpt_type_guid: Some(GPT_TYPE_WINRE),
+                gpt_part_guid: Some([0x84; 16]),
+                gpt_attributes: 0x8000_0000_0000_0001,
+                gpt_name: "WinRE".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            },
+        ],
+    };
+    (layout, p1_esp, p2_msr, p3_os, p4_winre)
+}
+
+fn push_partition_full(s: &mut strata_proto::Session, part_name: &str, data: &[u8], bs: u32) -> anyhow::Result<bool> {
+    use strata_blockio::hash::{HASH_ZERO, block_count, canonical_hash};
+    use strata_proto::msg::{BlockGeometry, Msg};
+
+    let geom = BlockGeometry { size_bytes: data.len() as u64, block_size: bs };
+    let in_progress = match s.call(&Msg::SelectPartition { part: part_name.into(), geometry: geom })? {
+        Msg::PartitionReady { in_progress } => in_progress,
+        other => bail!("expected PartitionReady for {part_name}, got {other:?}"),
+    };
+    let bs_u = bs as usize;
+    let n = block_count(data.len() as u64, bs) as usize;
+    for i in 0..n {
+        let start = i * bs_u;
+        let end = (start + bs_u).min(data.len());
+        let slice = &data[start..end];
+        let h = canonical_hash(slice);
+        if h == HASH_ZERO {
+            s.writer.send(&Msg::Discard { offset: start as u64, len: slice.len() as u64 })?;
+        } else {
+            s.writer.send(&Msg::Extent { offset: start as u64, data: slice.to_vec(), hashes: vec![h] })?;
+        }
+    }
+    s.writer.flush()?;
+    Ok(in_progress)
+}
+
+fn push_disk_generation(
+    s: &mut strata_proto::Session,
+    source: &str,
+    layout: &strata_disk::DiskLayout,
+    parts: &[(&str, &[u8])],
+    bs: u32,
+) -> anyhow::Result<String> {
+    use strata_proto::msg::{CommitMeta, Msg, SourceKind};
+
+    let server_gen = match s.call(&Msg::BeginBackup {
+        source: source.into(),
+        kind: SourceKind::Disk,
+        raw: false,
+        geometry: None,
+        base_gen: None,
+    })? {
+        Msg::Ready { server_gen, .. } => server_gen,
+        other => bail!("expected Ready for disk backup, got {other:?}"),
+    };
+    ensure!(matches!(s.call(&Msg::PutDiskLayout { layout: layout.to_json_bytes()? })?, Msg::DiskLayoutAck));
+    for &(name, bytes) in parts {
+        push_partition_full(s, name, bytes, bs)?;
+    }
+    match s.call(&Msg::Commit { generation: server_gen + 1, meta: CommitMeta { interval_secs: Some(900) } })? {
+        Msg::Committed { snapshot } => Ok(snapshot),
+        other => bail!("expected Committed for disk backup, got {other:?}"),
+    }
+}
+
+fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    use strata_disk::gpt::parse_gpt_from_sectors;
+    use strata_disk::layout::{ONE_MIB, gpt_backup_reserved_sectors, gpt_first_usable_lba};
+
+    let bin = strata_restore_bin()?;
+    let w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 65_536u32;
+
+    let (layout, p1_esp, p2_msr, p3_os, p4_winre) = make_four_part_disk_fixture(bs);
+    let snap = {
+        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let snap = push_disk_generation(
+            &mut s,
+            "sysdisk",
+            &layout,
+            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
+            bs,
+        )?;
+        let _ = s.close();
+        snap
+    };
+
+    let rec_cfg = w.path("recovery.json");
+    std::fs::write(
+        &rec_cfg,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "server": format!("127.0.0.1:{}", w.port),
+            "serverPubkey": w.server_pubkey.encode(),
+            "client": "nas"
+        }))?,
+    )?;
+    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let rec_key = w.path("nas-recovery.key");
+
+    // 1. Both auth modes work: ephemeral RestoreToken and offline recoveryPublicKeys.
+    let out = Command::new(&bin)
+        .args(["--config", rec_cfg.to_str().unwrap(), "--restore-token", &token, "sources"])
+        .output()?;
+    ensure!(out.status.success(), "strata-restore sources failed: {}", String::from_utf8_lossy(&out.stderr));
+    let src_stdout = String::from_utf8_lossy(&out.stdout);
+    ensure!(src_stdout.contains("sysdisk") && src_stdout.contains("Disk"), "sources: {src_stdout}");
+
+    let out = Command::new(&bin)
+        .args(["--config", rec_cfg.to_str().unwrap(), "--key-file", rec_key.to_str().unwrap(), "snapshots", "sysdisk"])
+        .output()?;
+    ensure!(out.status.success(), "strata-restore snapshots failed: {}", String::from_utf8_lossy(&out.stderr));
+    ensure!(String::from_utf8_lossy(&out.stdout).contains(&snap), "missing snapshot {snap}");
+
+    // Missing --yes must refuse destructive disk restore cleanly.
+    let larger_img = w.path("larger-restored.img");
+    let larger_size = 24 * ONE_MIB;
+    {
+        let f = std::fs::File::create(&larger_img)?;
+        f.set_len(larger_size)?;
+    }
+    let no_yes = Command::new(&bin)
+        .args([
+            "--config",
+            rec_cfg.to_str().unwrap(),
+            "--restore-token",
+            &token,
+            "disk",
+            "sysdisk",
+            "latest",
+            "--target",
+            larger_img.to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(!no_yes.status.success(), "disk restore without --yes must fail");
+
+    // 2. Full restore onto larger 24 MiB image via `--restore-token -` (stdin) + `--verify --yes`.
+    let mut child = Command::new(&bin)
+        .args([
+            "--config",
+            rec_cfg.to_str().unwrap(),
+            "disk",
+            "sysdisk",
+            "latest",
+            "--target",
+            larger_img.to_str().unwrap(),
+            "--restore-token",
+            "-",
+            "--verify",
+            "--yes",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(format!("{}\n", token.as_str()).as_bytes())?;
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "strata-restore disk full failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(String::from_utf8_lossy(&out.stdout).contains("Verified:"), "missing verify summary");
+
+    // Validate primary + backup GPT CRC32s at the larger 24 MiB size, fresh GUIDs, and exact partition bytes.
+    let disk_bytes = std::fs::read(&larger_img)?;
+    ensure!(disk_bytes.len() as u64 == larger_size);
+    let pri_len = (gpt_first_usable_lba(512) * 512) as usize;
+    let bkp_len = (gpt_backup_reserved_sectors(512) * 512) as usize;
+    let parsed =
+        parse_gpt_from_sectors(512, larger_size, &disk_bytes[..pri_len], &disk_bytes[disk_bytes.len() - bkp_len..])?;
+    ensure!(parsed.disk_size_bytes == larger_size);
+    ensure!(parsed.disk_guid != layout.disk_guid, "Full restore must assign a fresh Disk GUID");
+    ensure!(parsed.partitions.len() == 4);
+    for (got, orig) in parsed.partitions.iter().zip(&layout.partitions) {
+        ensure!(got.gpt_part_guid != orig.gpt_part_guid, "partition {} kept old GUID", orig.part_name);
+        ensure!(got.start_offset == orig.start_offset && got.length_bytes == orig.length_bytes);
+    }
+    let check_part_bytes = |bytes: &[u8]| -> anyhow::Result<()> {
+        ensure!(&bytes[ONE_MIB as usize..ONE_MIB as usize + p1_esp.len()] == p1_esp.as_slice(), "p1_esp mismatch");
+        ensure!(
+            &bytes[(2 * ONE_MIB) as usize..(2 * ONE_MIB) as usize + p2_msr.len()] == p2_msr.as_slice(),
+            "p2_msr mismatch"
+        );
+        ensure!(
+            &bytes[(4 * ONE_MIB) as usize..(4 * ONE_MIB) as usize + p3_os.len()] == p3_os.as_slice(),
+            "p3_os mismatch"
+        );
+        ensure!(
+            &bytes[(6 * ONE_MIB) as usize..(6 * ONE_MIB) as usize + p4_winre.len()] == p4_winre.as_slice(),
+            "p4_winre mismatch"
+        );
+        Ok(())
+    };
+    check_part_bytes(&disk_bytes)?;
+
+    // 3. Mutate both non-zero and hole blocks in restored image, then run Delta rollback with offline recovery key.
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::OpenOptions::new().write(true).open(&larger_img)?;
+        f.seek(SeekFrom::Start(4 * ONE_MIB))?;
+        f.write_all(&vec![0xEE; bs as usize])?;
+        f.seek(SeekFrom::Start(4 * ONE_MIB + 2 * u64::from(bs)))?;
+        f.write_all(&vec![0xDD; bs as usize])?;
+        f.seek(SeekFrom::Start(ONE_MIB + u64::from(bs)))?;
+        f.write_all(&vec![0xCC; bs as usize])?;
+    }
+    let delta_out = Command::new(&bin)
+        .args([
+            "--config",
+            rec_cfg.to_str().unwrap(),
+            "--key-file",
+            rec_key.to_str().unwrap(),
+            "disk",
+            "sysdisk",
+            &snap,
+            "--target",
+            larger_img.to_str().unwrap(),
+            "--delta",
+            "--verify",
+            "--yes",
+        ])
+        .output()?;
+    ensure!(
+        delta_out.status.success(),
+        "strata-restore disk delta failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&delta_out.stdout),
+        String::from_utf8_lossy(&delta_out.stderr)
+    );
+    let after_delta = std::fs::read(&larger_img)?;
+    check_part_bytes(&after_delta)?;
+    let parsed_delta =
+        parse_gpt_from_sectors(512, larger_size, &after_delta[..pri_len], &after_delta[after_delta.len() - bkp_len..])?;
+    ensure!(parsed_delta.disk_guid == parsed.disk_guid, "Delta rollback must preserve existing Disk GUID");
+
+    // 4. Single-partition extraction (`volume --partition p3_os`) and refusal without `--partition`.
+    let part_out = w.path("extracted-p3-os.img");
+    let no_part = Command::new(&bin)
+        .args([
+            "--config",
+            rec_cfg.to_str().unwrap(),
+            "--restore-token",
+            &token,
+            "volume",
+            "sysdisk",
+            "latest",
+            "--to",
+            part_out.to_str().unwrap(),
+            "--yes",
+        ])
+        .output()?;
+    ensure!(!no_part.status.success(), "volume restore of Disk source without --partition must fail");
+
+    let vol_out = Command::new(&bin)
+        .args([
+            "--config",
+            rec_cfg.to_str().unwrap(),
+            "--restore-token",
+            &token,
+            "volume",
+            "sysdisk",
+            "latest",
+            "--partition",
+            "p3_os",
+            "--to",
+            part_out.to_str().unwrap(),
+            "--verify",
+            "--yes",
+        ])
+        .output()?;
+    ensure!(
+        vol_out.status.success(),
+        "strata-restore volume --partition failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&vol_out.stdout),
+        String::from_utf8_lossy(&vol_out.stderr)
+    );
+    ensure!(std::fs::read(&part_out)? == p3_os, "extracted p3_os bytes mismatch");
+
+    w.reap_netds();
+    Ok(())
+}
+
+fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Result<()> {
+    use std::io::{Seek, SeekFrom, Write as _};
+
+    use strata_blockio::hash::{GROUP_BLOCKS, HASH_ZERO, block_count, canonical_hash, group_hash};
+    use strata_proto::msg::{BlockGeometry, CommitMeta, Msg, SourceKind};
+
+    let bin = strata_restore_bin()?;
+    let mut w = World::with(|c| {
+        c["clients"]["nas"]["keep"] = serde_json::json!(2);
+        c["clients"]["nas"]["dailies"] = serde_json::json!(0);
+    })?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 65_536u32;
+    let bs_u = bs as usize;
+
+    let (layout_g1, mut p1_esp, mut p2_msr, mut p3_os, p4_winre) = make_four_part_disk_fixture(bs);
+
+    // Gen 1: 4 partitions (p1..p4).
+    let g1 = {
+        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let snap = push_disk_generation(
+            &mut s,
+            "sysdisk",
+            &layout_g1,
+            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
+            bs,
+        )?;
+        let _ = s.close();
+        snap
+    };
+    ensure!(g1.ends_with("-g1"), "{g1}");
+
+    // Gen 2: mutate p3_os and remove p4_winre from layout.
+    let mut layout_g2 = layout_g1.clone();
+    layout_g2.partitions.retain(|p| p.part_name != "p4_winre");
+    p3_os[0..bs_u].fill(0xA5);
+    let g2 = {
+        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let snap = push_disk_generation(
+            &mut s,
+            "sysdisk",
+            &layout_g2,
+            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os)],
+            bs,
+        )?;
+        let _ = s.close();
+        snap
+    };
+    ensure!(g2.ends_with("-g2"), "{g2}");
+    // With keep=2, g1 still exists so removed partition p4_winre must remain intact with only g1.
+    ensure!(w.server.exists("tank/strata/nas/blk/sysdisk/p4_winre")?);
+    let p4_snaps: Vec<String> =
+        w.server.snapshots("tank/strata/nas/blk/sysdisk/p4_winre", &[])?.into_iter().map(|s| s.name).collect();
+    ensure!(p4_snaps == vec![g1.clone()], "p4_winre should still hold g1: {p4_snaps:?}");
+
+    // Gen 3 crash mid-upload: finish p1_esp, checkpoint group 0 of p2_msr, then hard-crash server.
+    p1_esp[0..bs_u].fill(0xB1);
+    p2_msr[0..bs_u].fill(0xC2);
+    p2_msr[(GROUP_BLOCKS as usize) * bs_u..(GROUP_BLOCKS as usize + 1) * bs_u].fill(0xC9);
+    p3_os[bs_u..2 * bs_u].fill(0xD3);
+
+    {
+        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        ensure!(matches!(
+            s.call(&Msg::BeginBackup {
+                source: "sysdisk".into(),
+                kind: SourceKind::Disk,
+                raw: false,
+                geometry: None,
+                base_gen: None,
+            })?,
+            Msg::Ready { server_gen: 2, in_progress: false, .. }
+        ));
+        ensure!(matches!(s.call(&Msg::PutDiskLayout { layout: layout_g2.to_json_bytes()? })?, Msg::DiskLayoutAck));
+
+        // Finish p1_esp completely (Selecting p2_msr finalizes p1_esp and takes @ckpt-1 on p1_esp).
+        ensure!(!push_partition_full(&mut s, "p1_esp", &p1_esp, bs)?);
+
+        // Select p2_msr, upload group 0 only, and checkpoint.
+        let p2_geom = BlockGeometry { size_bytes: p2_msr.len() as u64, block_size: bs };
+        ensure!(matches!(
+            s.call(&Msg::SelectPartition { part: "p2_msr".into(), geometry: p2_geom })?,
+            Msg::PartitionReady { in_progress: false }
+        ));
+        for i in 0..(GROUP_BLOCKS as usize) {
+            let start = i * bs_u;
+            let slice = &p2_msr[start..start + bs_u];
+            let h = canonical_hash(slice);
+            if h == HASH_ZERO {
+                s.writer.send(&Msg::Discard { offset: start as u64, len: bs as u64 })?;
+            } else {
+                s.writer.send(&Msg::Extent { offset: start as u64, data: slice.to_vec(), hashes: vec![h] })?;
+            }
+        }
+        ensure!(matches!(s.call_raw(&Msg::Checkpoint { seq: 1 })?, Msg::CheckpointAck { seq: 1 }));
+
+        w.power_cut();
+        drop(s);
+    }
+
+    ensure!(
+        w.server.get_prop("tank/strata/nas/blk/sysdisk", "strata:in_progress")?.is_some(),
+        "crash mid-disk-backup must leave strata:in_progress set"
+    );
+
+    // Inject BOTH stale hashes.l1 (snapshotted as @ckpt-2 so it survives rollback and proves
+    // rebuild_l1_from_l0() runs) AND uncheckpointed block-0 data corruption after @ckpt-2 (proving
+    // rollback restores checkpointed data while group 0 is skipped on resume).
+    let p2_dir = w.server.dataset_dir("tank/strata/nas/blk/sysdisk/p2_msr").context("missing p2_msr dir")?;
+    {
+        let mut l1 = std::fs::OpenOptions::new().write(true).open(p2_dir.join("hashes.l1"))?;
+        l1.seek(SeekFrom::Start(64))?;
+        l1.write_all(&[0u8; 16])?;
+    }
+    w.server.snapshot(&["tank/strata/nas/blk/sysdisk/p2_msr@ckpt-2".into()], &[])?;
+    {
+        let mut dat = std::fs::OpenOptions::new().write(true).open(p2_dir.join("data"))?;
+        dat.seek(SeekFrom::Start(0))?;
+        dat.write_all(&vec![0x5E; bs_u])?;
+    }
+
+    // Switch retention to keep=1, dailies=0 before restarting zfsd so Gen 3 commit prunes g1 + g2 + p4_winre.
+    w.server_cfg["clients"]["nas"]["keep"] = serde_json::json!(1);
+    w.server_cfg["clients"]["nas"]["dailies"] = serde_json::json!(0);
+    w.write_server_cfg()?;
+    w.start_zfsd()?;
+
+    // Reconnect and resume Gen 3: verify rollback, L1 rebuild, checkpoint reuse, and atomic commit.
+    let g3 = {
+        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let (server_gen, in_progress) = match s.call(&Msg::BeginBackup {
+            source: "sysdisk".into(),
+            kind: SourceKind::Disk,
+            raw: false,
+            geometry: None,
+            base_gen: None,
+        })? {
+            Msg::Ready { server_gen, in_progress, .. } => (server_gen, in_progress),
+            other => bail!("expected Ready on disk crash-resume, got {other:?}"),
+        };
+        ensure!(server_gen == 2 && in_progress, "expected server_gen=2, in_progress=true");
+        ensure!(matches!(s.call(&Msg::PutDiskLayout { layout: layout_g2.to_json_bytes()? })?, Msg::DiskLayoutAck));
+
+        // p1_esp was already finalized before crash: PartitionReady must report in_progress=true and L1 must match.
+        let p1_geom = BlockGeometry { size_bytes: p1_esp.len() as u64, block_size: bs };
+        ensure!(matches!(
+            s.call(&Msg::SelectPartition { part: "p1_esp".into(), geometry: p1_geom })?,
+            Msg::PartitionReady { in_progress: true }
+        ));
+        let p1_l0: Vec<[u8; 16]> = p1_esp.chunks(bs_u).map(canonical_hash).collect();
+        let p1_want_l1 = group_hash(&p1_l0);
+        match s.call(&Msg::HashRange { source: None, snapshot: None, level: 1, start_index: 0, count: 1 })? {
+            Msg::HashRangeReply { hashes } => ensure!(hashes == vec![p1_want_l1], "p1_esp checkpointed L1 mismatch"),
+            other => bail!("unexpected HashRange reply for p1_esp: {other:?}"),
+        }
+
+        // p2_msr: PartitionReady must report in_progress=true, rebuilt group-0 L1 must match (so we skip
+        // group 0 — proving rollback repaired corrupted block 0!), and we upload only group 1.
+        let p2_geom = BlockGeometry { size_bytes: p2_msr.len() as u64, block_size: bs };
+        ensure!(matches!(
+            s.call(&Msg::SelectPartition { part: "p2_msr".into(), geometry: p2_geom })?,
+            Msg::PartitionReady { in_progress: true }
+        ));
+        let p2_g0_l0: Vec<[u8; 16]> = p2_msr[..GROUP_BLOCKS as usize * bs_u].chunks(bs_u).map(canonical_hash).collect();
+        let p2_g0_l1 = group_hash(&p2_g0_l0);
+        let p2_g1_l0: Vec<[u8; 16]> = p2_msr[GROUP_BLOCKS as usize * bs_u..].chunks(bs_u).map(canonical_hash).collect();
+        let p2_g1_l1 = group_hash(&p2_g1_l0);
+        match s.call(&Msg::HashRange { source: None, snapshot: None, level: 1, start_index: 0, count: 2 })? {
+            Msg::HashRangeReply { hashes } => {
+                ensure!(hashes.len() == 2, "expected 2 L1 hashes for p2_msr, got {}", hashes.len());
+                ensure!(hashes[0] == p2_g0_l1, "p2_msr group 0 L1 was not rebuilt from L0 after crash");
+                ensure!(hashes[1] != p2_g1_l1, "p2_msr group 1 should differ from pre-mutation baseline");
+            }
+            other => bail!("unexpected HashRange reply for p2_msr: {other:?}"),
+        }
+        let n_p2 = block_count(p2_msr.len() as u64, bs) as usize;
+        for i in (GROUP_BLOCKS as usize)..n_p2 {
+            let start = i * bs_u;
+            let slice = &p2_msr[start..start + bs_u];
+            let h = canonical_hash(slice);
+            if h == HASH_ZERO {
+                s.writer.send(&Msg::Discard { offset: start as u64, len: bs as u64 })?;
+            } else {
+                s.writer.send(&Msg::Extent { offset: start as u64, data: slice.to_vec(), hashes: vec![h] })?;
+            }
+        }
+        s.writer.flush()?;
+
+        // p3_os was untouched during crashed run: upload updated p3_os and commit Gen 3.
+        ensure!(!push_partition_full(&mut s, "p3_os", &p3_os, bs)?);
+        let snap = match s.call(&Msg::Commit { generation: 3, meta: CommitMeta { interval_secs: Some(900) } })? {
+            Msg::Committed { snapshot } => snapshot,
+            other => bail!("expected Committed for Gen 3, got {other:?}"),
+        };
+        let _ = s.close();
+        snap
+    };
+    ensure!(g3.ends_with("-g3"), "{g3}");
+
+    // Verify atomic multi-dataset retention prune (keep=1, dailies=0) and 0-snapshot removed-partition cleanup.
+    ensure!(w.server.get_prop("tank/strata/nas/blk/sysdisk", "strata:in_progress")?.is_none());
+    for ds in [
+        "tank/strata/nas/blk/sysdisk",
+        "tank/strata/nas/blk/sysdisk/p1_esp",
+        "tank/strata/nas/blk/sysdisk/p2_msr",
+        "tank/strata/nas/blk/sysdisk/p3_os",
+    ] {
+        let snaps: Vec<String> = w.server.snapshots(ds, &[])?.into_iter().map(|s| s.name).collect();
+        ensure!(snaps == vec![g3.clone()], "{ds} expected only [{g3}], got {snaps:?}");
+        ensure!(w.server.holds(&format!("{ds}@{g3}"))? == vec!["strata-base".to_string()], "missing base hold on {ds}");
+    }
+    ensure!(
+        !w.server.exists("tank/strata/nas/blk/sysdisk/p4_winre")?,
+        "0-snapshot removed partition p4_winre was not cleaned up during retention prune"
+    );
+
+    // Restore g3 via real strata-restore binary with --verify to confirm p2_msr rollback + rebuild integrity.
+    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let restored_g3 = w.path("resumed-g3.img");
+    let out = Command::new(&bin)
+        .args([
+            "--server",
+            &format!("127.0.0.1:{}", w.port),
+            "--server-pubkey",
+            &w.server_pubkey.encode(),
+            "--client",
+            "nas",
+            "--restore-token",
+            &token,
+            "disk",
+            "sysdisk",
+            "latest",
+            "--target",
+            restored_g3.to_str().unwrap(),
+            "--verify",
+            "--yes",
+        ])
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "strata-restore g3 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let g3_bytes = std::fs::read(&restored_g3)?;
+    let one_mib = strata_disk::layout::ONE_MIB as usize;
+    ensure!(&g3_bytes[one_mib..one_mib + p1_esp.len()] == p1_esp.as_slice(), "g3 p1_esp mismatch");
+    ensure!(&g3_bytes[2 * one_mib..2 * one_mib + p2_msr.len()] == p2_msr.as_slice(), "g3 p2_msr rollback mismatch");
+    ensure!(&g3_bytes[4 * one_mib..4 * one_mib + p3_os.len()] == p3_os.as_slice(), "g3 p3_os mismatch");
+
+    // `strata-server forget` cleanly destroys parent + all child partition datasets.
+    let scfg = ServerConfig::load(&w.path("server.json"))?;
+    admin::forget(&scfg, &w.server, "nas/sysdisk", true)?;
+    for ds in [
+        "tank/strata/nas/blk/sysdisk",
+        "tank/strata/nas/blk/sysdisk/p1_esp",
+        "tank/strata/nas/blk/sysdisk/p2_msr",
+        "tank/strata/nas/blk/sysdisk/p3_os",
+    ] {
+        ensure!(!w.server.exists(ds)?, "forget left dataset {ds} behind");
+    }
+
+    w.reap_netds();
+    Ok(())
+}
+
 fn parse_worker_fds() -> anyhow::Result<(std::os::fd::RawFd, std::os::fd::RawFd)> {
     let mut tcp = None;
     let mut zfsd = None;
@@ -2755,6 +3406,11 @@ fn main() {
         ("client_block_file_does_not_skip_after_server_rebase", t_client_block_file_does_not_skip_after_server_rebase),
         ("client_block_crash_after_checkpoint_resumes", t_client_block_crash_after_checkpoint_resumes),
         ("svc_net_child_block_backup_and_restore", t_svc_net_child_block_backup_and_restore),
+        ("strata_restore_binary_e2e", t_strata_restore_binary_e2e),
+        (
+            "disk_crash_resume_partition_removal_retention_and_forget",
+            t_disk_crash_resume_partition_removal_retention_and_forget,
+        ),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let mut failed = 0;

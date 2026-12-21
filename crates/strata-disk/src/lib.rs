@@ -18,5 +18,5 @@ pub use layout::{
 };
 pub use plan::{
     DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats, DiskRestoreTransport, FileDiskBackend,
-    RawDiskBackend, RestoreStats,
+    FileRestoreTarget, RawDiskBackend, RestoreStats, normalize_win_volume_device, parse_physical_drive_number,
 };

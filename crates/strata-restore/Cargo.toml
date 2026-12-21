@@ -1,0 +1,25 @@
+[package]
+name = "strata-restore"
+description = "Standalone WinRE and live-ISO bare-metal disk and volume restore CLI/wizard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strata-blockio.workspace = true
+strata-disk.workspace = true
+strata-proto.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

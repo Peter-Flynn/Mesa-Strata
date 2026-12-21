@@ -571,6 +571,12 @@ pub fn system_os_volume_guid() -> Option<String> {
     }
 }
 
+pub(crate) fn pe_boot_ramdisk_drive_letter() -> Option<char> {
+    let key = OwnedRegKey::open_hklm_read(r"SYSTEM\CurrentControlSet\Control")?;
+    let pe_src = query_reg_string(&key, "PEBootRamdiskSourceDrive")?;
+    drive_letter_from_path(&pe_src)
+}
+
 /// Detects physical disk numbers backing the live Windows OS, WinPE/WinRE RAM-disk source USB
 /// (`PEBootRamdiskSourceDrive`), or the running recovery binary itself so restore targets refuse
 /// to overwrite the boot/recovery medium.
@@ -587,10 +593,7 @@ pub fn detect_boot_disk_numbers() -> BTreeSet<u32> {
     {
         add_drive_letter_disks(letter, &mut out);
     }
-    if let Some(key) = OwnedRegKey::open_hklm_read(r"SYSTEM\CurrentControlSet\Control")
-        && let Some(pe_src) = query_reg_string(&key, "PEBootRamdiskSourceDrive")
-        && let Some(letter) = drive_letter_from_path(&pe_src)
-    {
+    if let Some(letter) = pe_boot_ramdisk_drive_letter() {
         add_drive_letter_disks(letter, &mut out);
     }
     if let Ok(exe) = std::env::current_exe()

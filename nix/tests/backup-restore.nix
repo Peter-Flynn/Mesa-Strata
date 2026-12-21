@@ -36,7 +36,13 @@ in
 
   nodes = {
     server =
-      { ... }:
+      { pkgs, ... }:
+      let
+        diskPushPy = pkgs.python3.withPackages (p: [
+          p.cryptography
+          p.xxhash
+        ]);
+      in
       {
         imports = [
           self.nixosModules.server
@@ -44,6 +50,194 @@ in
         ];
         networking.hostId = "5e1f0001";
         systemd.tmpfiles.rules = [ "d /var/lib/strata-metrics 0755 strata-zfs strata-zfs -" ];
+        environment.etc."strata-disk-push.py" = {
+          mode = "0755";
+          text = ''
+            #!${diskPushPy}/bin/python3
+            import array, json, os, socket, struct, sys
+            import xxhash
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+            LOCAL_MSG = 2048
+            NAME_MAX = 64
+            SNAP_MAX = 255
+            LAYOUT_CHUNK = 1920
+            BS = 65536
+            MIB = 1024 * 1024
+            HASH_ZERO = b"\x00" * 16
+            HASH_COLLISION = b"\x01" + b"\x00" * 15
+            assert xxhash.xxh3_128_intdigest(b"") == 0x99AA06D3014798D86001C324468D497F
+
+            def enc_str(s, max_len):
+                b = s.encode("utf-8")
+                assert len(b) <= max_len
+                return struct.pack("<H", len(b)) + b + b"\x00" * (max_len - len(b))
+
+            def enc_bytes(b, max_len):
+                assert len(b) <= max_len
+                return struct.pack("<H", len(b)) + b + b"\x00" * (max_len - len(b))
+
+            def frame(tag, body=b""):
+                raw = struct.pack("<H", tag) + body
+                assert len(raw) <= LOCAL_MSG
+                return raw + b"\x00" * (LOCAL_MSG - len(raw))
+
+            def call(sock, req, expect_fd=False):
+                sock.sendall(req)
+                if expect_fd:
+                    fds = array.array("i")
+                    data, anc, _, _ = sock.recvmsg(LOCAL_MSG, socket.CMSG_SPACE(fds.itemsize * 2))
+                    for lvl, ty, cdata in anc:
+                        if lvl == socket.SOL_SOCKET and ty == socket.SCM_RIGHTS:
+                            fds.frombytes(cdata[: len(cdata) - (len(cdata) % fds.itemsize)])
+                else:
+                    data = sock.recv(LOCAL_MSG)
+                    fds = array.array("i")
+                assert len(data) == LOCAL_MSG, f"short zfsd reply: {len(data)}"
+                tag = struct.unpack_from("<H", data, 0)[0]
+                if tag == 15:
+                    code = data[2]
+                    mlen = struct.unpack_from("<H", data, 3)[0]
+                    msg = data[5 : 5 + mlen].decode("utf-8", "replace")
+                    raise RuntimeError(f"zfsd error {code}: {msg}")
+                return tag, data, list(fds)
+
+            def canon_hash(chunk):
+                if not any(chunk):
+                    return HASH_ZERO
+                h = xxhash.xxh3_128_intdigest(chunk).to_bytes(16, "little")
+                return HASH_COLLISION if h == HASH_ZERO else h
+
+            def make_part(size_bytes, seed):
+                out = bytearray(size_bytes)
+                for b in range(size_bytes // BS):
+                    if b == 3:
+                        continue
+                    fill = (seed + b * 17) & 0xFF
+                    if fill == 0:
+                        fill = 1
+                    out[b * BS : (b + 1) * BS] = bytes([fill]) * BS
+                return bytes(out)
+
+            def connect_authed(priv_hex):
+                key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+                pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                sock.connect("/run/strata/zfsd.sock")
+                tag, data, _ = call(sock, frame(1))
+                assert tag == 2
+                srv_pk = data[2:34]
+                tag, data, _ = call(sock, frame(3))
+                assert tag == 4
+                nonce = data[2:34]
+                ekm = b"\x00" * 32
+                sig = key.sign(b"strata-client-auth-v1\x00" + srv_pk + ekm + nonce)
+                req = frame(4, struct.pack("<H", 1) + enc_str("client", NAME_MAX) + ekm + pub + sig)
+                tag, data, _ = call(sock, req)
+                assert tag == 5 and data[4] == 0, f"auth failed: tag={tag}"
+                return sock
+
+            def write_all(fd, buf):
+                mv = memoryview(buf)
+                while mv:
+                    n = os.write(fd, mv)
+                    mv = mv[n:]
+
+            def push_disk(source, s1, s2, out_dir=None):
+                p1 = make_part(MIB, s1)
+                p2 = make_part(2 * MIB, s2)
+                if out_dir:
+                    os.makedirs(out_dir, exist_ok=True)
+                    with open(os.path.join(out_dir, "p1_esp.bin"), "wb") as f:
+                        f.write(p1)
+                    with open(os.path.join(out_dir, "p2_os.bin"), "wb") as f:
+                        f.write(p2)
+                layout = json.dumps({
+                    "version": 1,
+                    "style": "gpt",
+                    "diskSizeBytes": 8 * MIB,
+                    "logicalSectorSize": 512,
+                    "physicalSectorSize": 4096,
+                    "diskGuid": "11111111-2222-4333-8444-555555555555",
+                    "wasDynamicSystemDisk": False,
+                    "partitions": [
+                        {
+                            "partName": "p1_esp",
+                            "partitionNumber": 1,
+                            "role": "esp",
+                            "startOffset": MIB,
+                            "lengthBytes": len(p1),
+                            "filesystem": "FAT32",
+                            "gptTypeGuid": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                            "gptPartGuid": "aaaaaaaa-1111-4111-8111-111111111111",
+                            "gptAttributes": 0,
+                            "gptName": "EFI",
+                        },
+                        {
+                            "partName": "p2_os",
+                            "partitionNumber": 2,
+                            "role": "windowsOs",
+                            "startOffset": 2 * MIB,
+                            "lengthBytes": len(p2),
+                            "filesystem": "NTFS",
+                            "gptTypeGuid": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                            "gptPartGuid": "bbbbbbbb-2222-4222-8222-222222222222",
+                            "gptAttributes": 0,
+                            "gptName": "Windows",
+                        },
+                    ],
+                }).encode("utf-8")
+                sock = connect_authed("${lib.removePrefix "ed25519-priv:" clientPriv1}")
+                try:
+                    body = enc_str(source, NAME_MAX) + bytes([3, 0, 0]) + struct.pack("<QI", 0, 0) + bytes([0]) + struct.pack("<Q", 0)
+                    tag, data, _ = call(sock, frame(7, body))
+                    assert tag == 10, f"expected Ready, got {tag}"
+                    srv_gen = struct.unpack_from("<Q", data, 2)[0]
+                    tag, _, _ = call(sock, frame(22, enc_bytes(layout, LAYOUT_CHUNK) + bytes([1])))
+                    assert tag == 1
+                    for part_name, blob in (("p1_esp", p1), ("p2_os", p2)):
+                        tag, _, _ = call(sock, frame(23, enc_str(part_name, NAME_MAX) + struct.pack("<QI", len(blob), BS)))
+                        assert tag == 21
+                        tag, _, fds = call(sock, frame(17), expect_fd=True)
+                        assert tag == 16 and len(fds) == 1
+                        fd = fds[0]
+                        try:
+                            for idx in range(len(blob) // BS):
+                                off = idx * BS
+                                chunk = blob[off : off + BS]
+                                h = canon_hash(chunk)
+                                if h == HASH_ZERO:
+                                    write_all(fd, struct.pack("<IBQQ", 17, 2, off, BS))
+                                else:
+                                    flen = 1 + 14 + 16 + BS
+                                    write_all(fd, struct.pack("<IBQHI", flen, 1, off, 1, BS) + h + chunk)
+                            write_all(fd, struct.pack("<IB", 1, 4))
+                        finally:
+                            os.close(fd)
+                    tag, data, _ = call(sock, frame(10, struct.pack("<QBQ", srv_gen + 1, 1, 3600)))
+                    assert tag == 13
+                    slen = struct.unpack_from("<H", data, 2)[0]
+                    print(data[4 : 4 + slen].decode("utf-8"))
+                finally:
+                    sock.close()
+
+            def rebase_disk(source, snapshot):
+                sock = connect_authed("${lib.removePrefix "ed25519-priv:" clientPriv1}")
+                try:
+                    tag, _, _ = call(sock, frame(14, enc_str(source, NAME_MAX) + enc_str(snapshot, SNAP_MAX)))
+                    assert tag == 1
+                finally:
+                    sock.close()
+
+            if sys.argv[1] == "push":
+                push_disk(sys.argv[2], int(sys.argv[3], 0), int(sys.argv[4], 0), sys.argv[5] if len(sys.argv) > 5 else None)
+            elif sys.argv[1] == "rebase":
+                rebase_disk(sys.argv[2], sys.argv[3])
+            else:
+                raise SystemExit(f"unknown cmd {sys.argv[1]}")
+          '';
+        };
         services.strata.server = {
           enable = true;
           pool = "tank";
@@ -574,5 +768,101 @@ in
         server.succeed("strata-server restore-token revoke client")
         out = client.fail(f"strata --restore-token '{tok}' sources 2>&1")
         assert "AuthFailed" in out, out
+
+    with subtest("multi-dataset disk source: depth-2 mountd, atomic lzc_snapshot, strata-restore full+delta, rebase, prune, forget"):
+        g1 = server.succeed("/etc/strata-disk-push.py push sysdisk 0x11 0x22").strip()
+        assert g1.endswith("-g1"), g1
+        g2 = server.succeed("/etc/strata-disk-push.py push sysdisk 0x11 0x33 /tmp/disk-exp").strip()
+        assert g2.endswith("-g2"), g2
+
+        assert server.succeed("zfs get -H -o value strata:kind tank/strata/client/blk/sysdisk").strip() == "disk"
+        assert server.succeed("zfs get -H -o value strata:in_progress tank/strata/client/blk/sysdisk").strip() == "-"
+        assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/blk/client/sysdisk/layout.json").strip() == "strata-zfs:strata-zfs 400"
+        txgs = {server.succeed(f"zfs get -Hp -o value createtxg tank/strata/client/blk/sysdisk@{g2}").strip()}
+        for part in ("p1_esp", "p2_os"):
+            pds = f"tank/strata/client/blk/sysdisk/{part}"
+            assert server.succeed(f"zfs get -Hp -o value recordsize {pds}").strip() == "65536"
+            assert server.succeed(f"zfs get -H -o value direct {pds}").strip() == "disabled"
+            assert server.succeed(f"zfs get -H -o value compression {pds}").strip() == "zstd-3"
+            assert server.succeed(f"zfs get -H -o value checksum {pds}").strip() == "blake3"
+            txgs.add(server.succeed(f"zfs get -Hp -o value createtxg {pds}@{g2}").strip())
+            assert "strata-base" in server.succeed(f"zfs holds -H {pds}@{g2}")
+            for fname in ("data", "hashes", "hashes.l1"):
+                st = server.succeed(f"stat -c '%U:%G %a' /var/lib/strata/blk/client/sysdisk/{part}/{fname}").strip()
+                assert st == "strata-zfs:strata-zfs 400", f"{part}/{fname}: {st}"
+        assert len(txgs) == 1, f"expected atomic single-TXG snapshot across disk+partitions, got {txgs}"
+        assert "strata-base" in server.succeed(f"zfs holds -H tank/strata/client/blk/sysdisk@{g2}")
+        assert "strata-base" not in server.succeed(f"zfs holds -H tank/strata/client/blk/sysdisk@{g1}")
+
+        exp_p1_sha = server.succeed("sha256sum /tmp/disk-exp/p1_esp.bin | awk '{print $1}'").strip()
+        exp_p2_sha = server.succeed("sha256sum /tmp/disk-exp/p2_os.bin | awk '{print $1}'").strip()
+
+        dtok = server.succeed("strata-server restore-token client --ttl 10m").strip()
+        src_out = client.succeed(
+            f"strata-restore --server server:7420 --server-pubkey '${serverPub}' --client client --restore-token '{dtok}' sources"
+        )
+        assert "sysdisk" in src_out and "Disk" in src_out, src_out
+
+        # Full restore onto a larger 12 MiB raw disk image + verify GPT signatures and partition digests.
+        client.succeed("truncate -s 12M /tmp/sysdisk-full.img")
+        client.succeed(
+            f"strata-restore --server server:7420 --server-pubkey '${serverPub}' --client client "
+            f"--restore-token '{dtok}' disk sysdisk latest --target /tmp/sysdisk-full.img --verify --yes"
+        )
+        assert client.succeed("dd if=/tmp/sysdisk-full.img bs=1 skip=512 count=8 status=none") == "EFI PART"
+        assert client.succeed("dd if=/tmp/sysdisk-full.img bs=1 skip=12582400 count=8 status=none") == "EFI PART"
+        got_p1_sha = client.succeed("dd if=/tmp/sysdisk-full.img bs=1M skip=1 count=1 status=none | sha256sum | awk '{print $1}'").strip()
+        got_p2_sha = client.succeed("dd if=/tmp/sysdisk-full.img bs=1M skip=2 count=2 status=none | sha256sum | awk '{print $1}'").strip()
+        assert got_p1_sha == exp_p1_sha and got_p2_sha == exp_p2_sha, (got_p1_sha, exp_p1_sha, got_p2_sha, exp_p2_sha)
+
+        # Mutate 64 KiB in p2_os and run Delta restore via offline recoveryPublicKeys.
+        client.succeed("dd if=/dev/urandom of=/tmp/sysdisk-full.img bs=64K seek=32 count=1 conv=notrunc status=none")
+        client.succeed(
+            "strata-restore --server server:7420 --server-pubkey '${serverPub}' --client client "
+            "--key-file /etc/strata-recovery.key disk sysdisk latest --target /tmp/sysdisk-full.img --delta --verify --yes"
+        )
+        got_p2_delta = client.succeed("dd if=/tmp/sysdisk-full.img bs=1M skip=2 count=2 status=none | sha256sum | awk '{print $1}'").strip()
+        assert got_p2_delta == exp_p2_sha, (got_p2_delta, exp_p2_sha)
+
+        # Single-partition extraction via `strata-restore volume --partition`.
+        client.succeed(
+            f"strata-restore --server server:7420 --server-pubkey '${serverPub}' --client client "
+            f"--restore-token '{dtok}' volume sysdisk latest --partition p2_os --to /tmp/sysdisk-p2.img --verify --yes"
+        )
+        assert client.succeed("sha256sum /tmp/sysdisk-p2.img | awk '{print $1}'").strip() == exp_p2_sha
+        server.succeed("strata-server restore-token revoke client")
+        client.succeed("rm -f /tmp/sysdisk-full.img /tmp/sysdisk-p2.img")
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+
+        # Independent-sibling rebase (<disk>.g<N>) + retention prune + strata-server forget.
+        server.succeed(f"/etc/strata-disk-push.py rebase sysdisk {g1}")
+        assert server.succeed("zfs get -H -o value strata:rebase:sysdisk tank/strata/client/blk").strip() != "-"
+        g3 = server.succeed("/etc/strata-disk-push.py push sysdisk 0x11 0x44").strip()
+        assert g3.endswith("-g3"), g3
+        for ds in (
+            "tank/strata/client/blk/sysdisk.g3",
+            "tank/strata/client/blk/sysdisk.g3/p1_esp",
+            "tank/strata/client/blk/sysdisk.g3/p2_os",
+        ):
+            assert server.succeed(f"zfs get -H -o value origin {ds}").strip() == "-"
+        assert server.succeed("zfs get -H -o value strata:rebase:sysdisk tank/strata/client/blk").strip() == "-"
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+
+        for seed in ("0x55", "0x66", "0x77"):
+            server.succeed(f"/etc/strata-disk-push.py push sysdisk 0x11 {seed}")
+        # With keep=3, dailies=0, the abandoned original sysdisk member is pruned cleanly.
+        server.fail("zfs list tank/strata/client/blk/sysdisk")
+        for ds in (
+            "tank/strata/client/blk/sysdisk.g3",
+            "tank/strata/client/blk/sysdisk.g3/p1_esp",
+            "tank/strata/client/blk/sysdisk.g3/p2_os",
+        ):
+            kept = server.succeed(f"zfs list -H -t snapshot -o name -s createtxg {ds}").split()
+            assert len(kept) == 3 and kept[-1].endswith("-g6"), (ds, kept)
+
+        server.succeed("strata-server forget client/sysdisk --yes")
+        server.fail("zfs list tank/strata/client/blk/sysdisk.g3")
+        assert "sysdisk" not in server.succeed("strata-server status")
+        server.succeed("rm -rf /tmp/disk-exp")
   '';
 }

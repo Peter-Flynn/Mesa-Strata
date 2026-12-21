@@ -3,8 +3,9 @@
 //! Portable multi-partition disk restore engine (`Full` and `Delta`), `RawDiskBackend` /
 //! `DiskRestoreTransport` traits, and a portable file-backed `FileDiskBackend`.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -447,6 +448,237 @@ impl RawDiskBackend for FileDiskBackend {
     fn flush(&mut self) -> anyhow::Result<()> {
         self.file.sync_all().context("syncing disk image file")
     }
+}
+
+#[cfg(windows)]
+fn set_file_sparse(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    // SAFETY: `file` is an open writable Win32 handle; `FSCTL_SET_SPARSE` takes no input/output buffers.
+    match unsafe {
+        crate::win::raw_io::device_io_control_raw(
+            file.as_raw_handle(),
+            None,
+            FSCTL_SET_SPARSE,
+            null(),
+            0,
+            null_mut(),
+            0,
+        )
+    } {
+        Ok(_) => Ok(true),
+        Err((ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER, _)) => Ok(false),
+        Err((err, _)) => Err(crate::win::raw_io::win32_io_error(err)),
+    }
+}
+
+#[cfg(windows)]
+fn set_file_zero_data(file: &File, offset: u64, len: u64) -> io::Result<bool> {
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
+
+    let end = offset.checked_add(len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "zero overflow"))?;
+    let start_i64 =
+        i64::try_from(offset).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zero offset overflow"))?;
+    let end_i64 = i64::try_from(end).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zero end overflow"))?;
+    let info = FILE_ZERO_DATA_INFORMATION { FileOffset: start_i64, BeyondFinalZero: end_i64 };
+    // SAFETY: `file` is an open writable Win32 handle and `info` is an initialized `FILE_ZERO_DATA_INFORMATION`.
+    match unsafe {
+        crate::win::raw_io::device_io_control_raw(
+            file.as_raw_handle(),
+            None,
+            FSCTL_SET_ZERO_DATA,
+            (&raw const info).cast(),
+            size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            null_mut(),
+            0,
+        )
+    } {
+        Ok(_) => Ok(true),
+        Err((ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER, _)) => Ok(false),
+        Err((err, _)) => Err(crate::win::raw_io::win32_io_error(err)),
+    }
+}
+
+/// Portable sparse-aware regular-file `RestoreTarget` for single-volume and single-partition restores.
+pub struct FileRestoreTarget {
+    path: PathBuf,
+    file: Option<File>,
+    #[cfg(any(target_os = "linux", windows))]
+    sparse: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl FileRestoreTarget {
+    pub fn new(path: impl Into<PathBuf>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            path: path.into(),
+            file: None,
+            #[cfg(any(target_os = "linux", windows))]
+            sparse: true,
+            cancel,
+        }
+    }
+
+    fn check_cancel(&self) -> strata_blockio::Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn file_mut(&mut self) -> strata_blockio::Result<&mut File> {
+        self.file.as_mut().ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget not prepared")))
+    }
+}
+
+impl RestoreTarget for FileRestoreTarget {
+    fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(!delta).open(&self.path)?;
+        #[cfg(windows)]
+        {
+            self.sparse = set_file_sparse(&f)?;
+        }
+        if !delta {
+            f.set_len(size_bytes)?;
+        }
+        self.file = Some(f);
+        Ok(())
+    }
+
+    fn read_padded(&mut self, offset: u64, mut buf: &mut [u8]) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        let cancel = Arc::clone(&self.cancel);
+        let f = self.file_mut()?;
+        f.seek(SeekFrom::Start(offset))?;
+        while !buf.is_empty() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(strata_blockio::Error::Cancelled);
+            }
+            match f.read(buf) {
+                Ok(0) => {
+                    buf.fill(0);
+                    return Ok(());
+                }
+                Ok(n) => buf = &mut buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        let f = self.file_mut()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(data)?;
+        Ok(())
+    }
+
+    fn zero_range(&mut self, offset: u64, mut len: u64) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        if len == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if self.sparse {
+            use rustix::fs::FallocateFlags;
+            use rustix::io::Errno;
+            let f = self.file_mut()?;
+            match rustix::fs::fallocate(f, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len) {
+                Ok(()) => return Ok(()),
+                Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {
+                    self.sparse = false;
+                }
+                Err(e) => return Err(io::Error::from(e).into()),
+            }
+        }
+        #[cfg(windows)]
+        if self.sparse {
+            let f = self.file_mut()?;
+            if set_file_zero_data(f, offset, len)? {
+                return Ok(());
+            }
+            self.sparse = false;
+        }
+        let cancel = Arc::clone(&self.cancel);
+        let f = self.file_mut()?;
+        f.seek(SeekFrom::Start(offset))?;
+        while len > 0 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(strata_blockio::Error::Cancelled);
+            }
+            let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
+            f.write_all(&ZERO_CHUNK[..n])?;
+            len -= n as u64;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        let f = self.file_mut()?;
+        f.set_len(size_bytes)?;
+        f.sync_data()?;
+        Ok(())
+    }
+}
+
+/// Parses `\\.\PhysicalDriveN`, `\\?\PhysicalDriveN`, or `PhysicalDriveN` (ASCII case-insensitive).
+pub fn parse_physical_drive_number(spec: &str) -> Option<u32> {
+    let trimmed = spec.trim();
+    let rest = trimmed.strip_prefix(r"\\.\").or_else(|| trimmed.strip_prefix(r"\\?\")).unwrap_or(trimmed);
+    let prefix = "PhysicalDrive";
+    if rest.len() <= prefix.len() || !rest.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+        return None;
+    }
+    let digits = &rest[prefix.len()..];
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// Normalizes a Windows volume path (`E:`, `E:\`, `\\.\E:`, `\\?\E:`, or `\\?\Volume{uuid}[\]`)
+/// into the raw Win32 device path (`\\.\E:` or `\\?\Volume{uuid}`) without a trailing backslash.
+pub fn normalize_win_volume_device(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    let bare = trimmed.strip_prefix(r"\\.\").or_else(|| trimmed.strip_prefix(r"\\?\"));
+
+    if let Some(rest) = bare
+        && rest.len() >= 8
+        && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
+    {
+        let no_slash = rest.strip_suffix('\\').unwrap_or(rest);
+        let guid_str = no_slash.get(6..)?;
+        if crate::layout::parse_guid(guid_str).is_ok() {
+            return Some(format!(r"\\?\Volume{}", guid_str.to_ascii_lowercase()));
+        }
+        return None;
+    }
+
+    let drive = bare.unwrap_or(trimmed);
+    let b = drive.as_bytes();
+    if (b.len() == 2 || (b.len() == 3 && b[2] == b'\\')) && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let letter = (b[0] as char).to_ascii_uppercase();
+        return Some(format!(r"\\.\{letter}:"));
+    }
+    None
 }
 
 #[cfg(test)]

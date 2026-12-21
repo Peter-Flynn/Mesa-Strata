@@ -35,6 +35,8 @@ rustPlatform.buildRustPackage {
     "strata-client"
     "-p"
     "strata-zstream"
+    "-p"
+    "strata-restore"
   ];
   buildFeatures = [
     "strata-zfsd/lzc"
@@ -47,7 +49,7 @@ rustPlatform.buildRustPackage {
   cargoTestFlags = [ "--workspace" ];
 
   postInstall = ''
-    for bin in strata strata-init strata-mountd strata-netd strata-open strata-server strata-zfsd strata-zvalidate; do
+    for bin in strata strata-init strata-mountd strata-netd strata-open strata-restore strata-server strata-zfsd strata-zvalidate; do
       test -x "$out/bin/$bin"
       ! grep -qa STRATA_FAULT "$out/bin/$bin"
     done

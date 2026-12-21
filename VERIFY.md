@@ -9,29 +9,29 @@ nix build -L .#checks.x86_64-linux.{fmt,clippy,package,vm-backup-restore,vm-cras
 ```
 
 Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + C11 CBT driver core + Windows cross-check):
-`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo clippy -p strata-proto -p strata-blockio -p strata-svc --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
+`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo build --workspace`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo clippy -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc -p strata-restore --target x86_64-pc-windows-gnu`, `cargo build --release -p strata-restore --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/strata-restore.exe | grep -i 'DLL Name:'` (minimal WinRE DLLs: zero `user32`/`gdi32`/`shell32`/`ole32`/`oleaut32`/`userenv`/`crypt32`/`setupapi`/`vssapi`/`rpcrt4`; note GNU debug builds retain uncalled `libstd` `std::env::home_dir` -> `USERENV.dll` until section GC/LTO runs in `--release` or MSVC `+crt-static`), `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 
-Verifies pure offline Nix builds (`aws-lc-sys`, `zstd-sys`, `libzfs_core`/`libnvpair`), `checkType = "debug"` test isolation, all eight release binaries installed in `$out/bin/` (`strata`, `strata-init`, `strata-mountd`, `strata-netd`, `strata-open`, `strata-server`, `strata-zfsd`, `strata-zvalidate`) with zero `STRATA_FAULT` symbols and `libzfs_core` linked into `strata-zfsd` and `strata`, `fmt`, and `clippy` with and without `strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc`. The dev sandbox has no Nix daemon.
+Verifies pure offline Nix builds (`aws-lc-sys`, `zstd-sys`, `libzfs_core`/`libnvpair`), `checkType = "debug"` test isolation, all nine release binaries installed in `$out/bin/` (`strata`, `strata-init`, `strata-mountd`, `strata-netd`, `strata-open`, `strata-restore`, `strata-server`, `strata-zfsd`, `strata-zvalidate`) with zero `STRATA_FAULT` symbols and `libzfs_core` linked into `strata-zfsd` and `strata`, `fmt`, and `clippy` with and without `strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc`. The dev sandbox has no Nix daemon.
 
 ```sh
 nix build -L .#checks.x86_64-linux.{fmt,clippy,package}
 ```
 
-Expected: exit status 0 for all three checks; `$out/bin/` of `package` contains all eight executables with no `STRATA_FAULT` symbols and `libzfs_core` dynamic linkage on `strata-zfsd` and `strata`.
+Expected: exit status 0 for all three checks; `$out/bin/` of `package` contains all nine executables with no `STRATA_FAULT` symbols and `libzfs_core` dynamic linkage on `strata-zfsd` and `strata`.
 
 Latest result: not run yet.
 
-## Real-ZFS backup, restore, PR `#18861` overlay, block storage and isolation
+## Real-ZFS backup, restore, PR `#18861` overlay, block storage, Disk sources and isolation
 
-Verifies the full dataset, zvol, and Model B block paths on real OpenZFS 2.4.4 with the `nix/patches/openzfs-18861-receive-spill-oob.patch` kernel module overlay (`boot.zfs.modulePackage`): Option C TLS 1.3 Server-RPK (`X25519MLKEM768` + AES-256-GCM) with prefix-locked `SignTlsServerVerify` IPC, `zfsd`-enforced Ed25519 auth (key rotation, wrong key and wrong server pin rejection without lockout, `Role::RestoreOnly` via offline `recoveryPublicKeys` and `strata-server restore-token` / `revoke` over `admin.sock`), `libzfs_core` calls (`lzc_get_holds`, retryable init, partial-failure retention destroy), killable `Job::Child` restore `zfs send`, `zfs allow` delegation preservation and local `zfs promote` on incremental clone `restore --replace`, systemd hardening of `strata-init` / `strata-client-init` (non-mount-namespace directives), `strata-zfsd` (no `/var/lib/strata/blk` `ReadWritePaths`), `strata-netd` (+ `--worker` seccomp + `strata-zfsd.socket` ordering), `strata-mountd` (`PrivateNetwork=true`, `RuntimeDirectoryPreserve=yes`, `SO_PEERCRED`, host-namespace `zfs mount`, `ZFS_SUPER_MAGIC`-verified `dir_fd` over `SCM_RIGHTS`, `_clones` cleanup), `strata-open` (`PrivateNetwork=true`, `0700` `/run/strata-open`, startup stale mount sweep, `SO_PEERCRED`, ZFS snapshot RO `nosuid,nodev,noexec` mount, bounded `ext4` pre-freeze setup + `FIFREEZE`→`O_DIRECT`→sparse `memfd`→`FITHAW`, `vfat` `syncfs` + `BLKFLSBUF` + `POSIX_FADV_DONTNEED` live read), `strata-backup@` (`StateDirectory=strata-client`, `strata-client-net.socket` ordering), `strata-client-net@` (zero keys), and non-root `strata-stale.service` spanning `ds/` and `blk/`, `randomizedDelaySec` / `staleAfter` / `TZ=UTC` interval reporting, full + incremental + resumed raw encrypted OpenZFS 2.4.4 `NV_ENCODE_NATIVE` streams, `strata-zvalidate` exit codes (`0`/`1`/`2`) and malformed-stream rejection leaving zero `%recv` state, single-dataset block storage (`direct=disabled` + `O_DIRECT` `DMU_UNCACHEDIO`, `recordsize=64K` default and `128K` via `blockSources`, `compression=zstd-3`, `checksum=blake3`, `logbias=throughput` on `blk`, `0400` file modes between sessions, zero-TXG stat-cache skip, incremental two-step resync + hole punch + non-aligned resize, `Full` and `Role::RestoreOnly` `--delta` restore), independent-sibling `<source>.g<N>` dataset and block rebase (`origin == "-"`), and `volmode=none` (no `/dev/zvol` nodes). Note: real LVM (thick and thin LV) snapshot capture under `strata-open.service`'s `PrivateNetwork=true` + `RestrictAddressFamilies=AF_UNIX` sandbox (where `lvm2` udev sync may interact with netlink isolation) is not exercised by this VM and should be verified on a real LVM host; `strata-open` falls back cleanly to Tier 3/4 if `lvcreate` fails. The sandbox has no KVM, no ZFS kernel module, and no root mount/freeze privileges.
+Verifies the full dataset, zvol, Model B block, and multi-dataset `SourceKind::Disk` paths on real OpenZFS 2.4.4 with the `nix/patches/openzfs-18861-receive-spill-oob.patch` kernel module overlay (`boot.zfs.modulePackage`): Option C TLS 1.3 Server-RPK (`X25519MLKEM768` + AES-256-GCM) with prefix-locked `SignTlsServerVerify` IPC, `zfsd`-enforced Ed25519 auth (key rotation, wrong key and wrong server pin rejection without lockout, `Role::RestoreOnly` via offline `recoveryPublicKeys` and `strata-server restore-token` / `revoke` over `admin.sock`), `libzfs_core` calls (`lzc_get_holds`, retryable init, atomic multi-dataset `lzc_snapshot`, partial-failure retention destroy), killable `Job::Child` restore `zfs send`, `zfs allow` delegation preservation and local `zfs promote` on incremental clone `restore --replace`, systemd hardening of `strata-init` / `strata-client-init` (non-mount-namespace directives), `strata-zfsd` (no `/var/lib/strata/blk` `ReadWritePaths`), `strata-netd` (+ `--worker` seccomp + `strata-zfsd.socket` ordering), `strata-mountd` (`PrivateNetwork=true`, `RuntimeDirectoryPreserve=yes`, `SO_PEERCRED`, host-namespace `zfs mount` including depth-2 `<client>/blk/<disk>/<partN>`, `ZFS_SUPER_MAGIC`-verified `dir_fd` over `SCM_RIGHTS`, `_clones` cleanup), `strata-open` (`PrivateNetwork=true`, `0700` `/run/strata-open`, startup stale mount sweep, `SO_PEERCRED`, ZFS snapshot RO `nosuid,nodev,noexec` mount, bounded `ext4` pre-freeze setup + `FIFREEZE`→`O_DIRECT`→sparse `memfd`→`FITHAW`, `vfat` `syncfs` + `BLKFLSBUF` + `POSIX_FADV_DONTNEED` live read), `strata-backup@` (`StateDirectory=strata-client`, `strata-client-net.socket` ordering), `strata-client-net@` (zero keys), and non-root `strata-stale.service` spanning `ds/` and `blk/`, `randomizedDelaySec` / `staleAfter` / `TZ=UTC` interval reporting, full + incremental + resumed raw encrypted OpenZFS 2.4.4 `NV_ENCODE_NATIVE` streams, `strata-zvalidate` exit codes (`0`/`1`/`2`) and malformed-stream rejection leaving zero `%recv` state, single-dataset block storage (`direct=disabled` + `O_DIRECT` `DMU_UNCACHEDIO`, `recordsize=64K` default and `128K` via `blockSources`, `compression=zstd-3`, `checksum=blake3`, `logbias=throughput` on `blk`, `0400` file modes between sessions, zero-TXG stat-cache skip, incremental two-step resync + hole punch + non-aligned resize, `Full` and `Role::RestoreOnly` `--delta` restore), multi-dataset `Disk` sources (`strata:kind=disk`, `layout.json` `0400`, atomic single-TXG parent+children `lzc_snapshot`, mirrored `strata-base` holds, `strata-restore` Full + `--delta` + `volume --partition` restore onto a larger raw image, independent-sibling `<disk>.g<N>` rebase, atomic retention prune, and child-first `strata-server forget`), independent-sibling `<source>.g<N>` dataset and block rebase (`origin == "-"`), and `volmode=none` (no `/dev/zvol` nodes). Note: real LVM (thick and thin LV) snapshot capture under `strata-open.service`'s `PrivateNetwork=true` + `RestrictAddressFamilies=AF_UNIX` sandbox (where `lvm2` udev sync may interact with netlink isolation) is not exercised by this VM and should be verified on a real LVM host; `strata-open` falls back cleanly to Tier 3/4 if `lvcreate` fails. The sandbox has no KVM, no ZFS kernel module, and no root mount/freeze privileges.
 
 ```sh
 nix build -L .#checks.x86_64-linux.vm-backup-restore
 ```
 
-Expected: exit status 0 with every subtest passing: tree and isolation properties (`logbias=latency` on `ds`, `logbias=throughput` on `blk`, `_clones`, full delegations), first backup full, incrementals/holds/retention (`strata:interval == 3900`), zvol source (`staleAfter` -> `21600`, no `/dev/zvol`), raw encrypted full/incremental/resumed sends, `strata-zvalidate` stream rejection, `snapshotPattern` mode, list and restore, replace (busy refusal, `home` replace + post-replace backup, incremental clone `snaps` replace + `promote` + `zfs destroy -r <old>` + post-replace backup), block file source (`strata-mountd` `dir_fd`, ZFS properties, `0400` modes, zero-TXG unchanged stat skip, incremental resync + hole punch + unaligned resize, full and `Role::RestoreOnly` `--delta` restore), raw block devices (`ext4` `FIFREEZE` + `e2fsck` + post-mutation backup #2, `vfat` `syncfs` + `BLKFLSBUF` live read + post-mutation backup #2, `blockSources` `128K` override), block `--replace` and independent-sibling block rebase, server status and non-root `strata-stale.service` textfile (`0644`) across `ds/` and `blk/`, dataset rebase and old-branch removal, privilege split, and wrong key / wrong server pin / key rotation / `Role::RestoreOnly` enforcement.
+Expected: exit status 0 with every subtest passing: tree and isolation properties (`logbias=latency` on `ds`, `logbias=throughput` on `blk`, `_clones`, full delegations), first backup full, incrementals/holds/retention (`strata:interval == 3900`), zvol source (`staleAfter` -> `21600`, no `/dev/zvol`), raw encrypted full/incremental/resumed sends, `strata-zvalidate` stream rejection, `snapshotPattern` mode, list and restore, replace (busy refusal, `home` replace + post-replace backup, incremental clone `snaps` replace + `promote` + `zfs destroy -r <old>` + post-replace backup), block file source (`strata-mountd` `dir_fd`, ZFS properties, `0400` modes, zero-TXG unchanged stat skip, incremental resync + hole punch + unaligned resize, full and `Role::RestoreOnly` `--delta` restore), raw block devices (`ext4` `FIFREEZE` + `e2fsck` + post-mutation backup #2, `vfat` `syncfs` + `BLKFLSBUF` live read + post-mutation backup #2, `blockSources` `128K` override), block `--replace` and independent-sibling block rebase, server status and non-root `strata-stale.service` textfile (`0644`) across `ds/` and `blk/`, dataset rebase and old-branch removal, privilege split, wrong key / wrong server pin / key rotation / `Role::RestoreOnly` enforcement, and multi-dataset `Disk` source (depth-2 `strata-mountd`, atomic single-TXG `lzc_snapshot`, `strata-restore` Full + `--delta` + `volume --partition`, independent-sibling `<disk>.g<N>` rebase, retention prune, and `strata-server forget`).
 
 Latest result: not run yet.
 
@@ -430,33 +430,156 @@ Expected: zero `/analyze`, SDV, CodeQL, and `infverif` errors; zero Driver Verif
 
 Latest result: not run yet.
 
-## Milestone 5 — Real-OpenZFS Multi-Dataset Disk Sources (Server)
+## Milestone 5 — Disk Sources & Unmodified Win11 Setup USB / WinRE Bare-Metal Restore (Hyper-V Gen 2)
 
-Verifies the server-side `SourceKind::Disk` multi-dataset storage path (`<client>/blk/<disk>` with `strata:kind=disk`, `layout.json`, and `<client>/blk/<disk>/<part>` child datasets) on real OpenZFS 2.4.4, which the sandbox cannot execute (no real ZFS kernel module or host-namespace `strata-mountd`):
+Verifies end-to-end Milestone 5 behavior that the Linux dev sandbox cannot execute (Windows MSVC static CRT WinRE build, real Hyper-V Gen 2 hardware/VHDX probing, multi-volume VSS + `strata-drv` CBT coordination, unmodified Windows 11 Setup ISO / WinRE bare-metal recovery, dynamic system disk capture to plain GPT, and NixOS live ISO raw block-device restore):
 
-1. **`strata-mountd` depth-2 `BlockPart` mount ordering:** Mounting `<pool>/strata/<client>/blk/<member>/<part>` succeeds only after `<member>` is already mounted (`ZFS_SUPER_MAGIC` and `st_dev != blk_parent_st_dev`), sets `mountpoint=/var/lib/strata/blk/<client>/<member>/<part>`, and returns a verified `dir_fd` over `SCM_RIGHTS` without granting `strata-zfsd` direct filesystem access to `/var/lib/strata/blk`.
-2. **Atomic multi-dataset TXG commit & prune (`libzfs_core`):** `Commit` creates `[<disk>@S, <disk>/<part_0>@S, ...]` in a single `lzc_snapshot` TXG with `0400` modes on `layout.json` and partition files; `finalize_head` mirrors `strata-base` holds across parent and all snapshotted child partitions; retention calls `lzc_destroy_snaps` once with zero partial retry so an active RO restore clone on any `<disk>/<part>@S` keeps `<disk>@S` and every sibling partition snapshot intact, and once released destroys all snapshots in the generation plus any 0-snapshot removed-partition child datasets.
-3. **Child-first unmount ordering:** Crash-resume rollback, `DiscardResume`/`Abort`, independent-sibling `<disk>.g<N>` rebase + abandoned-sibling pruning, and `strata-server forget <client>/<disk>` unmount all child partition datasets strictly before the parent `<disk>` dataset with zero `EBUSY` failures.
+1. **Static WinRE MSVC build & strict DLL footprint:** Build `strata-restore.exe` with static CRT (`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p strata-restore --target x86_64-pc-windows-msvc`) and assert via `dumpbin /imports` that it imports **zero** of `vcruntime*`, `ucrtbase*`, `api-ms-win-crt-*`, `ole32`, `oleaut32`, `userenv`, `crypt32`, `setupapi`, `vssapi`, `user32`, `gdi32`, `shell32`, or `rpcrt4` (strictly WinRE-resident `kernel32`, `advapi32`, `ws2_32`, `bcryptprimitives`, `ntdll`, and `api-ms-win-core-synch-*`).
+2. **Driver export bundle & non-secret recovery media staging:** Export inbox/third-party storage and NIC drivers (`pnputil /export-driver * D:\recovery\drivers`) and stage `strata-restore.exe` alongside non-secret `recovery.json` (`{ "server", "serverPubkey", "client" }` — zero secrets) on a dedicated recovery VHDX or ISO.
+3. **Live Windows 11 Gen 2 VM whole-disk admission, multi-volume VSS + CBT, and offline restore (`strata-svc` / `strata.exe`):**
+   - Whole-disk admission refusals (`refusals::check_disk`): reject `USB`/`SD`/`MMC`/`1394`/`ATAPI` disks, TCG Opal locked disks, non-system Dynamic Disks, BitLocker WMI volumes, and raw `-FVE-FS-` partition headers; deduplicate selectors resolving to the same physical disk (`system`, `guid:...`, `drive:0`).
+   - `strata add sys --disk system --interval 15m`, gen 1 baseline (`mode=resync`, atomic multi-volume `VssSnapshot::create_set` + ESP/MSR/WinRE locked-volume/raw-disk capture + single-TXG server commit + per-partition cursors and `lastBootId` in `schedule.json`), gen 2 incremental (`mode=cbt` on `C:`, checking ESP/MSR/OS/WinRE, zero leaked VSS shadows), and `strata driver status` showing per-partition CBT tracking.
+   - Offline `strata restore` guards (`SourceKind` enforcement), `--delta --verify`, and single-partition extraction (`strata restore sys latest --partition p3_os --to E:\ --verify --yes`).
+4. **Bare-metal restore onto a larger blank replacement VHDX (`+10 GiB`) while the original untouched OS VHDX remains attached:**
+   - Record the original OS VHDX's primary + backup GPT SHA-256 and Disk GUID before booting WinRE.
+   - Boot the unmodified Windows 11 Setup ISO -> `Shift+F10` -> `wpeutil InitializeNetwork` (and `drvload` from the exported driver bundle if a NIC/storage driver is not inbox) -> `strata-restore.exe disks` (verify the WinRE boot medium is flagged `[BOOT MEDIUM - REFUSED]` and refused if targeted) -> `strata-restore.exe disk sys latest --target \\.\PhysicalDriveN --restore-token <token> --verify --yes` (and optionally test the interactive wizard and `--delta --verify`).
+   - Verify the co-attached original untouched OS VHDX has the **exact same** primary + backup GPT SHA-256 and Disk GUID (proving zero mutation from fresh-GUID GPT synthesis, offset-matched volume polling, offline `MountedDevices` registry clearing via `RegLoadKeyW`/`RegUnLoadKeyW`, and native `bcdboot.exe`).
+   - Detach the old OS VHDX and Setup ISO, boot the restored VHDX standalone in Hyper-V Gen 2, and verify `C:` mounts cleanly (`MountedDevices` cleared), marker test files and `chkdsk C: /scan` pass with zero errors, the extra `+10 GiB` appears as clean unallocated space after the restored partitions, and the next `strata backup sys` performs a Model 1A `resync` followed by `cbt` on the subsequent backup.
+5. **Dynamic system disk capture -> plain GPT restore & NixOS live ISO secondary fallback:**
+   - Capture a Windows 11 Gen 2 VM whose system disk was converted to Dynamic (LDM), verify `probe_disk_layout` synthesizes a clean plain-GPT layout, restore onto a blank VHDX via `strata-restore.exe`, and boot cleanly as a plain Basic GPT Windows 11 system.
+   - On a Linux host / NixOS live ISO with an offline VHDX/raw target block device (`/dev/sdX`), verify `strata-restore disks` flags mounted/boot disks `[BOOT MEDIUM - REFUSED]`, run `strata-restore disk sys latest --target /dev/sdX --verify --yes` (`O_RDWR | O_EXCL`, `BLKDISCARD` + `BLKRRPART`, printing WinRE `bcdboot` repair guidance), complete `bcdboot` from WinRE if needed, and boot the restored disk cleanly in Hyper-V Gen 2.
 
-Latest result: not run yet.
+```powershell
+# Step 1 — On Windows 11 x64 build host (x64 Native Tools Command Prompt):
+# Build static-CRT WinRE strata-restore.exe and assert zero forbidden DLL imports:
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --release -p strata-restore --target x86_64-pc-windows-msvc
+Remove-Item Env:\RUSTFLAGS
 
-## Milestone 5 — Shared Disk Engine (`strata-disk` WinRE & Linux Raw Disks)
+$imp = dumpbin /imports .\target\x86_64-pc-windows-msvc\release\strata-restore.exe
+if ($LASTEXITCODE -ne 0) { throw "dumpbin failed ($LASTEXITCODE)" }
+$bad = $imp | Select-String -Pattern "vcruntime|ucrtbase|api-ms-win-crt|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|user32|gdi32|shell32|rpcrt4"
+if ($bad) { throw "Forbidden WinRE DLL import in strata-restore.exe:`n$bad" }
+$imp | Select-String -Pattern "\.dll"
 
-Verifies real hardware/VHDX behavior in `crates/strata-disk` that the dev sandbox cannot execute (no Windows kernel/WinRE environment, no physical/VHDX disks, and no root `O_EXCL`/`BLKDISCARD`/`BLKRRPART` block-device privileges):
+# Step 2 — Stage non-secret recovery media on a dedicated recovery VHDX (mounted as D:\ inside VM):
+# Inside live Windows 11 Gen 2 VM (elevated PowerShell):
+New-Item -ItemType Directory -Force D:\recovery\drivers | Out-Null
+pnputil /export-driver * D:\recovery\drivers
+Copy-Item "C:\Program Files\Strata\strata-restore.exe" D:\recovery\strata-restore.exe
+@{
+    server       = $Server        # e.g. "192.168.100.1:7443"
+    serverPubkey = $ServerPubKey  # e.g. "ed25519:..."
+    client       = "win11-hv"
+} | ConvertTo-Json | Set-Content -Encoding Ascii D:\recovery\recovery.json
 
-1. **WinRE DLL hygiene & disk probing (`strata_disk::win`):** On Windows 11 Setup USB / WinRE (and Hyper-V Gen 2 VMs), `enumerate_physical_disks`, `detect_boot_disk_numbers` (covering `GetSystemWindowsDirectoryW`, `PEBootRamdiskSourceDrive`, and `current_exe()`), `enumerate_volumes_on_disk`, and `probe_disk_layout` (basic GPT/MBR + dynamic system disk plain-GPT synthesis) run with imports restricted strictly to `kernel32.dll` and `advapi32.dll` (zero COM/WMI/GUI DLLs).
-2. **Windows raw-disk restore & non-mutating post-restore (`WinRawDiskBackend` + `post_restore`):** Refuses live OS and WinRE boot media, locks/dismounts existing volumes, wipes primary/backup GPT and releases partition handles before streaming, exercises `DeviceDsmAction_Trim` with aligned-zero fallback, writes fresh-GUID GPT/MBR + `IOCTL_DISK_UPDATE_PROPERTIES`, polls restored volumes strictly by `(target_disk_number, starting_offset)`, clears `MountedDevices` in the restored offline `SYSTEM` hive via `RegLoadKeyW`/`RegUnLoadKeyW`, and runs native `bcdboot.exe` without touching any co-attached original disk.
-3. **Linux raw block-device restore (`LinuxRawDiskBackend`):** Refuses mounted/boot disks via `/sys/block` + `/proc/self/mountinfo` and `O_RDWR | O_EXCL`, exercises `BLKDISCARD` with `BLKZEROOUT`/zero-write fallback, and reloads partitions cleanly via `BLKRRPART` (`0x125f`) on a real secondary block device (e.g., NixOS live ISO fallback).
+# Step 3 — Live Windows 11 Gen 2 VM whole-disk backup (Gen 1 resync + Gen 2 CBT):
+$bin = "C:\Program Files\Strata"
+Set-Content C:\strata-m5-marker.txt "m5-gen1-baseline"
+& "$bin\strata.exe" add sys --disk system --interval 15m
+& "$bin\strata.exe" status
+& "$bin\strata.exe" backup sys              # Gen 1: mode=resync across ESP/MSR/C:/WinRE
+& "$bin\strata.exe" driver status           # Confirm C: tracking=active
+Add-Content C:\strata-m5-marker.txt "`nm5-gen2-cbt-delta"
+& "$bin\strata.exe" backup sys              # Gen 2: mode=cbt on C:, zero leaked VSS shadows
+vssadmin list shadows                       # Expect no leaked MesaStrata shadow copies
 
-Latest result: not run yet.
+# Optional single-partition extraction check onto a spare NTFS volume E:\:
+# & "$bin\strata.exe" restore sys latest --partition p3_os --to E:\ --verify --yes
 
-## Milestone 5 — Windows Service Disk Sources, Multi-Volume VSS+CBT & Offline Restore (`strata-svc`)
+# Step 4a — On Hyper-V host before WinRE boot:
+# 1. Shut down $VM cleanly, record original OS VHDX primary + backup GPT hashes & Disk GUID:
+Stop-VM -Name $VM
+function Get-VhdxGptFingerprint([string]$Path) {
+    $disk = Mount-VHD -Path $Path -ReadOnly -PassThru | Get-Disk
+    try {
+        $rawPath = "\\.\PhysicalDrive$($disk.Number)"
+        $h = [IO.File]::OpenRead($rawPath)
+        try {
+            $head = New-Object byte[] (34 * 512)
+            [void]$h.Read($head, 0, $head.Length)
+            $tail = New-Object byte[] (33 * 512)
+            [void]$h.Seek($disk.Size - $tail.Length, [IO.SeekOrigin]::Begin)
+            [void]$h.Read($tail, 0, $tail.Length)
+        } finally { $h.Dispose() }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $headHash = [BitConverter]::ToString($sha.ComputeHash($head)).Replace("-", "")
+        $tailHash = [BitConverter]::ToString($sha.ComputeHash($tail)).Replace("-", "")
+        [pscustomobject]@{ Guid = $disk.Guid; HeadSha256 = $headHash; TailSha256 = $tailHash; Size = $disk.Size }
+    } finally { Dismount-VHD -Path $Path }
+}
+$origBefore = Get-VhdxGptFingerprint $OrigOsVhdx
+# 2. Create a blank replacement VHDX (+10 GiB larger than original) and attach BOTH
+#    original OS VHDX + blank replacement VHDX + recovery VHDX + unmodified Win11 Setup ISO:
+New-VHD -Path $TargetVhdx -SizeBytes ($origBefore.Size + 10GB) -Dynamic
+Add-VMHardDiskDrive -VMName $VM -Path $TargetVhdx
+Add-VMDvdDrive -VMName $VM -Path $Win11SetupIso
+Set-VMFirmware -VMName $VM -FirstBootDevice (Get-VMDvdDrive -VMName $VM)
+Start-VM -Name $VM
+```
 
-Verifies Windows-specific disk-source admission, multi-volume VSS + kernel CBT coordination, and offline physical-disk restore behavior on a Windows 11 Enterprise Hyper-V Gen 2 VM (which the Linux dev sandbox cannot execute):
+```cmd
+:: Step 4b — On the NixOS server, mint an ephemeral Role::RestoreOnly token:
+::   strata-server restore-token win11-hv --ttl 30m
+::
+:: Inside unmodified Windows 11 Setup ISO -> press Shift+F10 to open cmd.exe:
+wpeutil InitializeNetwork
+:: Load storage/NIC drivers only if not already inbox in WinPE:
+:: drvload D:\recovery\drivers\<inf_dir>\<driver>.inf
 
-1. **Disk source setup & whole-disk refusals (`strata add --disk` / `refusals::check_disk`):** `strata add sysdisk --disk system --interval 15m` resolves the live Windows system disk, runs bus-type (`USB`/`SD`/`MMC`/`1394`/`ATAPI`), TCG Opal, non-system Dynamic Disk, per-volume BitLocker WMI, and per-partition raw `-FVE-FS-` boot-sector refusals, deduplicates by resolved physical disk number across selector styles (`system`, `guid:...`, `drive:0`), and displays `disk:system` in `strata status` plus per-partition CBT rows in `strata driver status`.
-2. **Atomic multi-volume VSS + multi-volume CBT (`VssSnapshot::create_set` + `KernelCbtTracker`):** First backup of a multi-partition Windows 11 system disk (ESP + MSR + NTFS `C:` + hidden WinRE + optional secondary NTFS partition) arms all NTFS/ReFS volumes on one `KernelCbtClient`, runs one `StartSnapshotSet`/`PrepareForBackup`/`DoSnapshotSet` (tolerating optional WinRE `AddToSnapshotSet` fallback to `FSCTL_LOCK_VOLUME` + `resync()`), freezes all snapshotted epochs atomically, reads ESP/MSR/WinRE via locked-volume or aligned raw-disk fallback, commits atomically, and persists per-partition cursors + `lastBootId` in `schedule.json`; the second backup uploads NTFS/ReFS partitions via `mode=cbt` with exclusions/TRIM and survives a mid-transfer abort via `ABORT_MERGE` epoch continuity.
-3. **Offline disk restore, single-partition extraction & `--verify` (`strata restore`):** Restoring a `Disk` source to a blank secondary VHDX (`--to \\.\PhysicalDrive1 --yes --verify`) enforces strict `SourceKind` matching (refusing `Block` -> `PhysicalDriveN` and `Disk` -> file without `--partition`), writes fresh GUIDs + GPT/MBR + offline `MountedDevices` clear + `bcdboot.exe`, boots cleanly as a standalone Gen 2 Hyper-V VM, supports `--delta --verify`, and extracts a single partition via `--partition p3_os --to E:\ --verify` (or `--to part.img`).
+D:\recovery\strata-restore.exe disks
+:: Identify the blank +10 GiB replacement disk (e.g. \\.\PhysicalDrive1) and verify
+:: the WinRE boot medium is tagged [BOOT MEDIUM - REFUSED].
+
+D:\recovery\strata-restore.exe disk sys latest ^
+    --target \\.\PhysicalDrive1 ^
+    --restore-token <TOKEN> ^
+    --verify --yes
+:: (Also verify interactive wizard defaults by running `D:\recovery\strata-restore.exe`
+::  with no arguments, and `--delta --verify` rollback after mutating a test sector.)
+wpeutil shutdown
+```
+
+```powershell
+# Step 4c — On Hyper-V host after WinRE shutdown:
+# Assert the co-attached original OS VHDX was NOT mutated (identical Disk GUID + GPT SHA-256):
+$origAfter = Get-VhdxGptFingerprint $OrigOsVhdx
+if ($origAfter.Guid -ne $origBefore.Guid -or
+    $origAfter.HeadSha256 -ne $origBefore.HeadSha256 -or
+    $origAfter.TailSha256 -ne $origBefore.TailSha256) {
+    throw "Original untouched OS VHDX changed! Before=$origBefore After=$origAfter"
+}
+
+# Detach original OS VHDX + Setup ISO, boot the restored replacement VHDX standalone:
+Remove-VMHardDiskDrive -VMName $VM -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 0
+Set-VMDvdDrive -VMName $VM -Path $null
+Set-VMFirmware -VMName $VM -FirstBootDevice (Get-VMHardDiskDrive -VMName $VM | Where-Object Path -eq $TargetVhdx)
+Start-VM -Name $VM
+
+# Inside the booted restored Windows 11 Gen 2 VM:
+Get-Content C:\strata-m5-marker.txt         # Expect both baseline + gen2-cbt-delta lines
+chkdsk C: /scan                             # Expect 0 errors
+$osDisk = (Get-Partition -DriveLetter C).DiskNumber
+Get-Disk $osDisk | Select-Object Number, PartitionStyle, Size, AllocatedSize, LargestFreeExtent
+# Expect LargestFreeExtent >= ~10 GiB of clean unallocated space after the restored partitions
+Get-PartitionSupportedSize -DriveLetter C   # Confirm resize headroom
+& "C:\Program Files\Strata\strata.exe" backup sys  # Post-restore Model 1A: mode=resync
+& "C:\Program Files\Strata\strata.exe" backup sys  # Next backup: returns cleanly to mode=cbt
+```
+
+```sh
+# Step 5 (Secondary Fallback — NixOS Live ISO / Linux raw block device restore):
+# Attach blank target disk (/dev/sdX) to a NixOS live ISO / Linux host carrying strata-restore:
+strata-restore disks
+# Verify live/boot root disk is marked [BOOT MEDIUM - REFUSED].
+strata-restore disk sys latest \
+    --server "$SERVER" --server-pubkey "$SERVER_PUBKEY" --client win11-hv \
+    --restore-token "$TOKEN" --target /dev/sdX --verify --yes
+# Note the printed post-restore WinRE `bcdboot` hint; if moving to new firmware/disk layout,
+# boot WinRE once to run `bcdboot C:\Windows /s S: /f UEFI`, then boot restored disk in Hyper-V Gen 2.
+```
+
+Expected: static MSVC `strata-restore.exe` has zero forbidden CRT/COM/GUI DLL imports; `strata add sys --disk system` enforces all refusals and completes gen 1 `resync` + gen 2 `cbt` with zero leaked VSS shadows; unmodified Win11 Setup ISO restores onto the `+10 GiB` replacement VHDX with `--verify` passing while leaving the co-attached original OS VHDX's Disk GUID and primary/backup GPT hashes byte-for-byte identical; the restored VHDX boots cleanly in Hyper-V Gen 2 with `C:` mounted, intact marker files, `chkdsk C: /scan` clean, `~10 GiB` unallocated space, and post-restore `resync` -> `cbt` transition; dynamic system disk restores cleanly to plain GPT and boots; and NixOS live ISO fallback restores cleanly to a raw Linux block device.
 
 Latest result: not run yet.
 

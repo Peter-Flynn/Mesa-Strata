@@ -569,6 +569,87 @@ impl RawDiskBackend for LinuxRawDiskBackend {
     }
 }
 
+/// Exclusive raw Linux block-device target for single-volume or single-partition restores.
+pub struct LinuxRawVolumeTarget {
+    inner: LinuxRawDiskBackend,
+}
+
+impl LinuxRawVolumeTarget {
+    pub fn open(device_path: &Path, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
+        Ok(Self { inner: LinuxRawDiskBackend::open(device_path, cancel)? })
+    }
+}
+
+impl RestoreTarget for LinuxRawVolumeTarget {
+    fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
+        if self.inner.cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        if self.inner.disk_size_bytes < size_bytes {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "target block device {} ({} bytes) is smaller than snapshot ({size_bytes} bytes)",
+                self.inner.device_path.display(),
+                self.inner.disk_size_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        if self.inner.cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        if offset >= self.inner.disk_size_bytes {
+            buf.fill(0);
+            return Ok(());
+        }
+        let avail = usize::try_from(self.inner.disk_size_bytes - offset).unwrap_or(buf.len()).min(buf.len());
+        pread_exact(&self.inner.file, offset, &mut buf[..avail])?;
+        buf[avail..].fill(0);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+        if self.inner.cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("block write overflow".into()))?;
+        if end > self.inner.disk_size_bytes {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "block write {offset}..{end} exceeds device size {}",
+                self.inner.disk_size_bytes
+            )));
+        }
+        pwrite_all(&self.inner.file, offset, data)?;
+        Ok(())
+    }
+
+    fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        if self.inner.cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("block discard overflow".into()))?;
+        if end > self.inner.disk_size_bytes {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "block discard {offset}..{end} exceeds device size {}",
+                self.inner.disk_size_bytes
+            )));
+        }
+        self.inner.discard_or_zero(offset, len)
+    }
+
+    fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
+        if self.inner.cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        self.inner.flush().map_err(|e| strata_blockio::Error::Io(io::Error::other(format!("{e:#}"))))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
