@@ -28,6 +28,10 @@ If anything in `PLAN.md` is unclear, contradicts itself or actual system behavio
 - Make each escalation self-contained: quote the `PLAN.md` section, state what you observed, propose concrete options, and list what else is affected.
 - Continue working only on unrelated parts of the assigned task if safe to do so.
 
+## No pre-launch backwards compatibility
+
+**Hard rule:** MesaStrata has not officially launched into production yet. **Never** add backwards-compatibility shims, legacy protocol version negotiation, migration fallbacks, deprecated field aliases, or compatibility tests for prior development iterations across wire protocol, IPC frames, on-disk formats, config/state schemas, or driver IOCTLs. Evolve schemas directly in place at version 1 (`PROTOCOL_VERSION = 1`) and delete superseded paths cleanly until an official production launch is explicitly declared by the human owner.
+
 ## Branches and commits
 
 - Commit all work directly to `staging` and push it there (`git push origin staging`). No pull requests and no other branches.
