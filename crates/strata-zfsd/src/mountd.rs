@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::io::Errno;
 use rustix::process::{Gid, Uid};
 use strata_proto::local::{LocalListener, LocalSock};
 use strata_proto::names::valid_name;
@@ -160,6 +161,20 @@ impl Mountd {
     }
 
     fn mount_open(&self, dataset: &str, readonly: bool) -> (MountResp, Option<OwnedFd>) {
+        struct ParentOwnerGuard {
+            fd: OwnedFd,
+            restore_uid: Uid,
+            restore_gid: Gid,
+        }
+
+        impl Drop for ParentOwnerGuard {
+            fn drop(&mut self) {
+                if let Err(e) = rustix::fs::fchown(&self.fd, Some(self.restore_uid), Some(self.restore_gid)) {
+                    log::warn!("strata-mountd failed to restore parent directory ownership: {e}");
+                }
+            }
+        }
+
         let target = match validate_mount_dataset(&self.pool, dataset) {
             Ok(t) => t,
             Err(e) => return (MountResp::err(e), None),
@@ -168,6 +183,7 @@ impl Mountd {
             return (MountResp::err("clones under _clones/ may only be mounted read-only"), None);
         }
 
+        let mut _parent_guard: Option<ParentOwnerGuard> = None;
         let expected_mp = match &target {
             MountTarget::Clone { clone_id } => {
                 let mp = format!("{CLONE_MOUNT_PREFIX}/{clone_id}");
@@ -234,6 +250,34 @@ impl Mountd {
                         None,
                     );
                 }
+                // Temporarily take root:root 0700 ownership of the parent directory across the
+                // symlink check and `zfs mount` so `strata-zfs` cannot swap `<part>` to a symlink.
+                if let Err(e) = rustix::fs::fchown(&parent_fd, Some(Uid::ROOT), Some(Gid::ROOT)) {
+                    return (MountResp::err(format!("fchown parent {parent_mp} to root: {e}")), None);
+                }
+                let guard = ParentOwnerGuard {
+                    fd: parent_fd,
+                    restore_uid: Uid::from_raw(self.zfs_uid),
+                    restore_gid: Gid::from_raw(self.zfs_gid),
+                };
+                if let Err(e) = rustix::fs::fchmod(&guard.fd, Mode::from_raw_mode(0o700)) {
+                    return (MountResp::err(format!("fchmod parent {parent_mp}: {e}")), None);
+                }
+                match rustix::fs::statat(&guard.fd, part, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => {}
+                    Ok(st) => {
+                        return (
+                            MountResp::err(format!(
+                                "refusing partition mount on non-directory {parent_mp}/{part} (mode=0o{:o})",
+                                st.st_mode
+                            )),
+                            None,
+                        );
+                    }
+                    Err(Errno::NOENT) => {}
+                    Err(e) => return (MountResp::err(format!("fstatat {parent_mp}/{part}: {e}")), None),
+                }
+                _parent_guard = Some(guard);
                 format!("{BLK_MOUNT_PREFIX}/{client}/{member}/{part}")
             }
         };
@@ -252,66 +296,59 @@ impl Mountd {
         if mountpoint != expected_mp {
             return (MountResp::err(format!("{dataset}: mountpoint {mountpoint:?} != expected {expected_mp:?}")), None);
         }
-        if mounted != "yes"
-            && let Err(e) = self.run_zfs(&["mount", dataset])
-            && !e.contains("already mounted")
-        {
-            return (MountResp::err(e), None);
-        }
+        let did_mount = if mounted != "yes" {
+            match self.run_zfs(&["mount", dataset]) {
+                Ok(_) => true,
+                Err(e) if e.contains("already mounted") => false,
+                Err(e) => return (MountResp::err(e), None),
+            }
+        } else {
+            false
+        };
 
-        let mp_path = Path::new(mountpoint);
-        let dir_fd = match rustix::fs::open(
-            mp_path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(e) => return (MountResp::err(format!("opening {mountpoint}: {e}")), None),
-        };
-        let fs = match rustix::fs::fstatfs(&dir_fd) {
-            Ok(s) => s,
-            Err(e) => return (MountResp::err(format!("fstatfs {mountpoint}: {e}")), None),
-        };
-        if (fs.f_type as u64) != ZFS_SUPER_MAGIC {
-            return (
-                MountResp::err(format!("refusing non-ZFS mountpoint {mountpoint} (f_type=0x{:x})", fs.f_type)),
-                None,
-            );
-        }
-        // Verify dir_fd crosses a mount boundary so an unmounted directory on a ZFS root fs
-        // cannot satisfy the ZFS_SUPER_MAGIC check above.
-        let Some(parent) = mp_path.parent() else {
-            return (MountResp::err(format!("{mountpoint}: missing parent directory")), None);
-        };
-        let parent_fd = match rustix::fs::open(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(e) => return (MountResp::err(format!("opening parent {}: {e}", parent.display())), None),
-        };
-        let (dir_st, parent_st) = match (rustix::fs::fstat(&dir_fd), rustix::fs::fstat(&parent_fd)) {
-            (Ok(d), Ok(p)) => (d, p),
-            (Err(e), _) | (_, Err(e)) => return (MountResp::err(format!("fstat {mountpoint}: {e}")), None),
-        };
-        if dir_st.st_dev == parent_st.st_dev {
-            return (
-                MountResp::err(format!("refusing unmounted directory {mountpoint} (same st_dev as parent)")),
-                None,
-            );
-        }
-        if !readonly {
-            if let Err(e) =
+        let open_res = (|| -> Result<OwnedFd, String> {
+            let mp_path = Path::new(mountpoint);
+            let dir_fd = rustix::fs::open(
+                mp_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| format!("opening {mountpoint}: {e}"))?;
+            let fs = rustix::fs::fstatfs(&dir_fd).map_err(|e| format!("fstatfs {mountpoint}: {e}"))?;
+            if (fs.f_type as u64) != ZFS_SUPER_MAGIC {
+                return Err(format!("refusing non-ZFS mountpoint {mountpoint} (f_type=0x{:x})", fs.f_type));
+            }
+            // Verify dir_fd crosses a mount boundary so an unmounted directory on a ZFS root fs
+            // cannot satisfy the ZFS_SUPER_MAGIC check above.
+            let parent = mp_path.parent().ok_or_else(|| format!("{mountpoint}: missing parent directory"))?;
+            let parent_fd = rustix::fs::open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| format!("opening parent {}: {e}", parent.display()))?;
+            let dir_st = rustix::fs::fstat(&dir_fd).map_err(|e| format!("fstat {mountpoint}: {e}"))?;
+            let parent_st = rustix::fs::fstat(&parent_fd).map_err(|e| format!("fstat {}: {e}", parent.display()))?;
+            if dir_st.st_dev == parent_st.st_dev {
+                return Err(format!("refusing unmounted directory {mountpoint} (same st_dev as parent)"));
+            }
+            if !readonly {
                 rustix::fs::fchown(&dir_fd, Some(Uid::from_raw(self.zfs_uid)), Some(Gid::from_raw(self.zfs_gid)))
-            {
-                return (MountResp::err(format!("fchown {mountpoint}: {e}")), None);
+                    .map_err(|e| format!("fchown {mountpoint}: {e}"))?;
+                rustix::fs::fchmod(&dir_fd, Mode::from_raw_mode(0o700))
+                    .map_err(|e| format!("fchmod {mountpoint}: {e}"))?;
             }
-            if let Err(e) = rustix::fs::fchmod(&dir_fd, Mode::from_raw_mode(0o700)) {
-                return (MountResp::err(format!("fchmod {mountpoint}: {e}")), None);
+            Ok(dir_fd)
+        })();
+        match open_res {
+            Ok(dir_fd) => (MountResp::Ok, Some(dir_fd)),
+            Err(msg) => {
+                if did_mount {
+                    let _ = self.run_zfs(&["unmount", dataset]);
+                }
+                (MountResp::err(msg), None)
             }
         }
-        (MountResp::Ok, Some(dir_fd))
     }
 
     fn unmount(&self, dataset: &str) -> MountResp {

@@ -9,8 +9,9 @@ use anyhow::{bail, ensure};
 
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_ENTRY_ARRAY_BYTES, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE, GPT_MAX_NAME_UTF16_UNITS,
-    PartitionRecord, PartitionStyle, classify_gpt_role, classify_mbr_role, default_part_name,
-    gpt_backup_reserved_sectors, gpt_entry_sectors, gpt_first_usable_lba, new_guid_v4, valid_logical_sector_size,
+    MBR_BOOT_CODE_LEN, PartitionRecord, PartitionStyle, classify_gpt_role, classify_mbr_role, decode_mbr_boot_code,
+    default_part_name, encode_mbr_boot_code, gpt_backup_reserved_sectors, gpt_entry_sectors, gpt_first_usable_lba,
+    new_guid_v4, valid_logical_sector_size,
 };
 
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -536,6 +537,7 @@ pub fn parse_gpt_from_sectors(
         physical_sector_size: sector_size,
         disk_guid: Some(pri.disk_guid),
         mbr_signature: None,
+        mbr_boot_code_hex: None,
         was_dynamic_system_disk: false,
         partitions,
     };
@@ -549,6 +551,10 @@ pub fn build_mbr_sector(layout: &DiskLayout) -> anyhow::Result<Vec<u8>> {
 
     let sector = u64::from(layout.logical_sector_size);
     let mut buf = vec![0u8; layout.logical_sector_size as usize];
+    if let Some(hex) = &layout.mbr_boot_code_hex {
+        let boot_code = decode_mbr_boot_code(hex)?;
+        buf[..MBR_BOOT_CODE_LEN].copy_from_slice(&boot_code);
+    }
     let sig = layout.mbr_signature.ok_or_else(|| anyhow::anyhow!("MBR layout missing mbrSignature"))?;
     buf[440..444].copy_from_slice(&sig.to_le_bytes());
 
@@ -582,6 +588,9 @@ pub fn parse_mbr_sector(sector_size: u32, disk_size: u64, lba0: &[u8]) -> anyhow
     ensure!(lba0.len() >= sector_size as usize, "MBR LBA 0 shorter than sector size {sector_size}");
     ensure!(lba0[510] == 0x55 && lba0[511] == 0xaa, "LBA 0 missing MBR boot signature 0x55AA");
 
+    let boot_code: [u8; MBR_BOOT_CODE_LEN] = lba0[..MBR_BOOT_CODE_LEN].try_into().expect("440 bytes");
+    let mbr_boot_code_hex =
+        if boot_code.iter().any(|&b| b != 0) { Some(encode_mbr_boot_code(&boot_code)) } else { None };
     let mbr_signature = read_u32_le(lba0, 440);
     let mut partitions = Vec::new();
     for slot in 0..4usize {
@@ -593,6 +602,9 @@ pub fn parse_mbr_sector(sector_size: u32, disk_size: u64, lba0: &[u8]) -> anyhow
         }
         if part_type == 0xee {
             bail!("LBA 0 is a GPT protective MBR (type 0xEE), not an MBR partition table");
+        }
+        if matches!(part_type, 0x05 | 0x0f | 0x85) {
+            bail!("MBR slot {} uses unsupported extended partition type 0x{part_type:02x}", slot + 1);
         }
         ensure!(
             boot_flag == 0x00 || boot_flag == 0x80,
@@ -631,6 +643,7 @@ pub fn parse_mbr_sector(sector_size: u32, disk_size: u64, lba0: &[u8]) -> anyhow
         physical_sector_size: sector_size,
         disk_guid: None,
         mbr_signature: Some(mbr_signature),
+        mbr_boot_code_hex,
         was_dynamic_system_disk: false,
         partitions,
     };
@@ -652,6 +665,7 @@ mod tests {
             physical_sector_size: sector_size.max(4096),
             disk_guid: Some(new_guid_v4().unwrap()),
             mbr_signature: None,
+            mbr_boot_code_hex: None,
             was_dynamic_system_disk: false,
             partitions: vec![
                 PartitionRecord {
@@ -763,6 +777,7 @@ mod tests {
             physical_sector_size: 512,
             disk_guid: None,
             mbr_signature: Some(0x1234_5678),
+            mbr_boot_code_hex: None,
             was_dynamic_system_disk: false,
             partitions: vec![
                 PartitionRecord {
@@ -804,11 +819,70 @@ mod tests {
         let lba0 = build_mbr_sector(&mbr_fresh).unwrap();
         let parsed_mbr = parse_mbr_sector(512, 16 * ONE_MIB, &lba0).unwrap();
         assert_eq!(parsed_mbr.mbr_signature, mbr_fresh.mbr_signature);
+        assert_eq!(parsed_mbr.mbr_boot_code_hex, None);
         assert_eq!(parsed_mbr.partitions.len(), 2);
         assert_eq!(parsed_mbr.partitions[0].partition_number, 1);
         assert!(parsed_mbr.partitions[0].mbr_bootable);
         assert_eq!(parsed_mbr.partitions[1].partition_number, 3);
         assert_eq!(parsed_mbr.partitions[1].role, PartitionRole::WinRe);
+    }
+
+    #[test]
+    fn mbr_boot_code_roundtrips_json_and_sector_and_rejects_extended_types() {
+        let mut boot_code = [0u8; MBR_BOOT_CODE_LEN];
+        for (i, b) in boot_code.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37)) ^ 0x5a) as u8;
+        }
+        let boot_hex = encode_mbr_boot_code(&boot_code);
+        let mbr = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Mbr,
+            disk_size_bytes: 16 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 512,
+            disk_guid: None,
+            mbr_signature: Some(0xdead_beef),
+            mbr_boot_code_hex: Some(boot_hex.clone()),
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_data".into(),
+                partition_number: 1,
+                role: PartitionRole::Data,
+                start_offset: ONE_MIB,
+                length_bytes: 4 * ONE_MIB,
+                filesystem: Some("NTFS".into()),
+                gpt_type_guid: None,
+                gpt_part_guid: None,
+                gpt_attributes: 0,
+                gpt_name: String::new(),
+                mbr_type: Some(0x07),
+                mbr_bootable: true,
+                backup_volume_guid: None,
+            }],
+        };
+
+        let json = mbr.to_json_bytes().unwrap();
+        let decoded = DiskLayout::from_json_bytes(&json).unwrap();
+        assert_eq!(decoded.mbr_boot_code_hex.as_deref(), Some(boot_hex.as_str()));
+
+        let fresh = decoded.with_fresh_guids().unwrap();
+        assert_eq!(fresh.mbr_boot_code_hex.as_deref(), Some(boot_hex.as_str()));
+
+        let lba0 = build_mbr_sector(&fresh).unwrap();
+        assert_eq!(&lba0[..MBR_BOOT_CODE_LEN], &boot_code);
+
+        let parsed = parse_mbr_sector(512, 16 * ONE_MIB, &lba0).unwrap();
+        assert_eq!(parsed.mbr_boot_code_hex.as_deref(), Some(boot_hex.as_str()));
+        assert_eq!(parsed.mbr_signature, fresh.mbr_signature);
+
+        for ext_ty in [0x05u8, 0x0f, 0x85] {
+            let mut bad_lba0 = lba0.clone();
+            bad_lba0[446 + 4] = ext_ty;
+            assert!(
+                parse_mbr_sector(512, 16 * ONE_MIB, &bad_lba0).is_err(),
+                "extended MBR type 0x{ext_ty:02x} must be rejected"
+            );
+        }
     }
 
     #[test]

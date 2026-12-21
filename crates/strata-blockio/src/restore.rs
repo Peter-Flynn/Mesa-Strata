@@ -370,6 +370,77 @@ fn fetch_delta_ranges<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     Ok(())
 }
 
+struct WindowScanner {
+    size_bytes: u64,
+    block_size: u32,
+    n_blocks: u64,
+    blocks_per_read: usize,
+    read_buf: Vec<u8>,
+    local_l0: Vec<[u8; 16]>,
+    local_l1: Vec<[u8; 16]>,
+}
+
+impl WindowScanner {
+    fn new(size_bytes: u64, block_size: u32, n_blocks: u64) -> Self {
+        let bs_u = block_size as usize;
+        let blocks_per_read = (DELTA_READ_BUF_BYTES / bs_u).max(1);
+        let gb = u64::from(GROUP_BLOCKS);
+        Self {
+            size_bytes,
+            block_size,
+            n_blocks,
+            blocks_per_read,
+            read_buf: vec![0u8; blocks_per_read * bs_u],
+            local_l0: Vec::with_capacity((DELTA_WINDOW_GROUPS * gb) as usize),
+            local_l1: Vec::with_capacity(DELTA_WINDOW_GROUPS as usize),
+        }
+    }
+
+    fn scan_window<T: RestoreTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        win_start_g: u64,
+        win_end_g: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let bs = u64::from(self.block_size);
+        let bs_u = self.block_size as usize;
+        let gb = u64::from(GROUP_BLOCKS);
+        let gb_u = GROUP_BLOCKS as usize;
+        let win_start_b = win_start_g * gb;
+        let win_end_b = (win_end_g * gb).min(self.n_blocks);
+
+        // Stream local target in <= 256 KiB chunks so scan RAM stays strictly < 1 MiB.
+        self.local_l0.clear();
+        let mut cur_b = win_start_b;
+        while cur_b < win_end_b {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(Error::Cancelled);
+            }
+            let chunk_b = (win_end_b - cur_b).min(self.blocks_per_read as u64);
+            let chunk_off = cur_b * bs;
+            let chunk_end = ((cur_b + chunk_b) * bs).min(self.size_bytes);
+            let chunk_len = (chunk_end - chunk_off) as usize;
+            target.read_padded(chunk_off, &mut self.read_buf[..chunk_len])?;
+            for bi in 0..(chunk_b as usize) {
+                let s = bi * bs_u;
+                let e = (s + bs_u).min(chunk_len);
+                self.local_l0.push(canonical_hash(&self.read_buf[s..e]));
+            }
+            cur_b += chunk_b;
+        }
+
+        self.local_l1.clear();
+        let g_count = (win_end_g - win_start_g) as usize;
+        for gi in 0..g_count {
+            let b_start = gi * gb_u;
+            let b_end = (b_start + gb_u).min(self.local_l0.len());
+            self.local_l1.push(group_hash(&self.local_l0[b_start..b_end]));
+        }
+        Ok(())
+    }
+}
+
 pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     transport: &mut X,
     target: &mut T,
@@ -396,16 +467,12 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     }
 
     let bs = u64::from(block_size);
-    let bs_u = block_size as usize;
     let gb = u64::from(GROUP_BLOCKS);
     let gb_u = GROUP_BLOCKS as usize;
     let n_blocks = block_count(size_bytes, block_size);
     let n_groups = group_count(n_blocks, GROUP_BLOCKS);
 
-    let blocks_per_read = (DELTA_READ_BUF_BYTES / bs_u).max(1);
-    let mut read_buf = vec![0u8; blocks_per_read * bs_u];
-    let mut local_l0: Vec<[u8; 16]> = Vec::with_capacity((DELTA_WINDOW_GROUPS * gb) as usize);
-    let mut local_l1: Vec<[u8; 16]> = Vec::with_capacity(DELTA_WINDOW_GROUPS as usize);
+    let mut scanner = WindowScanner::new(size_bytes, block_size, n_blocks);
     let mut remote_l1_cache = L1HashCache::new(n_groups);
     let mut diff_ranges: Vec<(u64, u32)> = Vec::new();
     let mut expected_blocks: BTreeMap<u64, [u8; 16]> = BTreeMap::new();
@@ -415,32 +482,8 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     while win_start_g < n_groups {
         let win_end_g = (win_start_g + DELTA_WINDOW_GROUPS).min(n_groups);
         let win_start_b = win_start_g * gb;
-        let win_end_b = (win_end_g * gb).min(n_blocks);
-
-        // Stream local target in <= 256 KiB chunks so delta scan RAM stays strictly < 1 MiB.
-        local_l0.clear();
-        let mut cur_b = win_start_b;
-        while cur_b < win_end_b {
-            let chunk_b = (win_end_b - cur_b).min(blocks_per_read as u64);
-            let chunk_off = cur_b * bs;
-            let chunk_end = ((cur_b + chunk_b) * bs).min(size_bytes);
-            let chunk_len = (chunk_end - chunk_off) as usize;
-            target.read_padded(chunk_off, &mut read_buf[..chunk_len])?;
-            for bi in 0..(chunk_b as usize) {
-                let s = bi * bs_u;
-                let e = (s + bs_u).min(chunk_len);
-                local_l0.push(canonical_hash(&read_buf[s..e]));
-            }
-            cur_b += chunk_b;
-        }
-
-        local_l1.clear();
         let g_count = (win_end_g - win_start_g) as usize;
-        for gi in 0..g_count {
-            let b_start = gi * gb_u;
-            let b_end = (b_start + gb_u).min(local_l0.len());
-            local_l1.push(group_hash(&local_l0[b_start..b_end]));
-        }
+        scanner.scan_window(target, win_start_g, win_end_g, None)?;
 
         let remote_l1 =
             remote_l1_cache.get_range(win_start_g, g_count, |start, count| transport.hash_range(1, start, count))?;
@@ -448,10 +491,10 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
         let mut gi = 0usize;
         while gi < g_count {
             let b_rel_start = gi * gb_u;
-            let b_rel_end = (b_rel_start + gb_u).min(local_l0.len());
+            let b_rel_end = (b_rel_start + gb_u).min(scanner.local_l0.len());
             let b_count = b_rel_end - b_rel_start;
             let group_start_b = win_start_b + b_rel_start as u64;
-            let l_l1 = local_l1[gi];
+            let l_l1 = scanner.local_l1[gi];
             let r_l1 = remote_l1[gi];
 
             if l_l1 == r_l1 {
@@ -471,16 +514,16 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             // Batch contiguous differing non-zero remote groups up to MAX_HASH_RANGE blocks per RTT.
             let mut run_g_end = gi + 1;
             while run_g_end < g_count {
-                let next_b_rel_end = ((run_g_end + 1) * gb_u).min(local_l0.len());
+                let next_b_rel_end = ((run_g_end + 1) * gb_u).min(scanner.local_l0.len());
                 if next_b_rel_end - b_rel_start > MAX_HASH_RANGE as usize {
                     break;
                 }
-                if local_l1[run_g_end] == remote_l1[run_g_end] || remote_l1[run_g_end] == HASH_ZERO {
+                if scanner.local_l1[run_g_end] == remote_l1[run_g_end] || remote_l1[run_g_end] == HASH_ZERO {
                     break;
                 }
                 run_g_end += 1;
             }
-            let run_b_rel_end = (run_g_end * gb_u).min(local_l0.len());
+            let run_b_rel_end = (run_g_end * gb_u).min(scanner.local_l0.len());
             let run_b_count = run_b_rel_end - b_rel_start;
             let remote_l0 = transport.hash_range(0, group_start_b, run_b_count as u32)?;
             if remote_l0.len() != run_b_count {
@@ -492,7 +535,7 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
 
             for (bi, &r_h) in remote_l0.iter().enumerate() {
                 let b = group_start_b + bi as u64;
-                let l_h = local_l0[b_rel_start + bi];
+                let l_h = scanner.local_l0[b_rel_start + bi];
                 if l_h == r_h {
                     stats.blocks_unchanged += 1;
                 } else if r_h == HASH_ZERO {
@@ -559,16 +602,12 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     }
 
     let bs = u64::from(block_size);
-    let bs_u = block_size as usize;
     let gb = u64::from(GROUP_BLOCKS);
     let gb_u = GROUP_BLOCKS as usize;
     let n_blocks = block_count(logical_size, block_size);
     let n_groups = group_count(n_blocks, GROUP_BLOCKS);
 
-    let blocks_per_read = (DELTA_READ_BUF_BYTES / bs_u).max(1);
-    let mut read_buf = vec![0u8; blocks_per_read * bs_u];
-    let mut local_l0: Vec<[u8; 16]> = Vec::with_capacity((DELTA_WINDOW_GROUPS * gb) as usize);
-    let mut local_l1: Vec<[u8; 16]> = Vec::with_capacity(DELTA_WINDOW_GROUPS as usize);
+    let mut scanner = WindowScanner::new(logical_size, block_size, n_blocks);
     let mut remote_l1_cache = L1HashCache::new(n_groups);
     let mut stats = BlockVerifyStats::default();
 
@@ -579,34 +618,8 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
         }
         let win_end_g = (win_start_g + DELTA_WINDOW_GROUPS).min(n_groups);
         let win_start_b = win_start_g * gb;
-        let win_end_b = (win_end_g * gb).min(n_blocks);
-
-        local_l0.clear();
-        let mut cur_b = win_start_b;
-        while cur_b < win_end_b {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::Cancelled);
-            }
-            let chunk_b = (win_end_b - cur_b).min(blocks_per_read as u64);
-            let chunk_off = cur_b * bs;
-            let chunk_end = ((cur_b + chunk_b) * bs).min(logical_size);
-            let chunk_len = (chunk_end - chunk_off) as usize;
-            target.read_padded(chunk_off, &mut read_buf[..chunk_len])?;
-            for bi in 0..(chunk_b as usize) {
-                let s = bi * bs_u;
-                let e = (s + bs_u).min(chunk_len);
-                local_l0.push(canonical_hash(&read_buf[s..e]));
-            }
-            cur_b += chunk_b;
-        }
-
-        local_l1.clear();
         let g_count = (win_end_g - win_start_g) as usize;
-        for gi in 0..g_count {
-            let b_start = gi * gb_u;
-            let b_end = (b_start + gb_u).min(local_l0.len());
-            local_l1.push(group_hash(&local_l0[b_start..b_end]));
-        }
+        scanner.scan_window(target, win_start_g, win_end_g, Some(cancel))?;
 
         let remote_l1 =
             remote_l1_cache.get_range(win_start_g, g_count, |start, count| transport.hash_range(1, start, count))?;
@@ -616,13 +629,14 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
                 return Err(Error::Cancelled);
             }
             let b_rel_start = gi * gb_u;
-            let b_rel_end = (b_rel_start + gb_u).min(local_l0.len());
+            let b_rel_end = (b_rel_start + gb_u).min(scanner.local_l0.len());
             let b_count = b_rel_end - b_rel_start;
             let group_start_b = win_start_b + b_rel_start as u64;
 
-            if local_l1[gi] != remote_l1[gi] {
+            if scanner.local_l1[gi] != remote_l1[gi] {
                 if remote_l1[gi] == HASH_ZERO {
-                    let bad_bi = local_l0[b_rel_start..b_rel_end].iter().position(|&h| h != HASH_ZERO).unwrap_or(0);
+                    let bad_bi =
+                        scanner.local_l0[b_rel_start..b_rel_end].iter().position(|&h| h != HASH_ZERO).unwrap_or(0);
                     let block = group_start_b + bad_bi as u64;
                     return Err(Error::VerifyMismatch { block, offset: block * bs });
                 }
@@ -634,7 +648,7 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
                     )));
                 }
                 for (bi, &r_h) in remote_l0.iter().enumerate() {
-                    if local_l0[b_rel_start + bi] != r_h {
+                    if scanner.local_l0[b_rel_start + bi] != r_h {
                         let block = group_start_b + bi as u64;
                         return Err(Error::VerifyMismatch { block, offset: block * bs });
                     }

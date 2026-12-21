@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! Linux `/sys/block` disk enumeration and raw block-device restore backend (`O_RDWR | O_EXCL`,
-//! `BLKDISCARD` with `BLKZEROOUT`/zero-write fallback, `fsync`, and `BLKRRPART` partition reload).
+//! `BLKZEROOUT` with zero-write fallback, `fsync`, and `BLKRRPART` partition reload).
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
@@ -26,12 +26,11 @@ use crate::plan::RawDiskBackend;
 // Verified against Linux `<linux/fs.h>`:
 // `BLKRRPART = _IO(0x12, 95)` (`0x125f`), `BLKFLSBUF = _IO(0x12, 97)` (`0x1261`),
 // `BLKSSZGET = _IO(0x12, 104)` (`0x1268`), `BLKGETSIZE64 = _IOR(0x12, 114, size_t)`,
-// `BLKDISCARD = _IO(0x12, 119)` (`0x1277`), `BLKZEROOUT = _IO(0x12, 127)` (`0x127f`).
+// `BLKZEROOUT = _IO(0x12, 127)` (`0x127f`).
 const BLKRRPART_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 95);
 const BLKFLSBUF_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 97);
 const BLKSSZGET_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 104);
 const BLKGETSIZE64_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read::<u64>(0x12, 114);
-const BLKDISCARD_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 119);
 const BLKZEROOUT_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 127);
 
 static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
@@ -230,12 +229,6 @@ fn ioctl_blksszget(fd: BorrowedFd<'_>) -> io::Result<u32> {
     u32::try_from(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("negative sector size {raw}")))
 }
 
-fn ioctl_blkdiscard(fd: BorrowedFd<'_>, offset: u64, len: u64) -> rustix::io::Result<()> {
-    let range: [u64; 2] = [offset, len];
-    // SAFETY: Linux `BLKDISCARD` (`0x1277`) reads a `[u64; 2]` (`[offset, len]`) pair from userspace.
-    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Setter::<BLKDISCARD_OPCODE, [u64; 2]>::new(range)) }
-}
-
 fn ioctl_blkzeroout(fd: BorrowedFd<'_>, offset: u64, len: u64) -> rustix::io::Result<()> {
     let range: [u64; 2] = [offset, len];
     // SAFETY: Linux `BLKZEROOUT` (`0x127f`) reads a `[u64; 2]` (`[offset, len]`) pair from userspace.
@@ -287,7 +280,6 @@ pub struct LinuxRawDiskBackend {
     file: File,
     disk_size_bytes: u64,
     logical_sector_size: u32,
-    discard_supported: bool,
     zeroout_supported: bool,
     cancel: Arc<AtomicBool>,
 }
@@ -337,7 +329,6 @@ impl LinuxRawDiskBackend {
             file: File::from(fd),
             disk_size_bytes,
             logical_sector_size,
-            discard_supported: true,
             zeroout_supported: true,
             cancel,
         })
@@ -364,20 +355,15 @@ impl LinuxRawDiskBackend {
     }
 
     fn discard_or_zero(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
         if len == 0 {
             return Ok(());
         }
+        // Only `BLKZEROOUT` guarantees deterministic zero reads; `BLKDISCARD` can leave stale data.
         let sector = u64::from(self.logical_sector_size);
-        if self.discard_supported && offset.is_multiple_of(sector) && len.is_multiple_of(sector) {
-            match ioctl_blkdiscard(self.file.as_fd(), offset, len) {
-                Ok(()) => return Ok(()),
-                Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL | Errno::NOTTY) => {
-                    self.discard_supported = false;
-                }
-                Err(e) => return Err(io::Error::from(e).into()),
-            }
-        }
-        if self.zeroout_supported && offset.is_multiple_of(512) && len.is_multiple_of(512) {
+        if self.zeroout_supported && offset.is_multiple_of(sector) && len.is_multiple_of(sector) {
             match ioctl_blkzeroout(self.file.as_fd(), offset, len) {
                 Ok(()) => return Ok(()),
                 Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL | Errno::NOTTY) => {

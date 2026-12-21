@@ -33,6 +33,11 @@ const LOCK_RETRIES: usize = 5;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
 
 fn volume_err(e: anyhow::Error) -> strata_blockio::Error {
+    if e.chain()
+        .any(|cause| matches!(cause.downcast_ref::<strata_blockio::Error>(), Some(strata_blockio::Error::Cancelled)))
+    {
+        return strata_blockio::Error::Cancelled;
+    }
     strata_blockio::Error::Io(io::Error::other(format!("{e:#}")))
 }
 
@@ -165,7 +170,7 @@ impl WinVolumeRestoreTarget {
 
     fn check_cancel(&self) -> anyhow::Result<()> {
         if self.cancel.load(Ordering::Acquire) {
-            bail!("volume restore cancelled");
+            return Err(strata_blockio::Error::Cancelled.into());
         }
         Ok(())
     }

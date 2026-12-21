@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
-    ERROR_SUCCESS,
+    ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
 };
 use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{DeleteVolumeMountPointW, GetLogicalDrives, SetVolumeMountPointW};
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
-use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk};
+use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
     OwnedRegKey, enable_privilege, last_os_error, last_win32_error, open_process_token, sleep_cancellable,
     system_windows_directory, to_wide, win32_io_error,
@@ -92,6 +92,16 @@ impl Drop for TempDriveMount {
     }
 }
 
+fn extract_drive_letter(mount_points: &[String]) -> Option<char> {
+    for mp in mount_points {
+        let b = mp.as_bytes();
+        if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return Some((b[0] as char).to_ascii_uppercase());
+        }
+    }
+    None
+}
+
 enum DriveSlot {
     Existing(char),
     Temporary(TempDriveMount),
@@ -106,20 +116,18 @@ impl DriveSlot {
     }
 
     fn acquire(vol: &VolumeOnDisk, reserved_mask: &mut u32) -> anyhow::Result<Self> {
-        for mp in &vol.mount_points {
-            let b = mp.as_bytes();
-            if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-                let c = (b[0] as char).to_ascii_uppercase();
-                *reserved_mask |= 1u32 << (c as u8 - b'A');
-                return Ok(DriveSlot::Existing(c));
-            }
+        if let Some(c) = extract_drive_letter(&vol.mount_points)
+            .or_else(|| extract_drive_letter(&query_volume_mount_points(&vol.volume_guid)))
+        {
+            *reserved_mask |= 1u32 << (c as u8 - b'A');
+            return Ok(DriveSlot::Existing(c));
         }
 
         // SAFETY: `GetLogicalDrives` takes no arguments and returns a 26-bit drive-letter bitmask.
         let used = unsafe { GetLogicalDrives() } | *reserved_mask;
         let vol_wide = to_wide(&vol.volume_guid);
 
-        for letter in ('M'..='Z').rev() {
+        for letter in ('D'..='Z').rev() {
             let bit = 1u32 << (letter as u8 - b'A');
             if (used & bit) != 0 {
                 continue;
@@ -135,11 +143,19 @@ impl DriveSlot {
             if err == ERROR_DIR_NOT_EMPTY || err == ERROR_ALREADY_EXISTS {
                 continue;
             }
+            // MountMgr can assign a drive letter asynchronously right before `SetVolumeMountPointW`;
+            // Win32 returns `ERROR_INVALID_PARAMETER` when a volume already has a drive letter.
+            if err == ERROR_INVALID_PARAMETER
+                && let Some(c) = extract_drive_letter(&query_volume_mount_points(&vol.volume_guid))
+            {
+                *reserved_mask |= 1u32 << (c as u8 - b'A');
+                return Ok(DriveSlot::Existing(c));
+            }
             return Err(win32_io_error(err))
                 .with_context(|| format!("SetVolumeMountPointW({mount_str}, {})", vol.volume_guid));
         }
 
-        bail!("no free temporary drive letter available in M:..=Z: for {}", vol.volume_guid);
+        bail!("no free temporary drive letter available in D:..=Z: for {}", vol.volume_guid);
     }
 }
 
@@ -172,13 +188,13 @@ fn poll_restored_volumes(
     }
 }
 
-fn clear_offline_mounted_devices(os_volume_guid: &str) -> anyhow::Result<usize> {
+fn clear_offline_mounted_devices(os_letter: char) -> anyhow::Result<usize> {
     let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
     enable_privilege(&token, "SeBackupPrivilege")?;
     enable_privilege(&token, "SeRestorePrivilege")?;
 
     let subkey = format!("StrataRestoreSys_{}", std::process::id());
-    let hive_path = format!("{os_volume_guid}Windows\\System32\\config\\SYSTEM");
+    let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
     let hive = LoadedHiveGuard::load(subkey.clone(), &hive_path)?;
 
     let deleted = {
@@ -275,7 +291,11 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     let (os_vol, boot_vol) =
         poll_restored_volumes(target_disk_number, os_part.start_offset, boot_part.start_offset, cancel)?;
 
-    let cleared = clear_offline_mounted_devices(&os_vol.volume_guid)?;
+    let mut reserved_mask = 0u32;
+    let os_slot = DriveSlot::acquire(&os_vol, &mut reserved_mask)?;
+    let os_letter = os_slot.letter();
+
+    let cleared = clear_offline_mounted_devices(os_letter)?;
     log::info!(
         "cleared {cleared} MountedDevices entries in restored offline SYSTEM hive on PhysicalDrive{target_disk_number}"
     );
@@ -284,11 +304,8 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
         bail!("post-restore cancelled before bcdboot");
     }
 
-    let mut reserved_mask = 0u32;
-    let os_slot = DriveSlot::acquire(&os_vol, &mut reserved_mask)?;
     let same_volume = os_vol.volume_guid.eq_ignore_ascii_case(&boot_vol.volume_guid);
     let boot_slot = if same_volume { None } else { Some(DriveSlot::acquire(&boot_vol, &mut reserved_mask)?) };
-    let os_letter = os_slot.letter();
     let boot_letter = boot_slot.as_ref().map_or(os_letter, DriveSlot::letter);
 
     let firmware = match layout.style {

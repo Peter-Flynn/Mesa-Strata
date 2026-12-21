@@ -33,14 +33,14 @@ use windows_sys::core::GUID;
 
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_MAX_NAME_UTF16_UNITS, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
-    MAX_GPT_PARTITIONS, MAX_MBR_PRIMARY_PARTITIONS, MAX_PHYSICAL_SECTOR_SIZE, PartitionRecord, PartitionStyle,
-    classify_gpt_role, classify_mbr_role, default_part_name, synthesize_dynamic_system_layout,
-    valid_logical_sector_size,
+    MAX_GPT_PARTITIONS, MAX_MBR_PRIMARY_PARTITIONS, MAX_PHYSICAL_SECTOR_SIZE, MBR_BOOT_CODE_LEN, PartitionRecord,
+    PartitionStyle, classify_gpt_role, classify_mbr_role, default_part_name, encode_mbr_boot_code,
+    synthesize_dynamic_system_layout, valid_logical_sector_size,
 };
 use crate::win::raw_io::{
-    FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, device_io_control, from_wide, guid_to_bytes, last_os_error,
-    last_win32_error, open_device, open_existing_raw, query_disk_length, query_sector_size, system_windows_directory,
-    to_wide, win32_io_error,
+    FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, PageAlignedBuf, device_io_control, from_wide, guid_to_bytes,
+    last_os_error, last_win32_error, open_device, open_existing_raw, query_disk_length, query_sector_size,
+    read_aligned, system_windows_directory, to_wide, win32_io_error,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +306,7 @@ fn query_raw_drive_layout(handle: &OwnedHandle, disk_number: u32) -> anyhow::Res
             }
         };
 
+        let returned = returned.min(buf_len);
         ensure!(
             returned >= header_len,
             "IOCTL_DISK_GET_DRIVE_LAYOUT_EX(PhysicalDrive{disk_number}) returned truncated buffer ({returned} bytes)"
@@ -398,7 +399,7 @@ fn query_raw_drive_layout(handle: &OwnedHandle, disk_number: u32) -> anyhow::Res
                     });
                 }
                 Some(PartitionStyle::Mbr) => {
-                    // SAFETY: Reading single raw `u8` avoids Rust `bool` validity assumptions on kernel memory.
+                    // SAFETY: `mbr_type_off` lies within `PARTITION_INFORMATION_EX` (`PartitionType: u8`).
                     let mtype = unsafe { *entry.add(mbr_type_off) };
                     if mtype == PARTITION_LDM as u8 {
                         is_dynamic = true;
@@ -468,6 +469,7 @@ pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExten
             }
         };
 
+        let returned = returned.min(buf_len);
         ensure!(
             returned >= header_len,
             "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device}) returned truncated header ({returned} bytes)"
@@ -631,6 +633,7 @@ fn enumerate_physical_drive_numbers() -> anyhow::Result<Vec<u32>> {
         let name = String::from_utf16_lossy(part);
         if name.len() > "PhysicalDrive".len()
             && name.get(..13).is_some_and(|p| p.eq_ignore_ascii_case("PhysicalDrive"))
+            && name[13..].bytes().all(|b| b.is_ascii_digit())
             && let Ok(num) = name[13..].parse::<u32>()
         {
             nums.insert(num);
@@ -724,7 +727,7 @@ fn query_volume_filesystem(volume_guid: &str) -> Option<String> {
     if fs.is_empty() { None } else { Some(fs) }
 }
 
-fn query_volume_mount_points(volume_guid: &str) -> Vec<String> {
+pub(crate) fn query_volume_mount_points(volume_guid: &str) -> Vec<String> {
     let vol_w = to_wide(volume_guid);
     let mut buf = vec![0u16; 260];
     let mut needed = 0u32;
@@ -850,48 +853,50 @@ pub fn probe_disk_layout(disk_number: u32, allow_dynamic_system: bool) -> anyhow
                 "PhysicalDrive{disk_number} is a Windows Dynamic Disk (LDM); configure individual volumes or enable dynamic system disk capture"
             );
         }
+        ensure!(
+            raw.style == Some(PartitionStyle::Gpt),
+            "PhysicalDrive{disk_number} is a dynamic MBR disk; only GPT dynamic system disks are supported"
+        );
         let os_vol = volumes.iter().find(|v| is_sys_vol(v)).ok_or_else(|| {
             anyhow::anyhow!(
                 "PhysicalDrive{disk_number} is a Dynamic Disk (LDM) without the running Windows system volume"
             )
         })?;
-        let os_len = open_device(&os_vol.volume_device, GENERIC_READ, FILE_SHARE_ALL, 0)
-            .and_then(|vh| query_disk_length(&vh, None, &os_vol.volume_device))
-            .unwrap_or(os_vol.extent_length);
+        let os_handle = open_device(&os_vol.volume_device, GENERIC_READ, FILE_SHARE_ALL, 0)
+            .with_context(|| format!("opening dynamic OS volume {} to determine total length", os_vol.volume_device))?;
+        let os_len = query_disk_length(&os_handle, None, &os_vol.volume_device)?;
 
         let mut non_ldm = Vec::new();
         let mut used_numbers = BTreeSet::new();
-        if raw.style == Some(PartitionStyle::Gpt) {
-            for (idx, entry) in raw.entries.iter().enumerate() {
-                let Some(type_bytes) = entry.gpt_type else { continue };
-                if type_bytes == GPT_TYPE_LDM_METADATA || type_bytes == GPT_TYPE_LDM_DATA {
-                    continue;
-                }
-                let part_bytes = entry.gpt_id.unwrap_or([0u8; 16]);
-                let pnum = alloc_partition_number(
-                    entry.partition_number,
-                    (idx + 1) as u32,
-                    MAX_GPT_PARTITIONS as u32,
-                    &mut used_numbers,
-                )?;
-                let matched_vol = volumes.iter().find(|v| v.starting_offset == entry.start_offset);
-                let role = classify_gpt_role(type_bytes, false);
-                non_ldm.push(PartitionRecord {
-                    part_name: default_part_name(pnum, role),
-                    partition_number: pnum,
-                    role,
-                    start_offset: entry.start_offset,
-                    length_bytes: entry.length_bytes,
-                    filesystem: matched_vol.and_then(|v| v.filesystem.clone()),
-                    gpt_type_guid: Some(type_bytes),
-                    gpt_part_guid: Some(part_bytes),
-                    gpt_attributes: entry.gpt_attributes,
-                    gpt_name: entry.gpt_name.clone(),
-                    mbr_type: None,
-                    mbr_bootable: false,
-                    backup_volume_guid: matched_vol.map(|v| v.volume_guid.clone()),
-                });
+        for (idx, entry) in raw.entries.iter().enumerate() {
+            let Some(type_bytes) = entry.gpt_type else { continue };
+            if type_bytes == GPT_TYPE_LDM_METADATA || type_bytes == GPT_TYPE_LDM_DATA {
+                continue;
             }
+            let part_bytes = entry.gpt_id.unwrap_or([0u8; 16]);
+            let pnum = alloc_partition_number(
+                entry.partition_number,
+                (idx + 1) as u32,
+                MAX_GPT_PARTITIONS as u32,
+                &mut used_numbers,
+            )?;
+            let matched_vol = volumes.iter().find(|v| v.starting_offset == entry.start_offset);
+            let role = classify_gpt_role(type_bytes, false);
+            non_ldm.push(PartitionRecord {
+                part_name: default_part_name(pnum, role),
+                partition_number: pnum,
+                role,
+                start_offset: entry.start_offset,
+                length_bytes: entry.length_bytes,
+                filesystem: matched_vol.and_then(|v| v.filesystem.clone()),
+                gpt_type_guid: Some(type_bytes),
+                gpt_part_guid: Some(part_bytes),
+                gpt_attributes: entry.gpt_attributes,
+                gpt_name: entry.gpt_name.clone(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: matched_vol.map(|v| v.volume_guid.clone()),
+            });
         }
 
         let layout = synthesize_dynamic_system_layout(
@@ -961,6 +966,23 @@ pub fn probe_disk_layout(disk_number: u32, allow_dynamic_system: bool) -> anyhow
         });
     }
 
+    let mbr_boot_code_hex = if style == PartitionStyle::Mbr {
+        let sector_len = info.logical_sector_size as usize;
+        let mut lba0_buf = PageAlignedBuf::new(sector_len).context("allocating MBR LBA-0 read buffer")?;
+        let got = read_aligned(&handle, &info.device_path, 0, &mut lba0_buf, sector_len)
+            .with_context(|| format!("reading MBR LBA 0 bootstrap code from {}", info.device_path))?;
+        ensure!(
+            got >= MBR_BOOT_CODE_LEN,
+            "short MBR LBA 0 read on {}: got {got} bytes (need >= {MBR_BOOT_CODE_LEN})",
+            info.device_path
+        );
+        let boot_code: [u8; MBR_BOOT_CODE_LEN] =
+            lba0_buf.as_slice()[..MBR_BOOT_CODE_LEN].try_into().expect("440 bytes");
+        if boot_code.iter().any(|&b| b != 0) { Some(encode_mbr_boot_code(&boot_code)) } else { None }
+    } else {
+        None
+    };
+
     partitions.sort_by_key(|p| p.start_offset);
     let layout = DiskLayout {
         version: DISK_LAYOUT_VERSION,
@@ -970,6 +992,7 @@ pub fn probe_disk_layout(disk_number: u32, allow_dynamic_system: bool) -> anyhow
         physical_sector_size: info.physical_sector_size,
         disk_guid: raw.disk_guid,
         mbr_signature: raw.mbr_signature,
+        mbr_boot_code_hex,
         was_dynamic_system_disk: false,
         partitions,
     };

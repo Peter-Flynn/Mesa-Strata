@@ -36,6 +36,7 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
         ("atime", "off"),
         ("volmode", "none"),
         ("checksum", "blake3"),
+        ("overlay", "off"),
     ];
     ensure(zfs, &root, &inherited)?;
     zfs.set_props(&root, &inherited).with_context(|| format!("setting properties on {root}"))?;
@@ -154,6 +155,7 @@ mod tests {
             Some("/var/lib/strata/blk/nas")
         );
         assert_eq!(z.get_prop("tank/strata/nas/blk", "logbias").unwrap().as_deref(), Some("throughput"));
+        assert_eq!(z.get_prop("tank/strata/nas/blk", "overlay").unwrap().as_deref(), Some("off"));
         assert_eq!(z.get_prop("tank/strata/nas", "quota").unwrap().as_deref(), Some("1T"));
     }
 }

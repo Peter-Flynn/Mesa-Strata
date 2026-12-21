@@ -14,6 +14,8 @@ use strata_proto::names::check_name;
 pub const DISK_LAYOUT_VERSION: u32 = 1;
 pub const MAX_GPT_PARTITIONS: usize = 128;
 pub const MAX_MBR_PRIMARY_PARTITIONS: usize = 4;
+pub const MBR_BOOT_CODE_LEN: usize = 440;
+pub const MBR_BOOT_CODE_HEX_LEN: usize = MBR_BOOT_CODE_LEN * 2;
 pub const MIN_SECTOR_SIZE: u32 = 512;
 pub const MAX_SECTOR_SIZE: u32 = 65_536;
 pub const MAX_PHYSICAL_SECTOR_SIZE: u32 = 1_048_576;
@@ -65,6 +67,27 @@ pub fn gpt_backup_reserved_sectors(logical_sector_size: u32) -> u64 {
     1 + gpt_entry_sectors(logical_sector_size)
 }
 
+pub fn encode_mbr_boot_code(code: &[u8; MBR_BOOT_CODE_LEN]) -> String {
+    let mut out = String::with_capacity(MBR_BOOT_CODE_HEX_LEN);
+    for &b in code {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub fn decode_mbr_boot_code(hex: &str) -> anyhow::Result<[u8; MBR_BOOT_CODE_LEN]> {
+    ensure!(
+        hex.len() == MBR_BOOT_CODE_HEX_LEN && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "MBR mbrBootCodeHex must be exactly {MBR_BOOT_CODE_HEX_LEN} ASCII hex digits"
+    );
+    let mut out = [0u8; MBR_BOOT_CODE_LEN];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .with_context(|| format!("invalid hex byte at offset {i} in mbrBootCodeHex"))?;
+    }
+    Ok(out)
+}
+
 pub fn format_guid(raw: &[u8; 16]) -> String {
     let d1 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     let d2 = u16::from_le_bytes([raw[4], raw[5]]);
@@ -81,7 +104,11 @@ pub fn format_guid(raw: &[u8; 16]) -> String {
 pub fn parse_guid(s: &str) -> anyhow::Result<[u8; 16]> {
     let trimmed = s.strip_prefix('{').and_then(|v| v.strip_suffix('}')).unwrap_or(s);
     let b = trimmed.as_bytes();
-    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+    let valid_fmt = b.len() == 36
+        && b.iter()
+            .enumerate()
+            .all(|(i, &c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() });
+    if !valid_fmt {
         bail!("invalid GUID {s:?}: expected xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
     }
     let d1 = u32::from_str_radix(&trimmed[0..8], 16).with_context(|| format!("invalid GUID {s:?}"))?;
@@ -236,6 +263,8 @@ pub struct DiskLayout {
     pub disk_guid: Option<[u8; 16]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mbr_signature: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbr_boot_code_hex: Option<String>,
     #[serde(default)]
     pub was_dynamic_system_disk: bool,
     pub partitions: Vec<PartitionRecord>,
@@ -274,6 +303,7 @@ impl DiskLayout {
             PartitionStyle::Gpt => {
                 let g = self.disk_guid.ok_or_else(|| anyhow::anyhow!("GPT disk layout missing diskGuid"))?;
                 ensure!(g != [0u8; 16], "GPT diskGuid must not be all zeros");
+                ensure!(self.mbr_boot_code_hex.is_none(), "GPT disk layout must not set mbrBootCodeHex");
                 let first_usable_bytes = gpt_first_usable_lba(self.logical_sector_size)
                     .checked_mul(sector)
                     .ok_or_else(|| anyhow::anyhow!("GPT first usable offset overflow"))?;
@@ -295,6 +325,12 @@ impl DiskLayout {
             }
             PartitionStyle::Mbr => {
                 ensure!(self.mbr_signature.is_some(), "MBR disk layout missing mbrSignature");
+                if let Some(hex) = &self.mbr_boot_code_hex {
+                    ensure!(
+                        hex.len() == MBR_BOOT_CODE_HEX_LEN && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "MBR mbrBootCodeHex must be exactly {MBR_BOOT_CODE_HEX_LEN} ASCII hex digits"
+                    );
+                }
                 ensure!(
                     self.disk_size_bytes > sector,
                     "disk_size_bytes {} is too small to hold MBR + partitions",
@@ -376,14 +412,16 @@ impl DiskLayout {
                     let mbr_ty =
                         p.mbr_type.ok_or_else(|| anyhow::anyhow!("MBR partition {:?} missing mbrType", p.part_name))?;
                     ensure!(
-                        mbr_ty != 0 && mbr_ty != 0xee,
-                        "MBR partition {:?} has invalid mbrType 0x{mbr_ty:02x}",
+                        mbr_ty != 0 && mbr_ty != 0xee && !matches!(mbr_ty, 0x05 | 0x0f | 0x85),
+                        "MBR partition {:?} has invalid or unsupported mbrType 0x{mbr_ty:02x}",
                         p.part_name
                     );
                     let start_lba = p.start_offset / sector;
                     let len_lba = p.length_bytes / sector;
                     ensure!(
-                        start_lba <= u64::from(u32::MAX) && len_lba <= u64::from(u32::MAX),
+                        start_lba <= u64::from(u32::MAX)
+                            && len_lba <= u64::from(u32::MAX)
+                            && start_lba.checked_add(len_lba).is_some_and(|end| end <= u64::from(u32::MAX) + 1),
                         "MBR partition {:?} exceeds 32-bit LBA range",
                         p.part_name
                     );
@@ -467,8 +505,8 @@ pub fn synthesize_dynamic_system_layout(
     let mut os_start: Option<u64> = None;
     let mut cursor = first_usable;
     for p in &kept {
-        let candidate = cursor.next_multiple_of(align);
-        if let Some(cand_end) = candidate.checked_add(os_length_bytes)
+        if let Some(candidate) = cursor.checked_next_multiple_of(align)
+            && let Some(cand_end) = candidate.checked_add(os_length_bytes)
             && cand_end <= p.start_offset
         {
             os_start = Some(candidate);
@@ -476,13 +514,12 @@ pub fn synthesize_dynamic_system_layout(
         }
         cursor = cursor.max(p.end_offset()?);
     }
-    if os_start.is_none() {
-        let candidate = cursor.next_multiple_of(align);
-        if let Some(cand_end) = candidate.checked_add(os_length_bytes)
-            && cand_end <= usable_end
-        {
-            os_start = Some(candidate);
-        }
+    if os_start.is_none()
+        && let Some(candidate) = cursor.checked_next_multiple_of(align)
+        && let Some(cand_end) = candidate.checked_add(os_length_bytes)
+        && cand_end <= usable_end
+    {
+        os_start = Some(candidate);
     }
     let start_offset = os_start.ok_or_else(|| {
         anyhow::anyhow!(
@@ -538,6 +575,7 @@ pub fn synthesize_dynamic_system_layout(
         physical_sector_size: physical_sector_size.max(logical_sector_size),
         disk_guid: Some(final_disk_guid),
         mbr_signature: None,
+        mbr_boot_code_hex: None,
         was_dynamic_system_disk: true,
         partitions: kept,
     };
@@ -560,6 +598,8 @@ mod tests {
 
         assert_eq!(parse_guid("{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}").unwrap(), GPT_TYPE_ESP);
         assert!(parse_guid("not-a-guid").is_err());
+        assert!(parse_guid("00000000-0000-0000-aéa-000000000000").is_err());
+        assert!(parse_guid("+0000001-+001-+001-+1+1-+1+1+1+1+1+1").is_err());
 
         for _ in 0..8 {
             let g = new_guid_v4().unwrap();
@@ -580,6 +620,7 @@ mod tests {
             physical_sector_size: 4096,
             disk_guid: Some(new_guid_v4().unwrap()),
             mbr_signature: None,
+            mbr_boot_code_hex: None,
             was_dynamic_system_disk: false,
             partitions: vec![PartitionRecord {
                 part_name: "p1_esp".into(),
@@ -606,6 +647,56 @@ mod tests {
 
         let with_extra = text.replacen("{", "{\"unknownField\":1,", 1);
         assert!(DiskLayout::from_json_bytes(with_extra.as_bytes()).is_err());
+
+        // GPT layout must reject mbrBootCodeHex.
+        let mut bad_gpt = layout.clone();
+        bad_gpt.mbr_boot_code_hex = Some("00".repeat(MBR_BOOT_CODE_LEN));
+        assert!(bad_gpt.validate().is_err());
+    }
+
+    #[test]
+    fn mbr_validation_enforces_2tib_ceiling_extended_types_and_boot_code_hex() {
+        let base_mbr = |mbr_type: u8, disk_size: u64, start: u64, len: u64, boot_hex: Option<String>| DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Mbr,
+            disk_size_bytes: disk_size,
+            logical_sector_size: 512,
+            physical_sector_size: 512,
+            disk_guid: None,
+            mbr_signature: Some(0x1122_3344),
+            mbr_boot_code_hex: boot_hex,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_data".into(),
+                partition_number: 1,
+                role: PartitionRole::Data,
+                start_offset: start,
+                length_bytes: len,
+                filesystem: Some("NTFS".into()),
+                gpt_type_guid: None,
+                gpt_part_guid: None,
+                gpt_attributes: 0,
+                gpt_name: String::new(),
+                mbr_type: Some(mbr_type),
+                mbr_bootable: true,
+                backup_volume_guid: None,
+            }],
+        };
+
+        for ext_ty in [0x05u8, 0x0f, 0x85] {
+            assert!(base_mbr(ext_ty, 16 * ONE_MIB, ONE_MIB, ONE_MIB, None).validate().is_err());
+        }
+
+        // Exact 32-bit LBA ceiling (start_lba=1, len_lba=u32::MAX => end_lba = u32::MAX + 1) succeeds.
+        let max_mbr_bytes = (u64::from(u32::MAX) + 1) * 512;
+        assert!(base_mbr(0x07, max_mbr_bytes, 512, u64::from(u32::MAX) * 512, None).validate().is_ok());
+
+        // Crossing 2 TiB (start_lba=2, len_lba=u32::MAX => end_lba = u32::MAX + 2) is rejected.
+        assert!(base_mbr(0x07, max_mbr_bytes + 512, 1024, u64::from(u32::MAX) * 512, None).validate().is_err());
+
+        // Bad boot code hex length or non-hex digits are rejected.
+        assert!(base_mbr(0x07, 16 * ONE_MIB, ONE_MIB, ONE_MIB, Some("aa".repeat(439))).validate().is_err());
+        assert!(base_mbr(0x07, 16 * ONE_MIB, ONE_MIB, ONE_MIB, Some("zz".repeat(440))).validate().is_err());
     }
 
     #[test]

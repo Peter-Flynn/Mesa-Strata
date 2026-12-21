@@ -2,7 +2,7 @@
 
 //! WinRE-safe raw physical disk restore target (`WinRawDiskBackend` and offset-scoped
 //! `WinPartitionSliceTarget`) with boot-medium refusal, volume lock/dismount, GPT/MBR wipe &
-//! rewrite, and `DeviceDsmAction_Trim` hole trimming with automatic aligned-zero fallback.
+//! rewrite, and RZAT-verified `DeviceDsmAction_Trim` in Full mode with deterministic zero writes.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use strata_blockio::hash::MAX_EXTENT_BYTES;
 use strata_blockio::restore::RestoreTarget;
 use windows_sys::Win32::Foundation::{
@@ -21,9 +21,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE};
 use windows_sys::Win32::System::Ioctl::{
-    DEVICE_DATA_SET_RANGE, DEVICE_MANAGE_DATA_SET_ATTRIBUTES, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    FSCTL_UNLOCK_VOLUME, IOCTL_DISK_DELETE_DRIVE_LAYOUT, IOCTL_DISK_UPDATE_PROPERTIES,
-    IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
+    DEVICE_DATA_SET_RANGE, DEVICE_LB_PROVISIONING_DESCRIPTOR, DEVICE_MANAGE_DATA_SET_ATTRIBUTES, FSCTL_DISMOUNT_VOLUME,
+    FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, IOCTL_DISK_DELETE_DRIVE_LAYOUT, IOCTL_DISK_UPDATE_PROPERTIES,
+    IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_PROPERTY_QUERY, StorageDeviceLBProvisioningProperty,
 };
 
 use crate::gpt::{build_gpt_tables, build_mbr_sector, parse_gpt_from_sectors, parse_mbr_sector};
@@ -40,6 +41,11 @@ const LOCK_RETRIES: usize = 5;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
 // Windows SDK `winioctl.h`: `DeviceDsmAction_Trim = 1`.
 const DEVICE_DSM_ACTION_TRIM: u32 = 1;
+// `DEVICE_LB_PROVISIONING_DESCRIPTOR` LSB-first bitfield (`winioctl.h`):
+// bit 0 = ThinProvisioningEnabled, bit 1 = ThinProvisioningReadZeros,
+// bits 2..=4 = AnchorSupported, bit 5 = UnmapGranularityAlignmentValid.
+const LB_PROVISIONING_READ_ZEROS_BIT: u8 = 1 << 1;
+const LB_PROVISIONING_ALIGNMENT_VALID_BIT: u8 = 1 << 5;
 
 #[repr(C)]
 struct TrimRequest {
@@ -47,7 +53,78 @@ struct TrimRequest {
     range: DEVICE_DATA_SET_RANGE,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RzatTrimGeometry {
+    granularity_bytes: u64,
+    alignment_bytes: u64,
+    max_bytes: Option<u64>,
+}
+
+impl RzatTrimGeometry {
+    fn is_eligible(&self, disk_offset: u64, len: u64) -> bool {
+        if len == 0 || !len.is_multiple_of(self.granularity_bytes) {
+            return false;
+        }
+        if self.max_bytes.is_some_and(|max_b| len > max_b) {
+            return false;
+        }
+        disk_offset.checked_sub(self.alignment_bytes).is_some_and(|rel| rel.is_multiple_of(self.granularity_bytes))
+    }
+}
+
+fn query_rzat_trim_geometry(handle: &OwnedHandle, logical_sector_size: u32) -> Option<RzatTrimGeometry> {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceLBProvisioningProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut desc = DEVICE_LB_PROVISIONING_DESCRIPTOR::default();
+    // SAFETY: `query` is initialized and `desc` is writable storage for its exact size.
+    let returned = unsafe {
+        device_io_control(
+            handle,
+            None,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&raw mut desc).cast(),
+            size_of::<DEVICE_LB_PROVISIONING_DESCRIPTOR>() as u32,
+        )
+    }
+    .ok()? as usize;
+
+    let v1_min = offset_of!(DEVICE_LB_PROVISIONING_DESCRIPTOR, UnmapGranularityAlignment) + size_of::<u64>();
+    if returned < v1_min || (desc.Size as usize) < v1_min {
+        return None;
+    }
+    if (desc._bitfield & LB_PROVISIONING_READ_ZEROS_BIT) == 0 || desc.OptimalUnmapGranularity == 0 {
+        return None;
+    }
+    let sector = u64::from(logical_sector_size);
+    let granularity_bytes = desc.OptimalUnmapGranularity.checked_mul(sector)?;
+    if granularity_bytes == 0 {
+        return None;
+    }
+    let alignment_bytes = if (desc._bitfield & LB_PROVISIONING_ALIGNMENT_VALID_BIT) != 0 {
+        desc.UnmapGranularityAlignment.checked_mul(sector)?
+    } else {
+        0
+    };
+    let v2_min = size_of::<DEVICE_LB_PROVISIONING_DESCRIPTOR>();
+    let max_bytes = if returned >= v2_min && (desc.Size as usize) >= v2_min && desc.MaxUnmapLbaCount > 0 {
+        u64::from(desc.MaxUnmapLbaCount).checked_mul(sector)
+    } else {
+        None
+    };
+    Some(RzatTrimGeometry { granularity_bytes, alignment_bytes, max_bytes })
+}
+
 fn backend_io_err(e: anyhow::Error) -> strata_blockio::Error {
+    if e.chain()
+        .any(|cause| matches!(cause.downcast_ref::<strata_blockio::Error>(), Some(strata_blockio::Error::Cancelled)))
+    {
+        return strata_blockio::Error::Cancelled;
+    }
     strata_blockio::Error::Io(io::Error::other(format!("{e:#}")))
 }
 
@@ -58,7 +135,7 @@ fn lock_and_dismount_volume(volume_device: &str, cancel: &AtomicBool) -> anyhow:
     let mut last_err = 0u32;
     for attempt in 0..=LOCK_RETRIES {
         if cancel.load(Ordering::Acquire) {
-            bail!("disk restore cancelled while locking {volume_device}");
+            return Err(strata_blockio::Error::Cancelled.into());
         }
         match ioctl_no_data(&handle, FSCTL_LOCK_VOLUME, None) {
             Ok(()) => {
@@ -97,7 +174,7 @@ pub struct WinRawDiskBackend {
     locked_volumes: Vec<OwnedHandle>,
     io_buf: PageAlignedBuf,
     zero_buf: PageAlignedBuf,
-    trim_supported: bool,
+    rzat_trim: Option<RzatTrimGeometry>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -129,6 +206,7 @@ impl WinRawDiskBackend {
         )?;
         let disk_size_bytes = query_disk_length(&handle, None, &device_path)?;
         let (logical_sector_size, _) = query_sector_sizes(&handle);
+        let rzat_trim = query_rzat_trim_geometry(&handle, logical_sector_size);
         let io_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating aligned disk I/O buffer")?;
         let zero_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating aligned disk zero buffer")?;
 
@@ -141,7 +219,7 @@ impl WinRawDiskBackend {
             locked_volumes,
             io_buf,
             zero_buf,
-            trim_supported: true,
+            rzat_trim,
             cancel,
         })
     }
@@ -152,7 +230,7 @@ impl WinRawDiskBackend {
 
     fn check_cancel(&self) -> anyhow::Result<()> {
         if self.cancel.load(Ordering::Acquire) {
-            bail!("disk restore cancelled");
+            return Err(strata_blockio::Error::Cancelled.into());
         }
         Ok(())
     }
@@ -231,11 +309,10 @@ impl WinRawDiskBackend {
     }
 
     fn try_trim_disk_range(&mut self, offset: u64, len: u64) -> anyhow::Result<bool> {
-        if !self.trim_supported || len == 0 {
+        let Some(geom) = self.rzat_trim else {
             return Ok(false);
-        }
-        let sector = u64::from(self.logical_sector_size);
-        if !offset.is_multiple_of(sector) || !len.is_multiple_of(sector) {
+        };
+        if !geom.is_eligible(offset, len) {
             return Ok(false);
         }
         let Ok(start_i64) = i64::try_from(offset) else {
@@ -275,7 +352,7 @@ impl WinRawDiskBackend {
                     "DeviceDsmAction_Trim unsupported on {}; falling back to aligned zero writes",
                     self.device_path
                 );
-                self.trim_supported = false;
+                self.rzat_trim = None;
                 Ok(false)
             }
             Err((err, _)) => {
@@ -283,7 +360,7 @@ impl WinRawDiskBackend {
                     "DeviceDsmAction_Trim on {} returned win32 error {err}; falling back to aligned zero writes",
                     self.device_path
                 );
-                self.trim_supported = false;
+                self.rzat_trim = None;
                 Ok(false)
             }
         }
@@ -294,6 +371,7 @@ pub struct WinPartitionSliceTarget<'a> {
     backend: &'a mut WinRawDiskBackend,
     part_offset: u64,
     part_len: u64,
+    delta: bool,
 }
 
 impl WinPartitionSliceTarget<'_> {
@@ -306,7 +384,7 @@ impl WinPartitionSliceTarget<'_> {
 }
 
 impl RestoreTarget for WinPartitionSliceTarget<'_> {
-    fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
+    fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
         self.check_cancel()?;
         if size_bytes != self.part_len {
             return Err(strata_blockio::Error::InvalidGeometry(format!(
@@ -314,6 +392,7 @@ impl RestoreTarget for WinPartitionSliceTarget<'_> {
                 self.part_len
             )));
         }
+        self.delta = delta;
         Ok(())
     }
 
@@ -369,7 +448,8 @@ impl RestoreTarget for WinPartitionSliceTarget<'_> {
             .part_offset
             .checked_add(offset)
             .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero disk offset overflow".into()))?;
-        if self.backend.try_trim_disk_range(disk_off, len).map_err(backend_io_err)? {
+        // In Delta mode, always write deterministic zeros; only use RZAT trim on aligned Full-mode holes.
+        if !self.delta && self.backend.try_trim_disk_range(disk_off, len).map_err(backend_io_err)? {
             return Ok(());
         }
         self.backend.zero_disk_bytes(disk_off, len).map_err(backend_io_err)
@@ -428,10 +508,10 @@ impl RawDiskBackend for WinRawDiskBackend {
         self.zero_disk_bytes(bkp_off, bkp_bytes).context("zeroing backup GPT region")?;
 
         flush_file_buffers(&self.handle, &self.device_path)?;
-        let _ = ioctl_no_data(&self.handle, IOCTL_DISK_UPDATE_PROPERTIES, None);
-        // Drop old locked volume handles after deleting the drive layout so `partmgr` releases
-        // stale partition device objects before partition data and the new GPT are written.
+        // Drop old locked volume handles strictly before `IOCTL_DISK_UPDATE_PROPERTIES` so
+        // `partmgr` can tear down stale partition device objects during the rescan.
         self.locked_volumes.clear();
+        let _ = ioctl_no_data(&self.handle, IOCTL_DISK_UPDATE_PROPERTIES, None);
         Ok(())
     }
 
@@ -445,7 +525,12 @@ impl RawDiskBackend for WinRawDiskBackend {
             self.device_path,
             self.disk_size_bytes
         );
-        Ok(WinPartitionSliceTarget { backend: self, part_offset: part.start_offset, part_len: part.length_bytes })
+        Ok(WinPartitionSliceTarget {
+            backend: self,
+            part_offset: part.start_offset,
+            part_len: part.length_bytes,
+            delta: true,
+        })
     }
 
     fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {

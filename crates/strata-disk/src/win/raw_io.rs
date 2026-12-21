@@ -168,7 +168,13 @@ impl PageAlignedBuf {
         let addr = base.as_ptr() as usize;
         let rem = addr & (eff_align - 1);
         let data_offset = if rem == 0 { 0 } else { eff_align - rem };
-        Ok(Self { base, data_offset, len })
+        let buf = Self { base, data_offset, len };
+        if data_offset > extra {
+            return Err(std::io::Error::other(format!(
+                "VirtualAlloc alignment offset {data_offset} exceeds reserved padding {extra}"
+            )));
+        }
+        Ok(buf)
     }
 
     pub fn len(&self) -> usize {
@@ -352,7 +358,7 @@ pub fn query_sector_size(handle: &OwnedHandle, overlapped_event: Option<&OwnedHa
         {
             geom.BytesPerSector
         }
-        _ => 4096,
+        _ => 512,
     }
 }
 
@@ -374,10 +380,12 @@ pub fn read_aligned(
     aligned_len: usize,
 ) -> anyhow::Result<usize> {
     ensure!(aligned_len <= buf.len(), "aligned read length {aligned_len} exceeds buffer {} on {label}", buf.len());
+    let aligned_len_u32 = u32::try_from(aligned_len)
+        .with_context(|| format!("aligned read length {aligned_len} overflows u32 on {label}"))?;
     seek_to(handle, offset)?;
     let mut got = 0u32;
     // SAFETY: `handle` is open, `buf` is 64 KiB-aligned via `VirtualAlloc`, and `aligned_len <= buf.len()`.
-    if unsafe { ReadFile(handle.as_raw(), buf.as_mut_ptr(), aligned_len as u32, &mut got, null_mut()) } == 0 {
+    if unsafe { ReadFile(handle.as_raw(), buf.as_mut_ptr(), aligned_len_u32, &mut got, null_mut()) } == 0 {
         return Err(last_os_error()).with_context(|| format!("ReadFile({label}, offset={offset}, len={aligned_len})"));
     }
     Ok(got as usize)
@@ -391,10 +399,12 @@ pub fn write_aligned(
     aligned_len: usize,
 ) -> anyhow::Result<()> {
     ensure!(aligned_len <= buf.len(), "aligned write length {aligned_len} exceeds buffer {} on {label}", buf.len());
+    let aligned_len_u32 = u32::try_from(aligned_len)
+        .with_context(|| format!("aligned write length {aligned_len} overflows u32 on {label}"))?;
     seek_to(handle, offset)?;
     let mut written = 0u32;
     // SAFETY: `handle` is open, `buf` is 64 KiB-aligned via `VirtualAlloc`, and `aligned_len <= buf.len()`.
-    if unsafe { WriteFile(handle.as_raw(), buf.as_ptr(), aligned_len as u32, &mut written, null_mut()) } == 0 {
+    if unsafe { WriteFile(handle.as_raw(), buf.as_ptr(), aligned_len_u32, &mut written, null_mut()) } == 0 {
         return Err(last_os_error()).with_context(|| format!("WriteFile({label}, offset={offset}, len={aligned_len})"));
     }
     ensure!(
@@ -463,15 +473,6 @@ pub fn guid_to_bytes(g: GUID) -> [u8; 16] {
     guid_from_fields(g.data1, g.data2, g.data3, g.data4)
 }
 
-pub fn bytes_to_guid(b: [u8; 16]) -> GUID {
-    GUID {
-        data1: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        data2: u16::from_le_bytes([b[4], b[5]]),
-        data3: u16::from_le_bytes([b[6], b[7]]),
-        data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
-    }
-}
-
 pub fn open_process_token(process: Option<&OwnedHandle>, access: u32) -> anyhow::Result<OwnedHandle> {
     // SAFETY: `process` is a valid owned process handle or `GetCurrentProcess()` pseudo-handle.
     let proc_h = process.map_or_else(|| unsafe { GetCurrentProcess() }, OwnedHandle::as_raw);
@@ -511,6 +512,7 @@ pub fn enable_privilege(token: &OwnedHandle, name: &str) -> anyhow::Result<()> {
 /// Calls `kernel32!GetSystemWindowsDirectoryW` directly so `strata-disk` stays strictly within its
 /// minimal WinRE-safe `windows-sys` feature set.
 pub fn system_windows_directory() -> anyhow::Result<String> {
+    // SAFETY: `GetSystemWindowsDirectoryW` is a standard `kernel32.dll` export matching this exact Win32 ABI signature.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetSystemWindowsDirectoryW(lpbuffer: *mut u16, usize: u32) -> u32;
@@ -534,7 +536,7 @@ pub fn sleep_cancellable(wait: Duration, cancel: Option<&AtomicBool>) -> anyhow:
     let deadline = Instant::now() + wait;
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            bail!("operation cancelled while waiting");
+            return Err(strata_blockio::Error::Cancelled.into());
         }
         let now = Instant::now();
         if now >= deadline {

@@ -2490,6 +2490,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             physical_sector_size: 4096,
             disk_guid: Some([0x31; 16]),
             mbr_signature: None,
+            mbr_boot_code_hex: None,
             was_dynamic_system_disk: false,
             partitions: vec![
                 PartitionRecord {
@@ -2730,6 +2731,7 @@ fn make_four_part_disk_fixture(bs: u32) -> (strata_disk::DiskLayout, Vec<u8>, Ve
         physical_sector_size: 4096,
         disk_guid: Some([0x71; 16]),
         mbr_signature: None,
+        mbr_boot_code_hex: None,
         was_dynamic_system_disk: false,
         partitions: vec![
             PartitionRecord {

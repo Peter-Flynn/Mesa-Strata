@@ -2592,6 +2592,7 @@ mod tests {
             physical_sector_size: 4096,
             disk_guid: Some([0x11; 16]),
             mbr_signature: None,
+            mbr_boot_code_hex: None,
             was_dynamic_system_disk: false,
             partitions: vec![
                 PartitionRecord {

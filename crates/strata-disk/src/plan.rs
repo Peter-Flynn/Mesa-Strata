@@ -115,7 +115,30 @@ impl DiskRestoreEngine {
         let mut total_restore = RestoreStats::default();
         let mut restored_geoms: Vec<(&PartitionRecord, u64, u32)> = Vec::with_capacity(layout.partitions.len());
 
-        let applied_layout = match opts.mode {
+        let verify_partitions = |backend: &mut B,
+                                 transport: &mut X,
+                                 restored_geoms: &[(&PartitionRecord, u64, u32)]|
+         -> anyhow::Result<Option<BlockVerifyStats>> {
+            if !opts.verify {
+                return Ok(None);
+            }
+            let mut vtotal = BlockVerifyStats::default();
+            for &(part, size_bytes, block_size) in restored_geoms {
+                check_cancel(cancel)?;
+                let mut target = backend
+                    .partition_target(part)
+                    .with_context(|| format!("opening partition target {:?} for verify", part.part_name))?;
+                let mut tx = transport
+                    .partition_transport(&part.part_name)
+                    .with_context(|| format!("opening transport for {:?} verify", part.part_name))?;
+                let vst = verify_target(&mut tx, &mut target, size_bytes, block_size, cancel)
+                    .with_context(|| format!("verifying partition {:?}", part.part_name))?;
+                accumulate_verify(&mut vtotal, vst);
+            }
+            Ok(Some(vtotal))
+        };
+
+        let (applied_layout, total_verify) = match opts.mode {
             DiskRestoreMode::Full => {
                 // Wipe both primary and backup partition tables before writing any partition data
                 // so a crash or error mid-restore never leaves a half-written disk looking valid.
@@ -144,6 +167,12 @@ impl DiskRestoreEngine {
                     restored_geoms.push((part, st.size_bytes, st.block_size));
                 }
 
+                // Flush and run optional read-back verification while partition tables remain wiped
+                // so the OS cannot auto-mount restored volumes during verify and a failed/cancelled
+                // verify leaves the target disk wiped and unbootable.
+                backend.flush().context("flushing restored partition data")?;
+                let total_verify = verify_partitions(backend, transport, &restored_geoms)?;
+
                 check_cancel(cancel)?;
                 let applied = if opts.keep_guids {
                     layout.clone()
@@ -152,7 +181,7 @@ impl DiskRestoreEngine {
                 };
                 backend.write_partition_tables(&applied).context("writing target disk partition tables")?;
                 backend.flush().context("flushing restored disk")?;
-                applied
+                (applied, total_verify)
             }
             DiskRestoreMode::Delta => {
                 let existing =
@@ -207,27 +236,9 @@ impl DiskRestoreEngine {
                 }
 
                 backend.flush().context("flushing delta-restored disk")?;
-                existing
+                let total_verify = verify_partitions(backend, transport, &restored_geoms)?;
+                (existing, total_verify)
             }
-        };
-
-        let total_verify = if opts.verify {
-            let mut vtotal = BlockVerifyStats::default();
-            for &(part, size_bytes, block_size) in &restored_geoms {
-                check_cancel(cancel)?;
-                let mut target = backend
-                    .partition_target(part)
-                    .with_context(|| format!("opening partition target {:?} for verify", part.part_name))?;
-                let mut tx = transport
-                    .partition_transport(&part.part_name)
-                    .with_context(|| format!("opening transport for {:?} verify", part.part_name))?;
-                let vst = verify_target(&mut tx, &mut target, size_bytes, block_size, cancel)
-                    .with_context(|| format!("verifying partition {:?}", part.part_name))?;
-                accumulate_verify(&mut vtotal, vst);
-            }
-            Some(vtotal)
-        } else {
-            None
         };
 
         if opts.mode == DiskRestoreMode::Full && opts.run_post_restore {
@@ -279,9 +290,12 @@ impl FileDiskBackend {
         self.file.write_all(data)
     }
 
-    fn zero_bytes(&mut self, offset: u64, mut len: u64) -> io::Result<()> {
+    fn zero_bytes(&mut self, offset: u64, mut len: u64) -> strata_blockio::Result<()> {
         self.file.seek(SeekFrom::Start(offset))?;
         while len > 0 {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(strata_blockio::Error::Cancelled);
+            }
             let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
             self.file.write_all(&ZERO_CHUNK[..n])?;
             len -= n as u64;
@@ -812,6 +826,7 @@ mod tests {
             physical_sector_size: 4096,
             disk_guid: Some(new_guid_v4().unwrap()),
             mbr_signature: None,
+            mbr_boot_code_hex: None,
             was_dynamic_system_disk: false,
             partitions: vec![
                 PartitionRecord {
@@ -955,6 +970,7 @@ mod tests {
         let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)
             .expect_err("verify must catch on-disk bit flip");
         assert!(format!("{err:#}").contains("verification mismatch"), "{err:#}");
+        assert!(backend.existing_layout().is_err(), "failed verify in Full mode must leave partition tables wiped");
     }
 
     #[test]

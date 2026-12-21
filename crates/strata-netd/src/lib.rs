@@ -505,20 +505,6 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 }
             }
             Msg::HashRange { source, snapshot, level, start_index, count } => {
-                if level > 1 {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!("invalid hash level {level}"),
-                    })?;
-                    continue;
-                }
-                if count > MAX_CLIENT_HASH_RANGE {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!("hash range count {count} exceeds {MAX_CLIENT_HASH_RANGE}"),
-                    })?;
-                    continue;
-                }
                 if snapshot.is_none() && !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
                     s.writer.send_now(&Msg::Error {
                         code: ErrorCode::BadRequest,
@@ -526,48 +512,16 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     })?;
                     continue;
                 }
-                let mut all = Vec::with_capacity(count as usize);
-                let mut cur = start_index;
-                let mut rem = count;
-                let mut err_msg: Option<Msg> = None;
-                let mut first = true;
-                while first || rem > 0 {
-                    first = false;
-                    let chunk = rem.min(HASH_RANGE_IPC_CHUNK);
-                    match z.call(&ZReq::HashRange {
+                let drop_on_fatal = snapshot.is_none().then_some(&mut backup);
+                forward_hash_range(&mut s, z, level, start_index, count, drop_on_fatal, |cur, chunk| {
+                    ZReq::HashRange {
                         source: source.clone(),
                         snapshot: snapshot.clone(),
                         level,
                         start_index: cur,
                         count: chunk,
-                    })? {
-                        ZResp::HashChunk { hashes } => {
-                            let got = hashes.len() as u32;
-                            all.extend(hashes);
-                            cur = cur.saturating_add(got as u64);
-                            rem = rem.saturating_sub(got);
-                            if got < chunk {
-                                break;
-                            }
-                        }
-                        other => {
-                            if snapshot.is_none()
-                                && matches!(
-                                    other,
-                                    ZResp::Error { code: ErrorCode::Validation | ErrorCode::Internal, .. }
-                                )
-                            {
-                                drop(backup.take());
-                            }
-                            err_msg = Some(zresp_to_msg(other));
-                            break;
-                        }
                     }
-                }
-                match err_msg {
-                    Some(m) => s.writer.send_now(&m)?,
-                    None => s.writer.send_now(&Msg::HashRangeReply { hashes: all })?,
-                }
+                })?;
             }
             Msg::GetDiskLayout { source, snapshot } => {
                 if backup.is_some() {
@@ -597,55 +551,16 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     })?;
                     continue;
                 }
-                if level > 1 {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!("invalid hash level {level}"),
-                    })?;
-                    continue;
-                }
-                if count > MAX_CLIENT_HASH_RANGE {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!("hash range count {count} exceeds {MAX_CLIENT_HASH_RANGE}"),
-                    })?;
-                    continue;
-                }
-                let mut all = Vec::with_capacity(count as usize);
-                let mut cur = start_index;
-                let mut rem = count;
-                let mut err_msg: Option<Msg> = None;
-                let mut first = true;
-                while first || rem > 0 {
-                    first = false;
-                    let chunk = rem.min(HASH_RANGE_IPC_CHUNK);
-                    match z.call(&ZReq::HashPartitionRange {
+                forward_hash_range(&mut s, z, level, start_index, count, None, |cur, chunk| {
+                    ZReq::HashPartitionRange {
                         source: source.clone(),
                         snapshot: snapshot.clone(),
                         part: part.clone(),
                         level,
                         start_index: cur,
                         count: chunk,
-                    })? {
-                        ZResp::HashChunk { hashes } => {
-                            let got = hashes.len() as u32;
-                            all.extend(hashes);
-                            cur = cur.saturating_add(got as u64);
-                            rem = rem.saturating_sub(got);
-                            if got < chunk {
-                                break;
-                            }
-                        }
-                        other => {
-                            err_msg = Some(zresp_to_msg(other));
-                            break;
-                        }
                     }
-                }
-                match err_msg {
-                    Some(m) => s.writer.send_now(&m)?,
-                    None => s.writer.send_now(&Msg::HashRangeReply { hashes: all })?,
-                }
+                })?;
             }
             Msg::Commit { generation, meta } => {
                 let Some(b) = backup.take() else { bail!("Commit outside a backup") };
@@ -815,6 +730,63 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
             other => bail!("unexpected message {other:?}"),
         }
     }
+}
+
+fn forward_hash_range(
+    s: &mut Session,
+    z: &Zfsd,
+    level: u8,
+    start_index: u64,
+    count: u32,
+    mut drop_backup_on_fatal: Option<&mut Option<Backup>>,
+    make_req: impl Fn(u64, u32) -> ZReq,
+) -> anyhow::Result<()> {
+    if level > 1 {
+        s.writer
+            .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: format!("invalid hash level {level}") })?;
+        return Ok(());
+    }
+    if count > MAX_CLIENT_HASH_RANGE {
+        s.writer.send_now(&Msg::Error {
+            code: ErrorCode::BadRequest,
+            message: format!("hash range count {count} exceeds {MAX_CLIENT_HASH_RANGE}"),
+        })?;
+        return Ok(());
+    }
+    let mut all = Vec::with_capacity(count as usize);
+    let mut cur = start_index;
+    let mut rem = count;
+    let mut err_msg: Option<Msg> = None;
+    let mut first = true;
+    while first || rem > 0 {
+        first = false;
+        let chunk = rem.min(HASH_RANGE_IPC_CHUNK);
+        match z.call(&make_req(cur, chunk))? {
+            ZResp::HashChunk { hashes } => {
+                let got = hashes.len() as u32;
+                all.extend(hashes);
+                cur = cur.saturating_add(got as u64);
+                rem = rem.saturating_sub(got);
+                if got < chunk {
+                    break;
+                }
+            }
+            other => {
+                if let Some(backup) = drop_backup_on_fatal.as_deref_mut()
+                    && matches!(other, ZResp::Error { code: ErrorCode::Validation | ErrorCode::Internal, .. })
+                {
+                    drop(backup.take());
+                }
+                err_msg = Some(zresp_to_msg(other));
+                break;
+            }
+        }
+    }
+    match err_msg {
+        Some(m) => s.writer.send_now(&m)?,
+        None => s.writer.send_now(&Msg::HashRangeReply { hashes: all })?,
+    }
+    Ok(())
 }
 
 fn forward_ranges_restore(
