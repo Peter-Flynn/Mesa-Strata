@@ -14,7 +14,7 @@ Dec 2026 · Peter Flynn · License: CC0-1.0
 
 Strata is a block-level backup system with a Rust userspace across Linux and Windows and a small, hardened C KMDF volume filter driver on Windows 11 Enterprise. Clients push only changed blocks (or ZFS send streams) over zstd-compressed, TLS 1.3 (`X25519MLKEM768` + AES-256-GCM) TCP to a NixOS/ZFS server. The server keeps each source in its own dataset with a rolling set of snapshots. Each client talks to one server; off-site copies are the server's job, replicated with any standard ZFS replication tool (`syncoid`, `zrepl`, etc.). Every block source is stored as a raw sparse image (`data`), so backups stay readable with standard tools (`losetup`, `ntfs-3g`, `qemu-img`) even without Strata. "Strata" is a working name.
 
-Governance is defined in `AGENTS.md`: the Overseer owns `AGENTS.md` and `PLAN.md`, delegates scoped work to **strictly one worker agent at a time**, and enforces minimal, lean, high-signal in-repo tests.
+Governance is defined in `AGENTS.md`: the Overseer owns `AGENTS.md` and `PLAN.md`, delegates scoped work to worker subagents, and enforces minimal, lean, high-signal in-repo tests.
 
 | Decision | Choice |
 | --- | --- |

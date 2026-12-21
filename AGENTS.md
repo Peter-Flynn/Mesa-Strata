@@ -17,7 +17,7 @@ Neither `AGENTS.md` nor `PLAN.md` may be modified by implementation workers with
 
 - **Human owner:** Owns the repository, approves architectural changes, performs external steps outside agent scope (such as Windows driver signing), and runs real-ZFS and Hyper-V verification on dedicated dev hardware.
 - **Overseer:** Plans milestones, makes architectural decisions, owns `AGENTS.md` and `PLAN.md`, keeps its context clean, delegates all code reading, writing, and review to workers, and evaluates worker reports.
-- **Worker subagents:** Execute scoped tasks assigned by the Overseer. **Strictly one worker agent may be active at a time** — never run concurrent workers against the repository. Keep replies to the Overseer strictly executive: report exact commands run, files changed, commit SHA, and pass/fail summaries; do not dump raw file contents or full diffs unless explicitly requested.
+- **Worker subagents:** Execute scoped tasks assigned by the Overseer. Keep replies to the Overseer strictly executive: report exact commands run, files changed, commit SHA, and pass/fail summaries; do not dump raw file contents or full diffs unless explicitly requested.
 - **Verification runs (`VERIFY.md`):** Track end-to-end checks the dev sandbox cannot execute (real OpenZFS on NixOS KVM and Windows 11 Enterprise Hyper-V Gen 2 VMs). When a worker adds or changes behavior the sandbox cannot test, it adds or updates the corresponding `VERIFY.md` entry in the same commit. Verification runs record the commit, date, and latest pass/fail outcome in `VERIFY.md`.
 
 ## Questions and design changes
@@ -37,7 +37,7 @@ If anything in `PLAN.md` is unclear, contradicts itself or actual system behavio
 - Commit all work directly to `staging` and push it there (`git push origin staging`). No pull requests and no other branches.
 - Leave `master` (the default branch) completely untouched: never commit to it, merge into it, rebase it, or push to it.
 - If you start on `master`, check out `staging` before doing anything else.
-- **Commit hygiene:** Write clear, imperative commit subjects with a concise multi-line body explaining the rationale and key changes. Do not include stale session trailers or automated co-author footers.
+- **Commit hygiene:** Write clear, imperative commit subjects with a concise multi-line body explaining the rationale and key changes.
 
 ## Testing philosophy
 
@@ -45,19 +45,6 @@ Prefer **minimal, lean, high-signal in-repo tests**. Avoid bloated test harnesse
 
 ## Comments and safety annotations
 
-The default is no comment. Doc comments (`///` and `//!`) count as comments: public items do not get docs just for being public.
-
-A comment stays only when it clears a high bar on one of these:
-- The code is genuinely unintuitive and the comment is load-bearing: an ordering requirement (for example, creating the new cursor bookmark before destroying the old one), a quirk of ZFS, Linux, Windows, or a crate being worked around, an early `drop` that releases a lock, handle, or buffer on purpose, or a constraint another module or crate relies on.
-- It aids comprehension far beyond its length: a `//!` module header describing an algorithm, state machine, or on-disk/on-wire layout, or a legend for struct fields or enum variants whose names alone do not carry it.
-- It explains a magic number: where the value comes from (a measurement, specification, format limit, or API contract), not what the constant is called.
-
-Two kinds of safety annotations are mandatory:
-- **Rust:** Every `unsafe` block and `unsafe impl` must carry a `// SAFETY:` comment stating why its invariants hold, and every `unsafe fn` must have a `# Safety` section stating what callers must uphold.
-- **C KMDF (`strata-drv`):** Every kernel function, dispatch routine, and WDF callback must carry accurate SAL annotations (`_IRQL_requires_max_`, `_IRQL_requires_`, `_In_`, `_Out_`, lock/rundown annotations, etc.), plus concise invariant comments wherever IRQL, rundown protection, lock ordering, or non-paged pool constraints are not already expressed by SAL.
-
-Delete any comment that reading the code makes redundant, however true it is: restating a name, type, or value, narrating what the next lines plainly do, summarizing a short function, or repeating a comment elsewhere.
-
-Write comments to be understood first by a future AI agent with zero context, then by humans. State facts and causes plainly, name the concrete thing (the function, ZFS/kernel/Windows behavior, or measured figure and its conditions), and place multi-line explanations above the code rather than trailing it. Avoid abstraction agency: code does not "know", "want", "decide", or "take care of" anything. Write "a session whose `base_gen` is behind the server's resends its change set", not "so the session knows to resend".
-
-When code changes, update or delete every comment it affects: a wrong comment is worse than none.
+- **Default to minimal, high-signal comments:** Only comment non-obvious invariants (ordering requirements, OS/ZFS/crate quirks, intentional early drops, protocol/format layouts, or magic-number origins). Delete comments that merely restate code, and keep comments updated when code changes.
+- **Rust safety (mandatory):** Every `unsafe` block and `unsafe impl` must carry a `// SAFETY:` comment stating why its invariants hold, and every `unsafe fn` must have a `# Safety` section stating what callers must uphold.
+- **C KMDF (`strata-drv`, mandatory):** Every kernel function, dispatch routine, and WDF callback must carry accurate SAL annotations (`_IRQL_requires_max_`, `_IRQL_requires_`, `_In_`, `_Out_`, lock/rundown annotations, etc.), plus concise invariant comments wherever IRQL, rundown protection, lock ordering, or non-paged pool constraints are not already expressed by SAL.
