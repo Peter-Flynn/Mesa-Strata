@@ -168,6 +168,11 @@ fn main() -> anyhow::Result<()> {
                 let is_block = match kind {
                     Some(SourceKind::Block) => true,
                     Some(SourceKind::Dataset | SourceKind::Zvol) => false,
+                    Some(SourceKind::Disk) => {
+                        anyhow::bail!(
+                            "source {source} is a multi-partition disk source; restore it with strata-restore"
+                        );
+                    }
                     None => cfg.sources.get(&source).is_some_and(|s| s.is_block()),
                 };
                 if is_block {

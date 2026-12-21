@@ -43,6 +43,24 @@ pub enum SourceKind {
     Dataset,
     Zvol,
     Block,
+    Disk,
+}
+
+impl SourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceKind::Dataset => "dataset",
+            SourceKind::Zvol => "zvol",
+            SourceKind::Block => "block",
+            SourceKind::Disk => "disk",
+        }
+    }
+}
+
+impl std::fmt::Display for SourceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,10 +230,45 @@ pub enum Msg {
         head: Option<String>,
         in_progress: bool,
     },
+    PutDiskLayout {
+        #[serde(with = "serde_bytes")]
+        layout: Vec<u8>,
+    },
+    DiskLayoutAck,
+    SelectPartition {
+        part: String,
+        geometry: BlockGeometry,
+    },
+    PartitionReady {
+        in_progress: bool,
+    },
+    GetDiskLayout {
+        source: String,
+        snapshot: String,
+    },
+    DiskLayout {
+        #[serde(with = "serde_bytes")]
+        layout: Vec<u8>,
+    },
+    HashPartitionRange {
+        source: String,
+        snapshot: String,
+        part: String,
+        level: u8,
+        start_index: u64,
+        count: u32,
+    },
+    BeginPartitionRestore {
+        source: String,
+        snapshot: String,
+        part: String,
+        mode: RestoreMode,
+    },
 }
 
 pub const MAX_MSG: usize = 1 << 20;
 pub const ZFS_CHUNK: usize = 256 * 1024;
+pub const MAX_LAYOUT_BYTES: usize = 256 * 1024;
 
 pub fn encode(msg: &Msg, out: &mut Vec<u8>) {
     let start = out.len();
@@ -323,6 +376,36 @@ mod tests {
             Msg::CheckBlockHead { source: "vm1".into() },
             Msg::BlockHead { server_gen: 7, head: Some("strata-x-g7".into()), in_progress: false },
             Msg::BlockHead { server_gen: 0, head: None, in_progress: false },
+            Msg::BeginBackup {
+                source: "sysdisk".into(),
+                kind: SourceKind::Disk,
+                raw: false,
+                geometry: None,
+                base_gen: Some(1),
+            },
+            Msg::PutDiskLayout { layout: br#"{"partitions":[{"partName":"p1"}]}"#.to_vec() },
+            Msg::DiskLayoutAck,
+            Msg::SelectPartition {
+                part: "p1".into(),
+                geometry: BlockGeometry { size_bytes: 1 << 20, block_size: 65_536 },
+            },
+            Msg::PartitionReady { in_progress: true },
+            Msg::GetDiskLayout { source: "sysdisk".into(), snapshot: "strata-20260101T000000Z-g1".into() },
+            Msg::DiskLayout { layout: br#"{"partitions":[{"partName":"p1"}]}"#.to_vec() },
+            Msg::HashPartitionRange {
+                source: "sysdisk".into(),
+                snapshot: "strata-20260101T000000Z-g1".into(),
+                part: "p1".into(),
+                level: 1,
+                start_index: 0,
+                count: 16,
+            },
+            Msg::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: "strata-20260101T000000Z-g1".into(),
+                part: "p1".into(),
+                mode: RestoreMode::Ranges { ranges: vec![(0, 4)] },
+            },
         ];
         let mut buf = Vec::new();
         for m in &msgs {

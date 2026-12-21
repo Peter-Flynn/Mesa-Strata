@@ -9,6 +9,7 @@
 //! block ranges while validating every received block against the snapshot manifest hashes.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hash::{
     GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
@@ -30,6 +31,13 @@ pub struct BlockRestoreStats {
     pub blocks_discarded: u64,
     pub blocks_unchanged: u64,
     pub extents_received: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BlockVerifyStats {
+    pub blocks_checked: u64,
+    pub bytes_checked: u64,
+    pub l1_groups_checked: u64,
 }
 
 #[derive(Debug)]
@@ -535,6 +543,116 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     Ok(stats)
 }
 
+pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
+    transport: &mut X,
+    target: &mut T,
+    logical_size: u64,
+    block_size: u32,
+    cancel: &AtomicBool,
+) -> Result<BlockVerifyStats> {
+    validate_geometry(logical_size, block_size)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    if logical_size == 0 {
+        return Ok(BlockVerifyStats::default());
+    }
+
+    let bs = u64::from(block_size);
+    let bs_u = block_size as usize;
+    let gb = u64::from(GROUP_BLOCKS);
+    let gb_u = GROUP_BLOCKS as usize;
+    let n_blocks = block_count(logical_size, block_size);
+    let n_groups = group_count(n_blocks, GROUP_BLOCKS);
+
+    let blocks_per_read = (DELTA_READ_BUF_BYTES / bs_u).max(1);
+    let mut read_buf = vec![0u8; blocks_per_read * bs_u];
+    let mut local_l0: Vec<[u8; 16]> = Vec::with_capacity((DELTA_WINDOW_GROUPS * gb) as usize);
+    let mut local_l1: Vec<[u8; 16]> = Vec::with_capacity(DELTA_WINDOW_GROUPS as usize);
+    let mut remote_l1_cache = L1HashCache::new(n_groups);
+    let mut stats = BlockVerifyStats::default();
+
+    let mut win_start_g = 0u64;
+    while win_start_g < n_groups {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let win_end_g = (win_start_g + DELTA_WINDOW_GROUPS).min(n_groups);
+        let win_start_b = win_start_g * gb;
+        let win_end_b = (win_end_g * gb).min(n_blocks);
+
+        local_l0.clear();
+        let mut cur_b = win_start_b;
+        while cur_b < win_end_b {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let chunk_b = (win_end_b - cur_b).min(blocks_per_read as u64);
+            let chunk_off = cur_b * bs;
+            let chunk_end = ((cur_b + chunk_b) * bs).min(logical_size);
+            let chunk_len = (chunk_end - chunk_off) as usize;
+            target.read_padded(chunk_off, &mut read_buf[..chunk_len])?;
+            for bi in 0..(chunk_b as usize) {
+                let s = bi * bs_u;
+                let e = (s + bs_u).min(chunk_len);
+                local_l0.push(canonical_hash(&read_buf[s..e]));
+            }
+            cur_b += chunk_b;
+        }
+
+        local_l1.clear();
+        let g_count = (win_end_g - win_start_g) as usize;
+        for gi in 0..g_count {
+            let b_start = gi * gb_u;
+            let b_end = (b_start + gb_u).min(local_l0.len());
+            local_l1.push(group_hash(&local_l0[b_start..b_end]));
+        }
+
+        let remote_l1 =
+            remote_l1_cache.get_range(win_start_g, g_count, |start, count| transport.hash_range(1, start, count))?;
+
+        for gi in 0..g_count {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let b_rel_start = gi * gb_u;
+            let b_rel_end = (b_rel_start + gb_u).min(local_l0.len());
+            let b_count = b_rel_end - b_rel_start;
+            let group_start_b = win_start_b + b_rel_start as u64;
+
+            if local_l1[gi] != remote_l1[gi] {
+                if remote_l1[gi] == HASH_ZERO {
+                    let bad_bi = local_l0[b_rel_start..b_rel_end].iter().position(|&h| h != HASH_ZERO).unwrap_or(0);
+                    let block = group_start_b + bad_bi as u64;
+                    return Err(Error::VerifyMismatch { block, offset: block * bs });
+                }
+                let remote_l0 = transport.hash_range(0, group_start_b, b_count as u32)?;
+                if remote_l0.len() != b_count {
+                    return Err(Error::Transport(format!(
+                        "truncated L0 HashRangeReply from server: expected {b_count} entries, got {}",
+                        remote_l0.len()
+                    )));
+                }
+                for (bi, &r_h) in remote_l0.iter().enumerate() {
+                    if local_l0[b_rel_start + bi] != r_h {
+                        let block = group_start_b + bi as u64;
+                        return Err(Error::VerifyMismatch { block, offset: block * bs });
+                    }
+                }
+                return Err(Error::Corrupt(format!("remote L1/L0 hash mismatch at group {}", win_start_g + gi as u64)));
+            }
+
+            let group_end_bytes = ((group_start_b + b_count as u64) * bs).min(logical_size);
+            stats.l1_groups_checked += 1;
+            stats.blocks_checked += b_count as u64;
+            stats.bytes_checked += group_end_bytes - group_start_b * bs;
+        }
+        win_start_g = win_end_g;
+    }
+
+    Ok(stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +974,77 @@ mod tests {
         let vst = restore_delta(&mut vx, &mut vt).unwrap();
         assert_eq!(vx.l1_calls, 1, "266 groups across 2 windows must batch into 1 L1 RTT");
         assert_eq!(vst.blocks_unchanged, (DELTA_WINDOW_GROUPS + 10) * u64::from(GROUP_BLOCKS));
+    }
+
+    #[test]
+    fn verify_target_matches_detects_single_byte_corruption_and_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        // 3 full groups (group 1 all-zero hole) + unaligned tail block 48 (333 bytes).
+        let size = bs_u * 48 + 333;
+        let mut snap = vec![0u8; size];
+        snap[0..bs_u].fill(0x11);
+        snap[5 * bs_u..6 * bs_u].fill(0x22);
+        // Group 1 (blocks 16..32): all-zero hole.
+        snap[35 * bs_u..36 * bs_u].fill(0x33);
+        snap[48 * bs_u..].fill(0x44);
+
+        let mut store = BlockStore::open_path(dir.path(), false, Some((size as u64, bs))).unwrap();
+        for b in 0..49u64 {
+            let s = (b as usize) * bs_u;
+            let e = (s + bs_u).min(size);
+            let h = canonical_hash(&snap[s..e]);
+            if h != HASH_ZERO {
+                store.write_extent(b * u64::from(bs), &snap[s..e], &[h]).unwrap();
+            }
+        }
+        store.checkpoint().unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut ok_target = MemTarget(snap.clone());
+        let mut transport = StoreTransport { store: &mut store, l1_calls: 0, l0_calls: 0, range_streams: 0 };
+        let stats = verify_target(&mut transport, &mut ok_target, size as u64, bs, &cancel).unwrap();
+        assert_eq!(stats, BlockVerifyStats { blocks_checked: 49, bytes_checked: size as u64, l1_groups_checked: 4 });
+        assert_eq!(transport.l1_calls, 1);
+        assert_eq!(transport.l0_calls, 0, "matching image must verify with zero L0 RPCs");
+
+        // Single-byte flip in a non-zero group triggers L0 drill-down to exact block & byte offset.
+        let mut bad_nz = MemTarget(snap.clone());
+        bad_nz.0[35 * bs_u + 123] ^= 0x01;
+        transport.l0_calls = 0;
+        let err = verify_target(&mut transport, &mut bad_nz, size as u64, bs, &cancel).unwrap_err();
+        assert!(
+            matches!(err, Error::VerifyMismatch { block: 35, offset } if offset == 35 * u64::from(bs)),
+            "got {err:?}"
+        );
+        assert_eq!(transport.l0_calls, 1);
+
+        // Single-byte flip in an all-zero hole group pinpoints block without an L0 RPC.
+        let mut bad_hole = MemTarget(snap.clone());
+        bad_hole.0[19 * bs_u + 7] = 0x80;
+        transport.l0_calls = 0;
+        let err = verify_target(&mut transport, &mut bad_hole, size as u64, bs, &cancel).unwrap_err();
+        assert!(
+            matches!(err, Error::VerifyMismatch { block: 19, offset } if offset == 19 * u64::from(bs)),
+            "got {err:?}"
+        );
+        assert_eq!(transport.l0_calls, 0);
+
+        // Single-byte flip in unaligned tail block 48 reports block 48 and its byte offset.
+        let mut bad_tail = MemTarget(snap);
+        bad_tail.0[48 * bs_u + 332] ^= 0xFF;
+        let err = verify_target(&mut transport, &mut bad_tail, size as u64, bs, &cancel).unwrap_err();
+        assert!(
+            matches!(err, Error::VerifyMismatch { block: 48, offset } if offset == 48 * u64::from(bs)),
+            "got {err:?}"
+        );
+
+        // Pre-set cancellation returns Error::Cancelled before reading or issuing RPCs.
+        cancel.store(true, Ordering::Relaxed);
+        transport.l1_calls = 0;
+        let err = verify_target(&mut transport, &mut ok_target, size as u64, bs, &cancel).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(transport.l1_calls, 0);
     }
 }

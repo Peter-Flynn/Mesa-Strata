@@ -219,6 +219,13 @@ impl Zfs for Real {
         Ok(failed)
     }
 
+    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        lzc::destroy_snaps_atomic(snaps)
+    }
+
     fn bookmark(&self, snap: &str, bookmark: &str) -> Result<()> {
         lzc::bookmark(snap, bookmark)
     }

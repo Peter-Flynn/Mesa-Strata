@@ -41,6 +41,8 @@ pub const HASH_CHUNK_MAX: usize = 120;
 pub const BLOCK_RANGES_MAX: usize = 128;
 // 4096 * 16 = 64 KiB stays well within MAX_MSG (1 MiB).
 pub const MAX_CLIENT_HASH_RANGE: u32 = 4096;
+// 1920 bytes leaves room for tag, length, and final_chunk flag inside LOCAL_MSG (2048 B).
+pub const LAYOUT_IPC_CHUNK: usize = 1920;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockRestoreMode {
@@ -176,6 +178,7 @@ impl Enc {
             SourceKind::Dataset => 0,
             SourceKind::Zvol => 1,
             SourceKind::Block => 2,
+            SourceKind::Disk => 3,
         })
     }
 
@@ -359,6 +362,7 @@ impl<'a> Dec<'a> {
             0 => Ok(SourceKind::Dataset),
             1 => Ok(SourceKind::Zvol),
             2 => Ok(SourceKind::Block),
+            3 => Ok(SourceKind::Disk),
             _ => Err(Malformed("bad source kind")),
         }
     }

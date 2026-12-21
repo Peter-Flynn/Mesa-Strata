@@ -17,13 +17,16 @@
 //! clears `strata:rebase:<source>` once the first snapshot on `<source>.g<N>` commits.
 
 use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{AtFlags, Mode, OFlags};
 use strata_blockio::store::BlockStore;
 use strata_proto::fault;
-use strata_proto::msg::{BlockGeometry, ResumePoint, SnapshotInfo, SourceKind};
+use strata_proto::msg::{BlockGeometry, MAX_LAYOUT_BYTES, ResumePoint, SnapshotInfo, SourceKind};
 use strata_proto::names::{parse_server_snapshot_name, valid_name};
+use strata_proto::zipc::SNAP_MAX;
 use strata_zfs::{DsType, Snap, Zfs, ZfsError};
 use strata_zstream::token::ResumeToken;
 
@@ -33,8 +36,14 @@ use crate::retention::{Candidate, plan};
 
 pub const BASE_HOLD: &str = "strata-base";
 pub const IN_PROGRESS_PROP: &str = "strata:in_progress";
+pub const KIND_PROP: &str = "strata:kind";
+pub const KIND_DISK: &str = "disk";
+pub const LAYOUT_FILE: &str = "layout.json";
 pub const CKPT_SNAP_PREFIX: &str = "ckpt-";
 pub const USER_PROPS: [&str; 4] = ["strata:gen", "strata:time", "strata:source", "strata:interval"];
+// Longest server snapshot name (`strata-YYYYMMDDTHHMMSSZ-g<u64::MAX>` = 45 bytes), used to bound
+// `<pool>/strata/<client>/blk/<member>/<part>@<snap>` within ZFS's 255-byte SNAP_MAX limit.
+pub const MAX_SERVER_SNAP: &str = "strata-99991231T235959Z-g18446744073709551615";
 
 pub fn ckpt_snapshot_name(seq: u64) -> String {
     format!("{CKPT_SNAP_PREFIX}{seq}")
@@ -208,10 +217,124 @@ impl SourceSet {
     }
 }
 
+pub fn is_disk_source(zfs: &dyn Zfs, set: &SourceSet) -> Result<bool, ZfsError> {
+    for m in &set.members {
+        if zfs.get_prop(m, KIND_PROP)?.as_deref() == Some(KIND_DISK) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn blk_source_kind(zfs: &dyn Zfs, set: &SourceSet) -> Result<SourceKind, ZfsError> {
+    Ok(if is_disk_source(zfs, set)? { SourceKind::Disk } else { SourceKind::Block })
+}
+
+pub fn check_part_ds_len(ds: &str) -> Result<(), String> {
+    let full_len = full(ds, MAX_SERVER_SNAP).len();
+    if full_len > SNAP_MAX {
+        return Err(format!("dataset snapshot path for {ds:?} exceeds ZFS {SNAP_MAX}-byte limit ({full_len} bytes)"));
+    }
+    Ok(())
+}
+
+pub fn parse_and_validate_layout(raw: &[u8]) -> Result<BTreeSet<String>, String> {
+    if raw.len() > MAX_LAYOUT_BYTES {
+        return Err(format!("disk layout exceeds {MAX_LAYOUT_BYTES} bytes"));
+    }
+    let text = std::str::from_utf8(raw).map_err(|e| format!("disk layout is not valid UTF-8: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("disk layout is not valid JSON: {e}"))?;
+    let obj = val.as_object().ok_or("disk layout JSON must be an object")?;
+    let parts =
+        obj.get("partitions").and_then(|v| v.as_array()).ok_or("disk layout JSON must contain a partitions array")?;
+    if parts.is_empty() {
+        return Err("disk layout partitions array must not be empty".into());
+    }
+    let mut names = BTreeSet::new();
+    for (idx, entry) in parts.iter().enumerate() {
+        let Some(part_name) = entry.as_object().and_then(|o| o.get("partName")).and_then(|v| v.as_str()) else {
+            return Err(format!("disk layout partitions[{idx}] missing string partName"));
+        };
+        if !valid_name(part_name) {
+            return Err(format!("disk layout invalid partName {part_name:?}"));
+        }
+        if !names.insert(part_name.to_string()) {
+            return Err(format!("disk layout duplicate partName {part_name:?}"));
+        }
+    }
+    Ok(names)
+}
+
+pub fn write_layout_atomic(dir_fd: BorrowedFd<'_>, data: &[u8]) -> anyhow::Result<()> {
+    let r = strata_proto::crypto::random32();
+    let id = u64::from_le_bytes(r[..8].try_into().unwrap());
+    let tmp = format!(".layout.{id:016x}.tmp");
+    let mode = Mode::from_raw_mode(0o600);
+    let fd = rustix::fs::openat(
+        dir_fd,
+        &tmp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        mode,
+    )
+    .map_err(std::io::Error::from)?;
+    let write_res: std::io::Result<()> = (|| {
+        let mut f = File::from(fd);
+        f.write_all(data)?;
+        rustix::fs::fchmod(&f, mode).map_err(std::io::Error::from)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = rustix::fs::unlinkat(dir_fd, &tmp, AtFlags::empty());
+        return Err(e.into());
+    }
+    if let Err(e) = rustix::fs::renameat(dir_fd, &tmp, dir_fd, LAYOUT_FILE).map_err(std::io::Error::from) {
+        let _ = rustix::fs::unlinkat(dir_fd, &tmp, AtFlags::empty());
+        return Err(e.into());
+    }
+    rustix::fs::fsync(dir_fd).map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+pub fn set_layout_readonly(dir_fd: BorrowedFd<'_>) -> anyhow::Result<()> {
+    match rustix::fs::openat(dir_fd, LAYOUT_FILE, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(fd) => {
+            rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o400)).map_err(std::io::Error::from)?;
+            Ok(())
+        }
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(std::io::Error::from(e).into()),
+    }
+}
+
+pub fn read_layout_at(dir_fd: BorrowedFd<'_>) -> std::io::Result<Vec<u8>> {
+    let fd =
+        rustix::fs::openat(dir_fd, LAYOUT_FILE, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map_err(std::io::Error::from)?;
+    let st = rustix::fs::fstat(&fd).map_err(std::io::Error::from)?;
+    if st.st_size < 0 || (st.st_size as u64) > MAX_LAYOUT_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("layout.json size {} exceeds {MAX_LAYOUT_BYTES} bytes", st.st_size),
+        ));
+    }
+    let mut buf = Vec::with_capacity(st.st_size as usize);
+    File::from(fd).take((MAX_LAYOUT_BYTES + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > MAX_LAYOUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("layout.json exceeds {MAX_LAYOUT_BYTES} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
 pub enum LocatedSource {
     None,
     Dataset(SourceSet),
     Block(SourceSet),
+    Disk(SourceSet),
     Collision { ds: SourceSet, blk: SourceSet },
 }
 
@@ -226,7 +349,13 @@ pub fn locate_source(
     Ok(match (!ds.members.is_empty(), !blk.members.is_empty()) {
         (true, true) => LocatedSource::Collision { ds, blk },
         (true, false) => LocatedSource::Dataset(ds),
-        (false, true) => LocatedSource::Block(blk),
+        (false, true) => {
+            if is_disk_source(zfs, &blk)? {
+                LocatedSource::Disk(blk)
+            } else {
+                LocatedSource::Block(blk)
+            }
+        }
         (false, false) => LocatedSource::None,
     })
 }
@@ -342,10 +471,15 @@ pub fn set_block_rebase(zfs: &dyn Zfs, mount: &MountClient, set: &SourceSet, nam
     let target_full = full(member_ds, &s.name);
     let target_guid = s.guid;
     let is_head = set.head().is_some_and(|(_, h)| h.guid == target_guid);
+    let is_disk = is_disk_source(zfs, set)?;
 
     for m in &set.members {
         if zfs.get_prop(m, IN_PROGRESS_PROP)?.is_some() {
-            rollback_block_member(zfs, mount, m, true)?;
+            if is_disk {
+                rollback_disk_member(zfs, mount, m, true)?;
+            } else {
+                rollback_block_member(zfs, mount, m, true)?;
+            }
         }
     }
 
@@ -521,6 +655,66 @@ pub fn rollback_block_member(
     Ok(())
 }
 
+/// Cleans up an aborted or discarded multi-partition disk write session. Destroys `@ckpt-*`
+/// across children and parent, unmounts all children strictly before the parent, rolls back
+/// committed children + parent to their heads (destroying 0-committed-snapshot children or a
+/// 0-committed-snapshot disk member), clears `strata:in_progress`, and restores mode `0400`.
+pub fn rollback_disk_member(
+    zfs: &dyn Zfs,
+    mount: &MountClient,
+    ds: &str,
+    destroy_if_empty: bool,
+) -> anyhow::Result<()> {
+    if !zfs.exists(ds)? {
+        return Ok(());
+    }
+    let children = zfs.children(ds)?;
+    let mut committed_children = Vec::new();
+    for c in &children {
+        destroy_ckpt_snapshots(zfs, c, false)?;
+        mount.unmount(zfs, c)?;
+        if !zfs.snapshots(c, &[])?.is_empty() {
+            zfs.rollback(c)?;
+            committed_children.push(c.clone());
+        } else {
+            zfs.destroy(c)?;
+        }
+    }
+    destroy_ckpt_snapshots(zfs, ds, false)?;
+    let parent_has_snaps = !zfs.snapshots(ds, &[])?.is_empty();
+    if parent_has_snaps {
+        mount.unmount(zfs, ds)?;
+        zfs.rollback(ds)?;
+        zfs.inherit(ds, IN_PROGRESS_PROP)?;
+        // Mount parent first so partition mounts always sit inside the mounted parent ZFS dataset.
+        let parent_fd = mount.mount_open(zfs, ds, false)?;
+        set_layout_readonly(parent_fd.as_fd())?;
+        for c in &committed_children {
+            let c_fd = mount.mount_open(zfs, c, false)?;
+            set_files_readonly(c_fd.as_fd())?;
+            drop(c_fd);
+        }
+        drop(parent_fd);
+    } else if destroy_if_empty {
+        for c in &committed_children {
+            let _ = zfs.destroy_recursive(c);
+        }
+        mount.unmount(zfs, ds)?;
+        zfs.destroy(ds)?;
+    } else {
+        let _ = zfs.inherit(ds, IN_PROGRESS_PROP);
+        if let Ok(parent_fd) = mount.mount_open(zfs, ds, false) {
+            let _ = set_layout_readonly(parent_fd.as_fd());
+            for c in &committed_children {
+                if let Ok(c_fd) = mount.mount_open(zfs, c, false) {
+                    let _ = set_files_readonly(c_fd.as_fd());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ensure_block_dataset(
     zfs: &dyn Zfs,
     cfg: &ServerConfig,
@@ -545,7 +739,31 @@ fn ensure_block_dataset(
     zfs.create(ds, &props)
 }
 
+fn ensure_disk_dataset(
+    zfs: &dyn Zfs,
+    cfg: &ServerConfig,
+    client: &str,
+    source: &str,
+    ds: &str,
+) -> Result<(), ZfsError> {
+    if zfs.exists(ds)? {
+        return Ok(());
+    }
+    let opts = cfg.block_source_opts(client, source);
+    let dedup = if opts.dedup { "on" } else { "off" };
+    let props = [
+        ("recordsize", opts.zfs_recordsize()),
+        ("direct", "disabled"),
+        ("compression", "zstd-3"),
+        ("checksum", "blake3"),
+        ("dedup", dedup),
+        (KIND_PROP, KIND_DISK),
+    ];
+    zfs.create(ds, &props)
+}
+
 pub enum BlockOpenError {
+    BadRequest(String),
     Conflict(String),
     NotFound(String),
     Internal(anyhow::Error),
@@ -833,24 +1051,394 @@ pub fn open_block_write(
     })
 }
 
+pub struct OpenedDiskWrite {
+    pub target_ds: String,
+    pub generation: u64,
+    pub head: Option<(String, u64)>,
+    pub in_progress: bool,
+    pub rebase_pending: bool,
+    pub dir_fd: OwnedFd,
+}
+
+fn destroy_uncommitted_disk_ds(zfs: &dyn Zfs, mount: &MountClient, ds: &str) -> Result<(), BlockOpenError> {
+    if zfs.snapshots(ds, &[])?.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_none()) {
+        return Err(BlockOpenError::Internal(anyhow::anyhow!(
+            "uncommitted disk dataset {ds} already exists with snapshots"
+        )));
+    }
+    for c in zfs.children(ds)? {
+        if zfs.snapshots(&c, &[])?.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_none()) {
+            return Err(BlockOpenError::Internal(anyhow::anyhow!(
+                "uncommitted disk partition {c} already exists with snapshots"
+            )));
+        }
+        destroy_ckpt_snapshots(zfs, &c, false)?;
+        mount.unmount(zfs, &c)?;
+        zfs.destroy(&c)?;
+    }
+    destroy_ckpt_snapshots(zfs, ds, false)?;
+    mount.unmount(zfs, ds)?;
+    zfs.destroy(ds)?;
+    Ok(())
+}
+
+pub fn open_disk_write(
+    zfs: &dyn Zfs,
+    mount: &MountClient,
+    cfg: &ServerConfig,
+    client: &str,
+    source: &str,
+) -> Result<OpenedDiskWrite, BlockOpenError> {
+    let client_blk = cfg.client_blk(client);
+    if !zfs.exists(&client_blk)? {
+        return Err(BlockOpenError::NotFound(format!(
+            "no block dataset tree for client {client}; strata-init creates it"
+        )));
+    }
+    let set = SourceSet::load(zfs, &client_blk, source)?;
+    let pending_rebase = match inspect_block_rebase(zfs, &client_blk, &set)? {
+        BlockRebaseState::None => None,
+        BlockRebaseState::Stale => {
+            zfs.inherit(&client_blk, &marker_prop(source))?;
+            None
+        }
+        BlockRebaseState::Pending { origin_snap, head } => Some((origin_snap, head)),
+    };
+    if let Err(e) = finalize_head(zfs, &set) {
+        log::warn!("{client_blk}/{source}: repairing holds: {e}");
+    }
+    let server_gen = set.generation();
+    let next_gen = server_gen + 1;
+    let next_gen_s = next_gen.to_string();
+    let head_ref = set.head().map(|(_, s)| (s.name.clone(), s.guid));
+
+    let mut in_progress_ds = None;
+    for m in &set.members {
+        if zfs.get_prop(m, IN_PROGRESS_PROP)?.is_some() {
+            in_progress_ds = Some(m.clone());
+            break;
+        }
+    }
+
+    if let Some(ip_ds) = in_progress_ds {
+        let mut any_child_has_ckpt = false;
+        // Unmount and roll back (or destroy) every child before unmounting the parent.
+        for c in zfs.children(&ip_ds)? {
+            let snaps = zfs.snapshots(&c, &[])?;
+            if snaps.is_empty() {
+                mount.unmount(zfs, &c)?;
+                zfs.destroy(&c)?;
+            } else {
+                let child_has_ckpt = snaps.last().is_some_and(|s| parse_ckpt_snapshot_name(&s.name).is_some());
+                mount.unmount(zfs, &c)?;
+                zfs.rollback(&c)?;
+                if child_has_ckpt {
+                    any_child_has_ckpt = true;
+                    if let Err(e) = destroy_ckpt_snapshots(zfs, &c, true) {
+                        log::warn!("{c}: destroying older ckpt snapshots during resume: {e}");
+                    }
+                } else if let Err(e) = destroy_ckpt_snapshots(zfs, &c, false) {
+                    log::warn!("{c}: destroying stale ckpt snapshots during resume: {e}");
+                }
+            }
+        }
+        destroy_ckpt_snapshots(zfs, &ip_ds, false)?;
+        let parent_has_snaps = !zfs.snapshots(&ip_ds, &[])?.is_empty();
+        if !parent_has_snaps && !any_child_has_ckpt {
+            // Crashed before any partition reached a checkpoint on a fresh disk or rebase sibling.
+            mount.unmount(zfs, &ip_ds)?;
+            zfs.destroy(&ip_ds)?;
+        } else {
+            if parent_has_snaps {
+                mount.unmount(zfs, &ip_ds)?;
+                zfs.rollback(&ip_ds)?;
+            }
+            let dir_fd = mount.mount_open(zfs, &ip_ds, false)?;
+            let rebase_pending = pending_rebase.is_some();
+            let head = match pending_rebase {
+                Some((_, rebase_head)) => rebase_head,
+                None => head_ref,
+            };
+            return Ok(OpenedDiskWrite {
+                target_ds: ip_ds,
+                generation: server_gen,
+                head,
+                in_progress: any_child_has_ckpt,
+                rebase_pending,
+                dir_fd,
+            });
+        }
+    }
+
+    if let Some((origin_snap, rebase_head)) = pending_rebase {
+        let Some(rebase_head) = rebase_head else {
+            return Err(BlockOpenError::NotFound(format!("rebase target {origin_snap} no longer exists")));
+        };
+        let Some((origin_parent_ds, snap_name)) = origin_snap.split_once('@') else {
+            return Err(BlockOpenError::Internal(anyhow::anyhow!("malformed rebase target {origin_snap:?}")));
+        };
+        let target_ds = sibling(&client_blk, source, next_gen);
+        check_part_ds_len(&target_ds).map_err(BlockOpenError::BadRequest)?;
+        if zfs.exists(&target_ds)? {
+            destroy_uncommitted_disk_ds(zfs, mount, &target_ds)?;
+        }
+        ensure_disk_dataset(zfs, cfg, client, source, &target_ds)?;
+        let setup_res = (|| -> Result<OwnedFd, BlockOpenError> {
+            // Mount parent first so copied partition mounts stay under the mounted ZFS parent.
+            let dst_parent_fd = mount.mount_open(zfs, &target_ds, false)?;
+            let layout_bytes = {
+                let ro_parent = RoClone::create(zfs, mount, &cfg.clones_root(), &origin_snap)?;
+                let res = read_layout_at(ro_parent.dir_fd.as_fd());
+                ro_parent.close(zfs, mount);
+                res.map_err(anyhow::Error::from)?
+            };
+            write_layout_atomic(dst_parent_fd.as_fd(), &layout_bytes)?;
+
+            for child_ds in zfs.children(origin_parent_ds)? {
+                if !zfs.snapshots(&child_ds, &[])?.iter().any(|s| s.name == snap_name) {
+                    continue;
+                }
+                let Some(part_name) = child_ds.rsplit('/').next().filter(|p| valid_name(p)) else {
+                    continue;
+                };
+                let dst_part_ds = format!("{target_ds}/{part_name}");
+                check_part_ds_len(&dst_part_ds).map_err(BlockOpenError::BadRequest)?;
+                ensure_block_dataset(zfs, cfg, client, source, &dst_part_ds)?;
+                let origin_part_snap = full(&child_ds, snap_name);
+                let ro = RoClone::create(zfs, mount, &cfg.clones_root(), &origin_part_snap)?;
+                let copy_res = (|| -> Result<(), BlockOpenError> {
+                    let mut src_store = BlockStore::open_at(ro.dir_fd.as_fd(), true, None)?;
+                    let dst_part_fd = mount.mount_open(zfs, &dst_part_ds, false)?;
+                    let mut dst_store = BlockStore::open_at(
+                        dst_part_fd.as_fd(),
+                        false,
+                        Some((src_store.logical_size(), src_store.block_size())),
+                    )?;
+                    src_store.copy_to(&mut dst_store)?;
+                    dst_store.set_writable(false)?;
+                    Ok(())
+                })();
+                ro.close(zfs, mount);
+                copy_res?;
+            }
+            // Set strata:in_progress only after layout + all partition copies complete so a crash
+            // mid-copy cleanly tears down and re-copies the sibling.
+            zfs.set_props(&target_ds, &[(IN_PROGRESS_PROP, next_gen_s.as_str())])?;
+            Ok(dst_parent_fd)
+        })();
+        let dst_parent_fd = match setup_res {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = rollback_disk_member(zfs, mount, &target_ds, true);
+                return Err(e);
+            }
+        };
+        return Ok(OpenedDiskWrite {
+            target_ds,
+            generation: server_gen,
+            head: Some(rebase_head),
+            in_progress: false,
+            rebase_pending: true,
+            dir_fd: dst_parent_fd,
+        });
+    }
+
+    let (target_ds, is_existing_head) = match set.head() {
+        Some((head_ds, _)) => (head_ds.clone(), true),
+        None => (format!("{client_blk}/{source}"), false),
+    };
+    check_part_ds_len(&target_ds).map_err(BlockOpenError::BadRequest)?;
+    if !is_existing_head {
+        if zfs.exists(&target_ds)? {
+            destroy_uncommitted_disk_ds(zfs, mount, &target_ds)?;
+        }
+        ensure_disk_dataset(zfs, cfg, client, source, &target_ds)?;
+    } else {
+        let mut tip_ckpt =
+            zfs.snapshots(&target_ds, &[])?.last().is_some_and(|s| parse_ckpt_snapshot_name(&s.name).is_some());
+        let mut any_ckpt = zfs.snapshots(&target_ds, &[])?.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_some());
+        let children = zfs.children(&target_ds)?;
+        for c in &children {
+            let csnaps = zfs.snapshots(c, &[])?;
+            if csnaps.last().is_some_and(|s| parse_ckpt_snapshot_name(&s.name).is_some()) {
+                tip_ckpt = true;
+            }
+            if csnaps.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_some()) {
+                any_ckpt = true;
+            }
+        }
+        if tip_ckpt {
+            rollback_disk_member(zfs, mount, &target_ds, false)?;
+        } else if any_ckpt {
+            destroy_ckpt_snapshots(zfs, &target_ds, false)?;
+            for c in &children {
+                destroy_ckpt_snapshots(zfs, c, false)?;
+            }
+        }
+    }
+    let setup_res = (|| -> Result<OwnedFd, BlockOpenError> {
+        let dir_fd = mount.mount_open(zfs, &target_ds, false)?;
+        zfs.set_props(&target_ds, &[(IN_PROGRESS_PROP, next_gen_s.as_str())])?;
+        Ok(dir_fd)
+    })();
+    let dir_fd = match setup_res {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = rollback_disk_member(zfs, mount, &target_ds, !is_existing_head);
+            return Err(e);
+        }
+    };
+    Ok(OpenedDiskWrite {
+        target_ds,
+        generation: server_gen,
+        head: head_ref,
+        in_progress: false,
+        rebase_pending: false,
+        dir_fd,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_disk_part_write(
+    zfs: &dyn Zfs,
+    mount: &MountClient,
+    cfg: &ServerConfig,
+    client: &str,
+    source: &str,
+    parent_ds: &str,
+    part: &str,
+    geom: BlockGeometry,
+) -> Result<(OwnedFd, BlockStore, bool), BlockOpenError> {
+    let part_ds = format!("{parent_ds}/{part}");
+    check_part_ds_len(&part_ds).map_err(BlockOpenError::BadRequest)?;
+
+    let existed = zfs.exists(&part_ds)?;
+    let has_ckpt =
+        existed && zfs.snapshots(&part_ds, &[])?.last().is_some_and(|s| parse_ckpt_snapshot_name(&s.name).is_some());
+    ensure_block_dataset(zfs, cfg, client, source, &part_ds)?;
+
+    let dir_fd = mount.mount_open(zfs, &part_ds, false)?;
+    let opened = match BlockStore::open_at(dir_fd.as_fd(), false, Some((geom.size_bytes, geom.block_size))) {
+        Ok(mut store) => {
+            if store.block_size() != geom.block_size {
+                let actual = store.block_size();
+                let _ = store.set_writable(false);
+                drop(store);
+                drop(dir_fd);
+                return Err(BlockOpenError::Conflict(format!(
+                    "partition {source}/{part} uses block_size {actual}, got {}",
+                    geom.block_size
+                )));
+            }
+            if has_ckpt {
+                match store.rebuild_l1_from_l0() {
+                    Ok(()) => Ok(store),
+                    Err(e @ (strata_blockio::Error::Corrupt(_) | strata_blockio::Error::InvalidHeader(_))) => {
+                        drop(store);
+                        Err(e)
+                    }
+                    Err(e) => {
+                        let _ = store.set_writable(false);
+                        drop(store);
+                        drop(dir_fd);
+                        return Err(e.into());
+                    }
+                }
+            } else {
+                Ok(store)
+            }
+        }
+        Err(e @ (strata_blockio::Error::Corrupt(_) | strata_blockio::Error::InvalidHeader(_))) => Err(e),
+        Err(e) => {
+            let _ = set_files_readonly(dir_fd.as_fd());
+            drop(dir_fd);
+            return Err(e.into());
+        }
+    };
+
+    let (dir_fd, mut store, in_progress) = match opened {
+        Ok(store) => (dir_fd, store, has_ckpt),
+        Err(e) => {
+            log::warn!("{part_ds}: corrupt partition block store ({e}); recovering via rollback");
+            drop(dir_fd);
+            rollback_block_member(zfs, mount, &part_ds, true)?;
+            ensure_block_dataset(zfs, cfg, client, source, &part_ds)?;
+            let dir_fd = mount.mount_open(zfs, &part_ds, false)?;
+            let store = match BlockStore::open_at(dir_fd.as_fd(), false, Some((geom.size_bytes, geom.block_size))) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = set_files_readonly(dir_fd.as_fd());
+                    drop(dir_fd);
+                    return Err(e.into());
+                }
+            };
+            if store.block_size() != geom.block_size {
+                let actual = store.block_size();
+                let _ = store.set_writable(false);
+                drop(store);
+                drop(dir_fd);
+                return Err(BlockOpenError::Conflict(format!(
+                    "partition {source}/{part} uses block_size {actual}, got {}",
+                    geom.block_size
+                )));
+            }
+            (dir_fd, store, false)
+        }
+    };
+
+    if store.logical_size() != geom.size_bytes
+        && let Err(e) = store.resize(geom.size_bytes)
+    {
+        let _ = store.set_writable(false);
+        drop(store);
+        drop(dir_fd);
+        return Err(e.into());
+    }
+    Ok((dir_fd, store, in_progress))
+}
+
 /// Puts the `strata-base` hold on the newest snapshot and takes it off every other one.
-/// The new hold goes on first, so a crash in between leaves two holds, never none.
+/// For Disk sources, mirrors the hold across all snapshotted child partitions of head and
+/// releases previous holds across all children of all members. The new holds go on first, so
+/// a crash in between leaves two holds, never none.
 pub fn finalize_head(zfs: &dyn Zfs, set: &SourceSet) -> anyhow::Result<()> {
     let Some((head_ds, head)) = set.head() else { return Ok(()) };
+    let is_disk = is_disk_source(zfs, set)?;
     let head_full = full(head_ds, &head.name);
     zfs.hold(&head_full, BASE_HOLD)?;
+    if is_disk {
+        for child in zfs.children(head_ds)? {
+            if zfs.snapshots(&child, &[])?.iter().any(|s| s.name == head.name) {
+                zfs.hold(&full(&child, &head.name), BASE_HOLD)?;
+            }
+        }
+    }
     fault::point("zfsd.finalize.held");
     for (ds, s) in &set.snaps[..set.snaps.len() - 1] {
         if s.userrefs > 0 {
             zfs.release(&full(ds, &s.name), BASE_HOLD)?;
         }
     }
+    if is_disk {
+        for m in &set.members {
+            for child in zfs.children(m)? {
+                for s in zfs.snapshots(&child, &[])? {
+                    let is_current_head = m == head_ds && s.name == head.name;
+                    if !is_current_head && s.userrefs > 0 {
+                        zfs.release(&full(&child, &s.name), BASE_HOLD)?;
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
 /// Applies retention across the set, then destroys members left with no snapshots at all
-/// (an abandoned sibling whose snapshots were all pruned). For block sources (`mount.is_some()`),
-/// unmounts empty siblings via `MountClient` before destroying. Returns what was destroyed.
+/// (an abandoned sibling whose snapshots were all pruned). For Disk sources, checks `has_clones`
+/// across parent and all snapshotted children, destroys each generation via one atomic
+/// `destroy_snapshots_atomic` call, prunes 0-snapshot removed-partition children, and unmounts
+/// and destroys children strictly before their parent sibling. Returns what was destroyed.
 pub fn prune(
     zfs: &dyn Zfs,
     mount: Option<&MountClient>,
@@ -863,17 +1451,79 @@ pub fn prune(
         .iter()
         .map(|(_, s)| Candidate { name: s.name.clone(), creation: s.creation, createtxg: s.createtxg })
         .collect();
-    let doomed: Vec<String> = plan(&cands, policy, now)
-        .into_iter()
-        .filter_map(|n| set.find(&n))
-        .filter(|(_, s)| !s.has_clones)
-        .map(|(ds, s)| full(ds, &s.name))
-        .collect();
-    let failed = zfs.destroy_snapshots(&doomed)?;
-    for (name, err) in &failed {
-        log::info!("retention kept {name}: {err}");
+    let planned = plan(&cands, policy, now);
+    let is_disk = is_disk_source(zfs, set)?;
+    let mut gone: Vec<String> = Vec::new();
+
+    if is_disk {
+        for snap_name in planned {
+            let Some((member_ds, parent_snap)) = set.find(&snap_name) else { continue };
+            if parent_snap.has_clones {
+                continue;
+            }
+            let mut targets = vec![full(member_ds, &snap_name)];
+            let mut any_cloned = false;
+            for child in zfs.children(member_ds)? {
+                if let Some(cs) = zfs.snapshots(&child, &[])?.into_iter().find(|s| s.name == snap_name) {
+                    if cs.has_clones {
+                        any_cloned = true;
+                        break;
+                    }
+                    targets.push(full(&child, &snap_name));
+                }
+            }
+            if any_cloned {
+                log::info!("retention kept {}: partition snapshot has clones", full(member_ds, &snap_name));
+                continue;
+            }
+            match zfs.destroy_snapshots_atomic(&targets) {
+                Ok(()) => gone.extend(targets),
+                Err(e) => log::info!("retention kept {}: {e}", full(member_ds, &snap_name)),
+            }
+        }
+
+        // Prune 0-committed-snapshot removed-partition children across all non-in-progress members.
+        for m in &set.members {
+            if zfs.get_prop(m, IN_PROGRESS_PROP)?.is_some() {
+                continue;
+            }
+            for child in zfs.children(m)? {
+                let csnaps = zfs.snapshots(&child, &[])?;
+                if csnaps.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_none()) {
+                    continue;
+                }
+                if !csnaps.is_empty()
+                    && let Err(e) = destroy_ckpt_snapshots(zfs, &child, false)
+                {
+                    log::info!("kept empty partition {child}: destroying leftover ckpt snapshots failed: {e}");
+                    continue;
+                }
+                if let Some(mc) = mount
+                    && let Err(e) = mc.unmount(zfs, &child)
+                {
+                    log::info!("kept empty partition {child}: unmount failed: {e}");
+                    continue;
+                }
+                match zfs.destroy(&child) {
+                    Ok(()) => gone.push(child),
+                    Err(e) => log::info!("kept empty partition {child}: {e}"),
+                }
+            }
+        }
+    } else {
+        let doomed: Vec<String> = planned
+            .into_iter()
+            .filter_map(|n| set.find(&n))
+            .filter(|(_, s)| !s.has_clones)
+            .map(|(ds, s)| full(ds, &s.name))
+            .collect();
+        let failed = zfs.destroy_snapshots(&doomed)?;
+        for (name, err) in &failed {
+            log::info!("retention kept {name}: {err}");
+        }
+        gone.extend(doomed.into_iter().filter(|d| !failed.iter().any(|(f, _)| f == d)));
     }
-    let mut gone: Vec<String> = doomed.into_iter().filter(|d| !failed.iter().any(|(f, _)| f == d)).collect();
+
     let head_ds = set.head().map(|(d, _)| d.as_str());
     for m in &set.members {
         if Some(m.as_str()) == head_ds
@@ -884,6 +1534,10 @@ pub fn prune(
         }
         let snaps = zfs.snapshots(m, &[])?;
         if snaps.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_none()) {
+            continue;
+        }
+        if is_disk && !zfs.children(m)?.is_empty() {
+            // Remaining children could not be removed above; never unmount or destroy the parent.
             continue;
         }
         if !snaps.is_empty()
@@ -1211,5 +1865,279 @@ mod tests {
         z.set_props("tank/strata/nas/blk/vm1", &[(IN_PROGRESS_PROP, "3")]).unwrap();
         let info = check_block_head_of(&z, "tank/strata/nas/blk", &set).unwrap();
         assert!(info.in_progress);
+    }
+
+    #[test]
+    fn disk_commit_holds_prune_clone_protection_and_unmount_ebusy() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/_clones", &[]).unwrap();
+        z.create("tank/strata/nas", &[]).unwrap();
+        z.create("tank/strata/nas/ds", &[]).unwrap();
+        z.create("tank/strata/nas/blk", &[]).unwrap();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "clients": {"nas": {"publicKeys": [strata_proto::crypto::Ed25519Seed::generate().public_key().encode()]}}
+        }))
+        .unwrap();
+        let mount = MountClient::Direct;
+        let geom = BlockGeometry { size_bytes: 8192, block_size: 4096 };
+
+        // Layout validation and SNAP_MAX enforcement.
+        assert!(parse_and_validate_layout(br#"{"partitions":[]}"#).is_err());
+        assert!(parse_and_validate_layout(br#"{"partitions":[{"partName":"p1"},{"partName":"p1"}]}"#).is_err());
+        assert!(parse_and_validate_layout(br#"{"partitions":[{"partName":"_bad"}]}"#).is_err());
+        assert!(parse_and_validate_layout(&[0xFF, 0xFE]).is_err());
+        assert!(check_part_ds_len(&format!("tank/{}", "a".repeat(240))).is_err());
+
+        // Gen 1: p1_esp + p2_os committed atomically.
+        let layout1 = br#"{"partitions":[{"partName":"p1_esp"},{"partName":"p2_os"}]}"#;
+        assert_eq!(parse_and_validate_layout(layout1).unwrap().len(), 2);
+        let d1 = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
+        write_layout_atomic(d1.dir_fd.as_fd(), layout1).unwrap();
+        assert!(matches!(
+            locate_source(&z, "tank/strata/nas/ds", "tank/strata/nas/blk", "sysdisk").unwrap(),
+            LocatedSource::Disk(_)
+        ));
+        let (p1_fd, mut p1, p1_ip) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &d1.target_ds, "p1_esp", geom).ok().unwrap();
+        assert!(!p1_ip);
+        let b_p1 = vec![0x11u8; 4096];
+        p1.write_extent(0, &b_p1, &[strata_blockio::hash::canonical_hash(&b_p1)]).unwrap();
+        p1.checkpoint().unwrap();
+        p1.set_writable(false).unwrap();
+        drop((p1, p1_fd));
+
+        let (p2_fd, mut p2, p2_ip) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &d1.target_ds, "p2_os", geom).ok().unwrap();
+        assert!(!p2_ip);
+        let b_p2 = vec![0x22u8; 4096];
+        p2.write_extent(0, &b_p2, &[strata_blockio::hash::canonical_hash(&b_p2)]).unwrap();
+        p2.checkpoint().unwrap();
+        p2.set_writable(false).unwrap();
+        drop((p2, p2_fd));
+
+        // Fake::unmount must return EBUSY while any descendant partition is still mounted.
+        let p1_ds = format!("{}/p1_esp", d1.target_ds);
+        let p2_ds = format!("{}/p2_os", d1.target_ds);
+        assert!(matches!(z.unmount(&d1.target_ds), Err(ZfsError::Busy(_))));
+        z.unmount(&p1_ds).unwrap();
+        assert!(matches!(z.unmount(&d1.target_ds), Err(ZfsError::Busy(_))));
+        z.unmount(&p2_ds).unwrap();
+        z.unmount(&d1.target_ds).unwrap();
+
+        set_layout_readonly(d1.dir_fd.as_fd()).unwrap();
+        let parent_ds = d1.target_ds.clone();
+        drop(d1);
+        z.inherit(&parent_ds, IN_PROGRESS_PROP).unwrap();
+        let s1 = "strata-20260101T000000Z-g1";
+        z.snapshot(&[full(&parent_ds, s1), full(&p1_ds, s1), full(&p2_ds, s1)], &[]).unwrap();
+        let set1 = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&z, &set1).unwrap();
+        assert_eq!(z.holds(&full(&parent_ds, s1)).unwrap(), vec![BASE_HOLD]);
+        assert_eq!(z.holds(&full(&p1_ds, s1)).unwrap(), vec![BASE_HOLD]);
+        assert_eq!(z.holds(&full(&p2_ds, s1)).unwrap(), vec![BASE_HOLD]);
+
+        // Gen 2: remove p2_os from layout; only parent + p1_esp are snapshotted at g2.
+        let layout2 = br#"{"partitions":[{"partName":"p1_esp"}]}"#;
+        let d2 = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
+        write_layout_atomic(d2.dir_fd.as_fd(), layout2).unwrap();
+        let (p1_fd, mut p1, _) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &d2.target_ds, "p1_esp", geom).ok().unwrap();
+        let b_p1_v2 = vec![0x33u8; 4096];
+        p1.write_extent(0, &b_p1_v2, &[strata_blockio::hash::canonical_hash(&b_p1_v2)]).unwrap();
+        p1.checkpoint().unwrap();
+        p1.set_writable(false).unwrap();
+        drop((p1, p1_fd));
+        set_layout_readonly(d2.dir_fd.as_fd()).unwrap();
+        drop(d2);
+        z.inherit(&parent_ds, IN_PROGRESS_PROP).unwrap();
+        let s2 = "strata-20260101T000001Z-g2";
+        z.snapshot(&[full(&parent_ds, s2), full(&p1_ds, s2)], &[]).unwrap();
+        let set2 = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&z, &set2).unwrap();
+
+        // BASE_HOLD moved to g2 on parent + p1_esp and released on g1 across parent + p1_esp + removed p2_os.
+        assert_eq!(z.holds(&full(&parent_ds, s2)).unwrap(), vec![BASE_HOLD]);
+        assert_eq!(z.holds(&full(&p1_ds, s2)).unwrap(), vec![BASE_HOLD]);
+        assert!(z.holds(&full(&parent_ds, s1)).unwrap().is_empty());
+        assert!(z.holds(&full(&p1_ds, s1)).unwrap().is_empty());
+        assert!(z.holds(&full(&p2_ds, s1)).unwrap().is_empty());
+
+        // Active RO clone on p2_os@g1 blocks atomic destruction and pruning of ALL g1 snapshots.
+        let ro = RoClone::create(&z, &mount, &cfg.clones_root(), &full(&p2_ds, s1)).unwrap();
+        assert!(z.destroy_snapshots_atomic(&[full(&parent_ds, s1), full(&p1_ds, s1), full(&p2_ds, s1)]).is_err());
+        assert!(z.snapshots(&parent_ds, &[]).unwrap().iter().any(|s| s.name == s1));
+        assert!(z.snapshots(&p1_ds, &[]).unwrap().iter().any(|s| s.name == s1));
+        assert!(z.snapshots(&p2_ds, &[]).unwrap().iter().any(|s| s.name == s1));
+        let gone_blocked =
+            prune(&z, Some(&mount), &set2, Retention { keep: 1, dailies: 0 }, strata_proto::names::unix_now()).unwrap();
+        assert!(gone_blocked.is_empty(), "cloned child must keep entire g1 generation alive: {gone_blocked:?}");
+
+        // Closing the clone lets prune destroy g1 atomically AND unmount + destroy removed 0-snap p2_os.
+        ro.close(&z, &mount);
+        let gone =
+            prune(&z, Some(&mount), &set2, Retention { keep: 1, dailies: 0 }, strata_proto::names::unix_now()).unwrap();
+        assert!(gone.contains(&full(&parent_ds, s1)));
+        assert!(gone.contains(&full(&p1_ds, s1)));
+        assert!(gone.contains(&full(&p2_ds, s1)));
+        assert!(gone.contains(&p2_ds), "0-snapshot removed partition must be destroyed: {gone:?}");
+        assert!(!z.exists(&p2_ds).unwrap());
+        assert!(z.exists(&p1_ds).unwrap());
+    }
+
+    #[test]
+    fn disk_crash_resume_rebase_sibling_and_admin_forget() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/_clones", &[]).unwrap();
+        z.create("tank/strata/nas", &[]).unwrap();
+        z.create("tank/strata/nas/ds", &[]).unwrap();
+        z.create("tank/strata/nas/blk", &[]).unwrap();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "clients": {"nas": {"publicKeys": [strata_proto::crypto::Ed25519Seed::generate().public_key().encode()]}}
+        }))
+        .unwrap();
+        let mount = MountClient::Direct;
+        let geom = BlockGeometry { size_bytes: 8192, block_size: 4096 };
+        let b_g1_p1 = vec![0x10u8; 4096];
+        let h_g1_p1 = strata_blockio::hash::canonical_hash(&b_g1_p1);
+        let b_g1_p2 = vec![0x20u8; 4096];
+        let h_g1_p2 = strata_blockio::hash::canonical_hash(&b_g1_p2);
+        let b_ckpt = vec![0xAAu8; 4096];
+        let h_ckpt = strata_blockio::hash::canonical_hash(&b_ckpt);
+        let b_dirty = vec![0xBBu8; 4096];
+        let h_dirty = strata_blockio::hash::canonical_hash(&b_dirty);
+        let layout = br#"{"partitions":[{"partName":"p1_esp"},{"partName":"p2_os"}]}"#;
+
+        // Commit gen 1 on sysdisk with p1_esp + p2_os.
+        let d1 = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
+        let ds1 = d1.target_ds.clone();
+        write_layout_atomic(d1.dir_fd.as_fd(), layout).unwrap();
+        for (part, data, h) in [("p1_esp", &b_g1_p1, h_g1_p1), ("p2_os", &b_g1_p2, h_g1_p2)] {
+            let (fd, mut st, _) =
+                open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &ds1, part, geom).ok().unwrap();
+            st.write_extent(0, data, &[h]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            drop((st, fd));
+        }
+        set_layout_readonly(d1.dir_fd.as_fd()).unwrap();
+        drop(d1);
+        z.inherit(&ds1, IN_PROGRESS_PROP).unwrap();
+        let s1 = "strata-20260101T000000Z-g1";
+        z.snapshot(&[full(&ds1, s1), full(&format!("{ds1}/p1_esp"), s1), full(&format!("{ds1}/p2_os"), s1)], &[])
+            .unwrap();
+        finalize_head(&z, &SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap()).unwrap();
+
+        // Simulate mid-gen-2 crash across 3 children:
+        // - p1_esp: checkpointed @ckpt-1 with b_ckpt at block 0, then uncheckpointed b_dirty at block 1.
+        // - p2_os: modified without checkpoint (must roll back to committed @g1).
+        // - p3_tmp: newly created 0-snapshot child (must be destroyed on resume).
+        let d2 = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
+        let (p1_fd, mut p1, _) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &ds1, "p1_esp", geom).ok().unwrap();
+        p1.write_extent(0, &b_ckpt, &[h_ckpt]).unwrap();
+        p1.checkpoint().unwrap();
+        take_ckpt_snapshot(&z, &format!("{ds1}/p1_esp")).unwrap();
+        p1.write_extent(4096, &b_dirty, &[h_dirty]).unwrap();
+        drop((p1, p1_fd));
+
+        let (p2_fd, mut p2, _) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &ds1, "p2_os", geom).ok().unwrap();
+        p2.write_extent(0, &b_dirty, &[h_dirty]).unwrap();
+        drop((p2, p2_fd));
+
+        let (p3_fd, mut p3, _) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &ds1, "p3_tmp", geom).ok().unwrap();
+        p3.write_extent(0, &b_dirty, &[h_dirty]).unwrap();
+        drop((p3, p3_fd));
+        drop(d2);
+
+        // Resume recovers all 3 children cleanly without EBUSY.
+        let resumed = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
+        assert!(resumed.in_progress);
+        assert!(!z.exists(&format!("{ds1}/p3_tmp")).unwrap(), "0-snap orphan child must be destroyed");
+        let mut out = Vec::new();
+        let (p1_fd, mut p1, p1_ip) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &ds1, "p1_esp", geom).ok().unwrap();
+        assert!(p1_ip);
+        assert_eq!(p1.read_block(0, &mut out).unwrap(), h_ckpt);
+        assert_eq!(p1.read_block(1, &mut out).unwrap(), strata_blockio::hash::HASH_ZERO);
+        drop((p1, p1_fd));
+
+        let (p2_fd, mut p2, p2_ip) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &ds1, "p2_os", geom).ok().unwrap();
+        assert!(!p2_ip);
+        assert_eq!(p2.read_block(0, &mut out).unwrap(), h_g1_p2);
+        drop((p2, p2_fd));
+        drop(resumed);
+
+        // Explicit discard/abort rolls back all children (destroying @ckpt-1) + parent cleanly.
+        rollback_disk_member(&z, &mount, &ds1, true).unwrap();
+        assert!(z.get_prop(&ds1, IN_PROGRESS_PROP).unwrap().is_none());
+        assert_eq!(z.snapshots(&format!("{ds1}/p1_esp"), &[]).unwrap().len(), 1);
+
+        // Commit gen 2 with mutated p1_esp so rebase onto @g1 creates independent sibling sysdisk.g3.
+        let d2b = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
+        let (p1_fd, mut p1, _) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &ds1, "p1_esp", geom).ok().unwrap();
+        p1.write_extent(0, &b_dirty, &[h_dirty]).unwrap();
+        p1.checkpoint().unwrap();
+        p1.set_writable(false).unwrap();
+        drop((p1, p1_fd));
+        drop(d2b);
+        z.inherit(&ds1, IN_PROGRESS_PROP).unwrap();
+        let s2 = "strata-20260101T000001Z-g2";
+        z.snapshot(&[full(&ds1, s2), full(&format!("{ds1}/p1_esp"), s2), full(&format!("{ds1}/p2_os"), s2)], &[])
+            .unwrap();
+        let set2 = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&z, &set2).unwrap();
+
+        set_block_rebase(&z, &mount, &set2, s1).unwrap();
+        let rb = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
+        assert!(rb.rebase_pending);
+        assert_eq!(rb.target_ds, "tank/strata/nas/blk/sysdisk.g3");
+        assert_eq!(z.get_prop(&rb.target_ds, KIND_PROP).unwrap().as_deref(), Some(KIND_DISK));
+        assert_eq!(read_layout_at(rb.dir_fd.as_fd()).unwrap(), layout);
+        let (p1_fd, mut p1, _) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &rb.target_ds, "p1_esp", geom).ok().unwrap();
+        assert_eq!(p1.read_block(0, &mut out).unwrap(), h_g1_p1, "rebased sibling must copy g1 bytes");
+        p1.checkpoint().unwrap();
+        p1.set_writable(false).unwrap();
+        drop((p1, p1_fd));
+        let (p2_fd, mut p2, _) =
+            open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &rb.target_ds, "p2_os", geom).ok().unwrap();
+        assert_eq!(p2.read_block(0, &mut out).unwrap(), h_g1_p2);
+        p2.checkpoint().unwrap();
+        p2.set_writable(false).unwrap();
+        drop((p2, p2_fd));
+        set_layout_readonly(rb.dir_fd.as_fd()).unwrap();
+        let ds3 = rb.target_ds.clone();
+        drop(rb);
+        z.inherit(&ds3, IN_PROGRESS_PROP).unwrap();
+        let s3 = "strata-20260101T000002Z-g3";
+        z.snapshot(&[full(&ds3, s3), full(&format!("{ds3}/p1_esp"), s3), full(&format!("{ds3}/p2_os"), s3)], &[])
+            .unwrap();
+        finalize_block_rebase(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
+        let set3 = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&z, &set3).unwrap();
+        let gone =
+            prune(&z, Some(&mount), &set3, Retention { keep: 1, dailies: 0 }, strata_proto::names::unix_now()).unwrap();
+        assert!(gone.contains(&ds1), "abandoned older disk sibling must be destroyed after children: {gone:?}");
+        assert!(!z.exists(&ds1).unwrap());
+        assert!(z.exists(&ds3).unwrap());
+
+        // admin::forget must unmount children before parent, release BASE_HOLD everywhere, and destroy all.
+        z.mount(&ds3).unwrap();
+        z.mount(&format!("{ds3}/p1_esp")).unwrap();
+        z.mount(&format!("{ds3}/p2_os")).unwrap();
+        crate::admin::forget(&cfg, &z, "nas/sysdisk", true).unwrap();
+        assert!(!z.exists(&ds3).unwrap());
     }
 }

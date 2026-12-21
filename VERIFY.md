@@ -429,3 +429,13 @@ Invoke-VM {
 Expected: zero `/analyze`, SDV, CodeQL, and `infverif` errors; zero Driver Verifier / WDF Verifier / `kdnet` bugchecks across install, CBT incrementals, concurrent write stress, TRIM discard, live volume extend, cold reboot, 3-strike passthrough, `DisableTracking` kill switch, and safe uninstall; `Volume\UpperFilters` lists `volsnap` before `strata_drv`; read BypassIO remains enabled on `C:`; baseline/post-resize/post-reboot backups self-heal in `mode=resync` and immediately transition to sparse `mode=cbt` with exact restored file hashes and zero `chkdsk` errors.
 
 Latest result: not run yet.
+
+## Milestone 5 — Real-OpenZFS Multi-Dataset Disk Sources (Server)
+
+Verifies the server-side `SourceKind::Disk` multi-dataset storage path (`<client>/blk/<disk>` with `strata:kind=disk`, `layout.json`, and `<client>/blk/<disk>/<part>` child datasets) on real OpenZFS 2.4.4, which the sandbox cannot execute (no real ZFS kernel module or host-namespace `strata-mountd`):
+
+1. **`strata-mountd` depth-2 `BlockPart` mount ordering:** Mounting `<pool>/strata/<client>/blk/<member>/<part>` succeeds only after `<member>` is already mounted (`ZFS_SUPER_MAGIC` and `st_dev != blk_parent_st_dev`), sets `mountpoint=/var/lib/strata/blk/<client>/<member>/<part>`, and returns a verified `dir_fd` over `SCM_RIGHTS` without granting `strata-zfsd` direct filesystem access to `/var/lib/strata/blk`.
+2. **Atomic multi-dataset TXG commit & prune (`libzfs_core`):** `Commit` creates `[<disk>@S, <disk>/<part_0>@S, ...]` in a single `lzc_snapshot` TXG with `0400` modes on `layout.json` and partition files; `finalize_head` mirrors `strata-base` holds across parent and all snapshotted child partitions; retention calls `lzc_destroy_snaps` once with zero partial retry so an active RO restore clone on any `<disk>/<part>@S` keeps `<disk>@S` and every sibling partition snapshot intact, and once released destroys all snapshots in the generation plus any 0-snapshot removed-partition child datasets.
+3. **Child-first unmount ordering:** Crash-resume rollback, `DiscardResume`/`Abort`, independent-sibling `<disk>.g<N>` rebase + abandoned-sibling pruning, and `strata-server forget <client>/<disk>` unmount all child partition datasets strictly before the parent `<disk>` dataset with zero `EBUSY` failures.
+
+Latest result: not run yet.

@@ -123,6 +123,9 @@ fn client_role() -> anyhow::Result<()> {
             let is_block = match kind {
                 Some(strata_proto::msg::SourceKind::Block) => true,
                 Some(strata_proto::msg::SourceKind::Dataset | strata_proto::msg::SourceKind::Zvol) => false,
+                Some(strata_proto::msg::SourceKind::Disk) => {
+                    anyhow::bail!("source {} is a multi-partition disk source", args[1]);
+                }
                 None => cfg.sources.get(&args[1]).is_some_and(|s| s.is_block()),
             };
             if is_block {

@@ -926,6 +926,28 @@ impl Zfs for Fake {
         })
     }
 
+    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        self.with(|st| {
+            for s in snaps {
+                let snap = st.snap(s)?;
+                if !snap.holds.is_empty() {
+                    return Err(ZfsError::Busy(s.clone()));
+                }
+                if st.has_clones(s) {
+                    return Err(ZfsError::Exists(format!("{s} has dependent clones")));
+                }
+            }
+            for s in snaps {
+                let (ds, name) = s.split_once('@').unwrap();
+                st.ds_mut(ds)?.snaps.retain(|x| x.name != name);
+            }
+            Ok(())
+        })
+    }
+
     fn bookmark(&self, snap: &str, bookmark: &str) -> Result<()> {
         self.with(|st| {
             let s = st.snap(snap)?;
@@ -1084,18 +1106,22 @@ impl Zfs for Fake {
         })
     }
 
-    /// A dataset with `fake:busy=on` fails to unmount, standing in for open files; unmounting
-    /// an already unmounted dataset fails just like real `zfs unmount`.
+    /// A dataset with `fake:busy=on` or any mounted descendant fails to unmount with `Busy`,
+    /// mirroring real Linux ZFS; unmounting an already unmounted dataset fails like `zfs unmount`.
     fn unmount(&self, ds: &str) -> Result<()> {
         self.with(|st| {
-            let d = st.ds_mut(ds)?;
+            let d = st.ds(ds)?;
             if d.props.get("fake:busy").is_some_and(|v| v == "on") {
                 return Err(ZfsError::Busy(format!("cannot unmount {ds}: target is busy")));
             }
             if !d.mounted {
                 return Err(ZfsError::Failed(format!("cannot unmount {ds}: not currently mounted")));
             }
-            d.mounted = false;
+            let prefix = format!("{ds}/");
+            if let Some((child, _)) = st.datasets.iter().find(|(k, cd)| k.starts_with(&prefix) && cd.mounted) {
+                return Err(ZfsError::Busy(format!("cannot unmount {ds}: descendant {child} is still mounted")));
+            }
+            st.ds_mut(ds)?.mounted = false;
             Ok(())
         })
     }

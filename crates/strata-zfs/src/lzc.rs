@@ -268,6 +268,13 @@ mod imp {
         with_errlist(&snaps.join(" "), |e| unsafe { lzc_destroy_snaps(s.0, 0, e) })
     }
 
+    pub fn destroy_snaps_atomic(snaps: &[String]) -> Result<(), ZfsError> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        first_error(destroy_snaps(snaps))
+    }
+
     pub fn bookmark(snap: &str, bookmark: &str) -> Result<(), ZfsError> {
         init()?;
         let mut b = Nv::new();
@@ -385,6 +392,9 @@ mod imp {
         Err(ZfsError::Unsupported)
     }
     pub fn destroy_snaps(_: &[String]) -> Result<Vec<(String, ZfsError)>, ZfsError> {
+        Err(ZfsError::Unsupported)
+    }
+    pub fn destroy_snaps_atomic(_: &[String]) -> Result<(), ZfsError> {
         Err(ZfsError::Unsupported)
     }
     pub fn bookmark(_: &str, _: &str) -> Result<(), ZfsError> {

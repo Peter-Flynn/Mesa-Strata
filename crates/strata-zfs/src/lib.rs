@@ -210,6 +210,9 @@ pub trait Zfs: Send + Sync {
     fn holds(&self, snap: &str) -> Result<Vec<String>>;
     /// Destroys what it can and returns the snapshots it could not destroy.
     fn destroy_snapshots(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>>;
+    /// Destroys every listed snapshot in one atomic TXG or destroys none if any target is held,
+    /// cloned, or missing.
+    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()>;
     fn bookmark(&self, snap: &str, bookmark: &str) -> Result<()>;
     fn destroy_bookmarks(&self, bookmarks: &[String]) -> Result<()>;
     /// Writes a send stream of `snap` (incremental from `from`, a snapshot or bookmark) to

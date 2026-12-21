@@ -2,7 +2,7 @@
 //!
 //! Linux cannot delegate `mount`, `unmount`, `mountpoint`, or `canmount` to non-root users.
 //! `strata-mountd` authenticates callers via `SO_PEERCRED` (allowing only `zfs_uid` or root),
-//! enforces a strict dataset allowlist (`<pool>/strata/<client>/blk/<source>[.g<N>]` and
+//! enforces a strict dataset allowlist (`<pool>/strata/<client>/blk/<source>[.g<N>][/<part>]` and
 //! `<pool>/strata/_clones/<clone_id>`), verifies `fstatfs(dir_fd).f_type == ZFS_SUPER_MAGIC`,
 //! applies `fchown`/`fchmod(0700)` on `dir_fd` itself for writable mounts, and passes `dir_fd`
 //! back over `SCM_RIGHTS`.
@@ -30,6 +30,7 @@ pub const BLK_MOUNT_PREFIX: &str = "/var/lib/strata/blk";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountTarget {
     Block { client: String, member: String },
+    BlockPart { client: String, member: String, part: String },
     Clone { clone_id: String },
 }
 
@@ -57,6 +58,15 @@ pub fn validate_mount_dataset(pool: &str, dataset: &str) -> Result<MountTarget, 
         ["_clones", clone_id] if valid_name(clone_id) => Ok(MountTarget::Clone { clone_id: (*clone_id).to_string() }),
         [client, "blk", member] if valid_name(client) && crate::ops::member_source(member).is_some() => {
             Ok(MountTarget::Block { client: (*client).to_string(), member: (*member).to_string() })
+        }
+        [client, "blk", member, part]
+            if valid_name(client) && crate::ops::member_source(member).is_some() && valid_name(part) =>
+        {
+            Ok(MountTarget::BlockPart {
+                client: (*client).to_string(),
+                member: (*member).to_string(),
+                part: (*part).to_string(),
+            })
         }
         _ => Err(format!("dataset {dataset:?} is not an allowed block or clone dataset")),
     }
@@ -177,6 +187,55 @@ impl Mountd {
                 mp
             }
             MountTarget::Block { client, member } => format!("{BLK_MOUNT_PREFIX}/{client}/{member}"),
+            MountTarget::BlockPart { client, member, part } => {
+                // Verify parent `<client>/blk/<member>` is already mounted on ZFS before mounting
+                // `<member>/<part>` so ZFS never creates a directory beneath an unmounted parent.
+                let blk_parent = format!("{BLK_MOUNT_PREFIX}/{client}");
+                let parent_mp = format!("{BLK_MOUNT_PREFIX}/{client}/{member}");
+                let blk_parent_fd = match rustix::fs::open(
+                    Path::new(&blk_parent),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(e) => return (MountResp::err(format!("opening blk parent {blk_parent}: {e}")), None),
+                };
+                let parent_fd = match rustix::fs::open(
+                    Path::new(&parent_mp),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(e) => return (MountResp::err(format!("opening disk parent {parent_mp}: {e}")), None),
+                };
+                let parent_fs = match rustix::fs::fstatfs(&parent_fd) {
+                    Ok(s) => s,
+                    Err(e) => return (MountResp::err(format!("fstatfs {parent_mp}: {e}")), None),
+                };
+                if (parent_fs.f_type as u64) != ZFS_SUPER_MAGIC {
+                    return (
+                        MountResp::err(format!(
+                            "refusing partition mount under non-ZFS parent {parent_mp} (f_type=0x{:x})",
+                            parent_fs.f_type
+                        )),
+                        None,
+                    );
+                }
+                let (parent_st, blk_parent_st) =
+                    match (rustix::fs::fstat(&parent_fd), rustix::fs::fstat(&blk_parent_fd)) {
+                        (Ok(p), Ok(b)) => (p, b),
+                        (Err(e), _) | (_, Err(e)) => return (MountResp::err(format!("fstat {parent_mp}: {e}")), None),
+                    };
+                if parent_st.st_dev == blk_parent_st.st_dev {
+                    return (
+                        MountResp::err(format!(
+                            "parent disk dataset {parent_mp} must be mounted before partition {dataset}"
+                        )),
+                        None,
+                    );
+                }
+                format!("{BLK_MOUNT_PREFIX}/{client}/{member}/{part}")
+            }
         };
 
         let out = match self.run_zfs(&["get", "-Hp", "-o", "value", "mounted,mountpoint", dataset]) {
@@ -427,6 +486,14 @@ mod tests {
             MountTarget::Block { client: "nas".into(), member: "vm1.g42".into() }
         );
         assert_eq!(
+            validate_mount_dataset("tank", "tank/strata/nas/blk/sysdisk/p1_esp").unwrap(),
+            MountTarget::BlockPart { client: "nas".into(), member: "sysdisk".into(), part: "p1_esp".into() }
+        );
+        assert_eq!(
+            validate_mount_dataset("tank", "tank/strata/nas/blk/sysdisk.g7/p3_os").unwrap(),
+            MountTarget::BlockPart { client: "nas".into(), member: "sysdisk.g7".into(), part: "p3_os".into() }
+        );
+        assert_eq!(
             validate_mount_dataset("tank", "tank/strata/_clones/c-0123abcd").unwrap(),
             MountTarget::Clone { clone_id: "c-0123abcd".into() }
         );
@@ -441,14 +508,20 @@ mod tests {
             "tank/strata/_clones/a.g1",
             "tank/strata/nas/ds/home",
             "tank/strata/nas/ds/home.g2",
+            "tank/strata/nas/ds/home/child",
             "tank/strata/nas/blk",
             "tank/strata/nas/blk/_hidden",
-            "tank/strata/nas/blk/vm1/extra",
+            "tank/strata/nas/blk/_hidden/p1",
+            "tank/strata/nas/blk/vm1/_bad",
+            "tank/strata/nas/blk/vm1/..",
+            "tank/strata/nas/blk/vm1/p1.g2",
+            "tank/strata/nas/blk/vm1/p1/extra",
             "tank/strata/nas/blk/vm1.g0",
             "tank/strata/nas/blk/vm1.g01",
             "tank/strata/nas/blk/vm1.g",
             "tank/strata/nas/blk/vm1.g18446744073709551616",
             "tank/strata/nas/blk/vm1@snap",
+            "tank/strata/nas/blk/vm1/p1@snap",
             "tank/strata/nas/blk/..",
             "tank/strata/_server/blk/vm1",
             "other/strata/nas/blk/vm1",

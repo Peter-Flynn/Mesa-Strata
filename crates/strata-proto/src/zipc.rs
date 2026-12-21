@@ -7,8 +7,9 @@
 //! the read end of the block reader pipe, and `MountResp::Ok` (for `MountOpen`) carries `dir_fd`.
 
 use crate::crypto::{Role, TLS13_VERIFY_MAX_LEN, TlsEkm};
-pub use crate::local::{BLOCK_RANGES_MAX, HASH_CHUNK_MAX, NAME_MAX, SNAP_MAX, TEXT_MAX};
+pub use crate::local::{BLOCK_RANGES_MAX, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, NAME_MAX, SNAP_MAX, TEXT_MAX};
 use crate::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, sanitize_text};
+pub use crate::msg::MAX_LAYOUT_BYTES;
 use crate::msg::{BlockGeometry, ErrorCode, RejectReason, ResumePoint, SnapshotInfo, SourceKind};
 
 pub const DS_MAX: usize = SNAP_MAX;
@@ -36,6 +37,12 @@ pub enum ZReq {
     HashRange { source: Option<String>, snapshot: Option<String>, level: u8, start_index: u64, count: u32 },
     BeginBlockRanges { source: String, snapshot: String, ranges: Vec<(u64, u32)> },
     CheckBlockHead { source: String },
+    PutDiskLayoutChunk { data: Vec<u8>, final_chunk: bool },
+    SelectPartition { part: String, geometry: BlockGeometry },
+    GetDiskLayout { source: String, snapshot: String },
+    HashPartitionRange { source: String, snapshot: String, part: String, level: u8, start_index: u64, count: u32 },
+    BeginPartitionRestore { source: String, snapshot: String, part: String, from: Option<String> },
+    BeginPartitionRanges { source: String, snapshot: String, part: String, ranges: Vec<(u64, u32)> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +67,8 @@ pub enum ZResp {
     HashChunk { hashes: Vec<[u8; 16]> },
     BlockRestoreReady { size_bytes: u64, block_size: u32 },
     BlockHead { server_gen: u64, head: Option<String>, in_progress: bool },
+    PartitionReady { in_progress: bool },
+    DiskLayoutChunk { data: Vec<u8> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +156,35 @@ impl ZReq {
                 Enc::new(20).str(source, NAME_MAX).str(snapshot, SNAP_MAX).block_ranges(ranges).finish()
             }
             ZReq::CheckBlockHead { source } => Enc::new(21).str(source, NAME_MAX).finish(),
+            ZReq::PutDiskLayoutChunk { data, final_chunk } => {
+                Enc::new(22).var_bytes(data, LAYOUT_IPC_CHUNK).bool(*final_chunk).finish()
+            }
+            ZReq::SelectPartition { part, geometry } => {
+                Enc::new(23).str(part, NAME_MAX).u64(geometry.size_bytes).u32(geometry.block_size).finish()
+            }
+            ZReq::GetDiskLayout { source, snapshot } => {
+                Enc::new(24).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish()
+            }
+            ZReq::HashPartitionRange { source, snapshot, part, level, start_index, count } => Enc::new(25)
+                .str(source, NAME_MAX)
+                .str(snapshot, SNAP_MAX)
+                .str(part, NAME_MAX)
+                .u8(*level)
+                .u64(*start_index)
+                .u32(*count)
+                .finish(),
+            ZReq::BeginPartitionRestore { source, snapshot, part, from } => Enc::new(26)
+                .str(source, NAME_MAX)
+                .str(snapshot, SNAP_MAX)
+                .str(part, NAME_MAX)
+                .opt_str(from.as_deref(), SNAP_MAX)
+                .finish(),
+            ZReq::BeginPartitionRanges { source, snapshot, part, ranges } => Enc::new(27)
+                .str(source, NAME_MAX)
+                .str(snapshot, SNAP_MAX)
+                .str(part, NAME_MAX)
+                .block_ranges(ranges)
+                .finish(),
         }
     }
 
@@ -198,6 +236,32 @@ impl ZReq {
                 ranges: d.block_ranges()?,
             },
             21 => ZReq::CheckBlockHead { source: d.str(NAME_MAX)? },
+            22 => ZReq::PutDiskLayoutChunk { data: d.var_bytes(LAYOUT_IPC_CHUNK)?, final_chunk: d.bool()? },
+            23 => ZReq::SelectPartition {
+                part: d.str(NAME_MAX)?,
+                geometry: BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? },
+            },
+            24 => ZReq::GetDiskLayout { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
+            25 => ZReq::HashPartitionRange {
+                source: d.str(NAME_MAX)?,
+                snapshot: d.str(SNAP_MAX)?,
+                part: d.str(NAME_MAX)?,
+                level: d.u8()?,
+                start_index: d.u64()?,
+                count: d.u32()?,
+            },
+            26 => ZReq::BeginPartitionRestore {
+                source: d.str(NAME_MAX)?,
+                snapshot: d.str(SNAP_MAX)?,
+                part: d.str(NAME_MAX)?,
+                from: d.opt_str(SNAP_MAX)?,
+            },
+            27 => ZReq::BeginPartitionRanges {
+                source: d.str(NAME_MAX)?,
+                snapshot: d.str(SNAP_MAX)?,
+                part: d.str(NAME_MAX)?,
+                ranges: d.block_ranges()?,
+            },
             _ => return Err(Malformed("unknown request tag")),
         };
         d.finish()?;
@@ -244,6 +308,8 @@ impl ZResp {
             ZResp::BlockHead { server_gen, head, in_progress } => {
                 Enc::new(20).u64(*server_gen).opt_str(head.as_deref(), SNAP_MAX).bool(*in_progress).finish()
             }
+            ZResp::PartitionReady { in_progress } => Enc::new(21).bool(*in_progress).finish(),
+            ZResp::DiskLayoutChunk { data } => Enc::new(22).var_bytes(data, LAYOUT_IPC_CHUNK).finish(),
         }
     }
 
@@ -285,6 +351,8 @@ impl ZResp {
             18 => ZResp::HashChunk { hashes: d.hash_chunk()? },
             19 => ZResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
             20 => ZResp::BlockHead { server_gen: d.u64()?, head: d.opt_str(SNAP_MAX)?, in_progress: d.bool()? },
+            21 => ZResp::PartitionReady { in_progress: d.bool()? },
+            22 => ZResp::DiskLayoutChunk { data: d.var_bytes(LAYOUT_IPC_CHUNK)? },
             _ => return Err(Malformed("unknown response tag")),
         };
         d.finish()?;
@@ -371,6 +439,13 @@ mod tests {
                 geometry: Some(BlockGeometry { size_bytes: 1 << 30, block_size: 65_536 }),
                 base_gen: Some(5),
             },
+            ZReq::BeginBackup {
+                source: "sysdisk".into(),
+                kind: SourceKind::Disk,
+                raw: false,
+                geometry: None,
+                base_gen: Some(2),
+            },
             ZReq::Commit { generation: 4, interval_secs: Some(3600) },
             ZReq::Commit { generation: 4, interval_secs: None },
             ZReq::BeginRestore { source: "home".into(), snapshot: "s".into(), from: Some("t".into()) },
@@ -394,10 +469,48 @@ mod tests {
                 ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect(),
             },
             ZReq::CheckBlockHead { source: "vm1".into() },
+            ZReq::PutDiskLayoutChunk { data: vec![b'{'; LAYOUT_IPC_CHUNK], final_chunk: false },
+            ZReq::PutDiskLayoutChunk { data: b"{}".to_vec(), final_chunk: true },
+            ZReq::SelectPartition {
+                part: "p1_esp".into(),
+                geometry: BlockGeometry { size_bytes: 100 << 20, block_size: 65_536 },
+            },
+            ZReq::GetDiskLayout { source: "sysdisk".into(), snapshot: "strata-x-g1".into() },
+            ZReq::HashPartitionRange {
+                source: "sysdisk".into(),
+                snapshot: "strata-x-g1".into(),
+                part: "p1_esp".into(),
+                level: 1,
+                start_index: 0,
+                count: 16,
+            },
+            ZReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: "strata-x-g2".into(),
+                part: "p3_os".into(),
+                from: Some("strata-x-g1".into()),
+            },
+            ZReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: "strata-x-g2".into(),
+                part: "p3_os".into(),
+                from: None,
+            },
+            ZReq::BeginPartitionRanges {
+                source: "sysdisk".into(),
+                snapshot: "strata-x-g2".into(),
+                part: "p3_os".into(),
+                ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect(),
+            },
         ];
         for r in reqs {
-            assert_eq!(ZReq::decode(&r.encode().unwrap()).unwrap(), r);
+            let enc = r.encode().unwrap();
+            let dec = ZReq::decode(&enc).unwrap();
+            assert_eq!(dec, r);
+            assert_eq!(*dec.encode().unwrap(), *enc);
         }
+        assert!(ZReq::PutDiskLayoutChunk { data: vec![0; LAYOUT_IPC_CHUNK + 1], final_chunk: true }.encode().is_err());
+
         let resps = vec![
             ZResp::ServerKey { pubkey: [1; 32] },
             ZResp::Signed { sig: [2; 64] },
@@ -406,6 +519,7 @@ mod tests {
             ZResp::Reject { reason: RejectReason::AuthFailed },
             ZResp::Source { name: "home".into(), kind: SourceKind::Dataset, snapshots: 3, newest: Some(snap.clone()) },
             ZResp::Source { name: "vm1".into(), kind: SourceKind::Block, snapshots: 0, newest: None },
+            ZResp::Source { name: "sysdisk".into(), kind: SourceKind::Disk, snapshots: 2, newest: Some(snap.clone()) },
             ZResp::Snapshot(snap),
             ZResp::Ready {
                 server_gen: 3,
@@ -424,13 +538,29 @@ mod tests {
             ZResp::BlockRestoreReady { size_bytes: 1 << 24, block_size: 65_536 },
             ZResp::BlockHead { server_gen: 7, head: Some("strata-x-g7".into()), in_progress: false },
             ZResp::BlockHead { server_gen: 0, head: None, in_progress: true },
+            ZResp::PartitionReady { in_progress: true },
+            ZResp::PartitionReady { in_progress: false },
+            ZResp::DiskLayoutChunk { data: vec![b'x'; LAYOUT_IPC_CHUNK] },
         ];
         for r in resps {
-            assert_eq!(ZResp::decode(&r.encode().unwrap()).unwrap(), r);
+            let enc = r.encode().unwrap();
+            let dec = ZResp::decode(&enc).unwrap();
+            assert_eq!(dec, r);
+            assert_eq!(*dec.encode().unwrap(), *enc);
         }
+        assert!(ZResp::DiskLayoutChunk { data: vec![0; LAYOUT_IPC_CHUNK + 1] }.encode().is_err());
+
+        // Nonzero padding in PutDiskLayoutChunk or DiskLayoutChunk must be rejected canonically.
+        let mut bad_req = *ZReq::PutDiskLayoutChunk { data: b"ab".to_vec(), final_chunk: true }.encode().unwrap();
+        bad_req[10] = 1;
+        assert!(ZReq::decode(&bad_req).is_err());
+        let mut bad_resp = *ZResp::DiskLayoutChunk { data: b"ab".to_vec() }.encode().unwrap();
+        bad_resp[10] = 1;
+        assert!(ZResp::decode(&bad_resp).is_err());
 
         let mreqs = vec![
             MountReq::MountOpen { dataset: "tank/strata/nas/blk/vm1".into(), readonly: false },
+            MountReq::MountOpen { dataset: "tank/strata/nas/blk/sysdisk/p1".into(), readonly: false },
             MountReq::MountOpen { dataset: "tank/strata/_clones/1".into(), readonly: true },
             MountReq::Unmount { dataset: "tank/strata/_clones/1".into() },
             MountReq::SweepClones,

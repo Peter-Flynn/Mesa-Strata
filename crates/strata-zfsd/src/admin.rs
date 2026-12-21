@@ -228,9 +228,10 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
     }
     let client_ds = cfg.client_ds(client);
     let client_blk = cfg.client_blk(client);
-    let (set, is_block) = match locate_source(zfs, &client_ds, &client_blk, source)? {
-        LocatedSource::Dataset(s) => (s, false),
-        LocatedSource::Block(s) => (s, true),
+    let (set, is_block, is_disk) = match locate_source(zfs, &client_ds, &client_blk, source)? {
+        LocatedSource::Dataset(s) => (s, false, false),
+        LocatedSource::Block(s) => (s, true, false),
+        LocatedSource::Disk(s) => (s, true, true),
         LocatedSource::Collision { .. } => {
             bail!("{client}/{source} exists under both ds/ and blk/; resolve collision manually")
         }
@@ -253,14 +254,23 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
         let full = format!("{ds}@{}", s.name);
         zfs.release(&full, BASE_HOLD)?;
     }
+    if is_disk {
+        for m in &set.members {
+            for child in zfs.children(m)? {
+                for s in zfs.snapshots(&child, &[])? {
+                    if s.userrefs > 0 {
+                        zfs.release(&format!("{child}@{}", s.name), BASE_HOLD)?;
+                    }
+                }
+            }
+        }
+    }
     let _ = zfs.inherit(&set.client_ds, &format!("strata:rebase:{source}"));
     let mount = is_block.then(|| MountClient::for_config(cfg, zfs));
-    for m in &set.members {
-        if let Some(mc) = &mount
-            && let Err(e) = mc.unmount(zfs, m)
-        {
+    let unmount_one = |mc: &MountClient, ds: &str| -> anyhow::Result<()> {
+        if let Err(e) = mc.unmount(zfs, ds) {
             if rustix::process::geteuid().is_root() {
-                match zfs.unmount(m) {
+                match zfs.unmount(ds) {
                     Ok(()) | Err(strata_zfs::ZfsError::NotFound(_)) => {}
                     Err(strata_zfs::ZfsError::Failed(msg)) if msg.contains("not currently mounted") => {}
                     Err(_) => return Err(e),
@@ -268,6 +278,18 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
             } else {
                 return Err(e);
             }
+        }
+        Ok(())
+    };
+    for m in &set.members {
+        if let Some(mc) = &mount {
+            if is_disk {
+                // Unmount all partition children strictly before the parent disk dataset.
+                for child in zfs.children(m)? {
+                    unmount_one(mc, &child)?;
+                }
+            }
+            unmount_one(mc, m)?;
         }
         zfs.destroy_recursive(m)?;
     }
