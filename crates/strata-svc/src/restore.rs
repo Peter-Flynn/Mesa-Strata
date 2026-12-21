@@ -1,5 +1,6 @@
-//! Windows service block-restore targets (`FileRestoreTarget` and `VolumeRestoreTarget`)
-//! and `NetSession` transport adapter over `strata_blockio::restore`.
+//! Windows service block/partition/disk restore targets (`FileRestoreTarget` and
+//! `VolumeRestoreTarget`) and `NetSession` transport adapters over `strata_blockio::restore`
+//! and `strata_disk::plan`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -10,7 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::bail;
 use strata_blockio::pipe::ReadOp;
 pub use strata_blockio::restore::{BlockRestoreStats, RestoreTarget};
-use strata_blockio::restore::{RestoreEvent, RestoreTransport, restore_delta, restore_full};
+use strata_blockio::restore::{RestoreEvent, RestoreTransport, restore_delta, restore_full, verify_target};
+use strata_disk::DiskLayout;
+use strata_disk::plan::{DiskRestoreEngine, DiskRestoreTransport, RawDiskBackend};
+pub use strata_disk::plan::{DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats};
 use strata_proto::crypto::Role;
 
 use crate::backup::NetSession;
@@ -200,6 +204,24 @@ fn transport_err(e: anyhow::Error) -> strata_blockio::Error {
     strata_blockio::Error::Transport(format!("{e:#}"))
 }
 
+fn pump_restore_stream<C: Read + Write, D: Read + Write>(
+    session: &mut NetSession<C, D>,
+    size_bytes: u64,
+    block_size: u32,
+    on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+) -> strata_blockio::Result<()> {
+    on_event(RestoreEvent::Ready { size_bytes, block_size })?;
+    let mut saw_done = false;
+    while let Some(op) = ReadOp::read_from(session.data_mut())? {
+        if matches!(op, ReadOp::Done) {
+            saw_done = true;
+            break;
+        }
+        on_event(RestoreEvent::Op(op))?;
+    }
+    session.finish_block_restore(saw_done).map_err(transport_err)
+}
+
 struct SessionRestoreTransport<'a, C: Read + Write, D: Read + Write> {
     session: &'a mut NetSession<C, D>,
     source: &'a str,
@@ -214,16 +236,7 @@ impl<C: Read + Write, D: Read + Write> SessionRestoreTransport<'_, C, D> {
     ) -> strata_blockio::Result<()> {
         let (size_bytes, block_size) =
             self.session.begin_block_restore(self.source, self.snapshot, mode).map_err(transport_err)?;
-        on_event(RestoreEvent::Ready { size_bytes, block_size })?;
-        let mut saw_done = false;
-        while let Some(op) = ReadOp::read_from(self.session.data_mut())? {
-            if matches!(op, ReadOp::Done) {
-                saw_done = true;
-                break;
-            }
-            on_event(RestoreEvent::Op(op))?;
-        }
-        self.session.finish_block_restore(saw_done).map_err(transport_err)
+        pump_restore_stream(self.session, size_bytes, block_size, on_event)
     }
 }
 
@@ -250,29 +263,167 @@ impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionRestoreTransp
     }
 }
 
+pub struct SessionPartitionRestoreTransport<'a, C: Read + Write, D: Read + Write> {
+    session: &'a mut NetSession<C, D>,
+    source: &'a str,
+    snapshot: &'a str,
+    part: String,
+}
+
+impl<C: Read + Write, D: Read + Write> SessionPartitionRestoreTransport<'_, C, D> {
+    fn run_stream(
+        &mut self,
+        mode: BlockRestoreMode,
+        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+    ) -> strata_blockio::Result<()> {
+        let (size_bytes, block_size) = self
+            .session
+            .begin_partition_restore(self.source, self.snapshot, &self.part, mode)
+            .map_err(transport_err)?;
+        pump_restore_stream(self.session, size_bytes, block_size, on_event)
+    }
+}
+
+impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionPartitionRestoreTransport<'_, C, D> {
+    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
+        self.session
+            .hash_partition_range(self.source, self.snapshot, &self.part, level, start_index, count)
+            .map_err(transport_err)
+    }
+
+    fn stream_full(
+        &mut self,
+        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+    ) -> strata_blockio::Result<()> {
+        self.run_stream(BlockRestoreMode::Full, on_event)
+    }
+
+    fn stream_ranges(
+        &mut self,
+        ranges: &[(u64, u32)],
+        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+    ) -> strata_blockio::Result<()> {
+        self.run_stream(BlockRestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
+    }
+}
+
+pub struct SessionDiskRestoreTransport<'a, C: Read + Write, D: Read + Write> {
+    session: &'a mut NetSession<C, D>,
+    source: &'a str,
+    snapshot: &'a str,
+}
+
+impl<'s, C: Read + Write, D: Read + Write> SessionDiskRestoreTransport<'s, C, D> {
+    pub fn new(session: &'s mut NetSession<C, D>, source: &'s str, snapshot: &'s str) -> Self {
+        Self { session, source, snapshot }
+    }
+}
+
+impl<C: Read + Write, D: Read + Write> DiskRestoreTransport for SessionDiskRestoreTransport<'_, C, D> {
+    type PartTransport<'a>
+        = SessionPartitionRestoreTransport<'a, C, D>
+    where
+        Self: 'a;
+
+    fn partition_transport(&mut self, part_name: &str) -> anyhow::Result<Self::PartTransport<'_>> {
+        Ok(SessionPartitionRestoreTransport {
+            session: self.session,
+            source: self.source,
+            snapshot: self.snapshot,
+            part: part_name.to_string(),
+        })
+    }
+}
+
+fn ensure_replace_allowed(role: Role, replace: bool) -> anyhow::Result<()> {
+    if replace && role == Role::RestoreOnly {
+        bail!(
+            "--replace requires a ReadWrite key to rebase server history; \
+             restore without --replace or authenticate with a ReadWrite key"
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_block_restore<C, D, T>(
     session: &mut NetSession<C, D>,
     source: &str,
     snapshot: &str,
     target: &mut T,
     delta: bool,
+    verify: bool,
     replace: bool,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<BlockRestoreStats>
 where
     C: Read + Write,
     D: Read + Write,
     T: RestoreTarget,
 {
-    if replace && session.role() == Role::RestoreOnly {
-        bail!(
-            "--replace requires a ReadWrite key to rebase server history; \
-             restore without --replace or authenticate with a ReadWrite key"
-        );
-    }
+    ensure_replace_allowed(session.role(), replace)?;
 
     let stats = {
         let mut transport = SessionRestoreTransport { session, source, snapshot };
-        if delta { restore_delta(&mut transport, target)? } else { restore_full(&mut transport, target)? }
+        let stats = if delta { restore_delta(&mut transport, target)? } else { restore_full(&mut transport, target)? };
+        if verify {
+            verify_target(&mut transport, target, stats.size_bytes, stats.block_size, cancel)?;
+        }
+        stats
+    };
+
+    if replace {
+        session.rebase(source, snapshot)?;
+    }
+
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_partition_restore<C, D, T>(
+    session: &mut NetSession<C, D>,
+    source: &str,
+    snapshot: &str,
+    part: &str,
+    target: &mut T,
+    delta: bool,
+    verify: bool,
+    cancel: &AtomicBool,
+) -> anyhow::Result<BlockRestoreStats>
+where
+    C: Read + Write,
+    D: Read + Write,
+    T: RestoreTarget,
+{
+    let mut transport = SessionPartitionRestoreTransport { session, source, snapshot, part: part.to_string() };
+    let stats = if delta { restore_delta(&mut transport, target)? } else { restore_full(&mut transport, target)? };
+    if verify {
+        verify_target(&mut transport, target, stats.size_bytes, stats.block_size, cancel)?;
+    }
+    Ok(stats)
+}
+
+pub fn run_disk_restore<C, D, B>(
+    session: &mut NetSession<C, D>,
+    source: &str,
+    snapshot: &str,
+    backend: &mut B,
+    opts: &DiskRestoreOptions,
+    replace: bool,
+    cancel: &AtomicBool,
+) -> anyhow::Result<DiskRestoreStats>
+where
+    C: Read + Write,
+    D: Read + Write,
+    B: RawDiskBackend,
+{
+    ensure_replace_allowed(session.role(), replace)?;
+
+    let layout_bytes = session.get_disk_layout(source, snapshot)?;
+    let layout = DiskLayout::from_json_bytes(&layout_bytes)?;
+    let stats = {
+        let mut transport = SessionDiskRestoreTransport::new(session, source, snapshot);
+        DiskRestoreEngine::restore(backend, &mut transport, &layout, opts, cancel)?
     };
 
     if replace {

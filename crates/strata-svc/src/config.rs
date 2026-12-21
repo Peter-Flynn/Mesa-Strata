@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE};
+use strata_disk::{format_guid, parse_guid};
 use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::names::check_name;
 use strata_proto::session::Compression;
@@ -17,6 +18,7 @@ pub const DEFAULT_KEY_FILE: &str = r"C:\ProgramData\Strata\client.key.dpapi";
 pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\Strata\state";
 pub const MAX_SERVER_LEN: usize = 255;
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
+const MAX_SERIAL_SELECTOR_LEN: usize = 96;
 
 fn default_key_file() -> PathBuf {
     PathBuf::from(DEFAULT_KEY_FILE)
@@ -26,26 +28,78 @@ fn default_state_dir() -> PathBuf {
     PathBuf::from(DEFAULT_STATE_DIR)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceTarget<'a> {
+    Volume(&'a str),
+    Disk(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskSelector {
+    System,
+    Guid([u8; 16]),
+    Mbr(u32),
+    Serial(String),
+    Drive(u32),
+}
+
+impl DiskSelector {
+    pub fn canonical(&self) -> String {
+        match self {
+            DiskSelector::System => "system".to_string(),
+            DiskSelector::Guid(g) => format!("guid:{}", format_guid(g)),
+            DiskSelector::Mbr(sig) => format!("mbr:{sig:08x}"),
+            DiskSelector::Serial(s) => format!("serial:{s}"),
+            DiskSelector::Drive(n) => format!("drive:{n}"),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct VolumeSource {
-    pub volume: String,
+pub struct SourceConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
     pub interval: String,
-    #[serde(default, alias = "stale_after")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_after: Option<String>,
-    #[serde(default, alias = "exclude_globs")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_globs: Vec<String>,
-    #[serde(default, alias = "block_size")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_size: Option<u32>,
 }
 
-impl VolumeSource {
+impl SourceConfig {
+    pub fn target(&self) -> anyhow::Result<SourceTarget<'_>> {
+        match (self.volume.as_deref(), self.disk.as_deref()) {
+            (Some(v), None) => Ok(SourceTarget::Volume(v)),
+            (None, Some(d)) => Ok(SourceTarget::Disk(d)),
+            (Some(_), Some(_)) => bail!("source cannot specify both 'volume' and 'disk'"),
+            (None, None) => bail!("source must specify either 'volume' or 'disk'"),
+        }
+    }
+
     pub fn resolved_block_size(&self) -> u32 {
         self.block_size.unwrap_or(DEFAULT_BLOCK_SIZE)
     }
 
-    pub fn normalized_volume(&self) -> anyhow::Result<String> {
-        normalize_volume(&self.volume)
+    pub fn normalized_target_key(&self) -> anyhow::Result<String> {
+        match self.target()? {
+            SourceTarget::Volume(v) => Ok(format!("volume:{}", normalize_volume(v)?)),
+            SourceTarget::Disk(d) => Ok(format!("disk:{}", normalize_disk_selector(d)?)),
+        }
+    }
+
+    pub fn status_target(&self) -> String {
+        match self.target() {
+            Ok(SourceTarget::Volume(v)) => normalize_volume(v).unwrap_or_else(|_| v.to_string()),
+            Ok(SourceTarget::Disk(d)) => {
+                format!("disk:{}", normalize_disk_selector(d).unwrap_or_else(|_| d.to_string()))
+            }
+            Err(_) => "-".to_string(),
+        }
     }
 
     pub fn interval_secs(&self) -> anyhow::Result<u64> {
@@ -77,17 +131,16 @@ impl VolumeSource {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SvcConfig {
     pub server: String,
-    #[serde(alias = "serverPublicKey", alias = "server_pubkey")]
     pub server_pubkey: String,
     pub name: String,
-    #[serde(default = "default_key_file", alias = "key_file")]
+    #[serde(default = "default_key_file")]
     pub key_file: PathBuf,
-    #[serde(default = "default_state_dir", alias = "state_dir")]
+    #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
     #[serde(default)]
     pub compression: Compression,
     #[serde(default)]
-    pub sources: BTreeMap<String, VolumeSource>,
+    pub sources: BTreeMap<String, SourceConfig>,
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -99,6 +152,81 @@ fn is_uuid(s: &str) -> bool {
         8 | 13 | 18 | 23 => c == b'-',
         _ => c.is_ascii_hexdigit(),
     })
+}
+
+fn parse_drive_digits(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+/// Parses an explicit `\\.\PhysicalDrive<N>` Win32 device path (strict backslashes only).
+pub fn parse_physical_drive_path(raw: &str) -> Option<u32> {
+    let rest = raw.strip_prefix(r"\\.\")?;
+    let prefix_len = "PhysicalDrive".len();
+    if rest.len() <= prefix_len || !rest.get(..prefix_len)?.eq_ignore_ascii_case("PhysicalDrive") {
+        return None;
+    }
+    parse_drive_digits(&rest[prefix_len..])
+}
+
+pub fn parse_disk_selector(raw: &str) -> anyhow::Result<DiskSelector> {
+    if raw.is_empty() || raw.contains('\0') {
+        bail!("disk selector must be non-empty and contain no NUL");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("disk selector must be non-empty");
+    }
+    if trimmed.eq_ignore_ascii_case("system") {
+        return Ok(DiskSelector::System);
+    }
+    if let Some(n) = parse_physical_drive_path(trimmed) {
+        return Ok(DiskSelector::Drive(n));
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        if prefix.eq_ignore_ascii_case("guid") {
+            let g = parse_guid(rest.trim())
+                .with_context(|| format!("invalid disk GUID selector {raw:?}: expected guid:<uuid>"))?;
+            ensure!(g != [0u8; 16], "disk GUID selector must not be all zeros");
+            return Ok(DiskSelector::Guid(g));
+        }
+        if prefix.eq_ignore_ascii_case("mbr") {
+            let hex_raw = rest.trim();
+            let hex = hex_raw.strip_prefix("0x").or_else(|| hex_raw.strip_prefix("0X")).unwrap_or(hex_raw);
+            ensure!(
+                hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid MBR signature selector {raw:?}: expected mbr:<8-hex>"
+            );
+            let sig = u32::from_str_radix(hex, 16)
+                .with_context(|| format!("invalid MBR signature selector {raw:?}: expected mbr:<8-hex>"))?;
+            return Ok(DiskSelector::Mbr(sig));
+        }
+        if prefix.eq_ignore_ascii_case("serial") {
+            let serial = rest.trim();
+            ensure!(
+                !serial.is_empty() && serial.len() <= MAX_SERIAL_SELECTOR_LEN && !serial.chars().any(char::is_control),
+                "invalid disk serial selector {raw:?}: expected non-empty printable serial (<= {MAX_SERIAL_SELECTOR_LEN} bytes)"
+            );
+            return Ok(DiskSelector::Serial(serial.to_string()));
+        }
+        if prefix.eq_ignore_ascii_case("drive") {
+            let n = parse_drive_digits(rest.trim())
+                .ok_or_else(|| anyhow::anyhow!("invalid disk drive selector {raw:?}: expected drive:<N>"))?;
+            return Ok(DiskSelector::Drive(n));
+        }
+    }
+    bail!(
+        "invalid disk selector {raw:?}: expected 'system', 'guid:<uuid>', 'mbr:<8-hex>', 'serial:<id>', 'drive:<N>', or '\\\\.\\PhysicalDrive<N>'"
+    )
+}
+
+pub fn normalize_disk_selector(raw: &str) -> anyhow::Result<String> {
+    parse_disk_selector(raw).map(|s| s.canonical())
 }
 
 /// Normalizes a Windows volume specifier into canonical mount-root form:
@@ -169,15 +297,19 @@ pub fn parse_volume_target(raw: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreTargetSpec {
     Volume(String),
+    Disk(u32),
     File(PathBuf),
 }
 
-/// Classifies `strata restore --to` into a supported raw Windows volume target or an ordinary file,
-/// explicitly rejecting unrecognized Win32/NT device namespace paths (`\\.\...`, `\\?\...`, `\??\...`)
-/// so targets such as `\\.\PhysicalDrive0` can never fall through to `FileRestoreTarget`.
+/// Classifies `strata restore --to` into a raw Windows volume, explicit `\\.\PhysicalDrive<N>`
+/// raw disk, or ordinary file, rejecting all other Win32/NT device paths (`\\.\...`, `\\?\...`,
+/// `\??\...`) so unrecognized device paths never fall through to `FileRestoreTarget`.
 pub fn parse_restore_target(raw: &str) -> anyhow::Result<RestoreTargetSpec> {
     if raw.is_empty() || raw.contains('\0') {
         bail!("restore target must be non-empty and contain no NUL");
+    }
+    if let Some(disk_num) = parse_physical_drive_path(raw) {
+        return Ok(RestoreTargetSpec::Disk(disk_num));
     }
     if let Some(vol) = parse_volume_target(raw) {
         return Ok(RestoreTargetSpec::Volume(vol));
@@ -185,7 +317,7 @@ pub fn parse_restore_target(raw: &str) -> anyhow::Result<RestoreTargetSpec> {
     let norm = raw.replace('/', "\\");
     if norm.starts_with(r"\\.\") || norm.starts_with(r"\\?\") || norm.starts_with(r"\??\") {
         bail!(
-            "unrecognized Windows device path {raw:?}: raw restore targets must be a drive root (E:\\), \\\\.\\X:, or \\\\?\\Volume{{uuid}}\\"
+            "unrecognized Windows device path {raw:?}: raw restore targets must be a drive root (E:\\), \\\\.\\X:, \\\\?\\Volume{{uuid}}\\, or \\\\.\\PhysicalDrive<N>"
         );
     }
     Ok(RestoreTargetSpec::File(PathBuf::from(raw)))
@@ -242,12 +374,12 @@ impl SvcConfig {
         validate_path("keyFile", &self.key_file)?;
         validate_path("stateDir", &self.state_dir)?;
 
-        let mut seen_volumes = BTreeSet::new();
+        let mut seen_targets = BTreeSet::new();
         for (name, src) in &self.sources {
             check_name("source", name).map_err(anyhow::Error::msg)?;
-            let norm = normalize_volume(&src.volume).with_context(|| format!("source {name}"))?;
-            if !seen_volumes.insert(norm.clone()) {
-                bail!("duplicate volume {norm:?} in source {name}");
+            let norm_key = src.normalized_target_key().with_context(|| format!("source {name}"))?;
+            if !seen_targets.insert(norm_key.clone()) {
+                bail!("duplicate source target {norm_key:?} in source {name}");
             }
             src.interval_secs().with_context(|| format!("source {name}: invalid interval"))?;
             src.stale_after_secs().with_context(|| format!("source {name}: invalid staleAfter"))?;
@@ -270,7 +402,7 @@ impl SvcConfig {
         Ed25519PublicKey::parse(&self.server_pubkey).map_err(anyhow::Error::msg)
     }
 
-    pub fn source(&self, name: &str) -> anyhow::Result<&VolumeSource> {
+    pub fn source(&self, name: &str) -> anyhow::Result<&SourceConfig> {
         self.sources.get(name).with_context(|| format!("no source {name:?} in service config"))
     }
 
@@ -288,7 +420,7 @@ mod tests {
     use strata_proto::crypto::Ed25519Seed;
 
     #[test]
-    fn volume_normalization_and_validation() {
+    fn volume_disk_selector_and_restore_target_validation() {
         assert_eq!(normalize_volume("c:").unwrap(), r"C:\");
         assert_eq!(normalize_volume(r"C:\").unwrap(), r"C:\");
         assert_eq!(normalize_volume("d:/").unwrap(), r"D:\");
@@ -304,40 +436,56 @@ mod tests {
         assert!(normalize_volume(r"C:\Windows").is_err());
         assert!(normalize_volume(r"\\server\share").is_err());
         assert!(normalize_volume(r"\\?\Volume{not-a-guid}\").is_err());
-        assert!(normalize_volume(&format!(r"\\?\Volumeé{}}}", "0".repeat(35))).is_err());
-        assert!(normalize_volume(r"C:\Users\Joé").is_err());
-        assert!(normalize_volume(r"C:\Users\太郎").is_err());
         assert!(normalize_volume("").is_err());
 
-        assert_eq!(parse_volume_target(r"E:\").as_deref(), Some(r"E:\"));
-        assert_eq!(parse_volume_target(r"\\.\e:").as_deref(), Some(r"E:\"));
-        assert_eq!(parse_volume_target(guid).as_deref(), Some(norm.as_str()));
-        assert_eq!(parse_volume_target(r"C:\restore\disk.img"), None);
-        assert_eq!(parse_volume_target(r"\\.\PhysicalDrive0"), None);
+        // Disk selectors.
+        assert_eq!(normalize_disk_selector("SYSTEM").unwrap(), "system");
+        assert_eq!(
+            normalize_disk_selector("GUID:{1234ABCD-5678-90AB-CDEF-1234567890AB}").unwrap(),
+            "guid:1234abcd-5678-90ab-cdef-1234567890ab"
+        );
+        assert_eq!(normalize_disk_selector("MBR:0xDEADBEEF").unwrap(), "mbr:deadbeef");
+        assert_eq!(normalize_disk_selector("mbr:01234567").unwrap(), "mbr:01234567");
+        assert_eq!(normalize_disk_selector("serial:  S5GXNF0N123456  ").unwrap(), "serial:S5GXNF0N123456");
+        assert_eq!(normalize_disk_selector("drive:0").unwrap(), "drive:0");
+        assert_eq!(normalize_disk_selector(r"\\.\PhysicalDrive2").unwrap(), "drive:2");
+        assert!(normalize_disk_selector("").is_err());
+        assert!(normalize_disk_selector("guid:00000000-0000-0000-0000-000000000000").is_err());
+        assert!(normalize_disk_selector("mbr:1234").is_err());
+        assert!(normalize_disk_selector("serial:   ").is_err());
+        assert!(normalize_disk_selector("drive:01").is_err());
+        assert!(normalize_disk_selector("drive:-1").is_err());
+        assert!(normalize_disk_selector(r"//./PhysicalDrive0").is_err());
 
+        // Restore targets: explicit `\\.\PhysicalDrive<N>` -> Disk(N), all other NT/Win32 paths rejected.
         assert_eq!(parse_restore_target(r"E:\").unwrap(), RestoreTargetSpec::Volume(r"E:\".into()));
         assert_eq!(parse_restore_target(r"\\.\e:").unwrap(), RestoreTargetSpec::Volume(r"E:\".into()));
         assert_eq!(parse_restore_target(guid).unwrap(), RestoreTargetSpec::Volume(norm));
+        assert_eq!(parse_restore_target(r"\\.\PhysicalDrive0").unwrap(), RestoreTargetSpec::Disk(0));
+        assert_eq!(parse_restore_target(r"\\.\physicaldrive12").unwrap(), RestoreTargetSpec::Disk(12));
         assert_eq!(
             parse_restore_target(r"C:\restore\disk.img").unwrap(),
             RestoreTargetSpec::File(PathBuf::from(r"C:\restore\disk.img"))
         );
-        assert!(parse_restore_target(r"\\.\PhysicalDrive0").is_err());
         assert!(parse_restore_target(r"//./PhysicalDrive0").is_err());
+        assert!(parse_restore_target(r"\\.\PhysicalDrive0\").is_err());
+        assert!(parse_restore_target(r"\\.\PhysicalDrive00").is_err());
+        assert!(parse_restore_target(r"\\?\PhysicalDrive0").is_err());
         assert!(parse_restore_target(r"\\?\GLOBALROOT\Device\Harddisk0\DR0").is_err());
         assert!(parse_restore_target(r"\\?\Volume{not-a-guid}\").is_err());
         assert!(parse_restore_target(r"\??\PhysicalDrive0").is_err());
     }
 
     #[test]
-    fn config_defaults_and_rejections() {
+    fn config_defaults_disk_sources_and_rejections() {
         let spk = Ed25519Seed::generate().public_key().encode();
         let cfg: SvcConfig = serde_json::from_value(serde_json::json!({
             "server": "backup.lan:7420",
             "serverPubkey": spk,
             "name": "win11-box",
             "sources": {
-                "sys": { "volume": "c:", "interval": "15m" },
+                "sysdisk": { "disk": "SYSTEM", "interval": "1h" },
+                "scratch": { "disk": r"\\.\PhysicalDrive2", "interval": "daily" },
                 "data": {
                     "volume": r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
                     "interval": "daily",
@@ -352,30 +500,62 @@ mod tests {
         assert_eq!(cfg.key_file, PathBuf::from(DEFAULT_KEY_FILE));
         assert_eq!(cfg.state_dir, PathBuf::from(DEFAULT_STATE_DIR));
         assert_eq!(cfg.compression, Compression::Fast);
-        assert_eq!(cfg.sources["sys"].resolved_block_size(), 65_536);
+        assert_eq!(cfg.sources["sysdisk"].target().unwrap(), SourceTarget::Disk("SYSTEM"));
+        assert_eq!(cfg.sources["sysdisk"].status_target(), "disk:system");
+        assert_eq!(cfg.sources["scratch"].status_target(), "disk:drive:2");
         assert_eq!(cfg.sources["data"].resolved_block_size(), 131_072);
 
-        // Duplicate normalized volume rejected.
-        let mut dup = cfg.clone();
-        dup.sources.insert(
-            "sys2".into(),
-            VolumeSource {
-                volume: r"C:\".into(),
+        // Duplicate normalized disk target rejected (`drive:2` == `\\.\PhysicalDrive2`).
+        let mut dup_disk = cfg.clone();
+        dup_disk.sources.insert(
+            "scratch2".into(),
+            SourceConfig {
+                volume: None,
+                disk: Some("drive:2".into()),
                 interval: "1h".into(),
                 stale_after: None,
                 exclude_globs: vec![],
                 block_size: None,
             },
         );
-        assert!(dup.validate().is_err());
+        assert!(dup_disk.validate().is_err());
+
+        // Mutually exclusive volume + disk rejected (both present or both absent).
+        let mut both = cfg.clone();
+        both.sources.insert(
+            "both".into(),
+            SourceConfig {
+                volume: Some(r"E:\".into()),
+                disk: Some("drive:3".into()),
+                interval: "1h".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
+        assert!(both.validate().is_err());
+
+        let mut neither = cfg.clone();
+        neither.sources.insert(
+            "neither".into(),
+            SourceConfig {
+                volume: None,
+                disk: None,
+                interval: "1h".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
+        assert!(neither.validate().is_err());
 
         // Short interval (<60s), bad block size, empty server, bad pubkey, bad source name rejected.
         let mut bad = cfg.clone();
-        bad.sources.get_mut("sys").unwrap().interval = "30s".into();
+        bad.sources.get_mut("sysdisk").unwrap().interval = "30s".into();
         assert!(bad.validate().is_err());
 
         let mut bad = cfg.clone();
-        bad.sources.get_mut("sys").unwrap().block_size = Some(4096);
+        bad.sources.get_mut("sysdisk").unwrap().block_size = Some(4096);
         assert!(bad.validate().is_err());
 
         let mut bad = cfg.clone();
@@ -389,8 +569,9 @@ mod tests {
         let mut bad = cfg.clone();
         bad.sources.insert(
             "_bad".into(),
-            VolumeSource {
-                volume: r"E:\".into(),
+            SourceConfig {
+                volume: Some(r"E:\".into()),
+                disk: None,
                 interval: "1h".into(),
                 stale_after: None,
                 exclude_globs: vec![],

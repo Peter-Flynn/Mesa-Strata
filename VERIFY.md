@@ -450,3 +450,13 @@ Verifies real hardware/VHDX behavior in `crates/strata-disk` that the dev sandbo
 
 Latest result: not run yet.
 
+## Milestone 5 — Windows Service Disk Sources, Multi-Volume VSS+CBT & Offline Restore (`strata-svc`)
+
+Verifies Windows-specific disk-source admission, multi-volume VSS + kernel CBT coordination, and offline physical-disk restore behavior on a Windows 11 Enterprise Hyper-V Gen 2 VM (which the Linux dev sandbox cannot execute):
+
+1. **Disk source setup & whole-disk refusals (`strata add --disk` / `refusals::check_disk`):** `strata add sysdisk --disk system --interval 15m` resolves the live Windows system disk, runs bus-type (`USB`/`SD`/`MMC`/`1394`/`ATAPI`), TCG Opal, non-system Dynamic Disk, per-volume BitLocker WMI, and per-partition raw `-FVE-FS-` boot-sector refusals, deduplicates by resolved physical disk number across selector styles (`system`, `guid:...`, `drive:0`), and displays `disk:system` in `strata status` plus per-partition CBT rows in `strata driver status`.
+2. **Atomic multi-volume VSS + multi-volume CBT (`VssSnapshot::create_set` + `KernelCbtTracker`):** First backup of a multi-partition Windows 11 system disk (ESP + MSR + NTFS `C:` + hidden WinRE + optional secondary NTFS partition) arms all NTFS/ReFS volumes on one `KernelCbtClient`, runs one `StartSnapshotSet`/`PrepareForBackup`/`DoSnapshotSet` (tolerating optional WinRE `AddToSnapshotSet` fallback to `FSCTL_LOCK_VOLUME` + `resync()`), freezes all snapshotted epochs atomically, reads ESP/MSR/WinRE via locked-volume or aligned raw-disk fallback, commits atomically, and persists per-partition cursors + `lastBootId` in `schedule.json`; the second backup uploads NTFS/ReFS partitions via `mode=cbt` with exclusions/TRIM and survives a mid-transfer abort via `ABORT_MERGE` epoch continuity.
+3. **Offline disk restore, single-partition extraction & `--verify` (`strata restore`):** Restoring a `Disk` source to a blank secondary VHDX (`--to \\.\PhysicalDrive1 --yes --verify`) enforces strict `SourceKind` matching (refusing `Block` -> `PhysicalDriveN` and `Disk` -> file without `--partition`), writes fresh GUIDs + GPT/MBR + offline `MountedDevices` clear + `bcdboot.exe`, boots cleanly as a standalone Gen 2 Hyper-V VM, supports `--delta --verify`, and extracts a single partition via `--partition p3_os --to E:\ --verify` (or `--to part.img`).
+
+Latest result: not run yet.
+

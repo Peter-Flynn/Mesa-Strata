@@ -2,6 +2,7 @@
 //! `IVssAsync` COM vtables with `VSS_BT_COPY` (`bBackupBootableSystemState = true`,
 //! auto-recovery enabled) and RAII `AbortBackup` + `DeleteSnapshots` cleanup.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr::{null, null_mut};
@@ -310,7 +311,7 @@ fn run_vss_async(
 pub struct VssSnapshot {
     bc: ComPtr<IVssBackupComponents>,
     snapshot_set_id: Option<GUID>,
-    device_object: String,
+    device_objects: BTreeMap<String, String>,
     completed: bool,
     _com: ComGuard,
     _lib: VssApiLib,
@@ -318,12 +319,34 @@ pub struct VssSnapshot {
 
 impl VssSnapshot {
     pub fn create(vol_guid_trailing_slash: &str, cancel: &AtomicBool) -> anyhow::Result<Self> {
+        Self::create_set(&[vol_guid_trailing_slash], &BTreeSet::new(), cancel)
+    }
+
+    pub fn create_set(
+        vol_guids: &[&str],
+        optional_guids: &BTreeSet<String>,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<Self> {
         if cancel.load(Ordering::Acquire) {
             bail!("VSS snapshot creation cancelled");
         }
-        if !vol_guid_trailing_slash.ends_with('\\') {
-            bail!("VSS volume path must include trailing backslash, got {vol_guid_trailing_slash:?}");
+        if vol_guids.is_empty() {
+            bail!("VSS snapshot set requires at least one volume");
         }
+
+        let mut deduped: Vec<(&str, String)> = Vec::with_capacity(vol_guids.len());
+        let mut seen = BTreeSet::new();
+        for &vol in vol_guids {
+            if !vol.ends_with('\\') {
+                bail!("VSS volume path must include trailing backslash, got {vol:?}");
+            }
+            let key = vol.to_ascii_lowercase();
+            if seen.insert(key.clone()) {
+                deduped.push((vol, key));
+            }
+        }
+        let opt_lower: BTreeSet<String> = optional_guids.iter().map(|s| s.to_ascii_lowercase()).collect();
+
         let com = ComGuard::init()?;
         let lib = VssApiLib::load()?;
 
@@ -377,49 +400,93 @@ impl VssSnapshot {
         let mut snap = Self {
             bc,
             snapshot_set_id: Some(snap_set_id),
-            device_object: String::new(),
+            device_objects: BTreeMap::new(),
             completed: false,
             _com: com,
             _lib: lib,
         };
 
-        let mut vol_wide = to_wide(vol_guid_trailing_slash);
-        let mut snap_id = GUID_NULL;
-        // SAFETY: `snap.bc` is live, `vol_wide` is NUL-terminated UTF-16 (`VSS_PWSZ`), `VssId(GUID_NULL)`
-        // enforces Win64 16-byte stack alignment, and `snap_id` is a writable stack local.
-        let hr = unsafe {
-            let vtbl = (*snap.bc.as_raw()).vtbl;
-            ((*vtbl).add_to_snapshot_set)(snap.bc.as_raw(), vol_wide.as_mut_ptr(), VssId(GUID_NULL), &mut snap_id)
-        };
-        check_hr(hr, "AddToSnapshotSet")?;
+        let mut added: Vec<(String, GUID)> = Vec::with_capacity(deduped.len());
+        for (vol, canon_key) in &deduped {
+            if cancel.load(Ordering::Acquire) {
+                bail!("VSS snapshot creation cancelled");
+            }
+            let mut vol_wide = to_wide(vol);
+            let mut snap_id = GUID_NULL;
+            // SAFETY: `snap.bc` is live, `vol_wide` is NUL-terminated UTF-16 (`VSS_PWSZ`), `VssId(GUID_NULL)`
+            // enforces Win64 16-byte stack alignment, and `snap_id` is a writable stack local.
+            let hr = unsafe {
+                let vtbl = (*snap.bc.as_raw()).vtbl;
+                ((*vtbl).add_to_snapshot_set)(snap.bc.as_raw(), vol_wide.as_mut_ptr(), VssId(GUID_NULL), &mut snap_id)
+            };
+            if hr < 0 {
+                if opt_lower.contains(canon_key) {
+                    log::warn!(
+                        "VSS AddToSnapshotSet skipped optional volume {vol} ({}); falling back to volume lock + resync",
+                        format_hresult(hr)
+                    );
+                    continue;
+                }
+                check_hr(hr, &format!("AddToSnapshotSet({vol})"))?;
+            }
+            added.push((canon_key.clone(), snap_id));
+        }
+
+        if added.is_empty() {
+            // Every requested volume was optional and failed `AddToSnapshotSet`; abort the empty
+            // set cleanly so callers fall back to `FSCTL_LOCK_VOLUME` + `resync()`.
+            // SAFETY: `snap.bc` is a live `IVssBackupComponents` COM pointer.
+            let _ = unsafe {
+                let vtbl = (*snap.bc.as_raw()).vtbl;
+                ((*vtbl).abort_backup)(snap.bc.as_raw())
+            };
+            snap.completed = true;
+            snap.snapshot_set_id = None;
+            return Ok(snap);
+        }
 
         run_vss_async(&snap.bc, |v| v.prepare_for_backup, cancel, "PrepareForBackup")?;
         run_vss_async(&snap.bc, |v| v.do_snapshot_set, cancel, "DoSnapshotSet")?;
 
-        let mut prop_guard = SnapshotPropGuard { prop: VSS_SNAPSHOT_PROP::default(), free_fn: snap._lib.free_props };
-        // SAFETY: `snap.bc` is live, `VssId(snap_id)` enforces Win64 16-byte stack alignment, and
-        // `prop_guard.prop` is a writable `VSS_SNAPSHOT_PROP` freed on drop.
-        let hr = unsafe {
-            let vtbl = (*snap.bc.as_raw()).vtbl;
-            ((*vtbl).get_snapshot_properties)(snap.bc.as_raw(), VssId(snap_id), &mut prop_guard.prop)
-        };
-        check_hr(hr, "GetSnapshotProperties")?;
-        if prop_guard.prop.m_pwszSnapshotDeviceObject.is_null() {
-            bail!("VSS GetSnapshotProperties returned null m_pwszSnapshotDeviceObject");
+        for (canon_key, snap_id) in added {
+            let mut prop_guard =
+                SnapshotPropGuard { prop: VSS_SNAPSHOT_PROP::default(), free_fn: snap._lib.free_props };
+            // SAFETY: `snap.bc` is live, `VssId(snap_id)` enforces Win64 16-byte stack alignment, and
+            // `prop_guard.prop` is a writable `VSS_SNAPSHOT_PROP` freed on drop.
+            let hr = unsafe {
+                let vtbl = (*snap.bc.as_raw()).vtbl;
+                ((*vtbl).get_snapshot_properties)(snap.bc.as_raw(), VssId(snap_id), &mut prop_guard.prop)
+            };
+            check_hr(hr, &format!("GetSnapshotProperties({canon_key})"))?;
+            if prop_guard.prop.m_pwszSnapshotDeviceObject.is_null() {
+                bail!("VSS GetSnapshotProperties({canon_key}) returned null m_pwszSnapshotDeviceObject");
+            }
+            // SAFETY: `GetSnapshotProperties` succeeded and populated non-null NUL-terminated UTF-16
+            // `m_pwszSnapshotDeviceObject`, which remains valid until `prop_guard` drops.
+            let dev = unsafe { from_wide_ptr(prop_guard.prop.m_pwszSnapshotDeviceObject) };
+            drop(prop_guard);
+            snap.device_objects.insert(canon_key, dev);
         }
-        // SAFETY: `GetSnapshotProperties` succeeded and populated non-null NUL-terminated UTF-16
-        // `m_pwszSnapshotDeviceObject`, which remains valid until `prop_guard` drops.
-        snap.device_object = unsafe { from_wide_ptr(prop_guard.prop.m_pwszSnapshotDeviceObject) };
-        drop(prop_guard);
 
         Ok(snap)
     }
 
     pub fn device_object(&self) -> &str {
-        &self.device_object
+        self.device_objects.values().next().map(String::as_str).unwrap_or("")
+    }
+
+    pub fn device_object_for(&self, vol_guid_trailing_slash: &str) -> Option<&str> {
+        self.device_objects.get(&vol_guid_trailing_slash.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    pub fn device_objects(&self) -> &BTreeMap<String, String> {
+        &self.device_objects
     }
 
     pub fn complete(mut self) -> anyhow::Result<()> {
+        if self.completed {
+            return Ok(());
+        }
         let never_cancel = AtomicBool::new(false);
         let res = run_vss_async(&self.bc, |v| v.backup_complete, &never_cancel, "BackupComplete");
         self.completed = true;

@@ -28,6 +28,7 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strata-blockio.workspace = true
+strata-disk.workspace = true
 strata-proto.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

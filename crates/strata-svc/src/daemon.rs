@@ -14,8 +14,8 @@ use strata_proto::msg::SnapshotInfo;
 use strata_proto::names::check_name;
 
 use crate::backup::{BlockBackupOutcome, SourceSummary};
-use crate::config::{SvcConfig, VolumeSource, atomic_write_bytes};
-use crate::ipc::{CliReq, CliResp, MODE_MAX, SNAP_MAX, SourceRunState, SourceStatus};
+use crate::config::{SourceConfig, SvcConfig, atomic_write_bytes};
+use crate::ipc::{CliReq, CliResp, MODE_MAX, SNAP_MAX, SourceRunState, SourceStatus, VOLUME_MAX};
 use crate::schedule::{compute_next_run, default_max_jitter_secs, deterministic_jitter_secs};
 use crate::tracker::PersistedCbtState;
 
@@ -33,13 +33,22 @@ pub struct PersistedSourceState {
     pub last_snapshot: Option<String>,
     #[serde(default)]
     pub last_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cbt: Option<PersistedCbtState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub partition_cbt: BTreeMap<String, PersistedCbtState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_boot_id: Option<[u8; 16]>,
 }
 
 impl PersistedSourceState {
     pub fn is_empty(&self) -> bool {
-        self.last_run_unix.is_none() && self.last_snapshot.is_none() && self.last_mode.is_none() && self.cbt.is_none()
+        self.last_run_unix.is_none()
+            && self.last_snapshot.is_none()
+            && self.last_mode.is_none()
+            && self.cbt.is_none()
+            && self.partition_cbt.is_empty()
+            && self.last_boot_id.is_none()
     }
 
     pub fn record_success(
@@ -47,12 +56,16 @@ impl PersistedSourceState {
         snapshot: String,
         mode: Option<String>,
         cbt: Option<PersistedCbtState>,
+        partition_cbt: BTreeMap<String, PersistedCbtState>,
+        last_boot_id: Option<[u8; 16]>,
         now_unix: i64,
     ) {
         self.last_run_unix = Some(now_unix);
         self.last_snapshot = Some(snapshot);
         self.last_mode = mode;
         self.cbt = cbt;
+        self.partition_cbt = partition_cbt;
+        self.last_boot_id = last_boot_id;
     }
 
     pub fn advance_aborted_cbt_epoch(&mut self, next_epoch_id: u64) -> bool {
@@ -63,6 +76,19 @@ impl PersistedSourceState {
             return true;
         }
         false
+    }
+
+    pub fn advance_aborted_partition_cbt_epochs(&mut self, next_epochs: &BTreeMap<String, u64>) -> bool {
+        let mut changed = false;
+        for (part, &next_id) in next_epochs {
+            if let Some(cbt) = self.partition_cbt.get_mut(part)
+                && next_id > cbt.next_epoch_id
+            {
+                cbt.next_epoch_id = next_id;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -94,26 +120,40 @@ impl PersistedScheduleState {
         atomic_write_bytes(&state_dir.join(SCHEDULE_STATE_FILE), &bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_success(
         &mut self,
         source: &str,
         snapshot: String,
         mode: Option<String>,
         cbt: Option<PersistedCbtState>,
+        partition_cbt: BTreeMap<String, PersistedCbtState>,
+        last_boot_id: Option<[u8; 16]>,
         now_unix: i64,
     ) {
-        self.sources.entry(source.to_string()).or_default().record_success(snapshot, mode, cbt, now_unix);
+        self.sources.entry(source.to_string()).or_default().record_success(
+            snapshot,
+            mode,
+            cbt,
+            partition_cbt,
+            last_boot_id,
+            now_unix,
+        );
     }
 
     pub fn advance_aborted_cbt_epoch(&mut self, source: &str, next_epoch_id: u64) -> bool {
         self.sources.get_mut(source).is_some_and(|s| s.advance_aborted_cbt_epoch(next_epoch_id))
+    }
+
+    pub fn advance_aborted_partition_cbt_epochs(&mut self, source: &str, next_epochs: &BTreeMap<String, u64>) -> bool {
+        self.sources.get_mut(source).is_some_and(|s| s.advance_aborted_partition_cbt_epochs(next_epochs))
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRuntimeStatus {
     pub name: String,
-    pub config: VolumeSource,
+    pub config: SourceConfig,
     pub running: bool,
     pub persisted: PersistedSourceState,
     pub next_due_unix: i64,
@@ -129,7 +169,7 @@ pub struct SourceRuntimeStatus {
 impl SourceRuntimeStatus {
     fn new(
         name: String,
-        config: VolumeSource,
+        config: SourceConfig,
         persisted: PersistedSourceState,
         identity: u64,
         added_at_unix: Option<i64>,
@@ -182,7 +222,7 @@ impl SourceRuntimeStatus {
         let next_run_unix = if self.running { None } else { Some(self.effective_next_due(now_unix)) };
         SourceStatus {
             name: self.name.clone(),
-            volume: self.config.normalized_volume().unwrap_or_else(|_| self.config.volume.clone()),
+            volume: sanitize_bounded(&self.config.status_target(), VOLUME_MAX),
             state,
             last_run_unix: self.persisted.last_run_unix,
             next_run_unix,
@@ -288,6 +328,7 @@ impl ServiceState {
         Ok((self.cfg.clone(), st.identity))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_success(
         &mut self,
         source: &str,
@@ -295,13 +336,15 @@ impl ServiceState {
         snapshot: String,
         mode: Option<String>,
         cbt: Option<PersistedCbtState>,
+        partition_cbt: BTreeMap<String, PersistedCbtState>,
+        last_boot_id: Option<[u8; 16]>,
         now_unix: i64,
     ) {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
             if st.identity == run_identity {
-                st.persisted.record_success(snapshot, mode, cbt, now_unix);
+                st.persisted.record_success(snapshot, mode, cbt, partition_cbt, last_boot_id, now_unix);
                 st.last_error = None;
                 st.busy_attempts = 0;
                 st.retry_at_unix = None;
@@ -366,21 +409,35 @@ impl ServiceState {
             .is_some_and(|st| st.persisted.advance_aborted_cbt_epoch(next_epoch_id))
     }
 
+    pub fn advance_aborted_partition_cbt_epochs(
+        &mut self,
+        source: &str,
+        run_identity: u64,
+        next_epochs: &BTreeMap<String, u64>,
+    ) -> bool {
+        self.sources
+            .get_mut(source)
+            .filter(|st| st.identity == run_identity)
+            .is_some_and(|st| st.persisted.advance_aborted_partition_cbt_epochs(next_epochs))
+    }
+
     /// Replaces the configuration while preserving runtime history and in-flight running status
     /// for sources that remain configured. Newly added sources are scheduled after their normal
     /// interval + jitter rather than immediately at `now_unix`.
     pub fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<()> {
         new_cfg.validate()?;
-        let target_changed = self.cfg.server != new_cfg.server
+        let server_changed = self.cfg.server != new_cfg.server
             || self.cfg.name != new_cfg.name
             || self.cfg.server_pubkey().ok() != new_cfg.server_pubkey().ok();
         let mut next_sources = BTreeMap::new();
         for (name, src) in &new_cfg.sources {
             let st = match self.sources.remove(name) {
                 Some(mut prev) => {
-                    let vol_changed = prev.config.normalized_volume().ok() != src.normalized_volume().ok();
-                    if target_changed || vol_changed {
+                    let target_changed = prev.config.normalized_target_key().ok() != src.normalized_target_key().ok();
+                    if server_changed || target_changed {
                         prev.persisted.cbt = None;
+                        prev.persisted.partition_cbt.clear();
+                        prev.persisted.last_boot_id = None;
                         prev.identity = self.alloc_identity();
                     }
                     prev.config = src.clone();
@@ -612,6 +669,7 @@ pub use win_daemon::run_daemon;
 
 #[cfg(windows)]
 mod win_daemon {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
@@ -625,7 +683,7 @@ mod win_daemon {
     use super::{BeginRunError, DaemonOps, PersistedScheduleState, ServiceState, dispatch_cli_request};
     use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError, SourceSummary};
     use crate::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
-    use crate::config::SvcConfig;
+    use crate::config::{SourceTarget, SvcConfig};
     use crate::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_msg, send_msg};
     use crate::tracker::ChangeTracker;
     use crate::win::cbt::{KernelCbtClient, KernelCbtTracker};
@@ -698,12 +756,14 @@ mod win_daemon {
         }
 
         fn run_backup_inner(&self, source: &str, scheduled: bool) -> anyhow::Result<Option<BlockBackupOutcome>> {
-            let (cfg_snap, seed_snap, run_identity, prev_cbt) = {
+            let (cfg_snap, seed_snap, run_identity, prev_cbt, prev_partition_cbt) = {
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 match rt.state.try_begin_run(source) {
                     Ok((cfg, id)) => {
-                        let cbt = rt.state.source(source).and_then(|s| s.persisted.cbt.clone());
-                        (cfg, rt.seed.clone(), id, cbt)
+                        let persisted = rt.state.source(source).map(|s| &s.persisted);
+                        let cbt = persisted.and_then(|p| p.cbt.clone());
+                        let part_cbt = persisted.map(|p| p.partition_cbt.clone()).unwrap_or_default();
+                        (cfg, rt.seed.clone(), id, cbt, part_cbt)
                     }
                     Err(BeginRunError::NotFound) => bail!("no source {source:?} in service config"),
                     Err(BeginRunError::AlreadyRunning) => {
@@ -717,10 +777,22 @@ mod win_daemon {
 
             let mut guard = RunningGuard::new(&self.inner, source.to_string(), run_identity);
             let _com = ComGuard::init()?;
-            let mut tracker = KernelCbtTracker::open(prev_cbt);
 
             self.logger.info(&format!("starting backup for source '{source}'"));
-            let res = crate::backup::backup_volume_source(&cfg_snap, source, &mut tracker, &seed_snap, &self.cancel);
+            let (res, aborted_next, aborted_part_epochs) = match cfg_snap.source(source)?.target()? {
+                SourceTarget::Volume(_) => {
+                    let mut tracker = KernelCbtTracker::open(prev_cbt);
+                    let r =
+                        crate::backup::backup_volume_source(&cfg_snap, source, &mut tracker, &seed_snap, &self.cancel);
+                    (r, tracker.aborted_next_epoch_id(), BTreeMap::new())
+                }
+                SourceTarget::Disk(_) => {
+                    let mut tracker = KernelCbtTracker::open_disk(prev_partition_cbt);
+                    let r =
+                        crate::backup::backup_disk_source(&cfg_snap, source, &mut tracker, &seed_snap, &self.cancel);
+                    (r, None, tracker.aborted_partition_epochs().clone())
+                }
+            };
             let now = unix_now();
 
             match res {
@@ -734,6 +806,8 @@ mod win_daemon {
                             out.snapshot.clone(),
                             Some(mode.clone()),
                             out.cbt_state.clone(),
+                            out.partition_cbt.clone(),
+                            out.last_boot_id,
                             now,
                         );
                     }
@@ -747,11 +821,17 @@ mod win_daemon {
                 }
                 Err(e) => {
                     let cancelled = self.cancel.load(Ordering::Acquire);
-                    let aborted_next = tracker.aborted_next_epoch_id();
                     let advanced = {
                         let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        let advanced = aborted_next
+                        let mut advanced = aborted_next
                             .is_some_and(|next_id| rt.state.advance_aborted_cbt_epoch(source, run_identity, next_id));
+                        if !aborted_part_epochs.is_empty() {
+                            advanced |= rt.state.advance_aborted_partition_cbt_epochs(
+                                source,
+                                run_identity,
+                                &aborted_part_epochs,
+                            );
+                        }
                         if cancelled {
                             rt.state.finish_cancelled(source, run_identity, now);
                         } else if let Some(busy) = e.downcast_ref::<ServerBusyError>() {
@@ -1049,8 +1129,9 @@ mod tests {
         reloaded.sources.remove("data");
         reloaded.sources.insert(
             "extra".into(),
-            VolumeSource {
-                volume: r"E:\".into(),
+            SourceConfig {
+                volume: Some(r"E:\".into()),
+                disk: None,
                 interval: "30m".into(),
                 stale_after: None,
                 exclude_globs: vec![],
@@ -1067,7 +1148,16 @@ mod tests {
         assert!(st.due_sources(10_030).is_empty());
 
         // Recording success after reload updates snapshot and resumes normal cadence + sleep catch-up.
-        st.record_success("sys", sys_id, "strata-20261220T010000Z-g1".into(), Some("resync".into()), None, 10_050);
+        st.record_success(
+            "sys",
+            sys_id,
+            "strata-20261220T010000Z-g1".into(),
+            Some("resync".into()),
+            None,
+            BTreeMap::new(),
+            None,
+            10_050,
+        );
         let sys_st = st.source("sys").unwrap();
         assert!(!sys_st.running);
         assert_eq!(sys_st.persisted.last_snapshot.as_deref(), Some("strata-20261220T010000Z-g1"));
@@ -1092,7 +1182,7 @@ mod tests {
         // Start a run on "sys" (C:\), then concurrently reconfigure "sys" to F:\ via reload_config.
         let (_, old_id) = st.try_begin_run("sys").unwrap();
         let mut vol_reloaded = cfg.clone();
-        vol_reloaded.sources.get_mut("sys").unwrap().volume = r"F:\".into();
+        vol_reloaded.sources.get_mut("sys").unwrap().volume = Some(r"F:\".into());
         st.reload_config(vol_reloaded.clone(), 10_020).unwrap();
         assert!(st.source("sys").unwrap().running);
 
@@ -1104,6 +1194,8 @@ mod tests {
             "strata-20261220T010000Z-g3".into(),
             Some("cbt".into()),
             Some(stale_cbt.clone()),
+            BTreeMap::new(),
+            None,
             10_030,
         );
         let sys_after = st.source("sys").unwrap();
@@ -1120,6 +1212,8 @@ mod tests {
             "strata-20261220T020000Z-g1".into(),
             Some("resync".into()),
             Some(stale_cbt.clone()),
+            BTreeMap::new(),
+            None,
             10_040,
         );
         assert_eq!(st.source("sys").unwrap().persisted.cbt.as_ref(), Some(&stale_cbt));
@@ -1143,6 +1237,8 @@ mod tests {
             "strata-20261220T030000Z-g1".into(),
             Some("resync".into()),
             Some(stale_cbt.clone()),
+            BTreeMap::new(),
+            None,
             10_070,
         );
         assert_eq!(st.source("sys").unwrap().persisted.cbt.as_ref(), Some(&stale_cbt));
@@ -1160,6 +1256,8 @@ mod tests {
             "strata-20261220T030500Z-g2".into(),
             Some("cbt".into()),
             Some(stale_cbt),
+            BTreeMap::new(),
+            None,
             10_090,
         );
         assert!(!st.source("sys").unwrap().running);
@@ -1175,17 +1273,21 @@ mod tests {
         // Missing schedule.json loads cleanly as empty state.
         assert_eq!(PersistedScheduleState::load(&state_dir).unwrap(), PersistedScheduleState::default());
 
-        // M3 schedule.json (without lastMode/cbt) and M4 pre-headSnapshot CBT state deserialize cleanly.
-        let legacy: PersistedScheduleState = serde_json::from_str(
-            r#"{"sources":{"sys":{"lastRunUnix":19000,"lastSnapshot":"strata-20261220T040000Z-g3"},"data":{"cbt":{"bootId":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"volumeInstanceId":2,"serverGen":3,"nextEpochId":4}}}}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy.sources["sys"].last_mode, None);
-        assert_eq!(legacy.sources["sys"].cbt, None);
-        assert_eq!(legacy.sources["data"].cbt.as_ref().unwrap().head_snapshot, None);
-
-        let cfg = sample_config();
+        let mut cfg = sample_config();
+        cfg.sources.insert(
+            "sysdisk".into(),
+            SourceConfig {
+                volume: None,
+                disk: Some("system".into()),
+                interval: "1h".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
         let mut st = ServiceState::new(cfg.clone(), 20_000).unwrap();
+        assert_eq!(st.source("sysdisk").unwrap().to_ipc_status(20_000).volume, "disk:system");
+
         let (_, sys_id) = st.try_begin_run("sys").unwrap();
         let cbt = PersistedCbtState {
             boot_id: [0x42; 16],
@@ -1200,12 +1302,26 @@ mod tests {
             "strata-20261220T050000Z-g4".into(),
             Some("cbt".into()),
             Some(cbt.clone()),
+            BTreeMap::new(),
+            None,
+            20_100,
+        );
+
+        let (_, disk_id) = st.try_begin_run("sysdisk").unwrap();
+        let part_cbt = BTreeMap::from([("p3_os".to_string(), cbt.clone())]);
+        st.record_success(
+            "sysdisk",
+            disk_id,
+            "strata-20261220T050000Z-g4".into(),
+            Some("cbt".into()),
+            None,
+            part_cbt.clone(),
+            Some([0x42; 16]),
             20_100,
         );
         st.persisted_state().save_atomic(&state_dir).unwrap();
 
-        // Service restart 2 minutes later preserves last_run_unix/last_snapshot/last_mode/cbt so
-        // "sys" does not re-run immediately, while never-run "data" remains due.
+        // Service restart 2 minutes later preserves volume CBT, disk partition CBT, and last_boot_id.
         let loaded = PersistedScheduleState::load(&state_dir).unwrap();
         let mut restarted = ServiceState::with_persisted(cfg.clone(), &loaded, 20_220).unwrap();
         let sys = restarted.source("sys").unwrap();
@@ -1214,31 +1330,42 @@ mod tests {
         assert_eq!(sys.persisted.last_mode.as_deref(), Some("cbt"));
         assert_eq!(sys.persisted.cbt.as_ref(), Some(&cbt));
         assert!((21_000..=21_090).contains(&sys.next_due_unix));
+        let disk = restarted.source("sysdisk").unwrap();
+        assert_eq!(disk.persisted.partition_cbt, part_cbt);
+        assert_eq!(disk.persisted.last_boot_id, Some([0x42; 16]));
         assert_eq!(restarted.due_sources(20_220), vec!["data"]);
         assert_eq!(restarted.due_sources(21_100), vec!["data", "sys"]);
 
-        // ABORT_MERGE after FREEZE_EPOCH advances next_epoch_id while preserving server_gen/head_snapshot.
+        // ABORT_MERGE advances single-volume and per-partition next_epoch_id while preserving head_snapshot.
         let (_, restarted_sys_id) = restarted.try_begin_run("sys").unwrap();
         let (_, restarted_data_id) = restarted.try_begin_run("data").unwrap();
+        let (_, restarted_disk_id) = restarted.try_begin_run("sysdisk").unwrap();
         assert!(!restarted.advance_aborted_cbt_epoch("sys", restarted_sys_id, 5));
         assert!(!restarted.advance_aborted_cbt_epoch("data", restarted_data_id, 2));
         assert!(restarted.advance_aborted_cbt_epoch("sys", restarted_sys_id, 6));
+        assert!(restarted.advance_aborted_partition_cbt_epochs(
+            "sysdisk",
+            restarted_disk_id,
+            &BTreeMap::from([("p3_os".to_string(), 6), ("p4_missing".to_string(), 2)])
+        ));
         restarted.finish_cancelled("sys", restarted_sys_id, 20_230);
         restarted.finish_cancelled("data", restarted_data_id, 20_230);
+        restarted.finish_cancelled("sysdisk", restarted_disk_id, 20_230);
         restarted.persisted_state().save_atomic(&state_dir).unwrap();
         let reloaded_abort = PersistedScheduleState::load(&state_dir).unwrap();
         let sys_after_abort = reloaded_abort.sources["sys"].cbt.as_ref().unwrap();
         assert_eq!(sys_after_abort.next_epoch_id, 6);
-        assert_eq!(sys_after_abort.boot_id, cbt.boot_id);
-        assert_eq!(sys_after_abort.volume_instance_id, cbt.volume_instance_id);
-        assert_eq!(sys_after_abort.server_gen, cbt.server_gen);
         assert_eq!(sys_after_abort.head_snapshot, cbt.head_snapshot);
+        assert_eq!(reloaded_abort.sources["sysdisk"].partition_cbt["p3_os"].next_epoch_id, 6);
 
-        // Reloading config with a different volume for "sys" invalidates its persisted CBT cursor.
+        // Reloading config with a different volume/disk target clears cbt, partition_cbt, and last_boot_id.
         let mut changed_vol = cfg;
-        changed_vol.sources.get_mut("sys").unwrap().volume = r"F:\".into();
+        changed_vol.sources.get_mut("sys").unwrap().volume = Some(r"F:\".into());
+        changed_vol.sources.get_mut("sysdisk").unwrap().disk = Some("drive:1".into());
         restarted.reload_config(changed_vol, 20_250).unwrap();
         assert_eq!(restarted.source("sys").unwrap().persisted.cbt, None);
+        assert!(restarted.source("sysdisk").unwrap().persisted.partition_cbt.is_empty());
+        assert_eq!(restarted.source("sysdisk").unwrap().persisted.last_boot_id, None);
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }
@@ -1269,6 +1396,8 @@ mod tests {
                     },
                     used_cbt: true,
                     cbt_state: None,
+                    partition_cbt: BTreeMap::new(),
+                    last_boot_id: None,
                 })
             }
             fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>> {

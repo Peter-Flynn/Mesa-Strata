@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind, Read, Write};
 
 use strata_proto::crypto::{Role, TlsEkm};
 pub use strata_proto::local::{
-    ADDR_MAX, BLOCK_RANGES_MAX, BlockRestoreMode, HASH_CHUNK_MAX, NAME_MAX, SNAP_MAX, TEXT_MAX,
+    ADDR_MAX, BLOCK_RANGES_MAX, BlockRestoreMode, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, NAME_MAX, SNAP_MAX, TEXT_MAX,
 };
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, sanitize_text};
 use strata_proto::msg::{BlockGeometry, ErrorCode, SnapshotInfo, SourceInfo};
@@ -34,6 +34,12 @@ pub enum WReq {
     BeginBlockRestore { source: String, snapshot: String, mode: BlockRestoreMode },
     Rebase { source: String, snapshot: String },
     Abort,
+    BeginDiskBackup { source: String, base_gen: Option<u64> },
+    PutDiskLayoutChunk { data: Vec<u8>, final_chunk: bool },
+    SelectPartition { part: String, geometry: BlockGeometry },
+    GetDiskLayout { source: String, snapshot: String },
+    HashPartitionRange { source: String, snapshot: String, part: String, level: u8, start_index: u64, count: u32 },
+    BeginPartitionRestore { source: String, snapshot: String, part: String, mode: BlockRestoreMode },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +58,8 @@ pub enum WResp {
     BlockRestoreReady { size_bytes: u64, block_size: u32 },
     Restored,
     Error { code: ErrorCode, message: String },
+    DiskLayoutChunk { data: Vec<u8> },
+    PartitionReady { in_progress: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +168,32 @@ impl WReq {
             }
             WReq::Rebase { source, snapshot } => Enc::new(12).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
             WReq::Abort => Enc::new(13).finish(),
+            WReq::BeginDiskBackup { source, base_gen } => {
+                Enc::new(14).str(source, NAME_MAX).opt_u64(*base_gen).finish()
+            }
+            WReq::PutDiskLayoutChunk { data, final_chunk } => {
+                Enc::new(15).var_bytes(data, LAYOUT_IPC_CHUNK).bool(*final_chunk).finish()
+            }
+            WReq::SelectPartition { part, geometry } => {
+                Enc::new(16).str(part, NAME_MAX).u64(geometry.size_bytes).u32(geometry.block_size).finish()
+            }
+            WReq::GetDiskLayout { source, snapshot } => {
+                Enc::new(17).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish()
+            }
+            WReq::HashPartitionRange { source, snapshot, part, level, start_index, count } => Enc::new(18)
+                .str(source, NAME_MAX)
+                .str(snapshot, SNAP_MAX)
+                .str(part, NAME_MAX)
+                .u8(*level)
+                .u64(*start_index)
+                .u32(*count)
+                .finish(),
+            WReq::BeginPartitionRestore { source, snapshot, part, mode } => Enc::new(19)
+                .str(source, NAME_MAX)
+                .str(snapshot, SNAP_MAX)
+                .str(part, NAME_MAX)
+                .block_restore_mode(mode)
+                .finish(),
         }
     }
 
@@ -198,6 +232,27 @@ impl WReq {
             },
             12 => WReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
             13 => WReq::Abort,
+            14 => WReq::BeginDiskBackup { source: d.str(NAME_MAX)?, base_gen: d.opt_u64()? },
+            15 => WReq::PutDiskLayoutChunk { data: d.var_bytes(LAYOUT_IPC_CHUNK)?, final_chunk: d.bool()? },
+            16 => WReq::SelectPartition {
+                part: d.str(NAME_MAX)?,
+                geometry: BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? },
+            },
+            17 => WReq::GetDiskLayout { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
+            18 => WReq::HashPartitionRange {
+                source: d.str(NAME_MAX)?,
+                snapshot: d.str(SNAP_MAX)?,
+                part: d.str(NAME_MAX)?,
+                level: d.u8()?,
+                start_index: d.u64()?,
+                count: d.u32()?,
+            },
+            19 => WReq::BeginPartitionRestore {
+                source: d.str(NAME_MAX)?,
+                snapshot: d.str(SNAP_MAX)?,
+                part: d.str(NAME_MAX)?,
+                mode: d.block_restore_mode()?,
+            },
             _ => return Err(Malformed("unknown WReq tag")),
         };
         d.finish()?;
@@ -230,6 +285,8 @@ impl WResp {
             }
             WResp::Restored => Enc::new(13).finish(),
             WResp::Error { code, message } => Enc::new(14).code(*code).str(message, TEXT_MAX).finish(),
+            WResp::DiskLayoutChunk { data } => Enc::new(15).var_bytes(data, LAYOUT_IPC_CHUNK).finish(),
+            WResp::PartitionReady { in_progress } => Enc::new(16).bool(*in_progress).finish(),
         }
     }
 
@@ -252,6 +309,8 @@ impl WResp {
             12 => WResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
             13 => WResp::Restored,
             14 => WResp::Error { code: d.code()?, message: d.str(TEXT_MAX)? },
+            15 => WResp::DiskLayoutChunk { data: d.var_bytes(LAYOUT_IPC_CHUNK)? },
+            16 => WResp::PartitionReady { in_progress: d.bool()? },
             _ => return Err(Malformed("unknown WResp tag")),
         };
         d.finish()?;
@@ -477,10 +536,47 @@ mod tests {
             },
             WReq::Rebase { source: "sys".into(), snapshot: snap.name.clone() },
             WReq::Abort,
+            WReq::BeginDiskBackup { source: "sysdisk".into(), base_gen: Some(3) },
+            WReq::BeginDiskBackup { source: "sysdisk".into(), base_gen: None },
+            WReq::PutDiskLayoutChunk { data: vec![b'{'; LAYOUT_IPC_CHUNK], final_chunk: false },
+            WReq::PutDiskLayoutChunk { data: b"{}".to_vec(), final_chunk: true },
+            WReq::SelectPartition {
+                part: "p3_os".into(),
+                geometry: BlockGeometry { size_bytes: 1 << 34, block_size: 65_536 },
+            },
+            WReq::GetDiskLayout { source: "sysdisk".into(), snapshot: snap.name.clone() },
+            WReq::HashPartitionRange {
+                source: "sysdisk".into(),
+                snapshot: snap.name.clone(),
+                part: "p3_os".into(),
+                level: 1,
+                start_index: 32,
+                count: 128,
+            },
+            WReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: snap.name.clone(),
+                part: "p3_os".into(),
+                mode: BlockRestoreMode::Full,
+            },
+            WReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: snap.name.clone(),
+                part: "p3_os".into(),
+                mode: BlockRestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
+            },
+            WReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: snap.name.clone(),
+                part: "p3_os".into(),
+                mode: BlockRestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect() },
+            },
         ];
         for r in &w_reqs {
             let enc = r.encode().unwrap();
-            assert_eq!(&WReq::decode(&enc).unwrap(), r);
+            let dec = WReq::decode(&enc).unwrap();
+            assert_eq!(&dec, r);
+            assert_eq!(*dec.encode().unwrap(), *enc);
         }
 
         let w_resps = vec![
@@ -489,6 +585,12 @@ mod tests {
             WResp::AuthOk { role: Role::ReadWrite },
             WResp::Source(src_sys.clone()),
             WResp::Source(src_empty),
+            WResp::Source(SourceInfo {
+                name: "sysdisk".into(),
+                kind: SourceKind::Disk,
+                snapshots: 2,
+                newest: Some(snap.clone()),
+            }),
             WResp::Snapshot(snap.clone()),
             WResp::ListEnd,
             WResp::BlockReady { server_gen: 7, head_snapshot: Some(snap.name.clone()), in_progress: true },
@@ -500,10 +602,15 @@ mod tests {
             WResp::BlockRestoreReady { size_bytes: 1 << 32, block_size: 65_536 },
             WResp::Restored,
             WResp::error(ErrorCode::Forbidden, "denied"),
+            WResp::DiskLayoutChunk { data: vec![b'x'; LAYOUT_IPC_CHUNK] },
+            WResp::PartitionReady { in_progress: true },
+            WResp::PartitionReady { in_progress: false },
         ];
         for r in &w_resps {
             let enc = r.encode().unwrap();
-            assert_eq!(&WResp::decode(&enc).unwrap(), r);
+            let dec = WResp::decode(&enc).unwrap();
+            assert_eq!(&dec, r);
+            assert_eq!(*dec.encode().unwrap(), *enc);
         }
 
         let cli_reqs = vec![
@@ -553,12 +660,33 @@ mod tests {
         bad[LOCAL_MSG - 1] = 1;
         assert!(CliReq::decode(&bad).is_err());
 
-        // Over-limit hash chunk and block ranges must fail cleanly on encode.
+        let mut bad_layout_req =
+            *WReq::PutDiskLayoutChunk { data: b"ab".to_vec(), final_chunk: true }.encode().unwrap();
+        bad_layout_req[10] = 1;
+        assert!(WReq::decode(&bad_layout_req).is_err());
+
+        let mut bad_layout_resp = *WResp::DiskLayoutChunk { data: b"ab".to_vec() }.encode().unwrap();
+        bad_layout_resp[10] = 1;
+        assert!(WResp::decode(&bad_layout_resp).is_err());
+
+        // Over-limit hash chunk, layout chunk, and block ranges must fail cleanly on encode.
         assert!(WResp::HashChunk { hashes: vec![[0; 16]; HASH_CHUNK_MAX + 1] }.encode().is_err());
+        assert!(WReq::PutDiskLayoutChunk { data: vec![0; LAYOUT_IPC_CHUNK + 1], final_chunk: true }.encode().is_err());
+        assert!(WResp::DiskLayoutChunk { data: vec![0; LAYOUT_IPC_CHUNK + 1] }.encode().is_err());
         assert!(
             WReq::BeginBlockRestore {
                 source: "sys".into(),
                 snapshot: "s".into(),
+                mode: BlockRestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            WReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: "s".into(),
+                part: "p1".into(),
                 mode: BlockRestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
             }
             .encode()

@@ -15,10 +15,12 @@ use strata_blockio::pipe::{ReadOp, WriteOp};
 use strata_proto::crypto::{Ed25519PublicKey, Role};
 use strata_proto::hs::{client_handshake, connect_tcp};
 use strata_proto::local::MAX_CLIENT_HASH_RANGE;
-use strata_proto::msg::{CommitMeta, ErrorCode, Msg, SourceKind};
+use strata_proto::msg::{BlockGeometry, CommitMeta, ErrorCode, MAX_LAYOUT_BYTES, Msg, SourceKind};
 use strata_proto::session::{Compression, RestoreChunk, RestoreStreamOutcome, Session};
 
-use crate::ipc::{BlockRestoreMode, HASH_CHUNK_MAX, WReq, WResp, recv_msg, send_msg, write_local_frame};
+use crate::ipc::{
+    BlockRestoreMode, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, WReq, WResp, recv_msg, send_msg, write_local_frame,
+};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,14 +111,12 @@ fn connect_and_auth<C: Read + Write>(
     })
 }
 
-fn handle_hash_range<C: Read + Write>(
+fn forward_hash_range<C: Read + Write>(
     ctl: &mut C,
     s: &mut Session,
-    source: Option<String>,
-    snapshot: Option<String>,
-    level: u8,
     start_index: u64,
     count: u32,
+    mut build_msg: impl FnMut(u64, u32) -> Msg,
 ) -> anyhow::Result<bool> {
     let mut cur = start_index;
     let mut rem = count;
@@ -125,18 +125,8 @@ fn handle_hash_range<C: Read + Write>(
     while first || rem > 0 {
         first = false;
         let chunk = rem.min(MAX_CLIENT_HASH_RANGE);
-        let Some(reply) = call_server(
-            ctl,
-            s,
-            &Msg::HashRange {
-                source: source.clone(),
-                snapshot: snapshot.clone(),
-                level,
-                start_index: cur,
-                count: chunk,
-            },
-        )?
-        else {
+        let msg = build_msg(cur, chunk);
+        let Some(reply) = call_server(ctl, s, &msg)? else {
             return Ok(false);
         };
         match reply {
@@ -159,6 +149,64 @@ fn handle_hash_range<C: Read + Write>(
     }
     send_msg(ctl, &WResp::ListEnd)?;
     Ok(true)
+}
+
+fn handle_hash_range<C: Read + Write>(
+    ctl: &mut C,
+    s: &mut Session,
+    source: Option<String>,
+    snapshot: Option<String>,
+    level: u8,
+    start_index: u64,
+    count: u32,
+) -> anyhow::Result<bool> {
+    forward_hash_range(ctl, s, start_index, count, |cur, chunk| Msg::HashRange {
+        source: source.clone(),
+        snapshot: snapshot.clone(),
+        level,
+        start_index: cur,
+        count: chunk,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_hash_partition_range<C: Read + Write>(
+    ctl: &mut C,
+    s: &mut Session,
+    source: String,
+    snapshot: String,
+    part: String,
+    level: u8,
+    start_index: u64,
+    count: u32,
+) -> anyhow::Result<bool> {
+    forward_hash_range(ctl, s, start_index, count, |cur, chunk| Msg::HashPartitionRange {
+        source: source.clone(),
+        snapshot: snapshot.clone(),
+        part: part.clone(),
+        level,
+        start_index: cur,
+        count: chunk,
+    })
+}
+
+fn handle_select_partition<C: Read + Write>(
+    ctl: &mut C,
+    s: &mut Session,
+    part: String,
+    geometry: BlockGeometry,
+) -> anyhow::Result<bool> {
+    match call_server(ctl, s, &Msg::SelectPartition { part, geometry })? {
+        Some(Msg::PartitionReady { in_progress }) => {
+            send_msg(ctl, &WResp::PartitionReady { in_progress })?;
+            Ok(true)
+        }
+        Some(other) => {
+            send_msg(ctl, &msg_to_wresp(other))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 struct BlockWriteShared<'a> {
@@ -185,13 +233,17 @@ impl BlockWriteShared<'_> {
     }
 }
 
+enum BlockWriteExit {
+    Committed,
+    SelectPartition { part: String, geometry: BlockGeometry },
+    Closed,
+}
+
 /// Bridges `WriteOp`s arriving on `data` concurrently with `WReq`s on `ctl` (`HashRange`,
-/// `BlockCheckpoint`, `BlockCommit`, `Abort`) using a scoped data-reader thread so a full
-/// 1 MiB data pipe can never deadlock against control RPCs on either Windows or Unix.
-///
-/// Returns `Ok(true)` if the TLS session remains healthy after `BlockCommit`, or `Ok(false)`
-/// if the session was aborted, errored, or the parent disconnected.
-fn serve_block_write<C, D>(ctl: &mut C, data: &mut D, s: &mut Session) -> anyhow::Result<bool>
+/// `BlockCheckpoint`, `SelectPartition`, `BlockCommit`, `Abort`) using a scoped data-reader
+/// thread so a full 1 MiB data pipe can never deadlock against control RPCs on either Windows
+/// or Unix.
+fn serve_block_write<C, D>(ctl: &mut C, data: &mut D, s: &mut Session) -> anyhow::Result<BlockWriteExit>
 where
     C: Read + Write,
     D: Read + Write + Send,
@@ -272,7 +324,7 @@ where
                 Ok(None) => {
                     // Parent vanished (crash): exit without `Msg::Abort` so server preserves `strata:in_progress`.
                     shared.lock().expect("block write state lock").failed = true;
-                    return Ok(false);
+                    return Ok(BlockWriteExit::Closed);
                 }
                 Err(e) => {
                     shared.lock().expect("block write state lock").failed = true;
@@ -286,13 +338,13 @@ where
                         let err = st.take_fatal();
                         drop(st);
                         send_msg(ctl, &err)?;
-                        return Ok(false);
+                        return Ok(BlockWriteExit::Closed);
                     }
                     match handle_hash_range(ctl, st.sess, source, snapshot, level, start_index, count) {
                         Ok(true) => {}
                         Ok(false) => {
                             st.failed = true;
-                            return Ok(false);
+                            return Ok(BlockWriteExit::Closed);
                         }
                         Err(e) => {
                             st.failed = true;
@@ -309,7 +361,7 @@ where
                         let err = st.take_fatal();
                         drop(st);
                         send_msg(ctl, &err)?;
-                        return Ok(false);
+                        return Ok(BlockWriteExit::Closed);
                     }
                     let cp = st.pending_cp.take();
                     match cp {
@@ -327,7 +379,7 @@ where
                                     format!("checkpoint sequence mismatch: expected {seq}, got {got_seq}"),
                                 ),
                             )?;
-                            return Ok(false);
+                            return Ok(BlockWriteExit::Closed);
                         }
                         None => {
                             st.failed = true;
@@ -336,9 +388,24 @@ where
                                 ctl,
                                 &WResp::error(ErrorCode::Internal, "block write pipe closed before checkpoint"),
                             )?;
-                            return Ok(false);
+                            return Ok(BlockWriteExit::Closed);
                         }
                     }
+                }
+                WReq::SelectPartition { part, geometry } => {
+                    let mut st = shared.lock().expect("block write state lock");
+                    while !st.data_done && !st.failed {
+                        st = cv.wait(st).expect("block write condvar");
+                    }
+                    if st.failed {
+                        let err = st.take_fatal();
+                        drop(st);
+                        send_msg(ctl, &err)?;
+                        return Ok(BlockWriteExit::Closed);
+                    }
+                    // Return out of `std::thread::scope` so the finished data-reader thread joins
+                    // before the outer loop forwards `Msg::SelectPartition` to the server.
+                    return Ok(BlockWriteExit::SelectPartition { part, geometry });
                 }
                 WReq::BlockCommit { generation, interval_secs } => {
                     let mut st = shared.lock().expect("block write state lock");
@@ -349,26 +416,26 @@ where
                         let err = st.take_fatal();
                         drop(st);
                         send_msg(ctl, &err)?;
-                        return Ok(false);
+                        return Ok(BlockWriteExit::Closed);
                     }
                     match st.sess.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
                         Ok(Msg::Committed { snapshot }) => {
                             drop(st);
                             send_msg(ctl, &WResp::Committed { snapshot })?;
-                            return Ok(true);
+                            return Ok(BlockWriteExit::Committed);
                         }
                         Ok(other) => {
                             st.failed = true;
                             drop(st);
                             send_msg(ctl, &msg_to_wresp(other))?;
-                            return Ok(false);
+                            return Ok(BlockWriteExit::Closed);
                         }
                         Err(e) => {
                             let err = write_err_wresp(st.sess, e);
                             st.failed = true;
                             drop(st);
                             let _ = send_msg(ctl, &err);
-                            return Ok(false);
+                            return Ok(BlockWriteExit::Closed);
                         }
                     }
                 }
@@ -379,7 +446,7 @@ where
                         abort_wresp(st.sess.abort_and_wait(ABORT_WAIT_TIMEOUT))
                     };
                     send_msg(ctl, &resp)?;
-                    return Ok(false);
+                    return Ok(BlockWriteExit::Closed);
                 }
                 other => {
                     shared.lock().expect("block write state lock").failed = true;
@@ -387,22 +454,20 @@ where
                         ctl,
                         &WResp::error(ErrorCode::Internal, format!("unexpected WReq during block backup: {other:?}")),
                     )?;
-                    return Ok(false);
+                    return Ok(BlockWriteExit::Closed);
                 }
             }
         }
     })
 }
 
-fn handle_block_restore<C: Read + Write, D: Read + Write>(
+fn handle_restore_stream<C: Read + Write, D: Read + Write>(
     ctl: &mut C,
     data: &mut D,
     s: &mut Session,
-    source: String,
-    snapshot: String,
-    mode: BlockRestoreMode,
+    begin_msg: &Msg,
 ) -> anyhow::Result<bool> {
-    let Some(reply) = call_server(ctl, s, &Msg::BeginRestore { source, snapshot, mode: mode.into() })? else {
+    let Some(reply) = call_server(ctl, s, begin_msg)? else {
         return Ok(false);
     };
     match reply {
@@ -447,6 +512,30 @@ fn handle_block_restore<C: Read + Write, D: Read + Write>(
     }
 }
 
+fn handle_block_restore<C: Read + Write, D: Read + Write>(
+    ctl: &mut C,
+    data: &mut D,
+    s: &mut Session,
+    source: String,
+    snapshot: String,
+    mode: BlockRestoreMode,
+) -> anyhow::Result<bool> {
+    handle_restore_stream(ctl, data, s, &Msg::BeginRestore { source, snapshot, mode: mode.into() })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_partition_restore<C: Read + Write, D: Read + Write>(
+    ctl: &mut C,
+    data: &mut D,
+    s: &mut Session,
+    source: String,
+    snapshot: String,
+    part: String,
+    mode: BlockRestoreMode,
+) -> anyhow::Result<bool> {
+    handle_restore_stream(ctl, data, s, &Msg::BeginPartitionRestore { source, snapshot, part, mode: mode.into() })
+}
+
 pub fn run_net_child<C, D>(ctl: &mut C, data: &mut D) -> anyhow::Result<()>
 where
     C: Read + Write,
@@ -470,6 +559,7 @@ where
             return Ok(());
         }
     };
+    let mut layout_buf: Option<Vec<u8>> = None;
 
     while let Some(req) = recv_msg::<_, WReq>(ctl)? {
         match req {
@@ -505,6 +595,7 @@ where
                         None => sess = None,
                     },
                     WReq::BeginBlockBackup { source, geometry, base_gen } => {
+                        layout_buf = None;
                         s.writer.set_compression(compression);
                         let msg = Msg::BeginBackup {
                             source,
@@ -522,30 +613,112 @@ where
                             None => sess = None,
                         }
                     }
-                    WReq::DiscardResume => match call_server(ctl, s, &Msg::DiscardResume)? {
-                        Some(reply) => {
-                            if !send_block_ready(ctl, reply)? {
-                                sess = None;
+                    WReq::BeginDiskBackup { source, base_gen } => {
+                        layout_buf = None;
+                        s.writer.set_compression(compression);
+                        let msg =
+                            Msg::BeginBackup { source, kind: SourceKind::Disk, raw: false, geometry: None, base_gen };
+                        match call_server(ctl, s, &msg)? {
+                            Some(reply) => {
+                                if !send_block_ready(ctl, reply)? {
+                                    sess = None;
+                                }
+                            }
+                            None => sess = None,
+                        }
+                    }
+                    WReq::PutDiskLayoutChunk { data, final_chunk } => {
+                        let buf = layout_buf.get_or_insert_with(Vec::new);
+                        if buf.len().saturating_add(data.len()) > MAX_LAYOUT_BYTES {
+                            layout_buf = None;
+                            send_msg(
+                                ctl,
+                                &WResp::error(
+                                    ErrorCode::BadRequest,
+                                    format!("disk layout exceeds {MAX_LAYOUT_BYTES} bytes"),
+                                ),
+                            )?;
+                        } else {
+                            buf.extend_from_slice(&data);
+                            if !final_chunk {
+                                send_msg(ctl, &WResp::Ok)?;
+                            } else {
+                                let layout = layout_buf.take().unwrap_or_default();
+                                match call_server(ctl, s, &Msg::PutDiskLayout { layout })? {
+                                    Some(Msg::DiskLayoutAck) => send_msg(ctl, &WResp::Ok)?,
+                                    Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
+                                    None => sess = None,
+                                }
                             }
                         }
-                        None => sess = None,
-                    },
+                    }
+                    WReq::SelectPartition { part, geometry } => {
+                        layout_buf = None;
+                        if !handle_select_partition(ctl, s, part, geometry)? {
+                            sess = None;
+                        }
+                    }
+                    WReq::DiscardResume => {
+                        layout_buf = None;
+                        match call_server(ctl, s, &Msg::DiscardResume)? {
+                            Some(reply) => {
+                                if !send_block_ready(ctl, reply)? {
+                                    sess = None;
+                                }
+                            }
+                            None => sess = None,
+                        }
+                    }
                     WReq::HashRange { source, snapshot, level, start_index, count } => {
                         if !handle_hash_range(ctl, s, source, snapshot, level, start_index, count)? {
                             sess = None;
                         }
                     }
+                    WReq::HashPartitionRange { source, snapshot, part, level, start_index, count } => {
+                        if !handle_hash_partition_range(ctl, s, source, snapshot, part, level, start_index, count)? {
+                            sess = None;
+                        }
+                    }
+                    WReq::GetDiskLayout { source, snapshot } => {
+                        match call_server(ctl, s, &Msg::GetDiskLayout { source, snapshot })? {
+                            Some(Msg::DiskLayout { layout }) => {
+                                if layout.len() > MAX_LAYOUT_BYTES {
+                                    send_msg(
+                                        ctl,
+                                        &WResp::error(
+                                            ErrorCode::Internal,
+                                            format!("server disk layout exceeds {MAX_LAYOUT_BYTES} bytes"),
+                                        ),
+                                    )?;
+                                    sess = None;
+                                } else {
+                                    for piece in layout.chunks(LAYOUT_IPC_CHUNK) {
+                                        send_msg(ctl, &WResp::DiskLayoutChunk { data: piece.to_vec() })?;
+                                    }
+                                    send_msg(ctl, &WResp::ListEnd)?;
+                                }
+                            }
+                            Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
+                            None => sess = None,
+                        }
+                    }
                     WReq::StartBlockWrite => {
                         send_msg(ctl, &WResp::Ok)?;
-                        let alive = serve_block_write(ctl, data, s)?;
-                        if !alive {
-                            sess = None;
+                        match serve_block_write(ctl, data, s)? {
+                            BlockWriteExit::Committed => {}
+                            BlockWriteExit::SelectPartition { part, geometry } => {
+                                if !handle_select_partition(ctl, s, part, geometry)? {
+                                    sess = None;
+                                }
+                            }
+                            BlockWriteExit::Closed => sess = None,
                         }
                     }
                     WReq::BlockCheckpoint { .. } => {
                         send_msg(ctl, &WResp::error(ErrorCode::BadRequest, "BlockCheckpoint without StartBlockWrite"))?;
                     }
                     WReq::BlockCommit { generation, interval_secs } => {
+                        layout_buf = None;
                         match call_server(ctl, s, &Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
                             Some(Msg::Committed { snapshot }) => send_msg(ctl, &WResp::Committed { snapshot })?,
                             Some(other) => {
@@ -561,6 +734,12 @@ where
                             sess = None;
                         }
                     }
+                    WReq::BeginPartitionRestore { source, snapshot, part, mode } => {
+                        let alive = handle_partition_restore(ctl, data, s, source, snapshot, part, mode)?;
+                        if !alive {
+                            sess = None;
+                        }
+                    }
                     WReq::Rebase { source, snapshot } => {
                         match call_server(ctl, s, &Msg::Rebase { source, snapshot })? {
                             Some(Msg::Rebased) => send_msg(ctl, &WResp::Ok)?,
@@ -569,6 +748,7 @@ where
                         }
                     }
                     WReq::Abort => {
+                        layout_buf = None;
                         let resp = abort_wresp(s.abort_and_wait(ABORT_WAIT_TIMEOUT));
                         sess = None;
                         send_msg(ctl, &resp)?;

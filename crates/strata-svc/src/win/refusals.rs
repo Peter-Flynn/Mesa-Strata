@@ -44,6 +44,9 @@ use windows_sys::Win32::System::Wmi::{
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
 
+use strata_disk::PartitionRole;
+use strata_disk::win::ProbedDisk;
+
 use crate::config::normalize_volume;
 use crate::opal_parse::parse_level0_discovery;
 use crate::win::{
@@ -1020,4 +1023,81 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
     }
 
     Ok(VolumeCheck { volume_guid, volume_device, extents, is_dynamic })
+}
+
+pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -> anyhow::Result<()> {
+    let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
+    let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
+    let (bus_type, removable) = query_storage_device_bus(&ro_handle, disk_number)?;
+    check_bus_type(disk_number, bus_type, removable)?;
+    let alignment = query_adapter_alignment(&ro_handle);
+
+    let is_dynamic = probed.info.is_dynamic || detect_dynamic_disk(&ro_handle, disk_number)?;
+    if is_dynamic && !is_system_disk {
+        bail!(
+            "refusing {drive_path}: Windows Dynamic Disks (LDM) cannot be backed up as Disk sources \
+             unless they are the system disk; add individual volumes with 'strata add <name> --volume <drive>' instead"
+        );
+    }
+
+    let mut checked_wmi_guids = BTreeSet::new();
+    let mut esp_offsets = BTreeSet::new();
+    for part in &probed.layout.partitions {
+        if part.role == PartitionRole::Esp {
+            esp_offsets.insert(part.start_offset);
+        }
+    }
+
+    for vol in &probed.volumes {
+        let canon = normalize_volume(&vol.volume_guid).unwrap_or_else(|_| vol.volume_guid.to_ascii_lowercase());
+        if checked_wmi_guids.insert(canon.clone()) {
+            let wmi_checked = check_bitlocker_wmi(&canon)?;
+            if (is_dynamic || vol.multi_extent) && !wmi_checked {
+                bail!(
+                    "refusing {drive_path}: BitLocker WMI could not verify {} volume {canon} and raw boot-sector fallback is only valid for single-extent basic volumes",
+                    if is_dynamic { "dynamic (LDM)" } else { "multi-extent" }
+                );
+            }
+        }
+    }
+
+    let mut checked_raw_offsets = BTreeSet::new();
+    for part in &probed.layout.partitions {
+        if matches!(part.role, PartitionRole::Msr | PartitionRole::Esp) {
+            continue;
+        }
+        // On a dynamic system disk, the synthesized `WindowsOs` partition offset is a 1 MiB-aligned
+        // target-layout placement rather than the live LDM physical extent; raw checks run against
+        // `probed.volumes` below.
+        if is_dynamic && part.role == PartitionRole::WindowsOs {
+            continue;
+        }
+        if checked_raw_offsets.insert(part.start_offset) {
+            let label = part.backup_volume_guid.as_deref().unwrap_or(&part.part_name);
+            check_bitlocker_raw_boot_sector(
+                label,
+                DiskExtent { disk_number, starting_offset: part.start_offset, extent_length: part.length_bytes },
+            )?;
+        }
+    }
+    if is_dynamic {
+        for vol in &probed.volumes {
+            if vol.multi_extent || esp_offsets.contains(&vol.starting_offset) {
+                continue;
+            }
+            if checked_raw_offsets.insert(vol.starting_offset) {
+                check_bitlocker_raw_boot_sector(
+                    &vol.volume_guid,
+                    DiskExtent {
+                        disk_number: vol.disk_number,
+                        starting_offset: vol.starting_offset,
+                        extent_length: vol.extent_length,
+                    },
+                )?;
+            }
+        }
+    }
+
+    check_tcg_opal(disk_number, bus_type, alignment)?;
+    Ok(())
 }

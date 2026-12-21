@@ -2138,10 +2138,12 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         let snaps = sess.list_snapshots("winvol")?;
         ensure!(snaps.len() == 2 && snaps[0].name == out1.snapshot && snaps[1].name == out2.snapshot);
 
-        // Full restore via FileRestoreTarget must match img2 byte for byte.
+        // Full restore via FileRestoreTarget must match img2 byte for byte (with --verify).
+        let no_cancel = std::sync::atomic::AtomicBool::new(false);
         let full_path = w.path("svc-full.img");
         let mut full_target = FileRestoreTarget::new(&full_path);
-        let full_st = run_block_restore(&mut sess, "winvol", &out2.snapshot, &mut full_target, false, false)?;
+        let full_st =
+            run_block_restore(&mut sess, "winvol", &out2.snapshot, &mut full_target, false, true, false, &no_cancel)?;
         ensure!(full_st.size_bytes == img2.len() as u64 && full_st.blocks_written > 0);
         ensure!(std::fs::read(&full_path)? == img2, "Full restore mismatch");
 
@@ -2149,6 +2151,8 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         child.join().expect("net_child thread panicked")?;
         (out1.snapshot, out2.snapshot)
     };
+
+    let no_cancel = std::sync::atomic::AtomicBool::new(false);
 
     // 2. Role::RestoreOnly via ephemeral RestoreToken: reject --replace before mutating target,
     //    succeed on --delta restore, and verify corrupted-block XXH3-128 rejection.
@@ -2162,7 +2166,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         let replace_path = w.path("svc-ro-replace.img");
         std::fs::write(&replace_path, sentinel)?;
         let mut replace_target = FileRestoreTarget::new(&replace_path);
-        let err = run_block_restore(&mut ro_sess, "winvol", &s1, &mut replace_target, false, true)
+        let err = run_block_restore(&mut ro_sess, "winvol", &s1, &mut replace_target, false, false, true, &no_cancel)
             .expect_err("RestoreOnly --replace must be rejected");
         ensure!(err.to_string().contains("--replace requires a ReadWrite key"), "{err}");
         ensure!(std::fs::read(&replace_path)? == sentinel, "RestoreOnly --replace mutated target");
@@ -2173,7 +2177,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         local[16 * bs as usize..17 * bs as usize].fill(0xEE);
         std::fs::write(&delta_path, &local)?;
         let mut delta_target = FileRestoreTarget::new(&delta_path);
-        let d_st = run_block_restore(&mut ro_sess, "winvol", &s2, &mut delta_target, true, false)?;
+        let d_st = run_block_restore(&mut ro_sess, "winvol", &s2, &mut delta_target, true, true, false, &no_cancel)?;
         ensure!(d_st.blocks_unchanged > 0 && d_st.blocks_discarded >= 1, "expected delta savings: {d_st:?}");
         ensure!(std::fs::read(&delta_path)? == img2, "RestoreOnly --delta mismatch");
 
@@ -2194,7 +2198,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             w.server_pubkey,
             "nas",
             Compression::Fast,
-            &ClientAuth::RestoreToken(token),
+            &ClientAuth::RestoreToken(token.clone()),
         )?;
         let corrupt_path = w.path("svc-corrupt.img");
         let mut sentinel = img2.clone();
@@ -2202,7 +2206,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         sentinel[2 * bs as usize..3 * bs as usize].fill(0x99);
         std::fs::write(&corrupt_path, &sentinel)?;
         let mut target = FileRestoreTarget::new(&corrupt_path);
-        let err = run_block_restore(&mut bad_sess, "winvol", &s2, &mut target, true, false)
+        let err = run_block_restore(&mut bad_sess, "winvol", &s2, &mut target, true, false, false, &no_cancel)
             .expect_err("corrupted block must fail XXH3-128 verification");
         ensure!(err.to_string().contains("hash mismatch"), "{err}");
         ensure!(std::fs::read(&corrupt_path)? == sentinel, "target mutated despite corrupted block");
@@ -2216,7 +2220,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         let replace_path = w.path("svc-rw-replace.img");
         std::fs::write(&replace_path, &img2)?;
         let mut target = FileRestoreTarget::new(&replace_path);
-        run_block_restore(&mut rw_sess, "winvol", &s1, &mut target, true, true)?;
+        run_block_restore(&mut rw_sess, "winvol", &s1, &mut target, true, true, true, &no_cancel)?;
         ensure!(std::fs::read(&replace_path)? == img1, "ReadWrite --replace mismatch");
         ensure!(
             w.server.get_prop("tank/strata/nas/blk", "strata:rebase:winvol")?.is_some(),
@@ -2258,12 +2262,12 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
          -> anyhow::Result<()> {
             let p = w.path(&format!("svc-cbt-{label}.img"));
             let mut target = FileRestoreTarget::new(&p);
-            run_block_restore(sess, "wincbt", snap, &mut target, false, false)?;
+            run_block_restore(sess, "wincbt", snap, &mut target, false, false, false, &no_cancel)?;
             ensure!(std::fs::read(&p)? == expected, "CBT restore mismatch for {label}");
             Ok(())
         };
 
-        let (mut sess, child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed))?;
+        let (mut sess, child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
 
         // Baseline resync (gen 1).
         let out1 = run_planned_block_backup(
@@ -2451,6 +2455,232 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
 
         drop(sess);
         child.join().expect("cbt net_child thread panicked")?;
+    }
+
+    // 6. Real-server Disk source through strata-svc `net_child`: multi-partition backup (gen 1
+    //    resync + gen 2 CBT on p2_os), RestoreOnly full+delta+verify disk restore & single-partition
+    //    extraction, and ReadWrite `--replace` rebase.
+    {
+        use std::fs::OpenOptions;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use strata_blockio::hash::block_count;
+        use strata_disk::layout::{
+            DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, PartitionRecord, PartitionRole,
+            PartitionStyle,
+        };
+        use strata_disk::plan::{DiskRestoreMode, DiskRestoreOptions, FileDiskBackend};
+        use strata_svc::backup::{PlannedPartitionBackup, run_planned_disk_backup};
+        use strata_svc::bitmap::BlockMask;
+        use strata_svc::exclusions::ExclusionSet;
+        use strata_svc::restore::{run_disk_restore, run_partition_restore};
+        use strata_svc::tracker::{ChangeMap, PersistedCbtState};
+
+        let dbs = 65_536u32;
+        let dbs_u = dbs as usize;
+        let esp_len = 2 * u64::from(dbs);
+        let os_len = 4 * u64::from(dbs);
+        let disk_size = 8 * 1024 * 1024u64;
+        let layout = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: disk_size,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            disk_guid: Some([0x31; 16]),
+            mbr_signature: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![
+                PartitionRecord {
+                    part_name: "p1_esp".into(),
+                    partition_number: 1,
+                    role: PartitionRole::Esp,
+                    start_offset: 1024 * 1024,
+                    length_bytes: esp_len,
+                    filesystem: Some("FAT32".into()),
+                    gpt_type_guid: Some(GPT_TYPE_ESP),
+                    gpt_part_guid: Some([0x41; 16]),
+                    gpt_attributes: 0,
+                    gpt_name: "EFI".into(),
+                    mbr_type: None,
+                    mbr_bootable: false,
+                    backup_volume_guid: None,
+                },
+                PartitionRecord {
+                    part_name: "p2_os".into(),
+                    partition_number: 2,
+                    role: PartitionRole::WindowsOs,
+                    start_offset: 2 * 1024 * 1024,
+                    length_bytes: os_len,
+                    filesystem: Some("NTFS".into()),
+                    gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
+                    gpt_part_guid: Some([0x42; 16]),
+                    gpt_attributes: 0,
+                    gpt_name: "Windows".into(),
+                    mbr_type: None,
+                    mbr_bootable: false,
+                    backup_volume_guid: None,
+                },
+            ],
+        };
+
+        let mut esp_img = vec![0xE1u8; esp_len as usize];
+        let mut os_img = make_block_image(os_len as usize, dbs_u, 0x51);
+        let os_alloc = BlockMask::all_allocated(os_len, dbs);
+
+        let (ds1, ds2) = {
+            let (mut sess, child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
+            let out1 = run_planned_disk_backup(
+                &mut sess,
+                "windisk",
+                &layout,
+                Some(900),
+                vec![
+                    PlannedPartitionBackup {
+                        part_name: "p1_esp".into(),
+                        geometry: BlockGeometry { size_bytes: esp_len, block_size: dbs },
+                        change_map: ChangeMap {
+                            dirty_blocks: BlockMask::all_set(block_count(esp_len, dbs)),
+                            allocated_blocks: None,
+                            full_resync: true,
+                        },
+                        exclusions: ExclusionSet::empty(),
+                        expected_cbt: None,
+                    },
+                    PlannedPartitionBackup {
+                        part_name: "p2_os".into(),
+                        geometry: BlockGeometry { size_bytes: os_len, block_size: dbs },
+                        change_map: ChangeMap {
+                            dirty_blocks: os_alloc.clone(),
+                            allocated_blocks: None,
+                            full_resync: true,
+                        },
+                        exclusions: ExclusionSet::empty(),
+                        expected_cbt: None,
+                    },
+                ],
+                128 * 1024,
+                |part, _mask, _excl| match part {
+                    "p1_esp" => Ok(SliceSrc(&esp_img)),
+                    "p2_os" => Ok(SliceSrc(&os_img)),
+                    _ => unreachable!(),
+                },
+            )?;
+            ensure!(!out1.used_cbt && out1.server_gen == 1);
+
+            esp_img[0..dbs_u].fill(0xE9);
+            os_img[2 * dbs_u..3 * dbs_u].fill(0x99);
+            let mut dirty_os = BlockMask::empty(block_count(os_len, dbs));
+            dirty_os.set(2);
+            let cursor1 = PersistedCbtState {
+                boot_id: [0x33; 16],
+                volume_instance_id: 1,
+                server_gen: out1.server_gen,
+                head_snapshot: Some(out1.snapshot.clone()),
+                next_epoch_id: 2,
+            };
+            let out2 = run_planned_disk_backup(
+                &mut sess,
+                "windisk",
+                &layout,
+                Some(900),
+                vec![
+                    PlannedPartitionBackup {
+                        part_name: "p1_esp".into(),
+                        geometry: BlockGeometry { size_bytes: esp_len, block_size: dbs },
+                        change_map: ChangeMap {
+                            dirty_blocks: BlockMask::all_set(block_count(esp_len, dbs)),
+                            allocated_blocks: None,
+                            full_resync: true,
+                        },
+                        exclusions: ExclusionSet::empty(),
+                        expected_cbt: None,
+                    },
+                    PlannedPartitionBackup {
+                        part_name: "p2_os".into(),
+                        geometry: BlockGeometry { size_bytes: os_len, block_size: dbs },
+                        change_map: ChangeMap {
+                            dirty_blocks: dirty_os,
+                            allocated_blocks: Some(os_alloc),
+                            full_resync: false,
+                        },
+                        exclusions: ExclusionSet::empty(),
+                        expected_cbt: Some(cursor1),
+                    },
+                ],
+                128 * 1024,
+                |part, _mask, _excl| match part {
+                    "p1_esp" => Ok(SliceSrc(&esp_img)),
+                    "p2_os" => Ok(SliceSrc(&os_img)),
+                    _ => unreachable!(),
+                },
+            )?;
+            ensure!(out2.used_cbt && out2.server_gen == 2);
+            let sources = sess.list_sources()?;
+            ensure!(sources.iter().any(|s| s.name == "windisk" && s.kind == SourceKind::Disk && s.snapshots == 2));
+
+            drop(sess);
+            child.join().expect("disk net_child thread panicked")?;
+            (out1.snapshot, out2.snapshot)
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let disk_img_path = w.path("svc-disk-restore.img");
+        let disk_file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&disk_img_path)?;
+        let mut backend = FileDiskBackend::new(disk_file, disk_size, 512, Arc::clone(&cancel))?;
+
+        // Role::RestoreOnly refuses --replace, succeeds on Full+verify, Delta+verify, and partition extract.
+        {
+            let (mut ro_sess, ro_child) = spawn_svc_session(&w, &ClientAuth::RestoreToken(token))?;
+            let opts = DiskRestoreOptions {
+                mode: DiskRestoreMode::Full,
+                verify: true,
+                keep_guids: false,
+                run_post_restore: false,
+            };
+            let err = run_disk_restore(&mut ro_sess, "windisk", &ds2, &mut backend, &opts, true, &cancel)
+                .expect_err("RestoreOnly disk --replace must fail");
+            ensure!(err.to_string().contains("--replace requires a ReadWrite key"), "{err}");
+
+            let full_st = run_disk_restore(&mut ro_sess, "windisk", &ds2, &mut backend, &opts, false, &cancel)?;
+            ensure!(full_st.partitions_restored == 2 && full_st.total_verify.is_some());
+            let disk_bytes = std::fs::read(&disk_img_path)?;
+            ensure!(&disk_bytes[1024 * 1024..1024 * 1024 + esp_len as usize] == esp_img.as_slice());
+            ensure!(&disk_bytes[2 * 1024 * 1024..2 * 1024 * 1024 + os_len as usize] == os_img.as_slice());
+
+            let delta_opts = DiskRestoreOptions {
+                mode: DiskRestoreMode::Delta,
+                verify: true,
+                keep_guids: true,
+                run_post_restore: false,
+            };
+            let delta_st = run_disk_restore(&mut ro_sess, "windisk", &ds2, &mut backend, &delta_opts, false, &cancel)?;
+            ensure!(delta_st.total_restore.blocks_written == 0 && delta_st.total_verify.is_some());
+
+            let part_path = w.path("svc-disk-p2.img");
+            let mut part_target = FileRestoreTarget::new(&part_path);
+            run_partition_restore(&mut ro_sess, "windisk", &ds2, "p2_os", &mut part_target, false, true, &cancel)?;
+            ensure!(std::fs::read(&part_path)? == os_img);
+
+            drop(ro_sess);
+            ro_child.join().expect("ro disk net_child thread panicked")?;
+        }
+
+        // ReadWrite delta --replace back to ds1 rebases server history.
+        {
+            let (mut rw_sess, rw_child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed))?;
+            let delta_opts = DiskRestoreOptions {
+                mode: DiskRestoreMode::Delta,
+                verify: true,
+                keep_guids: true,
+                run_post_restore: false,
+            };
+            let st = run_disk_restore(&mut rw_sess, "windisk", &ds1, &mut backend, &delta_opts, true, &cancel)?;
+            ensure!(st.total_restore.blocks_written == 2 && st.total_verify.is_some());
+            drop(rw_sess);
+            rw_child.join().expect("rw disk net_child thread panicked")?;
+        }
     }
 
     w.reap_netds();
