@@ -439,3 +439,14 @@ Verifies the server-side `SourceKind::Disk` multi-dataset storage path (`<client
 3. **Child-first unmount ordering:** Crash-resume rollback, `DiscardResume`/`Abort`, independent-sibling `<disk>.g<N>` rebase + abandoned-sibling pruning, and `strata-server forget <client>/<disk>` unmount all child partition datasets strictly before the parent `<disk>` dataset with zero `EBUSY` failures.
 
 Latest result: not run yet.
+
+## Milestone 5 — Shared Disk Engine (`strata-disk` WinRE & Linux Raw Disks)
+
+Verifies real hardware/VHDX behavior in `crates/strata-disk` that the dev sandbox cannot execute (no Windows kernel/WinRE environment, no physical/VHDX disks, and no root `O_EXCL`/`BLKDISCARD`/`BLKRRPART` block-device privileges):
+
+1. **WinRE DLL hygiene & disk probing (`strata_disk::win`):** On Windows 11 Setup USB / WinRE (and Hyper-V Gen 2 VMs), `enumerate_physical_disks`, `detect_boot_disk_numbers` (covering `GetSystemWindowsDirectoryW`, `PEBootRamdiskSourceDrive`, and `current_exe()`), `enumerate_volumes_on_disk`, and `probe_disk_layout` (basic GPT/MBR + dynamic system disk plain-GPT synthesis) run with imports restricted strictly to `kernel32.dll` and `advapi32.dll` (zero COM/WMI/GUI DLLs).
+2. **Windows raw-disk restore & non-mutating post-restore (`WinRawDiskBackend` + `post_restore`):** Refuses live OS and WinRE boot media, locks/dismounts existing volumes, wipes primary/backup GPT and releases partition handles before streaming, exercises `DeviceDsmAction_Trim` with aligned-zero fallback, writes fresh-GUID GPT/MBR + `IOCTL_DISK_UPDATE_PROPERTIES`, polls restored volumes strictly by `(target_disk_number, starting_offset)`, clears `MountedDevices` in the restored offline `SYSTEM` hive via `RegLoadKeyW`/`RegUnLoadKeyW`, and runs native `bcdboot.exe` without touching any co-attached original disk.
+3. **Linux raw block-device restore (`LinuxRawDiskBackend`):** Refuses mounted/boot disks via `/sys/block` + `/proc/self/mountinfo` and `O_RDWR | O_EXCL`, exercises `BLKDISCARD` with `BLKZEROOUT`/zero-write fallback, and reloads partitions cleanly via `BLKRRPART` (`0x125f`) on a real secondary block device (e.g., NixOS live ISO fallback).
+
+Latest result: not run yet.
+

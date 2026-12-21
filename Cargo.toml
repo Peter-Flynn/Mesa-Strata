@@ -4,6 +4,7 @@ members = [
     "crates/strata-proto",
     "crates/strata-zstream",
     "crates/strata-blockio",
+    "crates/strata-disk",
     "crates/strata-zfs",
     "crates/strata-zfsd",
     "crates/strata-netd",
@@ -20,6 +21,7 @@ rust-version = "1.90"
 
 [workspace.dependencies]
 strata-blockio = { path = "crates/strata-blockio" }
+strata-disk = { path = "crates/strata-disk" }
 strata-proto = { path = "crates/strata-proto" }
 strata-zstream = { path = "crates/strata-zstream" }
 strata-zfs = { path = "crates/strata-zfs" }

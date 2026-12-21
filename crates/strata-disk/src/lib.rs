@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: CC0-1.0
+
+//! Portable GPT/MBR disk layout, serialization/parsing, multi-partition disk restore planner,
+//! and WinRE-safe Windows + Linux raw-disk backends shared by `strata-svc` and `strata-restore`.
+
+pub mod gpt;
+pub mod layout;
+#[cfg(target_os = "linux")]
+pub mod linux;
+pub mod plan;
+#[cfg(windows)]
+pub mod win;
+
+pub use gpt::{GptTables, build_gpt_tables, build_mbr_sector, crc32_ieee, parse_gpt_from_sectors, parse_mbr_sector};
+pub use layout::{
+    DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
+    GPT_TYPE_MSR, GPT_TYPE_WINRE, PartitionRecord, PartitionRole, PartitionStyle, format_guid, new_guid_v4, parse_guid,
+};
+pub use plan::{
+    DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats, DiskRestoreTransport, FileDiskBackend,
+    RawDiskBackend, RestoreStats,
+};

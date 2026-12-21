@@ -1,0 +1,749 @@
+// SPDX-License-Identifier: CC0-1.0
+
+//! Portable multi-partition disk restore engine (`Full` and `Delta`), `RawDiskBackend` /
+//! `DiskRestoreTransport` traits, and a portable file-backed `FileDiskBackend`.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, bail, ensure};
+use strata_blockio::restore::{
+    BlockRestoreStats, BlockVerifyStats, RestoreTarget, RestoreTransport, restore_delta, restore_full, verify_target,
+};
+
+use crate::gpt::{build_gpt_tables, build_mbr_sector, parse_gpt_from_sectors, parse_mbr_sector};
+use crate::layout::{
+    DiskLayout, PartitionRecord, PartitionStyle, gpt_backup_reserved_sectors, gpt_first_usable_lba,
+    valid_logical_sector_size,
+};
+
+pub type RestoreStats = BlockRestoreStats;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskRestoreMode {
+    Full,
+    Delta,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskRestoreOptions {
+    pub mode: DiskRestoreMode,
+    pub verify: bool,
+    pub keep_guids: bool,
+    pub run_post_restore: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskRestoreStats {
+    pub partitions_restored: usize,
+    pub total_restore: RestoreStats,
+    pub total_verify: Option<BlockVerifyStats>,
+    pub applied_layout: DiskLayout,
+}
+
+pub trait RawDiskBackend {
+    type PartitionTarget<'a>: RestoreTarget
+    where
+        Self: 'a;
+
+    fn disk_size_bytes(&self) -> u64;
+    fn logical_sector_size(&self) -> u32;
+
+    fn existing_layout(&mut self) -> anyhow::Result<DiskLayout>;
+    fn wipe_partition_tables(&mut self) -> anyhow::Result<()>;
+    fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>>;
+    fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()>;
+    fn flush(&mut self) -> anyhow::Result<()>;
+
+    fn post_restore_os(&mut self, _layout: &DiskLayout, _cancel: &AtomicBool) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+pub trait DiskRestoreTransport {
+    type PartTransport<'a>: RestoreTransport
+    where
+        Self: 'a;
+
+    fn partition_transport(&mut self, part_name: &str) -> anyhow::Result<Self::PartTransport<'_>>;
+}
+
+fn check_cancel(cancel: &AtomicBool) -> anyhow::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        bail!("disk restore cancelled");
+    }
+    Ok(())
+}
+
+fn accumulate_restore(total: &mut RestoreStats, part: BlockRestoreStats) {
+    total.size_bytes = total.size_bytes.saturating_add(part.size_bytes);
+    if part.block_size != 0 {
+        total.block_size = part.block_size;
+    }
+    total.blocks_written = total.blocks_written.saturating_add(part.blocks_written);
+    total.blocks_discarded = total.blocks_discarded.saturating_add(part.blocks_discarded);
+    total.blocks_unchanged = total.blocks_unchanged.saturating_add(part.blocks_unchanged);
+    total.extents_received = total.extents_received.saturating_add(part.extents_received);
+}
+
+fn accumulate_verify(total: &mut BlockVerifyStats, part: BlockVerifyStats) {
+    total.blocks_checked = total.blocks_checked.saturating_add(part.blocks_checked);
+    total.bytes_checked = total.bytes_checked.saturating_add(part.bytes_checked);
+    total.l1_groups_checked = total.l1_groups_checked.saturating_add(part.l1_groups_checked);
+}
+
+pub struct DiskRestoreEngine;
+
+impl DiskRestoreEngine {
+    pub fn restore<B, X>(
+        backend: &mut B,
+        transport: &mut X,
+        layout: &DiskLayout,
+        opts: &DiskRestoreOptions,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<DiskRestoreStats>
+    where
+        B: RawDiskBackend,
+        X: DiskRestoreTransport,
+    {
+        check_cancel(cancel)?;
+        layout.check_target_compatibility(backend.disk_size_bytes(), backend.logical_sector_size())?;
+
+        let mut total_restore = RestoreStats::default();
+        let mut restored_geoms: Vec<(&PartitionRecord, u64, u32)> = Vec::with_capacity(layout.partitions.len());
+
+        let applied_layout = match opts.mode {
+            DiskRestoreMode::Full => {
+                // Wipe both primary and backup partition tables before writing any partition data
+                // so a crash or error mid-restore never leaves a half-written disk looking valid.
+                backend.wipe_partition_tables().context("wiping target disk partition tables")?;
+
+                for part in &layout.partitions {
+                    check_cancel(cancel)?;
+                    let st = {
+                        let mut target = backend
+                            .partition_target(part)
+                            .with_context(|| format!("opening partition target {:?}", part.part_name))?;
+                        let mut tx = transport
+                            .partition_transport(&part.part_name)
+                            .with_context(|| format!("opening restore transport for {:?}", part.part_name))?;
+                        restore_full(&mut tx, &mut target)
+                            .with_context(|| format!("full restore of partition {:?}", part.part_name))?
+                    };
+                    ensure!(
+                        st.size_bytes == part.length_bytes,
+                        "partition {:?} restored size {} does not match layout length {}",
+                        part.part_name,
+                        st.size_bytes,
+                        part.length_bytes
+                    );
+                    accumulate_restore(&mut total_restore, st);
+                    restored_geoms.push((part, st.size_bytes, st.block_size));
+                }
+
+                check_cancel(cancel)?;
+                let applied = if opts.keep_guids {
+                    layout.clone()
+                } else {
+                    layout.with_fresh_guids().context("generating fresh disk/partition GUIDs")?
+                };
+                backend.write_partition_tables(&applied).context("writing target disk partition tables")?;
+                backend.flush().context("flushing restored disk")?;
+                applied
+            }
+            DiskRestoreMode::Delta => {
+                let existing =
+                    backend.existing_layout().context("reading existing target partition layout for delta restore")?;
+                ensure!(
+                    existing.style == layout.style,
+                    "delta restore style mismatch: target disk is {:?}, snapshot layout is {:?}",
+                    existing.style,
+                    layout.style
+                );
+                ensure!(
+                    existing.logical_sector_size == layout.logical_sector_size,
+                    "delta restore logical sector size mismatch: target {} != layout {}",
+                    existing.logical_sector_size,
+                    layout.logical_sector_size
+                );
+                for want in &layout.partitions {
+                    let matched = existing
+                        .partitions
+                        .iter()
+                        .any(|cur| cur.start_offset == want.start_offset && cur.length_bytes == want.length_bytes);
+                    ensure!(
+                        matched,
+                        "delta restore refused: target disk lacks partition {:?} at exact range {}..+{}",
+                        want.part_name,
+                        want.start_offset,
+                        want.length_bytes
+                    );
+                }
+
+                for part in &layout.partitions {
+                    check_cancel(cancel)?;
+                    let st = {
+                        let mut target = backend
+                            .partition_target(part)
+                            .with_context(|| format!("opening partition target {:?}", part.part_name))?;
+                        let mut tx = transport
+                            .partition_transport(&part.part_name)
+                            .with_context(|| format!("opening restore transport for {:?}", part.part_name))?;
+                        restore_delta(&mut tx, &mut target)
+                            .with_context(|| format!("delta restore of partition {:?}", part.part_name))?
+                    };
+                    ensure!(
+                        st.size_bytes == part.length_bytes,
+                        "partition {:?} restored size {} does not match layout length {}",
+                        part.part_name,
+                        st.size_bytes,
+                        part.length_bytes
+                    );
+                    accumulate_restore(&mut total_restore, st);
+                    restored_geoms.push((part, st.size_bytes, st.block_size));
+                }
+
+                backend.flush().context("flushing delta-restored disk")?;
+                existing
+            }
+        };
+
+        let total_verify = if opts.verify {
+            let mut vtotal = BlockVerifyStats::default();
+            for &(part, size_bytes, block_size) in &restored_geoms {
+                check_cancel(cancel)?;
+                let mut target = backend
+                    .partition_target(part)
+                    .with_context(|| format!("opening partition target {:?} for verify", part.part_name))?;
+                let mut tx = transport
+                    .partition_transport(&part.part_name)
+                    .with_context(|| format!("opening transport for {:?} verify", part.part_name))?;
+                let vst = verify_target(&mut tx, &mut target, size_bytes, block_size, cancel)
+                    .with_context(|| format!("verifying partition {:?}", part.part_name))?;
+                accumulate_verify(&mut vtotal, vst);
+            }
+            Some(vtotal)
+        } else {
+            None
+        };
+
+        if opts.mode == DiskRestoreMode::Full && opts.run_post_restore {
+            check_cancel(cancel)?;
+            backend.post_restore_os(&applied_layout, cancel).context("running post-restore OS configuration")?;
+        }
+
+        Ok(DiskRestoreStats { partitions_restored: restored_geoms.len(), total_restore, total_verify, applied_layout })
+    }
+}
+
+static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
+
+/// Portable regular-file raw-disk backend useful for tests and offline disk-image restores.
+pub struct FileDiskBackend {
+    file: File,
+    disk_size_bytes: u64,
+    logical_sector_size: u32,
+    cancel: Arc<AtomicBool>,
+}
+
+impl FileDiskBackend {
+    pub fn new(
+        file: File,
+        disk_size_bytes: u64,
+        logical_sector_size: u32,
+        cancel: Arc<AtomicBool>,
+    ) -> anyhow::Result<Self> {
+        ensure!(valid_logical_sector_size(logical_sector_size), "invalid logical_sector_size {logical_sector_size}");
+        ensure!(
+            disk_size_bytes > 0 && disk_size_bytes.is_multiple_of(u64::from(logical_sector_size)),
+            "disk_size_bytes {disk_size_bytes} not aligned to {logical_sector_size}"
+        );
+        file.set_len(disk_size_bytes).context("sizing target disk image file")?;
+        Ok(Self { file, disk_size_bytes, logical_sector_size, cancel })
+    }
+
+    pub fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    fn read_at_exact(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(buf)
+    }
+
+    fn write_at_exact(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(data)
+    }
+
+    fn zero_bytes(&mut self, offset: u64, mut len: u64) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        while len > 0 {
+            let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
+            self.file.write_all(&ZERO_CHUNK[..n])?;
+            len -= n as u64;
+        }
+        Ok(())
+    }
+}
+
+pub struct FilePartitionSliceTarget<'a> {
+    backend: &'a mut FileDiskBackend,
+    part_offset: u64,
+    part_len: u64,
+}
+
+impl FilePartitionSliceTarget<'_> {
+    fn check_cancel(&self) -> strata_blockio::Result<()> {
+        if self.backend.cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+impl RestoreTarget for FilePartitionSliceTarget<'_> {
+    fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        if size_bytes != self.part_len {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "partition stream size {size_bytes} != layout partition length {}",
+                self.part_len
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        if offset >= self.part_len {
+            buf.fill(0);
+            return Ok(());
+        }
+        let avail = usize::try_from(self.part_len - offset).unwrap_or(buf.len()).min(buf.len());
+        let disk_off = self
+            .part_offset
+            .checked_add(offset)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition read offset overflow".into()))?;
+        self.backend.read_at_exact(disk_off, &mut buf[..avail])?;
+        buf[avail..].fill(0);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition write overflow".into()))?;
+        if end > self.part_len {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "partition write {offset}..{end} exceeds partition length {}",
+                self.part_len
+            )));
+        }
+        let disk_off = self
+            .part_offset
+            .checked_add(offset)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition write disk offset overflow".into()))?;
+        self.backend.write_at_exact(disk_off, data)?;
+        Ok(())
+    }
+
+    fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        self.check_cancel()?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero overflow".into()))?;
+        if end > self.part_len {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "partition zero {offset}..{end} exceeds partition length {}",
+                self.part_len
+            )));
+        }
+        let disk_off = self
+            .part_offset
+            .checked_add(offset)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero disk offset overflow".into()))?;
+        self.backend.zero_bytes(disk_off, len)?;
+        Ok(())
+    }
+
+    fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
+        self.check_cancel()
+    }
+}
+
+impl RawDiskBackend for FileDiskBackend {
+    type PartitionTarget<'a> = FilePartitionSliceTarget<'a>;
+
+    fn disk_size_bytes(&self) -> u64 {
+        self.disk_size_bytes
+    }
+
+    fn logical_sector_size(&self) -> u32 {
+        self.logical_sector_size
+    }
+
+    fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
+        let sector = u64::from(self.logical_sector_size);
+        let pri_bytes = (gpt_first_usable_lba(self.logical_sector_size) * sector) as usize;
+        let bkp_bytes = (gpt_backup_reserved_sectors(self.logical_sector_size) * sector) as usize;
+        let mut pri = vec![0u8; pri_bytes.min(self.disk_size_bytes as usize)];
+        self.read_at_exact(0, &mut pri).context("reading primary partition table sectors")?;
+
+        let has_protective =
+            pri.len() >= 512 && pri[510] == 0x55 && pri[511] == 0xaa && (0..4).any(|s| pri[446 + s * 16 + 4] == 0xee);
+        if has_protective && self.disk_size_bytes >= bkp_bytes as u64 {
+            let mut bkp = vec![0u8; bkp_bytes];
+            let bkp_off = self.disk_size_bytes - bkp_bytes as u64;
+            self.read_at_exact(bkp_off, &mut bkp).context("reading backup GPT sectors")?;
+            parse_gpt_from_sectors(self.logical_sector_size, self.disk_size_bytes, &pri, &bkp)
+        } else {
+            parse_mbr_sector(self.logical_sector_size, self.disk_size_bytes, &pri)
+        }
+    }
+
+    fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
+        let sector = u64::from(self.logical_sector_size);
+        let pri_bytes = (gpt_first_usable_lba(self.logical_sector_size) * sector).min(self.disk_size_bytes);
+        self.zero_bytes(0, pri_bytes).context("zeroing primary partition table region")?;
+
+        let bkp_bytes = (gpt_backup_reserved_sectors(self.logical_sector_size) * sector).min(self.disk_size_bytes);
+        let bkp_off = self.disk_size_bytes - bkp_bytes;
+        self.zero_bytes(bkp_off, bkp_bytes).context("zeroing backup GPT region")?;
+        self.flush()
+    }
+
+    fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
+        let end = part.end_offset()?;
+        ensure!(
+            end <= self.disk_size_bytes,
+            "partition {:?} ({}..{end}) exceeds target disk size {}",
+            part.part_name,
+            part.start_offset,
+            self.disk_size_bytes
+        );
+        Ok(FilePartitionSliceTarget { backend: self, part_offset: part.start_offset, part_len: part.length_bytes })
+    }
+
+    fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
+        match layout.style {
+            PartitionStyle::Gpt => {
+                let tables = build_gpt_tables(layout, self.disk_size_bytes)?;
+                self.write_at_exact(0, &tables.primary_region()).context("writing primary GPT region")?;
+                self.write_at_exact(tables.backup_entries_offset, &tables.backup_region())
+                    .context("writing backup GPT region")?;
+            }
+            PartitionStyle::Mbr => {
+                let mbr = build_mbr_sector(layout)?;
+                self.write_at_exact(0, &mbr).context("writing MBR sector")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> anyhow::Result<()> {
+        self.file.sync_all().context("syncing disk image file")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use strata_blockio::hash::{GROUP_BLOCKS, HASH_ZERO, block_count, block_len, canonical_hash, group_hash};
+    use strata_blockio::pipe::ReadOp;
+    use strata_blockio::restore::RestoreEvent;
+
+    use super::*;
+    use crate::layout::{DISK_LAYOUT_VERSION, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, ONE_MIB, PartitionRole, new_guid_v4};
+
+    const TEST_BS: u32 = 65_536;
+
+    struct MemDiskTransport {
+        parts: BTreeMap<String, Vec<u8>>,
+        fail_part: Option<String>,
+    }
+
+    struct MemPartTransport<'a> {
+        data: &'a [u8],
+        fail_mid_stream: bool,
+    }
+
+    impl MemPartTransport<'_> {
+        fn l0(&self) -> Vec<[u8; 16]> {
+            let bs = TEST_BS as usize;
+            let n = block_count(self.data.len() as u64, TEST_BS) as usize;
+            (0..n).map(|i| canonical_hash(&self.data[i * bs..((i + 1) * bs).min(self.data.len())])).collect()
+        }
+    }
+
+    impl RestoreTransport for MemPartTransport<'_> {
+        fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
+            let l0 = self.l0();
+            let s = start_index as usize;
+            let c = count as usize;
+            if level == 0 {
+                Ok(l0[s..(s + c).min(l0.len())].to_vec())
+            } else {
+                let gb = GROUP_BLOCKS as usize;
+                let mut l1 = Vec::new();
+                for chunk in l0.chunks(gb) {
+                    l1.push(group_hash(chunk));
+                }
+                Ok(l1[s..(s + c).min(l1.len())].to_vec())
+            }
+        }
+
+        fn stream_full(
+            &mut self,
+            on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+        ) -> strata_blockio::Result<()> {
+            let sz = self.data.len() as u64;
+            on_event(RestoreEvent::Ready { size_bytes: sz, block_size: TEST_BS })?;
+            let l0 = self.l0();
+            let bs = TEST_BS as usize;
+            for (i, &h) in l0.iter().enumerate() {
+                if self.fail_mid_stream && i == 1 {
+                    return Err(strata_blockio::Error::Transport("injected mid-stream failure".into()));
+                }
+                let off = (i as u64) * u64::from(TEST_BS);
+                if h == HASH_ZERO {
+                    on_event(RestoreEvent::Op(ReadOp::Discard {
+                        offset: off,
+                        len: block_len(sz, TEST_BS, i as u64) as u64,
+                    }))?;
+                } else {
+                    let chunk = self.data[i * bs..((i + 1) * bs).min(self.data.len())].to_vec();
+                    on_event(RestoreEvent::Op(ReadOp::Extent { offset: off, hashes: vec![h], data: chunk }))?;
+                }
+            }
+            Ok(())
+        }
+
+        fn stream_ranges(
+            &mut self,
+            ranges: &[(u64, u32)],
+            on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
+        ) -> strata_blockio::Result<()> {
+            let sz = self.data.len() as u64;
+            on_event(RestoreEvent::Ready { size_bytes: sz, block_size: TEST_BS })?;
+            let l0 = self.l0();
+            let bs = TEST_BS as usize;
+            for &(start, count) in ranges {
+                for i in 0..count {
+                    let b = (start + u64::from(i)) as usize;
+                    let off = (b as u64) * u64::from(TEST_BS);
+                    let h = l0[b];
+                    if h == HASH_ZERO {
+                        on_event(RestoreEvent::Op(ReadOp::Discard {
+                            offset: off,
+                            len: block_len(sz, TEST_BS, b as u64) as u64,
+                        }))?;
+                    } else {
+                        let chunk = self.data[b * bs..((b + 1) * bs).min(self.data.len())].to_vec();
+                        on_event(RestoreEvent::Op(ReadOp::Extent { offset: off, hashes: vec![h], data: chunk }))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl DiskRestoreTransport for MemDiskTransport {
+        type PartTransport<'a> = MemPartTransport<'a>;
+
+        fn partition_transport(&mut self, part_name: &str) -> anyhow::Result<Self::PartTransport<'_>> {
+            let data = self.parts.get(part_name).ok_or_else(|| anyhow::anyhow!("missing partition {part_name}"))?;
+            let fail = self.fail_part.as_deref() == Some(part_name);
+            Ok(MemPartTransport { data, fail_mid_stream: fail })
+        }
+    }
+
+    fn make_test_disk() -> (DiskLayout, MemDiskTransport) {
+        let mut p1 = vec![0u8; ONE_MIB as usize];
+        p1[..TEST_BS as usize].fill(0x11);
+        p1[3 * TEST_BS as usize..4 * TEST_BS as usize].fill(0x22);
+
+        let mut p2 = vec![0u8; (2 * ONE_MIB) as usize];
+        p2[..TEST_BS as usize].fill(0xaa);
+        p2[15 * TEST_BS as usize..16 * TEST_BS as usize].fill(0xbb);
+        p2[31 * TEST_BS as usize..32 * TEST_BS as usize].fill(0xcc);
+
+        let layout = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: 8 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            disk_guid: Some(new_guid_v4().unwrap()),
+            mbr_signature: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![
+                PartitionRecord {
+                    part_name: "p1_esp".into(),
+                    partition_number: 1,
+                    role: PartitionRole::Esp,
+                    start_offset: ONE_MIB,
+                    length_bytes: ONE_MIB,
+                    filesystem: Some("FAT32".into()),
+                    gpt_type_guid: Some(GPT_TYPE_ESP),
+                    gpt_part_guid: Some(new_guid_v4().unwrap()),
+                    gpt_attributes: 0,
+                    gpt_name: "EFI".into(),
+                    mbr_type: None,
+                    mbr_bootable: false,
+                    backup_volume_guid: None,
+                },
+                PartitionRecord {
+                    part_name: "p2_os".into(),
+                    partition_number: 2,
+                    role: PartitionRole::WindowsOs,
+                    start_offset: 2 * ONE_MIB,
+                    length_bytes: 2 * ONE_MIB,
+                    filesystem: Some("NTFS".into()),
+                    gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
+                    gpt_part_guid: Some(new_guid_v4().unwrap()),
+                    gpt_attributes: 0,
+                    gpt_name: "Windows".into(),
+                    mbr_type: None,
+                    mbr_bootable: false,
+                    backup_volume_guid: None,
+                },
+            ],
+        };
+        let mut parts = BTreeMap::new();
+        parts.insert("p1_esp".into(), p1);
+        parts.insert("p2_os".into(), p2);
+        (layout, MemDiskTransport { parts, fail_part: None })
+    }
+
+    #[test]
+    fn full_restore_to_larger_disk_fresh_guids_verify_and_delta_rollback() {
+        let (layout, mut transport) = make_test_disk();
+        let tmp = tempfile::tempfile().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let target_size = 16 * ONE_MIB;
+        let mut backend = FileDiskBackend::new(tmp, target_size, 512, Arc::clone(&cancel)).unwrap();
+
+        let opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Full,
+            verify: true,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+        let stats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel).unwrap();
+        assert_eq!(stats.partitions_restored, 2);
+        assert_ne!(stats.applied_layout.disk_guid, layout.disk_guid);
+        assert!(stats.total_verify.is_some());
+        assert_eq!(stats.total_verify.unwrap().bytes_checked, 3 * ONE_MIB);
+
+        // Verify on-disk primary + backup GPT headers and CRC32s parse cleanly at the larger target size.
+        let parsed = backend.existing_layout().unwrap();
+        assert_eq!(parsed.disk_guid, stats.applied_layout.disk_guid);
+        assert_eq!(parsed.disk_size_bytes, target_size);
+        assert_eq!(parsed.partitions.len(), 2);
+
+        // Verify exact partition bytes on disk.
+        let mut got_p2 = vec![0u8; (2 * ONE_MIB) as usize];
+        backend.read_at_exact(2 * ONE_MIB, &mut got_p2).unwrap();
+        assert_eq!(got_p2, transport.parts["p2_os"]);
+
+        // Delta rollback: mutate one block in p2_os, run Delta restore with --verify, confirm only 1 block written.
+        backend.write_at_exact(2 * ONE_MIB + 5 * u64::from(TEST_BS), &vec![0x55u8; TEST_BS as usize]).unwrap();
+        let delta_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Delta,
+            verify: true,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+        let dstats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
+        assert_eq!(dstats.total_restore.blocks_written, 0);
+        assert_eq!(dstats.total_restore.blocks_discarded, 1);
+        assert!(dstats.total_restore.blocks_unchanged > 0);
+        // Delta keeps existing GUIDs untouched.
+        assert_eq!(dstats.applied_layout.disk_guid, parsed.disk_guid);
+
+        // Corrupt one non-zero block and confirm Delta fetches exactly 1 block.
+        backend.write_at_exact(2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
+        let dstats2 = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
+        assert_eq!(dstats2.total_restore.blocks_written, 1);
+
+        // Mismatched partition offsets must fail loudly in Delta mode.
+        let mut shifted = layout.clone();
+        shifted.partitions[1].start_offset += ONE_MIB;
+        assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &shifted, &delta_opts, &cancel).is_err());
+    }
+
+    #[test]
+    fn verify_detects_on_disk_corruption() {
+        struct CorruptOnFlush {
+            inner: FileDiskBackend,
+            corrupt_offset: u64,
+        }
+
+        impl RawDiskBackend for CorruptOnFlush {
+            type PartitionTarget<'a> = FilePartitionSliceTarget<'a>;
+            fn disk_size_bytes(&self) -> u64 {
+                self.inner.disk_size_bytes()
+            }
+            fn logical_sector_size(&self) -> u32 {
+                self.inner.logical_sector_size()
+            }
+            fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
+                self.inner.existing_layout()
+            }
+            fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
+                self.inner.wipe_partition_tables()
+            }
+            fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
+                self.inner.partition_target(part)
+            }
+            fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
+                self.inner.write_partition_tables(layout)
+            }
+            fn flush(&mut self) -> anyhow::Result<()> {
+                self.inner.write_at_exact(self.corrupt_offset, &[0xff])?;
+                self.inner.flush()
+            }
+        }
+
+        let (layout, mut transport) = make_test_disk();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inner = FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
+        let mut backend = CorruptOnFlush { inner, corrupt_offset: 2 * ONE_MIB + 123 };
+        let opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Full,
+            verify: true,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+        let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)
+            .expect_err("verify must catch on-disk bit flip");
+        assert!(format!("{err:#}").contains("verification mismatch"), "{err:#}");
+    }
+
+    #[test]
+    fn mid_write_failure_leaves_gpt_wiped() {
+        let (layout, mut transport) = make_test_disk();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut backend =
+            FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
+
+        // Seed a valid pre-existing GPT on the target disk first.
+        backend.write_partition_tables(&layout).unwrap();
+        assert!(backend.existing_layout().is_ok());
+
+        transport.fail_part = Some("p2_os".into());
+        let opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Full,
+            verify: false,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+        assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel).is_err());
+        assert!(backend.existing_layout().is_err(), "failed full restore must leave partition tables wiped");
+    }
+}

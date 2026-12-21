@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 strata-blockio = { path = "../crates/strata-blockio" }
+strata-disk = { path = "../crates/strata-disk" }
 strata-proto = { path = "../crates/strata-proto" }
 strata-svc = { path = "../crates/strata-svc" }
 strata-zstream = { path = "../crates/strata-zstream" }
@@ -71,6 +72,13 @@ bench = false
 [[bin]]
 name = "opal_discovery"
 path = "fuzz_targets/opal_discovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpt_layout"
+path = "fuzz_targets/gpt_layout.rs"
 test = false
 doc = false
 bench = false
