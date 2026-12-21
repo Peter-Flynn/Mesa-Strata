@@ -45,6 +45,19 @@ Prefer **minimal, lean, high-signal in-repo tests**. Avoid bloated test harnesse
 
 ## Comments and safety annotations
 
-- **Default to minimal, high-signal comments:** Only comment non-obvious invariants (ordering requirements, OS/ZFS/crate quirks, intentional early drops, protocol/format layouts, or magic-number origins). Delete comments that merely restate code, and keep comments updated when code changes.
-- **Rust safety (mandatory):** Every `unsafe` block and `unsafe impl` must carry a `// SAFETY:` comment stating why its invariants hold, and every `unsafe fn` must have a `# Safety` section stating what callers must uphold.
-- **C KMDF (`strata-drv`, mandatory):** Every kernel function, dispatch routine, and WDF callback must carry accurate SAL annotations (`_IRQL_requires_max_`, `_IRQL_requires_`, `_In_`, `_Out_`, lock/rundown annotations, etc.), plus concise invariant comments wherever IRQL, rundown protection, lock ordering, or non-paged pool constraints are not already expressed by SAL.
+The default is no comment. Doc comments (`///` and `//!`) count as comments: public items do not get docs just for being public.
+
+A comment stays only when it clears a high bar on one of these:
+- The code is genuinely unintuitive and the comment is load-bearing: an ordering requirement (for example, creating the new cursor bookmark before destroying the old one), a quirk of ZFS, Linux, Windows, or a crate being worked around, an early `drop` that releases a lock, handle, or buffer on purpose, or a constraint another module or crate relies on.
+- It aids comprehension far beyond its length: a `//!` module header describing an algorithm, state machine, or on-disk/on-wire layout, or a legend for struct fields or enum variants whose names alone do not carry it.
+- It explains a magic number: where the value comes from (a measurement, specification, format limit, or API contract), not what the constant is called.
+
+Two kinds of safety annotations are mandatory:
+- **Rust:** Every `unsafe` block and `unsafe impl` must carry a `// SAFETY:` comment stating why its invariants hold, and every `unsafe fn` must have a `# Safety` section stating what callers must uphold.
+- **C KMDF (`strata-drv`):** Every kernel function, dispatch routine, and WDF callback must carry accurate SAL annotations (`_IRQL_requires_max_`, `_IRQL_requires_`, `_In_`, `_Out_`, lock/rundown annotations, etc.), plus concise invariant comments wherever IRQL, rundown protection, lock ordering, or non-paged pool constraints are not already expressed by SAL.
+
+Delete any comment that reading the code makes redundant, however true it is: restating a name, type, or value, narrating what the next lines plainly do, summarizing a short function, or repeating a comment elsewhere.
+
+Write comments to be understood first by a future AI agent with zero context, then by humans. State facts and causes plainly, name the concrete thing (the function, ZFS/kernel/Windows behavior, or measured figure and its conditions), and place multi-line explanations above the code rather than trailing it.
+
+When code changes, update or delete every comment it affects: a wrong comment is worse than none.
