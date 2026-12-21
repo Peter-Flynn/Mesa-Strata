@@ -46,9 +46,9 @@ use crate::ops::{
     BlockOpenError, IN_PROGRESS_PROP, ListSourcesError, LocatedSource, RoClone, SourceSet, SourceTree, blk_source_kind,
     check_block_head_of, check_part_ds_len, destroy_ckpt_snapshots, finalize_block_rebase, finalize_head,
     finalize_rebase, full, is_ancestor, kind_matches, kind_of, list_client_sources, locate_source, open_block_write,
-    open_disk_part_write, open_disk_write, parse_and_validate_layout, prune, read_layout_at, rollback_block_member,
-    rollback_disk_member, set_block_rebase, set_layout_readonly, set_rebase, sibling, snapshot_info, sweep_clones,
-    take_ckpt_snapshot, write_layout_atomic,
+    open_disk_part_write, open_disk_write, parse_and_validate_layout, parse_ckpt_snapshot_name, prune, read_layout_at,
+    rollback_block_member, rollback_disk_member, set_block_rebase, set_layout_readonly, set_rebase, sibling,
+    snapshot_info, sweep_clones, take_ckpt_snapshot, write_layout_atomic,
 };
 
 const BUSY_RETRY_MS: u32 = 30_000;
@@ -2745,8 +2745,24 @@ impl Conn {
         }
         if let Ok(children) = zfs.children(&db.target_ds) {
             for child in children {
-                if let Err(e) = destroy_ckpt_snapshots(zfs, &child, false) {
-                    log::warn!("{child}: destroying checkpoint snapshots after commit: {e}");
+                if child.rsplit('/').next().is_some_and(|leaf| layout_parts.contains(leaf)) {
+                    if let Err(e) = destroy_ckpt_snapshots(zfs, &child, false) {
+                        log::warn!("{child}: destroying checkpoint snapshots after commit: {e}");
+                    }
+                } else {
+                    // An omitted partition carrying @ckpt-* holds uncommitted resumed writes (or an
+                    // unused rebase copy); roll it back to its committed head and 0400, or destroy it.
+                    match zfs.snapshots(&child, &[]) {
+                        Ok(snaps) if snaps.iter().any(|s| parse_ckpt_snapshot_name(&s.name).is_some()) => {
+                            if let Err(e) = rollback_block_member(zfs, &self.srv.mount, &child, true) {
+                                log::warn!("{child}: rolling back omitted partition after commit: {e}");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            log::warn!("{child}: listing snapshots on omitted partition after commit: {e}");
+                        }
+                    }
                 }
             }
         }
@@ -3513,5 +3529,170 @@ mod tests {
 
         drop(ro);
         ro_t.join().unwrap();
+    }
+
+    #[test]
+    fn disk_commit_rolls_back_resumed_omitted_partitions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, srv, rw_seed, _) = test_server(8);
+        srv.zfs.create("tank/strata", &[]).unwrap();
+        srv.zfs.create("tank/strata/_clones", &[]).unwrap();
+        srv.zfs.create("tank/strata/nas", &[]).unwrap();
+        srv.zfs.create("tank/strata/nas/ds", &[]).unwrap();
+        srv.zfs.create("tank/strata/nas/blk", &[]).unwrap();
+
+        let connect_rw = || {
+            let (a, b) = LocalSock::pair().unwrap();
+            let s2 = srv.clone();
+            let t = std::thread::spawn(move || {
+                let mut c = Conn::new(s2, b);
+                let _ = c.run();
+                c.cleanup();
+            });
+            let ZResp::ServerKey { pubkey: spk } = rpc(&a, &ZReq::GetServerKey) else { panic!("ServerKey") };
+            let ZResp::Challenge { nonce } = rpc(&a, &ZReq::Challenge) else { panic!("Challenge") };
+            let ekm = TlsEkm([0x44; 32]);
+            let msg = client_auth_message(&Ed25519PublicKey(spk), &ekm, &nonce);
+            let sig = rw_seed.sign(msg.as_slice());
+            let resp = rpc(
+                &a,
+                &ZReq::VerifyClient {
+                    version: 1,
+                    client: "nas".into(),
+                    tls_ekm: ekm,
+                    pubkey: rw_seed.public_key().0,
+                    sig,
+                },
+            );
+            assert_eq!(resp, ZResp::Authenticated { version: 1, role: Role::ReadWrite });
+            (a, t)
+        };
+
+        let geom = BlockGeometry { size_bytes: 4096, block_size: 4096 };
+        let b1 = vec![0x11u8; 4096];
+        let b2 = vec![0x22u8; 4096];
+        let b2_dirty = vec![0xAAu8; 4096];
+        let b3_new = vec![0xBBu8; 4096];
+        let b1_gen2 = vec![0x33u8; 4096];
+
+        let write_part = |sock: &LocalSock, part: &str, data: &[u8], finish: bool, ckpt: bool| {
+            assert!(matches!(
+                rpc(sock, &ZReq::SelectPartition { part: part.into(), geometry: geom }),
+                ZResp::PartitionReady { .. }
+            ));
+            sock.send(&ZReq::StartBlockWrite.encode().unwrap(), &[]).unwrap();
+            let rcv = sock.recv().unwrap().unwrap();
+            assert_eq!(ZResp::decode(&rcv.msg).unwrap(), ZResp::BlockWriteReady);
+            let mut pipe_w = std::fs::File::from(rcv.fds.into_iter().next().unwrap());
+            let hash = strata_blockio::hash::canonical_hash(data);
+            WriteOp::Extent { offset: 0, hashes: vec![hash], data: data.to_vec() }.write_to(&mut pipe_w).unwrap();
+            if ckpt {
+                WriteOp::Checkpoint { seq: 1 }.write_to(&mut pipe_w).unwrap();
+                assert_eq!(rpc(sock, &ZReq::BlockCheckpoint { seq: 1 }), ZResp::CheckpointAck { seq: 1 });
+            }
+            if finish {
+                WriteOp::Finish.write_to(&mut pipe_w).unwrap();
+            }
+            drop(pipe_w);
+        };
+
+        // Gen 1: commit p1_esp (0x11) and p2_os (0x22).
+        let (rw, rw_t) = connect_rw();
+        assert!(matches!(
+            rpc(
+                &rw,
+                &ZReq::BeginBackup {
+                    source: "sysdisk".into(),
+                    kind: SourceKind::Disk,
+                    raw: false,
+                    geometry: None,
+                    base_gen: None,
+                },
+            ),
+            ZResp::Ready { server_gen: 0, in_progress: false, .. }
+        ));
+        let layout1 = br#"{"diskSizeBytes":8192,"partitions":[{"partName":"p1_esp"},{"partName":"p2_os"}]}"#;
+        assert_eq!(rpc(&rw, &ZReq::PutDiskLayoutChunk { data: layout1.to_vec(), final_chunk: true }), ZResp::Ok);
+        write_part(&rw, "p1_esp", &b1, true, false);
+        write_part(&rw, "p2_os", &b2, true, false);
+        let ZResp::Committed { snapshot: snap1 } = rpc(&rw, &ZReq::Commit { generation: 1, interval_secs: None })
+        else {
+            panic!("expected Gen 1 Committed");
+        };
+        drop(rw);
+        rw_t.join().unwrap();
+
+        // Gen 2 attempt 1: checkpoint brand-new p3_new (0 committed snaps) and existing p2_os
+        // (1 committed snap, leaving p2_os mode 0600 with uncommitted 0xAA), then disconnect.
+        let (rw, rw_t) = connect_rw();
+        assert!(matches!(
+            rpc(
+                &rw,
+                &ZReq::BeginBackup {
+                    source: "sysdisk".into(),
+                    kind: SourceKind::Disk,
+                    raw: false,
+                    geometry: None,
+                    base_gen: None,
+                },
+            ),
+            ZResp::Ready { server_gen: 1, in_progress: false, .. }
+        ));
+        let layout2a = br#"{"diskSizeBytes":12288,"partitions":[{"partName":"p1_esp"},{"partName":"p2_os"},{"partName":"p3_new"}]}"#;
+        assert_eq!(rpc(&rw, &ZReq::PutDiskLayoutChunk { data: layout2a.to_vec(), final_chunk: true }), ZResp::Ok);
+        write_part(&rw, "p3_new", &b3_new, true, false);
+        // Selecting p2_os takes @ckpt-1 on p3_new; checkpointing p2_os takes @ckpt-1 while writable.
+        write_part(&rw, "p2_os", &b2_dirty, false, true);
+        drop(rw);
+        rw_t.join().unwrap();
+
+        // Gen 2 resume: upload new layout omitting both p2_os and p3_new, write p1_esp, and commit.
+        let (rw, rw_t) = connect_rw();
+        assert!(matches!(
+            rpc(
+                &rw,
+                &ZReq::BeginBackup {
+                    source: "sysdisk".into(),
+                    kind: SourceKind::Disk,
+                    raw: false,
+                    geometry: None,
+                    base_gen: None,
+                },
+            ),
+            ZResp::Ready { server_gen: 1, in_progress: true, .. }
+        ));
+        let layout2b = br#"{"diskSizeBytes":4096,"partitions":[{"partName":"p1_esp"}]}"#;
+        assert_eq!(rpc(&rw, &ZReq::PutDiskLayoutChunk { data: layout2b.to_vec(), final_chunk: true }), ZResp::Ok);
+        write_part(&rw, "p1_esp", &b1_gen2, true, false);
+        let ZResp::Committed { snapshot: snap2 } = rpc(&rw, &ZReq::Commit { generation: 2, interval_secs: None })
+        else {
+            panic!("expected Gen 2 Committed");
+        };
+        drop(rw);
+        rw_t.join().unwrap();
+
+        let p1_ds = "tank/strata/nas/blk/sysdisk/p1_esp";
+        let p2_ds = "tank/strata/nas/blk/sysdisk/p2_os";
+        let p3_ds = "tank/strata/nas/blk/sysdisk/p3_new";
+
+        // 0-committed-snapshot omitted partition is destroyed.
+        assert!(!srv.zfs.exists(p3_ds).unwrap(), "0-snapshot omitted partition {p3_ds} must be destroyed");
+
+        // Committed omitted partition has zero @ckpt-* snapshots, rolled-back Gen 1 data, and mode 0400.
+        let p2_snaps: Vec<String> = srv.zfs.snapshots(p2_ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(p2_snaps, vec![snap1.clone()]);
+        let p2_dir = srv.zfs.dataset_dir(p2_ds).unwrap();
+        assert_eq!(std::fs::read(p2_dir.join("data")).unwrap(), b2);
+        for name in ["data", "hashes", "hashes.l1"] {
+            let mode = std::fs::metadata(p2_dir.join(name)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o400, "{p2_ds}/{name} expected mode 0400, got {mode:#o}");
+        }
+
+        // Included partition carries both committed snapshots, zero @ckpt-*, and Gen 2 data.
+        let p1_snaps: Vec<String> = srv.zfs.snapshots(p1_ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(p1_snaps, vec![snap1, snap2]);
+        let p1_dir = srv.zfs.dataset_dir(p1_ds).unwrap();
+        assert_eq!(std::fs::read(p1_dir.join("data")).unwrap(), b1_gen2);
     }
 }
