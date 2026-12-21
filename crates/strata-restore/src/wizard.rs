@@ -283,11 +283,67 @@ pub fn print_linux_post_restore_hint(layout: &DiskLayout, target: &Path) {
     println!("       bcdboot W:\\Windows /s S: /f {fw}");
 }
 
+const MAX_PROMPT_LINE_BYTES: usize = 4096;
+const MAX_SECRET_LINE_BYTES: usize = 256;
+
 fn check_cancel(cancel: &AtomicBool) -> anyhow::Result<()> {
     if cancel.load(Ordering::Acquire) {
         bail!("cancelled by user");
     }
     Ok(())
+}
+
+fn read_bounded_line<R: BufRead>(
+    input: &mut R,
+    buf: &mut [u8],
+    max_len: usize,
+    cancel: &AtomicBool,
+    label: &str,
+) -> anyhow::Result<usize> {
+    debug_assert!(buf.len() > max_len);
+    let mut len = 0usize;
+    let mut saw_any = false;
+    loop {
+        check_cancel(cancel)?;
+        let avail = match input.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                check_cancel(cancel)?;
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {label}")),
+        };
+        if avail.is_empty() {
+            if !saw_any {
+                bail!("end of input (aborted)");
+            }
+            break;
+        }
+        saw_any = true;
+        let (chunk, done) = match avail.iter().position(|&b| b == b'\n') {
+            Some(nl) => (&avail[..nl], true),
+            None => (avail, false),
+        };
+        let consume = if done { chunk.len() + 1 } else { chunk.len() };
+        let payload = if done { chunk.strip_suffix(b"\r").unwrap_or(chunk) } else { chunk };
+        let space = buf.len() - len;
+        let take = payload.len().min(space);
+        buf[len..len + take].copy_from_slice(&payload[..take]);
+        len += take;
+        let overflowed = payload.len() > space;
+        input.consume(consume);
+        if overflowed || (!done && len > max_len && !(len == max_len + 1 && buf[max_len] == b'\r')) {
+            bail!("{label} exceeds {max_len} bytes");
+        }
+        if done {
+            break;
+        }
+    }
+    if len > 0 && buf[len - 1] == b'\r' {
+        len -= 1;
+    }
+    ensure!(len <= max_len, "{label} exceeds {max_len} bytes");
+    Ok(len)
 }
 
 fn read_line_trimmed<R: BufRead, W: Write>(
@@ -299,31 +355,23 @@ fn read_line_trimmed<R: BufRead, W: Write>(
     check_cancel(cancel)?;
     write!(out, "{prompt}")?;
     out.flush()?;
-    let mut line = String::new();
-    let n = input.read_line(&mut line).context("reading console input")?;
-    check_cancel(cancel)?;
-    if n == 0 {
-        bail!("end of input (aborted)");
-    }
-    Ok(line.trim().to_string())
+    let mut buf = [0u8; MAX_PROMPT_LINE_BYTES + 1];
+    let n = read_bounded_line(input, &mut buf, MAX_PROMPT_LINE_BYTES, cancel, "console input")?;
+    let text = std::str::from_utf8(&buf[..n]).context("console input must be valid UTF-8")?;
+    Ok(text.trim().to_string())
 }
 
-fn read_secret_line<R: BufRead, W: Write>(
+fn read_secret_line_into<R: BufRead, W: Write>(
     input: &mut R,
     out: &mut W,
     prompt: &str,
+    buf: &mut [u8; MAX_SECRET_LINE_BYTES + 1],
     cancel: &AtomicBool,
-) -> anyhow::Result<Zeroizing<String>> {
+) -> anyhow::Result<usize> {
     check_cancel(cancel)?;
     write!(out, "{prompt}")?;
     out.flush()?;
-    let mut line = Zeroizing::new(String::with_capacity(256));
-    let n = input.read_line(&mut line).context("reading secret console input")?;
-    check_cancel(cancel)?;
-    if n == 0 {
-        bail!("end of input (aborted)");
-    }
-    Ok(line)
+    read_bounded_line(input, buf, MAX_SECRET_LINE_BYTES, cancel, "secret console input")
 }
 
 fn prompt_with_default<R: BufRead, W: Write>(
@@ -410,7 +458,6 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
     writeln!(out, "All traffic uses TLS 1.3 Server-RPK + Ed25519 (Role::RestoreOnly).")?;
     writeln!(out)?;
 
-    // Step 1: Connection settings and authentication.
     writeln!(out, "[Step 1/4] Server & Authentication")?;
     let server = prompt_with_default(&mut input, &mut out, "Server (host:port)", defaults.server.as_deref(), &cancel)?;
     let server_pk = loop {
@@ -446,10 +493,14 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
             let method = prompt_number(&mut input, &mut out, "Select auth method", 1, 2, Some(1), &cancel)?;
             match method {
                 1 => loop {
-                    let raw = read_secret_line(&mut input, &mut out, "Restore token: ", &cancel)?;
-                    match RestoreToken::parse(&raw) {
-                        Ok(tok) => break tok.derive_seed(),
-                        Err(e) => writeln!(out, "  Invalid restore token: {e}")?,
+                    let mut raw = Zeroizing::new([0u8; MAX_SECRET_LINE_BYTES + 1]);
+                    let n = read_secret_line_into(&mut input, &mut out, "Restore token: ", &mut raw, &cancel)?;
+                    match std::str::from_utf8(&raw[..n]) {
+                        Ok(text) => match RestoreToken::parse(text) {
+                            Ok(tok) => break tok.derive_seed(),
+                            Err(e) => writeln!(out, "  Invalid restore token: {e}")?,
+                        },
+                        Err(_) => writeln!(out, "  Invalid restore token: input must be valid UTF-8")?,
                     }
                 },
                 2 => loop {
@@ -475,7 +526,6 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
     writeln!(out, "Authenticated (role: {:?}).", client.role())?;
     writeln!(out)?;
 
-    // Step 2: Select source & snapshot, then display layout.
     writeln!(out, "[Step 2/4] Select Backup Source & Snapshot")?;
     let sources = client.list_sources()?;
     ensure!(!sources.is_empty(), "server holds no backup sources for client {client_name:?}");
@@ -543,6 +593,10 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
             client.close();
             bail!("confirmation did not match; restore aborted");
         }
+        writeln!(out, "Starting restore...")?;
+        out.flush()?;
+        drop(out);
+        drop(input);
 
         let mut target = open_volume_target(&target_spec, Arc::clone(&cancel))?;
         let mut transport = client.block_transport(&source.name, &snap.name, None);
@@ -558,31 +612,32 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
         };
         drop(target);
         client.close();
-        writeln!(
-            out,
+        println!(
             "Restored {} ({} blocks written, {} discarded, {} unchanged).",
             format_bytes(st.size_bytes),
             st.blocks_written,
             st.blocks_discarded,
             st.blocks_unchanged,
-        )?;
+        );
         if let Some(v) = vst {
-            writeln!(out, "Verified {} ({} blocks).", format_bytes(v.bytes_checked), v.blocks_checked)?;
+            println!("Verified {} ({} blocks).", format_bytes(v.bytes_checked), v.blocks_checked);
         }
         return Ok(());
     }
 
-    // Disk source flow.
     let layout = client.get_disk_layout(&source.name, &snap.name)?;
     writeln!(out)?;
     write!(out, "{}", format_layout_summary(&layout))?;
     writeln!(out)?;
 
-    // Step 3: Local physical disk selection.
     writeln!(out, "[Step 3/4] Select Target Physical Disk")?;
     let disks = enumerate_local_disks()?;
     ensure!(!disks.is_empty(), "no local physical disks detected (load storage drivers with drvload if in WinRE)");
     write!(out, "{}", format_local_disks_table(&disks, Some(&layout), true))?;
+    ensure!(
+        disks.iter().any(|d| disk_refusal_tags(d, Some(&layout)).is_empty()),
+        "no eligible target disk found (load storage drivers with drvload in WinRE or attach a compatible disk)"
+    );
 
     let chosen_disk = loop {
         let idx = prompt_number(&mut input, &mut out, "Select target disk", 1, disks.len(), None, &cancel)? - 1;
@@ -596,7 +651,6 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
     };
     writeln!(out)?;
 
-    // Step 4: Mode, verify, summary, and exact typed confirmation.
     writeln!(out, "[Step 4/4] Mode & Confirmation")?;
     writeln!(out, "  1) Full  (wipes target GPT/MBR, restores all partitions, fresh GUIDs, runs bcdboot on Windows)")?;
     writeln!(out, "  2) Delta (rolls back differing 64 KiB blocks in-place on matching partitions; keeps GUIDs)")?;
@@ -662,11 +716,7 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
         {
             let mut backend =
                 strata_disk::linux::LinuxRawDiskBackend::open(&chosen_disk.device_path, Arc::clone(&cancel))?;
-            let stats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?;
-            if mode == DiskRestoreMode::Full {
-                print_linux_post_restore_hint(&layout, &chosen_disk.device_path);
-            }
-            stats
+            DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -677,6 +727,10 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
 
     client.close();
     print!("{}", format_disk_restore_result(&stats));
+    #[cfg(target_os = "linux")]
+    if mode == DiskRestoreMode::Full {
+        print_linux_post_restore_hint(&layout, &chosen_disk.device_path);
+    }
     Ok(())
 }
 
@@ -743,5 +797,42 @@ mod tests {
             disk_refusal_tags(&make_disk(4 * ONE_MIB, 4096, true), Some(&layout)),
             vec!["[BOOT MEDIUM - REFUSED]", "[TOO SMALL]", "[SECTOR MISMATCH]"]
         );
+    }
+
+    #[test]
+    fn bounded_secret_line_respects_limit_and_interrupt_cancel() {
+        struct InterruptingReader<'a>(&'a AtomicBool);
+        impl io::Read for InterruptingReader<'_> {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Release);
+                Err(io::Error::new(io::ErrorKind::Interrupted, "SIGINT"))
+            }
+        }
+        impl BufRead for InterruptingReader<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.0.store(true, Ordering::Release);
+                Err(io::Error::new(io::ErrorKind::Interrupted, "SIGINT"))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let mut buf = Zeroizing::new([0u8; MAX_SECRET_LINE_BYTES + 1]);
+
+        // Exact 256-byte secret with CRLF succeeds cleanly.
+        let mut ok_in = io::Cursor::new(format!("{}\r\n", "A".repeat(MAX_SECRET_LINE_BYTES)));
+        let n = read_secret_line_into(&mut ok_in, &mut out, "", &mut buf, &cancel).unwrap();
+        assert_eq!(n, MAX_SECRET_LINE_BYTES);
+
+        // 257-byte secret is rejected without allocating or overflowing.
+        let mut too_big = io::Cursor::new(format!("{}\n", "B".repeat(MAX_SECRET_LINE_BYTES + 1)));
+        let err = read_secret_line_into(&mut too_big, &mut out, "", &mut buf, &cancel).unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+
+        // EINTR after signal sets cancel returns cancellation error immediately.
+        let mut intr = InterruptingReader(&cancel);
+        let err = read_secret_line_into(&mut intr, &mut out, "", &mut buf, &cancel).unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
     }
 }

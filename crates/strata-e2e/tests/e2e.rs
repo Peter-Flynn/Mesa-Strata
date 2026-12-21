@@ -2139,9 +2139,9 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         ensure!(snaps.len() == 2 && snaps[0].name == out1.snapshot && snaps[1].name == out2.snapshot);
 
         // Full restore via FileRestoreTarget must match img2 byte for byte (with --verify).
-        let no_cancel = std::sync::atomic::AtomicBool::new(false);
+        let no_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let full_path = w.path("svc-full.img");
-        let mut full_target = FileRestoreTarget::new(&full_path);
+        let mut full_target = FileRestoreTarget::new(&full_path, Arc::clone(&no_cancel));
         let full_st =
             run_block_restore(&mut sess, "winvol", &out2.snapshot, &mut full_target, false, true, false, &no_cancel)?;
         ensure!(full_st.size_bytes == img2.len() as u64 && full_st.blocks_written > 0);
@@ -2152,7 +2152,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         (out1.snapshot, out2.snapshot)
     };
 
-    let no_cancel = std::sync::atomic::AtomicBool::new(false);
+    let no_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // 2. Role::RestoreOnly via ephemeral RestoreToken: reject --replace before mutating target,
     //    succeed on --delta restore, and verify corrupted-block XXH3-128 rejection.
@@ -2165,7 +2165,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         let sentinel = b"untouched-target-sentinel";
         let replace_path = w.path("svc-ro-replace.img");
         std::fs::write(&replace_path, sentinel)?;
-        let mut replace_target = FileRestoreTarget::new(&replace_path);
+        let mut replace_target = FileRestoreTarget::new(&replace_path, Arc::clone(&no_cancel));
         let err = run_block_restore(&mut ro_sess, "winvol", &s1, &mut replace_target, false, false, true, &no_cancel)
             .expect_err("RestoreOnly --replace must be rejected");
         ensure!(err.to_string().contains("--replace requires a ReadWrite key"), "{err}");
@@ -2176,7 +2176,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         let mut local = img1.clone();
         local[16 * bs as usize..17 * bs as usize].fill(0xEE);
         std::fs::write(&delta_path, &local)?;
-        let mut delta_target = FileRestoreTarget::new(&delta_path);
+        let mut delta_target = FileRestoreTarget::new(&delta_path, Arc::clone(&no_cancel));
         let d_st = run_block_restore(&mut ro_sess, "winvol", &s2, &mut delta_target, true, true, false, &no_cancel)?;
         ensure!(d_st.blocks_unchanged > 0 && d_st.blocks_discarded >= 1, "expected delta savings: {d_st:?}");
         ensure!(std::fs::read(&delta_path)? == img2, "RestoreOnly --delta mismatch");
@@ -2205,7 +2205,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         // Block 2 is non-zero (0xAA) in img2; mutating it forces a Ranges Extent fetch for block 2.
         sentinel[2 * bs as usize..3 * bs as usize].fill(0x99);
         std::fs::write(&corrupt_path, &sentinel)?;
-        let mut target = FileRestoreTarget::new(&corrupt_path);
+        let mut target = FileRestoreTarget::new(&corrupt_path, Arc::clone(&no_cancel));
         let err = run_block_restore(&mut bad_sess, "winvol", &s2, &mut target, true, false, false, &no_cancel)
             .expect_err("corrupted block must fail XXH3-128 verification");
         ensure!(err.to_string().contains("hash mismatch"), "{err}");
@@ -2219,7 +2219,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         let (mut rw_sess, rw_child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
         let replace_path = w.path("svc-rw-replace.img");
         std::fs::write(&replace_path, &img2)?;
-        let mut target = FileRestoreTarget::new(&replace_path);
+        let mut target = FileRestoreTarget::new(&replace_path, Arc::clone(&no_cancel));
         run_block_restore(&mut rw_sess, "winvol", &s1, &mut target, true, true, true, &no_cancel)?;
         ensure!(std::fs::read(&replace_path)? == img1, "ReadWrite --replace mismatch");
         ensure!(
@@ -2261,7 +2261,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
                               label: &str|
          -> anyhow::Result<()> {
             let p = w.path(&format!("svc-cbt-{label}.img"));
-            let mut target = FileRestoreTarget::new(&p);
+            let mut target = FileRestoreTarget::new(&p, Arc::clone(&no_cancel));
             run_block_restore(sess, "wincbt", snap, &mut target, false, false, false, &no_cancel)?;
             ensure!(std::fs::read(&p)? == expected, "CBT restore mismatch for {label}");
             Ok(())
@@ -2660,7 +2660,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             ensure!(delta_st.total_restore.blocks_written == 0 && delta_st.total_verify.is_some());
 
             let part_path = w.path("svc-disk-p2.img");
-            let mut part_target = FileRestoreTarget::new(&part_path);
+            let mut part_target = FileRestoreTarget::new(&part_path, Arc::clone(&cancel));
             run_partition_restore(&mut ro_sess, "windisk", &ds2, "p2_os", &mut part_target, false, true, &cancel)?;
             ensure!(std::fs::read(&part_path)? == os_img);
 
@@ -2679,6 +2679,10 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             };
             let st = run_disk_restore(&mut rw_sess, "windisk", &ds1, &mut backend, &delta_opts, true, &cancel)?;
             ensure!(st.total_restore.blocks_written == 2 && st.total_verify.is_some());
+            ensure!(
+                w.server.get_prop("tank/strata/nas/blk", "strata:rebase:windisk")?.is_some(),
+                "ReadWrite disk --replace did not record strata:rebase:windisk"
+            );
             drop(rw_sess);
             rw_child.join().expect("rw disk net_child thread panicked")?;
         }
@@ -3015,11 +3019,15 @@ fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
             "--yes",
         ])
         .output()?;
+    let delta_stdout = String::from_utf8_lossy(&delta_out.stdout);
     ensure!(
         delta_out.status.success(),
-        "strata-restore disk delta failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&delta_out.stdout),
+        "strata-restore disk delta failed:\nstdout={delta_stdout}\nstderr={}",
         String::from_utf8_lossy(&delta_out.stderr)
+    );
+    ensure!(
+        delta_stdout.contains("1 blocks written, 2 discarded, 93 unchanged"),
+        "expected delta block-transfer savings in stdout:\n{delta_stdout}"
     );
     let after_delta = std::fs::read(&larger_img)?;
     check_part_bytes(&after_delta)?;

@@ -421,78 +421,189 @@ impl KernelCbtTracker {
         &self.aborted_partition_epochs
     }
 
+    fn resolve_suitable_volume(&self, volume_guid: &str, label: &str) -> Option<(String, u64)> {
+        let client = self.client.as_ref()?;
+        let nt_name = match KernelCbtClient::resolve_nt_device_name(volume_guid) {
+            Ok(name) => name,
+            Err(e) => {
+                log::warn!("{label}: failed to resolve NT device name for {volume_guid} ({e:#}); using resync");
+                return None;
+            }
+        };
+        let vol = match client.query_volume_optional(&nt_name) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                log::info!("{label} ({nt_name}) is not tracked by strata-drv; using resync");
+                return None;
+            }
+            Err(e) => {
+                log::warn!("{label}: strata-drv query_volume({nt_name}) failed ({e:#}); using resync");
+                return None;
+            }
+        };
+        if (vol.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
+            || (vol.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
+            || vol.block_size != STRATA_CBT_BLOCK_SIZE
+        {
+            log::warn!(
+                "{label} ({nt_name}) unsuitable for CBT tracking (flags={}, block_size={}); using resync",
+                format_volume_flags(vol.volume_flags),
+                vol.block_size
+            );
+            return None;
+        }
+        Some((nt_name, vol.instance_id))
+    }
+
+    fn arm_and_validate(
+        client: &KernelCbtClient,
+        nt_name: &str,
+        instance_id: u64,
+        label: &str,
+    ) -> Option<StrataArmOut> {
+        let arm = match client.arm_snapshot(nt_name, instance_id) {
+            Ok(a) => a,
+            Err(e) => {
+                log::warn!("{label}: strata-drv arm_snapshot({nt_name}) failed ({e:#}); using resync");
+                return None;
+            }
+        };
+        if (arm.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
+            || (arm.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
+            || arm.arm_token == 0
+            || arm.active_epoch_id == 0
+        {
+            log::warn!(
+                "{label}: strata-drv arm_snapshot({nt_name}) reported flags={} arm_token={} epoch={}; aborting arm",
+                format_volume_flags(arm.volume_flags),
+                arm.arm_token,
+                arm.active_epoch_id
+            );
+            let _ = client.ack_epoch(nt_name, instance_id, 0, STRATA_ACK_ABORT_MERGE);
+            return None;
+        }
+        Some(arm)
+    }
+
+    fn validate_freeze(
+        freeze: &StrataFreezeOut,
+        expected_epoch_id: u64,
+        expected_logical_size: Option<u64>,
+    ) -> Option<String> {
+        let layout_size = expected_logical_size.unwrap_or(freeze.volume_size_bytes);
+        let expected_layout = cbt_expected_layout(layout_size);
+        if (freeze.epoch_flags & STRATA_VOL_FLAG_TRACKING) == 0
+            || (freeze.epoch_flags & STRATA_VOL_FLAG_FROZEN) == 0
+            || (freeze.epoch_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
+        {
+            Some(format!("invalid frozen flags ({})", format_volume_flags(freeze.epoch_flags)))
+        } else if (freeze.epoch_flags & STRATA_VOL_FLAG_NO_FLUSH_BARRIER) != 0 {
+            Some("volsnap flush barrier was not observed between ARM and FREEZE (check UpperFilters ordering)".into())
+        } else if let Some(logical_size) = expected_logical_size
+            && freeze.volume_size_bytes != logical_size
+        {
+            Some(format!("driver volume size {} != VSS logical_size {logical_size}", freeze.volume_size_bytes))
+        } else if freeze.epoch_id == 0 || freeze.epoch_id != expected_epoch_id {
+            Some(format!("frozen epoch_id {} != armed epoch_id {expected_epoch_id}", freeze.epoch_id))
+        } else if expected_layout != Some((freeze.block_count, freeze.bitmap_bytes)) {
+            Some(format!(
+                "driver bitmap geometry ({} blocks, {} bytes) mismatches expected {expected_layout:?}",
+                freeze.block_count, freeze.bitmap_bytes
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn freeze_and_validate(
+        client: &KernelCbtClient,
+        nt_name: &str,
+        instance_id: u64,
+        arm_token: u64,
+        expected_epoch_id: u64,
+        expected_logical_size: Option<u64>,
+        label: &str,
+    ) -> Option<StrataFreezeOut> {
+        let freeze = match client.freeze_epoch(nt_name, instance_id, arm_token) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("{label}: strata-drv freeze_epoch({nt_name}) failed ({e:#}); falling back to resync");
+                let _ = client.ack_epoch(nt_name, instance_id, 0, STRATA_ACK_ABORT_MERGE);
+                return None;
+            }
+        };
+        if let Some(reason) = Self::validate_freeze(&freeze, expected_epoch_id, expected_logical_size) {
+            log::warn!("{label} ({nt_name}): CBT baseline invalid ({reason}); falling back to resync");
+            let _ = client.ack_epoch(nt_name, instance_id, freeze.epoch_id, STRATA_ACK_ABORT_MERGE);
+            return None;
+        }
+        Some(freeze)
+    }
+
+    fn resync_reason(
+        freeze: &StrataFreezeOut,
+        boot_id: [u8; 16],
+        instance_id: u64,
+        expected_prev: Option<&PersistedCbtState>,
+    ) -> Option<String> {
+        if (freeze.epoch_flags & STRATA_VOL_FLAG_OVERFLOW) != 0 {
+            Some("driver reported OVERFLOW".into())
+        } else if (freeze.epoch_flags & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0 {
+            Some("driver reported RESYNC_REQUIRED (cold boot or resize)".into())
+        } else {
+            match expected_prev {
+                None => Some("no persisted CBT baseline cursor".into()),
+                Some(prev) => prev.mismatch_reason(boot_id, instance_id, freeze.epoch_id),
+            }
+        }
+    }
+
+    fn aborted_epoch_advance(
+        abort_ok: bool,
+        can_establish_baseline: bool,
+        frozen_id: Option<u64>,
+        driver_info: Option<&StrataDriverInfoOut>,
+        instance_id: u64,
+        expected_prev: Option<&PersistedCbtState>,
+    ) -> Option<u64> {
+        // Advance `next_epoch_id` only when `FREEZE_EPOCH` passed all baseline-validity checks
+        // and `ABORT_MERGE` cleanly merged the frozen epoch back into live tracking.
+        if abort_ok
+            && can_establish_baseline
+            && let (Some(fid), Some(info), Some(prev)) = (frozen_id, driver_info, expected_prev)
+            && fid > 0
+            && prev.mismatch_reason(info.boot_id, instance_id, fid).is_none()
+        {
+            Some(fid.saturating_add(1))
+        } else {
+            None
+        }
+    }
+
     pub fn arm_disk_partitions(&mut self, partitions: &[(&str, &str)]) {
         let _ = self.abort_disk_best_effort();
         self.aborted_partition_epochs.clear();
 
-        let (Some(client), Some(_)) = (&self.client, &self.driver_info) else {
+        if self.client.is_none() || self.driver_info.is_none() {
             return;
-        };
+        }
 
         for &(part_name, vol_guid) in partitions {
-            let nt_name = match KernelCbtClient::resolve_nt_device_name(vol_guid) {
-                Ok(name) => name,
-                Err(e) => {
-                    log::warn!(
-                        "partition {part_name}: failed to resolve NT device name for {vol_guid} ({e:#}); using resync"
-                    );
-                    continue;
-                }
-            };
-            let vol = match client.query_volume_optional(&nt_name) {
-                Ok(Some(v)) => v,
-                Ok(None) => {
-                    log::info!("partition {part_name} ({nt_name}) is not tracked by strata-drv; using resync");
-                    continue;
-                }
-                Err(e) => {
-                    log::warn!(
-                        "partition {part_name}: strata-drv query_volume({nt_name}) failed ({e:#}); using resync"
-                    );
-                    continue;
-                }
-            };
-            if (vol.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
-                || (vol.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
-                || vol.block_size != STRATA_CBT_BLOCK_SIZE
-            {
-                log::warn!(
-                    "partition {part_name} ({nt_name}) unsuitable for CBT tracking (flags={}, block_size={}); using resync",
-                    format_volume_flags(vol.volume_flags),
-                    vol.block_size
-                );
+            let label = format!("partition {part_name}");
+            let Some((nt_name, instance_id)) = self.resolve_suitable_volume(vol_guid, &label) else {
                 continue;
-            }
-            let arm = match client.arm_snapshot(&nt_name, vol.instance_id) {
-                Ok(a) => a,
-                Err(e) => {
-                    log::warn!(
-                        "partition {part_name}: strata-drv arm_snapshot({nt_name}) failed ({e:#}); using resync"
-                    );
-                    continue;
-                }
             };
-            if (arm.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
-                || (arm.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
-                || arm.arm_token == 0
-                || arm.active_epoch_id == 0
-            {
-                log::warn!(
-                    "partition {part_name}: strata-drv arm_snapshot({nt_name}) reported flags={} arm_token={} epoch={}; aborting arm",
-                    format_volume_flags(arm.volume_flags),
-                    arm.arm_token,
-                    arm.active_epoch_id
-                );
-                let _ = client.ack_epoch(&nt_name, vol.instance_id, 0, STRATA_ACK_ABORT_MERGE);
+            let client = self.client.as_ref().expect("checked Some");
+            let Some(arm) = Self::arm_and_validate(client, &nt_name, instance_id, &label) else {
                 continue;
-            }
+            };
 
             self.disk_active.insert(
                 part_name.to_string(),
                 ActiveDiskPartitionCbt {
                     volume_guid: vol_guid.to_ascii_lowercase(),
                     nt_name,
-                    instance_id: vol.instance_id,
+                    instance_id,
                     arm_token: arm.arm_token,
                     armed_epoch_id: arm.active_epoch_id,
                     frozen: None,
@@ -516,48 +627,18 @@ impl KernelCbtTracker {
                 let _ = client.ack_epoch(&act.nt_name, act.instance_id, 0, STRATA_ACK_ABORT_MERGE);
                 continue;
             }
-            let freeze = match client.freeze_epoch(&act.nt_name, act.instance_id, act.arm_token) {
-                Ok(f) => f,
-                Err(e) => {
-                    log::warn!(
-                        "partition {part_name}: strata-drv freeze_epoch({}) failed ({e:#}); falling back to resync",
-                        act.nt_name
-                    );
-                    let _ = client.ack_epoch(&act.nt_name, act.instance_id, 0, STRATA_ACK_ABORT_MERGE);
-                    continue;
-                }
-            };
-
-            let expected_layout = cbt_expected_layout(freeze.volume_size_bytes);
-            let invalid_reason: Option<String> = if (freeze.epoch_flags & STRATA_VOL_FLAG_TRACKING) == 0
-                || (freeze.epoch_flags & STRATA_VOL_FLAG_FROZEN) == 0
-                || (freeze.epoch_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
-            {
-                Some(format!("invalid frozen flags ({})", format_volume_flags(freeze.epoch_flags)))
-            } else if (freeze.epoch_flags & STRATA_VOL_FLAG_NO_FLUSH_BARRIER) != 0 {
-                Some(
-                    "volsnap flush barrier was not observed between ARM and FREEZE (check UpperFilters ordering)"
-                        .into(),
-                )
-            } else if freeze.epoch_id == 0 || freeze.epoch_id != act.armed_epoch_id {
-                Some(format!("frozen epoch_id {} != armed epoch_id {}", freeze.epoch_id, act.armed_epoch_id))
-            } else if expected_layout != Some((freeze.block_count, freeze.bitmap_bytes)) {
-                Some(format!(
-                    "driver bitmap geometry ({} blocks, {} bytes) mismatches expected {expected_layout:?}",
-                    freeze.block_count, freeze.bitmap_bytes
-                ))
-            } else {
-                None
-            };
-
-            if let Some(reason) = invalid_reason {
-                log::warn!(
-                    "partition {part_name} ({}): CBT baseline invalid ({reason}); falling back to resync",
-                    act.nt_name
-                );
-                let _ = client.ack_epoch(&act.nt_name, act.instance_id, freeze.epoch_id, STRATA_ACK_ABORT_MERGE);
+            let label = format!("partition {part_name}");
+            let Some(freeze) = Self::freeze_and_validate(
+                client,
+                &act.nt_name,
+                act.instance_id,
+                act.arm_token,
+                act.armed_epoch_id,
+                None,
+                &label,
+            ) else {
                 continue;
-            }
+            };
 
             act.frozen = Some(freeze);
             act.can_establish_baseline = true;
@@ -584,15 +665,8 @@ impl KernelCbtTracker {
             return Ok(Self::resync_map(allocated));
         };
 
-        let expected_layout = cbt_expected_layout(logical_size);
-        if freeze.volume_size_bytes != logical_size
-            || expected_layout != Some((freeze.block_count, freeze.bitmap_bytes))
-        {
-            log::warn!(
-                "partition {part_name} ({}): driver volume size {} != VSS logical_size {logical_size}; abort-merging and resyncing",
-                act.nt_name,
-                freeze.volume_size_bytes
-            );
+        if let Some(reason) = Self::validate_freeze(&freeze, freeze.epoch_id, Some(logical_size)) {
+            log::warn!("partition {part_name} ({}): {reason}; abort-merging and resyncing", act.nt_name);
             if let Some(removed) = self.disk_active.remove(part_name) {
                 let _ = client.ack_epoch(
                     &removed.nt_name,
@@ -604,18 +678,9 @@ impl KernelCbtTracker {
             return Ok(Self::resync_map(allocated));
         }
 
-        let resync_reason: Option<String> = if (freeze.epoch_flags & STRATA_VOL_FLAG_OVERFLOW) != 0 {
-            Some("driver reported OVERFLOW".into())
-        } else if (freeze.epoch_flags & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0 {
-            Some("driver reported RESYNC_REQUIRED (cold boot or resize)".into())
-        } else {
-            match self.expected_partitions.get(part_name) {
-                None => Some("no persisted CBT baseline cursor".into()),
-                Some(prev) => prev.mismatch_reason(info.boot_id, act.instance_id, freeze.epoch_id),
-            }
-        };
-
-        if let Some(reason) = resync_reason {
+        if let Some(reason) =
+            Self::resync_reason(&freeze, info.boot_id, act.instance_id, self.expected_partitions.get(part_name))
+        {
             log::info!(
                 "partition {part_name} ({}): {reason}; running Model 1A resync and establishing baseline",
                 act.nt_name
@@ -695,14 +760,15 @@ impl KernelCbtTracker {
                 let frozen_id = act.frozen.map(|f| f.epoch_id);
                 let res =
                     client.ack_epoch(&act.nt_name, act.instance_id, frozen_id.unwrap_or(0), STRATA_ACK_ABORT_MERGE);
-                if res.is_ok()
-                    && act.can_establish_baseline
-                    && let (Some(fid), Some(info), Some(prev)) =
-                        (frozen_id, &self.driver_info, self.expected_partitions.get(&part_name))
-                    && fid > 0
-                    && prev.mismatch_reason(info.boot_id, act.instance_id, fid).is_none()
-                {
-                    self.aborted_partition_epochs.insert(part_name, fid.saturating_add(1));
+                if let Some(next_id) = Self::aborted_epoch_advance(
+                    res.is_ok(),
+                    act.can_establish_baseline,
+                    frozen_id,
+                    self.driver_info.as_ref(),
+                    act.instance_id,
+                    self.expected_partitions.get(&part_name),
+                ) {
+                    self.aborted_partition_epochs.insert(part_name, next_id);
                 }
             }
         }
@@ -717,16 +783,15 @@ impl KernelCbtTracker {
                 act.frozen_epoch_id.unwrap_or(0),
                 STRATA_ACK_ABORT_MERGE,
             );
-            // Advance `next_epoch_id` only when `FREEZE_EPOCH` had passed all baseline-validity
-            // checks and `ABORT_MERGE` cleanly merged the frozen epoch back into live tracking.
-            if res.is_ok()
-                && act.can_establish_baseline
-                && let (Some(frozen_id), Some(info), Some(prev)) =
-                    (act.frozen_epoch_id, &self.driver_info, &self.expected_prev)
-                && frozen_id > 0
-                && prev.mismatch_reason(info.boot_id, act.instance_id, frozen_id).is_none()
-            {
-                self.aborted_next_epoch_id = Some(frozen_id.saturating_add(1));
+            if let Some(next_id) = Self::aborted_epoch_advance(
+                res.is_ok(),
+                act.can_establish_baseline,
+                act.frozen_epoch_id,
+                self.driver_info.as_ref(),
+                act.instance_id,
+                self.expected_prev.as_ref(),
+            ) {
+                self.aborted_next_epoch_id = Some(next_id);
             }
         }
     }
@@ -743,43 +808,14 @@ impl ChangeTracker for KernelCbtTracker {
         self.aborted_next_epoch_id = None;
         self.block_size = block_size;
 
-        let Some(client) = &self.client else {
+        let label = format!("volume {volume}");
+        let Some((nt_name, instance_id)) = self.resolve_suitable_volume(volume, &label) else {
             return Ok(());
         };
-        let nt_name = match KernelCbtClient::resolve_nt_device_name(volume) {
-            Ok(name) => name,
-            Err(e) => {
-                log::warn!("failed to resolve NT device name for {volume} ({e:#}); falling back to full resync");
-                return Ok(());
-            }
-        };
-        let vol = match client.query_volume_optional(&nt_name) {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                log::info!("volume {volume} ({nt_name}) is not tracked by strata-drv; using full resync");
-                return Ok(());
-            }
-            Err(e) => {
-                log::warn!("strata-drv query_volume({nt_name}) failed ({e:#}); falling back to full resync");
-                return Ok(());
-            }
-        };
-
-        if (vol.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
-            || (vol.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
-            || vol.block_size != STRATA_CBT_BLOCK_SIZE
-        {
-            log::warn!(
-                "volume {nt_name} unsuitable for CBT tracking (flags={}, block_size={}); falling back to full resync",
-                format_volume_flags(vol.volume_flags),
-                vol.block_size
-            );
-            return Ok(());
-        }
 
         self.active = Some(ActiveVolumeCbt {
             nt_name,
-            instance_id: vol.instance_id,
+            instance_id,
             arm_token: 0,
             frozen_epoch_id: None,
             can_establish_baseline: false,
@@ -787,40 +823,22 @@ impl ChangeTracker for KernelCbtTracker {
         Ok(())
     }
 
-    fn arm_snapshot(&mut self, _volume: &str) -> anyhow::Result<ArmedEpoch> {
+    fn arm_snapshot(&mut self, volume: &str) -> anyhow::Result<ArmedEpoch> {
         let (Some(client), Some(act)) = (&self.client, self.active.as_mut()) else {
             return Ok(ArmedEpoch { epoch_id: 0 });
         };
-        let arm = match client.arm_snapshot(&act.nt_name, act.instance_id) {
-            Ok(a) => a,
-            Err(e) => {
-                log::warn!("strata-drv arm_snapshot({}) failed ({e:#}); falling back to full resync", act.nt_name);
-                self.active = None;
-                return Ok(ArmedEpoch { epoch_id: 0 });
-            }
-        };
-        if (arm.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
-            || (arm.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
-            || arm.arm_token == 0
-            || arm.active_epoch_id == 0
-        {
-            log::warn!(
-                "strata-drv arm_snapshot({}) reported flags={} arm_token={} epoch={}; aborting arm and falling back to full resync",
-                act.nt_name,
-                format_volume_flags(arm.volume_flags),
-                arm.arm_token,
-                arm.active_epoch_id
-            );
-            self.abort_active_best_effort();
+        let label = format!("volume {volume}");
+        let Some(arm) = Self::arm_and_validate(client, &act.nt_name, act.instance_id, &label) else {
+            self.active = None;
             return Ok(ArmedEpoch { epoch_id: 0 });
-        }
+        };
         act.arm_token = arm.arm_token;
         Ok(ArmedEpoch { epoch_id: arm.active_epoch_id })
     }
 
     fn dirty_bitmap(
         &mut self,
-        _volume: &str,
+        volume: &str,
         epoch: ArmedEpoch,
         logical_size: u64,
         allocated: BlockMask,
@@ -834,64 +852,29 @@ impl ChangeTracker for KernelCbtTracker {
             (act.nt_name.clone(), act.instance_id, act.arm_token)
         };
         let boot_id = self.driver_info.as_ref().expect("checked Some").boot_id;
+        let label = format!("volume {volume}");
 
-        let freeze = match self.client.as_ref().expect("checked Some").freeze_epoch(&nt_name, instance_id, arm_token) {
-            Ok(f) => f,
-            Err(e) => {
-                log::warn!("strata-drv freeze_epoch({nt_name}) failed ({e:#}); falling back to full resync");
-                self.abort_active_best_effort();
-                return Ok(Self::resync_map(allocated));
-            }
-        };
-        if let Some(act) = self.active.as_mut() {
-            act.frozen_epoch_id = Some(freeze.epoch_id);
-        }
-
-        let expected_layout = cbt_expected_layout(logical_size);
-        let baseline_invalid_reason: Option<String> = if (freeze.epoch_flags & STRATA_VOL_FLAG_TRACKING) == 0
-            || (freeze.epoch_flags & STRATA_VOL_FLAG_FROZEN) == 0
-            || (freeze.epoch_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
-        {
-            Some(format!("invalid frozen flags ({})", format_volume_flags(freeze.epoch_flags)))
-        } else if (freeze.epoch_flags & STRATA_VOL_FLAG_NO_FLUSH_BARRIER) != 0 {
-            Some("volsnap flush barrier was not observed between ARM and FREEZE (check UpperFilters ordering)".into())
-        } else if freeze.volume_size_bytes != logical_size {
-            Some(format!("driver volume size {} != VSS logical_size {logical_size}", freeze.volume_size_bytes))
-        } else if freeze.epoch_id == 0 || freeze.epoch_id != epoch.epoch_id {
-            Some(format!("frozen epoch_id {} != armed epoch_id {}", freeze.epoch_id, epoch.epoch_id))
-        } else if expected_layout != Some((freeze.block_count, freeze.bitmap_bytes)) {
-            Some(format!(
-                "driver bitmap geometry ({} blocks, {} bytes) mismatches expected {expected_layout:?}",
-                freeze.block_count, freeze.bitmap_bytes
-            ))
-        } else {
-            None
-        };
-
-        if let Some(reason) = baseline_invalid_reason {
-            log::warn!("strata-drv CBT baseline invalid for {nt_name}: {reason}; falling back to full resync");
-            self.abort_active_best_effort();
+        let Some(freeze) = Self::freeze_and_validate(
+            self.client.as_ref().expect("checked Some"),
+            &nt_name,
+            instance_id,
+            arm_token,
+            epoch.epoch_id,
+            Some(logical_size),
+            &label,
+        ) else {
+            self.active = None;
             return Ok(Self::resync_map(allocated));
-        }
+        };
 
         // Driver tracked cleanly across the VSS flush barrier for `logical_size`; `ACK_COMMIT`
         // after server commit establishes a clean baseline even when this run performs a resync.
         if let Some(act) = self.active.as_mut() {
+            act.frozen_epoch_id = Some(freeze.epoch_id);
             act.can_establish_baseline = true;
         }
 
-        let resync_reason: Option<String> = if (freeze.epoch_flags & STRATA_VOL_FLAG_OVERFLOW) != 0 {
-            Some("driver reported OVERFLOW".into())
-        } else if (freeze.epoch_flags & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0 {
-            Some("driver reported RESYNC_REQUIRED (cold boot or resize)".into())
-        } else {
-            match &self.expected_prev {
-                None => Some("no persisted CBT baseline cursor".into()),
-                Some(prev) => prev.mismatch_reason(boot_id, instance_id, freeze.epoch_id),
-            }
-        };
-
-        if let Some(reason) = resync_reason {
+        if let Some(reason) = Self::resync_reason(&freeze, boot_id, instance_id, self.expected_prev.as_ref()) {
             log::info!("strata-drv CBT for {nt_name}: {reason}; running Model 1A resync and establishing baseline");
             return Ok(Self::resync_map(allocated));
         }

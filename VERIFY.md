@@ -468,7 +468,7 @@ New-Item -ItemType Directory -Force D:\recovery\drivers | Out-Null
 pnputil /export-driver * D:\recovery\drivers
 Copy-Item "C:\Program Files\Strata\strata-restore.exe" D:\recovery\strata-restore.exe
 @{
-    server       = $Server        # e.g. "192.168.100.1:7443"
+    server       = $Server        # e.g. "192.168.100.1:7420"
     serverPubkey = $ServerPubKey  # e.g. "ed25519:..."
     client       = "win11-hv"
 } | ConvertTo-Json | Set-Content -Encoding Ascii D:\recovery\recovery.json
@@ -479,8 +479,8 @@ Set-Content C:\strata-m5-marker.txt "m5-gen1-baseline"
 & "$bin\strata.exe" add sys --disk system --interval 15m
 & "$bin\strata.exe" status
 & "$bin\strata.exe" backup sys              # Gen 1: mode=resync across ESP/MSR/C:/WinRE
-& "$bin\strata.exe" driver status           # Confirm C: tracking=active
-Add-Content C:\strata-m5-marker.txt "`nm5-gen2-cbt-delta"
+& "$bin\strata.exe" driver status           # Confirm C: STATE=tracking
+Add-Content C:\strata-m5-marker.txt "m5-gen2-cbt-delta"
 & "$bin\strata.exe" backup sys              # Gen 2: mode=cbt on C:, zero leaked VSS shadows
 vssadmin list shadows                       # Expect no leaked MesaStrata shadow copies
 
@@ -490,21 +490,59 @@ vssadmin list shadows                       # Expect no leaked MesaStrata shadow
 # Step 4a — On Hyper-V host before WinRE boot:
 # 1. Shut down $VM cleanly, record original OS VHDX primary + backup GPT hashes & Disk GUID:
 Stop-VM -Name $VM
+if (-not ('StrataRawDisk' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class StrataRawDisk {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    public static SafeFileHandle OpenRead(string path) {
+        var h = CreateFileW(path, 0x80000000u, 0x7u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);
+        if (h.IsInvalid) { h.Dispose(); throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        return h;
+    }
+}
+"@
+}
 function Get-VhdxGptFingerprint([string]$Path) {
+    function Read-Exact([IO.Stream]$Stream, [int]$Len) {
+        $buf = New-Object byte[] $Len
+        $off = 0
+        while ($off -lt $Len) {
+            $n = $Stream.Read($buf, $off, $Len - $off)
+            if ($n -le 0) { throw "Unexpected EOF reading raw disk ($off/$Len bytes)" }
+            $off += $n
+        }
+        ,$buf
+    }
     $disk = Mount-VHD -Path $Path -ReadOnly -PassThru | Get-Disk
     try {
+        $ss = [int64]$disk.LogicalSectorSize
+        $arrSec = [int64][math]::Ceiling(16384 / $ss)
+        $headLen = (2 + $arrSec) * $ss
+        $tailLen = (1 + $arrSec) * $ss
         $rawPath = "\\.\PhysicalDrive$($disk.Number)"
-        $h = [IO.File]::OpenRead($rawPath)
+        $sfh = [StrataRawDisk]::OpenRead($rawPath)
+        $fs = $null
         try {
-            $head = New-Object byte[] (34 * 512)
-            [void]$h.Read($head, 0, $head.Length)
-            $tail = New-Object byte[] (33 * 512)
-            [void]$h.Seek($disk.Size - $tail.Length, [IO.SeekOrigin]::Begin)
-            [void]$h.Read($tail, 0, $tail.Length)
-        } finally { $h.Dispose() }
+            $fs = New-Object IO.FileStream($sfh, [IO.FileAccess]::Read)
+            $head = Read-Exact $fs ([int]$headLen)
+            [void]$fs.Seek([int64]$disk.Size - $tailLen, [IO.SeekOrigin]::Begin)
+            $tail = Read-Exact $fs ([int]$tailLen)
+        } finally {
+            if ($fs) { $fs.Dispose() } else { $sfh.Dispose() }
+        }
         $sha = [Security.Cryptography.SHA256]::Create()
-        $headHash = [BitConverter]::ToString($sha.ComputeHash($head)).Replace("-", "")
-        $tailHash = [BitConverter]::ToString($sha.ComputeHash($tail)).Replace("-", "")
+        try {
+            $headHash = [BitConverter]::ToString($sha.ComputeHash($head)).Replace("-", "")
+            $tailHash = [BitConverter]::ToString($sha.ComputeHash($tail)).Replace("-", "")
+        } finally { $sha.Dispose() }
         [pscustomobject]@{ Guid = $disk.Guid; HeadSha256 = $headHash; TailSha256 = $tailHash; Size = $disk.Size }
     } finally { Dismount-VHD -Path $Path }
 }
@@ -513,8 +551,8 @@ $origBefore = Get-VhdxGptFingerprint $OrigOsVhdx
 #    original OS VHDX + blank replacement VHDX + recovery VHDX + unmodified Win11 Setup ISO:
 New-VHD -Path $TargetVhdx -SizeBytes ($origBefore.Size + 10GB) -Dynamic
 Add-VMHardDiskDrive -VMName $VM -Path $TargetVhdx
-Add-VMDvdDrive -VMName $VM -Path $Win11SetupIso
-Set-VMFirmware -VMName $VM -FirstBootDevice (Get-VMDvdDrive -VMName $VM)
+$dvd = Add-VMDvdDrive -VMName $VM -Path $Win11SetupIso -Passthru
+Set-VMFirmware -VMName $VM -FirstBootDevice $dvd
 Start-VM -Name $VM
 ```
 
@@ -523,16 +561,19 @@ Start-VM -Name $VM
 ::   strata-server restore-token win11-hv --ttl 30m
 ::
 :: Inside unmodified Windows 11 Setup ISO -> press Shift+F10 to open cmd.exe:
+:: Note: drive letters often shift in WinRE/Setup ISO (e.g. recovery VHDX may mount on
+:: E:\ or F:\ rather than D:\); check with `echo list volume | diskpart` and adjust below.
 wpeutil InitializeNetwork
 :: Load storage/NIC drivers only if not already inbox in WinPE:
 :: drvload D:\recovery\drivers\<inf_dir>\<driver>.inf
 
 D:\recovery\strata-restore.exe disks
-:: Identify the blank +10 GiB replacement disk (e.g. \\.\PhysicalDrive1) and verify
-:: the WinRE boot medium is tagged [BOOT MEDIUM - REFUSED].
+:: Identify the blank +10 GiB replacement disk (e.g. \\.\PhysicalDrive2) and verify that
+:: the recovery VHDX hosting `strata-restore.exe` (and any WinRE RAM-disk source USB) is
+:: tagged [BOOT MEDIUM - REFUSED] (the ISO CD-ROM itself does not appear as a PhysicalDrive).
 
 D:\recovery\strata-restore.exe disk sys latest ^
-    --target \\.\PhysicalDrive1 ^
+    --target \\.\PhysicalDrive2 ^
     --restore-token <TOKEN> ^
     --verify --yes
 :: (Also verify interactive wizard defaults by running `D:\recovery\strata-restore.exe`
@@ -551,8 +592,8 @@ if ($origAfter.Guid -ne $origBefore.Guid -or
 }
 
 # Detach original OS VHDX + Setup ISO, boot the restored replacement VHDX standalone:
-Remove-VMHardDiskDrive -VMName $VM -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 0
-Set-VMDvdDrive -VMName $VM -Path $null
+Get-VMHardDiskDrive -VMName $VM | Where-Object Path -eq $OrigOsVhdx | Remove-VMHardDiskDrive
+Get-VMDvdDrive -VMName $VM | Set-VMDvdDrive -Path $null
 Set-VMFirmware -VMName $VM -FirstBootDevice (Get-VMHardDiskDrive -VMName $VM | Where-Object Path -eq $TargetVhdx)
 Start-VM -Name $VM
 
@@ -561,8 +602,10 @@ Get-Content C:\strata-m5-marker.txt         # Expect both baseline + gen2-cbt-de
 chkdsk C: /scan                             # Expect 0 errors
 $osDisk = (Get-Partition -DriveLetter C).DiskNumber
 Get-Disk $osDisk | Select-Object Number, PartitionStyle, Size, AllocatedSize, LargestFreeExtent
-# Expect LargestFreeExtent >= ~10 GiB of clean unallocated space after the restored partitions
-Get-PartitionSupportedSize -DriveLetter C   # Confirm resize headroom
+# Expect LargestFreeExtent >= ~10 GiB of clean unallocated space after the restored partitions.
+# Note: when `p4_winre` sits immediately after `C:`, `Get-PartitionSupportedSize -DriveLetter C`
+# shows no contiguous growth until `p4_winre` is moved/recreated at the end of the disk.
+Get-PartitionSupportedSize -DriveLetter C
 & "C:\Program Files\Strata\strata.exe" backup sys  # Post-restore Model 1A: mode=resync
 & "C:\Program Files\Strata\strata.exe" backup sys  # Next backup: returns cleanly to mode=cbt
 ```

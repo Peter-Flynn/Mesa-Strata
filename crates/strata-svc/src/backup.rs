@@ -1,5 +1,7 @@
-//! Parent-side authenticated `NetSession` client, portable block backup pipeline (`run_block_backup`),
-//! and Windows VSS + QD=32 IOCP + AppContainer volume backup orchestrator (`backup_volume_source`).
+//! Parent-side authenticated `NetSession` client, portable volume/disk backup pipelines
+//! (`run_block_backup`, `run_planned_block_backup`, `run_planned_disk_backup`), and Windows
+//! VSS + QD=32 IOCP + AppContainer volume and whole-disk orchestrators (`backup_volume_source`,
+//! `backup_disk_source`).
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -1307,10 +1309,7 @@ mod win_disk_backup {
     pub fn resolve_disk_selector(selector: &str) -> anyhow::Result<(u32, bool)> {
         let parsed = parse_disk_selector(selector)?;
         let sys_disks = system_os_disk_numbers();
-        let single_sys_disk = match &sys_disks {
-            Ok(set) if set.len() == 1 => set.iter().next().copied(),
-            _ => None,
-        };
+        let is_sys = |disk_num: u32| sys_disks.as_ref().is_ok_and(|s| s.contains(&disk_num));
 
         match parsed {
             DiskSelector::System => {
@@ -1318,19 +1317,20 @@ mod win_disk_backup {
                 if disks.len() > 1 {
                     bail!(
                         "Windows OS volume spans multiple physical disks ({disks:?}); \
-                         configure a Volume source instead of a whole-disk source"
+                         for mirrored Dynamic System Disks, select a specific mirror member via \
+                         'guid:<uuid>', 'serial:<id>', or 'drive:<N>' (or configure a Volume source for spanned/striped OS layouts)"
                     );
                 }
                 let disk_num = *disks.iter().next().expect("checked non-empty");
                 Ok((disk_num, true))
             }
-            DiskSelector::Drive(n) => Ok((n, single_sys_disk == Some(n))),
+            DiskSelector::Drive(n) => Ok((n, is_sys(n))),
             DiskSelector::Guid(target) => {
                 let disks = enumerate_physical_disks()?;
                 let matches: Vec<u32> =
                     disks.into_iter().filter(|d| d.disk_guid == Some(target)).map(|d| d.disk_number).collect();
                 match matches.as_slice() {
-                    [disk_num] => Ok((*disk_num, single_sys_disk == Some(*disk_num))),
+                    [disk_num] => Ok((*disk_num, is_sys(*disk_num))),
                     [] => bail!("no physical disk matched selector {selector:?}"),
                     many => bail!("disk selector {selector:?} matched multiple disks: {many:?}"),
                 }
@@ -1340,7 +1340,7 @@ mod win_disk_backup {
                 let matches: Vec<u32> =
                     disks.into_iter().filter(|d| d.mbr_signature == Some(sig)).map(|d| d.disk_number).collect();
                 match matches.as_slice() {
-                    [disk_num] => Ok((*disk_num, single_sys_disk == Some(*disk_num))),
+                    [disk_num] => Ok((*disk_num, is_sys(*disk_num))),
                     [] => bail!("no physical disk matched selector {selector:?}"),
                     many => bail!("disk selector {selector:?} matched multiple disks: {many:?}"),
                 }
@@ -1350,7 +1350,7 @@ mod win_disk_backup {
                 let matches: Vec<u32> =
                     disks.into_iter().filter(|d| d.serial.trim() == serial).map(|d| d.disk_number).collect();
                 match matches.as_slice() {
-                    [disk_num] => Ok((*disk_num, single_sys_disk == Some(*disk_num))),
+                    [disk_num] => Ok((*disk_num, is_sys(*disk_num))),
                     [] => bail!("no physical disk matched selector {selector:?}"),
                     many => bail!("disk selector {selector:?} matched multiple disks: {many:?}"),
                 }
@@ -1413,16 +1413,22 @@ mod win_disk_backup {
         }
     }
 
+    enum LockedVolumeOpenError {
+        Fallback(anyhow::Error),
+        Fatal(anyhow::Error),
+    }
+
     struct LockedVolumeSliceReader {
         slice: DeviceSlice,
         locked: bool,
     }
 
     impl LockedVolumeSliceReader {
-        fn open(volume_guid: &str, expected_len: u64, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
+        fn open(volume_guid: &str, expected_len: u64, cancel: Arc<AtomicBool>) -> Result<Self, LockedVolumeOpenError> {
             let device_path = volume_guid.trim_end_matches('\\').to_string();
             let handle =
-                open_device(&device_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_NO_BUFFERING)?;
+                open_device(&device_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_NO_BUFFERING)
+                    .map_err(LockedVolumeOpenError::Fallback)?;
             match ioctl_no_data(&handle, FSCTL_ALLOW_EXTENDED_DASD_IO, None) {
                 Ok(()) | Err(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => {}
                 Err(err) => {
@@ -1434,7 +1440,7 @@ mod win_disk_backup {
             let mut last_err = 0u32;
             for attempt in 0..=VOL_LOCK_RETRIES {
                 if cancel.load(Ordering::Acquire) {
-                    bail!("disk backup cancelled");
+                    return Err(LockedVolumeOpenError::Fatal(anyhow::anyhow!("disk backup cancelled")));
                 }
                 match ioctl_no_data(&handle, FSCTL_LOCK_VOLUME, None) {
                     Ok(()) => {
@@ -1445,15 +1451,25 @@ mod win_disk_backup {
                         if attempt < VOL_LOCK_RETRIES =>
                     {
                         last_err = e;
-                        sleep_cancellable(VOL_LOCK_RETRY_WAIT, Some(&cancel))?;
+                        sleep_cancellable(VOL_LOCK_RETRY_WAIT, Some(&cancel)).map_err(LockedVolumeOpenError::Fatal)?;
                     }
-                    Err(e) => bail!("FSCTL_LOCK_VOLUME({device_path}) failed (win32 error {e})"),
+                    Err(e) => {
+                        return Err(LockedVolumeOpenError::Fallback(anyhow::anyhow!(
+                            "FSCTL_LOCK_VOLUME({device_path}) failed (win32 error {e})"
+                        )));
+                    }
                 }
             }
-            ensure!(locked, "FSCTL_LOCK_VOLUME({device_path}) failed after retries (win32 error {last_err})");
+            if !locked {
+                return Err(LockedVolumeOpenError::Fallback(anyhow::anyhow!(
+                    "FSCTL_LOCK_VOLUME({device_path}) failed after retries (win32 error {last_err})"
+                )));
+            }
 
             // Wrap in `Self` before length verification so `Drop` always unlocks on any error.
-            let io_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating volume reader I/O buffer")?;
+            let io_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES)
+                .context("allocating volume reader I/O buffer")
+                .map_err(LockedVolumeOpenError::Fatal)?;
             let sector = query_sector_size(&handle, None) as usize;
             let reader = Self {
                 slice: DeviceSlice {
@@ -1467,12 +1483,14 @@ mod win_disk_backup {
                 },
                 locked: true,
             };
-            let actual_len = query_disk_length(&reader.slice.handle, None, &reader.slice.device_path)?;
-            ensure!(
-                actual_len == expected_len,
-                "volume {} length {actual_len} != layout partition length {expected_len}",
-                reader.slice.device_path
-            );
+            let actual_len = query_disk_length(&reader.slice.handle, None, &reader.slice.device_path)
+                .map_err(LockedVolumeOpenError::Fatal)?;
+            if actual_len != expected_len {
+                return Err(LockedVolumeOpenError::Fatal(anyhow::anyhow!(
+                    "volume {} length {actual_len} != layout partition length {expected_len}",
+                    reader.slice.device_path
+                )));
+            }
             Ok(reader)
         }
     }
@@ -1620,12 +1638,13 @@ mod win_disk_backup {
                             length_bytes,
                         } => match LockedVolumeSliceReader::open(&volume_guid, length_bytes, Arc::clone(&cancel)) {
                             Ok(r) => Ok(DiskPartReader::LockedVolume(r)),
-                            Err(e) => {
+                            Err(LockedVolumeOpenError::Fatal(e)) => Err(e),
+                            Err(LockedVolumeOpenError::Fallback(e)) => {
                                 if cancel.load(Ordering::Acquire) {
                                     return Err(e);
                                 }
                                 log::warn!(
-                                    "partition {part_name}: locked volume read failed ({e:#}); falling back to raw physical disk read"
+                                    "partition {part_name}: locked volume open/lock failed ({e:#}); falling back to raw physical disk read"
                                 );
                                 Ok(DiskPartReader::RawDisk(RawDiskSliceReader::open(
                                     disk_number,
@@ -2372,8 +2391,8 @@ mod tests {
 
         // Restore after gen 2 and verify byte-for-byte equality (including partial exclusion masks).
         let restore2_path = tmp.join("restore-g2.img");
-        let mut target2 = FileRestoreTarget::new(&restore2_path);
-        let no_cancel = AtomicBool::new(false);
+        let no_cancel = Arc::new(AtomicBool::new(false));
+        let mut target2 = FileRestoreTarget::new(&restore2_path, Arc::clone(&no_cancel));
         run_block_restore(&mut sess, "data", &out2.snapshot, &mut target2, false, false, false, &no_cancel).unwrap();
         assert_eq!(std::fs::read(&restore2_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
 
@@ -2519,7 +2538,7 @@ mod tests {
         assert_eq!(out5.server_gen, 6);
 
         let restore5_path = tmp.join("restore-g6.img");
-        let mut target5 = FileRestoreTarget::new(&restore5_path);
+        let mut target5 = FileRestoreTarget::new(&restore5_path, Arc::clone(&no_cancel));
         run_block_restore(&mut sess, "data", &out5.snapshot, &mut target5, false, true, false, &no_cancel).unwrap();
         assert_eq!(std::fs::read(&restore5_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
 
@@ -3023,7 +3042,7 @@ mod tests {
         assert!(delta_st.total_verify.is_some());
 
         let part_out_path = tmp.join("p3_os.img");
-        let mut part_target = FileRestoreTarget::new(&part_out_path);
+        let mut part_target = FileRestoreTarget::new(&part_out_path, Arc::clone(&cancel));
         run_partition_restore(&mut sess, "sysdisk", &out3.snapshot, "p3_os", &mut part_target, false, true, &cancel)
             .unwrap();
         assert_eq!(std::fs::read(&part_out_path).unwrap(), expected_masked_image(&os_img, &os_alloc, &os_excl, bs));

@@ -9,4 +9,12 @@ fn binary_help_and_disks_smoke() {
     assert!(help.status.success(), "stderr: {}", String::from_utf8_lossy(&help.stderr));
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("disk") && stdout.contains("volume") && stdout.contains("wizard"), "{stdout}");
+
+    let disks = Command::new(bin).arg("disks").output().expect("spawn strata-restore disks");
+    assert!(disks.status.success(), "stderr: {}", String::from_utf8_lossy(&disks.stderr));
+    let disks_out = String::from_utf8_lossy(&disks.stdout);
+    assert!(
+        disks_out.contains("DEVICE") || disks_out.contains("No physical disks found."),
+        "unexpected `disks` output: {disks_out}"
+    );
 }

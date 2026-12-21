@@ -817,10 +817,11 @@ in
 
         # Mutate 64 KiB in p2_os and run Delta restore via offline recoveryPublicKeys.
         client.succeed("dd if=/dev/urandom of=/tmp/sysdisk-full.img bs=64K seek=32 count=1 conv=notrunc status=none")
-        client.succeed(
+        disk_delta_out = client.succeed(
             "strata-restore --server server:7420 --server-pubkey '${serverPub}' --client client "
             "--key-file /etc/strata-recovery.key disk sysdisk latest --target /tmp/sysdisk-full.img --delta --verify --yes"
         )
+        assert "1 blocks written, 0 discarded, 47 unchanged" in disk_delta_out, disk_delta_out
         got_p2_delta = client.succeed("dd if=/tmp/sysdisk-full.img bs=1M skip=2 count=2 status=none | sha256sum | awk '{print $1}'").strip()
         assert got_p2_delta == exp_p2_sha, (got_p2_delta, exp_p2_sha)
 

@@ -20,7 +20,7 @@ pub use strata_disk::win::raw_io::{
     ConsoleCtrlGuard, FILE_SHARE_ALL, MAX_SECTOR_SIZE, OwnedHandle, OwnedRegKey, PageAlignedBuf,
     create_manual_reset_event, device_io_control, device_io_control_raw, from_wide, from_wide_ptr, ioctl_no_data,
     last_os_error, last_win32_error, open_device, open_existing_raw, open_process_token, query_disk_length,
-    query_sector_size, sleep_cancellable, to_wide, to_wide_os, win32_io_error,
+    query_sector_size, to_wide, to_wide_os, win32_io_error,
 };
 
 use std::ffi::c_void;

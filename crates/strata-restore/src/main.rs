@@ -72,14 +72,22 @@ impl RecoveryConfig {
 }
 
 pub fn read_seed_from_key_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
-    let file = File::open(path).with_context(|| format!("opening key file {}", path.display()))?;
-    // Pre-allocate full bounded capacity so reading never reallocates unzeroized heap copies.
-    let mut text = Zeroizing::new(String::with_capacity(MAX_KEY_FILE_BYTES + 1));
-    file.take((MAX_KEY_FILE_BYTES + 1) as u64)
-        .read_to_string(&mut text)
-        .with_context(|| format!("reading key file {}", path.display()))?;
-    ensure!(text.len() <= MAX_KEY_FILE_BYTES, "key file {} exceeds {MAX_KEY_FILE_BYTES} bytes", path.display());
-    Ed25519Seed::parse(&text).map_err(|e| anyhow::anyhow!("parsing Ed25519 private key {}: {e}", path.display()))
+    let mut file = File::open(path).with_context(|| format!("opening key file {}", path.display()))?;
+    // Fixed stack buffer avoids `read_to_end` heap reallocations leaving unzeroized copies.
+    let mut buf = Zeroizing::new([0u8; MAX_KEY_FILE_BYTES + 1]);
+    let mut len = 0usize;
+    while len < buf.len() {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading key file {}", path.display())),
+        }
+    }
+    ensure!(len <= MAX_KEY_FILE_BYTES, "key file {} exceeds {MAX_KEY_FILE_BYTES} bytes", path.display());
+    let text =
+        std::str::from_utf8(&buf[..len]).with_context(|| format!("key file {} is not valid UTF-8", path.display()))?;
+    Ed25519Seed::parse(text).map_err(|e| anyhow::anyhow!("parsing Ed25519 private key {}: {e}", path.display()))
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -227,9 +235,9 @@ fn merge_connection_fields(
     (server, server_pubkey, client)
 }
 
-fn resolve_cli_seed(args: &GlobalConnArgs) -> anyhow::Result<Option<Ed25519Seed>> {
-    if let Some(tok_arg) = &args.restore_token {
-        let tok = RestoreToken::parse_cli_arg(tok_arg).map_err(|e| anyhow::anyhow!("invalid --restore-token: {e}"))?;
+fn resolve_cli_seed(args: &mut GlobalConnArgs) -> anyhow::Result<Option<Ed25519Seed>> {
+    if let Some(tok_arg) = args.restore_token.take().map(Zeroizing::new) {
+        let tok = RestoreToken::parse_cli_arg(&tok_arg).map_err(|e| anyhow::anyhow!("invalid --restore-token: {e}"))?;
         return Ok(Some(tok.derive_seed()));
     }
     if let Some(key_path) = &args.key_file {
@@ -238,7 +246,10 @@ fn resolve_cli_seed(args: &GlobalConnArgs) -> anyhow::Result<Option<Ed25519Seed>
     Ok(None)
 }
 
-fn resolve_non_interactive_conn(cfg: Option<&RecoveryConfig>, args: &GlobalConnArgs) -> anyhow::Result<ResolvedConn> {
+fn resolve_non_interactive_conn(
+    cfg: Option<&RecoveryConfig>,
+    args: &mut GlobalConnArgs,
+) -> anyhow::Result<ResolvedConn> {
     let (server, server_pubkey_s, client) = merge_connection_fields(cfg, args);
     let server = server
         .filter(|s| !s.trim().is_empty())
@@ -253,6 +264,31 @@ fn resolve_non_interactive_conn(cfg: Option<&RecoveryConfig>, args: &GlobalConnA
         anyhow::anyhow!("missing credentials: specify --restore-token <token|-> or --key-file <path>")
     })?;
     Ok(ResolvedConn { server, server_pubkey, client, seed, compression: args.compression.into() })
+}
+
+fn validate_cli_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+    match cmd {
+        Cmd::Wizard | Cmd::Disks | Cmd::Sources => Ok(()),
+        Cmd::Snapshots { source } => check_name("source", source).map_err(anyhow::Error::msg),
+        Cmd::Disk { source, target, yes, .. } => {
+            ensure!(
+                *yes,
+                "refusing destructive disk restore to {target:?} without --yes (or run `strata-restore wizard` interactively)"
+            );
+            check_name("source", source).map_err(anyhow::Error::msg)
+        }
+        Cmd::Volume { source, to, partition, yes, .. } => {
+            ensure!(
+                *yes,
+                "refusing destructive volume restore to {to:?} without --yes (or run `strata-restore wizard` interactively)"
+            );
+            check_name("source", source).map_err(anyhow::Error::msg)?;
+            if let Some(p) = partition {
+                check_name("partition", p).map_err(anyhow::Error::msg)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -353,15 +389,8 @@ fn run_disk_cmd(
     verify: bool,
     keep_guids: bool,
     no_bcd: bool,
-    yes: bool,
     cancel: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    ensure!(
-        yes,
-        "refusing destructive disk restore to {target_spec:?} without --yes (or run `strata-restore wizard` interactively)"
-    );
-    check_name("source", source).map_err(anyhow::Error::msg)?;
-
     let sources = client.list_sources()?;
     let src_info = sources
         .iter()
@@ -382,6 +411,8 @@ fn run_disk_cmd(
     print!("{}", format_layout_summary(&layout));
 
     let opts = DiskRestoreOptions { mode, verify, keep_guids, run_post_restore: false };
+    #[cfg(target_os = "linux")]
+    let mut linux_raw_disk = false;
 
     let stats = {
         #[cfg(windows)]
@@ -411,12 +442,9 @@ fn run_disk_cmd(
             let _ = no_bcd;
             let path = Path::new(target_spec);
             if is_linux_block_target(path) {
+                linux_raw_disk = true;
                 let mut backend = strata_disk::linux::LinuxRawDiskBackend::open(path, Arc::clone(&cancel))?;
-                let st = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?;
-                if mode == DiskRestoreMode::Full {
-                    wizard::print_linux_post_restore_hint(&layout, path);
-                }
-                st
+                DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
             } else {
                 let mut backend = open_file_disk_backend(path, &layout, mode, Arc::clone(&cancel))?;
                 DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
@@ -431,6 +459,10 @@ fn run_disk_cmd(
     };
 
     print!("{}", format_disk_restore_result(&stats));
+    #[cfg(target_os = "linux")]
+    if linux_raw_disk && mode == DiskRestoreMode::Full {
+        wizard::print_linux_post_restore_hint(&layout, Path::new(target_spec));
+    }
     Ok(())
 }
 
@@ -443,18 +475,8 @@ fn run_volume_cmd(
     partition: Option<&str>,
     delta: bool,
     verify: bool,
-    yes: bool,
     cancel: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    ensure!(
-        yes,
-        "refusing destructive volume restore to {to:?} without --yes (or run `strata-restore wizard` interactively)"
-    );
-    check_name("source", source).map_err(anyhow::Error::msg)?;
-    if let Some(p) = partition {
-        check_name("partition", p).map_err(anyhow::Error::msg)?;
-    }
-
     let sources = client.list_sources()?;
     let src_info = sources
         .iter()
@@ -511,7 +533,7 @@ fn run_volume_cmd(
 }
 
 fn run() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let (cancel, _guard) = CancelGuard::install();
 
     let cmd = cli.cmd.unwrap_or(Cmd::Wizard);
@@ -525,18 +547,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    validate_cli_cmd(&cmd)?;
     let recovery_cfg = load_optional_recovery_config(cli.conn.config.as_deref())?;
 
     if cmd == Cmd::Wizard {
         let (server, server_pubkey, client) = merge_connection_fields(recovery_cfg.as_ref(), &cli.conn);
-        let seed = resolve_cli_seed(&cli.conn)?;
+        let seed = resolve_cli_seed(&mut cli.conn)?;
         return run_wizard(
             WizardDefaults { server, server_pubkey, client, seed, compression: cli.conn.compression.into() },
             cancel,
         );
     }
 
-    let conn = resolve_non_interactive_conn(recovery_cfg.as_ref(), &cli.conn)?;
+    let conn = resolve_non_interactive_conn(recovery_cfg.as_ref(), &mut cli.conn)?;
     let mut client = DirectClient::connect(
         &conn.server,
         conn.server_pubkey,
@@ -555,12 +578,11 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Snapshots { source } => {
-            check_name("source", &source).map_err(anyhow::Error::msg)?;
             let rows = client.list_snapshots(&source)?;
             print!("{}", format_snapshots_table(&rows));
             Ok(())
         }
-        Cmd::Disk { source, snapshot, target, delta, verify, keep_guids, no_bcd, yes } => run_disk_cmd(
+        Cmd::Disk { source, snapshot, target, delta, verify, keep_guids, no_bcd, yes: _ } => run_disk_cmd(
             &mut client,
             &source,
             &snapshot,
@@ -569,10 +591,9 @@ fn run() -> anyhow::Result<()> {
             verify,
             keep_guids,
             no_bcd,
-            yes,
             Arc::clone(&cancel),
         ),
-        Cmd::Volume { source, snapshot, to, partition, delta, verify, yes } => run_volume_cmd(
+        Cmd::Volume { source, snapshot, to, partition, delta, verify, yes: _ } => run_volume_cmd(
             &mut client,
             &source,
             &snapshot,
@@ -580,11 +601,12 @@ fn run() -> anyhow::Result<()> {
             partition.as_deref(),
             delta,
             verify,
-            yes,
             Arc::clone(&cancel),
         ),
     };
-    client.close();
+    if res.is_ok() {
+        client.close();
+    }
     res
 }
 

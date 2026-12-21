@@ -222,7 +222,7 @@ fn format_status_table(rows: &[SourceStatus]) -> String {
 
 #[cfg(windows)]
 mod win_cli {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -232,7 +232,7 @@ mod win_cli {
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
     use strata_disk::layout::PartitionRole;
     use strata_disk::win::disk_target::WinRawDiskBackend;
-    use strata_disk::win::probe::probe_disk_layout;
+    use strata_disk::win::probe::{enumerate_volumes_on_disk, probe_disk_layout};
     use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role};
     use strata_proto::msg::{SnapshotInfo, SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
     use strata_proto::names::{check_name, unix_now};
@@ -909,7 +909,7 @@ mod win_cli {
                             )?
                         }
                         RestoreTargetSpec::File(path) => {
-                            let mut target = FileRestoreTarget::new(path.clone()).with_cancel(Arc::clone(&cancel));
+                            let mut target = FileRestoreTarget::new(path.clone(), Arc::clone(&cancel));
                             run_block_restore(
                                 session,
                                 &source,
@@ -929,72 +929,110 @@ mod win_cli {
                         stats.size_bytes, stats.blocks_written, stats.blocks_discarded, stats.blocks_unchanged
                     );
                 }
-                SourceKind::Disk => match (&target_spec, partition.as_deref()) {
-                    (RestoreTargetSpec::Disk(disk_num), None) => {
-                        let _ = enable_privileges();
-                        let mut backend = WinRawDiskBackend::open(*disk_num, Arc::clone(&cancel))?;
-                        let opts = DiskRestoreOptions {
-                            mode: if delta { DiskRestoreMode::Delta } else { DiskRestoreMode::Full },
-                            verify,
-                            keep_guids,
-                            run_post_restore: !no_bcd,
-                        };
-                        let st = run_disk_restore(session, &source, &snap_name, &mut backend, &opts, replace, &cancel)?;
-                        let verified = if st.total_verify.is_some() { ", verified=ok" } else { "" };
-                        println!(
-                            "Restored disk {source}@{snap_name} -> {to} (partitions={}, size={} B, written={}, discarded={}, unchanged={}{verified})",
-                            st.partitions_restored,
-                            st.total_restore.size_bytes,
-                            st.total_restore.blocks_written,
-                            st.total_restore.blocks_discarded,
-                            st.total_restore.blocks_unchanged
-                        );
-                    }
-                    (RestoreTargetSpec::Volume(vol), Some(part_name)) => {
-                        let _ = enable_privileges();
-                        let mut target = VolumeRestoreTarget::open(vol)?.with_cancel(Arc::clone(&cancel));
-                        let stats = run_partition_restore(
-                            session,
-                            &source,
-                            &snap_name,
-                            part_name,
-                            &mut target,
-                            delta,
-                            verify,
-                            &cancel,
-                        )?;
-                        let verified = if verify { ", verified=ok" } else { "" };
-                        println!(
-                            "Restored {source}/{part_name}@{snap_name} -> {to} (size={} B, written={}, discarded={}, unchanged={}{verified})",
-                            stats.size_bytes, stats.blocks_written, stats.blocks_discarded, stats.blocks_unchanged
-                        );
-                    }
-                    (RestoreTargetSpec::File(path), Some(part_name)) => {
-                        let mut target = FileRestoreTarget::new(path.clone()).with_cancel(Arc::clone(&cancel));
-                        let stats = run_partition_restore(
-                            session,
-                            &source,
-                            &snap_name,
-                            part_name,
-                            &mut target,
-                            delta,
-                            verify,
-                            &cancel,
-                        )?;
-                        let verified = if verify { ", verified=ok" } else { "" };
-                        println!(
-                            "Restored {source}/{part_name}@{snap_name} -> {to} (size={} B, written={}, discarded={}, unchanged={}{verified})",
-                            stats.size_bytes, stats.blocks_written, stats.blocks_discarded, stats.blocks_unchanged
-                        );
-                    }
-                    (RestoreTargetSpec::Volume(_) | RestoreTargetSpec::File(_), None) => {
-                        bail!(
-                            "source {source:?} is a whole-disk backup; restore to \\\\.\\PhysicalDrive<N> \
+                SourceKind::Disk => {
+                    match (&target_spec, partition.as_deref()) {
+                        (RestoreTargetSpec::Disk(disk_num), None) => {
+                            let _ = enable_privileges();
+                            let mut vol_guids = BTreeSet::new();
+                            for vol in enumerate_volumes_on_disk(*disk_num)
+                                .with_context(|| format!("enumerating volumes on PhysicalDrive{disk_num}"))?
+                            {
+                                vol_guids.insert(normalize_volume(&vol.volume_guid)?);
+                            }
+
+                            // Declare `backend` BEFORE `suppression_guards` so error/panic unwinding
+                            // drops the CBT suppression guards (`EvtFileCleanup` -> `RESYNC_REQUIRED`)
+                            // strictly before `backend` unlocks/remounts volumes on the disk.
+                            let mut backend = WinRawDiskBackend::open(*disk_num, Arc::clone(&cancel))?;
+                            let mut suppression_guards = Vec::with_capacity(vol_guids.len());
+                            for vol_guid in &vol_guids {
+                                if let Some(guard) = KernelCbtClient::begin_restore_suppression(vol_guid).with_context(
+                                || format!("suppressing strata-drv CBT tracking for {vol_guid} on PhysicalDrive{disk_num}"),
+                            )? {
+                                suppression_guards.push((vol_guid.clone(), guard));
+                            }
+                            }
+
+                            let opts = DiskRestoreOptions {
+                                mode: if delta { DiskRestoreMode::Delta } else { DiskRestoreMode::Full },
+                                verify,
+                                keep_guids,
+                                run_post_restore: !no_bcd,
+                            };
+                            let st =
+                                run_disk_restore(session, &source, &snap_name, &mut backend, &opts, replace, &cancel)?;
+
+                            // Complete CBT baseline reset (Delta) or release guards (Full, failing closed
+                            // to `RESYNC_REQUIRED` via `EvtFileCleanup`) strictly BEFORE `backend` unlocks.
+                            if opts.mode == DiskRestoreMode::Delta {
+                                for (vol_guid, guard) in suppression_guards {
+                                    guard.finish_reset_baseline().with_context(|| {
+                                    format!(
+                                        "resetting strata-drv CBT baseline for {vol_guid} on PhysicalDrive{disk_num}"
+                                    )
+                                })?;
+                                }
+                            } else {
+                                drop(suppression_guards);
+                            }
+                            drop(backend);
+
+                            let verified = if st.total_verify.is_some() { ", verified=ok" } else { "" };
+                            println!(
+                                "Restored disk {source}@{snap_name} -> {to} (partitions={}, size={} B, written={}, discarded={}, unchanged={}{verified})",
+                                st.partitions_restored,
+                                st.total_restore.size_bytes,
+                                st.total_restore.blocks_written,
+                                st.total_restore.blocks_discarded,
+                                st.total_restore.blocks_unchanged
+                            );
+                        }
+                        (RestoreTargetSpec::Volume(vol), Some(part_name)) => {
+                            let _ = enable_privileges();
+                            let mut target = VolumeRestoreTarget::open(vol)?.with_cancel(Arc::clone(&cancel));
+                            let stats = run_partition_restore(
+                                session,
+                                &source,
+                                &snap_name,
+                                part_name,
+                                &mut target,
+                                delta,
+                                verify,
+                                &cancel,
+                            )?;
+                            let verified = if verify { ", verified=ok" } else { "" };
+                            println!(
+                                "Restored {source}/{part_name}@{snap_name} -> {to} (size={} B, written={}, discarded={}, unchanged={}{verified})",
+                                stats.size_bytes, stats.blocks_written, stats.blocks_discarded, stats.blocks_unchanged
+                            );
+                        }
+                        (RestoreTargetSpec::File(path), Some(part_name)) => {
+                            let mut target = FileRestoreTarget::new(path.clone(), Arc::clone(&cancel));
+                            let stats = run_partition_restore(
+                                session,
+                                &source,
+                                &snap_name,
+                                part_name,
+                                &mut target,
+                                delta,
+                                verify,
+                                &cancel,
+                            )?;
+                            let verified = if verify { ", verified=ok" } else { "" };
+                            println!(
+                                "Restored {source}/{part_name}@{snap_name} -> {to} (size={} B, written={}, discarded={}, unchanged={}{verified})",
+                                stats.size_bytes, stats.blocks_written, stats.blocks_discarded, stats.blocks_unchanged
+                            );
+                        }
+                        (RestoreTargetSpec::Volume(_) | RestoreTargetSpec::File(_), None) => {
+                            bail!(
+                                "source {source:?} is a whole-disk backup; restore to \\\\.\\PhysicalDrive<N> \
                              or pass --partition <part> to extract a single partition"
-                        );
+                            );
+                        }
+                        (RestoreTargetSpec::Disk(_), Some(_)) => unreachable!(),
                     }
-                    (RestoreTargetSpec::Disk(_), Some(_)) => unreachable!(),
-                },
+                }
                 other => {
                     bail!("source {source:?} has unsupported kind {other:?} for Windows block/disk restore");
                 }

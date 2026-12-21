@@ -49,6 +49,7 @@ mod unix_cancel {
 
     unsafe extern "C" {
         fn signal(sig: i32, handler: usize) -> usize;
+        fn siginterrupt(sig: i32, flag: i32) -> i32;
     }
 
     extern "C" fn handle_signal(_sig: i32) {
@@ -69,10 +70,13 @@ mod unix_cancel {
             flag.store(false, Ordering::Release);
             CANCEL_PTR.store(Arc::as_ptr(flag).cast_mut(), Ordering::Release);
             // SAFETY: `handle_signal` has C ABI and executes only async-signal-safe atomic ops on
-            // `CANCEL_PTR` / `GLOBAL_CANCEL`, which is initialized above before registration.
+            // `CANCEL_PTR` / `GLOBAL_CANCEL`, which is initialized above before registration;
+            // `siginterrupt(..., 1)` clears `SA_RESTART` so blocking stdin reads wake with `EINTR`.
             unsafe {
                 signal(SIGINT, handle_signal as *const () as usize);
+                siginterrupt(SIGINT, 1);
                 signal(SIGTERM, handle_signal as *const () as usize);
+                siginterrupt(SIGTERM, 1);
             }
             (Arc::clone(flag), Self)
         }
@@ -115,7 +119,6 @@ pub struct DirectClient {
     session: Session,
     role: Role,
     cancel: Arc<AtomicBool>,
-    busy_retry_scale: f64,
 }
 
 impl DirectClient {
@@ -147,40 +150,60 @@ impl DirectClient {
         )
         .with_context(|| format!("TLS 1.3 / Ed25519 authentication with {server}"))?;
 
-        Ok(Self { session, role, cancel, busy_retry_scale: 1.0 })
+        Ok(Self { session, role, cancel })
     }
 
     pub fn role(&self) -> Role {
         self.role
     }
 
-    pub fn list_sources(&mut self) -> anyhow::Result<Vec<SourceInfo>> {
-        if self.cancel.load(Ordering::Acquire) {
-            bail!("operation cancelled");
+    fn recv_cancellable(&mut self) -> strata_blockio::Result<Msg> {
+        let deadline = Instant::now() + SESSION_READ_TIMEOUT;
+        loop {
+            check_cancel(&self.cancel)?;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(strata_blockio::Error::Transport(format!(
+                    "timed out waiting for server reply after {}s",
+                    SESSION_READ_TIMEOUT.as_secs()
+                )));
+            }
+            match self.session.reader.recv_timeout(rem.min(SLEEP_SLICE)) {
+                Ok(msg) => return Ok(msg),
+                Err(strata_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(e) => return Err(strata_blockio::Error::Transport(e.to_string())),
+            }
         }
-        match self.session.call(&Msg::ListSources).context("ListSources")? {
+    }
+
+    fn call_cancellable(&mut self, req: &Msg) -> strata_blockio::Result<Msg> {
+        check_cancel(&self.cancel)?;
+        self.session.writer.send_now(req).map_err(|e| strata_blockio::Error::Transport(e.to_string()))?;
+        match self.recv_cancellable()? {
+            Msg::Error { code, message } => {
+                Err(strata_blockio::Error::Transport(format!("server error ({code:?}): {message}")))
+            }
+            msg => Ok(msg),
+        }
+    }
+
+    pub fn list_sources(&mut self) -> anyhow::Result<Vec<SourceInfo>> {
+        match self.call_cancellable(&Msg::ListSources).context("ListSources")? {
             Msg::Sources(v) => Ok(v),
             other => bail!("unexpected reply to ListSources: {other:?}"),
         }
     }
 
     pub fn list_snapshots(&mut self, source: &str) -> anyhow::Result<Vec<SnapshotInfo>> {
-        if self.cancel.load(Ordering::Acquire) {
-            bail!("operation cancelled");
-        }
-        match self.session.call(&Msg::ListSnapshots { source: source.to_string() }).context("ListSnapshots")? {
+        match self.call_cancellable(&Msg::ListSnapshots { source: source.to_string() }).context("ListSnapshots")? {
             Msg::Snapshots(v) => Ok(v),
             other => bail!("unexpected reply to ListSnapshots: {other:?}"),
         }
     }
 
     pub fn get_disk_layout(&mut self, source: &str, snapshot: &str) -> anyhow::Result<DiskLayout> {
-        if self.cancel.load(Ordering::Acquire) {
-            bail!("operation cancelled");
-        }
         match self
-            .session
-            .call(&Msg::GetDiskLayout { source: source.to_string(), snapshot: snapshot.to_string() })
+            .call_cancellable(&Msg::GetDiskLayout { source: source.to_string(), snapshot: snapshot.to_string() })
             .with_context(|| format!("GetDiskLayout({source}@{snapshot})"))?
         {
             Msg::DiskLayout { layout } => DiskLayout::from_json_bytes(&layout)
@@ -248,7 +271,7 @@ impl DirectBlockTransport<'_> {
         mode: RestoreMode,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        let mut backoff = BusyBackoff::restore(self.client.busy_retry_scale);
+        let mut backoff = BusyBackoff::restore(1.0);
         let (size_bytes, block_size) = loop {
             check_cancel(&self.client.cancel)?;
             let req = match &self.partition {
@@ -264,11 +287,7 @@ impl DirectBlockTransport<'_> {
                     mode: mode.clone(),
                 },
             };
-            let reply = self
-                .client
-                .session
-                .call(&req)
-                .map_err(|e| strata_blockio::Error::Transport(format!("restore start failed: {e}")))?;
+            let reply = self.client.call_cancellable(&req)?;
             match reply {
                 Msg::BlockRestoreReady { size_bytes, block_size } => break (size_bytes, block_size),
                 Msg::Busy { retry_after_ms } => {
@@ -289,13 +308,7 @@ impl DirectBlockTransport<'_> {
         on_event(RestoreEvent::Ready { size_bytes, block_size })?;
 
         loop {
-            check_cancel(&self.client.cancel)?;
-            let msg = self
-                .client
-                .session
-                .reader
-                .recv()
-                .map_err(|e| strata_blockio::Error::Transport(format!("reading restore stream: {e}")))?;
+            let msg = self.client.recv_cancellable()?;
             match msg {
                 Msg::Extent { offset, data, hashes } => {
                     on_event(RestoreEvent::Op(ReadOp::Extent { offset, hashes, data }))?;
@@ -319,7 +332,6 @@ impl DirectBlockTransport<'_> {
 
 impl RestoreTransport for DirectBlockTransport<'_> {
     fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
-        check_cancel(&self.client.cancel)?;
         let req = match &self.partition {
             Some(part) => Msg::HashPartitionRange {
                 source: self.source.to_string(),
@@ -337,12 +349,7 @@ impl RestoreTransport for DirectBlockTransport<'_> {
                 count,
             },
         };
-        match self
-            .client
-            .session
-            .call(&req)
-            .map_err(|e| strata_blockio::Error::Transport(format!("HashRange failed: {e}")))?
-        {
+        match self.client.call_cancellable(&req)? {
             Msg::HashRangeReply { hashes } => Ok(hashes),
             other => Err(strata_blockio::Error::Transport(format!("unexpected reply to HashRange: {other:?}"))),
         }

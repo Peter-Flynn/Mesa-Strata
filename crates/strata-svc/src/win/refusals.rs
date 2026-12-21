@@ -1,6 +1,7 @@
-//! Zero-subprocess volume admission refusals: BitLocker (WMI COM + raw `-FVE-FS-`),
-//! removable bus types (`BusTypeUsb`, `BusTypeSd`, removable `BusTypeMmc`), TCG Opal
-//! hardware locking (NVMe/SCSI `0xA2` and SATA `0x5C`/`0x5D`), and dynamic-disk (LDM) detection.
+//! Zero-subprocess volume and whole-disk admission refusals (`check_volume`, `check_disk`):
+//! BitLocker (WMI COM + raw `-FVE-FS-`), removable bus types (`BusTypeUsb`, `BusTypeSd`,
+//! removable `BusTypeMmc`, `BusType1394`, `BusTypeAtapi`), TCG Opal hardware locking
+//! (NVMe/SCSI `0xA2` and SATA `0x5C`/`0x5D`), and non-system dynamic-disk (LDM) rejection.
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -16,8 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
     BusTypeRAID, BusTypeSCM, BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUfs, BusTypeUsb,
     BusTypeVirtual, BusTypeiScsi, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, GetVolumeNameForVolumeMountPointW,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, PARTITION_LDM_DATA_GUID, PARTITION_LDM_METADATA_GUID, ReadFile,
-    STORAGE_BUS_TYPE, SetFilePointerEx,
+    PARTITION_LDM_DATA_GUID, PARTITION_LDM_METADATA_GUID, ReadFile, STORAGE_BUS_TYPE, SetFilePointerEx,
 };
 use windows_sys::Win32::Storage::IscsiDisc::{
     ATA_FLAGS_DATA_IN, ATA_FLAGS_USE_DMA, ATA_PASS_THROUGH_DIRECT, IOCTL_ATA_PASS_THROUGH_DIRECT,
@@ -28,11 +28,10 @@ use windows_sys::Win32::System::Com::{
     RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows_sys::Win32::System::Ioctl::{
-    DISK_EXTENT, DRIVE_LAYOUT_INFORMATION_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_STORAGE_QUERY_PROPERTY,
+    DRIVE_LAYOUT_INFORMATION_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_STORAGE_QUERY_PROPERTY,
     PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
     PARTITION_LDM, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PropertyStandardQuery, STORAGE_ADAPTER_DESCRIPTOR,
     STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageAdapterProperty, StorageDeviceProperty,
-    VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows_sys::Win32::System::Variant::{
@@ -46,6 +45,8 @@ use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
 
 use strata_disk::PartitionRole;
 use strata_disk::win::ProbedDisk;
+pub use strata_disk::win::probe::DiskExtent;
+use strata_disk::win::probe::query_volume_extents;
 
 use crate::config::normalize_volume;
 use crate::opal_parse::parse_level0_discovery;
@@ -258,13 +259,6 @@ struct SptdWithSense {
     sense: [u8; 64],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiskExtent {
-    pub disk_number: u32,
-    pub starting_offset: u64,
-    pub extent_length: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeCheck {
     /// Canonical volume GUID path with trailing backslash (`\\?\Volume{uuid}\`), for VSS and WMI.
@@ -300,75 +294,6 @@ fn resolve_canonical_volume_guid(volume: &str) -> anyhow::Result<(String, String
 
 pub fn resolve_volume_guid(volume: &str) -> anyhow::Result<String> {
     resolve_canonical_volume_guid(volume).map(|(guid, _)| guid)
-}
-
-fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExtent>> {
-    // `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` uses `FILE_ANY_ACCESS`, so `access = 0` works even on
-    // locked volumes where `GENERIC_READ` would be denied before refusal checks complete.
-    let handle = open_device(volume_device, 0, FILE_SHARE_ALL, 0)?;
-    let header_len = offset_of!(VOLUME_DISK_EXTENTS, Extents);
-    let elem_len = size_of::<DISK_EXTENT>();
-    let mut cap_extents = 8usize;
-
-    loop {
-        let buf_len = header_len + cap_extents * elem_len;
-        let mut words = vec![0u64; buf_len.div_ceil(8)];
-        // SAFETY: `words` is 8-byte aligned and writable for `buf_len` bytes.
-        let res = unsafe {
-            device_io_control(
-                &handle,
-                None,
-                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                null(),
-                0,
-                words.as_mut_ptr().cast(),
-                buf_len as u32,
-            )
-        };
-        let bytes = words.as_ptr().cast::<u8>();
-        let returned = match res {
-            Ok(n) => n,
-            Err((ERROR_MORE_DATA, n)) if (n as usize) >= size_of::<u32>() => {
-                // SAFETY: `words` has at least 4 bytes written with `NumberOfDiskExtents`.
-                let needed = unsafe { std::ptr::read_unaligned(bytes.cast::<u32>()) } as usize;
-                if needed > cap_extents && needed <= 1024 {
-                    cap_extents = needed;
-                    continue;
-                }
-                return Err(win32_io_error(ERROR_MORE_DATA))
-                    .with_context(|| format!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device})"));
-            }
-            Err((err, _)) => {
-                return Err(win32_io_error(err))
-                    .with_context(|| format!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device})"));
-            }
-        };
-
-        if (returned as usize) < header_len {
-            bail!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device}) returned truncated header ({returned} bytes)");
-        }
-        // SAFETY: `returned >= header_len >= 4`, so `NumberOfDiskExtents` is initialized.
-        let count = unsafe { std::ptr::read_unaligned(bytes.cast::<u32>()) } as usize;
-        let max_fit = (returned as usize - header_len) / elem_len;
-        let n = count.min(max_fit);
-        if n == 0 {
-            bail!("volume {volume_device} reported zero physical disk extents");
-        }
-        let mut extents = Vec::with_capacity(n);
-        for i in 0..n {
-            // SAFETY: `header_len + (i + 1) * elem_len <= returned <= buf_len`.
-            let ext = unsafe { std::ptr::read_unaligned(bytes.add(header_len + i * elem_len).cast::<DISK_EXTENT>()) };
-            if ext.StartingOffset < 0 || ext.ExtentLength < 0 {
-                bail!("volume {volume_device} reported negative disk extent geometry on disk {}", ext.DiskNumber);
-            }
-            extents.push(DiskExtent {
-                disk_number: ext.DiskNumber,
-                starting_offset: ext.StartingOffset as u64,
-                extent_length: ext.ExtentLength as u64,
-            });
-        }
-        return Ok(extents);
-    }
 }
 
 fn query_storage_device_bus(disk_handle: &OwnedHandle, disk_number: u32) -> anyhow::Result<(STORAGE_BUS_TYPE, bool)> {
@@ -1049,13 +974,15 @@ pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -
     }
 
     for vol in &probed.volumes {
-        let canon = normalize_volume(&vol.volume_guid).unwrap_or_else(|_| vol.volume_guid.to_ascii_lowercase());
+        if esp_offsets.contains(&vol.starting_offset) {
+            continue;
+        }
+        let canon = normalize_volume(&vol.volume_guid)?;
         if checked_wmi_guids.insert(canon.clone()) {
             let wmi_checked = check_bitlocker_wmi(&canon)?;
-            if (is_dynamic || vol.multi_extent) && !wmi_checked {
+            if vol.multi_extent && !wmi_checked {
                 bail!(
-                    "refusing {drive_path}: BitLocker WMI could not verify {} volume {canon} and raw boot-sector fallback is only valid for single-extent basic volumes",
-                    if is_dynamic { "dynamic (LDM)" } else { "multi-extent" }
+                    "refusing {drive_path}: BitLocker WMI could not verify multi-extent volume {canon} and raw boot-sector fallback is only valid for single-extent volumes"
                 );
             }
         }
