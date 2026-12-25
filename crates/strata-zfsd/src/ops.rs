@@ -255,19 +255,30 @@ pub fn parse_and_validate_layout(raw: &[u8]) -> Result<BTreeSet<String>, String>
     if parts.len() > MAX_DISK_PARTITIONS {
         return Err(format!("disk layout has {} partitions, exceeding maximum {MAX_DISK_PARTITIONS}", parts.len()));
     }
-    let mut names = BTreeSet::new();
+    let mut all_names = BTreeSet::new();
+    let mut data_names = BTreeSet::new();
     for (idx, entry) in parts.iter().enumerate() {
-        let Some(part_name) = entry.as_object().and_then(|o| o.get("partName")).and_then(|v| v.as_str()) else {
+        let Some(entry_obj) = entry.as_object() else {
+            return Err(format!("disk layout partitions[{idx}] must be an object"));
+        };
+        let Some(part_name) = entry_obj.get("partName").and_then(|v| v.as_str()) else {
             return Err(format!("disk layout partitions[{idx}] missing string partName"));
         };
         if !valid_name(part_name) {
             return Err(format!("disk layout invalid partName {part_name:?}"));
         }
-        if !names.insert(part_name.to_string()) {
+        if !all_names.insert(part_name.to_string()) {
             return Err(format!("disk layout duplicate partName {part_name:?}"));
         }
+        let is_cbt_store = entry_obj.get("role").and_then(|v| v.as_str()) == Some("strataCbtStore");
+        if !is_cbt_store {
+            data_names.insert(part_name.to_string());
+        }
     }
-    Ok(names)
+    if data_names.is_empty() {
+        return Err("disk layout must contain at least one data partition".into());
+    }
+    Ok(data_names)
 }
 
 pub fn write_layout_atomic(dir_fd: BorrowedFd<'_>, data: &[u8]) -> anyhow::Result<()> {
@@ -1965,6 +1976,24 @@ mod tests {
         let too_many_json = serde_json::to_vec(&serde_json::json!({"partitions": too_many_parts})).unwrap();
         assert!(parse_and_validate_layout(&too_many_json).is_err());
         assert!(check_part_ds_len(&format!("tank/{}", "a".repeat(240))).is_err());
+
+        assert!(
+            parse_and_validate_layout(br#"{"partitions":[{"partName":"p1_cbtstore","role":"strataCbtStore"}]}"#)
+                .is_err()
+        );
+        let with_store = parse_and_validate_layout(
+            br#"{"partitions":[{"partName":"p1_esp","role":"esp"},{"partName":"p2_cbtstore","role":"strataCbtStore"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_store.len(), 1);
+        assert!(with_store.contains("p1_esp"));
+        assert!(!with_store.contains("p2_cbtstore"));
+        assert!(
+            parse_and_validate_layout(
+                br#"{"partitions":[{"partName":"p1","role":"esp"},{"partName":"p1","role":"strataCbtStore"}]}"#
+            )
+            .is_err()
+        );
 
         // Gen 1: p1_esp + p2_os committed atomically.
         let layout1 = br#"{"partitions":[{"partName":"p1_esp"},{"partName":"p2_os"}]}"#;

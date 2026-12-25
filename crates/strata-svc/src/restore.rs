@@ -312,11 +312,22 @@ where
             let layout_bytes = session.get_disk_layout(source, &snap_name)?;
             let layout = DiskLayout::from_json_bytes(&layout_bytes)?;
             if let Some(part_name) = partition {
-                if !layout.partitions.iter().any(|p| p.part_name == part_name) {
-                    let avail: Vec<&str> = layout.partitions.iter().map(|p| p.part_name.as_str()).collect();
+                let Some(part_rec) = layout.partitions.iter().find(|p| p.part_name == part_name) else {
+                    let avail: Vec<&str> = layout
+                        .partitions
+                        .iter()
+                        .filter(|p| p.role.has_backup_data())
+                        .map(|p| p.part_name.as_str())
+                        .collect();
                     bail!(
                         "partition {part_name:?} not found in {source}@{snap_name} (available: [{}])",
                         avail.join(", ")
+                    );
+                };
+                if !part_rec.role.has_backup_data() {
+                    bail!(
+                        "partition {part_name:?} has role {:?} (volatile CBT store) and has no backed-up data to browse",
+                        part_rec.role
                     );
                 }
                 let mut target = VolumeVhdxTarget::new(vhdx_path, layout.logical_sector_size, Arc::clone(cancel));

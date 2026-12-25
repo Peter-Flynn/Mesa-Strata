@@ -905,4 +905,91 @@ Expected: admission rejects UNC/device/directory/EFS/`--exclude`/duplicates acro
 
 Latest result: not run yet.
 
+## Milestone 7 Pillar 1 — Optional Model 1B `LastChanceShutdown` Raw 16–64 MiB GPT Partition CBT Persistence (Hyper-V Gen 2)
+
+Verifies optional cross-reboot Model 1B CBT persistence via a dedicated raw 16–64 MiB GPT partition (`STRATA_CBT_STORE_TYPE_GUID = {9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`) and `WdfDeviceShutdownLastChance` on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because KMDF `LastChanceShutdown`, `IoRegisterPlugPlayNotification`, raw kernel partition I/O, Driver Verifier, and real cold reboot / hard power-off transitions require Windows kernel hardware/VM execution):
+
+1. **WDK static analysis, Driver Verifier & `kdnet` gate:**
+   - Build `drivers/strata-drv/strata_drv.vcxproj` (`Release|x64`) with WDK `/analyze`, Static Driver Verifier (SDV), and CodeQL (`microsoft/windows-drivers-suites:recommended.qls`): require zero errors/defects across `cbt_core.c`, `cbt_store.c`, `driver.c`, `volume.c`, `control.c`, and `store.c`.
+   - Enable Driver Verifier with WDF + standard + IRQL + pool checks (`verifier /flags 0x02000000 /driver strata_drv.sys`) and attach `kdnet` over Hyper-V Gen 2 VM debugging. Confirm zero bugchecks, zero pageable-code/pool accesses, zero heap allocations, and zero file I/O during `StrataEvtControlShutdown` (`LastChanceShutdown`) and clean PnP target removal / driver unload.
+2. **Create 32 MiB GPT partition & bind Model 1B store:**
+   - Shrink or attach a fixed (non-removable) GPT disk and create a 32 MiB raw partition (no drive letter, unformatted) with GPT Type GUID `{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`.
+   - Verify admission refusals first: binding a wrong Type GUID, a `< 16 MiB` or `> 64 MiB` partition, a removable USB/SD disk, or a formatted NTFS partition fails loudly without modifying disk sectors.
+   - Run `strata cbt-store bind --partition-guid <GUID>`, `strata cbt-store status --json`, `strata driver status --json`, and check `strata-ui` CBT Driver Health card: confirm `configured=true`, `bound=true`, `loadedOnBoot=false` (initial bind), `slotSeq=0`, `lastStatus=0x00000000 (STATUS_SUCCESS)`, and `strata-drv` does NOT self-track the store partition.
+3. **Clean cold reboot preserves `mode=cbt` (pre-shutdown + post-boot writes):**
+   - Run baseline + incremental backup on a GPT NTFS volume (`D:\` or `disk:system`) so `mode=cbt` is active.
+   - Write known pattern A (`D:\pre-reboot.bin`), then cleanly reboot (`Restart-Computer -Force`) — NOT Fast Startup/hibernation, a true cold reboot.
+   - After reboot, check `strata cbt-store status --json`, `strata driver status --json`, and `strata-ui` CBT Driver Health card: confirm `configured=true`, `bound=true`, `loadedOnBoot=true`, `slotSeq=1`, `persistedVolumes >= 1`, and `BootId` changed while the volume's `ContinuityId` and `CurrentEpochId` were preserved with `PERSISTED_BOOT` set and `RESYNC_REQUIRED` cleared.
+   - Write known pattern B (`D:\post-reboot.bin`) and run `strata backup data`: verify it completes in `mode=cbt` (zero post-reboot full resync!), and verify restored SHA-256 matches both `pre-reboot.bin` and `post-reboot.bin`.
+4. **Hard power-off (`Stop-VM -TurnOff`) fails closed to Model 1A `mode=resync`:**
+   - From the Hyper-V host, abruptly power off the VM (`Stop-VM -Name <VM> -TurnOff`) and power it back on (`Start-VM -Name <VM>`).
+   - Confirm `strata cbt-store status --json` shows `loadedOnBoot=false` (because the active slot was synchronously overwritten to `CONSUMED` + flushed on the prior boot before clearing `RESYNC_REQUIRED`), `strata driver status` shows `RESYNC_REQUIRED`, and the next `strata backup data` fails closed to `mode=resync` (exact restored SHA-256), then resumes `mode=cbt`.
+5. **`DisableTracking=1` passthrough round-trip fails closed:**
+   - Set `HKLM\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters\DisableTracking = 1` (`REG_DWORD`) and cleanly reboot.
+   - Confirm `strata driver status` reports `state: passthrough` and `Parameters\StoreInvalidatedByPassthrough == 1` (written by `StrataBootReinit` with zero raw disk I/O in passthrough).
+   - Write a file on `D:\` while in passthrough, reset `DisableTracking = 0`, and cleanly reboot.
+   - Confirm `strata cbt-store status --json` reports `loadedOnBoot=false` (`StoreInvalidatedByPassthrough` cleared after invalidating both A/B slots to `CONSUMED` + flush) and the next `strata backup data` runs in `mode=resync` capturing the passthrough-era write.
+6. **Whole-disk backup & restore with `PartitionRole::StrataCbtStore`:**
+   - Add the GPT disk hosting the 32 MiB CBT store partition as a Disk source and run `strata backup sysdisk`: verify backup succeeds, `layout.json` records the `strataCbtStore` partition entry with `gptTypeGuid = 9b7e52c4-3f8a-4d61-a82e-1c4f7b90e352`, and `strata-zfsd` creates NO child dataset for it.
+   - Materialize a full VHDX (`strata browse sysdisk latest --out C:\Temp\sysdisk.vhdx --no-mount --verify`) or perform a Full bare-metal disk restore to a spare VHDX: verify the recreated GPT contains the `strataCbtStore` partition with the same Type GUID, a fresh Partition GUID, and all-zero partition contents.
+7. **Manual invalidation escape hatch & clean disable (`clear`):**
+   - Run `strata cbt-store invalidate` (verifies both A/B slots overwritten to `CONSUMED` + flushed cleanly).
+   - Run `strata cbt-store clear`, verify `strata cbt-store status` reports `configured=false, bound=false`, reboot cleanly, and confirm the system reverts cleanly to Model 1A (`loadedOnBoot=false`, `mode=resync` after reboot).
+
+```powershell
+# On Windows 11 Gen 2 VM (elevated Administrator PowerShell):
+$bin = "C:\Program Files\Strata"
+$storeTypeGuid = "{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}"
+
+# 1. Create a 32 MiB raw GPT partition with STRATA_CBT_STORE_TYPE_GUID on Disk 1 (adjust DiskNumber):
+$p = New-Partition -DiskNumber 1 -Size 32MB -GptType $storeTypeGuid
+$partGuid = $p.Guid
+Write-Host "Created Model 1B store partition: $partGuid"
+
+# 2. Bind and verify status:
+& "$bin\strata.exe" cbt-store bind --partition-guid $partGuid
+& "$bin\strata.exe" cbt-store status --json
+& "$bin\strata.exe" driver status --json
+
+# 3. Establish CBT baseline, write pre-reboot file, then clean cold reboot:
+& "$bin\strata.exe" backup data
+Set-Content D:\pre-reboot.txt "before-clean-reboot-$(Get-Date -Format o)"
+Restart-Computer -Force
+
+# --- After clean cold reboot ---
+$st = (& "$bin\strata.exe" cbt-store status --json | ConvertFrom-Json)
+if (-not ($st.configured -and $st.bound -and $st.loadedOnBoot -and $st.slotSeq -ge 1 -and $st.persistedVolumes -ge 1)) {
+    throw "Expected Model 1B loadedOnBoot=true after clean reboot: $($st | ConvertTo-Json -Compress)"
+}
+Set-Content D:\post-reboot.txt "after-clean-reboot-$(Get-Date -Format o)"
+$bAfter = & "$bin\strata.exe" backup data; Write-Host $bAfter
+if ($bAfter -notmatch 'mode=cbt') { throw "Expected mode=cbt after clean Model 1B reboot: $bAfter" }
+
+# --- After Hyper-V host `Stop-VM -Name <VM> -TurnOff; Start-VM -Name <VM>` ---
+$stHard = (& "$bin\strata.exe" cbt-store status --json | ConvertFrom-Json)
+if ($stHard.loadedOnBoot) { throw "Hard power-off MUST fail closed (loadedOnBoot=false)" }
+$bHard = & "$bin\strata.exe" backup data; Write-Host $bHard
+if ($bHard -notmatch 'mode=resync') { throw "Expected mode=resync after hard power-off: $bHard" }
+
+# --- Passthrough round-trip guard ---
+Set-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters -Name DisableTracking -Type DWord -Value 1
+Restart-Computer -Force
+# After passthrough boot: verify StoreInvalidatedByPassthrough == 1, mutate D:\, then clear DisableTracking=0 and reboot:
+# (Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters).StoreInvalidatedByPassthrough
+# Set-Content D:\during-passthrough.txt "dirty-in-passthrough"
+# Set-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters -Name DisableTracking -Type DWord -Value 0
+# Restart-Computer -Force
+# After re-enable boot: confirm loadedOnBoot=false and `strata backup data` runs in `mode=resync`.
+
+# --- Escape hatch & clean revert to Model 1A ---
+& "$bin\strata.exe" cbt-store invalidate
+& "$bin\strata.exe" cbt-store clear
+& "$bin\strata.exe" cbt-store status
+```
+
+Expected: WDK `/analyze`, SDV, CodeQL, and Driver Verifier `0x02000000` pass with zero errors/bugchecks across shutdown and boot load; clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload and recreating it zeroed with a fresh Partition GUID on Full restore; and `invalidate`/`clear` leave Model 1A working cleanly.
+
+Latest result: not run yet.
+
+
 

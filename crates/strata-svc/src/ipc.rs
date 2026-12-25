@@ -138,6 +138,11 @@ pub struct DriverSummary {
     pub boot_id: Option<String>,
     pub strike_count: u32,
     pub disable_tracking: bool,
+    pub model1b_configured: bool,
+    pub model1b_bound: bool,
+    pub model1b_loaded_on_boot: bool,
+    pub model1b_slot_seq: u64,
+    pub model1b_persisted_volumes: u32,
     pub error: Option<String>,
 }
 
@@ -582,6 +587,11 @@ impl CliResp {
                 .opt_str(d.boot_id.as_deref(), NAME_MAX)
                 .u32(d.strike_count)
                 .bool(d.disable_tracking)
+                .bool(d.model1b_configured)
+                .bool(d.model1b_bound)
+                .bool(d.model1b_loaded_on_boot)
+                .u64(d.model1b_slot_seq)
+                .u32(d.model1b_persisted_volumes)
                 .opt_str(d.error.as_deref(), SUMMARY_MAX)
                 .finish(),
             CliResp::DriverVolume(v) => Enc::new(10)
@@ -648,6 +658,11 @@ impl CliResp {
                 boot_id: d.opt_str(NAME_MAX)?,
                 strike_count: d.u32()?,
                 disable_tracking: d.bool()?,
+                model1b_configured: d.bool()?,
+                model1b_bound: d.bool()?,
+                model1b_loaded_on_boot: d.bool()?,
+                model1b_slot_seq: d.u64()?,
+                model1b_persisted_volumes: d.u32()?,
                 error: d.opt_str(SUMMARY_MAX)?,
             }),
             10 => CliResp::DriverVolume(DriverVolumeInfo {
@@ -1049,6 +1064,11 @@ mod tests {
                 boot_id: None,
                 strike_count: 0,
                 disable_tracking: false,
+                model1b_configured: false,
+                model1b_bound: false,
+                model1b_loaded_on_boot: false,
+                model1b_slot_seq: 0,
+                model1b_persisted_volumes: 0,
                 error: None,
             }),
             CliResp::DriverVolume(DriverVolumeInfo {
@@ -1177,6 +1197,11 @@ mod tests {
             boot_id: Some(max_name.clone()),
             strike_count: 3,
             disable_tracking: true,
+            model1b_configured: true,
+            model1b_bound: true,
+            model1b_loaded_on_boot: true,
+            model1b_slot_seq: u64::MAX,
+            model1b_persisted_volumes: u32::MAX,
             error: Some(max_summary.clone()),
         };
         let worst_volume = DriverVolumeInfo {

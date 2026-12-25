@@ -8,6 +8,7 @@
 use core::mem::{offset_of, size_of};
 
 use anyhow::ensure;
+pub use strata_disk::STRATA_CBT_STORE_TYPE_GUID;
 
 pub const STRATA_CBT_ABI_VERSION: u32 = 1;
 pub const STRATA_CBT_BLOCK_SHIFT: u32 = 16;
@@ -17,6 +18,14 @@ pub const STRATA_CBT_MAX_VOLUME_BYTES: u64 = 64 * 1024 * 1024 * 1024 * 1024 * 10
 pub const STRATA_CBT_MAX_NAME_CHARS: usize = 260;
 
 pub const STRATA_CBT_USER_PATH: &str = r"\\.\MesaStrataCbt";
+
+pub const STRATA_STORE_PAGE_SIZE: usize = 4096;
+pub const STRATA_STORE_MIN_BYTES: u64 = 16 * 1024 * 1024;
+pub const STRATA_STORE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const STRATA_STORE_VERSION: u32 = 1;
+pub const STRATA_STORE_STATE_EMPTY: u32 = 0;
+pub const STRATA_STORE_STATE_VALID_SHUTDOWN: u32 = 1;
+pub const STRATA_STORE_STATE_CONSUMED: u32 = 2;
 
 // Vendor-assigned device type in the Microsoft custom range (0x8000..0xFFFF).
 pub const FILE_DEVICE_STRATA_CBT: u32 = 0x837A;
@@ -43,15 +52,24 @@ pub const IOCTL_STRATA_FREEZE_EPOCH: u32 =
 pub const IOCTL_STRATA_READ_BITMAP: u32 = ctl_code(FILE_DEVICE_STRATA_CBT, 0x805, METHOD_OUT_DIRECT, FILE_READ_ACCESS);
 pub const IOCTL_STRATA_ACK_EPOCH: u32 =
     ctl_code(FILE_DEVICE_STRATA_CBT, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+pub const IOCTL_STRATA_STORE_CONTROL: u32 =
+    ctl_code(FILE_DEVICE_STRATA_CBT, 0x807, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
 
 pub const STRATA_ACK_COMMIT: u32 = 1;
 pub const STRATA_ACK_ABORT_MERGE: u32 = 2;
 pub const STRATA_ACK_SUPPRESS_START: u32 = 3;
 pub const STRATA_ACK_RESET_BASELINE: u32 = 4;
 
+pub const STRATA_STORE_ACTION_CONFIGURE: u32 = 1;
+pub const STRATA_STORE_ACTION_CLEAR: u32 = 2;
+pub const STRATA_STORE_ACTION_INVALIDATE: u32 = 3;
+
 pub const STRATA_DRV_FLAG_PASSTHROUGH: u32 = 1 << 0;
 pub const STRATA_DRV_FLAG_DISABLED_REG: u32 = 1 << 1;
 pub const STRATA_DRV_FLAG_STRIKE_TRIPPED: u32 = 1 << 2;
+pub const STRATA_DRV_FLAG_STORE_CONFIGURED: u32 = 1 << 3;
+pub const STRATA_DRV_FLAG_STORE_BOUND: u32 = 1 << 4;
+pub const STRATA_DRV_FLAG_STORE_LOADED_BOOT: u32 = 1 << 5;
 
 pub const STRATA_VOL_FLAG_TRACKING: u32 = 1 << 0;
 pub const STRATA_VOL_FLAG_OVERFLOW: u32 = 1 << 1;
@@ -60,6 +78,8 @@ pub const STRATA_VOL_FLAG_SUPPRESSED: u32 = 1 << 3;
 pub const STRATA_VOL_FLAG_ARMED: u32 = 1 << 4;
 pub const STRATA_VOL_FLAG_FROZEN: u32 = 1 << 5;
 pub const STRATA_VOL_FLAG_NO_FLUSH_BARRIER: u32 = 1 << 6;
+pub const STRATA_VOL_FLAG_PERSISTED_BOOT: u32 = 1 << 7;
+pub const STRATA_VOL_FLAG_HAS_GPT_GUID: u32 = 1 << 8;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -69,6 +89,10 @@ pub struct StrataDriverInfoOut {
     pub boot_strike_count: u32,
     pub attached_volume_count: u32,
     pub boot_id: [u8; 16],
+    pub store_partition_guid: [u8; 16],
+    pub store_slot_seq: u64,
+    pub store_persisted_volumes: u32,
+    pub store_last_status: u32,
 }
 
 #[repr(C)]
@@ -91,6 +115,8 @@ pub struct StrataVolumeInfoOut {
     pub block_count: u64,
     pub current_epoch_id: u64,
     pub volsnap_flush_seq: u64,
+    pub continuity_id: [u8; 16],
+    pub gpt_partition_guid: [u8; 16],
 }
 
 #[repr(C)]
@@ -132,6 +158,7 @@ pub struct StrataFreezeOut {
     pub volume_size_bytes: u64,
     pub block_count: u64,
     pub bitmap_bytes: u64,
+    pub continuity_id: [u8; 16],
 }
 
 #[repr(C)]
@@ -157,19 +184,32 @@ pub struct StrataAckIn {
     pub pdo_name: [u16; STRATA_CBT_MAX_NAME_CHARS],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StrataStoreControlIn {
+    pub abi_version: u32,
+    pub action: u32,
+    pub reserved0: u32,
+    pub store_partition_guid: [u8; 16],
+}
+
 const _: () = {
-    assert!(size_of::<StrataDriverInfoOut>() == 32);
+    assert!(size_of::<StrataDriverInfoOut>() == 64);
     assert!(offset_of!(StrataDriverInfoOut, abi_version) == 0);
     assert!(offset_of!(StrataDriverInfoOut, driver_flags) == 4);
     assert!(offset_of!(StrataDriverInfoOut, boot_strike_count) == 8);
     assert!(offset_of!(StrataDriverInfoOut, attached_volume_count) == 12);
     assert!(offset_of!(StrataDriverInfoOut, boot_id) == 16);
+    assert!(offset_of!(StrataDriverInfoOut, store_partition_guid) == 32);
+    assert!(offset_of!(StrataDriverInfoOut, store_slot_seq) == 48);
+    assert!(offset_of!(StrataDriverInfoOut, store_persisted_volumes) == 56);
+    assert!(offset_of!(StrataDriverInfoOut, store_last_status) == 60);
 
     assert!(size_of::<StrataVolumeNameIn>() == 528);
     assert!(offset_of!(StrataVolumeNameIn, name_chars) == 4);
     assert!(offset_of!(StrataVolumeNameIn, pdo_name) == 8);
 
-    assert!(size_of::<StrataVolumeInfoOut>() == 56);
+    assert!(size_of::<StrataVolumeInfoOut>() == 88);
     assert!(offset_of!(StrataVolumeInfoOut, block_size) == 8);
     assert!(offset_of!(StrataVolumeInfoOut, reserved0) == 12);
     assert!(offset_of!(StrataVolumeInfoOut, instance_id) == 16);
@@ -177,6 +217,8 @@ const _: () = {
     assert!(offset_of!(StrataVolumeInfoOut, block_count) == 32);
     assert!(offset_of!(StrataVolumeInfoOut, current_epoch_id) == 40);
     assert!(offset_of!(StrataVolumeInfoOut, volsnap_flush_seq) == 48);
+    assert!(offset_of!(StrataVolumeInfoOut, continuity_id) == 56);
+    assert!(offset_of!(StrataVolumeInfoOut, gpt_partition_guid) == 72);
 
     assert!(size_of::<StrataArmIn>() == 536);
     assert!(offset_of!(StrataArmIn, expected_instance_id) == 8);
@@ -192,11 +234,12 @@ const _: () = {
     assert!(offset_of!(StrataFreezeIn, arm_token) == 16);
     assert!(offset_of!(StrataFreezeIn, pdo_name) == 24);
 
-    assert!(size_of::<StrataFreezeOut>() == 40);
+    assert!(size_of::<StrataFreezeOut>() == 56);
     assert!(offset_of!(StrataFreezeOut, epoch_id) == 8);
     assert!(offset_of!(StrataFreezeOut, volume_size_bytes) == 16);
     assert!(offset_of!(StrataFreezeOut, block_count) == 24);
     assert!(offset_of!(StrataFreezeOut, bitmap_bytes) == 32);
+    assert!(offset_of!(StrataFreezeOut, continuity_id) == 40);
 
     assert!(size_of::<StrataReadBitmapIn>() == 552);
     assert!(offset_of!(StrataReadBitmapIn, epoch_id) == 16);
@@ -208,7 +251,40 @@ const _: () = {
     assert!(offset_of!(StrataAckIn, action) == 24);
     assert!(offset_of!(StrataAckIn, reserved0) == 28);
     assert!(offset_of!(StrataAckIn, pdo_name) == 32);
+
+    assert!(size_of::<StrataStoreControlIn>() == 28);
+    assert!(offset_of!(StrataStoreControlIn, action) == 4);
+    assert!(offset_of!(StrataStoreControlIn, reserved0) == 8);
+    assert!(offset_of!(StrataStoreControlIn, store_partition_guid) == 12);
 };
+
+/// Computes the 4 KiB-aligned per-slot byte size matching `StrataStoreComputeGeometry` in `cbt_store.c`.
+pub fn store_slot_bytes(partition_bytes: u64) -> Option<u64> {
+    if !(STRATA_STORE_MIN_BYTES..=STRATA_STORE_MAX_BYTES).contains(&partition_bytes) {
+        return None;
+    }
+    Some((partition_bytes / 2) & !(STRATA_STORE_PAGE_SIZE as u64 - 1))
+}
+
+/// Builds a 4 KiB `STRATA_STORE_SLOT_HEADER` in `CONSUMED` state matching
+/// `StrataStoreBuildConsumedHeader` in `drivers/strata-drv/src/cbt_store.c`.
+pub fn build_consumed_slot_header(store_partition_guid: [u8; 16], slot_seq: u64) -> [u8; STRATA_STORE_PAGE_SIZE] {
+    let mut page = [0u8; STRATA_STORE_PAGE_SIZE];
+    page[0..8].copy_from_slice(b"STRATACB");
+    page[8..12].copy_from_slice(&STRATA_STORE_VERSION.to_le_bytes());
+    page[12..16].copy_from_slice(&(STRATA_STORE_PAGE_SIZE as u32).to_le_bytes());
+    page[16..20].copy_from_slice(&STRATA_STORE_STATE_CONSUMED.to_le_bytes());
+    // VolumeCount [20..24] = 0
+    page[24..32].copy_from_slice(&slot_seq.to_le_bytes());
+    page[32..48].copy_from_slice(&store_partition_guid);
+    // DirectoryBytes [48..56] = 0, PayloadBytes [56..64] = 0
+    let empty_sha = strata_proto::crypto::sha256(&[]);
+    page[64..96].copy_from_slice(&empty_sha);
+    // HeaderSha256 [96..128] is zero while hashing the full 4096-byte header.
+    let hdr_sha = strata_proto::crypto::sha256(&page);
+    page[96..128].copy_from_slice(&hdr_sha);
+    page
+}
 
 /// Encodes an NT device path (e.g. `\Device\HarddiskVolume3`) as a NUL-terminated UTF-16 buffer
 /// matching `StrataFindVolumeByName` in `control.c`.
@@ -262,6 +338,9 @@ pub fn format_driver_flags(flags: u32) -> String {
             (STRATA_DRV_FLAG_PASSTHROUGH, "PASSTHROUGH"),
             (STRATA_DRV_FLAG_DISABLED_REG, "DISABLED_REG"),
             (STRATA_DRV_FLAG_STRIKE_TRIPPED, "STRIKE_TRIPPED"),
+            (STRATA_DRV_FLAG_STORE_CONFIGURED, "STORE_CONFIGURED"),
+            (STRATA_DRV_FLAG_STORE_BOUND, "STORE_BOUND"),
+            (STRATA_DRV_FLAG_STORE_LOADED_BOOT, "STORE_LOADED_BOOT"),
         ],
     )
 }
@@ -277,6 +356,8 @@ pub fn format_volume_flags(flags: u32) -> String {
             (STRATA_VOL_FLAG_ARMED, "ARMED"),
             (STRATA_VOL_FLAG_FROZEN, "FROZEN"),
             (STRATA_VOL_FLAG_NO_FLUSH_BARRIER, "NO_FLUSH_BARRIER"),
+            (STRATA_VOL_FLAG_PERSISTED_BOOT, "PERSISTED_BOOT"),
+            (STRATA_VOL_FLAG_HAS_GPT_GUID, "HAS_GPT_GUID"),
         ],
     )
 }
@@ -286,7 +367,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ioctl_codes_match_driver_header_hex() {
+    fn ioctl_codes_and_store_guid_match_driver_header() {
         assert_eq!(IOCTL_STRATA_GET_DRIVER_INFO, 0x837A_6000);
         assert_eq!(IOCTL_STRATA_CHECKIN, 0x837A_E004);
         assert_eq!(IOCTL_STRATA_QUERY_VOLUME, 0x837A_6008);
@@ -294,6 +375,39 @@ mod tests {
         assert_eq!(IOCTL_STRATA_FREEZE_EPOCH, 0x837A_E010);
         assert_eq!(IOCTL_STRATA_READ_BITMAP, 0x837A_6016);
         assert_eq!(IOCTL_STRATA_ACK_EPOCH, 0x837A_E018);
+        assert_eq!(IOCTL_STRATA_STORE_CONTROL, 0x837A_E01C);
+        assert_eq!(
+            STRATA_CBT_STORE_TYPE_GUID,
+            [0xc4, 0x52, 0x7e, 0x9b, 0x8a, 0x3f, 0x61, 0x4d, 0xa8, 0x2e, 0x1c, 0x4f, 0x7b, 0x90, 0xe3, 0x52,]
+        );
+    }
+
+    #[test]
+    fn consumed_slot_header_and_geometry_match_c_codec() {
+        assert_eq!(store_slot_bytes(STRATA_STORE_MIN_BYTES - 1), None);
+        assert_eq!(store_slot_bytes(STRATA_STORE_MAX_BYTES + 1), None);
+        assert_eq!(store_slot_bytes(32 * 1024 * 1024), Some(16 * 1024 * 1024));
+        assert_eq!(store_slot_bytes(16 * 1024 * 1024 + 512), Some(8 * 1024 * 1024));
+
+        let guid = [0x11u8; 16];
+        let hdr = build_consumed_slot_header(guid, 0);
+        assert_eq!(&hdr[0..8], b"STRATACB");
+        assert_eq!(u32::from_le_bytes(hdr[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(hdr[12..16].try_into().unwrap()), 4096);
+        assert_eq!(u32::from_le_bytes(hdr[16..20].try_into().unwrap()), STRATA_STORE_STATE_CONSUMED);
+        assert_eq!(u32::from_le_bytes(hdr[20..24].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(hdr[24..32].try_into().unwrap()), 0);
+        assert_eq!(&hdr[32..48], &guid);
+        assert_eq!(u64::from_le_bytes(hdr[48..56].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(hdr[56..64].try_into().unwrap()), 0);
+        // SHA-256("") = e3b0c442...
+        assert_eq!(hdr[64], 0xe3);
+        assert_eq!(hdr[65], 0xb0);
+        assert_eq!(hdr[95], 0x55);
+        // Verify HeaderSha256 recomputes identically when zeroed.
+        let mut check = hdr;
+        check[96..128].fill(0);
+        assert_eq!(&hdr[96..128], &strata_proto::crypto::sha256(&check));
     }
 
     #[test]
@@ -330,6 +444,15 @@ mod tests {
             format_driver_flags(STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED),
             "PASSTHROUGH|STRIKE_TRIPPED"
         );
-        assert_eq!(format_volume_flags(STRATA_VOL_FLAG_TRACKING | STRATA_VOL_FLAG_FROZEN), "TRACKING|FROZEN");
+        assert_eq!(
+            format_driver_flags(
+                STRATA_DRV_FLAG_STORE_CONFIGURED | STRATA_DRV_FLAG_STORE_BOUND | STRATA_DRV_FLAG_STORE_LOADED_BOOT
+            ),
+            "STORE_CONFIGURED|STORE_BOUND|STORE_LOADED_BOOT"
+        );
+        assert_eq!(
+            format_volume_flags(STRATA_VOL_FLAG_TRACKING | STRATA_VOL_FLAG_FROZEN | STRATA_VOL_FLAG_PERSISTED_BOOT),
+            "TRACKING|FROZEN|PERSISTED_BOOT"
+        );
     }
 }

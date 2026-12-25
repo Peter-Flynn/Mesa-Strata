@@ -71,11 +71,13 @@ pub struct FreezeInfo {
     pub volume_size_bytes: u64,
     pub block_count: u64,
     pub bitmap_bytes: u64,
+    pub continuity_id: [u8; 16],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrozenEpochMeta {
     pub boot_id: [u8; 16],
+    pub continuity_id: [u8; 16],
     pub instance_id: u64,
     pub epoch_id: u64,
     pub epoch_flags: u32,
@@ -101,6 +103,8 @@ pub fn validate_freeze_info(freeze: &FreezeInfo, expected_epoch_id: u64) -> Opti
         Some(format!("invalid frozen flags ({})", format_volume_flags(freeze.epoch_flags)))
     } else if (freeze.epoch_flags & STRATA_VOL_FLAG_NO_FLUSH_BARRIER) != 0 {
         Some("volsnap flush barrier was not observed between ARM and FREEZE (check UpperFilters ordering)".into())
+    } else if freeze.continuity_id == [0u8; 16] {
+        Some("driver returned all-zero ContinuityId".into())
     } else if freeze.epoch_id == 0 || freeze.epoch_id != expected_epoch_id {
         Some(format!("frozen epoch_id {} != armed epoch_id {expected_epoch_id}", freeze.epoch_id))
     } else if expected_layout != Some((freeze.block_count, freeze.bitmap_bytes)) {
@@ -141,6 +145,7 @@ impl CaptureMutex {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DriverVolumeCursor {
     boot_id: [u8; 16],
+    continuity_id: [u8; 16],
     instance_id: u64,
     next_epoch_id: u64,
     block_count: u64,
@@ -149,6 +154,7 @@ struct DriverVolumeCursor {
 #[derive(Debug, Clone)]
 struct SubscriberState {
     boot_id: [u8; 16],
+    continuity_id: [u8; 16],
     instance_id: u64,
     committed_epoch_id: u64,
     synced_epoch_id: u64,
@@ -171,11 +177,14 @@ impl VolumeMuxState {
     }
 
     fn volume_discontinuity(&self, meta: &FrozenEpochMeta) -> bool {
-        if (meta.epoch_flags & (STRATA_VOL_FLAG_RESYNC_REQUIRED | STRATA_VOL_FLAG_OVERFLOW)) != 0 {
+        if (meta.epoch_flags & (STRATA_VOL_FLAG_RESYNC_REQUIRED | STRATA_VOL_FLAG_OVERFLOW)) != 0
+            || meta.continuity_id == [0u8; 16]
+        {
             return true;
         }
         if let Some(prev) = self.last_driver
             && (prev.boot_id != meta.boot_id
+                || prev.continuity_id != meta.continuity_id
                 || prev.instance_id != meta.instance_id
                 || prev.next_epoch_id != meta.epoch_id
                 || prev.block_count != meta.block_count)
@@ -194,8 +203,8 @@ impl VolumeMuxState {
         let Some(p) = persisted else {
             return false;
         };
-        if p.boot_id != meta.boot_id
-            || p.volume_instance_id != meta.instance_id
+        if p.continuity_id == [0u8; 16]
+            || p.continuity_id != meta.continuity_id
             || p.server_gen == 0
             || p.head_snapshot.as_deref().is_none_or(str::is_empty)
         {
@@ -205,11 +214,14 @@ impl VolumeMuxState {
             Some(st) => {
                 !st.force_resync
                     && st.boot_id == meta.boot_id
+                    && st.continuity_id == meta.continuity_id
                     && st.instance_id == meta.instance_id
                     && st.committed_epoch_id == p.next_epoch_id
                     && st.synced_epoch_id == meta.epoch_id
                     && st.pending_dirty.as_ref().is_none_or(|m| m.len() == meta.block_count)
             }
+            // Fresh daemon process (including after a Model 1B cold reboot where BootId and
+            // InstanceId changed while ContinuityId and CurrentEpochId were restored from disk).
             None => p.next_epoch_id == meta.epoch_id,
         }
     }
@@ -219,6 +231,7 @@ impl VolumeMuxState {
             id != subscriber
                 && !st.force_resync
                 && st.boot_id == meta.boot_id
+                && st.continuity_id == meta.continuity_id
                 && st.instance_id == meta.instance_id
                 && st.synced_epoch_id == meta.epoch_id
                 && st.pending_dirty.as_ref().is_none_or(|m| m.len() == meta.block_count)
@@ -264,6 +277,7 @@ pub struct CaptureLease {
     subscriber: SubscriberId,
     generation: u64,
     boot_id: [u8; 16],
+    continuity_id: [u8; 16],
     instance_id: u64,
     next_epoch_id: u64,
     volume_size_bytes: u64,
@@ -301,6 +315,10 @@ impl CaptureLease {
         self.boot_id
     }
 
+    pub fn continuity_id(&self) -> [u8; 16] {
+        self.continuity_id
+    }
+
     pub fn next_epoch_id(&self) -> u64 {
         self.next_epoch_id
     }
@@ -333,6 +351,7 @@ impl CaptureLease {
             if let Some(sub) = st.subscribers.get_mut(&self.subscriber)
                 && sub.generation == self.generation
                 && sub.boot_id == self.boot_id
+                && sub.continuity_id == self.continuity_id
                 && sub.instance_id == self.instance_id
                 && !sub.force_resync
             {
@@ -343,7 +362,7 @@ impl CaptureLease {
         }
         Some(PersistedCbtState {
             boot_id: self.boot_id,
-            volume_instance_id: self.instance_id,
+            continuity_id: self.continuity_id,
             server_gen,
             head_snapshot: Some(head_snapshot.to_string()),
             next_epoch_id: self.next_epoch_id,
@@ -363,6 +382,7 @@ impl Drop for CaptureLease {
         };
         if sub.generation != self.generation
             || sub.boot_id != self.boot_id
+            || sub.continuity_id != self.continuity_id
             || sub.instance_id != self.instance_id
             || sub.force_resync
         {
@@ -482,6 +502,7 @@ impl VolumeCbtHub {
             }
             let sibling_ok = !other.force_resync
                 && other.boot_id == meta.boot_id
+                && other.continuity_id == meta.continuity_id
                 && other.instance_id == meta.instance_id
                 && other.synced_epoch_id == meta.epoch_id
                 && other.pending_dirty.as_ref().is_none_or(|m| m.len() == meta.block_count);
@@ -513,6 +534,7 @@ impl VolumeCbtHub {
             let gen_id = match st.subscribers.get_mut(&subscriber) {
                 Some(s) => {
                     s.boot_id = meta.boot_id;
+                    s.continuity_id = meta.continuity_id;
                     s.instance_id = meta.instance_id;
                     s.committed_epoch_id = committed_epoch_id;
                     s.synced_epoch_id = next_epoch_id;
@@ -525,6 +547,7 @@ impl VolumeCbtHub {
                         subscriber.clone(),
                         SubscriberState {
                             boot_id: meta.boot_id,
+                            continuity_id: meta.continuity_id,
                             instance_id: meta.instance_id,
                             committed_epoch_id,
                             synced_epoch_id: next_epoch_id,
@@ -543,6 +566,7 @@ impl VolumeCbtHub {
                 subscriber.clone(),
                 SubscriberState {
                     boot_id: meta.boot_id,
+                    continuity_id: meta.continuity_id,
                     instance_id: meta.instance_id,
                     committed_epoch_id: 0,
                     synced_epoch_id: next_epoch_id,
@@ -556,6 +580,7 @@ impl VolumeCbtHub {
 
         st.last_driver = Some(DriverVolumeCursor {
             boot_id: meta.boot_id,
+            continuity_id: meta.continuity_id,
             instance_id: meta.instance_id,
             next_epoch_id,
             block_count: meta.block_count,
@@ -567,6 +592,7 @@ impl VolumeCbtHub {
             subscriber,
             generation,
             boot_id: meta.boot_id,
+            continuity_id: meta.continuity_id,
             instance_id: meta.instance_id,
             next_epoch_id,
             volume_size_bytes: meta.volume_size_bytes,
@@ -631,6 +657,7 @@ impl VolumeCbtHub {
 
         let meta = FrozenEpochMeta {
             boot_id: driver.boot_id(),
+            continuity_id: freeze.continuity_id,
             instance_id,
             epoch_id: freeze.epoch_id,
             epoch_flags: freeze.epoch_flags,
@@ -810,6 +837,7 @@ mod tests {
 
     struct FakeVolState {
         instance_id: u64,
+        continuity_id: [u8; 16],
         volume_size_bytes: u64,
         block_count: u64,
         bitmap_bytes: u64,
@@ -836,6 +864,7 @@ mod tests {
                 canonical_volume_key(volume_key),
                 FakeVolState {
                     instance_id: 7,
+                    continuity_id: [0x33; 16],
                     volume_size_bytes,
                     block_count,
                     bitmap_bytes,
@@ -905,6 +934,7 @@ mod tests {
                 volume_size_bytes: v.volume_size_bytes,
                 block_count: v.block_count,
                 bitmap_bytes: v.bitmap_bytes,
+                continuity_id: v.continuity_id,
             })
         }
 
@@ -1130,5 +1160,73 @@ mod tests {
         });
         t1.join().unwrap();
         t2.join().unwrap();
+    }
+
+    #[test]
+    fn model1b_cold_reboot_preserves_cbt_and_rotated_continuity_fails_closed() {
+        let vol = r"\Device\HarddiskVolume7";
+        let vol_size = 16 * 65_536u64;
+        let drv1 = FakeCbtDriver::new([0x11; 16], vol, vol_size, STRATA_VOL_FLAG_RESYNC_REQUIRED);
+        let hub1 = VolumeCbtHub::new();
+        let sub = SubscriberId::source("sys_c");
+
+        // Boot 1: establish baseline at epoch 1 -> persisted next_epoch_id=2 with continuity_id=[0x33; 16].
+        let ((), l1) = hub1.capture_single_volume(Some(&drv1), vol, sub.clone(), None, "sys_c", || Ok(())).unwrap();
+        let persisted = l1.unwrap().commit(1, "snap-g1").unwrap();
+        assert_eq!(persisted.boot_id, [0x11; 16]);
+        assert_eq!(persisted.continuity_id, [0x33; 16]);
+        assert_eq!(persisted.next_epoch_id, 2);
+
+        // Simulate Model 1B clean cold reboot: brand new BootId, brand new VolumeInstanceId,
+        // brand new daemon VolumeCbtHub, while ContinuityId & CurrentEpochId=2 & dirty bits {4, 11}
+        // were persisted across shutdown and RESYNC_REQUIRED was cleared on boot load!
+        let drv2 = FakeCbtDriver::new([0x22; 16], vol, vol_size, 0);
+        {
+            let mut vols = drv2.vols.lock().unwrap();
+            let v = vols.get_mut(&canonical_volume_key(vol)).unwrap();
+            v.instance_id = 42;
+            v.continuity_id = [0x33; 16];
+            v.current_epoch_id = 2;
+            v.active_dirty.set(4);
+            v.active_dirty.set(11);
+        }
+        let hub2 = VolumeCbtHub::new();
+        let ((), l2) =
+            hub2.capture_single_volume(Some(&drv2), vol, sub.clone(), Some(&persisted), "sys_c", || Ok(())).unwrap();
+        let l2 = l2.unwrap();
+        assert!(!l2.full_resync(), "Model 1B cold reboot with matching ContinuityId + epoch must stay in CBT");
+        assert_eq!(l2.dirty_bitmap_64k().unwrap().iter_set().collect::<Vec<_>>(), vec![4, 11]);
+        let persisted2 = l2.commit(2, "snap-g2").unwrap();
+        assert_eq!(persisted2.boot_id, [0x22; 16]);
+        assert_eq!(persisted2.continuity_id, [0x33; 16]);
+        assert_eq!(persisted2.next_epoch_id, 3);
+
+        // Simulate Model 1A hard power-off / rotated ContinuityId: even if flags were somehow 0 and
+        // epoch matched, rotated ContinuityId MUST fail closed to full resync!
+        let drv3 = FakeCbtDriver::new([0x33; 16], vol, vol_size, 0);
+        {
+            let mut vols = drv3.vols.lock().unwrap();
+            let v = vols.get_mut(&canonical_volume_key(vol)).unwrap();
+            v.instance_id = 99;
+            v.continuity_id = [0x44; 16];
+            v.current_epoch_id = 3;
+        }
+        let hub3 = VolumeCbtHub::new();
+        let ((), l3) =
+            hub3.capture_single_volume(Some(&drv3), vol, sub.clone(), Some(&persisted2), "sys_c", || Ok(())).unwrap();
+        assert!(l3.unwrap().full_resync(), "rotated ContinuityId must fail closed to resync");
+
+        // All-zero ContinuityId must be rejected by validate_freeze_info.
+        let mut bad_freeze = FreezeInfo {
+            epoch_id: 1,
+            epoch_flags: STRATA_VOL_FLAG_TRACKING | STRATA_VOL_FLAG_FROZEN,
+            volume_size_bytes: vol_size,
+            block_count: 16,
+            bitmap_bytes: 8,
+            continuity_id: [0u8; 16],
+        };
+        assert!(validate_freeze_info(&bad_freeze, 1).is_some());
+        bad_freeze.continuity_id = [0x55; 16];
+        assert!(validate_freeze_info(&bad_freeze, 1).is_none());
     }
 }

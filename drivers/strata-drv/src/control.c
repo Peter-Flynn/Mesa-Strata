@@ -38,6 +38,8 @@ _Use_decl_annotations_ NTSTATUS StrataCreateControlDevice(WDFDRIVER Driver)
                                StrataEvtControlFileCleanup);
     fileCfg.AutoForwardCleanupClose = WdfFalse;
     WdfDeviceInitSetFileObjectConfig(devInit, &fileCfg, WDF_NO_OBJECT_ATTRIBUTES);
+    WdfControlDeviceInitSetShutdownNotification(devInit, StrataEvtControlShutdown,
+                                                WdfDeviceShutdownLastChance);
 
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
@@ -77,6 +79,12 @@ Cleanup:
     return status;
 }
 
+_Use_decl_annotations_ VOID StrataEvtControlShutdown(WDFDEVICE Device)
+{
+    UNREFERENCED_PARAMETER(Device);
+    StrataStoreHandleShutdown();
+}
+
 _IRQL_requires_(PASSIVE_LEVEL) static VOID StrataFillDriverInfo(_Out_ STRATA_DRIVER_INFO_OUT *Out)
 {
     RtlZeroMemory(Out, sizeof(*Out));
@@ -92,6 +100,7 @@ _IRQL_requires_(PASSIVE_LEVEL) static VOID StrataFillDriverInfo(_Out_ STRATA_DRI
     WdfWaitLockRelease(g_Global.VolumeListLock);
 
     RtlCopyMemory(Out->BootId, g_Global.BootId, sizeof(Out->BootId));
+    StrataStoreFillInfo(Out);
 }
 
 /* Returns a WdfObjectReference'd volume; caller dereferences after releasing vol->StateLock. */
@@ -325,6 +334,11 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
     RtlZeroMemory(&reply, sizeof(reply));
     SIZE_T replyBytes = 0u;
 
+    UCHAR resetCid[16] = {0};
+    if (IoControlCode == IOCTL_STRATA_ACK_EPOCH && ackAction == STRATA_ACK_RESET_BASELINE) {
+        StrataGenerateRandomId(resetCid);
+    }
+
     StrataLockVolumeState(vol);
     STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     if (state == NULL) {
@@ -335,13 +349,21 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
             reply.VolumeInfo.AbiVersion = STRATA_CBT_ABI_VERSION;
             reply.VolumeInfo.VolumeFlags =
                 StrataCbtQueryFlags(state) | STRATA_VOL_FLAG_TRACKING |
-                ((ReadAcquire(&vol->Suppressed) != 0) ? STRATA_VOL_FLAG_SUPPRESSED : 0u);
+                ((ReadAcquire(&vol->Suppressed) != 0) ? STRATA_VOL_FLAG_SUPPRESSED : 0u) |
+                (vol->PersistedOnBoot ? STRATA_VOL_FLAG_PERSISTED_BOOT : 0u) |
+                (vol->HasGptPartitionGuid ? STRATA_VOL_FLAG_HAS_GPT_GUID : 0u);
             reply.VolumeInfo.BlockSize = STRATA_CBT_BLOCK_SIZE;
             reply.VolumeInfo.InstanceId = vol->InstanceId;
             reply.VolumeInfo.VolumeSizeBytes = state->VolumeSizeBytes;
             reply.VolumeInfo.BlockCount = state->BlockCount;
             reply.VolumeInfo.CurrentEpochId = state->CurrentEpochId;
             reply.VolumeInfo.VolsnapFlushSeq = (STRATA_U64)ReadAcquire64(&vol->VolsnapFlushSeq);
+            RtlCopyMemory(reply.VolumeInfo.ContinuityId, vol->ContinuityId,
+                          sizeof(reply.VolumeInfo.ContinuityId));
+            if (vol->HasGptPartitionGuid) {
+                RtlCopyMemory(reply.VolumeInfo.GptPartitionGuid, vol->GptPartitionGuid,
+                              sizeof(reply.VolumeInfo.GptPartitionGuid));
+            }
             replyBytes = sizeof(reply.VolumeInfo);
             break;
 
@@ -387,11 +409,16 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
                 /* Drain dual-mark writers so the frozen epoch is immutable before reads start. */
                 StrataDrainWritePath(vol);
                 reply.Freeze.AbiVersion = STRATA_CBT_ABI_VERSION;
-                reply.Freeze.EpochFlags = epochFlags | STRATA_VOL_FLAG_TRACKING;
+                reply.Freeze.EpochFlags =
+                    epochFlags | STRATA_VOL_FLAG_TRACKING |
+                    (vol->PersistedOnBoot ? STRATA_VOL_FLAG_PERSISTED_BOOT : 0u) |
+                    (vol->HasGptPartitionGuid ? STRATA_VOL_FLAG_HAS_GPT_GUID : 0u);
                 reply.Freeze.EpochId = outEpochId;
                 reply.Freeze.VolumeSizeBytes = state->VolumeSizeBytes;
                 reply.Freeze.BlockCount = state->BlockCount;
                 reply.Freeze.BitmapBytes = state->BitmapBytes;
+                RtlCopyMemory(reply.Freeze.ContinuityId, vol->ContinuityId,
+                              sizeof(reply.Freeze.ContinuityId));
                 replyBytes = sizeof(reply.Freeze);
             }
             break;
@@ -461,6 +488,9 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
                     if (!StrataCbtResetBaseline(state, 0u)) {
                         StrataCbtMarkResyncRequired(state);
                         status = STATUS_INVALID_DEVICE_STATE;
+                    } else {
+                        RtlCopyMemory(vol->ContinuityId, resetCid, sizeof(vol->ContinuityId));
+                        vol->PersistedOnBoot = FALSE;
                     }
                     vol->OwnerFile = NULL;
                     /* Release publishes zeroed epochs before re-enabling write tracking. */
@@ -518,10 +548,34 @@ _Use_decl_annotations_ VOID StrataEvtControlIoDeviceControl(WDFQUEUE Queue, WDFR
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
         if (NT_SUCCESS(status) && IoControlCode == IOCTL_STRATA_CHECKIN) {
             status = StrataResetBootStrikes();
+            if (NT_SUCCESS(status)) {
+                StrataStoreOnCheckin();
+            }
         }
         if (NT_SUCCESS(status)) {
             StrataFillDriverInfo(out);
             outBytes = sizeof(*out);
+        }
+        break;
+    }
+
+    case IOCTL_STRATA_STORE_CONTROL: {
+        PVOID rawIn = NULL;
+        STRATA_DRIVER_INFO_OUT *out = NULL;
+        status =
+            WdfRequestRetrieveInputBuffer(Request, sizeof(STRATA_STORE_CONTROL_IN), &rawIn, NULL);
+        if (NT_SUCCESS(status)) {
+            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        }
+        if (NT_SUCCESS(status)) {
+            /* METHOD_BUFFERED aliases input and output; snapshot input before filling output. */
+            STRATA_STORE_CONTROL_IN inCopy;
+            RtlCopyMemory(&inCopy, rawIn, sizeof(inCopy));
+            status = StrataStoreControl(&inCopy);
+            if (NT_SUCCESS(status)) {
+                StrataFillDriverInfo(out);
+                outBytes = sizeof(*out);
+            }
         }
         break;
     }

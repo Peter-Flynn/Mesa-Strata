@@ -2250,7 +2250,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         let mut allocated = BlockMask::all_allocated(size1, cbt_bs);
         let make_cursor = |server_gen: u64, snap: &str| PersistedCbtState {
             boot_id: [0x22; 16],
-            volume_instance_id: 1,
+            continuity_id: [0xA1; 16],
             server_gen,
             head_snapshot: Some(snap.to_string()),
             next_epoch_id: server_gen + 1,
@@ -2584,7 +2584,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             dirty_os.set(2);
             let cursor1 = PersistedCbtState {
                 boot_id: [0x33; 16],
-                volume_instance_id: 1,
+                continuity_id: [0xA2; 16],
                 server_gen: out1.server_gen,
                 head_snapshot: Some(out1.snapshot.clone()),
                 next_epoch_id: 2,
@@ -3658,7 +3658,7 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
 
         let make_cursor = |server_gen: u64, snap: &str| PersistedCbtState {
             boot_id: [0x77; 16],
-            volume_instance_id: 3,
+            continuity_id: [0xA3; 16],
             server_gen,
             head_snapshot: Some(snap.to_string()),
             next_epoch_id: server_gen + 1,

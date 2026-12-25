@@ -204,6 +204,11 @@ enum Cmd {
         #[command(subcommand)]
         action: DriverCmd,
     },
+    /// Manages the optional Model 1B raw GPT partition for cross-reboot CBT persistence.
+    CbtStore {
+        #[command(subcommand)]
+        action: CbtStoreCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -220,6 +225,40 @@ enum DriverCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum CbtStoreCmd {
+    /// Displays Model 1B CBT store configuration, binding, and boot-load status.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verifies, initializes, and binds a raw 16-64 MiB Strata CBT Store GPT partition.
+    Bind {
+        #[arg(long)]
+        partition_guid: String,
+    },
+    /// Invalidates slots, unbinds the CBT store, and reverts to Model 1A.
+    Clear,
+    /// Invalidates both A/B slots on disk (escape hatch after offline dual-boot or WinRE edits).
+    Invalidate,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CbtStoreStatus {
+    driver_available: bool,
+    configured: bool,
+    bound: bool,
+    loaded_on_boot: bool,
+    partition_guid: Option<String>,
+    slot_seq: u64,
+    persisted_volumes: u32,
+    last_status_code: u32,
+    last_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 fn load_seed_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
@@ -673,6 +712,7 @@ mod win_cli {
 
     use anyhow::{Context, bail};
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
+    use strata_disk::layout::{format_guid, parse_guid};
     use strata_disk::win::disk_target::WinRawDiskBackend;
     use strata_disk::win::probe::{enumerate_volumes_on_disk, probe_disk_layout};
     use strata_proto::crypto::{Ed25519Seed, Role};
@@ -682,7 +722,10 @@ mod win_cli {
         ClientAuth, backup_disk_source_with, backup_file_source_with, backup_volume_source_with, resolve_disk_selector,
     };
     use strata_svc::cbt_hub::VolumeCbtHub;
-    use strata_svc::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
+    use strata_svc::cbt_ioctl::{
+        STRATA_DRV_FLAG_STORE_BOUND, STRATA_DRV_FLAG_STORE_CONFIGURED, STRATA_DRV_FLAG_STORE_LOADED_BOOT,
+        driver_state_str, format_boot_id, format_driver_flags,
+    };
     use strata_svc::config::{
         RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, canonical_file_key, normalize_disk_selector,
         normalize_volume, parse_restore_target,
@@ -694,15 +737,19 @@ mod win_cli {
         DiskRestoreMode, DiskRestoreOptions, FileRestoreTarget, VolumeRestoreTarget, run_block_restore,
         run_disk_restore, run_partition_restore,
     };
-    use strata_svc::win::cbt::{KernelCbtClient, query_driver_status_report};
+    use strata_svc::win::cbt::{
+        KernelCbtClient, bind_cbt_store, clear_cbt_store, invalidate_cbt_store, query_cbt_store_info,
+        query_driver_status_report,
+    };
     use strata_svc::win::{
         ComGuard, ConsoleCtrlGuard, dpapi, enable_privileges, eventlog, file as win_file, flatten_err, pipe, refusals,
         resolve_svc_exe_path, scm,
     };
 
     use super::{
-        CompressionArg, ConnectArgs, DriverCmd, ResolvedConn, ServiceCmd, format_service_status, load_seed_file,
-        resolve_direct_conn, resolve_restore_target_arg, validate_restore_guards, with_direct_session,
+        CbtStoreCmd, CbtStoreStatus, CompressionArg, ConnectArgs, DriverCmd, ResolvedConn, ServiceCmd,
+        format_service_status, load_seed_file, resolve_direct_conn, resolve_restore_target_arg,
+        validate_restore_guards, with_direct_session,
     };
 
     fn notify_service_reload() -> anyhow::Result<()> {
@@ -1417,6 +1464,26 @@ mod win_cli {
         println!("BootId:           {}", format_boot_id(&info.boot_id));
         println!("BootStrikeCount:  {}", info.boot_strike_count);
         println!("attached_volumes: {}", info.attached_volume_count);
+        if report.summary.model1b_configured {
+            let guid_str = if info.store_partition_guid == [0u8; 16] {
+                "-".to_string()
+            } else {
+                format_guid(&info.store_partition_guid)
+            };
+            println!(
+                "model1b_store:    configured=true, bound={}, loaded_on_boot={}, slot_seq={}, persisted_volumes={}, guid={}",
+                report.summary.model1b_bound,
+                report.summary.model1b_loaded_on_boot,
+                report.summary.model1b_slot_seq,
+                report.summary.model1b_persisted_volumes,
+                guid_str
+            );
+            if info.store_last_status != 0 {
+                println!("model1b_status:   0x{:08x}", info.store_last_status);
+            }
+        } else {
+            println!("model1b_store:    disabled (Model 1A)");
+        }
         if let Some(note) = &report.summary.error {
             println!("note:             {note}");
         }
@@ -1459,6 +1526,108 @@ mod win_cli {
             );
         }
         Ok(())
+    }
+
+    fn format_ntstatus_label(status: u32) -> String {
+        if status == 0 { "0x00000000 (STATUS_SUCCESS)".to_string() } else { format!("0x{status:08x}") }
+    }
+
+    fn build_cbt_store_status(info: &strata_svc::cbt_ioctl::StrataDriverInfoOut) -> CbtStoreStatus {
+        let configured = (info.driver_flags & STRATA_DRV_FLAG_STORE_CONFIGURED) != 0;
+        let bound = (info.driver_flags & STRATA_DRV_FLAG_STORE_BOUND) != 0;
+        let loaded_on_boot = (info.driver_flags & STRATA_DRV_FLAG_STORE_LOADED_BOOT) != 0;
+        let partition_guid =
+            if info.store_partition_guid == [0u8; 16] { None } else { Some(format_guid(&info.store_partition_guid)) };
+        CbtStoreStatus {
+            driver_available: true,
+            configured,
+            bound,
+            loaded_on_boot,
+            partition_guid,
+            slot_seq: info.store_slot_seq,
+            persisted_volumes: info.store_persisted_volumes,
+            last_status_code: info.store_last_status,
+            last_status: format_ntstatus_label(info.store_last_status),
+            error: None,
+        }
+    }
+
+    pub fn cmd_cbt_store(action: CbtStoreCmd) -> anyhow::Result<()> {
+        match action {
+            CbtStoreCmd::Status { json } => {
+                let Some(info) = query_cbt_store_info()? else {
+                    let st = CbtStoreStatus {
+                        driver_available: false,
+                        configured: false,
+                        bound: false,
+                        loaded_on_boot: false,
+                        partition_guid: None,
+                        slot_seq: 0,
+                        persisted_volumes: 0,
+                        last_status_code: 0,
+                        last_status: format_ntstatus_label(0),
+                        error: Some("strata-drv not installed".into()),
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&st).context("serializing CBT store status JSON")?);
+                    } else {
+                        println!("driver:            not installed (\\\\.\\MesaStrataCbt unavailable)");
+                    }
+                    return Ok(());
+                };
+                let st = build_cbt_store_status(&info);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st).context("serializing CBT store status JSON")?);
+                } else {
+                    println!("driver:            strata_drv (ABI v{})", info.abi_version);
+                    println!("configured:        {}", st.configured);
+                    println!("bound:             {}", st.bound);
+                    println!("loaded_on_boot:    {}", st.loaded_on_boot);
+                    println!("partition_guid:    {}", st.partition_guid.as_deref().unwrap_or("-"));
+                    println!("slot_seq:          {}", st.slot_seq);
+                    println!("persisted_volumes: {}", st.persisted_volumes);
+                    println!("last_status:       {}", st.last_status);
+                }
+                Ok(())
+            }
+            CbtStoreCmd::Bind { partition_guid } => {
+                let guid = parse_guid(&partition_guid)?;
+                let res = bind_cbt_store(guid)?;
+                let st = build_cbt_store_status(&res.info);
+                println!(
+                    "Bound Model 1B CBT store partition {} (PhysicalDrive{} partition {}, offset={} B, size={} B, slot={} B).",
+                    format_guid(&guid),
+                    res.disk_number,
+                    res.partition_number,
+                    res.start_offset,
+                    res.length_bytes,
+                    res.slot_bytes
+                );
+                println!(
+                    "driver_store: configured={}, bound={}, slot_seq={}, last_status={}",
+                    st.configured, st.bound, st.slot_seq, st.last_status
+                );
+                Ok(())
+            }
+            CbtStoreCmd::Clear => {
+                let info = clear_cbt_store()?;
+                let st = build_cbt_store_status(&info);
+                println!(
+                    "Cleared Model 1B CBT store configuration (reverted to Model 1A; configured={}, bound={}, last_status={}).",
+                    st.configured, st.bound, st.last_status
+                );
+                Ok(())
+            }
+            CbtStoreCmd::Invalidate => {
+                let info = invalidate_cbt_store()?;
+                let st = build_cbt_store_status(&info);
+                println!(
+                    "Invalidated Model 1B CBT store A/B slots (bound={}, slot_seq={}, last_status={}).",
+                    st.bound, st.slot_seq, st.last_status
+                );
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1531,6 +1700,8 @@ fn main() -> anyhow::Result<()> {
         Cmd::Service { action } => win_cli::cmd_service(&cli.config, action),
         #[cfg(windows)]
         Cmd::Driver { action } => win_cli::cmd_driver(&cli.config, action),
+        #[cfg(windows)]
+        Cmd::CbtStore { action } => win_cli::cmd_cbt_store(action),
         #[cfg(not(windows))]
         Cmd::Driver { action: DriverCmd::Status { json } } => {
             if json {
@@ -1541,6 +1712,11 @@ fn main() -> anyhow::Result<()> {
                         boot_id: None,
                         strike_count: 0,
                         disable_tracking: false,
+                        model1b_configured: false,
+                        model1b_bound: false,
+                        model1b_loaded_on_boot: false,
+                        model1b_slot_seq: 0,
+                        model1b_persisted_volumes: 0,
                         error: Some("strata-drv is Windows-only".into()),
                     },
                     volumes: Vec::new(),
@@ -1548,6 +1724,27 @@ fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
             } else {
                 println!("strata-drv is Windows-only (kernel CBT driver is not available on this platform).");
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        Cmd::CbtStore { action: CbtStoreCmd::Status { json } } => {
+            if json {
+                let st = CbtStoreStatus {
+                    driver_available: false,
+                    configured: false,
+                    bound: false,
+                    loaded_on_boot: false,
+                    partition_guid: None,
+                    slot_seq: 0,
+                    persisted_volumes: 0,
+                    last_status_code: 0,
+                    last_status: "0x00000000".into(),
+                    error: Some("strata-drv is Windows-only".into()),
+                };
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("strata-drv Model 1B CBT store is Windows-only.");
             }
             Ok(())
         }
@@ -1715,5 +1912,37 @@ mod tests {
         assert!(validate_restore_guards(&beside_str, &beside_spec, None, false, false, false, false, false).is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cbt_store_cli_parsing() {
+        match Cli::try_parse_from(["strata", "cbt-store", "status", "--json"]).unwrap().cmd {
+            Cmd::CbtStore { action: CbtStoreCmd::Status { json: true } } => {}
+            _ => panic!("expected cbt-store status --json"),
+        }
+        match Cli::try_parse_from([
+            "strata",
+            "cbt-store",
+            "bind",
+            "--partition-guid",
+            "{11223344-5566-7788-99aa-bbccddeeff00}",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Cmd::CbtStore { action: CbtStoreCmd::Bind { partition_guid } } => {
+                assert_eq!(partition_guid, "{11223344-5566-7788-99aa-bbccddeeff00}");
+            }
+            _ => panic!("expected cbt-store bind"),
+        }
+        match Cli::try_parse_from(["strata", "cbt-store", "clear"]).unwrap().cmd {
+            Cmd::CbtStore { action: CbtStoreCmd::Clear } => {}
+            _ => panic!("expected cbt-store clear"),
+        }
+        match Cli::try_parse_from(["strata", "cbt-store", "invalidate"]).unwrap().cmd {
+            Cmd::CbtStore { action: CbtStoreCmd::Invalidate } => {}
+            _ => panic!("expected cbt-store invalidate"),
+        }
+        assert!(Cli::try_parse_from(["strata", "cbt-store", "bind"]).is_err());
     }
 }

@@ -11,16 +11,23 @@
  *   volumes; zero allocations on the I/O hot path).
  * - Lock order:
  *   - g_Global.BootGuardLock is a leaf lock serializing StrataBootReinit and
- *     StrataResetBootStrikes (never nested with VolumeListLock, ReconcileLock, or StateLock).
+ *     StrataResetBootStrikes (never nested with StoreLock, VolumeListLock, ReconcileLock, or
+ *     StateLock).
+ *   - g_Store.Lock (StoreLock, KMUTEX in store.c) serializes Model 1B partition binding, raw I/O,
+ *     pending boot-merge entries, and LastChanceShutdown persistence. StoreLock may briefly acquire
+ *     VolumeListLock (to snapshot WDFDEVICE references) or vol->StateLock (for boot-time merge or
+ *     shutdown bitmap reads), and is NEVER acquired while holding VolumeListLock, ReconcileLock, or
+ *     StateLock.
  *   - g_Global.VolumeListLock is a leaf lock protecting VolumeList (sorted by ascending
  *     InstanceId) and AttachedVolumeCount. VolumeListLock is NEVER held while acquiring
- *     vol->ReconcileLock, vol->StateLock, or calling StrataDrainWritePath(); callers
+ *     StoreLock, vol->ReconcileLock, vol->StateLock, or calling StrataDrainWritePath(); callers
  *     WdfObjectReference vol->Device under VolumeListLock, release it, then acquire locks.
  *   - vol->ReconcileLock -> vol->StateLock serializes StrataReconcileVolumeSize. ReconcileLock
  *     is NEVER acquired in StrataEvtSelfManagedIoCleanup or while holding TeardownRundown,
- *     and is released before acquiring VolumeListLock or calling StrataFreeBitmapState().
- * - Neither VolumeListLock, ReconcileLock, nor StateLock is touched in StrataPreprocessWrite or
- *   StrataPreprocessDeviceControl (<= DISPATCH_LEVEL).
+ *     and is released before acquiring StoreLock, VolumeListLock, or calling
+ *     StrataFreeBitmapState().
+ * - Neither StoreLock, VolumeListLock, ReconcileLock, nor StateLock is touched in
+ *   StrataPreprocessWrite or StrataPreprocessDeviceControl (<= DISPATCH_LEVEL).
  * - Write-path synchronization uses one permanent TeardownRundown (allocated from ExAllocatePool2
  *   in DeviceAdd, run down strictly once in StrataEvtSelfManagedIoCleanup, freed in
  *   StrataEvtVolumeDestroy) paired with a monotonic 64-bit ActiveGen and per-CPU cache-line-aligned
@@ -41,6 +48,7 @@
 
 #include "strata_cbt_ioctl.h"
 #include "cbt_core.h"
+#include "cbt_store.h"
 
 #define STRATA_POOL_TAG 'rCtS'
 /* 3 consecutive boots without IOCTL_STRATA_CHECKIN trip fail-open passthrough mode. */
@@ -54,12 +62,16 @@ typedef struct _STRATA_GLOBAL_CTX {
     LIST_ENTRY VolumeList;
     ULONG AttachedVolumeCount;
     UCHAR BootId[16];
+    UCHAR StorePartitionGuid[16];
     volatile LONG64 NextInstanceId;
     volatile LONG BootStrikeCount;
     volatile LONG CheckedIn;
+    volatile LONG StoreClearInvalidatedRegPending;
     BOOLEAN PassthroughMode;
     BOOLEAN DisabledByReg;
     BOOLEAN StrikeTripped;
+    BOOLEAN StoreConfigured;
+    BOOLEAN StoreInvalidatedByPassthrough;
 } STRATA_GLOBAL_CTX, *PSTRATA_GLOBAL_CTX;
 
 extern STRATA_GLOBAL_CTX g_Global;
@@ -96,6 +108,10 @@ typedef struct _STRATA_VOLUME_CTX {
     volatile LONG TrackingEligible;
     volatile LONG64 VolsnapFlushSeq;
     WDFFILEOBJECT OwnerFile;
+    UCHAR ContinuityId[16];
+    UCHAR GptPartitionGuid[16];
+    BOOLEAN HasGptPartitionGuid;
+    BOOLEAN PersistedOnBoot;
     BOOLEAN TeardownDrained;
     BOOLEAN InVolumeList;
 } STRATA_VOLUME_CTX, *PSTRATA_VOLUME_CTX;
@@ -150,6 +166,9 @@ EVT_WDFDEVICE_WDM_IRP_PREPROCESS StrataPreprocessDeviceControl;
 EVT_WDF_WORKITEM StrataResizeWorkItem;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL StrataEvtControlIoDeviceControl;
 EVT_WDF_FILE_CLEANUP StrataEvtControlFileCleanup;
+EVT_WDF_DEVICE_SHUTDOWN_NOTIFICATION StrataEvtControlShutdown;
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataGenerateRandomId(_Out_writes_bytes_all_(16) PUCHAR OutId);
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
@@ -158,14 +177,44 @@ StrataCreateControlDevice(_In_ WDFDRIVER Driver);
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS StrataResetBootStrikes(VOID);
 
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+StrataWriteStoreInvalidatedFlag(_In_ ULONG Value);
+
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+StrataWriteStorePartitionGuid(_In_reads_bytes_(16) const UCHAR Guid[16]);
+
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS StrataDeleteStoreParams(VOID);
+
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+StrataStoreInit(_In_ PDRIVER_OBJECT DriverObject, _In_ WDFDEVICE ControlDevice);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreUnload(VOID);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreFillInfo(_Inout_ STRATA_DRIVER_INFO_OUT *Out);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreTryMergeVolume(_Inout_ PSTRATA_VOLUME_CTX Vol);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreOnCheckin(VOID);
+
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+StrataStoreControl(_In_ const STRATA_STORE_CONTROL_IN *In);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreHandleShutdown(VOID);
+
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(Vol->StateLock) VOID
 StrataDrainWritePath(_Inout_ PSTRATA_VOLUME_CTX Vol);
 
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataReconcileVolumeSize(_Inout_ PSTRATA_VOLUME_CTX Vol);
 
 _Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL)
-NTSTATUS StrataAllocBitmapState(_In_ STRATA_U64 VolumeSizeBytes, _In_ STRATA_U32 InitialFlags,
-                                _Outptr_ STRATA_BITMAP_STATE **OutState);
+NTSTATUS
+StrataAllocBitmapState(_In_ STRATA_U64 VolumeSizeBytes, _In_ STRATA_U32 InitialFlags,
+                       _Outptr_ STRATA_BITMAP_STATE **OutState);
 
 _IRQL_requires_max_(DISPATCH_LEVEL) VOID
 StrataFreeBitmapState(_In_ _Post_invalid_ STRATA_BITMAP_STATE *State);

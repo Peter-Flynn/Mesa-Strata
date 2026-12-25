@@ -86,13 +86,16 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\cbt_core.c" />
+    <ClCompile Include="src\cbt_store.c" />
     <ClCompile Include="src\driver.c" />
     <ClCompile Include="src\volume.c" />
     <ClCompile Include="src\control.c" />
+    <ClCompile Include="src\store.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\strata_cbt_ioctl.h" />
     <ClInclude Include="src\cbt_core.h" />
+    <ClInclude Include="src\cbt_store.h" />
     <ClInclude Include="src\driver.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

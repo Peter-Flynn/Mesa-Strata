@@ -77,8 +77,17 @@ typedef bool STRATA_BOOL;
 #ifndef _In_reads_
 #define _In_reads_(size)
 #endif
+#ifndef _In_reads_bytes_
+#define _In_reads_bytes_(size)
+#endif
+#ifndef _In_reads_bytes_opt_
+#define _In_reads_bytes_opt_(size)
+#endif
 #ifndef _Out_writes_all_
 #define _Out_writes_all_(size)
+#endif
+#ifndef _Out_writes_bytes_all_
+#define _Out_writes_bytes_all_(size)
 #endif
 #ifndef _Inout_updates_
 #define _Inout_updates_(size)
@@ -296,6 +305,27 @@ StrataCbtResetBaseline(_Inout_ STRATA_BITMAP_STATE *State, _In_ STRATA_U32 NewFl
 _IRQL_requires_max_(PASSIVE_LEVEL) void
 StrataCbtCopyForResize(_Inout_ STRATA_BITMAP_STATE *NewState,
                        _In_ const STRATA_BITMAP_STATE *OldState);
+
+/* Requires StateLock and Mode == NORMAL. */
+_IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL
+StrataCbtIsActiveEpochAllZero(_In_ const STRATA_BITMAP_STATE *State);
+
+/* Requires StateLock and Mode == NORMAL; reads live active epoch bytes in little-endian order. */
+_Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL StrataCbtReadActiveChunk(
+    _In_ const STRATA_BITMAP_STATE *State, _In_ STRATA_U64 ByteOffset,
+    _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied) STRATA_U8 *OutBuffer,
+    _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied);
+
+/*
+ * Boot-time Model 1B merge under StateLock while live writers may already mark Epochs[activeIdx]:
+ * requires Mode == NORMAL, CurrentEpochId == 1, FlagState invalidation seq == 0, and exact
+ * BlockCount match. ORs persisted words into the live active epoch, sets CurrentEpochId to
+ * SavedEpochId, and CAS-clears only STRATA_VOL_FLAG_RESYNC_REQUIRED (preserving OVERFLOW).
+ */
+_Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL StrataCbtMergePersisted(
+    _Inout_ STRATA_BITMAP_STATE *State, _In_ STRATA_U64 ExpectedBlockCount,
+    _In_ STRATA_U64 SavedEpochId, _In_reads_bytes_opt_(BitmapBytes) const STRATA_U8 *BitmapData,
+    _In_ STRATA_U64 BitmapBytes, _In_ STRATA_BOOL AllZero);
 
 #ifdef __cplusplus
 }

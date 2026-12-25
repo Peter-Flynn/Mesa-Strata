@@ -146,6 +146,24 @@ impl DiskRestoreEngine {
 
                 for part in &layout.partitions {
                     check_cancel(cancel)?;
+                    if !part.role.has_backup_data() {
+                        // Volatile partitions (such as Model 1B CBT Store) have no server dataset:
+                        // zero the partition slice so restored media never carries stale slots,
+                        // then let `write_partition_tables` recreate the GPT entry with a fresh GUID.
+                        let mut target = backend
+                            .partition_target(part)
+                            .with_context(|| format!("opening partition target {:?}", part.part_name))?;
+                        target
+                            .prepare(part.length_bytes, false)
+                            .with_context(|| format!("preparing empty partition {:?}", part.part_name))?;
+                        target
+                            .zero_range(0, part.length_bytes)
+                            .with_context(|| format!("zeroing volatile partition {:?}", part.part_name))?;
+                        target
+                            .finish(part.length_bytes)
+                            .with_context(|| format!("finishing empty partition {:?}", part.part_name))?;
+                        continue;
+                    }
                     let st = {
                         let mut target = backend
                             .partition_target(part)
@@ -198,7 +216,7 @@ impl DiskRestoreEngine {
                     existing.logical_sector_size,
                     layout.logical_sector_size
                 );
-                for want in &layout.partitions {
+                for want in layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
                     let matched = existing
                         .partitions
                         .iter()
@@ -212,7 +230,7 @@ impl DiskRestoreEngine {
                     );
                 }
 
-                for part in &layout.partitions {
+                for part in layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
                     check_cancel(cancel)?;
                     let st = {
                         let mut target = backend
@@ -993,5 +1011,69 @@ mod tests {
         };
         assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel).is_err());
         assert!(backend.existing_layout().is_err(), "failed full restore must leave partition tables wiped");
+    }
+
+    #[test]
+    fn full_and_delta_restore_skip_cbt_store_data_and_recreate_zeroed() {
+        let (mut layout, mut transport) = make_test_disk();
+        let orig_store_guid = new_guid_v4().unwrap();
+        layout.partitions.push(PartitionRecord {
+            part_name: "p3_cbtstore".into(),
+            partition_number: 3,
+            role: PartitionRole::StrataCbtStore,
+            start_offset: 4 * ONE_MIB,
+            length_bytes: ONE_MIB,
+            filesystem: None,
+            gpt_type_guid: Some(crate::layout::STRATA_CBT_STORE_TYPE_GUID),
+            gpt_part_guid: Some(orig_store_guid),
+            gpt_attributes: 0,
+            gpt_name: "StrataCBT".into(),
+            mbr_type: None,
+            mbr_bootable: false,
+            backup_volume_guid: None,
+        });
+        // Note: `transport.parts` intentionally has NO "p3_cbtstore" entry.
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut backend =
+            FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
+        // Pre-fill the CBT store range with non-zero stale bytes to prove Full restore zeroes it.
+        backend.write_at_exact(4 * ONE_MIB, &vec![0xABu8; ONE_MIB as usize]).unwrap();
+
+        let full_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Full,
+            verify: true,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+        let stats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &full_opts, &cancel).unwrap();
+        assert_eq!(stats.partitions_restored, 2);
+        assert_eq!(stats.total_verify.unwrap().bytes_checked, 3 * ONE_MIB);
+
+        let parsed = backend.existing_layout().unwrap();
+        assert_eq!(parsed.partitions.len(), 3);
+        let store_part = parsed.partitions.iter().find(|p| p.role == PartitionRole::StrataCbtStore).unwrap();
+        assert_eq!(store_part.gpt_type_guid, Some(crate::layout::STRATA_CBT_STORE_TYPE_GUID));
+        assert_ne!(store_part.gpt_part_guid, Some(orig_store_guid));
+        assert_eq!(store_part.start_offset, 4 * ONE_MIB);
+        assert_eq!(store_part.length_bytes, ONE_MIB);
+
+        let mut store_bytes = vec![0xffu8; ONE_MIB as usize];
+        backend.read_at_exact(4 * ONE_MIB, &mut store_bytes).unwrap();
+        assert!(store_bytes.iter().all(|&b| b == 0), "Full restore must zero recreated StrataCbtStore partition");
+
+        // Delta restore must skip StrataCbtStore without touching its bytes or calling transport.
+        backend.write_at_exact(4 * ONE_MIB, &[0x5Au8; 4096]).unwrap();
+        let delta_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Delta,
+            verify: true,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+        let dstats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
+        assert_eq!(dstats.partitions_restored, 2);
+        let mut head = [0u8; 4096];
+        backend.read_at_exact(4 * ONE_MIB, &mut head).unwrap();
+        assert!(head.iter().all(|&b| b == 0x5A), "Delta restore must leave StrataCbtStore untouched");
     }
 }

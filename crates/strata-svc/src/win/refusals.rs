@@ -950,6 +950,13 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
     Ok(VolumeCheck { volume_guid, volume_device, extents, is_dynamic })
 }
 
+pub fn check_disk_bus_non_removable(disk_number: u32) -> anyhow::Result<()> {
+    let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
+    let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
+    let (bus_type, removable) = query_storage_device_bus(&ro_handle, disk_number)?;
+    check_bus_type(disk_number, bus_type, removable)
+}
+
 pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -> anyhow::Result<()> {
     let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
     let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
@@ -966,15 +973,15 @@ pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -
     }
 
     let mut checked_wmi_guids = BTreeSet::new();
-    let mut esp_offsets = BTreeSet::new();
+    let mut skip_vol_offsets = BTreeSet::new();
     for part in &probed.layout.partitions {
-        if part.role == PartitionRole::Esp {
-            esp_offsets.insert(part.start_offset);
+        if matches!(part.role, PartitionRole::Esp | PartitionRole::StrataCbtStore) {
+            skip_vol_offsets.insert(part.start_offset);
         }
     }
 
     for vol in &probed.volumes {
-        if esp_offsets.contains(&vol.starting_offset) {
+        if skip_vol_offsets.contains(&vol.starting_offset) {
             continue;
         }
         let canon = normalize_volume(&vol.volume_guid)?;
@@ -990,7 +997,7 @@ pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -
 
     let mut checked_raw_offsets = BTreeSet::new();
     for part in &probed.layout.partitions {
-        if matches!(part.role, PartitionRole::Msr | PartitionRole::Esp) {
+        if matches!(part.role, PartitionRole::Msr | PartitionRole::Esp | PartitionRole::StrataCbtStore) {
             continue;
         }
         // On a dynamic system disk, the synthesized `WindowsOs` partition offset is a 1 MiB-aligned
@@ -1009,7 +1016,7 @@ pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -
     }
     if is_dynamic {
         for vol in &probed.volumes {
-            if vol.multi_extent || esp_offsets.contains(&vol.starting_offset) {
+            if vol.multi_extent || skip_vol_offsets.contains(&vol.starting_offset) {
                 continue;
             }
             if checked_raw_offsets.insert(vol.starting_offset) {

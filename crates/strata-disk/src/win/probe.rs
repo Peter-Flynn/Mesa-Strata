@@ -34,7 +34,7 @@ use windows_sys::core::GUID;
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_MAX_NAME_UTF16_UNITS, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
     MAX_GPT_PARTITIONS, MAX_MBR_PRIMARY_PARTITIONS, MAX_PHYSICAL_SECTOR_SIZE, MBR_BOOT_CODE_LEN, PartitionRecord,
-    PartitionStyle, classify_gpt_role, classify_mbr_role, default_part_name, encode_mbr_boot_code,
+    PartitionRole, PartitionStyle, classify_gpt_role, classify_mbr_role, default_part_name, encode_mbr_boot_code,
     synthesize_dynamic_system_layout, valid_logical_sector_size,
 };
 use crate::win::raw_io::{
@@ -882,20 +882,25 @@ pub fn probe_disk_layout(disk_number: u32, allow_dynamic_system: bool) -> anyhow
             )?;
             let matched_vol = volumes.iter().find(|v| v.starting_offset == entry.start_offset);
             let role = classify_gpt_role(type_bytes, false);
+            let (filesystem, backup_volume_guid) = if role == PartitionRole::StrataCbtStore {
+                (None, None)
+            } else {
+                (matched_vol.and_then(|v| v.filesystem.clone()), matched_vol.map(|v| v.volume_guid.clone()))
+            };
             non_ldm.push(PartitionRecord {
                 part_name: default_part_name(pnum, role),
                 partition_number: pnum,
                 role,
                 start_offset: entry.start_offset,
                 length_bytes: entry.length_bytes,
-                filesystem: matched_vol.and_then(|v| v.filesystem.clone()),
+                filesystem,
                 gpt_type_guid: Some(type_bytes),
                 gpt_part_guid: Some(part_bytes),
                 gpt_attributes: entry.gpt_attributes,
                 gpt_name: entry.gpt_name.clone(),
                 mbr_type: None,
                 mbr_bootable: false,
-                backup_volume_guid: matched_vol.map(|v| v.volume_guid.clone()),
+                backup_volume_guid,
             });
         }
 
@@ -948,6 +953,11 @@ pub fn probe_disk_layout(disk_number: u32, allow_dynamic_system: bool) -> anyhow
                 (classify_mbr_role(mt, is_os), None, None, Some(mt))
             }
         };
+        let (filesystem, backup_volume_guid) = if role == PartitionRole::StrataCbtStore {
+            (None, None)
+        } else {
+            (matched_vol.and_then(|v| v.filesystem.clone()), matched_vol.map(|v| v.volume_guid.clone()))
+        };
 
         partitions.push(PartitionRecord {
             part_name: default_part_name(pnum, role),
@@ -955,14 +965,14 @@ pub fn probe_disk_layout(disk_number: u32, allow_dynamic_system: bool) -> anyhow
             role,
             start_offset: entry.start_offset,
             length_bytes: entry.length_bytes,
-            filesystem: matched_vol.and_then(|v| v.filesystem.clone()),
+            filesystem,
             gpt_type_guid,
             gpt_part_guid,
             gpt_attributes: entry.gpt_attributes,
             gpt_name: entry.gpt_name.clone(),
             mbr_type,
             mbr_bootable: entry.mbr_bootable,
-            backup_volume_guid: matched_vol.map(|v| v.volume_guid.clone()),
+            backup_volume_guid,
         });
     }
 

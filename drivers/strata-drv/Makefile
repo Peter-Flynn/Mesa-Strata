@@ -7,9 +7,10 @@ CLANG_FORMAT ?= clang-format
 
 BUILD_DIR := build
 INC_FLAGS := -Iinclude -Isrc
-CORE_SRCS := src/cbt_core.c
+CORE_SRCS := src/cbt_core.c src/cbt_store.c
 TEST_SRCS := tests/cbt_core_test.c
-KERNEL_FILES := src/driver.h src/driver.c src/volume.c src/control.c
+STORE_TEST_SRCS := tests/cbt_store_test.c
+KERNEL_FILES := src/driver.h src/driver.c src/volume.c src/control.c src/store.c
 ALL_C_FILES := $(shell find include src tests -maxdepth 2 \( -name '*.h' -o -name '*.c' \) | sort)
 
 ASAN_FLAGS := -std=c11 -g -O1 -Wall -Wextra -Werror -Wconversion -Wshadow -pthread \
@@ -32,8 +33,9 @@ CPPCHECK_WDK_DEFS := -D_KERNEL_MODE \
                      -D'_Must_inspect_result_=' -D'_Use_decl_annotations_=' \
                      -D'_In_=' -D'_In_opt_=' -D'_Out_=' -D'_Out_opt_=' -D'_Inout_=' \
                      -D'_Outptr_=' -D'_Post_invalid_=' -D'_In_reads_(x)=' \
-                     -D'_In_reads_bytes_opt_(x)=' \
+                     -D'_In_reads_bytes_(x)=' -D'_In_reads_bytes_opt_(x)=' \
                      -D'_Out_writes_all_(x)=' -D'_Inout_updates_(x)=' \
+                     -D'_Inout_updates_bytes_(x)=' \
                      -D'_Out_writes_bytes_all_(x)=' -D'_Out_writes_bytes_to_opt_(x,y)=' \
                      -D'DECLARE_CONST_UNICODE_STRING(n,s)=static const UNICODE_STRING n = {0}' \
                      -D'C_ASSERT(e)=typedef char strata_ca_t[1]' \
@@ -42,6 +44,9 @@ CPPCHECK_WDK_DEFS := -D_KERNEL_MODE \
                      -D'RTL_NUMBER_OF(a)=(sizeof(a)/sizeof((a)[0]))' \
                      -D'RTL_SIZEOF_THROUGH_FIELD(t,f)=sizeof(t)' \
                      -D'IO_COMPLETION_ROUTINE=NTSTATUS' \
+                     -D'DRIVER_NOTIFICATION_CALLBACK_ROUTINE=NTSTATUS' \
+                     -D'EVT_WDF_DEVICE_SHUTDOWN_NOTIFICATION=VOID' \
+                     -D'EVT_WDF_WORKITEM=VOID' \
                      -D'IOCTL_STORAGE_MANAGE_BYPASS_IO=1' \
                      -D'STORAGE_SUPPORTED_FEATURES_BYPASS_IO=1'
 
@@ -56,17 +61,22 @@ $(BUILD_DIR):
 asan: $(BUILD_DIR)
 	$(CLANG) $(ASAN_FLAGS) $(INC_FLAGS) $(CORE_SRCS) $(TEST_SRCS) -o $(BUILD_DIR)/cbt_core_test_asan
 	./$(BUILD_DIR)/cbt_core_test_asan
+	$(CLANG) $(ASAN_FLAGS) $(INC_FLAGS) $(CORE_SRCS) $(STORE_TEST_SRCS) -o $(BUILD_DIR)/cbt_store_test_asan
+	./$(BUILD_DIR)/cbt_store_test_asan
 
 tsan: $(BUILD_DIR)
 	$(CLANG) $(TSAN_FLAGS) $(INC_FLAGS) $(CORE_SRCS) $(TEST_SRCS) -o $(BUILD_DIR)/cbt_core_test_tsan
 	./$(BUILD_DIR)/cbt_core_test_tsan
+	$(CLANG) $(TSAN_FLAGS) $(INC_FLAGS) $(CORE_SRCS) $(STORE_TEST_SRCS) -o $(BUILD_DIR)/cbt_store_test_tsan
+	./$(BUILD_DIR)/cbt_store_test_tsan
 
 mingw: $(BUILD_DIR)
 	$(MINGW_CC) $(MINGW_FLAGS) $(INC_FLAGS) -c src/cbt_core.c -o $(BUILD_DIR)/cbt_core_mingw.o
+	$(MINGW_CC) $(MINGW_FLAGS) $(INC_FLAGS) -c src/cbt_store.c -o $(BUILD_DIR)/cbt_store_mingw.o
 
 cppcheck:
-	$(CPPCHECK) $(CPPCHECK_COMMON) include/strata_cbt_ioctl.h src/cbt_core.h src/cbt_core.c
-	$(CPPCHECK) $(CPPCHECK_COMMON) $(CPPCHECK_WDK_DEFS) $(KERNEL_FILES)
+	$(CPPCHECK) $(CPPCHECK_COMMON) -U_KERNEL_MODE include/strata_cbt_ioctl.h src/cbt_core.h src/cbt_core.c src/cbt_store.h src/cbt_store.c
+	$(CPPCHECK) $(CPPCHECK_COMMON) $(CPPCHECK_WDK_DEFS) include/strata_cbt_ioctl.h src/cbt_core.h src/cbt_core.c src/cbt_store.h src/cbt_store.c $(KERNEL_FILES)
 
 fmt-check:
 	$(CLANG_FORMAT) --dry-run --Werror $(ALL_C_FILES)

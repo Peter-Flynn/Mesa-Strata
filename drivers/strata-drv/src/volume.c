@@ -226,6 +226,35 @@ StrataQueryPdoName(_In_ WDFDEVICE Device, _Out_ PUNICODE_STRING OutName)
     return STATUS_SUCCESS;
 }
 
+_IRQL_requires_(PASSIVE_LEVEL) static BOOLEAN
+StrataQueryPartitionInfoEx(_In_ WDFDEVICE Device, _Out_writes_bytes_all_(16) PUCHAR OutPartGuid,
+                           _Out_ PBOOLEAN OutIsCbtStore)
+{
+    static const UCHAR kStoreTypeGuid[16] = STRATA_CBT_STORE_TYPE_GUID_BYTES;
+    RtlZeroMemory(OutPartGuid, 16u);
+    *OutIsCbtStore = FALSE;
+
+    PARTITION_INFORMATION_EX info = {0};
+    ULONG_PTR bytes = 0u;
+    NTSTATUS status = StrataSendSyncIoctl(Device, IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0u, &info,
+                                          sizeof(info), &bytes);
+    if (!NT_SUCCESS(status) || bytes < sizeof(info) || info.PartitionStyle != PARTITION_STYLE_GPT) {
+        return FALSE;
+    }
+
+    if (RtlCompareMemory(&info.Gpt.PartitionType, kStoreTypeGuid, sizeof(kStoreTypeGuid)) ==
+        sizeof(kStoreTypeGuid)) {
+        *OutIsCbtStore = TRUE;
+    }
+
+    RtlCopyMemory(OutPartGuid, &info.Gpt.PartitionId, 16u);
+    if (StrataStoreGuidIsZero(OutPartGuid)) {
+        RtlZeroMemory(OutPartGuid, 16u);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
 {
     if (g_Global.PassthroughMode || ReadAcquire(&Vol->TrackingEligible) == 0) {
@@ -235,10 +264,13 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     BOOLEAN activated = FALSE;
     STRATA_BITMAP_STATE *oldState = NULL;
     STRATA_BITMAP_STATE *unusedNew = NULL;
+    UCHAR queriedGptGuid[16] = {0};
+    BOOLEAN haveQueriedGptGuid = FALSE;
+    BOOLEAN isCbtStore = FALSE;
 
     StrataLockReconcile(Vol);
 
-    /* Hold TeardownRundown across StrataQueryVolumeLength so WDFIOTARGET cannot tear down. */
+    /* Hold TeardownRundown across lower-stack IOCTLs so WDFIOTARGET cannot tear down. */
     PEX_RUNDOWN_REF_CACHE_AWARE rundown = Vol->TeardownRundown;
     if (ReadAcquire(&Vol->TrackingEligible) == 0 || rundown == NULL ||
         !ExAcquireRundownProtectionCacheAware(rundown)) {
@@ -248,9 +280,12 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
 
     ULONG64 curSize = 0ULL;
     NTSTATUS lenStatus = StrataQueryVolumeLength(Vol->Device, &curSize);
+    if (NT_SUCCESS(lenStatus) && !Vol->HasGptPartitionGuid) {
+        haveQueriedGptGuid = StrataQueryPartitionInfoEx(Vol->Device, queriedGptGuid, &isCbtStore);
+    }
     /* Release rundown before StateLock; SelfManagedIoCleanup waits on rundown under StateLock. */
     ExReleaseRundownProtectionCacheAware(rundown);
-    if (!NT_SUCCESS(lenStatus)) {
+    if (!NT_SUCCESS(lenStatus) || isCbtStore) {
         StrataUnlockReconcile(Vol);
         return;
     }
@@ -260,6 +295,10 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
         StrataUnlockVolumeState(Vol);
         StrataUnlockReconcile(Vol);
         return;
+    }
+    if (haveQueriedGptGuid && !Vol->HasGptPartitionGuid) {
+        RtlCopyMemory(Vol->GptPartitionGuid, queriedGptGuid, sizeof(Vol->GptPartitionGuid));
+        Vol->HasGptPartitionGuid = TRUE;
     }
     STRATA_BITMAP_STATE *cur = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
     BOOLEAN needsAlloc = (cur == NULL) || (cur->VolumeSizeBytes != curSize);
@@ -282,6 +321,9 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
         return;
     }
 
+    UCHAR freshCid[16];
+    StrataGenerateRandomId(freshCid);
+
     StrataLockVolumeState(Vol);
     if (ReadAcquire(&Vol->TrackingEligible) == 0) {
         unusedNew = newState;
@@ -289,6 +331,8 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
         STRATA_BITMAP_STATE *existing =
             (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
         if (existing == NULL) {
+            RtlCopyMemory(Vol->ContinuityId, freshCid, sizeof(Vol->ContinuityId));
+            Vol->PersistedOnBoot = FALSE;
             WritePointerRelease(&Vol->ActiveState, newState);
             activated = TRUE;
         } else if (existing->VolumeSizeBytes != curSize) {
@@ -296,6 +340,8 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
             WritePointerRelease(&Vol->ActiveState, newState);
             StrataDrainWritePath(Vol);
             StrataCbtCopyForResize(newState, existing);
+            RtlCopyMemory(Vol->ContinuityId, freshCid, sizeof(Vol->ContinuityId));
+            Vol->PersistedOnBoot = FALSE;
             if (ReadAcquire(&Vol->Suppressed) == 0) {
                 Vol->OwnerFile = NULL;
             }
@@ -323,6 +369,9 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
             Vol->InVolumeList = TRUE;
         }
         WdfWaitLockRelease(g_Global.VolumeListLock);
+
+        /* Merge any unconsumed boot-time Model 1B entry outside ReconcileLock/VolumeListLock. */
+        StrataStoreTryMergeVolume(Vol);
     }
 
     if (oldState != NULL) {
@@ -441,8 +490,21 @@ _Use_decl_annotations_ NTSTATUS StrataEvtSelfManagedIoInit(WDFDEVICE Device)
         return STATUS_SUCCESS;
     }
 
+    UCHAR gptGuid[16] = {0};
+    BOOLEAN isCbtStore = FALSE;
+    BOOLEAN hasGpt = StrataQueryPartitionInfoEx(Device, gptGuid, &isCbtStore);
+    if (isCbtStore) {
+        /* Never track the Model 1B persistence partition itself. */
+        return STATUS_SUCCESS;
+    }
+
     if (vol->PdoName.Buffer == NULL && !NT_SUCCESS(StrataQueryPdoName(Device, &vol->PdoName))) {
         return STATUS_SUCCESS;
+    }
+
+    if (hasGpt) {
+        RtlCopyMemory(vol->GptPartitionGuid, gptGuid, sizeof(vol->GptPartitionGuid));
+        vol->HasGptPartitionGuid = TRUE;
     }
 
     /* Publish TrackingEligible before sizing so an arriving VOLUME_ONLINE cannot be missed. */

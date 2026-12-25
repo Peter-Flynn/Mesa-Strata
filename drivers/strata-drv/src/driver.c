@@ -12,11 +12,10 @@ _IRQL_requires_max_(HIGH_LEVEL) static ULONG64 StrataMix64(_In_ ULONG64 Value)
     return Value ^ (Value >> 31);
 }
 
-_IRQL_requires_(PASSIVE_LEVEL) static VOID
-StrataGenerateBootId(_Out_writes_bytes_all_(16) PUCHAR BootId)
+_Use_decl_annotations_ VOID StrataGenerateRandomId(PUCHAR OutId)
 {
-    RtlZeroMemory(BootId, 16u);
-    if (!NT_SUCCESS(BCryptGenRandom(NULL, BootId, 16u, BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+    RtlZeroMemory(OutId, 16u);
+    if (!NT_SUCCESS(BCryptGenRandom(NULL, OutId, 16u, BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
         LARGE_INTEGER sysTime = {0};
         LARGE_INTEGER perfFreq = {0};
         LARGE_INTEGER perfCount = KeQueryPerformanceCounter(&perfFreq);
@@ -26,17 +25,13 @@ StrataGenerateBootId(_Out_writes_bytes_all_(16) PUCHAR BootId)
 
         ULONG64 words[2];
         words[0] = StrataMix64((ULONG64)sysTime.QuadPart ^ (ULONG64)perfCount.QuadPart ^
-                               (ULONG64)(ULONG_PTR)&g_Global);
+                               (ULONG64)(ULONG_PTR)OutId ^ (ULONG64)(ULONG_PTR)&g_Global);
         words[1] = StrataMix64(interruptTime ^ qpcStamp ^ (ULONG64)perfFreq.QuadPart ^ words[0]);
-        RtlCopyMemory(BootId, words, sizeof(words));
+        RtlCopyMemory(OutId, words, sizeof(words));
     }
 
-    UCHAR acc = 0u;
-    for (ULONG i = 0; i < 16u; i++) {
-        acc |= BootId[i];
-    }
-    if (acc == 0u) {
-        BootId[0] = 1u;
+    if (StrataStoreGuidIsZero(OutId)) {
+        OutId[0] = 1u;
     }
 }
 
@@ -44,6 +39,8 @@ _IRQL_requires_(PASSIVE_LEVEL) static VOID StrataReadBootParams(_In_ WDFDRIVER D
 {
     DECLARE_CONST_UNICODE_STRING(valDisable, L"DisableTracking");
     DECLARE_CONST_UNICODE_STRING(valStrikes, L"BootStrikeCount");
+    DECLARE_CONST_UNICODE_STRING(valStoreGuid, L"StorePartitionGuid");
+    DECLARE_CONST_UNICODE_STRING(valStoreInv, L"StoreInvalidatedByPassthrough");
     WDFKEY key = NULL;
 
     /* At StartType=0 (boot-start), the SYSTEM hive is mounted read-only. */
@@ -66,6 +63,21 @@ _IRQL_requires_(PASSIVE_LEVEL) static VOID StrataReadBootParams(_In_ WDFDRIVER D
         }
     }
 
+    UCHAR guidBuf[16] = {0};
+    ULONG guidLen = 0u;
+    ULONG guidType = 0u;
+    if (NT_SUCCESS(WdfRegistryQueryValue(key, &valStoreGuid, sizeof(guidBuf), guidBuf, &guidLen,
+                                         &guidType)) &&
+        guidType == REG_BINARY && guidLen == sizeof(guidBuf) && !StrataStoreGuidIsZero(guidBuf)) {
+        RtlCopyMemory(g_Global.StorePartitionGuid, guidBuf, sizeof(guidBuf));
+        g_Global.StoreConfigured = TRUE;
+    }
+
+    ULONG invVal = 0u;
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &valStoreInv, &invVal)) && invVal != 0u) {
+        g_Global.StoreInvalidatedByPassthrough = TRUE;
+    }
+
     WdfRegistryClose(key);
     g_Global.PassthroughMode = (BOOLEAN)(g_Global.DisabledByReg || g_Global.StrikeTripped);
 }
@@ -85,6 +97,64 @@ StrataWriteBootStrikeCount(_In_ ULONG NewCount)
     return status;
 }
 
+_Use_decl_annotations_ NTSTATUS StrataWriteStoreInvalidatedFlag(ULONG Value)
+{
+    DECLARE_CONST_UNICODE_STRING(valStoreInv, L"StoreInvalidatedByPassthrough");
+    WDFKEY key = NULL;
+    NTSTATUS status = WdfDriverOpenParametersRegistryKey(g_Global.Driver, KEY_SET_VALUE,
+                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = WdfRegistryAssignULong(key, &valStoreInv, Value);
+    WdfRegistryClose(key);
+    return status;
+}
+
+_Use_decl_annotations_ NTSTATUS StrataWriteStorePartitionGuid(const UCHAR Guid[16])
+{
+    DECLARE_CONST_UNICODE_STRING(valStoreGuid, L"StorePartitionGuid");
+    DECLARE_CONST_UNICODE_STRING(valStoreInv, L"StoreInvalidatedByPassthrough");
+    UCHAR guidCopy[16];
+    RtlCopyMemory(guidCopy, Guid, sizeof(guidCopy));
+
+    WDFKEY key = NULL;
+    NTSTATUS status = WdfDriverOpenParametersRegistryKey(g_Global.Driver, KEY_SET_VALUE,
+                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = WdfRegistryAssignValue(key, &valStoreGuid, REG_BINARY, sizeof(guidCopy), guidCopy);
+    if (NT_SUCCESS(status)) {
+        status = WdfRegistryAssignULong(key, &valStoreInv, 0u);
+    }
+    WdfRegistryClose(key);
+    return status;
+}
+
+_Use_decl_annotations_ NTSTATUS StrataDeleteStoreParams(VOID)
+{
+    DECLARE_CONST_UNICODE_STRING(valStoreGuid, L"StorePartitionGuid");
+    DECLARE_CONST_UNICODE_STRING(valStoreInv, L"StoreInvalidatedByPassthrough");
+    WDFKEY key = NULL;
+    NTSTATUS status = WdfDriverOpenParametersRegistryKey(g_Global.Driver, KEY_SET_VALUE,
+                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    NTSTATUS st1 = WdfRegistryRemoveValue(key, &valStoreGuid);
+    if (st1 == STATUS_OBJECT_NAME_NOT_FOUND) {
+        st1 = STATUS_SUCCESS;
+    }
+    NTSTATUS st2 = WdfRegistryRemoveValue(key, &valStoreInv);
+    if (st2 == STATUS_OBJECT_NAME_NOT_FOUND) {
+        st2 = STATUS_SUCCESS;
+    }
+    WdfRegistryClose(key);
+    return NT_SUCCESS(st1) ? st2 : st1;
+}
+
 _Use_decl_annotations_ VOID StrataBootReinit(PDRIVER_OBJECT DriverObject, PVOID Context,
                                              ULONG Count)
 {
@@ -92,17 +162,29 @@ _Use_decl_annotations_ VOID StrataBootReinit(PDRIVER_OBJECT DriverObject, PVOID 
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Count);
 
+    WdfWaitLockAcquire(g_Global.BootGuardLock, NULL);
     if (g_Global.PassthroughMode) {
+        /*
+         * Record passthrough invalidation strictly in registry (zero raw disk I/O in passthrough);
+         * the next tracking boot invalidates both A/B slot headers before clearing this flag.
+         */
+        if (g_Global.StoreConfigured && NT_SUCCESS(StrataWriteStoreInvalidatedFlag(1u))) {
+            g_Global.StoreInvalidatedByPassthrough = TRUE;
+        }
+        WdfWaitLockRelease(g_Global.BootGuardLock);
         return;
     }
 
-    WdfWaitLockAcquire(g_Global.BootGuardLock, NULL);
     if (ReadAcquire(&g_Global.CheckedIn) == 0) {
         LONG cur = ReadAcquire(&g_Global.BootStrikeCount);
         LONG next = (cur < (LONG)STRATA_MAX_BOOT_STRIKES) ? (cur + 1) : cur;
         if (next > 0 && NT_SUCCESS(StrataWriteBootStrikeCount((ULONG)next))) {
             InterlockedExchange(&g_Global.BootStrikeCount, next);
         }
+    }
+    if (ReadAcquire(&g_Global.StoreClearInvalidatedRegPending) != 0 &&
+        NT_SUCCESS(StrataWriteStoreInvalidatedFlag(0u))) {
+        WriteRelease(&g_Global.StoreClearInvalidatedRegPending, 0);
     }
     WdfWaitLockRelease(g_Global.BootGuardLock);
 }
@@ -115,6 +197,10 @@ _Use_decl_annotations_ NTSTATUS StrataResetBootStrikes(VOID)
         InterlockedExchange(&g_Global.BootStrikeCount, 0);
         WriteRelease(&g_Global.CheckedIn, 1);
     }
+    if (ReadAcquire(&g_Global.StoreClearInvalidatedRegPending) != 0 &&
+        NT_SUCCESS(StrataWriteStoreInvalidatedFlag(0u))) {
+        WriteRelease(&g_Global.StoreClearInvalidatedRegPending, 0);
+    }
     WdfWaitLockRelease(g_Global.BootGuardLock);
     return status;
 }
@@ -122,6 +208,7 @@ _Use_decl_annotations_ NTSTATUS StrataResetBootStrikes(VOID)
 _Use_decl_annotations_ VOID StrataEvtDriverUnload(WDFDRIVER Driver)
 {
     UNREFERENCED_PARAMETER(Driver);
+    StrataStoreUnload();
 }
 
 _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
@@ -156,7 +243,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
         return status;
     }
 
-    StrataGenerateBootId(g_Global.BootId);
+    StrataGenerateRandomId(g_Global.BootId);
     StrataReadBootParams(driver);
 
     status = StrataCreateControlDevice(driver);
@@ -164,8 +251,14 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
         return status;
     }
 
-    /* Increment BootStrikeCount only after boot filesystems and writable hives mount. */
-    if (!g_Global.PassthroughMode) {
+    /* Fail open to Model 1A if store initialization cannot allocate resources at boot. */
+    (VOID) StrataStoreInit(DriverObject, g_Global.ControlDevice);
+
+    /*
+     * Register boot reinit once writable hives mount: tracking boots increment BootStrikeCount,
+     * while passthrough boots with a configured store record StoreInvalidatedByPassthrough = 1.
+     */
+    if (!g_Global.PassthroughMode || g_Global.StoreConfigured) {
         IoRegisterBootDriverReinitialization(DriverObject, StrataBootReinit, NULL);
     }
     return STATUS_SUCCESS;

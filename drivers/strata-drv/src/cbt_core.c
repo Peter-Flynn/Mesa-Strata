@@ -316,19 +316,17 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtFreezeEpoch(STRATA_BITMAP_STATE *Sta
     return STRATA_TRUE;
 }
 
-_Use_decl_annotations_ STRATA_BOOL StrataCbtReadFrozenChunk(
-    const STRATA_BITMAP_STATE *State, STRATA_U64 EpochId, STRATA_U64 ByteOffset,
-    STRATA_U8 *OutBuffer, STRATA_U64 OutCapacity, STRATA_U64 *OutBytesCopied)
+_Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) static STRATA_BOOL StrataCbtCopyEpochBytes(
+    _In_ const STRATA_ATOMIC_U64 *Words, _In_ STRATA_U64 BitmapBytes, _In_ STRATA_U64 ByteOffset,
+    _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied) STRATA_U8 *OutBuffer,
+    _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied)
 {
     *OutBytesCopied = 0ULL;
-
-    STRATA_I32 ctrl = StrataAtomicLoadI32Acquire(&State->EpochControl);
-    if (StrataEpochCtrlMode(ctrl) != STRATA_MODE_FROZEN_WAITING_ACK || EpochId == 0ULL ||
-        EpochId != State->FrozenEpochId || ByteOffset > State->BitmapBytes) {
+    if (ByteOffset > BitmapBytes) {
         return STRATA_FALSE;
     }
 
-    STRATA_U64 remaining = State->BitmapBytes - ByteOffset;
+    STRATA_U64 remaining = BitmapBytes - ByteOffset;
     STRATA_U64 toCopy = (OutCapacity < remaining) ? OutCapacity : remaining;
     if (toCopy == 0ULL) {
         return STRATA_TRUE;
@@ -337,13 +335,12 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtReadFrozenChunk(
         return STRATA_FALSE;
     }
 
-    const STRATA_ATOMIC_U64 *words = State->Epochs[StrataEpochCtrlActiveIdx(ctrl) ^ 1u];
     STRATA_U64 copied = 0ULL;
     while (copied < toCopy) {
         STRATA_U64 pos = ByteOffset + copied;
         STRATA_U64 wordIdx = pos >> 3;
         STRATA_U32 lane = (STRATA_U32)(pos & 7ULL);
-        STRATA_U64 word = StrataAtomicLoadU64Relaxed(&words[wordIdx]);
+        STRATA_U64 word = StrataAtomicLoadU64Relaxed(&Words[wordIdx]);
 
         if (lane == 0u && (toCopy - copied) >= 8ULL) {
             STRATA_U8 *dst = OutBuffer + copied;
@@ -369,6 +366,23 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtReadFrozenChunk(
 
     *OutBytesCopied = copied;
     return STRATA_TRUE;
+}
+
+_Use_decl_annotations_ STRATA_BOOL StrataCbtReadFrozenChunk(
+    const STRATA_BITMAP_STATE *State, STRATA_U64 EpochId, STRATA_U64 ByteOffset,
+    STRATA_U8 *OutBuffer, STRATA_U64 OutCapacity, STRATA_U64 *OutBytesCopied)
+{
+    *OutBytesCopied = 0ULL;
+
+    STRATA_I32 ctrl = StrataAtomicLoadI32Acquire(&State->EpochControl);
+    if (StrataEpochCtrlMode(ctrl) != STRATA_MODE_FROZEN_WAITING_ACK || EpochId == 0ULL ||
+        EpochId != State->FrozenEpochId) {
+        return STRATA_FALSE;
+    }
+
+    const STRATA_ATOMIC_U64 *words = State->Epochs[StrataEpochCtrlActiveIdx(ctrl) ^ 1u];
+    return StrataCbtCopyEpochBytes(words, State->BitmapBytes, ByteOffset, OutBuffer, OutCapacity,
+                                   OutBytesCopied);
 }
 
 _Use_decl_annotations_ STRATA_BOOL StrataCbtAckCommit(STRATA_BITMAP_STATE *State,
@@ -516,4 +530,100 @@ _Use_decl_annotations_ void StrataCbtCopyForResize(STRATA_BITMAP_STATE *NewState
     }
 
     StrataCbtMarkResyncRequired(NewState);
+}
+
+_Use_decl_annotations_ STRATA_BOOL StrataCbtIsActiveEpochAllZero(const STRATA_BITMAP_STATE *State)
+{
+    STRATA_I32 ctrl = StrataAtomicLoadI32Acquire(&State->EpochControl);
+    if (StrataEpochCtrlMode(ctrl) != STRATA_MODE_NORMAL) {
+        return STRATA_FALSE;
+    }
+    const STRATA_ATOMIC_U64 *words = State->Epochs[StrataEpochCtrlActiveIdx(ctrl)];
+    for (STRATA_U64 w = 0; w < State->WordCount; w++) {
+        if (StrataAtomicLoadU64Relaxed(&words[w]) != 0ULL) {
+            return STRATA_FALSE;
+        }
+    }
+    return STRATA_TRUE;
+}
+
+_Use_decl_annotations_ STRATA_BOOL StrataCbtReadActiveChunk(const STRATA_BITMAP_STATE *State,
+                                                            STRATA_U64 ByteOffset,
+                                                            STRATA_U8 *OutBuffer,
+                                                            STRATA_U64 OutCapacity,
+                                                            STRATA_U64 *OutBytesCopied)
+{
+    *OutBytesCopied = 0ULL;
+
+    STRATA_I32 ctrl = StrataAtomicLoadI32Acquire(&State->EpochControl);
+    if (StrataEpochCtrlMode(ctrl) != STRATA_MODE_NORMAL) {
+        return STRATA_FALSE;
+    }
+    const STRATA_ATOMIC_U64 *words = State->Epochs[StrataEpochCtrlActiveIdx(ctrl)];
+    return StrataCbtCopyEpochBytes(words, State->BitmapBytes, ByteOffset, OutBuffer, OutCapacity,
+                                   OutBytesCopied);
+}
+
+_Use_decl_annotations_ STRATA_BOOL StrataCbtMergePersisted(
+    STRATA_BITMAP_STATE *State, STRATA_U64 ExpectedBlockCount, STRATA_U64 SavedEpochId,
+    const STRATA_U8 *BitmapData, STRATA_U64 BitmapBytes, STRATA_BOOL AllZero)
+{
+    if (SavedEpochId == 0ULL || State->BlockCount == 0ULL ||
+        State->BlockCount != ExpectedBlockCount || State->CurrentEpochId != 1ULL) {
+        return STRATA_FALSE;
+    }
+
+    if (AllZero) {
+        if (BitmapBytes != 0ULL) {
+            return STRATA_FALSE;
+        }
+    } else if (BitmapData == NULL || BitmapBytes != State->BitmapBytes) {
+        return STRATA_FALSE;
+    }
+
+    STRATA_I32 ctrl = StrataAtomicLoadI32Acquire(&State->EpochControl);
+    if (StrataEpochCtrlMode(ctrl) != STRATA_MODE_NORMAL) {
+        return STRATA_FALSE;
+    }
+
+    /* Reject if any overflow or resync invalidation already occurred after fresh init. */
+    STRATA_U64 initialFlags = StrataAtomicLoadU64Acquire(&State->FlagState);
+    if ((initialFlags >> STRATA_FLAG_SEQ_SHIFT) != 0ULL) {
+        return STRATA_FALSE;
+    }
+
+    if (!AllZero) {
+        STRATA_ATOMIC_U64 *dstWords = State->Epochs[StrataEpochCtrlActiveIdx(ctrl)];
+        STRATA_U32 tailBits = (STRATA_U32)(State->BlockCount & 63ULL);
+        for (STRATA_U64 w = 0; w < State->WordCount; w++) {
+            const STRATA_U8 *p = BitmapData + (w << 3);
+            STRATA_U64 word = ((STRATA_U64)p[0]) | ((STRATA_U64)p[1] << 8u) |
+                              ((STRATA_U64)p[2] << 16u) | ((STRATA_U64)p[3] << 24u) |
+                              ((STRATA_U64)p[4] << 32u) | ((STRATA_U64)p[5] << 40u) |
+                              ((STRATA_U64)p[6] << 48u) | ((STRATA_U64)p[7] << 56u);
+            if (tailBits != 0u && w == State->WordCount - 1ULL) {
+                word &= (1ULL << tailBits) - 1ULL;
+            }
+            if (word != 0ULL) {
+                StrataCbtSetWordBits(&dstWords[w], word);
+            }
+        }
+    }
+
+    State->CurrentEpochId = SavedEpochId;
+
+    /*
+     * Clear ONLY RESYNC_REQUIRED while invalidation seq remains 0 so any pre-existing or
+     * concurrent OVERFLOW (or concurrent resize/resync raising seq > 0) stays preserved.
+     */
+    STRATA_U64 cur = StrataAtomicLoadU64Acquire(&State->FlagState);
+    while ((cur >> STRATA_FLAG_SEQ_SHIFT) == 0ULL) {
+        STRATA_U64 desired = cur & ~(STRATA_U64)STRATA_VOL_FLAG_RESYNC_REQUIRED;
+        if (desired == cur ||
+            StrataAtomicCompareExchangeU64AcqRel(&State->FlagState, &cur, desired)) {
+            break;
+        }
+    }
+
+    return STRATA_TRUE;
 }

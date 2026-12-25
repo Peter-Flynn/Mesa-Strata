@@ -11,15 +11,18 @@ use std::mem::size_of;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use anyhow::{Context, ensure};
-use strata_disk::layout::PartitionRole;
-use strata_disk::win::probe::probe_disk_layout;
+use anyhow::{Context, bail, ensure};
+use strata_disk::layout::{PartitionRole, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID, format_guid};
+use strata_disk::win::probe::{enumerate_physical_disks, probe_disk_layout};
+use strata_disk::win::raw_io::{PageAlignedBuf, flush_file_buffers, write_aligned};
 use strata_proto::local::sanitize_bounded;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_REMOVED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
     ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, QueryDosDeviceW};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE, QueryDosDeviceW,
+};
 
 use crate::backup::resolve_disk_selector;
 use crate::cbt_hub::{
@@ -28,19 +31,24 @@ use crate::cbt_hub::{
 };
 use crate::cbt_ioctl::{
     IOCTL_STRATA_ACK_EPOCH, IOCTL_STRATA_ARM_SNAPSHOT, IOCTL_STRATA_CHECKIN, IOCTL_STRATA_FREEZE_EPOCH,
-    IOCTL_STRATA_GET_DRIVER_INFO, IOCTL_STRATA_QUERY_VOLUME, IOCTL_STRATA_READ_BITMAP, STRATA_ACK_ABORT_MERGE,
-    STRATA_ACK_COMMIT, STRATA_ACK_RESET_BASELINE, STRATA_ACK_SUPPRESS_START, STRATA_CBT_ABI_VERSION,
-    STRATA_CBT_BLOCK_SIZE, STRATA_CBT_USER_PATH, STRATA_DRV_FLAG_DISABLED_REG, STRATA_DRV_FLAG_PASSTHROUGH,
-    STRATA_DRV_FLAG_STRIKE_TRIPPED, STRATA_VOL_FLAG_NO_FLUSH_BARRIER, STRATA_VOL_FLAG_OVERFLOW,
+    IOCTL_STRATA_GET_DRIVER_INFO, IOCTL_STRATA_QUERY_VOLUME, IOCTL_STRATA_READ_BITMAP, IOCTL_STRATA_STORE_CONTROL,
+    STRATA_ACK_ABORT_MERGE, STRATA_ACK_COMMIT, STRATA_ACK_RESET_BASELINE, STRATA_ACK_SUPPRESS_START,
+    STRATA_CBT_ABI_VERSION, STRATA_CBT_BLOCK_SIZE, STRATA_CBT_USER_PATH, STRATA_DRV_FLAG_DISABLED_REG,
+    STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_BOUND, STRATA_DRV_FLAG_STORE_CONFIGURED,
+    STRATA_DRV_FLAG_STORE_LOADED_BOOT, STRATA_DRV_FLAG_STRIKE_TRIPPED, STRATA_STORE_ACTION_CLEAR,
+    STRATA_STORE_ACTION_CONFIGURE, STRATA_STORE_ACTION_INVALIDATE, STRATA_STORE_MAX_BYTES, STRATA_STORE_MIN_BYTES,
+    STRATA_STORE_PAGE_SIZE, STRATA_VOL_FLAG_NO_FLUSH_BARRIER, STRATA_VOL_FLAG_OVERFLOW,
     STRATA_VOL_FLAG_RESYNC_REQUIRED, STRATA_VOL_FLAG_SUPPRESSED, STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn,
-    StrataArmOut, StrataDriverInfoOut, StrataFreezeIn, StrataFreezeOut, StrataReadBitmapIn, StrataVolumeInfoOut,
-    StrataVolumeNameIn, encode_nt_device_name, format_boot_id, format_driver_flags, format_volume_flags,
+    StrataArmOut, StrataDriverInfoOut, StrataFreezeIn, StrataFreezeOut, StrataReadBitmapIn, StrataStoreControlIn,
+    StrataVolumeInfoOut, StrataVolumeNameIn, build_consumed_slot_header, encode_nt_device_name, format_boot_id,
+    format_driver_flags, format_volume_flags, store_slot_bytes,
 };
 use crate::config::{SourceTarget, SvcConfig, normalize_volume};
 use crate::ipc::{DriverSummary, DriverVolumeInfo, NAME_MAX, STATE_MAX, SUMMARY_MAX, VOLUME_MAX};
 use crate::tracker::PersistedCbtState;
 use crate::win::{
-    OwnedHandle, device_io_control, flatten_err, last_win32_error, open_existing_raw, refusals, to_wide, win32_io_error,
+    FILE_SHARE_ALL, OwnedHandle, device_io_control, flatten_err, last_win32_error, open_device, open_existing_raw,
+    refusals, to_wide, win32_io_error,
 };
 
 // 1 MiB chunk matches `strata_drv.sys`'s `METHOD_OUT_DIRECT` MDL read window.
@@ -114,6 +122,17 @@ impl KernelCbtClient {
 
     pub fn checkin(&self) -> anyhow::Result<StrataDriverInfoOut> {
         self.ioctl_out::<(), StrataDriverInfoOut>(IOCTL_STRATA_CHECKIN, None, |o| o.abi_version, "IOCTL_STRATA_CHECKIN")
+    }
+
+    pub fn store_control(&self, action: u32, store_partition_guid: [u8; 16]) -> anyhow::Result<StrataDriverInfoOut> {
+        let input =
+            StrataStoreControlIn { abi_version: STRATA_CBT_ABI_VERSION, action, reserved0: 0, store_partition_guid };
+        self.ioctl_out(
+            IOCTL_STRATA_STORE_CONTROL,
+            Some(&input),
+            |o: &StrataDriverInfoOut| o.abi_version,
+            "IOCTL_STRATA_STORE_CONTROL",
+        )
     }
 
     pub fn resolve_nt_device_name(volume_guid: &str) -> anyhow::Result<String> {
@@ -425,6 +444,7 @@ impl CbtVolumeDriver for KernelCbtDriver {
                 volume_size_bytes: f.volume_size_bytes,
                 block_count: f.block_count,
                 bitmap_bytes: f.bitmap_bytes,
+                continuity_id: f.continuity_id,
             }),
             Err(e) => {
                 log::warn!("strata-drv freeze_epoch({nt_name}) failed ({e:#}); using resync");
@@ -673,6 +693,11 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
                     boot_id: None,
                     strike_count: 0,
                     disable_tracking: false,
+                    model1b_configured: false,
+                    model1b_bound: false,
+                    model1b_loaded_on_boot: false,
+                    model1b_slot_seq: 0,
+                    model1b_persisted_volumes: 0,
                     error: None,
                 },
                 volumes: Vec::new(),
@@ -692,6 +717,11 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
                     boot_id: None,
                     strike_count: 0,
                     disable_tracking: false,
+                    model1b_configured: false,
+                    model1b_bound: false,
+                    model1b_loaded_on_boot: false,
+                    model1b_slot_seq: 0,
+                    model1b_persisted_volumes: 0,
                     error: Some(sanitize_bounded(&flatten_err(&e), SUMMARY_MAX)),
                 },
                 volumes: Vec::new(),
@@ -711,6 +741,11 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
                     boot_id: None,
                     strike_count: 0,
                     disable_tracking: false,
+                    model1b_configured: false,
+                    model1b_bound: false,
+                    model1b_loaded_on_boot: false,
+                    model1b_slot_seq: 0,
+                    model1b_persisted_volumes: 0,
                     error: Some(sanitize_bounded(&flatten_err(&e), SUMMARY_MAX)),
                 },
                 volumes: Vec::new(),
@@ -726,6 +761,11 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
         boot_id: Some(format_boot_id(&info.boot_id)),
         strike_count: info.boot_strike_count,
         disable_tracking: (info.driver_flags & STRATA_DRV_FLAG_DISABLED_REG) != 0,
+        model1b_configured: (info.driver_flags & STRATA_DRV_FLAG_STORE_CONFIGURED) != 0,
+        model1b_bound: (info.driver_flags & STRATA_DRV_FLAG_STORE_BOUND) != 0,
+        model1b_loaded_on_boot: (info.driver_flags & STRATA_DRV_FLAG_STORE_LOADED_BOOT) != 0,
+        model1b_slot_seq: info.store_slot_seq,
+        model1b_persisted_volumes: info.store_persisted_volumes,
         error: passthrough_note(info.driver_flags),
     };
 
@@ -838,4 +878,178 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
 pub fn query_driver_status(cfg: Option<&SvcConfig>) -> (DriverSummary, Vec<DriverVolumeInfo>) {
     let report = query_driver_status_report(cfg);
     (report.summary, report.volumes.into_iter().map(|r| r.info).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CbtStoreBindResult {
+    pub disk_number: u32,
+    pub partition_number: u32,
+    pub start_offset: u64,
+    pub length_bytes: u64,
+    pub slot_bytes: u64,
+    pub info: StrataDriverInfoOut,
+}
+
+fn open_driver_for_store_ops(read_only: bool) -> anyhow::Result<KernelCbtClient> {
+    match KernelCbtClient::open_optional(read_only) {
+        Ok(Some(client)) => Ok(client),
+        Ok(None) => bail!("strata-drv is not installed (\\\\.\\MesaStrataCbt unavailable)"),
+        Err(e) => {
+            let access_denied = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<std::io::Error>())
+                .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32));
+            if access_denied {
+                bail!("opening strata-drv control device (requires Administrator privileges): {e:#}");
+            }
+            Err(e)
+        }
+    }
+}
+
+pub fn query_cbt_store_info() -> anyhow::Result<Option<StrataDriverInfoOut>> {
+    let Some(client) = KernelCbtClient::open_optional(true).map_err(|e| {
+        let access_denied = e
+            .chain()
+            .find_map(|c| c.downcast_ref::<std::io::Error>())
+            .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32));
+        if access_denied {
+            anyhow::anyhow!("opening strata-drv control device (requires Administrator privileges): {e:#}")
+        } else {
+            e
+        }
+    })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(client.driver_info()?))
+}
+
+pub fn bind_cbt_store(partition_guid: [u8; 16]) -> anyhow::Result<CbtStoreBindResult> {
+    ensure!(partition_guid != [0u8; 16], "partition GUID must not be all zeros");
+    let client = open_driver_for_store_ops(false)?;
+
+    struct FoundStorePart {
+        disk_number: u32,
+        partition_number: u32,
+        logical_sector: u32,
+        start_offset: u64,
+        length_bytes: u64,
+        type_guid: [u8; 16],
+        has_mounted_fs: bool,
+    }
+
+    let mut found: Option<FoundStorePart> = None;
+    for disk in enumerate_physical_disks().context("enumerating physical disks")? {
+        let Ok(probed) = probe_disk_layout(disk.disk_number, true) else {
+            continue;
+        };
+        if probed.layout.style != PartitionStyle::Gpt {
+            continue;
+        }
+        for part in &probed.layout.partitions {
+            if part.gpt_part_guid == Some(partition_guid) {
+                if found.is_some() {
+                    bail!(
+                        "multiple GPT partitions share partition GUID {}; refusing ambiguous bind",
+                        format_guid(&partition_guid)
+                    );
+                }
+                let has_mounted_fs =
+                    probed.volumes.iter().any(|v| v.starting_offset == part.start_offset && v.filesystem.is_some());
+                found = Some(FoundStorePart {
+                    disk_number: disk.disk_number,
+                    partition_number: part.partition_number,
+                    logical_sector: probed.info.logical_sector_size,
+                    start_offset: part.start_offset,
+                    length_bytes: part.length_bytes,
+                    type_guid: part.gpt_type_guid.unwrap_or([0u8; 16]),
+                    has_mounted_fs,
+                });
+            }
+        }
+    }
+
+    let Some(FoundStorePart {
+        disk_number,
+        partition_number,
+        logical_sector,
+        start_offset,
+        length_bytes,
+        type_guid,
+        has_mounted_fs,
+    }) = found
+    else {
+        bail!("no GPT partition found with Partition GUID {}", format_guid(&partition_guid));
+    };
+
+    ensure!(
+        type_guid == STRATA_CBT_STORE_TYPE_GUID,
+        "GPT partition {} on PhysicalDrive{disk_number} has type GUID {}, expected Strata CBT Store type GUID {}",
+        format_guid(&partition_guid),
+        format_guid(&type_guid),
+        format_guid(&STRATA_CBT_STORE_TYPE_GUID)
+    );
+    let slot_bytes = store_slot_bytes(length_bytes).ok_or_else(|| {
+        anyhow::anyhow!(
+            "GPT partition {} size {} bytes is outside supported Model 1B range ({}..={} bytes / 16..=64 MiB)",
+            format_guid(&partition_guid),
+            length_bytes,
+            STRATA_STORE_MIN_BYTES,
+            STRATA_STORE_MAX_BYTES
+        )
+    })?;
+    ensure!(
+        !has_mounted_fs,
+        "refusing to initialize GPT partition {} on PhysicalDrive{disk_number}: partition has a mounted filesystem",
+        format_guid(&partition_guid)
+    );
+    refusals::check_disk_bus_non_removable(disk_number).with_context(|| {
+        format!("Model 1B CBT store partition {} requires a non-removable disk", format_guid(&partition_guid))
+    })?;
+
+    let sector = u64::from(logical_sector);
+    ensure!(
+        start_offset.is_multiple_of(sector)
+            && slot_bytes.is_multiple_of(sector)
+            && (STRATA_STORE_PAGE_SIZE as u64).is_multiple_of(sector),
+        "partition geometry (offset={start_offset}, slot={slot_bytes}) is not aligned to logical sector size {logical_sector}"
+    );
+    let slot_b_offset = start_offset
+        .checked_add(slot_bytes)
+        .ok_or_else(|| anyhow::anyhow!("slot B disk offset overflow on PhysicalDrive{disk_number}"))?;
+
+    let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
+    let disk_handle = open_device(
+        &drive_path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_ALL,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+    )
+    .with_context(|| format!("opening {drive_path} to initialize Model 1B CBT store headers"))?;
+
+    let hdr_bytes = build_consumed_slot_header(partition_guid, 0);
+    let mut page_buf = PageAlignedBuf::new(STRATA_STORE_PAGE_SIZE).context("allocating 4 KiB slot header buffer")?;
+    page_buf.as_mut_slice().copy_from_slice(&hdr_bytes);
+
+    write_aligned(&disk_handle, &drive_path, start_offset, &page_buf, STRATA_STORE_PAGE_SIZE)
+        .with_context(|| format!("writing initialized CONSUMED Slot A header to {drive_path}@{start_offset}"))?;
+    write_aligned(&disk_handle, &drive_path, slot_b_offset, &page_buf, STRATA_STORE_PAGE_SIZE)
+        .with_context(|| format!("writing initialized CONSUMED Slot B header to {drive_path}@{slot_b_offset}"))?;
+    flush_file_buffers(&disk_handle, &drive_path)
+        .with_context(|| format!("flushing {drive_path} after slot initialization"))?;
+    drop(disk_handle);
+
+    let info = client.store_control(STRATA_STORE_ACTION_CONFIGURE, partition_guid)?;
+    Ok(CbtStoreBindResult { disk_number, partition_number, start_offset, length_bytes, slot_bytes, info })
+}
+
+pub fn clear_cbt_store() -> anyhow::Result<StrataDriverInfoOut> {
+    let client = open_driver_for_store_ops(false)?;
+    client.store_control(STRATA_STORE_ACTION_CLEAR, [0u8; 16])
+}
+
+pub fn invalidate_cbt_store() -> anyhow::Result<StrataDriverInfoOut> {
+    let client = open_driver_for_store_ops(false)?;
+    client.store_control(STRATA_STORE_ACTION_INVALIDATE, [0u8; 16])
 }

@@ -9,7 +9,7 @@ use crate::cbt_ioctl::format_boot_id;
 #[serde(rename_all = "camelCase")]
 pub struct PersistedCbtState {
     pub boot_id: [u8; 16],
-    pub volume_instance_id: u64,
+    pub continuity_id: [u8; 16],
     pub server_gen: u64,
     #[serde(default)]
     pub head_snapshot: Option<String>,
@@ -18,11 +18,15 @@ pub struct PersistedCbtState {
 }
 
 impl PersistedCbtState {
-    pub fn mismatch_reason(&self, boot_id: [u8; 16], instance_id: u64, epoch_id: u64) -> Option<String> {
-        if self.boot_id != boot_id {
-            Some(format!("BootId changed ({} -> {})", format_boot_id(&self.boot_id), format_boot_id(&boot_id)))
-        } else if self.volume_instance_id != instance_id {
-            Some(format!("VolumeInstanceId changed ({} -> {instance_id})", self.volume_instance_id))
+    pub fn mismatch_reason(&self, continuity_id: [u8; 16], epoch_id: u64) -> Option<String> {
+        if self.continuity_id == [0u8; 16] || continuity_id == [0u8; 16] {
+            Some("ContinuityId is all-zero".into())
+        } else if self.continuity_id != continuity_id {
+            Some(format!(
+                "ContinuityId changed ({} -> {})",
+                format_boot_id(&self.continuity_id),
+                format_boot_id(&continuity_id)
+            ))
         } else if self.next_epoch_id != epoch_id {
             Some(format!("CBT epoch discontinuity (expected {}, driver at {epoch_id})", self.next_epoch_id))
         } else if self.server_gen == 0 {
@@ -56,18 +60,18 @@ mod tests {
     fn persisted_cbt_mismatch_checks() {
         let base = PersistedCbtState {
             boot_id: [0xAA; 16],
-            volume_instance_id: 3,
+            continuity_id: [0x11; 16],
             server_gen: 2,
             head_snapshot: Some("strata-20261220T000000Z-g2".into()),
             next_epoch_id: 5,
         };
-        assert_eq!(base.mismatch_reason([0xAA; 16], 3, 5), None);
-        assert!(base.mismatch_reason([0xBB; 16], 3, 5).is_some());
-        assert!(base.mismatch_reason([0xAA; 16], 4, 5).is_some());
-        assert!(base.mismatch_reason([0xAA; 16], 3, 6).is_some());
+        assert_eq!(base.mismatch_reason([0x11; 16], 5), None);
+        assert!(base.mismatch_reason([0x22; 16], 5).is_some());
+        assert!(base.mismatch_reason([0x00; 16], 5).is_some());
+        assert!(base.mismatch_reason([0x11; 16], 6).is_some());
         let empty_head = PersistedCbtState { head_snapshot: Some(String::new()), ..base.clone() };
-        assert!(empty_head.mismatch_reason([0xAA; 16], 3, 5).is_some());
+        assert!(empty_head.mismatch_reason([0x11; 16], 5).is_some());
         let zero_gen = PersistedCbtState { server_gen: 0, ..base };
-        assert!(zero_gen.mismatch_reason([0xAA; 16], 3, 5).is_some());
+        assert!(zero_gen.mismatch_reason([0x11; 16], 5).is_some());
     }
 }

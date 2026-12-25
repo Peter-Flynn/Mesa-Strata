@@ -35,6 +35,7 @@
     sourcesCount: document.getElementById('sources-count'),
     sourcesList: document.getElementById('sources-list'),
     driverBadge: document.getElementById('driver-badge'),
+    driverModel1bBadge: document.getElementById('driver-model1b-badge'),
     driverSummary: document.getElementById('driver-summary'),
     driverError: document.getElementById('driver-error'),
     driverVolumesBody: document.getElementById('driver-volumes-body'),
@@ -489,6 +490,9 @@
     if (!drv) {
       el.driverBadge.className = 'badge badge-muted';
       el.driverBadge.textContent = 'Unavailable';
+      if (el.driverModel1bBadge) {
+        el.driverModel1bBadge.className = 'badge badge-muted hidden';
+      }
       el.driverSummary.replaceChildren();
       el.driverError.classList.add('hidden');
       el.driverVolumesBody.replaceChildren(
@@ -512,13 +516,47 @@
     el.driverBadge.className = healthy ? 'badge badge-healthy' : (drv.available ? 'badge badge-warning' : 'badge badge-error');
     el.driverBadge.textContent = healthy ? 'Active' : (drv.available ? 'Degraded' : 'Unavailable');
 
+    const m1bConfigured = Boolean(drv.model1b_configured);
+    const m1bBound = Boolean(drv.model1b_bound);
+    const m1bLoaded = Boolean(drv.model1b_loaded_on_boot);
+    const m1bSlotSeq = drv.model1b_slot_seq ?? 0;
+    const m1bPersistedVols = drv.model1b_persisted_volumes ?? 0;
+    if (el.driverModel1bBadge) {
+      if (!drv.available) {
+        el.driverModel1bBadge.className = 'badge badge-muted hidden';
+      } else if (m1bConfigured && m1bBound && m1bLoaded) {
+        el.driverModel1bBadge.className = 'badge badge-healthy';
+        el.driverModel1bBadge.textContent = 'Model 1B (Loaded)';
+      } else if (m1bConfigured && m1bBound) {
+        el.driverModel1bBadge.className = 'badge badge-running';
+        el.driverModel1bBadge.textContent = 'Model 1B (Bound)';
+      } else if (m1bConfigured) {
+        el.driverModel1bBadge.className = 'badge badge-warning';
+        el.driverModel1bBadge.textContent = 'Model 1B (Unbound)';
+      } else {
+        el.driverModel1bBadge.className = 'badge badge-muted';
+        el.driverModel1bBadge.textContent = 'Model 1A';
+      }
+    }
+
+    const model1bStateText = !m1bConfigured
+      ? 'Off (Model 1A)'
+      : m1bBound
+        ? (m1bLoaded ? 'Bound · Loaded on Boot' : 'Bound · Fresh Boot')
+        : 'Configured · Partition Offline';
+
     const kvs = [
       ['Available', drv.available ? 'Yes' : 'No'],
       ['ABI Version', drv.version ? `v${drv.version}` : '-'],
       ['BootId', drv.boot_id || '-'],
       ['Strike Count', String(drv.strike_count ?? 0)],
       ['DisableTracking', drv.disable_tracking ? 'Enabled (1)' : 'Off (0)'],
+      ['Model 1B Store', model1bStateText],
     ];
+    if (m1bConfigured) {
+      kvs.push(['Store Slot Seq', String(m1bSlotSeq)]);
+      kvs.push(['Persisted Volumes', String(m1bPersistedVols)]);
+    }
     const kvNodes = kvs.map(([k, v]) => {
       const box = makeEl('div', 'kv-item');
       box.appendChild(makeEl('dt', null, k));

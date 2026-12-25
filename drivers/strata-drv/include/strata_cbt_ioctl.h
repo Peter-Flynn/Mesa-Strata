@@ -87,6 +87,16 @@ extern "C" {
 #define STRATA_CBT_DOS_NAME L"\\DosDevices\\MesaStrataCbt"
 #define STRATA_CBT_USER_PATH L"\\\\.\\MesaStrataCbt"
 
+/*
+ * Dedicated Model 1B raw CBT store GPT PartitionType GUID:
+ * {9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352} (mixed-endian UEFI/Win32 wire bytes).
+ */
+#define STRATA_CBT_STORE_TYPE_GUID_BYTES                                                           \
+    {                                                                                              \
+        0xC4u, 0x52u, 0x7Eu, 0x9Bu, 0x8Au, 0x3Fu, 0x61u, 0x4Du, 0xA8u, 0x2Eu, 0x1Cu, 0x4Fu, 0x7Bu, \
+            0x90u, 0xE3u, 0x52u                                                                    \
+    }
+
 /* Vendor-assigned device type in the Microsoft custom range (0x8000..0xFFFF). */
 #define FILE_DEVICE_STRATA_CBT 0x837Au
 
@@ -104,15 +114,24 @@ extern "C" {
     CTL_CODE(FILE_DEVICE_STRATA_CBT, 0x805u, METHOD_OUT_DIRECT, FILE_READ_ACCESS)
 #define IOCTL_STRATA_ACK_EPOCH                                                                     \
     CTL_CODE(FILE_DEVICE_STRATA_CBT, 0x806u, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_STRATA_STORE_CONTROL                                                                 \
+    CTL_CODE(FILE_DEVICE_STRATA_CBT, 0x807u, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define STRATA_ACK_COMMIT 1u
 #define STRATA_ACK_ABORT_MERGE 2u
 #define STRATA_ACK_SUPPRESS_START 3u
 #define STRATA_ACK_RESET_BASELINE 4u
 
+#define STRATA_STORE_ACTION_CONFIGURE 1u
+#define STRATA_STORE_ACTION_CLEAR 2u
+#define STRATA_STORE_ACTION_INVALIDATE 3u
+
 #define STRATA_DRV_FLAG_PASSTHROUGH (1u << 0)
 #define STRATA_DRV_FLAG_DISABLED_REG (1u << 1)
 #define STRATA_DRV_FLAG_STRIKE_TRIPPED (1u << 2)
+#define STRATA_DRV_FLAG_STORE_CONFIGURED (1u << 3)
+#define STRATA_DRV_FLAG_STORE_BOUND (1u << 4)
+#define STRATA_DRV_FLAG_STORE_LOADED_BOOT (1u << 5)
 
 #define STRATA_VOL_FLAG_TRACKING (1u << 0)
 #define STRATA_VOL_FLAG_OVERFLOW (1u << 1)
@@ -121,6 +140,8 @@ extern "C" {
 #define STRATA_VOL_FLAG_ARMED (1u << 4)
 #define STRATA_VOL_FLAG_FROZEN (1u << 5)
 #define STRATA_VOL_FLAG_NO_FLUSH_BARRIER (1u << 6)
+#define STRATA_VOL_FLAG_PERSISTED_BOOT (1u << 7)
+#define STRATA_VOL_FLAG_HAS_GPT_GUID (1u << 8)
 
 typedef struct _STRATA_DRIVER_INFO_OUT {
     STRATA_U32 AbiVersion;
@@ -128,6 +149,10 @@ typedef struct _STRATA_DRIVER_INFO_OUT {
     STRATA_U32 BootStrikeCount;
     STRATA_U32 AttachedVolumeCount;
     STRATA_U8 BootId[16];
+    STRATA_U8 StorePartitionGuid[16];
+    STRATA_U64 StoreSlotSeq;
+    STRATA_U32 StorePersistedVolumes;
+    STRATA_U32 StoreLastStatus;
 } STRATA_DRIVER_INFO_OUT;
 
 /* UTF-16LE NT PDO name (e.g., \Device\HarddiskVolume3), NUL-terminated. */
@@ -147,6 +172,8 @@ typedef struct _STRATA_VOLUME_INFO_OUT {
     STRATA_U64 BlockCount;
     STRATA_U64 CurrentEpochId;
     STRATA_U64 VolsnapFlushSeq;
+    STRATA_U8 ContinuityId[16];
+    STRATA_U8 GptPartitionGuid[16];
 } STRATA_VOLUME_INFO_OUT;
 
 typedef struct _STRATA_ARM_IN {
@@ -180,6 +207,7 @@ typedef struct _STRATA_FREEZE_OUT {
     STRATA_U64 VolumeSizeBytes;
     STRATA_U64 BlockCount;
     STRATA_U64 BitmapBytes;
+    STRATA_U8 ContinuityId[16];
 } STRATA_FREEZE_OUT;
 
 /* METHOD_OUT_DIRECT output buffer receives raw little-endian bitmap bytes. */
@@ -202,19 +230,38 @@ typedef struct _STRATA_ACK_IN {
     STRATA_U16 PdoName[STRATA_CBT_MAX_NAME_CHARS];
 } STRATA_ACK_IN;
 
-STRATA_STATIC_ASSERT(sizeof(STRATA_DRIVER_INFO_OUT) == 32, "STRATA_DRIVER_INFO_OUT size");
+typedef struct _STRATA_STORE_CONTROL_IN {
+    STRATA_U32 AbiVersion;
+    STRATA_U32 Action;
+    STRATA_U32 Reserved0;
+    STRATA_U8 StorePartitionGuid[16];
+} STRATA_STORE_CONTROL_IN;
+
+STRATA_STATIC_ASSERT(sizeof(STRATA_DRIVER_INFO_OUT) == 64, "STRATA_DRIVER_INFO_OUT size");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_DRIVER_INFO_OUT, BootId) == 16,
                      "STRATA_DRIVER_INFO_OUT.BootId offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_DRIVER_INFO_OUT, StorePartitionGuid) == 32,
+                     "STRATA_DRIVER_INFO_OUT.StorePartitionGuid offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_DRIVER_INFO_OUT, StoreSlotSeq) == 48,
+                     "STRATA_DRIVER_INFO_OUT.StoreSlotSeq offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_DRIVER_INFO_OUT, StorePersistedVolumes) == 56,
+                     "STRATA_DRIVER_INFO_OUT.StorePersistedVolumes offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_DRIVER_INFO_OUT, StoreLastStatus) == 60,
+                     "STRATA_DRIVER_INFO_OUT.StoreLastStatus offset");
 
 STRATA_STATIC_ASSERT(sizeof(STRATA_VOLUME_NAME_IN) == 528, "STRATA_VOLUME_NAME_IN size");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_VOLUME_NAME_IN, PdoName) == 8,
                      "STRATA_VOLUME_NAME_IN.PdoName offset");
 
-STRATA_STATIC_ASSERT(sizeof(STRATA_VOLUME_INFO_OUT) == 56, "STRATA_VOLUME_INFO_OUT size");
+STRATA_STATIC_ASSERT(sizeof(STRATA_VOLUME_INFO_OUT) == 88, "STRATA_VOLUME_INFO_OUT size");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_VOLUME_INFO_OUT, InstanceId) == 16,
                      "STRATA_VOLUME_INFO_OUT.InstanceId offset");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_VOLUME_INFO_OUT, VolsnapFlushSeq) == 48,
                      "STRATA_VOLUME_INFO_OUT.VolsnapFlushSeq offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_VOLUME_INFO_OUT, ContinuityId) == 56,
+                     "STRATA_VOLUME_INFO_OUT.ContinuityId offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_VOLUME_INFO_OUT, GptPartitionGuid) == 72,
+                     "STRATA_VOLUME_INFO_OUT.GptPartitionGuid offset");
 
 STRATA_STATIC_ASSERT(sizeof(STRATA_ARM_IN) == 536, "STRATA_ARM_IN size");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_ARM_IN, ExpectedInstanceId) == 8,
@@ -233,11 +280,13 @@ STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_FREEZE_IN, ArmToken) == 16,
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_FREEZE_IN, PdoName) == 24,
                      "STRATA_FREEZE_IN.PdoName offset");
 
-STRATA_STATIC_ASSERT(sizeof(STRATA_FREEZE_OUT) == 40, "STRATA_FREEZE_OUT size");
+STRATA_STATIC_ASSERT(sizeof(STRATA_FREEZE_OUT) == 56, "STRATA_FREEZE_OUT size");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_FREEZE_OUT, EpochId) == 8,
                      "STRATA_FREEZE_OUT.EpochId offset");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_FREEZE_OUT, BitmapBytes) == 32,
                      "STRATA_FREEZE_OUT.BitmapBytes offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_FREEZE_OUT, ContinuityId) == 40,
+                     "STRATA_FREEZE_OUT.ContinuityId offset");
 
 STRATA_STATIC_ASSERT(sizeof(STRATA_READ_BITMAP_IN) == 552, "STRATA_READ_BITMAP_IN size");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_READ_BITMAP_IN, ByteOffset) == 24,
@@ -250,6 +299,14 @@ STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_ACK_IN, Action) == 24, "STRATA_ACK_I
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_ACK_IN, Reserved0) == 28,
                      "STRATA_ACK_IN.Reserved0 offset");
 STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_ACK_IN, PdoName) == 32, "STRATA_ACK_IN.PdoName offset");
+
+STRATA_STATIC_ASSERT(sizeof(STRATA_STORE_CONTROL_IN) == 28, "STRATA_STORE_CONTROL_IN size");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_STORE_CONTROL_IN, Action) == 4,
+                     "STRATA_STORE_CONTROL_IN.Action offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_STORE_CONTROL_IN, Reserved0) == 8,
+                     "STRATA_STORE_CONTROL_IN.Reserved0 offset");
+STRATA_STATIC_ASSERT(STRATA_OFFSETOF(STRATA_STORE_CONTROL_IN, StorePartitionGuid) == 12,
+                     "STRATA_STORE_CONTROL_IN.StorePartitionGuid offset");
 
 #ifdef __cplusplus
 }

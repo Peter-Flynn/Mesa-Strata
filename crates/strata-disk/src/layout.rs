@@ -48,6 +48,11 @@ pub const GPT_TYPE_LDM_METADATA: [u8; 16] =
     guid_from_fields(0x5808_c8aa, 0x7e8f, 0x42e0, [0x85, 0xd2, 0xe1, 0xe9, 0x04, 0x34, 0xcf, 0xb3]);
 pub const GPT_TYPE_LDM_DATA: [u8; 16] =
     guid_from_fields(0xaf9b_60a0, 0x1431, 0x4f62, [0xbc, 0x68, 0x33, 0x11, 0x71, 0x4a, 0x69, 0xad]);
+/// Custom MesaStrata Model 1B raw CBT persistence partition type GUID
+/// (`{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`). Must match `STRATA_CBT_STORE_TYPE_GUID_BYTES` in
+/// `drivers/strata-drv/include/strata_cbt_ioctl.h`.
+pub const STRATA_CBT_STORE_TYPE_GUID: [u8; 16] =
+    guid_from_fields(0x9b7e_52c4, 0x3f8a, 0x4d61, [0xa8, 0x2e, 0x1c, 0x4f, 0x7b, 0x90, 0xe3, 0x52]);
 
 pub fn valid_logical_sector_size(sector_size: u32) -> bool {
     (MIN_SECTOR_SIZE..=MAX_SECTOR_SIZE).contains(&sector_size) && sector_size.is_power_of_two()
@@ -168,6 +173,7 @@ pub enum PartitionRole {
     WindowsOs,
     WinRe,
     Data,
+    StrataCbtStore,
     RawOther,
 }
 
@@ -179,8 +185,16 @@ impl PartitionRole {
             PartitionRole::WindowsOs => "os",
             PartitionRole::WinRe => "winre",
             PartitionRole::Data => "data",
+            PartitionRole::StrataCbtStore => "cbtstore",
             PartitionRole::RawOther => "raw",
         }
+    }
+
+    /// Returns false for partitions whose raw contents are volatile machine-local metadata
+    /// (recorded in `layout.json` for partition-table recreation, but skipped during data upload
+    /// and recreated zeroed on full disk restore).
+    pub fn has_backup_data(self) -> bool {
+        !matches!(self, PartitionRole::StrataCbtStore)
     }
 }
 
@@ -191,6 +205,8 @@ pub fn classify_gpt_role(type_guid: [u8; 16], is_windows_os: bool) -> PartitionR
         PartitionRole::Msr
     } else if type_guid == GPT_TYPE_WINRE {
         PartitionRole::WinRe
+    } else if type_guid == STRATA_CBT_STORE_TYPE_GUID {
+        PartitionRole::StrataCbtStore
     } else if type_guid == GPT_TYPE_BASIC_DATA {
         if is_windows_os { PartitionRole::WindowsOs } else { PartitionRole::Data }
     } else {
@@ -397,6 +413,14 @@ impl DiskLayout {
                         .gpt_type_guid
                         .ok_or_else(|| anyhow::anyhow!("GPT partition {:?} missing gptTypeGuid", p.part_name))?;
                     ensure!(ty != [0u8; 16], "GPT partition {:?} has all-zero gptTypeGuid", p.part_name);
+                    if p.role == PartitionRole::StrataCbtStore {
+                        ensure!(
+                            ty == STRATA_CBT_STORE_TYPE_GUID,
+                            "partition {:?} has role strataCbtStore but gptTypeGuid {} does not match STRATA_CBT_STORE_TYPE_GUID",
+                            p.part_name,
+                            format_guid(&ty)
+                        );
+                    }
                     let id = p
                         .gpt_part_guid
                         .ok_or_else(|| anyhow::anyhow!("GPT partition {:?} missing gptPartGuid", p.part_name))?;
@@ -409,6 +433,11 @@ impl DiskLayout {
                     );
                 }
                 PartitionStyle::Mbr => {
+                    ensure!(
+                        p.role != PartitionRole::StrataCbtStore,
+                        "MBR partition {:?} cannot have GPT-only role strataCbtStore",
+                        p.part_name
+                    );
                     let mbr_ty =
                         p.mbr_type.ok_or_else(|| anyhow::anyhow!("MBR partition {:?} missing mbrType", p.part_name))?;
                     ensure!(
@@ -595,6 +624,14 @@ mod tests {
         assert_eq!(format_guid(&GPT_TYPE_WINRE), "de94bba4-06d1-4d40-a16a-bfd50179d6ac");
         assert_eq!(format_guid(&GPT_TYPE_LDM_METADATA), "5808c8aa-7e8f-42e0-85d2-e1e90434cfb3");
         assert_eq!(format_guid(&GPT_TYPE_LDM_DATA), "af9b60a0-1431-4f62-bc68-3311714a69ad");
+        assert_eq!(format_guid(&STRATA_CBT_STORE_TYPE_GUID), "9b7e52c4-3f8a-4d61-a82e-1c4f7b90e352");
+        assert_eq!(
+            STRATA_CBT_STORE_TYPE_GUID,
+            [0xc4, 0x52, 0x7e, 0x9b, 0x8a, 0x3f, 0x61, 0x4d, 0xa8, 0x2e, 0x1c, 0x4f, 0x7b, 0x90, 0xe3, 0x52,]
+        );
+        assert_eq!(classify_gpt_role(STRATA_CBT_STORE_TYPE_GUID, false), PartitionRole::StrataCbtStore);
+        assert!(!PartitionRole::StrataCbtStore.has_backup_data());
+        assert!(PartitionRole::Data.has_backup_data());
 
         assert_eq!(parse_guid("{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}").unwrap(), GPT_TYPE_ESP);
         assert!(parse_guid("not-a-guid").is_err());

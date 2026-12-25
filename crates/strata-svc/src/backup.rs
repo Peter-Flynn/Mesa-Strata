@@ -1153,13 +1153,16 @@ where
     OpenPart: FnMut(&str, BlockMask, ExclusionSet) -> anyhow::Result<S>,
 {
     let layout_bytes = layout.to_json_bytes()?;
+    let data_parts: Vec<&strata_disk::PartitionRecord> =
+        layout.partitions.iter().filter(|rec| rec.role.has_backup_data()).collect();
+    ensure!(!data_parts.is_empty(), "disk layout must contain at least one data partition");
     ensure!(
-        partitions.len() == layout.partitions.len(),
-        "planned partition count {} != layout partition count {}",
+        partitions.len() == data_parts.len(),
+        "planned partition count {} != layout data partition count {}",
         partitions.len(),
-        layout.partitions.len()
+        data_parts.len()
     );
-    for (plan, rec) in partitions.iter().zip(&layout.partitions) {
+    for (plan, rec) in partitions.iter().zip(&data_parts) {
         ensure!(
             plan.part_name == rec.part_name,
             "partition plan mismatch: {:?} != {:?}",
@@ -2631,12 +2634,17 @@ mod win_disk_backup {
             .with_context(|| format!("refusal check failed for disk source {source_name}"))?;
 
         check_cancel()?;
-        let total_part_bytes: u64 =
-            probed.layout.partitions.iter().map(|p| p.length_bytes).fold(0u64, u64::saturating_add);
+        let total_part_bytes: u64 = probed
+            .layout
+            .partitions
+            .iter()
+            .filter(|p| p.role.has_backup_data())
+            .map(|p| p.length_bytes)
+            .fold(0u64, u64::saturating_add);
         let mut cbt_targets: Vec<(&str, &str)> = Vec::new();
         let mut vss_guids: Vec<&str> = Vec::new();
         let mut optional_vss_guids: BTreeSet<String> = BTreeSet::new();
-        for part in &probed.layout.partitions {
+        for part in probed.layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
             if let Some(vol_guid) = part.backup_volume_guid.as_deref()
                 && (is_vss_cbt_filesystem(part.filesystem.as_deref()) || part.role == PartitionRole::WindowsOs)
             {
@@ -2671,7 +2679,7 @@ mod win_disk_backup {
         let mut plans = Vec::with_capacity(probed.layout.partitions.len());
         let mut sources = BTreeMap::new();
 
-        for part in &probed.layout.partitions {
+        for part in probed.layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
             check_cancel()?;
             emit_phase(progress, BackupPhase::Scanning, 0, total_part_bytes, Some(&part.part_name));
             let geometry = BlockGeometry { size_bytes: part.length_bytes, block_size };
@@ -2834,7 +2842,7 @@ mod tests {
     fn cbt_cursor_for(server_gen: u64, head_snapshot: Option<&str>) -> PersistedCbtState {
         PersistedCbtState {
             boot_id: [0x11; 16],
-            volume_instance_id: 1,
+            continuity_id: [0x22; 16],
             server_gen,
             head_snapshot: head_snapshot.map(str::to_string),
             next_epoch_id: 2,

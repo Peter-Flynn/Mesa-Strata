@@ -6,6 +6,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::hkdf;
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use rustls::client::Resumption;
@@ -51,6 +52,11 @@ pub fn random32() -> [u8; 32] {
     let mut out = [0u8; 32];
     getrandom::fill(&mut out).expect("getrandom");
     out
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let d = digest(&SHA256, data);
+    d.as_ref().try_into().expect("SHA-256 is 32 bytes")
 }
 
 /// Validates that `msg` is a TLS 1.3 server `CertificateVerify` payload (SHA-256 = 130 B,
