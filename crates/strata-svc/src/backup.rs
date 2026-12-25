@@ -3,6 +3,7 @@
 //! VSS + QD=32 IOCP + AppContainer volume and whole-disk orchestrators (`backup_volume_source`,
 //! `backup_disk_source`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -29,8 +30,126 @@ use thiserror::Error;
 
 use crate::bitmap::BlockMask;
 use crate::exclusions::ExclusionSet;
-use crate::ipc::{BlockRestoreMode, LAYOUT_IPC_CHUNK, WReq, WResp, recv_msg, send_msg};
+use crate::ipc::{BackupPhase, BackupProgress, BlockRestoreMode, LAYOUT_IPC_CHUNK, WReq, WResp, recv_msg, send_msg};
 use crate::tracker::{ChangeMap, PersistedCbtState};
+
+pub type ProgressCallback<'a> = &'a dyn Fn(BackupProgress);
+
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const PROGRESS_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(windows)]
+fn emit_phase(
+    cb: Option<ProgressCallback<'_>>,
+    phase: BackupPhase,
+    bytes_done: u64,
+    bytes_total: u64,
+    active_partition: Option<&str>,
+) {
+    if let Some(cb) = cb {
+        cb(BackupProgress {
+            phase,
+            bytes_done,
+            bytes_total,
+            blocks_sent: 0,
+            blocks_discarded: 0,
+            active_partition: active_partition.map(str::to_string),
+        });
+    }
+}
+
+fn dirty_work_bytes(dirty: &BlockMask, logical_size: u64, block_size: u32) -> u64 {
+    if logical_size == 0 {
+        return 0;
+    }
+    let n_blocks = block_count(logical_size, block_size);
+    let bs = u64::from(block_size);
+    let mut count = dirty.count_set();
+    if n_blocks == 0 || count == 0 {
+        return 0;
+    }
+    let tail = block_len(logical_size, block_size, n_blocks - 1) as u64;
+    if tail < bs && dirty.get(n_blocks - 1) {
+        count = count.saturating_sub(1);
+        count.saturating_mul(bs).saturating_add(tail)
+    } else {
+        count.saturating_mul(bs).min(logical_size)
+    }
+}
+
+struct ProgressTracker<'a> {
+    cb: Option<ProgressCallback<'a>>,
+    last_emit: Option<Instant>,
+    last_phase: Option<BackupPhase>,
+    last_partition: Option<String>,
+    last_bytes_done: u64,
+    phase: BackupPhase,
+    bytes_done: u64,
+    bytes_total: u64,
+    blocks_sent: u64,
+    blocks_discarded: u64,
+    active_partition: Option<String>,
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(cb: Option<ProgressCallback<'a>>, bytes_total: u64) -> Self {
+        Self {
+            cb,
+            last_emit: None,
+            last_phase: None,
+            last_partition: None,
+            last_bytes_done: 0,
+            phase: BackupPhase::Preparing,
+            bytes_done: 0,
+            bytes_total,
+            blocks_sent: 0,
+            blocks_discarded: 0,
+            active_partition: None,
+        }
+    }
+
+    fn emit_now(&mut self) {
+        let Some(cb) = self.cb else {
+            return;
+        };
+        let done = self.bytes_done.min(self.bytes_total);
+        self.last_emit = Some(Instant::now());
+        self.last_phase = Some(self.phase);
+        self.last_partition = self.active_partition.clone();
+        self.last_bytes_done = done;
+        cb(BackupProgress {
+            phase: self.phase,
+            bytes_done: done,
+            bytes_total: self.bytes_total,
+            blocks_sent: self.blocks_sent,
+            blocks_discarded: self.blocks_discarded,
+            active_partition: self.active_partition.clone(),
+        });
+    }
+
+    fn transition(&mut self, phase: BackupPhase, active_partition: Option<&str>) {
+        self.phase = phase;
+        if self.active_partition.as_deref() != active_partition {
+            self.active_partition = active_partition.map(str::to_string);
+        }
+        self.emit_now();
+    }
+
+    fn emit_throttled(&mut self) {
+        if self.cb.is_none() {
+            return;
+        }
+        let phase_or_part_changed =
+            self.last_phase != Some(self.phase) || self.last_partition.as_deref() != self.active_partition.as_deref();
+        let done = self.bytes_done.min(self.bytes_total);
+        if phase_or_part_changed
+            || done.saturating_sub(self.last_bytes_done) >= PROGRESS_MIN_BYTES
+            || self.last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_MIN_INTERVAL)
+        {
+            self.emit_now();
+        }
+    }
+}
 
 pub trait ReadWrite: Read + Write {}
 impl<T: Read + Write + ?Sized> ReadWrite for T {}
@@ -600,6 +719,68 @@ impl<C: Read + Write, D: Read + Write> ResyncSink for SessionResyncSink<'_, C, D
     }
 }
 
+struct ProgressResyncSource<'a, 'b, 'p, S> {
+    inner: &'a mut S,
+    tracker: &'b RefCell<ProgressTracker<'p>>,
+    base_bytes: u64,
+}
+
+impl<S: ResyncSource> ResyncSource for ProgressResyncSource<'_, '_, '_, S> {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        self.inner.read_at(offset, buf)?;
+        let mut t = self.tracker.borrow_mut();
+        t.bytes_done = self.base_bytes.saturating_add(offset.saturating_add(buf.len() as u64));
+        t.emit_throttled();
+        Ok(())
+    }
+
+    fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
+        let is_zero = self.inner.is_zero_range(offset, len)?;
+        if is_zero {
+            let mut t = self.tracker.borrow_mut();
+            t.bytes_done = self.base_bytes.saturating_add(offset.saturating_add(len));
+            t.emit_throttled();
+        }
+        Ok(is_zero)
+    }
+}
+
+struct ProgressResyncSink<'a, 'b, 'p, C: Read + Write, D: Read + Write> {
+    inner: SessionResyncSink<'a, C, D>,
+    tracker: &'b RefCell<ProgressTracker<'p>>,
+    bs: u64,
+}
+
+impl<C: Read + Write, D: Read + Write> BlockWriteSink for ProgressResyncSink<'_, '_, '_, C, D> {
+    fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
+        self.inner.write_extent(offset, data, hashes)?;
+        let mut t = self.tracker.borrow_mut();
+        t.phase = BackupPhase::Uploading;
+        t.blocks_sent = t.blocks_sent.saturating_add(hashes.len() as u64);
+        t.emit_throttled();
+        Ok(())
+    }
+
+    fn discard(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        self.inner.discard(offset, len)?;
+        let mut t = self.tracker.borrow_mut();
+        t.phase = BackupPhase::Uploading;
+        t.blocks_discarded = t.blocks_discarded.saturating_add(len.div_ceil(self.bs));
+        t.emit_throttled();
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, seq: u64) -> strata_blockio::Result<()> {
+        self.inner.checkpoint(seq)
+    }
+}
+
+impl<C: Read + Write, D: Read + Write> ResyncSink for ProgressResyncSink<'_, '_, '_, C, D> {
+    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
+        self.inner.hash_range(level, start_index, count)
+    }
+}
+
 struct BorrowedSource<'a, S>(&'a mut S);
 
 impl<S: ResyncSource> ResyncSource for BorrowedSource<'_, S> {
@@ -634,12 +815,13 @@ where
         ExclusionSet::empty(),
         None,
         checkpoint_bytes,
+        None,
         |_mask, _excl| Ok(BorrowedSource(source)),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn upload_incremental_blocks<C, D, S>(
+fn upload_incremental_blocks_tracked<C, D, S>(
     session: &mut NetSession<C, D>,
     source: &mut S,
     logical_size: u64,
@@ -648,6 +830,10 @@ pub fn upload_incremental_blocks<C, D, S>(
     allocated: &BlockMask,
     exclusions: &ExclusionSet,
     checkpoint_bytes: u64,
+    tracker: &mut ProgressTracker<'_>,
+    base_bytes: u64,
+    base_sent: u64,
+    base_discarded: u64,
 ) -> anyhow::Result<ResyncStats>
 where
     C: Read + Write,
@@ -664,6 +850,7 @@ where
     let bs = u64::from(block_size);
     let mut sink = SessionResyncSink { session };
     let mut batcher = BlockWriteBatcher::new(&mut sink, block_size, n_blocks, checkpoint_bytes)?;
+    let mut done_in_part = 0u64;
 
     for blk in dirty_blocks.iter_set() {
         if blk >= n_blocks {
@@ -677,17 +864,63 @@ where
 
         if !allocated.get(blk) || exclusions.is_full_skip(blk_off, blk_len as u64) {
             batcher.push_discard(blk_off, blk_len as u64)?;
-            continue;
+        } else {
+            batcher.push_block_into(blk_off, blk_len, |slot| {
+                source.read_at(blk_off, slot)?;
+                exclusions.mask_range(blk_off, slot);
+                Ok(())
+            })?;
         }
 
-        batcher.push_block_into(blk_off, blk_len, |slot| {
-            source.read_at(blk_off, slot)?;
-            exclusions.mask_range(blk_off, slot);
-            Ok(())
-        })?;
+        done_in_part = done_in_part.saturating_add(blk_len as u64);
+        let st = batcher.stats();
+        tracker.bytes_done = base_bytes.saturating_add(done_in_part);
+        tracker.blocks_sent = base_sent.saturating_add(st.blocks_sent);
+        tracker.blocks_discarded = base_discarded.saturating_add(st.blocks_discarded);
+        tracker.emit_throttled();
     }
 
-    Ok(batcher.finish()?)
+    let stats = batcher.finish()?;
+    tracker.bytes_done = base_bytes.saturating_add(done_in_part);
+    tracker.blocks_sent = base_sent.saturating_add(stats.blocks_sent);
+    tracker.blocks_discarded = base_discarded.saturating_add(stats.blocks_discarded);
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upload_incremental_blocks<C, D, S>(
+    session: &mut NetSession<C, D>,
+    source: &mut S,
+    logical_size: u64,
+    block_size: u32,
+    dirty_blocks: &BlockMask,
+    allocated: &BlockMask,
+    exclusions: &ExclusionSet,
+    checkpoint_bytes: u64,
+    progress: Option<ProgressCallback<'_>>,
+) -> anyhow::Result<ResyncStats>
+where
+    C: Read + Write,
+    D: Read + Write,
+    S: ResyncSource,
+{
+    let total = dirty_work_bytes(dirty_blocks, logical_size, block_size);
+    let mut tracker = ProgressTracker::new(progress, total);
+    tracker.transition(BackupPhase::Uploading, None);
+    upload_incremental_blocks_tracked(
+        session,
+        source,
+        logical_size,
+        block_size,
+        dirty_blocks,
+        allocated,
+        exclusions,
+        checkpoint_bytes,
+        &mut tracker,
+        0,
+        0,
+        0,
+    )
 }
 
 /// Runs `BeginBlockBackup` BEFORE opening the block reader (`open_source`) so server-side
@@ -703,6 +936,7 @@ pub fn run_planned_block_backup<C, D, S, OpenSrc>(
     exclusions: ExclusionSet,
     expected_cbt: Option<&PersistedCbtState>,
     checkpoint_bytes: u64,
+    progress: Option<ProgressCallback<'_>>,
     open_source: OpenSrc,
 ) -> anyhow::Result<BlockBackupOutcome>
 where
@@ -744,9 +978,11 @@ where
         }
     };
 
+    let mut tracker = ProgressTracker::new(progress, geometry.size_bytes);
     let stats = if use_cbt {
         let dirty = change_map.dirty_blocks;
         let allocated = change_map.allocated_blocks.expect("checked Some");
+        tracker.bytes_total = dirty_work_bytes(&dirty, geometry.size_bytes, geometry.block_size);
 
         // Pre-filter `read_mask = dirty & allocated & !FullSkip` and pass empty exclusions to the
         // reader; `upload_incremental_blocks` handles partial masking once before hashing.
@@ -755,7 +991,8 @@ where
         exclusions.clear_full_skip_blocks(&mut read_mask, geometry.block_size, geometry.size_bytes);
 
         let mut source = open_and_start(session, read_mask, ExclusionSet::empty())?;
-        let res = upload_incremental_blocks(
+        tracker.transition(BackupPhase::Uploading, None);
+        let res = upload_incremental_blocks_tracked(
             session,
             &mut source,
             geometry.size_bytes,
@@ -764,6 +1001,10 @@ where
             &allocated,
             &exclusions,
             checkpoint_bytes,
+            &mut tracker,
+            0,
+            0,
+            0,
         );
         // Drop `source` before commit so any shadow-copy handle closes before VSS completion.
         drop(source);
@@ -779,18 +1020,28 @@ where
         let allocated = change_map.into_allocated();
         let mut source = open_and_start(session, allocated, exclusions)?;
 
+        let server_has_data = server_gen > 0 || in_progress;
         let cfg = ResyncConfig {
             logical_size: geometry.size_bytes,
             block_size: geometry.block_size,
             group_blocks: GROUP_BLOCKS,
             window_bytes: DEFAULT_WINDOW_BYTES,
             checkpoint_bytes,
-            server_has_data: server_gen > 0 || in_progress,
+            server_has_data,
         };
+        let initial_phase = if server_has_data { BackupPhase::Scanning } else { BackupPhase::Uploading };
+        tracker.transition(initial_phase, None);
+        let tracker_cell = RefCell::new(tracker);
         let res = {
-            let mut sink = SessionResyncSink { session };
-            resync(&mut source, &mut sink, &cfg)
+            let mut p_src = ProgressResyncSource { inner: &mut source, tracker: &tracker_cell, base_bytes: 0 };
+            let mut p_sink = ProgressResyncSink {
+                inner: SessionResyncSink { session },
+                tracker: &tracker_cell,
+                bs: u64::from(geometry.block_size),
+            };
+            resync(&mut p_src, &mut p_sink, &cfg)
         };
+        tracker = tracker_cell.into_inner();
         drop(source);
         match res {
             Ok(st) => st,
@@ -800,6 +1051,11 @@ where
             }
         }
     };
+
+    tracker.bytes_done = tracker.bytes_total;
+    tracker.blocks_sent = stats.blocks_sent;
+    tracker.blocks_discarded = stats.blocks_discarded;
+    tracker.transition(BackupPhase::Committing, None);
 
     let new_gen = server_gen + 1;
     let snapshot = session.commit_block(new_gen, interval_secs)?;
@@ -847,6 +1103,7 @@ pub fn run_planned_disk_backup<C, D, S, OpenPart>(
     interval_secs: Option<u64>,
     partitions: Vec<PlannedPartitionBackup>,
     checkpoint_bytes: u64,
+    progress: Option<ProgressCallback<'_>>,
     mut open_part: OpenPart,
 ) -> anyhow::Result<BlockBackupOutcome>
 where
@@ -903,11 +1160,33 @@ where
         return Err(e);
     }
 
+    let planned_work: Vec<u64> = partitions
+        .iter()
+        .map(|p| {
+            let expected_cbt_ok = !p.change_map.full_resync
+                && !disk_in_progress
+                && server_gen > 0
+                && p.change_map.allocated_blocks.is_some()
+                && p.expected_cbt.as_ref().is_some_and(|c| {
+                    c.server_gen == server_gen
+                        && c.head_snapshot.as_deref().filter(|s| !s.is_empty()) == head_snapshot.as_deref()
+                });
+            if expected_cbt_ok {
+                dirty_work_bytes(&p.change_map.dirty_blocks, p.geometry.size_bytes, p.geometry.block_size)
+            } else {
+                p.geometry.size_bytes
+            }
+        })
+        .collect();
+    let initial_total: u64 = planned_work.iter().copied().fold(0u64, u64::saturating_add);
+    let mut tracker = ProgressTracker::new(progress, initial_total);
+
     let mut total_stats = ResyncStats::default();
     let mut any_cbt = false;
     let mut any_data_started = false;
+    let mut completed_bytes = 0u64;
 
-    for plan in partitions {
+    for (plan, est_work) in partitions.into_iter().zip(planned_work) {
         if session.is_cancelled() {
             if !any_data_started {
                 let _ = session.abort();
@@ -946,6 +1225,17 @@ where
             );
         }
 
+        let actual_work = if use_cbt {
+            dirty_work_bytes(&plan.change_map.dirty_blocks, plan.geometry.size_bytes, plan.geometry.block_size)
+        } else {
+            plan.geometry.size_bytes
+        };
+        if actual_work != est_work {
+            tracker.bytes_total = tracker.bytes_total.saturating_sub(est_work).saturating_add(actual_work);
+        }
+
+        let base_sent = total_stats.blocks_sent;
+        let base_discarded = total_stats.blocks_discarded;
         let part_stats = if use_cbt {
             let dirty = plan.change_map.dirty_blocks;
             let allocated = plan.change_map.allocated_blocks.expect("checked Some");
@@ -968,7 +1258,8 @@ where
             };
             any_data_started = true;
 
-            let res = upload_incremental_blocks(
+            tracker.transition(BackupPhase::Uploading, Some(&plan.part_name));
+            let res = upload_incremental_blocks_tracked(
                 session,
                 &mut source,
                 plan.geometry.size_bytes,
@@ -977,6 +1268,10 @@ where
                 &allocated,
                 &plan.exclusions,
                 checkpoint_bytes,
+                &mut tracker,
+                completed_bytes,
+                base_sent,
+                base_discarded,
             );
             drop(source);
             match res {
@@ -1005,18 +1300,29 @@ where
             };
             any_data_started = true;
 
+            let server_has_data = server_gen > 0 || disk_in_progress || part_in_progress;
             let cfg = ResyncConfig {
                 logical_size: plan.geometry.size_bytes,
                 block_size: plan.geometry.block_size,
                 group_blocks: GROUP_BLOCKS,
                 window_bytes: DEFAULT_WINDOW_BYTES,
                 checkpoint_bytes,
-                server_has_data: server_gen > 0 || disk_in_progress || part_in_progress,
+                server_has_data,
             };
+            let initial_phase = if server_has_data { BackupPhase::Scanning } else { BackupPhase::Uploading };
+            tracker.transition(initial_phase, Some(&plan.part_name));
+            let tracker_cell = RefCell::new(tracker);
             let res = {
-                let mut sink = SessionResyncSink { session };
-                resync(&mut source, &mut sink, &cfg)
+                let mut p_src =
+                    ProgressResyncSource { inner: &mut source, tracker: &tracker_cell, base_bytes: completed_bytes };
+                let mut p_sink = ProgressResyncSink {
+                    inner: SessionResyncSink { session },
+                    tracker: &tracker_cell,
+                    bs: u64::from(plan.geometry.block_size),
+                };
+                resync(&mut p_src, &mut p_sink, &cfg)
             };
+            tracker = tracker_cell.into_inner();
             drop(source);
             match res {
                 Ok(st) => st,
@@ -1028,7 +1334,14 @@ where
         };
 
         accumulate_resync_stats(&mut total_stats, &part_stats);
+        completed_bytes = completed_bytes.saturating_add(actual_work);
+        tracker.bytes_done = completed_bytes;
+        tracker.blocks_sent = total_stats.blocks_sent;
+        tracker.blocks_discarded = total_stats.blocks_discarded;
     }
+
+    tracker.bytes_done = tracker.bytes_total;
+    tracker.transition(BackupPhase::Committing, None);
 
     let new_gen = server_gen + 1;
     let snapshot = session.commit_block(new_gen, interval_secs)?;
@@ -1103,6 +1416,7 @@ impl PreparedVolumeBackup {
         self,
         session: &mut NetSession<C, D>,
         checkpoint_bytes: u64,
+        progress: Option<ProgressCallback<'_>>,
     ) -> anyhow::Result<BlockBackupOutcome>
     where
         C: Read + Write,
@@ -1119,6 +1433,7 @@ impl PreparedVolumeBackup {
             self.exclusions,
             self.expected_cbt.as_ref(),
             checkpoint_bytes,
+            progress,
             move |read_mask, reader_exclusions| {
                 let reader =
                     crate::win::iocp_reader::IocpVolumeReader::open_from_layout(layout, read_mask, reader_exclusions)?;
@@ -1135,12 +1450,13 @@ pub fn backup_volume_source(
     tracker: &mut dyn crate::tracker::ChangeTracker,
     seed: &Ed25519Seed,
     cancel: &Arc<AtomicBool>,
+    progress: Option<ProgressCallback<'_>>,
 ) -> anyhow::Result<BlockBackupOutcome> {
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
 
     let server_pubkey = cfg.server_pubkey()?;
     let auth = ClientAuth::Seed(seed.clone());
-    backup_volume_source_with(cfg, source_name, tracker, cancel, |prepared| {
+    backup_volume_source_with(cfg, source_name, tracker, cancel, progress, |prepared| {
         crate::win::appcontainer::with_net_session(
             &cfg.server,
             server_pubkey,
@@ -1148,7 +1464,7 @@ pub fn backup_volume_source(
             cfg.compression,
             &auth,
             Arc::clone(cancel),
-            |session| prepared.execute(session, DEFAULT_CHECKPOINT_BYTES),
+            |session| prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, progress),
         )
     })
 }
@@ -1159,6 +1475,7 @@ pub fn backup_volume_source_with<F>(
     source_name: &str,
     tracker: &mut dyn crate::tracker::ChangeTracker,
     cancel: &Arc<AtomicBool>,
+    progress: Option<ProgressCallback<'_>>,
     run_transfer: F,
 ) -> anyhow::Result<BlockBackupOutcome>
 where
@@ -1175,6 +1492,7 @@ where
     };
 
     check_cancel()?;
+    emit_phase(progress, BackupPhase::Preparing, 0, 0, None);
     let src = cfg.source(source_name)?;
     let raw_vol = match src.target()? {
         SourceTarget::Volume(v) => v,
@@ -1194,10 +1512,13 @@ where
     let epoch = tracker.arm_snapshot(&check.volume_guid)?;
     let mut epoch_guard = EpochGuard { tracker, volume: check.volume_guid.clone(), epoch, armed: true };
 
+    emit_phase(progress, BackupPhase::Snapshotting, 0, 0, None);
     let snapshot = vss::VssSnapshot::create(&check.volume_guid, cancel)?;
     check_cancel()?;
+    emit_phase(progress, BackupPhase::Scanning, 0, 0, None);
     let mut layout = iocp_reader::query_volume_layout(snapshot.device_object(), block_size)?;
     let geom = layout.geometry();
+    emit_phase(progress, BackupPhase::Scanning, 0, geom.logical_size, None);
     check_cancel()?;
     let exclusions = if geom.is_ntfs {
         exclusions_win::collect_volume_exclusions(
@@ -1275,14 +1596,15 @@ mod win_disk_backup {
     use windows_sys::Win32::System::Ioctl::{FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME};
 
     use super::{
-        BlockBackupOutcome, ClientAuth, NetSession, OwnedCancellableSource, PlannedPartitionBackup,
-        run_planned_disk_backup, sleep_cancellable,
+        BlockBackupOutcome, ClientAuth, NetSession, OwnedCancellableSource, PlannedPartitionBackup, ProgressCallback,
+        emit_phase, run_planned_disk_backup, sleep_cancellable,
     };
     use crate::bitmap::BlockMask;
     use crate::config::{
         DiskSelector, SourceTarget, SvcConfig, normalize_volume, parse_disk_selector, volume_drive_letter,
     };
     use crate::exclusions::ExclusionSet;
+    use crate::ipc::BackupPhase;
     use crate::tracker::ChangeMap;
     use crate::win::cbt::KernelCbtTracker;
     use crate::win::{
@@ -1604,6 +1926,7 @@ mod win_disk_backup {
             mut self,
             session: &mut NetSession<C, D>,
             checkpoint_bytes: u64,
+            progress: Option<ProgressCallback<'_>>,
         ) -> anyhow::Result<BlockBackupOutcome>
         where
             C: Read + Write,
@@ -1617,6 +1940,7 @@ mod win_disk_backup {
                 self.interval_secs,
                 self.plans,
                 checkpoint_bytes,
+                progress,
                 move |part_name, read_mask, reader_exclusions| {
                     let src = self
                         .sources
@@ -1678,10 +2002,11 @@ mod win_disk_backup {
         tracker: &mut KernelCbtTracker,
         seed: &Ed25519Seed,
         cancel: &Arc<AtomicBool>,
+        progress: Option<ProgressCallback<'_>>,
     ) -> anyhow::Result<BlockBackupOutcome> {
         let server_pubkey = cfg.server_pubkey()?;
         let auth = ClientAuth::Seed(seed.clone());
-        backup_disk_source_with(cfg, source_name, tracker, cancel, |prepared| {
+        backup_disk_source_with(cfg, source_name, tracker, cancel, progress, |prepared| {
             crate::win::appcontainer::with_net_session(
                 &cfg.server,
                 server_pubkey,
@@ -1689,7 +2014,7 @@ mod win_disk_backup {
                 cfg.compression,
                 &auth,
                 Arc::clone(cancel),
-                |session| prepared.execute(session, DEFAULT_CHECKPOINT_BYTES),
+                |session| prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, progress),
             )
         })
     }
@@ -1699,6 +2024,7 @@ mod win_disk_backup {
         source_name: &str,
         tracker: &mut KernelCbtTracker,
         cancel: &Arc<AtomicBool>,
+        progress: Option<ProgressCallback<'_>>,
         run_transfer: F,
     ) -> anyhow::Result<BlockBackupOutcome>
     where
@@ -1712,6 +2038,7 @@ mod win_disk_backup {
         };
 
         check_cancel()?;
+        emit_phase(progress, BackupPhase::Preparing, 0, 0, None);
         let src = cfg.source(source_name)?;
         let selector = match src.target()? {
             SourceTarget::Disk(d) => d,
@@ -1731,6 +2058,8 @@ mod win_disk_backup {
             .with_context(|| format!("refusal check failed for disk source {source_name}"))?;
 
         check_cancel()?;
+        let total_part_bytes: u64 =
+            probed.layout.partitions.iter().map(|p| p.length_bytes).fold(0u64, u64::saturating_add);
         let mut cbt_targets: Vec<(&str, &str)> = Vec::new();
         let mut vss_guids: Vec<&str> = Vec::new();
         let mut optional_vss_guids: BTreeSet<String> = BTreeSet::new();
@@ -1754,6 +2083,7 @@ mod win_disk_backup {
         let vss_snap = if vss_guids.is_empty() {
             None
         } else {
+            emit_phase(progress, BackupPhase::Snapshotting, 0, total_part_bytes, None);
             let snap = vss::VssSnapshot::create_set(&vss_guids, &optional_vss_guids, cancel)?;
             let snapshotted: BTreeSet<String> = snap.device_objects().keys().cloned().collect();
             cbt_guard.tracker.freeze_disk_partitions(&snapshotted);
@@ -1766,6 +2096,7 @@ mod win_disk_backup {
 
         for part in &probed.layout.partitions {
             check_cancel()?;
+            emit_phase(progress, BackupPhase::Scanning, 0, total_part_bytes, Some(&part.part_name));
             let geometry = BlockGeometry { size_bytes: part.length_bytes, block_size };
             let n_blocks = block_count(part.length_bytes, block_size);
 
@@ -1895,7 +2226,7 @@ mod tests {
     use crate::bitmap::BlockMask;
     use crate::daemon::MemoryPipeEnd;
     use crate::exclusions::ExclusionSet;
-    use crate::ipc::{HASH_CHUNK_MAX, WReq, WResp, recv_msg, send_msg};
+    use crate::ipc::{BackupPhase, BackupProgress, HASH_CHUNK_MAX, WReq, WResp, recv_msg, send_msg};
     use crate::restore::{FileRestoreTarget, run_block_restore};
     use crate::tracker::{ChangeMap, PersistedCbtState};
 
@@ -2301,6 +2632,7 @@ mod tests {
             exclusions.clone(),
             None,
             128 * 1024,
+            None,
             |_mask, _excl| anyhow::bail!("simulated reader open failure"),
         )
         .unwrap_err();
@@ -2309,6 +2641,8 @@ mod tests {
 
         // 1. Baseline resync (gen 1).
         let reads1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events1 = std::sync::Mutex::new(Vec::new());
+        let cb1 = |p: crate::ipc::BackupProgress| events1.lock().unwrap().push(p);
         let out1 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -2318,6 +2652,7 @@ mod tests {
             exclusions.clone(),
             None,
             128 * 1024,
+            Some(&cb1),
             |mask, excl| {
                 Ok(CountingMaskedSource {
                     image: &image,
@@ -2331,6 +2666,13 @@ mod tests {
         .unwrap();
         assert!(!out1.used_cbt);
         assert_eq!(out1.server_gen, 1);
+        let ev1 = events1.into_inner().unwrap();
+        assert!(ev1.iter().any(|p| p.phase == crate::ipc::BackupPhase::Uploading));
+        let last1 = ev1.last().unwrap();
+        assert_eq!(last1.phase, crate::ipc::BackupPhase::Committing);
+        assert_eq!(last1.bytes_done, geom.size_bytes);
+        assert_eq!(last1.bytes_total, geom.size_bytes);
+        assert_eq!(last1.blocks_sent, out1.stats.blocks_sent);
 
         // 2. Incremental CBT (gen 2):
         //    - blocks 2, 3: newly written non-zero (coalesced Extent)
@@ -2355,6 +2697,8 @@ mod tests {
         let seen_mask2 = Arc::new(std::sync::Mutex::new(None::<BlockMask>));
         let seen_mask2_ref = Arc::clone(&seen_mask2);
         let expected1 = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
+        let events2 = std::sync::Mutex::new(Vec::new());
+        let cb2 = |p: crate::ipc::BackupProgress| events2.lock().unwrap().push(p);
         let out2 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -2364,6 +2708,7 @@ mod tests {
             exclusions.clone(),
             Some(&expected1),
             128 * 1024,
+            Some(&cb2),
             |mask, excl| {
                 assert!(excl.is_empty(), "CBT reader must receive empty exclusions (masked once in uploader)");
                 *seen_mask2_ref.lock().unwrap() = Some(mask.clone());
@@ -2382,6 +2727,14 @@ mod tests {
         assert_eq!(out2.stats.blocks_sent, 3);
         assert_eq!(out2.stats.blocks_discarded, 4);
         assert!(out2.stats.checkpoints >= 1);
+        let ev2 = events2.into_inner().unwrap();
+        // Hot-loop updates on 7 tiny blocks (< 16 MiB, < 250 ms) are throttled down to the
+        // immediate Uploading + Committing phase transitions.
+        assert_eq!(ev2.first().unwrap().phase, crate::ipc::BackupPhase::Uploading);
+        assert_eq!(ev2.last().unwrap().phase, crate::ipc::BackupPhase::Committing);
+        assert_eq!(ev2.last().unwrap().bytes_total, 7 * u64::from(bs));
+        assert_eq!(ev2.last().unwrap().blocks_sent, 3);
+        assert_eq!(ev2.last().unwrap().blocks_discarded, 4);
         assert_eq!(
             *reads2.lock().unwrap(),
             vec![2, 3, 4, 7, 8],
@@ -2412,6 +2765,7 @@ mod tests {
             exclusions.clone(),
             Some(&expected2),
             128 * 1024,
+            None,
             |mask, excl| {
                 assert!(excl.is_empty());
                 assert_eq!(mask.iter_set().count(), 0);
@@ -2453,6 +2807,7 @@ mod tests {
             exclusions.clone(),
             Some(&expected2b),
             256 * 1024,
+            None,
             |mask, excl| {
                 *seen_mask3_ref.lock().unwrap() = Some(mask.clone());
                 Ok(CountingMaskedSource {
@@ -2487,6 +2842,7 @@ mod tests {
             exclusions.clone(),
             Some(&stale_gen_cursor),
             256 * 1024,
+            None,
             |mask, excl| {
                 assert_eq!(mask, allocated);
                 Ok(CountingMaskedSource {
@@ -2521,6 +2877,7 @@ mod tests {
             exclusions.clone(),
             Some(&expected4),
             256 * 1024,
+            None,
             |mask, excl| {
                 assert_eq!(mask, allocated);
                 assert!(!excl.is_empty());
@@ -2556,6 +2913,7 @@ mod tests {
             exclusions,
             Some(&expected5),
             256 * 1024,
+            None,
             |mask, excl| {
                 Ok(CountingMaskedSource {
                     image: &image,
@@ -2890,6 +3248,8 @@ mod tests {
         };
 
         // Gen 1 baseline resync across all 3 partitions.
+        let disk_prog1 = std::sync::Mutex::new(Vec::<BackupProgress>::new());
+        let disk_cb1 = |p: BackupProgress| disk_prog1.lock().unwrap().push(p);
         let out1 = run_planned_disk_backup(
             &mut sess,
             "sysdisk",
@@ -2897,6 +3257,7 @@ mod tests {
             Some(900),
             make_plans(ChangeMap { dirty_blocks: os_alloc.clone(), allocated_blocks: None, full_resync: true }, None),
             128 * 1024,
+            Some(&disk_cb1),
             |part, mask, excl| {
                 let slice: &[u8] = match part {
                     "p1_esp" => &esp_img,
@@ -2916,6 +3277,18 @@ mod tests {
         .unwrap();
         assert!(!out1.used_cbt);
         assert_eq!(out1.server_gen, 1);
+        {
+            let events = disk_prog1.lock().unwrap();
+            let seen_parts: Vec<&str> = events.iter().filter_map(|p| p.active_partition.as_deref()).collect();
+            for expected_part in ["p1_esp", "p2_msr", "p3_os"] {
+                assert!(seen_parts.contains(&expected_part), "missing progress for {expected_part}: {events:?}");
+            }
+            let last = events.last().expect("disk backup must emit progress");
+            assert_eq!(last.phase, BackupPhase::Committing);
+            assert_eq!(last.bytes_done, esp_len + msr_len + os_len);
+            assert_eq!(last.bytes_total, esp_len + msr_len + os_len);
+            assert_eq!(last.active_partition, None);
+        }
 
         // Gen 2: p3_os uses CBT incremental (block 4 dirty, block 1 TRIMmed, block 2 excluded);
         // p1_esp mutates block 0 and syncs via resync.
@@ -2938,6 +3311,7 @@ mod tests {
                 Some(expected1),
             ),
             128 * 1024,
+            None,
             |part, mask, excl| {
                 let (slice, counter): (&[u8], _) = match part {
                     "p1_esp" => (&esp_img, Arc::new(std::sync::Mutex::new(Vec::new()))),
@@ -2981,6 +3355,7 @@ mod tests {
                 Some(expected2),
             ),
             128 * 1024,
+            None,
             |part, mask, excl| {
                 let slice: &[u8] = match part {
                     "p1_esp" => &esp_img,

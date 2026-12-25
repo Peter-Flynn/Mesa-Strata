@@ -15,14 +15,45 @@ use strata_proto::names::check_name;
 
 use crate::backup::{BlockBackupOutcome, SourceSummary};
 use crate::config::{SourceConfig, SvcConfig, atomic_write_bytes};
-use crate::ipc::{CliReq, CliResp, MODE_MAX, SNAP_MAX, SourceRunState, SourceStatus, VOLUME_MAX};
+use crate::ipc::{
+    ActivityEvent, ActivityLevel, BackupProgress, CliReq, CliResp, DriverSummary, DriverVolumeInfo, MODE_MAX, NAME_MAX,
+    SNAP_MAX, SUMMARY_MAX, ServiceSummary, SourceRunState, SourceStatus, VOLUME_MAX,
+};
 use crate::schedule::{compute_next_run, default_max_jitter_secs, deterministic_jitter_secs};
 use crate::tracker::PersistedCbtState;
 
 pub const SCHEDULE_STATE_FILE: &str = "schedule.json";
+pub const MAX_RECENT_EVENTS: usize = 32;
 
 const MIN_ERROR_BACKOFF_SECS: u64 = 60;
 const MAX_ERROR_BACKOFF_EXP: u32 = 10;
+
+pub fn summarize_driver_volumes(summary: &DriverSummary, volumes: &[DriverVolumeInfo]) -> (bool, u32, u32) {
+    if !summary.available {
+        return (false, 0, 0);
+    }
+    let mut tracking = 0u32;
+    let mut degraded = 0u32;
+    for vol in volumes {
+        if vol.state == "tracking" {
+            tracking = tracking.saturating_add(1);
+        } else if vol.state != "resync-only" {
+            degraded = degraded.saturating_add(1);
+        }
+    }
+    (true, tracking, degraded)
+}
+
+fn sanitize_progress(progress: &BackupProgress) -> BackupProgress {
+    BackupProgress {
+        phase: progress.phase,
+        bytes_done: progress.bytes_done,
+        bytes_total: progress.bytes_total,
+        blocks_sent: progress.blocks_sent,
+        blocks_discarded: progress.blocks_discarded,
+        active_partition: progress.active_partition.as_deref().map(|p| sanitize_bounded(p, NAME_MAX)),
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +186,7 @@ pub struct SourceRuntimeStatus {
     pub name: String,
     pub config: SourceConfig,
     pub running: bool,
+    pub progress: Option<BackupProgress>,
     pub persisted: PersistedSourceState,
     pub next_due_unix: i64,
     pub last_error: Option<String>,
@@ -179,6 +211,7 @@ impl SourceRuntimeStatus {
             name,
             config,
             running: false,
+            progress: None,
             persisted,
             next_due_unix: now_unix,
             last_error: None,
@@ -229,25 +262,38 @@ impl SourceRuntimeStatus {
             last_snapshot: self.persisted.last_snapshot.as_deref().map(|s| sanitize_bounded(s, SNAP_MAX)),
             last_error: self.last_error.as_deref().map(sanitize_text),
             mode: self.persisted.last_mode.as_deref().map(|s| sanitize_bounded(s, MODE_MAX)),
+            progress: if self.running { self.progress.as_ref().map(sanitize_progress) } else { None },
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeginRunError {
+    NotConfigured,
     NotFound,
     AlreadyRunning,
 }
 
 #[derive(Debug)]
 pub struct ServiceState {
-    cfg: SvcConfig,
+    cfg: Option<SvcConfig>,
     sources: BTreeMap<String, SourceRuntimeStatus>,
     running_sources: BTreeSet<String>,
     next_identity: u64,
+    recent_events: VecDeque<ActivityEvent>,
 }
 
 impl ServiceState {
+    pub fn standby() -> Self {
+        Self {
+            cfg: None,
+            sources: BTreeMap::new(),
+            running_sources: BTreeSet::new(),
+            next_identity: 1,
+            recent_events: VecDeque::new(),
+        }
+    }
+
     pub fn new(cfg: SvcConfig, now_unix: i64) -> anyhow::Result<Self> {
         Self::with_persisted(cfg, &PersistedScheduleState::default(), now_unix)
     }
@@ -263,13 +309,23 @@ impl ServiceState {
             let st = SourceRuntimeStatus::new(name.clone(), src.clone(), prev, id, None, now_unix);
             sources.insert(name.clone(), st);
         }
-        Ok(Self { cfg, sources, running_sources: BTreeSet::new(), next_identity })
+        Ok(Self {
+            cfg: Some(cfg),
+            sources,
+            running_sources: BTreeSet::new(),
+            next_identity,
+            recent_events: VecDeque::new(),
+        })
     }
 
     fn alloc_identity(&mut self) -> u64 {
         let id = self.next_identity;
         self.next_identity = self.next_identity.wrapping_add(1);
         id
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.cfg.is_some()
     }
 
     pub fn persisted_state(&self) -> PersistedScheduleState {
@@ -282,8 +338,8 @@ impl ServiceState {
         PersistedScheduleState { sources }
     }
 
-    pub fn config(&self) -> &SvcConfig {
-        &self.cfg
+    pub fn config(&self) -> Option<&SvcConfig> {
+        self.cfg.as_ref()
     }
 
     pub fn source(&self, name: &str) -> Option<&SourceRuntimeStatus> {
@@ -292,6 +348,60 @@ impl ServiceState {
 
     pub fn statuses(&self, now_unix: i64) -> Vec<SourceStatus> {
         self.sources.values().map(|s| s.to_ipc_status(now_unix)).collect()
+    }
+
+    pub fn service_summary(
+        &self,
+        config_path: &Path,
+        driver_available: bool,
+        driver_tracking_volumes: u32,
+        driver_degraded_volumes: u32,
+    ) -> ServiceSummary {
+        ServiceSummary {
+            configured: self.cfg.is_some(),
+            config_path: sanitize_bounded(&config_path.to_string_lossy(), SUMMARY_MAX),
+            server: self.cfg.as_ref().map(|c| sanitize_bounded(&c.server, SUMMARY_MAX)),
+            client_name: self.cfg.as_ref().map(|c| sanitize_bounded(&c.name, NAME_MAX)),
+            driver_available,
+            driver_tracking_volumes,
+            driver_degraded_volumes,
+        }
+    }
+
+    pub fn record_event(
+        &mut self,
+        timestamp_unix: i64,
+        source: Option<&str>,
+        level: ActivityLevel,
+        mode: Option<&str>,
+        summary: impl AsRef<str>,
+        bytes_sent: u64,
+    ) {
+        let ev = ActivityEvent {
+            timestamp_unix,
+            source: source.map(|s| sanitize_bounded(s, NAME_MAX)),
+            level,
+            mode: mode.map(|m| sanitize_bounded(m, MODE_MAX)),
+            summary: sanitize_bounded(summary.as_ref(), SUMMARY_MAX),
+            bytes_sent,
+        };
+        if self.recent_events.len() >= MAX_RECENT_EVENTS {
+            self.recent_events.pop_front();
+        }
+        self.recent_events.push_back(ev);
+    }
+
+    pub fn recent_events(&self) -> Vec<ActivityEvent> {
+        self.recent_events.iter().rev().cloned().collect()
+    }
+
+    pub fn set_progress(&mut self, source: &str, run_identity: u64, progress: BackupProgress) {
+        if let Some(st) = self.sources.get_mut(source)
+            && st.running
+            && st.identity == run_identity
+        {
+            st.progress = Some(sanitize_progress(&progress));
+        }
     }
 
     pub fn due_sources(&mut self, now_unix: i64) -> Vec<String> {
@@ -318,6 +428,9 @@ impl ServiceState {
     }
 
     pub fn try_begin_run(&mut self, source: &str) -> Result<(SvcConfig, u64), BeginRunError> {
+        let Some(cfg) = self.cfg.as_ref() else {
+            return Err(BeginRunError::NotConfigured);
+        };
         let Some(st) = self.sources.get_mut(source) else {
             return Err(BeginRunError::NotFound);
         };
@@ -325,7 +438,8 @@ impl ServiceState {
             return Err(BeginRunError::AlreadyRunning);
         }
         st.running = true;
-        Ok((self.cfg.clone(), st.identity))
+        st.progress = None;
+        Ok((cfg.clone(), st.identity))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -343,6 +457,7 @@ impl ServiceState {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
+            st.progress = None;
             if st.identity == run_identity {
                 st.persisted.record_success(snapshot, mode, cbt, partition_cbt, last_boot_id, now_unix);
                 st.last_error = None;
@@ -358,6 +473,7 @@ impl ServiceState {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
+            st.progress = None;
             if st.identity == run_identity {
                 st.busy_attempts = st.busy_attempts.saturating_add(1);
                 let base_secs = u64::from(retry_after_ms).div_ceil(1000).max(1);
@@ -376,6 +492,7 @@ impl ServiceState {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
+            st.progress = None;
             if st.identity == run_identity {
                 st.busy_attempts = st.busy_attempts.saturating_add(1);
                 let (interval, _) = st.interval_and_jitter();
@@ -396,6 +513,7 @@ impl ServiceState {
         self.running_sources.remove(source);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
+            st.progress = None;
             if st.identity == run_identity {
                 st.next_due_unix = st.effective_next_due(now_unix);
             }
@@ -421,14 +539,25 @@ impl ServiceState {
             .is_some_and(|st| st.persisted.advance_aborted_partition_cbt_epochs(next_epochs))
     }
 
-    /// Replaces the configuration while preserving runtime history and in-flight running status
-    /// for sources that remain configured. Newly added sources are scheduled after their normal
-    /// interval + jitter rather than immediately at `now_unix`.
+    /// Replaces the configuration (or transitions Standby -> Active) while preserving runtime
+    /// history and in-flight running status for sources that remain configured. Newly added sources
+    /// are scheduled after their normal interval + jitter rather than immediately at `now_unix`.
     pub fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<()> {
+        self.reload_config_with_persisted(new_cfg, None, now_unix)
+    }
+
+    pub fn reload_config_with_persisted(
+        &mut self,
+        new_cfg: SvcConfig,
+        persisted: Option<&PersistedScheduleState>,
+        now_unix: i64,
+    ) -> anyhow::Result<()> {
         new_cfg.validate()?;
-        let server_changed = self.cfg.server != new_cfg.server
-            || self.cfg.name != new_cfg.name
-            || self.cfg.server_pubkey().ok() != new_cfg.server_pubkey().ok();
+        let server_changed = self.cfg.as_ref().is_some_and(|old| {
+            old.server != new_cfg.server
+                || old.name != new_cfg.name
+                || old.server_pubkey().ok() != new_cfg.server_pubkey().ok()
+        });
         let mut next_sources = BTreeMap::new();
         for (name, src) in &new_cfg.sources {
             let st = match self.sources.remove(name) {
@@ -438,6 +567,7 @@ impl ServiceState {
                         prev.persisted.cbt = None;
                         prev.persisted.partition_cbt.clear();
                         prev.persisted.last_boot_id = None;
+                        prev.progress = None;
                         prev.identity = self.alloc_identity();
                     }
                     prev.config = src.clone();
@@ -447,41 +577,69 @@ impl ServiceState {
                 }
                 None => {
                     let id = self.alloc_identity();
-                    let mut fresh = SourceRuntimeStatus::new(
-                        name.clone(),
-                        src.clone(),
-                        PersistedSourceState::default(),
-                        id,
-                        Some(now_unix),
-                        now_unix,
-                    );
+                    let prev_persisted = persisted.and_then(|p| p.sources.get(name)).cloned().unwrap_or_default();
+                    let added_at = if prev_persisted.last_run_unix.is_some() { None } else { Some(now_unix) };
+                    let mut fresh =
+                        SourceRuntimeStatus::new(name.clone(), src.clone(), prev_persisted, id, added_at, now_unix);
                     fresh.running = self.running_sources.contains(name);
                     fresh
                 }
             };
             next_sources.insert(name.clone(), st);
         }
-        self.cfg = new_cfg;
+        self.cfg = Some(new_cfg);
         self.sources = next_sources;
         Ok(())
     }
 }
 
-pub trait DaemonOps {
-    fn status(&self) -> Vec<SourceStatus>;
+pub trait StatusOps {
+    fn status(&self) -> (ServiceSummary, Vec<SourceStatus>);
+    fn driver_status(&self) -> (DriverSummary, Vec<DriverVolumeInfo>);
+    fn recent_events(&self) -> Vec<ActivityEvent>;
+}
+
+pub trait DaemonOps: StatusOps {
     fn run_backup(&self, source: &str) -> anyhow::Result<BlockBackupOutcome>;
     fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>>;
     fn list_snapshots(&self, source: &str) -> anyhow::Result<Vec<SnapshotInfo>>;
     fn reload_config(&self) -> anyhow::Result<()>;
 }
 
-pub fn dispatch_cli_request(req: CliReq, ops: &dyn DaemonOps) -> Vec<CliResp> {
+/// Dispatches read-only observability requests for `\\.\pipe\strata-svc-status`, structurally
+/// rejecting any mutating or remote-server command.
+pub fn dispatch_status_request(req: CliReq, ops: &dyn StatusOps) -> Vec<CliResp> {
     match req {
         CliReq::Status => {
-            let mut out: Vec<CliResp> = ops.status().into_iter().map(CliResp::SourceStatus).collect();
+            let (summary, sources) = ops.status();
+            let mut out = Vec::with_capacity(sources.len() + 2);
+            out.push(CliResp::ServiceState(summary));
+            out.extend(sources.into_iter().map(CliResp::SourceStatus));
             out.push(CliResp::ListEnd);
             out
         }
+        CliReq::DriverStatus => {
+            let (summary, volumes) = ops.driver_status();
+            let mut out = Vec::with_capacity(volumes.len() + 2);
+            out.push(CliResp::DriverInfo(summary));
+            out.extend(volumes.into_iter().map(CliResp::DriverVolume));
+            out.push(CliResp::ListEnd);
+            out
+        }
+        CliReq::RecentEvents => {
+            let mut out: Vec<CliResp> = ops.recent_events().into_iter().map(CliResp::ActivityEvent).collect();
+            out.push(CliResp::ListEnd);
+            out
+        }
+        CliReq::RunBackup { .. } | CliReq::ListSources | CliReq::ListSnapshots { .. } | CliReq::ReloadConfig => {
+            vec![CliResp::err("operation not permitted on read-only status pipe")]
+        }
+    }
+}
+
+pub fn dispatch_cli_request(req: CliReq, ops: &dyn DaemonOps) -> Vec<CliResp> {
+    match req {
+        CliReq::Status | CliReq::DriverStatus | CliReq::RecentEvents => dispatch_status_request(req, ops),
         CliReq::RunBackup { source } => {
             if let Err(msg) = check_name("source", &source) {
                 return vec![CliResp::err(msg)];
@@ -673,24 +831,32 @@ mod win_daemon {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, bail};
     use strata_proto::crypto::Ed25519Seed;
     use strata_proto::msg::SnapshotInfo;
     use strata_proto::names::unix_now;
 
-    use super::{BeginRunError, DaemonOps, PersistedScheduleState, ServiceState, dispatch_cli_request};
+    use super::{
+        BeginRunError, DaemonOps, PersistedScheduleState, ServiceState, StatusOps, dispatch_cli_request,
+        dispatch_status_request, summarize_driver_volumes,
+    };
     use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError, SourceSummary};
     use crate::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
     use crate::config::{SourceTarget, SvcConfig};
-    use crate::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_msg, send_msg};
+    use crate::ipc::{
+        ADMIN_PIPE_NAME, ActivityEvent, ActivityLevel, BackupProgress, CliReq, CliResp, DriverSummary,
+        DriverVolumeInfo, STATUS_PIPE_NAME, ServiceSummary, SourceStatus, recv_msg, send_msg,
+    };
     use crate::tracker::ChangeTracker;
-    use crate::win::cbt::{KernelCbtClient, KernelCbtTracker};
+    use crate::win::cbt::{KernelCbtClient, KernelCbtTracker, query_driver_status};
     use crate::win::eventlog::EventLogger;
     use crate::win::{ComGuard, appcontainer, dpapi, enable_privileges, pipe};
 
     const SCHEDULER_POLL_MAX: Duration = Duration::from_millis(500);
+    const STATUS_PIPE_IO_TIMEOUT: Duration = Duration::from_secs(2);
+    const DRIVER_STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
 
     struct ActiveCliGuard<'a>(&'a AtomicUsize);
 
@@ -702,7 +868,13 @@ mod win_daemon {
 
     struct RuntimeInner {
         state: ServiceState,
-        seed: Ed25519Seed,
+        seed: Option<Ed25519Seed>,
+    }
+
+    struct CachedDriverStatus {
+        fetched_at: Instant,
+        summary: DriverSummary,
+        volumes: Vec<DriverVolumeInfo>,
     }
 
     struct RunningGuard<'a> {
@@ -737,6 +909,9 @@ mod win_daemon {
         // Serializes `schedule.json` atomic saves (lock order: `persist_lock` -> `inner`) so
         // concurrent completions/reloads cannot overwrite a newer state snapshot with an older one.
         persist_lock: Mutex<()>,
+        // Caches driver/volume probes for `DRIVER_STATUS_CACHE_TTL` so unprivileged status-pipe
+        // polling cannot hammer `\\.\MesaStrataCbt` (lock order: `driver_cache` -> `inner`, never reverse).
+        driver_cache: Mutex<Option<CachedDriverStatus>>,
         wake_lock: Mutex<()>,
         wake_cv: Condvar,
         cancel: Arc<AtomicBool>,
@@ -744,11 +919,35 @@ mod win_daemon {
     }
 
     impl DaemonRuntime<'_> {
+        fn invalidate_driver_cache(&self) {
+            *self.driver_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
+        fn cached_driver_status(&self) -> (DriverSummary, Vec<DriverVolumeInfo>) {
+            let mut cache = self.driver_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.as_ref()
+                && entry.fetched_at.elapsed() < DRIVER_STATUS_CACHE_TTL
+            {
+                return (entry.summary.clone(), entry.volumes.clone());
+            }
+            let cfg_snap = self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.config().cloned();
+            let (summary, volumes) = query_driver_status(cfg_snap.as_ref());
+            *cache = Some(CachedDriverStatus {
+                fetched_at: Instant::now(),
+                summary: summary.clone(),
+                volumes: volumes.clone(),
+            });
+            (summary, volumes)
+        }
+
         fn persist_state(&self, what: &str) {
             let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             let (state_dir, persisted) = {
                 let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                (rt.state.config().state_dir.clone(), rt.state.persisted_state())
+                let Some(cfg) = rt.state.config() else {
+                    return;
+                };
+                (cfg.state_dir.clone(), rt.state.persisted_state())
             };
             if let Err(e) = persisted.save_atomic(&state_dir) {
                 self.logger.warn(&format!("failed to persist {what}: {e:#}"));
@@ -760,10 +959,14 @@ mod win_daemon {
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 match rt.state.try_begin_run(source) {
                     Ok((cfg, id)) => {
+                        let seed = rt.seed.clone().context("MesaStrata service key not loaded (Standby mode)")?;
                         let persisted = rt.state.source(source).map(|s| &s.persisted);
                         let cbt = persisted.and_then(|p| p.cbt.clone());
                         let part_cbt = persisted.map(|p| p.partition_cbt.clone()).unwrap_or_default();
-                        (cfg, rt.seed.clone(), id, cbt, part_cbt)
+                        (cfg, seed, id, cbt, part_cbt)
+                    }
+                    Err(BeginRunError::NotConfigured) => {
+                        bail!("MesaStrata service is in Standby mode (run 'strata init' first)");
                     }
                     Err(BeginRunError::NotFound) => bail!("no source {source:?} in service config"),
                     Err(BeginRunError::AlreadyRunning) => {
@@ -779,17 +982,33 @@ mod win_daemon {
             let _com = ComGuard::init()?;
 
             self.logger.info(&format!("starting backup for source '{source}'"));
+            let progress_cb = |progress: BackupProgress| {
+                let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                rt.state.set_progress(source, run_identity, progress);
+            };
             let (res, aborted_next, aborted_part_epochs) = match cfg_snap.source(source)?.target()? {
                 SourceTarget::Volume(_) => {
                     let mut tracker = KernelCbtTracker::open(prev_cbt);
-                    let r =
-                        crate::backup::backup_volume_source(&cfg_snap, source, &mut tracker, &seed_snap, &self.cancel);
+                    let r = crate::backup::backup_volume_source(
+                        &cfg_snap,
+                        source,
+                        &mut tracker,
+                        &seed_snap,
+                        &self.cancel,
+                        Some(&progress_cb),
+                    );
                     (r, tracker.aborted_next_epoch_id(), BTreeMap::new())
                 }
                 SourceTarget::Disk(_) => {
                     let mut tracker = KernelCbtTracker::open_disk(prev_partition_cbt);
-                    let r =
-                        crate::backup::backup_disk_source(&cfg_snap, source, &mut tracker, &seed_snap, &self.cancel);
+                    let r = crate::backup::backup_disk_source(
+                        &cfg_snap,
+                        source,
+                        &mut tracker,
+                        &seed_snap,
+                        &self.cancel,
+                        Some(&progress_cb),
+                    );
                     (r, None, tracker.aborted_partition_epochs().clone())
                 }
             };
@@ -798,6 +1017,10 @@ mod win_daemon {
             match res {
                 Ok(out) => {
                     let mode = out.mode_str().to_string();
+                    let summary = format!(
+                        "committed {} ({} sent, {} discarded)",
+                        out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded
+                    );
                     {
                         let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         rt.state.record_success(
@@ -810,8 +1033,17 @@ mod win_daemon {
                             out.last_boot_id,
                             now,
                         );
+                        rt.state.record_event(
+                            now,
+                            Some(source),
+                            ActivityLevel::Info,
+                            Some(&mode),
+                            summary,
+                            out.stats.bytes_sent,
+                        );
                     }
                     guard.disarm();
+                    self.invalidate_driver_cache();
                     self.persist_state("schedule state");
                     self.logger.info(&format!(
                         "backup completed for source '{source}': mode={mode} snapshot={} blocks_sent={} blocks_discarded={} bytes_sent={}",
@@ -834,14 +1066,32 @@ mod win_daemon {
                         }
                         if cancelled {
                             rt.state.finish_cancelled(source, run_identity, now);
+                            rt.state.record_event(now, Some(source), ActivityLevel::Warn, None, "backup cancelled", 0);
                         } else if let Some(busy) = e.downcast_ref::<ServerBusyError>() {
                             rt.state.record_busy(source, run_identity, busy.retry_after_ms, now);
+                            rt.state.record_event(
+                                now,
+                                Some(source),
+                                ActivityLevel::Warn,
+                                None,
+                                format!("server busy (retry after {}ms)", busy.retry_after_ms),
+                                0,
+                            );
                         } else {
                             rt.state.record_error(source, run_identity, format!("{e:#}"), now);
+                            rt.state.record_event(
+                                now,
+                                Some(source),
+                                ActivityLevel::Error,
+                                None,
+                                format!("backup failed: {e:#}"),
+                                0,
+                            );
                         }
                         advanced
                     };
                     guard.disarm();
+                    self.invalidate_driver_cache();
                     if advanced {
                         self.persist_state("aborted CBT epoch advance");
                     }
@@ -866,8 +1116,10 @@ mod win_daemon {
         ) -> anyhow::Result<T> {
             let (server, server_pubkey, name, compression, seed) = {
                 let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let cfg = rt.state.config();
-                (cfg.server.clone(), cfg.server_pubkey()?, cfg.name.clone(), cfg.compression, rt.seed.clone())
+                let cfg =
+                    rt.state.config().context("MesaStrata service is in Standby mode (run 'strata init' first)")?;
+                let seed = rt.seed.clone().context("MesaStrata service key not loaded (Standby mode)")?;
+                (cfg.server.clone(), cfg.server_pubkey()?, cfg.name.clone(), cfg.compression, seed)
             };
             let auth = ClientAuth::Seed(seed);
             appcontainer::with_net_session(
@@ -882,11 +1134,27 @@ mod win_daemon {
         }
     }
 
-    impl DaemonOps for DaemonRuntime<'_> {
-        fn status(&self) -> Vec<SourceStatus> {
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.statuses(unix_now())
+    impl StatusOps for DaemonRuntime<'_> {
+        fn status(&self) -> (ServiceSummary, Vec<SourceStatus>) {
+            let (drv_summary, drv_vols) = self.cached_driver_status();
+            let (drv_avail, drv_tracking, drv_degraded) = summarize_driver_volumes(&drv_summary, &drv_vols);
+            let now = unix_now();
+            let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let summary = rt.state.service_summary(&self.config_path, drv_avail, drv_tracking, drv_degraded);
+            let sources = rt.state.statuses(now);
+            (summary, sources)
         }
 
+        fn driver_status(&self) -> (DriverSummary, Vec<DriverVolumeInfo>) {
+            self.cached_driver_status()
+        }
+
+        fn recent_events(&self) -> Vec<ActivityEvent> {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.recent_events()
+        }
+    }
+
+    impl DaemonOps for DaemonRuntime<'_> {
         fn run_backup(&self, source: &str) -> anyhow::Result<BlockBackupOutcome> {
             self.run_backup_inner(source, false)?.context("backup skipped unexpectedly")
         }
@@ -902,11 +1170,35 @@ mod win_daemon {
         fn reload_config(&self) -> anyhow::Result<()> {
             let new_cfg = SvcConfig::load(&self.config_path)?;
             let new_seed = dpapi::load_key_file(&new_cfg.key_file)?;
+            let was_standby = !self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.is_configured();
+            let persisted = if was_standby {
+                match PersistedScheduleState::load(&new_cfg.state_dir) {
+                    Ok(st) => Some(st),
+                    Err(e) => {
+                        self.logger.warn(&format!(
+                            "ignoring unreadable schedule state in {}: {e:#}",
+                            new_cfg.state_dir.display()
+                        ));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let now = unix_now();
+            let src_count = new_cfg.sources.len();
             {
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                rt.state.reload_config(new_cfg, unix_now())?;
-                rt.seed = new_seed;
+                rt.state.reload_config_with_persisted(new_cfg, persisted.as_ref(), now)?;
+                rt.seed = Some(new_seed);
+                let msg = if was_standby {
+                    format!("activated from Standby mode ({src_count} sources)")
+                } else {
+                    format!("reloaded configuration ({src_count} sources)")
+                };
+                rt.state.record_event(now, None, ActivityLevel::Info, None, msg, 0);
             }
+            self.invalidate_driver_cache();
             self.persist_state("schedule state after reload");
             self.wake_cv.notify_all();
             self.logger.info(&format!("reloaded configuration from {}", self.config_path.display()));
@@ -937,23 +1229,71 @@ mod win_daemon {
         client.disconnect_server();
     }
 
-    fn checkin_cbt_driver(logger: &EventLogger) {
+    fn serve_status_client(client: pipe::PipeEnd, runtime: &DaemonRuntime<'_>) {
+        match client.read_frame_with_timeout(STATUS_PIPE_IO_TIMEOUT, &runtime.cancel) {
+            Ok(Some(buf)) => {
+                let resps = match CliReq::decode(&buf) {
+                    Ok(req) => dispatch_status_request(req, runtime),
+                    Err(e) => vec![CliResp::err(format!("malformed status request: {e}"))],
+                };
+                for resp in resps {
+                    let Ok(wire) = resp.encode() else {
+                        break;
+                    };
+                    if let Err(e) = client.write_frame_with_timeout(&wire, STATUS_PIPE_IO_TIMEOUT, &runtime.cancel) {
+                        log::debug!("status pipe write ended: {e:#}");
+                        break;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if !runtime.cancel.load(Ordering::Acquire) {
+                    log::debug!("status pipe read ended: {e:#}");
+                }
+            }
+        }
+        // Drop (`CloseHandle`) without `DisconnectNamedPipe` so the kernel retains buffered
+        // response frames until the client drains them, without blocking on `FlushFileBuffers`.
+        drop(client);
+    }
+
+    fn checkin_cbt_driver(logger: &EventLogger) -> (ActivityLevel, String) {
         match KernelCbtClient::open_optional(false) {
             Ok(Some(client)) => match client.checkin() {
                 Ok(info) => {
-                    logger.info(&format!(
+                    let msg = format!(
                         "strata-drv check-in succeeded: state={} flags={} boot_id={} boot_strike_count={} attached_volumes={}",
                         driver_state_str(info.driver_flags),
                         format_driver_flags(info.driver_flags),
                         format_boot_id(&info.boot_id),
                         info.boot_strike_count,
                         info.attached_volume_count,
-                    ));
+                    );
+                    logger.info(&msg);
+                    let lvl = if driver_state_str(info.driver_flags) == "passthrough" {
+                        ActivityLevel::Warn
+                    } else {
+                        ActivityLevel::Info
+                    };
+                    (lvl, msg)
                 }
-                Err(e) => logger.warn(&format!("strata-drv check-in failed: {e:#}")),
+                Err(e) => {
+                    let msg = format!("strata-drv check-in failed: {e:#}");
+                    logger.warn(&msg);
+                    (ActivityLevel::Warn, msg)
+                }
             },
-            Ok(None) => logger.info("strata-drv not installed; backups will use Model 1A full resync"),
-            Err(e) => logger.warn(&format!("failed to open strata-drv control device: {e:#}")),
+            Ok(None) => {
+                let msg = "strata-drv not installed; backups will use Model 1A full resync".to_string();
+                logger.info(&msg);
+                (ActivityLevel::Info, msg)
+            }
+            Err(e) => {
+                let msg = format!("failed to open strata-drv control device: {e:#}");
+                logger.warn(&msg);
+                (ActivityLevel::Warn, msg)
+            }
         }
     }
 
@@ -966,43 +1306,81 @@ mod win_daemon {
         enable_privileges().context("enabling SeBackupPrivilege and SeManageVolumePrivilege")?;
         let _com = ComGuard::init().context("initializing COM MTA for strata-svc")?;
 
-        let cfg = SvcConfig::load(config_path)?;
-        let seed = dpapi::load_key_file(&cfg.key_file)?;
-        let persisted = match PersistedScheduleState::load(&cfg.state_dir) {
-            Ok(st) => st,
-            Err(e) => {
-                logger.warn(&format!("ignoring unreadable schedule state in {}: {e:#}", cfg.state_dir.display()));
-                PersistedScheduleState::default()
+        let now = unix_now();
+        let (mut state, seed) = match SvcConfig::load_optional(config_path)? {
+            Some(cfg) => {
+                let seed = dpapi::load_key_file(&cfg.key_file)?;
+                let persisted = match PersistedScheduleState::load(&cfg.state_dir) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        logger
+                            .warn(&format!("ignoring unreadable schedule state in {}: {e:#}", cfg.state_dir.display()));
+                        PersistedScheduleState::default()
+                    }
+                };
+                let src_count = cfg.sources.len();
+                let mut st = ServiceState::with_persisted(cfg, &persisted, now)?;
+                st.record_event(
+                    now,
+                    None,
+                    ActivityLevel::Info,
+                    None,
+                    format!("service started ({src_count} sources)"),
+                    0,
+                );
+                (st, Some(seed))
+            }
+            None => {
+                let mut st = ServiceState::standby();
+                st.record_event(
+                    now,
+                    None,
+                    ActivityLevel::Info,
+                    None,
+                    "service started in Standby mode (awaiting strata init)",
+                    0,
+                );
+                (st, None)
             }
         };
-        let state = ServiceState::with_persisted(cfg, &persisted, unix_now())?;
-        let initial_pipe = pipe::create_admin_pipe_server(ADMIN_PIPE_NAME)
+
+        let initial_admin_pipe = pipe::create_admin_pipe_server(ADMIN_PIPE_NAME)
             .with_context(|| format!("creating admin pipe {ADMIN_PIPE_NAME}"))?;
+        let initial_status_pipe = pipe::create_status_pipe_server(STATUS_PIPE_NAME)
+            .with_context(|| format!("creating status pipe {STATUS_PIPE_NAME}"))?;
 
-        // Reset the driver's 3-strike boot counter before reporting SERVICE_RUNNING so
-        // `strata driver status` observes `BootStrikeCount == 0` immediately after service start.
-        checkin_cbt_driver(logger);
+        // Reset the driver's 3-strike boot counter before reporting SERVICE_RUNNING (even in
+        // Standby mode) so `strata driver status` observes `BootStrikeCount == 0` immediately.
+        let (drv_lvl, drv_msg) = checkin_cbt_driver(logger);
+        state.record_event(unix_now(), None, drv_lvl, None, drv_msg, 0);
 
+        let configured = state.is_configured();
         let runtime = DaemonRuntime {
             config_path: config_path.to_path_buf(),
             inner: Mutex::new(RuntimeInner { state, seed }),
             persist_lock: Mutex::new(()),
+            driver_cache: Mutex::new(None),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
             cancel: Arc::clone(&cancel),
             logger,
         };
 
-        // Transition SCM to `SERVICE_RUNNING` only after initialization and admin-pipe setup succeed.
+        // Transition SCM to `SERVICE_RUNNING` only after initialization and both pipes succeed.
         mark_running();
-        logger.info(&format!("MesaStrata service started (config={})", config_path.display()));
+        if configured {
+            logger.info(&format!("MesaStrata service started (config={})", config_path.display()));
+        } else {
+            logger.info(&format!("MesaStrata service started in Standby mode (awaiting {})", config_path.display()));
+        }
 
         let active_cli = AtomicUsize::new(0);
+        let active_status = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let rt = &runtime;
             let active = &active_cli;
             scope.spawn(move || {
-                let mut next_server = Some(initial_pipe);
+                let mut next_server = Some(initial_admin_pipe);
                 while !rt.cancel.load(Ordering::Acquire) {
                     let server = match next_server.take() {
                         Some(h) => h,
@@ -1046,6 +1424,56 @@ mod win_daemon {
                 }
             });
 
+            let status_rt = &runtime;
+            let status_active = &active_status;
+            scope.spawn(move || {
+                let mut next_server = Some(initial_status_pipe);
+                while !status_rt.cancel.load(Ordering::Acquire) {
+                    let server = match next_server.take() {
+                        Some(h) => h,
+                        None => match pipe::create_status_pipe_next(STATUS_PIPE_NAME) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                status_rt.logger.error(&format!("status pipe instance creation failed: {e:#}"));
+                                std::thread::sleep(Duration::from_millis(500));
+                                continue;
+                            }
+                        },
+                    };
+                    match pipe::accept_admin_client(server, &status_rt.cancel) {
+                        Ok(None) => break,
+                        Ok(Some(client_pipe)) => {
+                            next_server = pipe::create_status_pipe_next(STATUS_PIPE_NAME).ok();
+                            let prev = status_active.fetch_add(1, Ordering::AcqRel);
+                            if prev >= pipe::MAX_CONCURRENT_STATUS {
+                                status_active.fetch_sub(1, Ordering::AcqRel);
+                                if let Ok(wire) = CliResp::err("too many concurrent status connections").encode() {
+                                    let _ = client_pipe.write_frame_with_timeout(
+                                        &wire,
+                                        STATUS_PIPE_IO_TIMEOUT,
+                                        &status_rt.cancel,
+                                    );
+                                }
+                                // Drop (`CloseHandle`) without `DisconnectNamedPipe` so the error frame stays readable.
+                                drop(client_pipe);
+                                continue;
+                            }
+                            scope.spawn(move || {
+                                let _guard = ActiveCliGuard(status_active);
+                                serve_status_client(client_pipe, status_rt);
+                            });
+                        }
+                        Err(e) => {
+                            if status_rt.cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            status_rt.logger.warn(&format!("status pipe accept error: {e:#}"));
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                }
+            });
+
             while !runtime.cancel.load(Ordering::Acquire) {
                 let due = runtime.inner.lock().unwrap_or_else(|e| e.into_inner()).state.due_sources(unix_now());
                 for source in due {
@@ -1080,6 +1508,7 @@ mod win_daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::BackupPhase;
     use anyhow::bail;
     use strata_blockio::resync::ResyncStats;
     use strata_proto::crypto::Ed25519Seed;
@@ -1245,7 +1674,7 @@ mod tests {
         let (_, inflight_before_pk) = st.try_begin_run("sys").unwrap();
         let mut pk_reloaded = srv_reloaded;
         pk_reloaded.server_pubkey = Ed25519Seed::generate().public_key().encode();
-        assert_ne!(pk_reloaded.server_pubkey, st.cfg.server_pubkey);
+        assert_ne!(pk_reloaded.server_pubkey, st.config().unwrap().server_pubkey);
         st.reload_config(pk_reloaded, 10_080).unwrap();
         assert_ne!(st.source("sys").unwrap().identity, inflight_before_pk);
         assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
@@ -1371,15 +1800,120 @@ mod tests {
     }
 
     #[test]
-    fn cli_request_dispatch_covers_all_variants() {
+    fn standby_activation_progress_and_recent_events_ring_cap() {
+        let mut st = ServiceState::standby();
+        assert!(!st.is_configured());
+        assert!(st.config().is_none());
+        assert!(st.due_sources(10_000).is_empty());
+        assert_eq!(st.next_wakeup_secs(10_000), None);
+        assert_eq!(st.try_begin_run("sys").unwrap_err(), BeginRunError::NotConfigured);
+
+        let standby_summary = st.service_summary(Path::new(r"C:\ProgramData\Strata\config.json"), true, 0, 0);
+        assert!(!standby_summary.configured);
+        assert_eq!(standby_summary.server, None);
+        assert_eq!(standby_summary.client_name, None);
+        assert!(standby_summary.driver_available);
+
+        // Transition Standby -> Active via reload_config_with_persisted.
+        let cfg = sample_config();
+        let mut persisted = PersistedScheduleState::default();
+        persisted.record_success(
+            "sys",
+            "strata-20261220T010000Z-g1".into(),
+            Some("cbt".into()),
+            None,
+            BTreeMap::new(),
+            None,
+            9_000,
+        );
+        st.reload_config_with_persisted(cfg, Some(&persisted), 10_000).unwrap();
+        assert!(st.is_configured());
+        let active_summary = st.service_summary(Path::new(r"C:\ProgramData\Strata\config.json"), true, 1, 0);
+        assert!(active_summary.configured);
+        assert_eq!(active_summary.server.as_deref(), Some("backup.lan:7420"));
+        assert_eq!(active_summary.client_name.as_deref(), Some("win11"));
+        // "sys" had persisted last_run_unix=9_000 with 15m interval, so it is due at 10_000; "data" waits for interval.
+        assert_eq!(st.due_sources(10_000), vec!["sys"]);
+
+        // Live BackupProgress appears while running and clears on completion.
+        let (_, run_id) = st.try_begin_run("sys").unwrap();
+        let prog = BackupProgress {
+            phase: BackupPhase::Uploading,
+            bytes_done: 131_072,
+            bytes_total: 262_144,
+            blocks_sent: 2,
+            blocks_discarded: 1,
+            active_partition: Some("p3_os".into()),
+        };
+        st.set_progress("sys", run_id, prog.clone());
+        assert_eq!(st.source("sys").unwrap().to_ipc_status(10_005).progress, Some(prog));
+        st.record_success(
+            "sys",
+            run_id,
+            "strata-20261220T010500Z-g2".into(),
+            Some("cbt".into()),
+            None,
+            BTreeMap::new(),
+            None,
+            10_010,
+        );
+        assert_eq!(st.source("sys").unwrap().to_ipc_status(10_015).progress, None);
+
+        // Activity event ring is strictly capped at MAX_RECENT_EVENTS (32), returning newest-first.
+        for i in 0..(MAX_RECENT_EVENTS + 8) {
+            st.record_event(
+                10_000 + i as i64,
+                Some("sys"),
+                ActivityLevel::Info,
+                Some("cbt"),
+                format!("event-{i}"),
+                i as u64,
+            );
+        }
+        let events = st.recent_events();
+        assert_eq!(events.len(), MAX_RECENT_EVENTS);
+        assert_eq!(events[0].summary, format!("event-{}", MAX_RECENT_EVENTS + 7));
+        assert_eq!(events[MAX_RECENT_EVENTS - 1].summary, "event-8");
+    }
+
+    #[test]
+    fn cli_and_status_pipe_request_dispatch() {
         struct FakeOps {
             state: Mutex<ServiceState>,
             reloads: Mutex<u32>,
         }
-        impl DaemonOps for FakeOps {
-            fn status(&self) -> Vec<SourceStatus> {
-                self.state.lock().unwrap().statuses(10_000)
+        impl StatusOps for FakeOps {
+            fn status(&self) -> (ServiceSummary, Vec<SourceStatus>) {
+                let st = self.state.lock().unwrap();
+                (st.service_summary(Path::new(r"C:\ProgramData\Strata\config.json"), true, 2, 0), st.statuses(10_000))
             }
+            fn driver_status(&self) -> (DriverSummary, Vec<DriverVolumeInfo>) {
+                (
+                    DriverSummary {
+                        available: true,
+                        version: 1,
+                        boot_id: Some("01".repeat(16)),
+                        strike_count: 0,
+                        disable_tracking: false,
+                        error: None,
+                    },
+                    vec![DriverVolumeInfo {
+                        source: "sys".into(),
+                        partition: None,
+                        volume: r"C:\".into(),
+                        state: "tracking".into(),
+                        generation: 1,
+                        epoch_id: 3,
+                        dirty_blocks: 0,
+                        size_bytes: 1_048_576,
+                    }],
+                )
+            }
+            fn recent_events(&self) -> Vec<ActivityEvent> {
+                self.state.lock().unwrap().recent_events()
+            }
+        }
+        impl DaemonOps for FakeOps {
             fn run_backup(&self, source: &str) -> anyhow::Result<BlockBackupOutcome> {
                 if source != "sys" {
                     bail!("unknown source {source}");
@@ -1418,13 +1952,43 @@ mod tests {
             }
         }
 
-        let ops =
-            FakeOps { state: Mutex::new(ServiceState::new(sample_config(), 10_000).unwrap()), reloads: Mutex::new(0) };
+        let mut st = ServiceState::new(sample_config(), 10_000).unwrap();
+        st.record_event(10_000, None, ActivityLevel::Info, None, "started", 0);
+        let ops = FakeOps { state: Mutex::new(st), reloads: Mutex::new(0) };
 
+        // Status emits ServiceState + SourceStatus* + ListEnd.
         let status = dispatch_cli_request(CliReq::Status, &ops);
-        assert_eq!(status.len(), 3);
-        assert!(matches!(status[0], CliResp::SourceStatus(_)));
-        assert_eq!(status[2], CliResp::ListEnd);
+        assert_eq!(status.len(), 4);
+        assert!(matches!(status[0], CliResp::ServiceState(ref s) if s.configured && s.driver_tracking_volumes == 2));
+        assert!(matches!(status[1], CliResp::SourceStatus(_)));
+        assert!(matches!(status[2], CliResp::SourceStatus(_)));
+        assert_eq!(status[3], CliResp::ListEnd);
+
+        // Read-only status dispatcher permits Status, DriverStatus, and RecentEvents...
+        assert_eq!(dispatch_status_request(CliReq::Status, &ops), status);
+        let drv = dispatch_status_request(CliReq::DriverStatus, &ops);
+        assert_eq!(drv.len(), 3);
+        assert!(matches!(drv[0], CliResp::DriverInfo(ref d) if d.available && d.version == 1));
+        assert!(matches!(drv[1], CliResp::DriverVolume(ref v) if v.source == "sys" && v.state == "tracking"));
+        assert_eq!(drv[2], CliResp::ListEnd);
+        let evs = dispatch_status_request(CliReq::RecentEvents, &ops);
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(evs[0], CliResp::ActivityEvent(ref e) if e.summary == "started"));
+        assert_eq!(evs[1], CliResp::ListEnd);
+
+        // ...and structurally rejects every mutating or remote-server request.
+        for forbidden in [
+            CliReq::RunBackup { source: "sys".into() },
+            CliReq::ReloadConfig,
+            CliReq::ListSources,
+            CliReq::ListSnapshots { source: "sys".into() },
+        ] {
+            assert!(
+                matches!(dispatch_status_request(forbidden.clone(), &ops).as_slice(), [CliResp::Err { .. }]),
+                "status pipe must reject {forbidden:?}"
+            );
+        }
+        assert_eq!(*ops.reloads.lock().unwrap(), 0);
 
         let done = dispatch_cli_request(CliReq::RunBackup { source: "sys".into() }, &ops);
         assert_eq!(

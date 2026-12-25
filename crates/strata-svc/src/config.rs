@@ -361,6 +361,18 @@ impl SvcConfig {
         Ok(cfg)
     }
 
+    pub fn load_optional(path: &Path) -> anyhow::Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let cfg: Self = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+                cfg.validate()?;
+                Ok(Some(cfg))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         check_name("client", &self.name).map_err(anyhow::Error::msg)?;
         if self.server.trim().is_empty()

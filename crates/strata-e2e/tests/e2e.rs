@@ -2279,6 +2279,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             ExclusionSet::empty(),
             None,
             256 * 1024,
+            None,
             |_mask, _excl| Ok(SliceSrc(&img)),
         )?;
         ensure!(!out1.used_cbt && out1.server_gen == 1);
@@ -2298,6 +2299,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             ExclusionSet::empty(),
             Some(&cursor),
             256 * 1024,
+            None,
             |mask, _excl| {
                 ensure!(mask.count_set() == 0);
                 Ok(SliceSrc(&img))
@@ -2342,6 +2344,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             excl_sparse,
             Some(&cursor),
             128 * 1024,
+            None,
             |mask, excl| {
                 ensure!(excl.is_empty());
                 ensure!(mask.iter_set().collect::<Vec<_>>() == vec![1, 4, 11, 12, 16]);
@@ -2380,6 +2383,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             ExclusionSet::empty(),
             Some(&cursor),
             256 * 1024,
+            None,
             |_mask, _excl| Ok(SliceSrc(&img)),
         )?;
         ensure!(
@@ -2408,6 +2412,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             ExclusionSet::empty(),
             Some(&cursor),
             256 * 1024,
+            None,
             |_mask, _excl| Ok(SliceSrc(&img)),
         )?;
         ensure!(!out_grow.used_cbt && out_grow.server_gen == 5);
@@ -2429,6 +2434,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             ExclusionSet::empty(),
             Some(&cursor),
             256 * 1024,
+            None,
             |_mask, _excl| Ok(SliceSrc(&img)),
         )?;
         ensure!(out_post_grow.used_cbt && out_post_grow.server_gen == 6 && out_post_grow.stats.blocks_sent == 2);
@@ -2447,6 +2453,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             ExclusionSet::empty(),
             None,
             256 * 1024,
+            None,
             |_mask, _excl| Ok(SliceSrc(&img)),
         )?;
         ensure!(!out_shrink.used_cbt && out_shrink.server_gen == 7);
@@ -2562,6 +2569,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
                     },
                 ],
                 128 * 1024,
+                None,
                 |part, _mask, _excl| match part {
                     "p1_esp" => Ok(SliceSrc(&esp_img)),
                     "p2_os" => Ok(SliceSrc(&os_img)),
@@ -2611,6 +2619,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
                     },
                 ],
                 128 * 1024,
+                None,
                 |part, _mask, _excl| match part {
                     "p1_esp" => Ok(SliceSrc(&esp_img)),
                     "p2_os" => Ok(SliceSrc(&os_img)),

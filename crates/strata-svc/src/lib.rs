@@ -8,6 +8,7 @@ pub mod exclusions;
 pub mod ipc;
 pub mod net_child;
 pub mod opal_parse;
+pub mod recovery;
 pub mod restore;
 pub mod schedule;
 pub mod tracker;

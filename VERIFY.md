@@ -626,3 +626,22 @@ Expected: static MSVC `strata-restore.exe` has zero forbidden CRT/COM/GUI DLL im
 
 Latest result: not run yet.
 
+## Milestone 6 Component 1 — Standby Service Mode, Read-Only Status Pipe, Live Progress & Recovery Export (Hyper-V Gen 2)
+
+Verifies the Windows-only service observability, security boundaries, and recovery bundle export paths on a Windows 11 Enterprise Hyper-V Gen 2 VM:
+
+1. **Standby startup + `strata init` auto-activation:** Start `MesaStrata` on a fresh VM with no `C:\ProgramData\Strata\config.json`. Verify `MesaStrata` reaches `Running`, checks in with `strata-drv` (`BootStrikeCount: 0`), opens both `\\.\pipe\strata-svc` and `\\.\pipe\strata-svc-status`, and `strata.exe status --json` reports `"configured": false`. Run `strata.exe init ...`; verify stdout emits only the Ed25519 public key, stderr logs automatic reload, and `strata.exe status --json` immediately reports `"configured": true` without restarting the service. Also verify that if `config.json` *does* exist with invalid JSON or a missing/corrupt `client.key.dpapi`, `Start-Service MesaStrata` fails loudly.
+2. **Read-only status pipe ACL & privilege isolation:** From a non-admin interactive desktop user (`IU`), verify:
+   - Connecting to `\\.\pipe\strata-svc` fails with `ERROR_ACCESS_DENIED`.
+   - Connecting to `\\.\pipe\strata-svc-status` succeeds with read/write client rights (`0x0012019B`), and `Status`, `DriverStatus`, and `RecentEvents` return valid frames.
+   - Attempting `CreateNamedPipeW(L"\\\\.\\pipe\\strata-svc-status", ...)` as a non-admin user fails with `ERROR_ACCESS_DENIED` (`0x0004` `FILE_CREATE_PIPE_INSTANCE` omitted).
+   - Sending `RunBackup`, `ReloadConfig`, `ListSources`, or `ListSnapshots` over `\\.\pipe\strata-svc-status` returns `CliResp::Err` without triggering side effects.
+   - Opening a connection to `\\.\pipe\strata-svc-status` without writing a frame is dropped cleanly after the 2-second timeout without leaking connection slots.
+3. **Live progress & JSON CLI output:** During an active multi-GiB volume or disk backup, verify `strata.exe status` and `strata.exe status --json` report live `progress` phases (`preparing`, `snapshotting`, `scanning`, `uploading`, `committing`, plus `active_partition` for disk backups) and clear `progress` to `null` upon completion/error. Verify `strata.exe driver status --json` matches `strata.exe driver status` text output.
+4. **Recovery bundle export (`strata export-recovery`):** Verify `strata.exe export-recovery --to C:\ProgramData\Strata\out` is refused (non-zero exit), and `strata.exe export-recovery --to E:\StrataRecovery` copies sibling `strata-restore.exe`, writes non-secret `recovery.json` (`server`, `serverPubkey`, `client` only — zero `client.key.dpapi` or secrets), and invokes `%SystemRoot%\System32\pnputil.exe /export-driver * E:\StrataRecovery\drivers` cleanly (tolerating exit code `259` when no third-party OEM drivers are present). Verify `E:\StrataRecovery\strata-restore.exe` auto-loads `E:\StrataRecovery\recovery.json` cleanly.
+5. **Static import hygiene:** `dumpbin /imports strata-svc.exe` and `dumpbin /imports strata-cli.exe` continue to report zero `user32.dll`, `gdi32.dll`, or `shell32.dll`.
+
+The Linux dev sandbox has no Windows SCM, named-pipe kernel DACLs, DPAPI, `strata_drv.sys`, or `pnputil.exe`.
+
+Latest result: not run yet.
+

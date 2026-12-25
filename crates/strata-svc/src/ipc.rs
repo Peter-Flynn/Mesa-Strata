@@ -2,10 +2,13 @@
 //! control pipes:
 //! - `WReq` / `WResp`: `LocalSystem` `strata-svc` <-> AppContainer `strata-svc --net-child`
 //!   (no long-term private keys or restore tokens ever cross into `--net-child`).
-//! - `CliReq` / `CliResp`: `strata-cli` <-> `strata-svc` over `\\.\pipe\strata-svc`.
+//! - `CliReq` / `CliResp`: `strata-cli` / `strata-ui` <-> `strata-svc` over `\\.\pipe\strata-svc`
+//!   (admin) and `\\.\pipe\strata-svc-status` (read-only status).
 
 use std::io::{self, ErrorKind, Read, Write};
 
+use anyhow::bail;
+use serde::{Deserialize, Serialize};
 use strata_proto::crypto::{Role, TlsEkm};
 pub use strata_proto::local::{
     ADDR_MAX, BLOCK_RANGES_MAX, BlockRestoreMode, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, NAME_MAX, SNAP_MAX, TEXT_MAX,
@@ -16,8 +19,11 @@ use strata_proto::session::Compression;
 use zeroize::Zeroizing;
 
 pub const ADMIN_PIPE_NAME: &str = r"\\.\pipe\strata-svc";
+pub const STATUS_PIPE_NAME: &str = r"\\.\pipe\strata-svc-status";
 pub const VOLUME_MAX: usize = 128;
 pub const MODE_MAX: usize = 16;
+pub const SUMMARY_MAX: usize = 256;
+pub const STATE_MAX: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WReq {
@@ -62,14 +68,46 @@ pub enum WResp {
     PartitionReady { in_progress: bool },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceRunState {
     Idle,
     Running,
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BackupPhase {
+    Preparing = 0,
+    Snapshotting = 1,
+    Scanning = 2,
+    Uploading = 3,
+    Committing = 4,
+}
+
+impl BackupPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackupPhase::Preparing => "preparing",
+            BackupPhase::Snapshotting => "snapshotting",
+            BackupPhase::Scanning => "scanning",
+            BackupPhase::Uploading => "uploading",
+            BackupPhase::Committing => "committing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupProgress {
+    pub phase: BackupPhase,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub blocks_sent: u64,
+    pub blocks_discarded: u64,
+    pub active_partition: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStatus {
     pub name: String,
     pub volume: String,
@@ -79,6 +117,90 @@ pub struct SourceStatus {
     pub last_snapshot: Option<String>,
     pub last_error: Option<String>,
     pub mode: Option<String>,
+    pub progress: Option<BackupProgress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceSummary {
+    pub configured: bool,
+    pub config_path: String,
+    pub server: Option<String>,
+    pub client_name: Option<String>,
+    pub driver_available: bool,
+    pub driver_tracking_volumes: u32,
+    pub driver_degraded_volumes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverSummary {
+    pub available: bool,
+    pub version: u32,
+    pub boot_id: Option<String>,
+    pub strike_count: u32,
+    pub disable_tracking: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverVolumeInfo {
+    pub source: String,
+    pub partition: Option<String>,
+    pub volume: String,
+    pub state: String,
+    pub generation: u64,
+    pub epoch_id: u64,
+    pub dirty_blocks: u64,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ActivityLevel {
+    Info = 0,
+    Warn = 1,
+    Error = 2,
+}
+
+impl ActivityLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActivityLevel::Info => "info",
+            ActivityLevel::Warn => "warn",
+            ActivityLevel::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityEvent {
+    pub timestamp_unix: i64,
+    pub source: Option<String>,
+    pub level: ActivityLevel,
+    pub mode: Option<String>,
+    pub summary: String,
+    pub bytes_sent: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatusSnapshot {
+    pub service: ServiceSummary,
+    pub sources: Vec<SourceStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverStatusSnapshot {
+    pub driver: DriverSummary,
+    pub volumes: Vec<DriverVolumeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupDoneInfo {
+    pub source: String,
+    pub snapshot: String,
+    pub mode: String,
+    pub blocks_sent: u64,
+    pub blocks_discarded: u64,
+    pub bytes_sent: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +210,8 @@ pub enum CliReq {
     ListSources,
     ListSnapshots { source: String },
     ReloadConfig,
+    DriverStatus,
+    RecentEvents,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +232,10 @@ pub enum CliResp {
     Source(SourceInfo),
     Snapshot(SnapshotInfo),
     ListEnd,
+    ServiceState(ServiceSummary),
+    DriverInfo(DriverSummary),
+    DriverVolume(DriverVolumeInfo),
+    ActivityEvent(ActivityEvent),
 }
 
 fn state_to(s: SourceRunState) -> u8 {
@@ -125,6 +253,64 @@ fn state_from(v: u8) -> Result<SourceRunState, Malformed> {
         2 => Ok(SourceRunState::Error),
         _ => Err(Malformed("bad source run state")),
     }
+}
+
+fn phase_from(v: u8) -> Result<BackupPhase, Malformed> {
+    match v {
+        0 => Ok(BackupPhase::Preparing),
+        1 => Ok(BackupPhase::Snapshotting),
+        2 => Ok(BackupPhase::Scanning),
+        3 => Ok(BackupPhase::Uploading),
+        4 => Ok(BackupPhase::Committing),
+        _ => Err(Malformed("bad backup phase")),
+    }
+}
+
+fn level_from(v: u8) -> Result<ActivityLevel, Malformed> {
+    match v {
+        0 => Ok(ActivityLevel::Info),
+        1 => Ok(ActivityLevel::Warn),
+        2 => Ok(ActivityLevel::Error),
+        _ => Err(Malformed("bad activity level")),
+    }
+}
+
+fn encode_opt_progress<'a>(enc: &'a mut Enc, progress: Option<&BackupProgress>) -> &'a mut Enc {
+    match progress {
+        Some(p) => enc
+            .bool(true)
+            .u8(p.phase as u8)
+            .u64(p.bytes_done)
+            .u64(p.bytes_total)
+            .u64(p.blocks_sent)
+            .u64(p.blocks_discarded)
+            .opt_str(p.active_partition.as_deref(), NAME_MAX),
+        None => enc.bool(false).u8(0).u64(0).u64(0).u64(0).u64(0).opt_str(None, NAME_MAX),
+    }
+}
+
+fn decode_opt_progress(d: &mut Dec<'_>) -> Result<Option<BackupProgress>, Malformed> {
+    let present = d.bool()?;
+    let phase_raw = d.u8()?;
+    let phase = phase_from(phase_raw)?;
+    let bytes_done = d.u64()?;
+    let bytes_total = d.u64()?;
+    let blocks_sent = d.u64()?;
+    let blocks_discarded = d.u64()?;
+    let active_partition = d.opt_str(NAME_MAX)?;
+    if !present {
+        if phase_raw != 0
+            || bytes_done != 0
+            || bytes_total != 0
+            || blocks_sent != 0
+            || blocks_discarded != 0
+            || active_partition.is_some()
+        {
+            return Err(Malformed("absent progress with content"));
+        }
+        return Ok(None);
+    }
+    Ok(Some(BackupProgress { phase, bytes_done, bytes_total, blocks_sent, blocks_discarded, active_partition }))
 }
 
 fn encode_source(tag: u16, s: &SourceInfo) -> Result<LocalBuf, Malformed> {
@@ -326,6 +512,8 @@ impl CliReq {
             CliReq::ListSources => Enc::new(3).finish(),
             CliReq::ListSnapshots { source } => Enc::new(4).str(source, NAME_MAX).finish(),
             CliReq::ReloadConfig => Enc::new(5).finish(),
+            CliReq::DriverStatus => Enc::new(6).finish(),
+            CliReq::RecentEvents => Enc::new(7).finish(),
         }
     }
 
@@ -337,6 +525,8 @@ impl CliReq {
             3 => CliReq::ListSources,
             4 => CliReq::ListSnapshots { source: d.str(NAME_MAX)? },
             5 => CliReq::ReloadConfig,
+            6 => CliReq::DriverStatus,
+            7 => CliReq::RecentEvents,
             _ => return Err(Malformed("unknown CliReq tag")),
         };
         d.finish()?;
@@ -353,16 +543,18 @@ impl CliResp {
         match self {
             CliResp::Ok => Enc::new(1).finish(),
             CliResp::Err { message } => Enc::new(2).str(message, TEXT_MAX).finish(),
-            CliResp::SourceStatus(st) => Enc::new(3)
-                .str(&st.name, NAME_MAX)
-                .str(&st.volume, VOLUME_MAX)
-                .u8(state_to(st.state))
-                .opt_i64(st.last_run_unix)
-                .opt_i64(st.next_run_unix)
-                .opt_str(st.last_snapshot.as_deref(), SNAP_MAX)
-                .opt_str(st.last_error.as_deref(), TEXT_MAX)
-                .opt_str(st.mode.as_deref(), MODE_MAX)
-                .finish(),
+            CliResp::SourceStatus(st) => {
+                let mut enc = Enc::new(3);
+                enc.str(&st.name, NAME_MAX)
+                    .str(&st.volume, VOLUME_MAX)
+                    .u8(state_to(st.state))
+                    .opt_i64(st.last_run_unix)
+                    .opt_i64(st.next_run_unix)
+                    .opt_str(st.last_snapshot.as_deref(), SNAP_MAX)
+                    .opt_str(st.last_error.as_deref(), TEXT_MAX)
+                    .opt_str(st.mode.as_deref(), MODE_MAX);
+                encode_opt_progress(&mut enc, st.progress.as_ref()).finish()
+            }
             CliResp::BackupDone { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent } => Enc::new(4)
                 .str(source, NAME_MAX)
                 .str(snapshot, SNAP_MAX)
@@ -374,6 +566,41 @@ impl CliResp {
             CliResp::Source(s) => encode_source(5, s),
             CliResp::Snapshot(s) => Enc::new(6).snapshot(s).finish(),
             CliResp::ListEnd => Enc::new(7).finish(),
+            CliResp::ServiceState(s) => Enc::new(8)
+                .bool(s.configured)
+                .str(&s.config_path, SUMMARY_MAX)
+                .opt_str(s.server.as_deref(), SUMMARY_MAX)
+                .opt_str(s.client_name.as_deref(), NAME_MAX)
+                .bool(s.driver_available)
+                .u32(s.driver_tracking_volumes)
+                .u32(s.driver_degraded_volumes)
+                .finish(),
+            CliResp::DriverInfo(d) => Enc::new(9)
+                .bool(d.available)
+                .u32(d.version)
+                .opt_str(d.boot_id.as_deref(), NAME_MAX)
+                .u32(d.strike_count)
+                .bool(d.disable_tracking)
+                .opt_str(d.error.as_deref(), SUMMARY_MAX)
+                .finish(),
+            CliResp::DriverVolume(v) => Enc::new(10)
+                .str(&v.source, NAME_MAX)
+                .opt_str(v.partition.as_deref(), NAME_MAX)
+                .str(&v.volume, VOLUME_MAX)
+                .str(&v.state, STATE_MAX)
+                .u64(v.generation)
+                .u64(v.epoch_id)
+                .u64(v.dirty_blocks)
+                .u64(v.size_bytes)
+                .finish(),
+            CliResp::ActivityEvent(ev) => Enc::new(11)
+                .i64(ev.timestamp_unix)
+                .opt_str(ev.source.as_deref(), NAME_MAX)
+                .u8(ev.level as u8)
+                .opt_str(ev.mode.as_deref(), MODE_MAX)
+                .str(&ev.summary, SUMMARY_MAX)
+                .u64(ev.bytes_sent)
+                .finish(),
         }
     }
 
@@ -391,6 +618,7 @@ impl CliResp {
                 last_snapshot: d.opt_str(SNAP_MAX)?,
                 last_error: d.opt_str(TEXT_MAX)?,
                 mode: d.opt_str(MODE_MAX)?,
+                progress: decode_opt_progress(&mut d)?,
             }),
             4 => CliResp::BackupDone {
                 source: d.str(NAME_MAX)?,
@@ -403,6 +631,41 @@ impl CliResp {
             5 => CliResp::Source(decode_source(&mut d)?),
             6 => CliResp::Snapshot(d.snapshot()?),
             7 => CliResp::ListEnd,
+            8 => CliResp::ServiceState(ServiceSummary {
+                configured: d.bool()?,
+                config_path: d.str(SUMMARY_MAX)?,
+                server: d.opt_str(SUMMARY_MAX)?,
+                client_name: d.opt_str(NAME_MAX)?,
+                driver_available: d.bool()?,
+                driver_tracking_volumes: d.u32()?,
+                driver_degraded_volumes: d.u32()?,
+            }),
+            9 => CliResp::DriverInfo(DriverSummary {
+                available: d.bool()?,
+                version: d.u32()?,
+                boot_id: d.opt_str(NAME_MAX)?,
+                strike_count: d.u32()?,
+                disable_tracking: d.bool()?,
+                error: d.opt_str(SUMMARY_MAX)?,
+            }),
+            10 => CliResp::DriverVolume(DriverVolumeInfo {
+                source: d.str(NAME_MAX)?,
+                partition: d.opt_str(NAME_MAX)?,
+                volume: d.str(VOLUME_MAX)?,
+                state: d.str(STATE_MAX)?,
+                generation: d.u64()?,
+                epoch_id: d.u64()?,
+                dirty_blocks: d.u64()?,
+                size_bytes: d.u64()?,
+            }),
+            11 => CliResp::ActivityEvent(ActivityEvent {
+                timestamp_unix: d.i64()?,
+                source: d.opt_str(NAME_MAX)?,
+                level: level_from(d.u8()?)?,
+                mode: d.opt_str(MODE_MAX)?,
+                summary: d.str(SUMMARY_MAX)?,
+                bytes_sent: d.u64()?,
+            }),
             _ => return Err(Malformed("unknown CliResp tag")),
         };
         d.finish()?;
@@ -475,6 +738,120 @@ pub fn recv_msg<R: Read + ?Sized, M: LocalMsg>(r: &mut R) -> anyhow::Result<Opti
     match read_local_frame(r)? {
         Some(buf) => Ok(Some(M::decode(&buf)?)),
         None => Ok(None),
+    }
+}
+
+pub fn send_cli_req<T: Read + Write + ?Sized>(pipe: &mut T, req: &CliReq) -> anyhow::Result<()> {
+    match send_msg(pipe, req) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // On overload, strata-svc writes `CliResp::Err` and closes its handle without reading
+            // the request, so our write fails with `BrokenPipe` while the error stays buffered.
+            let broken_pipe = err
+                .chain()
+                .find_map(|c| c.downcast_ref::<io::Error>())
+                .is_some_and(|ioe| ioe.kind() == ErrorKind::BrokenPipe);
+            if broken_pipe && let Ok(Some(CliResp::Err { message })) = recv_msg::<_, CliResp>(pipe) {
+                bail!("strata-svc: {message}");
+            }
+            Err(err)
+        }
+    }
+}
+
+pub fn cli_call_list<T: Read + Write + ?Sized>(pipe: &mut T, req: &CliReq) -> anyhow::Result<Vec<CliResp>> {
+    send_cli_req(pipe, req)?;
+    let mut out = Vec::new();
+    loop {
+        let Some(resp) = recv_msg::<_, CliResp>(pipe)? else {
+            bail!("strata-svc closed pipe unexpectedly");
+        };
+        match resp {
+            CliResp::ListEnd => return Ok(out),
+            CliResp::Err { message } => bail!("strata-svc: {message}"),
+            other => out.push(other),
+        }
+    }
+}
+
+pub fn cli_call_one<T: Read + Write + ?Sized>(pipe: &mut T, req: &CliReq) -> anyhow::Result<CliResp> {
+    send_cli_req(pipe, req)?;
+    let Some(resp) = recv_msg::<_, CliResp>(pipe)? else {
+        bail!("strata-svc closed pipe unexpectedly");
+    };
+    match resp {
+        CliResp::Err { message } => bail!("strata-svc: {message}"),
+        other => Ok(other),
+    }
+}
+
+pub fn parse_status_responses(resps: Vec<CliResp>) -> anyhow::Result<ServiceStatusSnapshot> {
+    let mut service = None;
+    let mut sources = Vec::new();
+    for resp in resps {
+        match resp {
+            CliResp::ServiceState(s) => service = Some(s),
+            CliResp::SourceStatus(s) => sources.push(s),
+            other => bail!("unexpected Status response frame: {other:?}"),
+        }
+    }
+    let service = service.ok_or_else(|| anyhow::anyhow!("strata-svc Status response missing ServiceState"))?;
+    Ok(ServiceStatusSnapshot { service, sources })
+}
+
+pub fn parse_driver_status_responses(resps: Vec<CliResp>) -> anyhow::Result<DriverStatusSnapshot> {
+    let mut driver = None;
+    let mut volumes = Vec::new();
+    for resp in resps {
+        match resp {
+            CliResp::DriverInfo(d) => driver = Some(d),
+            CliResp::DriverVolume(v) => volumes.push(v),
+            other => bail!("unexpected DriverStatus response frame: {other:?}"),
+        }
+    }
+    let driver = driver.ok_or_else(|| anyhow::anyhow!("strata-svc DriverStatus response missing DriverInfo"))?;
+    Ok(DriverStatusSnapshot { driver, volumes })
+}
+
+pub fn parse_recent_events_responses(resps: Vec<CliResp>) -> anyhow::Result<Vec<ActivityEvent>> {
+    let mut events = Vec::with_capacity(resps.len());
+    for resp in resps {
+        match resp {
+            CliResp::ActivityEvent(ev) => events.push(ev),
+            other => bail!("unexpected RecentEvents response frame: {other:?}"),
+        }
+    }
+    Ok(events)
+}
+
+pub fn parse_sources_responses(resps: Vec<CliResp>) -> anyhow::Result<Vec<SourceInfo>> {
+    let mut out = Vec::with_capacity(resps.len());
+    for resp in resps {
+        match resp {
+            CliResp::Source(s) => out.push(s),
+            other => bail!("unexpected ListSources response frame: {other:?}"),
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_snapshots_responses(resps: Vec<CliResp>) -> anyhow::Result<Vec<SnapshotInfo>> {
+    let mut out = Vec::with_capacity(resps.len());
+    for resp in resps {
+        match resp {
+            CliResp::Snapshot(s) => out.push(s),
+            other => bail!("unexpected ListSnapshots response frame: {other:?}"),
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_backup_done_response(resp: CliResp) -> anyhow::Result<BackupDoneInfo> {
+    match resp {
+        CliResp::BackupDone { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent } => {
+            Ok(BackupDoneInfo { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent })
+        }
+        other => bail!("unexpected RunBackup response from strata-svc: {other:?}"),
     }
 }
 
@@ -619,10 +996,14 @@ mod tests {
             CliReq::ListSources,
             CliReq::ListSnapshots { source: "sys".into() },
             CliReq::ReloadConfig,
+            CliReq::DriverStatus,
+            CliReq::RecentEvents,
         ];
         for r in &cli_reqs {
             let enc = r.encode().unwrap();
-            assert_eq!(&CliReq::decode(&enc).unwrap(), r);
+            let dec = CliReq::decode(&enc).unwrap();
+            assert_eq!(&dec, r);
+            assert_eq!(*dec.encode().unwrap(), *enc);
         }
 
         let cli_resps = vec![
@@ -637,6 +1018,7 @@ mod tests {
                 last_snapshot: Some(snap.name.clone()),
                 last_error: None,
                 mode: Some("cbt".into()),
+                progress: None,
             }),
             CliResp::BackupDone {
                 source: "sys".into(),
@@ -649,10 +1031,47 @@ mod tests {
             CliResp::Source(src_sys),
             CliResp::Snapshot(snap),
             CliResp::ListEnd,
+            CliResp::ServiceState(ServiceSummary {
+                configured: false,
+                config_path: r"C:\ProgramData\Strata\config.json".into(),
+                server: None,
+                client_name: None,
+                driver_available: false,
+                driver_tracking_volumes: 0,
+                driver_degraded_volumes: 0,
+            }),
+            CliResp::DriverInfo(DriverSummary {
+                available: false,
+                version: 0,
+                boot_id: None,
+                strike_count: 0,
+                disable_tracking: false,
+                error: None,
+            }),
+            CliResp::DriverVolume(DriverVolumeInfo {
+                source: "sys".into(),
+                partition: None,
+                volume: r"C:\".into(),
+                state: "tracking".into(),
+                generation: 1,
+                epoch_id: 2,
+                dirty_blocks: 0,
+                size_bytes: 1 << 30,
+            }),
+            CliResp::ActivityEvent(ActivityEvent {
+                timestamp_unix: 1_797_728_400,
+                source: None,
+                level: ActivityLevel::Info,
+                mode: None,
+                summary: "service started (standby)".into(),
+                bytes_sent: 0,
+            }),
         ];
         for r in &cli_resps {
             let enc = r.encode().unwrap();
-            assert_eq!(&CliResp::decode(&enc).unwrap(), r);
+            let dec = CliResp::decode(&enc).unwrap();
+            assert_eq!(&dec, r);
+            assert_eq!(*dec.encode().unwrap(), *enc);
         }
 
         // Non-zero trailing padding must be rejected on decode.
@@ -692,6 +1111,145 @@ mod tests {
             .encode()
             .is_err()
         );
+    }
+
+    #[test]
+    fn observability_cli_variants_fit_local_msg_at_worst_case_bounds() {
+        let max_name = "a".repeat(NAME_MAX);
+        let max_vol = "v".repeat(VOLUME_MAX);
+        let max_snap = "s".repeat(SNAP_MAX);
+        let max_text = "e".repeat(TEXT_MAX);
+        let max_mode = "m".repeat(MODE_MAX);
+        let max_summary = "x".repeat(SUMMARY_MAX);
+        let max_state = "t".repeat(STATE_MAX);
+
+        let worst_reqs = [
+            CliReq::Status,
+            CliReq::RunBackup { source: max_name.clone() },
+            CliReq::ListSources,
+            CliReq::ListSnapshots { source: max_name.clone() },
+            CliReq::ReloadConfig,
+            CliReq::DriverStatus,
+            CliReq::RecentEvents,
+        ];
+        for req in &worst_reqs {
+            let enc = req.encode().expect("worst-case CliReq must fit inside LOCAL_MSG");
+            assert_eq!(enc[LOCAL_MSG - 1], 0);
+            let dec = CliReq::decode(&enc).unwrap();
+            assert_eq!(&dec, req);
+            assert_eq!(*dec.encode().unwrap(), *enc);
+        }
+
+        let worst_source_status = SourceStatus {
+            name: max_name.clone(),
+            volume: max_vol.clone(),
+            state: SourceRunState::Running,
+            last_run_unix: Some(i64::MAX),
+            next_run_unix: Some(i64::MAX),
+            last_snapshot: Some(max_snap.clone()),
+            last_error: Some(max_text.clone()),
+            mode: Some(max_mode.clone()),
+            progress: Some(BackupProgress {
+                phase: BackupPhase::Uploading,
+                bytes_done: u64::MAX - 1,
+                bytes_total: u64::MAX,
+                blocks_sent: 1_000_000,
+                blocks_discarded: 500_000,
+                active_partition: Some(max_name.clone()),
+            }),
+        };
+        let worst_service = ServiceSummary {
+            configured: true,
+            config_path: max_summary.clone(),
+            server: Some(max_summary.clone()),
+            client_name: Some(max_name.clone()),
+            driver_available: true,
+            driver_tracking_volumes: u32::MAX,
+            driver_degraded_volumes: u32::MAX,
+        };
+        let worst_driver = DriverSummary {
+            available: true,
+            version: 1,
+            boot_id: Some(max_name.clone()),
+            strike_count: 3,
+            disable_tracking: true,
+            error: Some(max_summary.clone()),
+        };
+        let worst_volume = DriverVolumeInfo {
+            source: max_name.clone(),
+            partition: Some(max_name.clone()),
+            volume: max_vol.clone(),
+            state: max_state.clone(),
+            generation: u64::MAX,
+            epoch_id: u64::MAX,
+            dirty_blocks: u64::MAX,
+            size_bytes: u64::MAX,
+        };
+        let worst_event = ActivityEvent {
+            timestamp_unix: i64::MAX,
+            source: Some(max_name.clone()),
+            level: ActivityLevel::Error,
+            mode: Some(max_mode.clone()),
+            summary: max_summary.clone(),
+            bytes_sent: u64::MAX,
+        };
+
+        let worst_resps = [
+            CliResp::SourceStatus(worst_source_status.clone()),
+            CliResp::ServiceState(worst_service.clone()),
+            CliResp::DriverInfo(worst_driver.clone()),
+            CliResp::DriverVolume(worst_volume.clone()),
+            CliResp::ActivityEvent(worst_event.clone()),
+        ];
+        for resp in &worst_resps {
+            let enc = resp.encode().expect("worst-case CliResp must fit inside LOCAL_MSG");
+            // Strictly inside LOCAL_MSG (final padding byte remains unused zero).
+            assert_eq!(enc[LOCAL_MSG - 1], 0);
+            let dec = CliResp::decode(&enc).unwrap();
+            assert_eq!(&dec, resp);
+            assert_eq!(*dec.encode().unwrap(), *enc);
+        }
+
+        // Absent progress with non-zero inner payload must fail canonical decode.
+        let mut absent_progress_wire = *CliResp::SourceStatus(SourceStatus {
+            name: "s".into(),
+            volume: "v".into(),
+            state: SourceRunState::Idle,
+            last_run_unix: None,
+            next_run_unix: None,
+            last_snapshot: None,
+            last_error: None,
+            mode: None,
+            progress: None,
+        })
+        .encode()
+        .unwrap();
+        // Progress begins at offset: 2 + 66 + 130 + 1 + 9 + 9 + 258 + 515 + 19 = 1009;
+        // byte 1009 is present=0, byte 1010 is phase (set to 1 -> non-canonical).
+        absent_progress_wire[1010] = 1;
+        assert!(CliResp::decode(&absent_progress_wire).is_err());
+
+        // Over-limit string bounds must be rejected on encode.
+        assert!(
+            CliResp::ServiceState(ServiceSummary { config_path: "x".repeat(SUMMARY_MAX + 1), ..worst_service.clone() })
+                .encode()
+                .is_err()
+        );
+        assert!(
+            CliResp::DriverVolume(DriverVolumeInfo { state: "t".repeat(STATE_MAX + 1), ..worst_volume })
+                .encode()
+                .is_err()
+        );
+        assert!(
+            CliResp::ActivityEvent(ActivityEvent { summary: "x".repeat(SUMMARY_MAX + 1), ..worst_event })
+                .encode()
+                .is_err()
+        );
+
+        // JSON view serialization round-trip.
+        let snap = ServiceStatusSnapshot { service: worst_service, sources: vec![worst_source_status] };
+        let json = serde_json::to_string(&snap).unwrap();
+        assert_eq!(serde_json::from_str::<ServiceStatusSnapshot>(&json).unwrap(), snap);
     }
 
     #[test]

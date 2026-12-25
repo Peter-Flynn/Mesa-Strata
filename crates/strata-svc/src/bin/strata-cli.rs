@@ -8,7 +8,7 @@ use strata_proto::crypto::Ed25519Seed;
 use strata_proto::names::utc_readable;
 use strata_proto::session::Compression;
 use strata_svc::config::{DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, MAX_KEY_FILE_BYTES, SvcConfig, read_bounded_key_file};
-use strata_svc::ipc::{SourceRunState, SourceStatus};
+use strata_svc::ipc::{BackupProgress, ServiceStatusSnapshot, SourceRunState, SourceStatus};
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum CompressionArg {
@@ -105,8 +105,11 @@ enum Cmd {
     },
     /// Removes a source from config.json and reloads strata-svc.
     Remove { source: String },
-    /// Shows per-source status reported by the running strata-svc service.
-    Status,
+    /// Shows service and per-source status reported by the running strata-svc service.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Triggers a backup via strata-svc (or in-process with --standalone).
     Backup {
         source: String,
@@ -147,6 +150,13 @@ enum Cmd {
         #[command(flatten)]
         conn: ConnectArgs,
     },
+    /// Exports a WinRE recovery bundle (strata-restore.exe, non-secret recovery.json, and drivers).
+    ExportRecovery {
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long)]
+        no_drivers: bool,
+    },
     /// Reloads config.json in the running strata-svc service.
     Reload,
     /// Manages or runs the Windows MesaStrata service.
@@ -171,7 +181,10 @@ enum ServiceCmd {
 #[derive(Subcommand)]
 enum DriverCmd {
     /// Displays strata-drv driver status and per-volume CBT tracking state.
-    Status,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn load_seed_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
@@ -193,11 +206,28 @@ fn load_seed_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+fn format_progress_detail(p: &BackupProgress) -> String {
+    let phase = p.phase.as_str();
+    let pct = if p.bytes_total > 0 {
+        let clamped = p.bytes_done.min(p.bytes_total);
+        Some(((u128::from(clamped) * 100) / u128::from(p.bytes_total)) as u64)
+    } else {
+        None
+    };
+    match (pct, p.active_partition.as_deref()) {
+        (Some(pct), Some(part)) => format!("{phase} {pct}% ({part})"),
+        (Some(pct), None) => format!("{phase} {pct}%"),
+        (None, Some(part)) => format!("{phase} ({part})"),
+        (None, None) => phase.to_string(),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn format_status_table(rows: &[SourceStatus]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<16} {:<16} {:<8} {:<7} {:<20} {:<20} {:<30} ERROR",
+        "{:<16} {:<16} {:<8} {:<7} {:<20} {:<20} {:<30} DETAIL",
         "SOURCE", "TARGET", "STATE", "MODE", "LAST RUN", "NEXT RUN", "LAST SNAPSHOT"
     );
     for st in rows {
@@ -210,12 +240,48 @@ fn format_status_table(rows: &[SourceStatus]) -> String {
         let last_run = st.last_run_unix.map(utc_readable).unwrap_or_else(|| "-".into());
         let next_run = st.next_run_unix.map(utc_readable).unwrap_or_else(|| "-".into());
         let snap = st.last_snapshot.as_deref().unwrap_or("-");
-        let err = st.last_error.as_deref().unwrap_or("");
+        let detail = if st.state == SourceRunState::Running
+            && let Some(prog) = &st.progress
+        {
+            format_progress_detail(prog)
+        } else {
+            st.last_error.clone().unwrap_or_default()
+        };
         let _ = writeln!(
             out,
-            "{:<16} {:<16} {:<8} {:<7} {:<20} {:<20} {:<30} {err}",
+            "{:<16} {:<16} {:<8} {:<7} {:<20} {:<20} {:<30} {detail}",
             st.name, st.volume, state, mode, last_run, next_run, snap
         );
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_service_status(snap: &ServiceStatusSnapshot) -> String {
+    let mut out = String::new();
+    let svc = &snap.service;
+    if svc.configured {
+        let _ = writeln!(
+            out,
+            "service: active (client={}, server={})",
+            svc.client_name.as_deref().unwrap_or("-"),
+            svc.server.as_deref().unwrap_or("-"),
+        );
+    } else {
+        let _ = writeln!(out, "service: standby (awaiting {})", svc.config_path);
+    }
+    if svc.driver_available {
+        let _ = writeln!(
+            out,
+            "driver:  available (tracking={}, degraded={})",
+            svc.driver_tracking_volumes, svc.driver_degraded_volumes
+        );
+    } else {
+        let _ = writeln!(out, "driver:  unavailable");
+    }
+    if svc.configured || !snap.sources.is_empty() {
+        out.push('\n');
+        out.push_str(&format_status_table(&snap.sources));
     }
     out
 }
@@ -230,7 +296,6 @@ mod win_cli {
 
     use anyhow::{Context, bail};
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
-    use strata_disk::layout::PartitionRole;
     use strata_disk::win::disk_target::WinRawDiskBackend;
     use strata_disk::win::probe::{enumerate_volumes_on_disk, probe_disk_layout};
     use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role};
@@ -240,30 +305,27 @@ mod win_cli {
     use strata_svc::backup::{
         ClientAuth, DynPipe, NetSession, backup_disk_source_with, backup_volume_source_with, resolve_disk_selector,
     };
-    use strata_svc::cbt_ioctl::{
-        STRATA_DRV_FLAG_DISABLED_REG, STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STRIKE_TRIPPED,
-        STRATA_VOL_FLAG_TRACKING, driver_state_str, format_boot_id, format_driver_flags, format_volume_flags,
-    };
+    use strata_svc::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
     use strata_svc::config::{
         RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, normalize_disk_selector, normalize_volume,
         parse_restore_target,
     };
     use strata_svc::daemon::{MemoryPipeEnd, PersistedScheduleState};
-    use strata_svc::ipc::{ADMIN_PIPE_NAME, CliReq, CliResp, SourceStatus, recv_msg, send_msg};
+    use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverStatusSnapshot};
     use strata_svc::net_child::run_net_child;
+    use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::restore::{
         DiskRestoreMode, DiskRestoreOptions, FileRestoreTarget, VolumeRestoreTarget, run_block_restore,
         run_disk_restore, run_partition_restore,
     };
     use strata_svc::tracker::ChangeTracker;
-    use strata_svc::win::cbt::{KernelCbtClient, KernelCbtTracker};
+    use strata_svc::win::cbt::{KernelCbtClient, KernelCbtTracker, query_driver_status_report};
     use strata_svc::win::{
         ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, pipe, refusals,
         resolve_svc_exe_path, scm,
     };
-    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 
-    use super::{CompressionArg, ConnectArgs, DriverCmd, ServiceCmd, format_status_table, load_seed_file};
+    use super::{CompressionArg, ConnectArgs, DriverCmd, ServiceCmd, format_service_status, load_seed_file};
 
     const CTL_MEM_CAP: usize = 64 * 1024;
     const DATA_MEM_CAP: usize = 1024 * 1024;
@@ -381,73 +443,17 @@ mod win_cli {
         res
     }
 
-    fn admin_send_req(p: &mut pipe::PipeEnd, req: &CliReq) -> anyhow::Result<()> {
-        match send_msg(p, req) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                // On overload, the daemon writes a `CliResp::Err` and closes its pipe handle without
-                // reading the request, so our write fails with `BrokenPipe` while the error remains buffered.
-                let broken_pipe = err
-                    .chain()
-                    .find_map(|c| c.downcast_ref::<io::Error>())
-                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::BrokenPipe);
-                if broken_pipe && let Ok(Some(CliResp::Err { message })) = recv_msg::<_, CliResp>(p) {
-                    bail!("strata-svc: {message}");
-                }
-                Err(err)
-            }
-        }
-    }
-
-    fn admin_call_list(req: &CliReq) -> anyhow::Result<Vec<CliResp>> {
-        let mut p = pipe::connect_admin_pipe(ADMIN_PIPE_NAME)
-            .context("connecting to strata-svc (is the MesaStrata service running?)")?;
-        admin_send_req(&mut p, req)?;
-        let mut out = Vec::new();
-        loop {
-            let Some(resp) = recv_msg::<_, CliResp>(&mut p)? else {
-                bail!("strata-svc closed admin pipe unexpectedly");
-            };
-            match resp {
-                CliResp::ListEnd => return Ok(out),
-                CliResp::Err { message } => bail!("strata-svc: {message}"),
-                other => out.push(other),
-            }
-        }
-    }
-
-    fn admin_call_one(req: &CliReq) -> anyhow::Result<CliResp> {
-        let mut p = pipe::connect_admin_pipe(ADMIN_PIPE_NAME)
-            .context("connecting to strata-svc (is the MesaStrata service running?)")?;
-        admin_send_req(&mut p, req)?;
-        let Some(resp) = recv_msg::<_, CliResp>(&mut p)? else {
-            bail!("strata-svc closed admin pipe unexpectedly");
-        };
-        match resp {
-            CliResp::Err { message } => bail!("strata-svc: {message}"),
-            other => Ok(other),
-        }
-    }
-
     fn notify_service_reload() -> anyhow::Result<()> {
-        match admin_call_one(&CliReq::ReloadConfig) {
-            Ok(CliResp::Ok) => {
+        match pipe::request_reload() {
+            Ok(()) => {
                 eprintln!("Reloaded running strata-svc configuration.");
                 Ok(())
             }
-            Ok(other) => bail!("unexpected reload reply from strata-svc: {other:?}"),
-            Err(e) => {
-                let not_running = e
-                    .chain()
-                    .find_map(|c| c.downcast_ref::<io::Error>())
-                    .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32));
-                if not_running {
-                    eprintln!("strata-svc is not running; updated config will apply on next start.");
-                    Ok(())
-                } else {
-                    Err(e).context("notifying strata-svc to reload config")
-                }
+            Err(e) if pipe::is_pipe_not_found(&e) => {
+                eprintln!("strata-svc is not running; updated config will apply on next start.");
+                Ok(())
             }
+            Err(e) => Err(e).context("notifying strata-svc to reload config"),
         }
     }
 
@@ -533,6 +539,7 @@ mod win_cli {
         cfg.save_atomic(&abs_config)?;
 
         eprintln!("Initialized {} (key: {})", abs_config.display(), cfg.key_file.display());
+        notify_service_reload()?;
         println!("{}", seed.public_key().encode());
         Ok(())
     }
@@ -655,28 +662,29 @@ mod win_cli {
         notify_service_reload()
     }
 
-    pub fn cmd_status() -> anyhow::Result<()> {
-        let rows: Vec<SourceStatus> = admin_call_list(&CliReq::Status)?
-            .into_iter()
-            .filter_map(|r| match r {
-                CliResp::SourceStatus(s) => Some(s),
-                _ => None,
-            })
-            .collect();
-        print!("{}", format_status_table(&rows));
+    pub fn cmd_status(json: bool) -> anyhow::Result<()> {
+        let snap = pipe::query_status_on(ADMIN_PIPE_NAME)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&snap).context("serializing status JSON")?);
+        } else {
+            print!("{}", format_service_status(&snap));
+        }
         Ok(())
     }
 
     pub fn cmd_backup(config_path: &Path, source: String, standalone: bool) -> anyhow::Result<()> {
         check_name("source", &source).map_err(anyhow::Error::msg)?;
         if !standalone {
-            match admin_call_one(&CliReq::RunBackup { source: source.clone() })? {
-                CliResp::BackupDone { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent } => {
-                    print_backup_done(&source, &snapshot, &mode, blocks_sent, blocks_discarded, bytes_sent);
-                    return Ok(());
-                }
-                other => bail!("unexpected backup reply from strata-svc: {other:?}"),
-            }
+            let done = pipe::trigger_backup(&source)?;
+            print_backup_done(
+                &done.source,
+                &done.snapshot,
+                &done.mode,
+                done.blocks_sent,
+                done.blocks_discarded,
+                done.bytes_sent,
+            );
+            return Ok(());
         }
 
         let cfg = SvcConfig::load(config_path)?;
@@ -712,18 +720,18 @@ mod win_cli {
         let (backup_res, aborted_next, aborted_part_epochs) = match cfg.source(&source)?.target()? {
             SourceTarget::Volume(_) => {
                 let mut tracker = KernelCbtTracker::open(prev_cbt);
-                let res = backup_volume_source_with(&cfg, &source, &mut tracker, &cancel, |prepared| {
+                let res = backup_volume_source_with(&cfg, &source, &mut tracker, &cancel, None, |prepared| {
                     with_direct_session(&conn, Arc::clone(&cancel), |session| {
-                        prepared.execute(session, DEFAULT_CHECKPOINT_BYTES)
+                        prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, None)
                     })
                 });
                 (res, tracker.aborted_next_epoch_id(), BTreeMap::new())
             }
             SourceTarget::Disk(_) => {
                 let mut tracker = KernelCbtTracker::open_disk(prev_part_cbt);
-                let res = backup_disk_source_with(&cfg, &source, &mut tracker, &cancel, |prepared| {
+                let res = backup_disk_source_with(&cfg, &source, &mut tracker, &cancel, None, |prepared| {
                     with_direct_session(&conn, Arc::clone(&cancel), |session| {
-                        prepared.execute(session, DEFAULT_CHECKPOINT_BYTES)
+                        prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, None)
                     })
                 });
                 (res, None, tracker.aborted_partition_epochs().clone())
@@ -792,13 +800,7 @@ mod win_cli {
             let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
             with_direct_session(&resolved, cancel, |s| s.list_sources())?
         } else {
-            admin_call_list(&CliReq::ListSources)?
-                .into_iter()
-                .filter_map(|r| match r {
-                    CliResp::Source(s) => Some(s),
-                    _ => None,
-                })
-                .collect()
+            pipe::query_sources()?
         };
         print!("{}", format_sources_table(&rows));
         Ok(())
@@ -812,13 +814,7 @@ mod win_cli {
             let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
             with_direct_session(&resolved, cancel, |s| s.list_snapshots(&source))?
         } else {
-            admin_call_list(&CliReq::ListSnapshots { source })?
-                .into_iter()
-                .filter_map(|r| match r {
-                    CliResp::Snapshot(s) => Some(s),
-                    _ => None,
-                })
-                .collect()
+            pipe::query_snapshots(&source)?
         };
         print!("{}", format_snapshots_table(&rows));
         Ok(())
@@ -1041,14 +1037,26 @@ mod win_cli {
         })
     }
 
-    pub fn cmd_reload() -> anyhow::Result<()> {
-        match admin_call_one(&CliReq::ReloadConfig)? {
-            CliResp::Ok => {
-                println!("Reloaded strata-svc configuration.");
-                Ok(())
+    pub fn cmd_export_recovery(config_path: &Path, to: &Path, no_drivers: bool) -> anyhow::Result<()> {
+        let res = export_recovery_bundle(config_path, to, !no_drivers)?;
+        println!("Exported recovery bundle to {}:", res.dest_dir.display());
+        println!("  restore tool:  {}", res.restore_exe.display());
+        println!("  recovery.json: {}", res.recovery_json.display());
+        if let Some(dir) = &res.drivers_dir {
+            match &res.drivers_note {
+                Some(note) => println!("  drivers:       {} ({note})", dir.display()),
+                None => println!("  drivers:       {}", dir.display()),
             }
-            other => bail!("unexpected reload reply from strata-svc: {other:?}"),
+        } else {
+            println!("  drivers:       skipped (--no-drivers)");
         }
+        Ok(())
+    }
+
+    pub fn cmd_reload() -> anyhow::Result<()> {
+        pipe::request_reload()?;
+        println!("Reloaded strata-svc configuration.");
+        Ok(())
     }
 
     pub fn cmd_service(config_path: &Path, action: ServiceCmd) -> anyhow::Result<()> {
@@ -1077,7 +1085,7 @@ mod win_cli {
 
     pub fn cmd_driver(config_path: &Path, action: DriverCmd) -> anyhow::Result<()> {
         match action {
-            DriverCmd::Status => cmd_driver_status(config_path),
+            DriverCmd::Status { json } => cmd_driver_status(config_path, json),
         }
     }
 
@@ -1085,104 +1093,51 @@ mod win_cli {
         format!("{e:#}").replace(['\r', '\n'], " ")
     }
 
-    fn print_driver_volume_row(client: &KernelCbtClient, label: &str, target_display: &str, vol_ref: &str) {
-        let guid_res = refusals::resolve_volume_guid(vol_ref)
-            .or_else(|e| normalize_volume(vol_ref).ok().filter(|v| v.starts_with(r"\\?\Volume{")).ok_or(e));
-        let resolved = guid_res.and_then(|guid| KernelCbtClient::resolve_nt_device_name(&guid));
-        let nt_name = match resolved {
-            Ok(n) => n,
-            Err(e) => {
-                println!(
-                    "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} resolve-error: {}",
-                    label,
-                    target_display,
-                    "-",
-                    "error",
-                    "-",
-                    "-",
-                    "-",
-                    "-",
-                    flatten_err(&e),
-                );
-                return;
-            }
+    fn cmd_driver_status(config_path: &Path, json: bool) -> anyhow::Result<()> {
+        let (cfg, cfg_err) = match SvcConfig::load(config_path) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(e)),
         };
-        match client.query_volume_optional(&nt_name) {
-            Ok(Some(v)) => {
-                let vstate = if (v.volume_flags & STRATA_VOL_FLAG_TRACKING) != 0 { "tracking" } else { "idle" };
-                println!(
-                    "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} {}",
-                    label,
-                    target_display,
-                    nt_name,
-                    vstate,
-                    v.instance_id,
-                    v.current_epoch_id,
-                    v.volume_size_bytes,
-                    v.volsnap_flush_seq,
-                    format_volume_flags(v.volume_flags),
-                );
-            }
-            Ok(None) => {
-                println!(
-                    "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} -",
-                    label, target_display, nt_name, "not-tracked", "-", "-", "-", "-"
-                );
-            }
-            Err(e) => {
-                println!(
-                    "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} query-error: {}",
-                    label,
-                    target_display,
-                    nt_name,
-                    "error",
-                    "-",
-                    "-",
-                    "-",
-                    "-",
-                    flatten_err(&e),
-                );
-            }
-        }
-    }
 
-    fn cmd_driver_status(config_path: &Path) -> anyhow::Result<()> {
-        let Some(client) = KernelCbtClient::open_optional(true)
-            .context("opening strata-drv control device (requires Administrator privileges)")?
-        else {
-            println!("driver:           not installed (\\\\.\\MesaStrataCbt unavailable)");
+        let report = query_driver_status_report(cfg.as_ref());
+        if !report.summary.available {
+            if let Some(err) = &report.summary.error {
+                bail!("opening strata-drv control device (requires Administrator privileges): {err}");
+            }
+            if json {
+                let snap = DriverStatusSnapshot { driver: report.summary, volumes: Vec::new() };
+                println!("{}", serde_json::to_string_pretty(&snap).context("serializing driver status JSON")?);
+            } else {
+                println!("driver:           not installed (\\\\.\\MesaStrataCbt unavailable)");
+            }
             return Ok(());
-        };
+        }
 
-        let info = client.driver_info()?;
+        if json {
+            let snap = DriverStatusSnapshot {
+                driver: report.summary,
+                volumes: report.volumes.into_iter().map(|r| r.info).collect(),
+            };
+            println!("{}", serde_json::to_string_pretty(&snap).context("serializing driver status JSON")?);
+            return Ok(());
+        }
+
+        let info = report.raw_info.expect("raw_info present when driver available");
         println!("driver:           strata_drv (ABI v{})", info.abi_version);
         println!("state:            {}", driver_state_str(info.driver_flags));
         println!("flags:            {}", format_driver_flags(info.driver_flags));
         println!("BootId:           {}", format_boot_id(&info.boot_id));
         println!("BootStrikeCount:  {}", info.boot_strike_count);
         println!("attached_volumes: {}", info.attached_volume_count);
-        if (info.driver_flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 {
-            let mut notes = Vec::new();
-            if (info.driver_flags & STRATA_DRV_FLAG_DISABLED_REG) != 0 {
-                notes.push("DisableTracking=1 in registry (clear to 0 and reboot to re-enable)");
-            }
-            if (info.driver_flags & STRATA_DRV_FLAG_STRIKE_TRIPPED) != 0 {
-                notes.push("3-strike boot guard tripped (start MesaStrata to reset BootStrikeCount, then reboot)");
-            }
-            let note = if notes.is_empty() {
-                "passthrough active; backups will use Model 1A full resync".to_string()
-            } else {
-                notes.join("; ")
-            };
+        if let Some(note) = &report.summary.error {
             println!("note:             {note}");
         }
 
-        let cfg = match SvcConfig::load(config_path) {
-            Ok(c) => c,
-            Err(e) => {
+        let Some(cfg) = cfg else {
+            if let Some(e) = cfg_err {
                 println!("sources:          unavailable ({})", flatten_err(&e));
-                return Ok(());
             }
+            return Ok(());
         };
         if cfg.sources.is_empty() {
             println!("sources:          none configured");
@@ -1194,77 +1149,26 @@ mod win_cli {
             "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} FLAGS",
             "SOURCE", "TARGET", "NT DEVICE", "STATE", "INSTANCE", "EPOCH", "SIZE", "FLUSHES"
         );
-        for (name, src) in &cfg.sources {
-            match src.target() {
-                Ok(SourceTarget::Volume(vol)) => {
-                    let target_display = normalize_volume(vol).unwrap_or_else(|_| vol.to_string());
-                    print_driver_volume_row(&client, name, &target_display, vol);
-                }
-                Ok(SourceTarget::Disk(sel)) => {
-                    let disk_display = src.status_target();
-                    let probed =
-                        resolve_disk_selector(sel).and_then(|(disk_num, is_sys)| probe_disk_layout(disk_num, is_sys));
-                    let probed = match probed {
-                        Ok(p) => p,
-                        Err(e) => {
-                            println!(
-                                "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} probe-error: {}",
-                                name,
-                                disk_display,
-                                "-",
-                                "error",
-                                "-",
-                                "-",
-                                "-",
-                                "-",
-                                flatten_err(&e),
-                            );
-                            continue;
-                        }
-                    };
-                    let mut printed = false;
-                    for part in &probed.layout.partitions {
-                        let is_cbt_fs = part
-                            .filesystem
-                            .as_deref()
-                            .is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
-                            || part.role == PartitionRole::WindowsOs;
-                        let Some(vol_guid) = part.backup_volume_guid.as_deref().filter(|_| is_cbt_fs) else {
-                            continue;
-                        };
-                        printed = true;
-                        let mount_display = probed
-                            .volumes
-                            .iter()
-                            .find(|v| v.volume_guid.eq_ignore_ascii_case(vol_guid))
-                            .and_then(|v| v.mount_points.first())
-                            .cloned()
-                            .unwrap_or_else(|| part.part_name.clone());
-                        let label = format!("{name}/{}", part.part_name);
-                        print_driver_volume_row(&client, &label, &mount_display, vol_guid);
-                    }
-                    if !printed {
-                        println!(
-                            "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} no NTFS/ReFS partitions",
-                            name, disk_display, "-", "resync-only", "-", "-", "-", "-"
-                        );
-                    }
-                }
-                Err(e) => {
-                    println!(
-                        "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} config-error: {}",
-                        name,
-                        "-",
-                        "-",
-                        "error",
-                        "-",
-                        "-",
-                        "-",
-                        "-",
-                        flatten_err(&e),
-                    );
-                }
-            }
+        for row in &report.volumes {
+            let label = match &row.info.partition {
+                Some(part) => format!("{}/{part}", row.info.source),
+                None => row.info.source.clone(),
+            };
+            let nt = row.nt_device.as_deref().unwrap_or("-");
+            let (inst, epoch, size, flushes) = if let Some(flush_seq) = row.flush_seq {
+                (
+                    row.info.generation.to_string(),
+                    row.info.epoch_id.to_string(),
+                    row.info.size_bytes.to_string(),
+                    flush_seq.to_string(),
+                )
+            } else {
+                ("-".into(), "-".into(), "-".into(), "-".into())
+            };
+            println!(
+                "{:<20} {:<16} {:<26} {:<12} {:<10} {:<8} {:<14} {:<8} {}",
+                label, row.info.volume, nt, row.info.state, inst, epoch, size, flushes, row.flags_text
+            );
         }
         Ok(())
     }
@@ -1304,7 +1208,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(windows)]
         Cmd::Remove { source } => win_cli::cmd_remove(&cli.config, source),
         #[cfg(windows)]
-        Cmd::Status => win_cli::cmd_status(),
+        Cmd::Status { json } => win_cli::cmd_status(json),
         #[cfg(windows)]
         Cmd::Backup { source, standalone } => win_cli::cmd_backup(&cli.config, source, standalone),
         #[cfg(windows)]
@@ -1329,14 +1233,31 @@ fn main() -> anyhow::Result<()> {
             )
         }
         #[cfg(windows)]
+        Cmd::ExportRecovery { to, no_drivers } => win_cli::cmd_export_recovery(&cli.config, &to, no_drivers),
+        #[cfg(windows)]
         Cmd::Reload => win_cli::cmd_reload(),
         #[cfg(windows)]
         Cmd::Service { action } => win_cli::cmd_service(&cli.config, action),
         #[cfg(windows)]
         Cmd::Driver { action } => win_cli::cmd_driver(&cli.config, action),
         #[cfg(not(windows))]
-        Cmd::Driver { action: DriverCmd::Status } => {
-            println!("strata-drv is Windows-only (kernel CBT driver is not available on this platform).");
+        Cmd::Driver { action: DriverCmd::Status { json } } => {
+            if json {
+                let snap = strata_svc::ipc::DriverStatusSnapshot {
+                    driver: strata_svc::ipc::DriverSummary {
+                        available: false,
+                        version: 0,
+                        boot_id: None,
+                        strike_count: 0,
+                        disable_tracking: false,
+                        error: Some("strata-drv is Windows-only".into()),
+                    },
+                    volumes: Vec::new(),
+                };
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!("strata-drv is Windows-only (kernel CBT driver is not available on this platform).");
+            }
             Ok(())
         }
         #[cfg(not(windows))]
