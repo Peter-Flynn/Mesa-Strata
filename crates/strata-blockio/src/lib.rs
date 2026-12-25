@@ -8,6 +8,7 @@ pub use restore::{BlockVerifyStats, verify_target};
 pub use resync::{
     BlockWriteBatcher, BlockWriteSink, ResyncConfig, ResyncSink, ResyncSource, ResyncStats, WindowBatcher, resync,
 };
+pub use store::{BlockVerifyReport, VerifyMode};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

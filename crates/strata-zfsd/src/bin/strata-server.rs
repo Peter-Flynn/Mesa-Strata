@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use strata_proto::crypto::Ed25519Seed;
-use strata_zfsd::admin;
+use strata_zfsd::admin::{self, ScrubVerifyMode};
 use strata_zfsd::config::ServerConfig;
+use strata_zfsd::mountd::MountClient;
 
 #[derive(Parser)]
 #[command(about = "Strata server administration")]
@@ -37,12 +38,28 @@ enum Cmd {
         #[arg(long)]
         admin_socket: Option<PathBuf>,
     },
-    /// Lists every source with its newest snapshot.
-    Status,
+    /// Lists pool health and every source with its newest snapshot.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Logs stale sources and exits 1 if there are any.
     CheckStale {
         #[arg(long)]
         textfile: Option<PathBuf>,
+    },
+    /// Checks pool scrub health and optionally verifies block/disk manifests over RO clones.
+    ScrubReport {
+        #[arg(long, default_value = "35d")]
+        max_scrub_age: String,
+        #[arg(long, conflicts_with = "verify_data")]
+        verify_manifests: bool,
+        #[arg(long, conflicts_with = "verify_manifests")]
+        verify_data: bool,
+        #[arg(long)]
+        textfile: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Destroys a source's dataset and every snapshot of it.
     Forget {
@@ -100,16 +117,47 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Cmd::Status => {
+        Cmd::Status { json } => {
             let cfg = ServerConfig::load(&args.config)?;
             let zfs = strata_zfs::Real::default();
-            print!("{}", admin::status_table(&admin::collect(&cfg, &zfs)?, strata_proto::names::unix_now()));
+            let now = strata_proto::names::unix_now();
+            let report = admin::status_report(&cfg, &zfs)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report.to_json(now))?);
+            } else {
+                print!("{}", report.render_text(now));
+            }
             Ok(())
         }
         Cmd::CheckStale { textfile } => {
             let cfg = ServerConfig::load(&args.config)?;
             let zfs = strata_zfs::Real::default();
             if admin::check_stale(&cfg, &zfs, textfile.as_deref())? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Cmd::ScrubReport { max_scrub_age, verify_manifests, verify_data, textfile, json } => {
+            let cfg = ServerConfig::load(&args.config)?;
+            let max_age_secs = admin::parse_max_scrub_age(&max_scrub_age)?;
+            let verify_mode = if verify_data {
+                ScrubVerifyMode::Data
+            } else if verify_manifests {
+                ScrubVerifyMode::Manifests
+            } else {
+                ScrubVerifyMode::None
+            };
+            let zfs = strata_zfs::Real::default();
+            let mount = MountClient::for_config(&cfg, &zfs);
+            let now = strata_proto::names::unix_now();
+            let report =
+                admin::execute_scrub_report(&cfg, &zfs, &mount, max_age_secs, verify_mode, textfile.as_deref(), now)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", admin::scrub_report_text(&report, now));
+            }
+            if !report.ok {
                 std::process::exit(1);
             }
             Ok(())

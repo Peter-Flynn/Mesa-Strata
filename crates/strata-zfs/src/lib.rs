@@ -191,6 +191,74 @@ pub enum Delegation {
     Grant { scope: AllowScope, target: AllowTarget, perms: String },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ScanFunction {
+    None,
+    Scrub,
+    Resilver,
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ScanState {
+    None,
+    Scanning,
+    Finished,
+    Canceled,
+    Other(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VdevErrorSummary {
+    pub read: u64,
+    pub write: u64,
+    pub checksum: u64,
+    pub unhealthy_vdevs: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PoolScrubStatus {
+    pub pool: String,
+    pub state: String,
+    pub error_count: u64,
+    pub scan_function: ScanFunction,
+    pub scan_state: ScanState,
+    pub scan_start_unix: Option<i64>,
+    pub scan_end_unix: Option<i64>,
+    pub scan_to_examine: u64,
+    pub scan_examined: u64,
+    pub scan_errors: u64,
+    pub scan_repaired: u64,
+    pub vdev_errors: VdevErrorSummary,
+}
+
+impl PoolScrubStatus {
+    pub fn online_never_scrubbed(pool: impl Into<String>) -> Self {
+        Self {
+            pool: pool.into(),
+            state: "ONLINE".to_string(),
+            error_count: 0,
+            scan_function: ScanFunction::None,
+            scan_state: ScanState::None,
+            scan_start_unix: None,
+            scan_end_unix: None,
+            scan_to_examine: 0,
+            scan_examined: 0,
+            scan_errors: 0,
+            scan_repaired: 0,
+            vdev_errors: VdevErrorSummary::default(),
+        }
+    }
+}
+
+pub fn valid_pool_name(pool: &str) -> bool {
+    !pool.is_empty()
+        && !pool.starts_with('-')
+        && pool != "."
+        && pool != ".."
+        && pool.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
 pub trait Zfs: Send + Sync {
     fn exists(&self, ds: &str) -> Result<bool>;
     fn dataset_type(&self, ds: &str) -> Result<DsType>;
@@ -249,6 +317,7 @@ pub trait Zfs: Send + Sync {
     fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> Result<()>;
     /// Rolls `ds` back to its most recent snapshot without destroying any snapshots.
     fn rollback(&self, ds: &str) -> Result<()>;
+    fn pool_scrub_status(&self, pool: &str) -> Result<PoolScrubStatus>;
     fn dataset_dir(&self, _ds: &str) -> Option<PathBuf> {
         None
     }

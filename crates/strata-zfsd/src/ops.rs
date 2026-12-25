@@ -616,6 +616,43 @@ impl RoClone {
     }
 }
 
+/// Panic-safe RAII guard ensuring an RO `_clones` mount is always unmounted and destroyed.
+/// Callers must declare any `BlockStore` opened from `dir_fd()` after the guard so file handles
+/// drop strictly before unmount.
+pub struct RoCloneGuard<'a> {
+    zfs: &'a dyn Zfs,
+    mount: &'a MountClient,
+    clone: Option<RoClone>,
+}
+
+impl<'a> RoCloneGuard<'a> {
+    pub fn create(
+        zfs: &'a dyn Zfs,
+        mount: &'a MountClient,
+        clones_root: &str,
+        origin_snap: &str,
+    ) -> anyhow::Result<Self> {
+        let clone = RoClone::create(zfs, mount, clones_root, origin_snap)?;
+        Ok(Self { zfs, mount, clone: Some(clone) })
+    }
+
+    pub fn dir_fd(&self) -> BorrowedFd<'_> {
+        self.clone.as_ref().expect("active RoCloneGuard").dir_fd.as_fd()
+    }
+
+    pub fn clone_ds(&self) -> &str {
+        &self.clone.as_ref().expect("active RoCloneGuard").clone_ds
+    }
+}
+
+impl Drop for RoCloneGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(clone) = self.clone.take() {
+            clone.close(self.zfs, self.mount);
+        }
+    }
+}
+
 pub fn set_files_readonly(dir_fd: BorrowedFd<'_>) -> anyhow::Result<()> {
     let mode = Mode::from_raw_mode(0o400);
     for name in ["data", "hashes", "hashes.l1"] {

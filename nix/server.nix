@@ -201,6 +201,33 @@ in
         description = "Absolute path where strata-stale.service (running as strata-zfs) writes node_exporter textfile metrics.";
       };
     };
+    scrubReport = {
+      onCalendar = mkOption {
+        type = types.str;
+        default = "daily";
+        description = "Systemd calendar schedule for strata-scrub-report.timer.";
+      };
+      maxScrubAge = mkOption {
+        type = types.str;
+        default = "35d";
+        description = "Maximum allowed age since the last completed pool scrub before alerting.";
+      };
+      verify = mkOption {
+        type = types.enum [
+          "none"
+          "manifests"
+          "data"
+        ];
+        default = "manifests";
+        description = "RO snapshot verification mode for block and disk head snapshots: none, manifests (L0/L1 + layout.json), or data (full data hash check).";
+      };
+      textfile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/var/lib/prometheus-node-exporter-text-files/strata-scrub.prom";
+        description = "Absolute path where strata-scrub-report.service (running as strata-zfs) writes node_exporter textfile metrics.";
+      };
+    };
   };
 
   config = mkIf cfg.enable {
@@ -212,6 +239,17 @@ in
       {
         assertion = cfg.staleCheck.textfile == null || lib.hasPrefix "/" cfg.staleCheck.textfile;
         message = "services.strata.server.staleCheck.textfile must be an absolute path.";
+      }
+      {
+        assertion = cfg.scrubReport.textfile == null || lib.hasPrefix "/" cfg.scrubReport.textfile;
+        message = "services.strata.server.scrubReport.textfile must be an absolute path.";
+      }
+      {
+        assertion =
+          cfg.scrubReport.textfile == null
+          || cfg.staleCheck.textfile == null
+          || cfg.scrubReport.textfile != cfg.staleCheck.textfile;
+        message = "services.strata.server.scrubReport.textfile must be distinct from services.strata.server.staleCheck.textfile.";
       }
     ]
     ++ lib.mapAttrsToList (n: c: {
@@ -430,6 +468,61 @@ in
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = cfg.staleCheck.onCalendar;
+        Persistent = true;
+      };
+    };
+
+    systemd.services.strata-scrub-report = {
+      description = "Strata pool scrub health and RO manifest verification";
+      requires =
+        [
+          "zfs-import.target"
+          "strata-init.service"
+        ]
+        ++ lib.optionals (cfg.scrubReport.verify != "none") [
+          "strata-mountd.socket"
+        ];
+      after =
+        [
+          "zfs-import.target"
+          "strata-init.service"
+        ]
+        ++ lib.optionals (cfg.scrubReport.verify != "none") [
+          "strata-mountd.socket"
+        ];
+      path = [ zfsPkg ];
+      serviceConfig = hardening // {
+        Type = "oneshot";
+        User = "strata-zfs";
+        Group = "strata-zfs";
+        DeviceAllow = [ "/dev/zfs rw" ];
+        DevicePolicy = "closed";
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        ReadWritePaths = lib.optional (cfg.scrubReport.textfile != null) (
+          builtins.dirOf cfg.scrubReport.textfile
+        );
+        ExecStart = utils.escapeSystemdExecArgs (
+          [
+            "${cfg.package}/bin/strata-server"
+            "--config"
+            "/etc/strata/server.json"
+            "scrub-report"
+            "--max-scrub-age"
+            cfg.scrubReport.maxScrubAge
+          ]
+          ++ lib.optional (cfg.scrubReport.verify == "manifests") "--verify-manifests"
+          ++ lib.optional (cfg.scrubReport.verify == "data") "--verify-data"
+          ++ lib.optionals (cfg.scrubReport.textfile != null) [
+            "--textfile"
+            cfg.scrubReport.textfile
+          ]
+        );
+      };
+    };
+    systemd.timers.strata-scrub-report = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = cfg.scrubReport.onCalendar;
         Persistent = true;
       };
     };

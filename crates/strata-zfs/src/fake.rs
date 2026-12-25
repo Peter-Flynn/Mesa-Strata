@@ -29,8 +29,8 @@ use strata_zstream::writer::{Begin, StreamWriter};
 use strata_zstream::{Expect, Validator};
 
 use crate::{
-    AllowScope, AllowTarget, Bookmark, Delegation, DsType, Job, Receiving, RecvOpts, Result, SendFlags, Snap, Zfs,
-    ZfsError,
+    AllowScope, AllowTarget, Bookmark, Delegation, DsType, Job, PoolScrubStatus, Receiving, RecvOpts, Result,
+    SendFlags, Snap, Zfs, ZfsError, valid_pool_name,
 };
 
 const CHUNK: usize = 128 * 1024;
@@ -161,6 +161,7 @@ struct State {
     guid_seed: u64,
     guid_counter: u64,
     datasets: BTreeMap<String, Ds>,
+    pools: BTreeMap<String, PoolScrubStatus>,
 }
 
 impl State {
@@ -378,6 +379,16 @@ impl Fake {
 
     pub fn has_partial(&self, ds: &str) -> Result<bool> {
         self.with(|st| Ok(st.datasets.get(ds).is_some_and(|d| d.partial.is_some())))
+    }
+
+    pub fn set_pool_scrub_status(&self, status: PoolScrubStatus) -> Result<()> {
+        if !valid_pool_name(&status.pool) {
+            return Err(ZfsError::Failed(format!("invalid pool name {:?}", status.pool)));
+        }
+        self.with(|st| {
+            st.pools.insert(status.pool.clone(), status);
+            Ok(())
+        })
     }
 }
 
@@ -1244,6 +1255,13 @@ impl Zfs for Fake {
             }
             Ok(())
         })
+    }
+
+    fn pool_scrub_status(&self, pool: &str) -> Result<PoolScrubStatus> {
+        if !valid_pool_name(pool) {
+            return Err(ZfsError::Failed(format!("invalid pool name {pool:?}")));
+        }
+        self.with(|st| Ok(st.pools.get(pool).cloned().unwrap_or_else(|| PoolScrubStatus::online_never_scrubbed(pool))))
     }
 
     fn dataset_dir(&self, ds: &str) -> Option<PathBuf> {

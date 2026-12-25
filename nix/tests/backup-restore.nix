@@ -248,6 +248,7 @@ in
             dailies = 0;
           };
           staleCheck.textfile = "/var/lib/strata-metrics/strata.prom";
+          scrubReport.textfile = "/var/lib/strata-metrics/strata-scrub.prom";
           clients.client = {
             publicKeys = [
               clientPub1
@@ -327,6 +328,7 @@ in
 
   testScript = ''
     import base64
+    import json
     import os
     import tempfile
 
@@ -769,7 +771,7 @@ in
         out = client.fail(f"strata --restore-token '{tok}' sources 2>&1")
         assert "AuthFailed" in out, out
 
-    with subtest("multi-dataset disk source: depth-2 mountd, atomic lzc_snapshot, strata-restore full+delta, rebase, prune, forget"):
+    with subtest("multi-dataset disk source: depth-2 mountd, atomic lzc_snapshot, strata-restore full+delta, rebase, prune"):
         g1 = server.succeed("/etc/strata-disk-push.py push sysdisk 0x11 0x22").strip()
         assert g1.endswith("-g1"), g1
         g2 = server.succeed("/etc/strata-disk-push.py push sysdisk 0x11 0x33 /tmp/disk-exp").strip()
@@ -861,6 +863,67 @@ in
             kept = server.succeed(f"zfs list -H -t snapshot -o name -s createtxg {ds}").split()
             assert len(kept) == 3 and kept[-1].endswith("-g6"), (ds, kept)
 
+    with subtest("server scrub report & RO manifest verification"):
+        # Pre-scrub: pool has never been scrubbed, so scrub-report flags never-scrubbed and exits 1.
+        rc, pre_out = server.execute("strata-server scrub-report --json 2>/tmp/scrub-pre.err")
+        assert rc == 1, f"expected pre-scrub exit 1, got {rc}: {pre_out}"
+        pre = json.loads(pre_out)
+        assert not pre["ok"] and pre["poolOnline"] and pre["scrubStale"], pre
+        assert server.succeed("cat /tmp/scrub-pre.err").startswith("<4>")
+
+        # Run a real ZFS scrub and execute the hardened non-root strata-scrub-report.service.
+        server.succeed("zpool scrub -w tank")
+        server.succeed("systemctl start strata-scrub-report.service")
+        assert server.succeed("systemctl show -p User --value strata-scrub-report.service").strip() == "strata-zfs"
+        assert server.succeed("stat -c %a /var/lib/strata-metrics/strata-scrub.prom").strip() == "644"
+        prom = server.succeed("cat /var/lib/strata-metrics/strata-scrub.prom")
+        assert 'strata_pool_online{pool="tank"} 1' in prom, prom
+        assert 'strata_pool_scrub_stale{pool="tank"} 0' in prom, prom
+        assert 'strata_manifest_verify_ok{client="client",source="vmimg"} 1' in prom, prom
+        assert 'strata_manifest_verify_ok{client="client",source="sysdisk"} 1' in prom, prom
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+
+        # Enriched status includes pool health / last-scrub summary in both text and JSON modes.
+        st_txt = server.succeed("strata-server status")
+        assert "pool tank: ONLINE" in st_txt and "last scrub:" in st_txt, st_txt
+        st_json = json.loads(server.succeed("strata-server status --json"))
+        assert st_json["pool"]["state"] == "ONLINE" and st_json["pool"]["scan_state"] == "Finished", st_json
+
+        # Full-data RO verification across all block and disk head snapshots.
+        full_out = server.succeed("strata-server scrub-report --verify-data --json 2>/tmp/scrub-data.err")
+        full_rep = json.loads(full_out)
+        assert full_rep["ok"] and not full_rep["scrubStale"], full_rep
+        by_src = {(m["client"], m["source"]): m for m in full_rep["manifests"]}
+        assert by_src[("client", "vmimg")]["ok"] and by_src[("client", "vmimg")]["blocksChecked"] > 0, by_src
+        assert by_src[("client", "sysdisk")]["ok"] and len(by_src[("client", "sysdisk")]["partitions"]) == 2, by_src
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+
+        # Negative corruption check: corrupt hashes.l1 on a scratch block dataset and confirm exit 1.
+        server.succeed(
+            "zfs create -o recordsize=64K -o direct=disabled -o compression=zstd-3 -o checksum=blake3 tank/strata/client/blk/corrupttest",
+            "cp /var/lib/strata/blk/client/sysdisk.g3/p1_esp/data /var/lib/strata/blk/client/sysdisk.g3/p1_esp/hashes /var/lib/strata/blk/client/sysdisk.g3/p1_esp/hashes.l1 /var/lib/strata/blk/client/corrupttest/",
+            "chmod 0600 /var/lib/strata/blk/client/corrupttest/hashes.l1",
+            "printf '\\xde\\xad\\xbe\\xef\\xca\\xfe\\xba\\xbe' | dd of=/var/lib/strata/blk/client/corrupttest/hashes.l1 bs=1 seek=64 count=8 conv=notrunc status=none",
+            "chown -R strata-zfs:strata-zfs /var/lib/strata/blk/client/corrupttest",
+            "chmod 0700 /var/lib/strata/blk/client/corrupttest",
+            "chmod 0400 /var/lib/strata/blk/client/corrupttest/data /var/lib/strata/blk/client/corrupttest/hashes /var/lib/strata/blk/client/corrupttest/hashes.l1",
+            "zfs snapshot tank/strata/client/blk/corrupttest@strata-20261225T000000Z-g1",
+        )
+        rc, bad_out = server.execute("strata-server scrub-report --verify-manifests --json 2>/tmp/scrub-bad.err")
+        assert rc == 1, f"expected corrupted manifest exit 1, got {rc}: {bad_out}"
+        bad_rep = json.loads(bad_out)
+        assert not bad_rep["ok"], bad_rep
+        bad_by_src = {(m["client"], m["source"]): m for m in bad_rep["manifests"]}
+        assert not bad_by_src[("client", "corrupttest")]["ok"] and bad_by_src[("client", "corrupttest")]["l1MismatchCount"] >= 1, bad_by_src
+        assert bad_by_src[("client", "sysdisk")]["ok"] and bad_by_src[("client", "vmimg")]["ok"], bad_by_src
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
+        server.succeed(
+            "strata-server forget client/corrupttest --yes",
+            "rm -f /tmp/scrub-pre.err /tmp/scrub-data.err /tmp/scrub-bad.err",
+        )
+        server.fail("zfs list tank/strata/client/blk/corrupttest")
+
+    with subtest("forget multi-dataset disk source"):
         server.succeed("strata-server forget client/sysdisk --yes")
         server.fail("zfs list tank/strata/client/blk/sysdisk.g3")
         assert "sysdisk" not in server.succeed("strata-server status")
