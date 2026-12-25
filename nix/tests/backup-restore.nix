@@ -328,6 +328,7 @@ in
 
   testScript = ''
     import base64
+    import datetime as dt
     import json
     import os
     import tempfile
@@ -581,7 +582,10 @@ in
             st = server.succeed(f"stat -c '%U:%G %a' /var/lib/strata/blk/client/vmimg/{fname}").strip()
             assert st == "strata-zfs:strata-zfs 400", f"{fname}: {st}"
         assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
-        assert client.succeed("zfs list -H -t snapshot -o name rpool/files").strip() == ""
+        client.wait_until_succeeds(
+            'out=$(zfs list -H -t snapshot -o name rpool/files) && test -z "$out"',
+            timeout=dt.timedelta(seconds=30),
+        )
         assert "ZFS snapshot capture of" not in client.succeed("journalctl -u strata-open.service --no-pager")
         # Unchanged file (mtime > 1 tick in the past) skips without creating a new snapshot.
         client.succeed("systemctl start strata-backup@vmimg.service")

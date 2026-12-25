@@ -54,6 +54,7 @@ rustPlatform.buildRustPackage {
       ! grep -qa STRATA_FAULT "$out/bin/$bin"
     done
     readelf -d "$out/bin/strata-zfsd" | grep -q libzfs_core
+    readelf -d "$out/bin/strata-server" | grep -q libzfs_core
     readelf -d "$out/bin/strata" | grep -q libzfs_core
   '';
 

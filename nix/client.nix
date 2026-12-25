@@ -69,6 +69,24 @@ let
     ProtectKernelModules = true;
     ProtectKernelLogs = true;
     RestrictNamespaces = true;
+    LockPersonality = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+  };
+
+  # Host-mount-namespace hardening for root helpers (strata-client-init, strata-open).
+  # Omit mount-namespace directives (ProtectSystem, ProtectHome, PrivateMounts, PrivateTmp)
+  # so temporary ZFS/LVM/btrfs snapshot mounts and FIFREEZE operate on host filesystems
+  # without systemd MS_SLAVE mount-namespace isolation.
+  rootHardening = {
+    PrivateNetwork = true;
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    NoNewPrivileges = true;
+    MemoryDenyWriteExecute = true;
+    SystemCallArchitectures = "native";
+    RestrictNamespaces = true;
+    LockPersonality = true;
+    RestrictRealtime = true;
   };
 
   sourceModule = {
@@ -163,7 +181,7 @@ in
       default = { };
     };
     nice = mkOption {
-      type = types.int;
+      type = types.ints.between (-20) 19;
       default = 10;
     };
     ioSchedulingPriority = mkOption {
@@ -236,14 +254,9 @@ in
       after = [ "zfs-import.target" ];
       path = [ zfsPkg ];
       restartTriggers = [ clientJson ];
-      serviceConfig = {
+      serviceConfig = rootHardening // {
         Type = "oneshot";
         RemainAfterExit = true;
-        PrivateNetwork = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        MemoryDenyWriteExecute = true;
-        SystemCallArchitectures = "native";
-        RestrictNamespaces = true;
       };
       script = lib.concatMapStringsSep "\n" (
         s: "zfs allow -u strata ${delegation} ${lib.escapeShellArg s.dataset}"
@@ -262,8 +275,6 @@ in
       };
     };
 
-    # Runs in the host mount namespace so temporary ZFS/LVM/btrfs snapshot mounts and FIFREEZE
-    # operate on host filesystems without systemd MS_SLAVE mount-namespace isolation.
     systemd.services.strata-open = mkIf hasBlockSources {
       description = "Strata client root opener helper for file and block-device sources";
       requires = [ "strata-open.socket" ];
@@ -274,13 +285,8 @@ in
         pkgs.lvm2
         pkgs.btrfs-progs
       ];
-      serviceConfig = {
+      serviceConfig = rootHardening // {
         ExecStart = "${cfg.package}/bin/strata-open --config /etc/strata/client.json --client-user strata";
-        PrivateNetwork = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        MemoryDenyWriteExecute = true;
-        SystemCallArchitectures = "native";
-        RestrictNamespaces = true;
         RuntimeDirectory = "strata-open";
         RuntimeDirectoryMode = "0700";
         RuntimeDirectoryPreserve = "yes";
@@ -302,7 +308,6 @@ in
 
     systemd.services."strata-client-net@" = {
       description = "Strata client network half (one backup, zero keys)";
-      restartTriggers = [ clientJson ];
       serviceConfig = hardening // {
         ExecStart = "${cfg.package}/bin/strata --config /etc/strata/client.json net";
         DynamicUser = true;

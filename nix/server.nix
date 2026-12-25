@@ -73,6 +73,24 @@ let
     ProtectKernelModules = true;
     ProtectKernelLogs = true;
     RestrictNamespaces = true;
+    LockPersonality = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+  };
+
+  # Host-mount-namespace hardening for root helpers (strata-init, strata-mountd).
+  # Omit mount-namespace directives (ProtectSystem, ProtectHome, PrivateMounts, PrivateTmp)
+  # because systemd downgrades propagation to MS_SLAVE in any mount namespace, which would
+  # hide `zfs mount` results from the host namespace and break host tools / forget unmounts.
+  rootHardening = {
+    PrivateNetwork = true;
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    NoNewPrivileges = true;
+    MemoryDenyWriteExecute = true;
+    SystemCallArchitectures = "native";
+    RestrictNamespaces = true;
+    LockPersonality = true;
+    RestrictRealtime = true;
   };
 
   blockSourceModule = {
@@ -292,15 +310,10 @@ in
       before = [ "strata-zfsd.service" ];
       restartTriggers = [ serverJson ];
       path = [ zfsPkg ];
-      serviceConfig = {
+      serviceConfig = rootHardening // {
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = "${cfg.package}/bin/strata-init --config /etc/strata/server.json";
-        PrivateNetwork = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        MemoryDenyWriteExecute = true;
-        SystemCallArchitectures = "native";
-        RestrictNamespaces = true;
       };
     };
 
@@ -343,9 +356,6 @@ in
       };
     };
 
-    # Omit mount-namespace directives (ProtectSystem, ProtectHome, PrivateMounts, PrivateTmp)
-    # because systemd downgrades propagation to MS_SLAVE in any mount namespace, which would
-    # hide `zfs mount` results from the host namespace and break host tools / forget unmounts.
     systemd.services.strata-mountd = {
       description = "Strata ZFS mount helper for block datasets and RO snapshot clones";
       requires = [ "strata-mountd.socket" ];
@@ -354,7 +364,7 @@ in
         "zfs-import.target"
       ];
       path = [ zfsPkg ];
-      serviceConfig = {
+      serviceConfig = rootHardening // {
         ExecStart = utils.escapeSystemdExecArgs [
           "${cfg.package}/bin/strata-mountd"
           "--pool"
@@ -362,11 +372,6 @@ in
           "--zfs-user"
           "strata-zfs"
         ];
-        PrivateNetwork = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        MemoryDenyWriteExecute = true;
-        SystemCallArchitectures = "native";
-        RestrictNamespaces = true;
         RuntimeDirectory = "strata-mountd";
         RuntimeDirectoryMode = "0700";
         RuntimeDirectoryPreserve = "yes";
@@ -439,6 +444,10 @@ in
 
     systemd.services.strata-stale = {
       description = "Strata staleness check";
+      requires = [
+        "zfs-import.target"
+        "strata-init.service"
+      ];
       after = [
         "zfs-import.target"
         "strata-init.service"

@@ -7,10 +7,8 @@ let
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
-      ../Cargo.toml
       ../rustfmt.toml
       ../crates
-      ../fuzz/Cargo.toml
       ../fuzz/fuzz_targets
     ];
   };
