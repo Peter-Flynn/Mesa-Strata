@@ -9,7 +9,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).ProviderPath
 $cargoTomlPath = Join-Path $repoRoot 'Cargo.toml'
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -53,7 +53,7 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 if (-not (Test-Path -LiteralPath $OutDir)) {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 }
-$outDirResolved = (Resolve-Path -LiteralPath $OutDir).Path
+$outDirResolved = (Resolve-Path -LiteralPath $OutDir).ProviderPath
 
 function Invoke-External {
     param(
@@ -63,15 +63,38 @@ function Invoke-External {
     $prevPref = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $global:LASTEXITCODE = 0
+        # Sentinel -1 catches failed launches under Continue where LASTEXITCODE is not updated.
+        $global:LASTEXITCODE = -1
         & $Command
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevPref
     }
+    if ($null -eq $exitCode -or $exitCode -eq -1) {
+        throw "$Label failed to launch or exited with -1."
+    }
     if ($exitCode -ne 0) {
         throw "$Label failed with exit code $exitCode."
     }
+}
+
+function Invoke-NativeCapture {
+    param([Parameter(Mandatory = $true)][scriptblock]$Command)
+    $prevPref = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        # Sentinel -1 catches failed launches under Continue where LASTEXITCODE is not updated.
+        $global:LASTEXITCODE = -1
+        $out = @(& $Command 2>&1)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($null -eq $code -or $code -eq -1) {
+        $detail = ($out | Out-String).Trim()
+        throw "Native command failed to launch or exited with -1: $detail"
+    }
+    return [pscustomobject]@{ ExitCode = [int]$code; Lines = $out }
 }
 
 function Resolve-DumpbinPath {
@@ -83,17 +106,11 @@ function Resolve-DumpbinPath {
     if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
         if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
-            $prevPref = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                $global:LASTEXITCODE = 0
-                $vsLines = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>&1)
-                $vsExit = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $prevPref
+            $vsRes = Invoke-NativeCapture -Command {
+                & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
             }
-            $vsPaths = @($vsLines | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
-            if ($vsExit -eq 0 -and $vsPaths.Count -gt 0) {
+            $vsPaths = @($vsRes.Lines | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
+            if ($vsRes.ExitCode -eq 0 -and $vsPaths.Count -gt 0) {
                 $msvcRoot = Join-Path $vsPaths[0] 'VC\Tools\MSVC'
                 if (Test-Path -LiteralPath $msvcRoot -PathType Container) {
                     $candidates = @(
@@ -128,21 +145,13 @@ function Assert-DllImports {
         [Parameter(Mandatory = $true)][string]$ForbiddenPattern,
         [Parameter(Mandatory = $true)][string]$ProfileName
     )
-    $prevPref = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $global:LASTEXITCODE = 0
-        $lines = & $DumpbinPath /imports $ExePath 2>&1
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevPref
-    }
-    if ($exitCode -ne 0) {
-        throw "dumpbin /imports failed ($exitCode) for '$ExePath':`n$($lines | Out-String)"
+    $dumpRes = Invoke-NativeCapture -Command { & $DumpbinPath /imports $ExePath }
+    if ($dumpRes.ExitCode -ne 0) {
+        throw "dumpbin /imports failed ($($dumpRes.ExitCode)) for '$ExePath':`n$($dumpRes.Lines | Out-String)"
     }
 
     $dlls = New-Object System.Collections.Generic.List[string]
-    foreach ($line in $lines) {
+    foreach ($line in $dumpRes.Lines) {
         if (([string]$line) -match '^\s+([^\s\\/:]+\.dll)\s*$') {
             $dlls.Add($Matches[1])
         }
@@ -159,8 +168,9 @@ function Assert-DllImports {
 }
 
 $targetTriple = 'x86_64-pc-windows-msvc'
+$defaultTargetDir = Join-Path $repoRoot 'target'
 $winreTargetDir = Join-Path $repoRoot 'target-winre'
-$svcReleaseDir = Join-Path (Join-Path (Join-Path $repoRoot 'target') $targetTriple) 'release'
+$svcReleaseDir = Join-Path (Join-Path $defaultTargetDir $targetTriple) 'release'
 $winreReleaseDir = Join-Path (Join-Path $winreTargetDir $targetTriple) 'release'
 
 if (-not $SkipBuild) {
@@ -170,33 +180,34 @@ if (-not $SkipBuild) {
 
     Push-Location -LiteralPath $repoRoot
     try {
-        # Clear caller-provided RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS (which takes precedence
-        # over RUSTFLAGS in Cargo) so +crt-static applies exclusively to strata-restore.
-        $prevRustFlags = $env:RUSTFLAGS
-        $prevEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
+        # Clear all Cargo rustflags env vars so +crt-static applies exclusively to strata-restore.
+        $rustFlagsVars = @(
+            'RUSTFLAGS',
+            'CARGO_ENCODED_RUSTFLAGS',
+            'CARGO_BUILD_RUSTFLAGS',
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS'
+        )
+        $savedRustFlags = @{}
+        foreach ($varName in $rustFlagsVars) {
+            $savedRustFlags[$varName] = [Environment]::GetEnvironmentVariable($varName, 'Process')
+        }
         try {
-            Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
-            Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
-            Write-Host "Building strata-svc, strata-cli, and strata-ui (--release, $targetTriple)..."
+            foreach ($varName in $rustFlagsVars) {
+                [Environment]::SetEnvironmentVariable($varName, $null, 'Process')
+            }
+            Write-Host "Building strata-svc, strata-cli, and strata-ui (--release, $targetTriple, target-dir=$defaultTargetDir)..."
             Invoke-External -Label 'cargo build (strata-svc, strata-ui)' -Command {
-                & cargo build --release --target $targetTriple -p strata-svc -p strata-ui
+                & cargo build --release --target $targetTriple --target-dir $defaultTargetDir -p strata-svc -p strata-ui
             }
 
             Write-Host "Building strata-restore (--release, +crt-static, target-dir=$winreTargetDir)..."
-            $env:RUSTFLAGS = '-C target-feature=+crt-static'
+            [Environment]::SetEnvironmentVariable('RUSTFLAGS', '-C target-feature=+crt-static', 'Process')
             Invoke-External -Label 'cargo build (strata-restore static WinRE)' -Command {
                 & cargo build --release --target $targetTriple --target-dir $winreTargetDir -p strata-restore
             }
         } finally {
-            if ($null -eq $prevRustFlags) {
-                Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
-            } else {
-                $env:RUSTFLAGS = $prevRustFlags
-            }
-            if ($null -eq $prevEncodedRustFlags) {
-                Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
-            } else {
-                $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedRustFlags
+            foreach ($varName in $rustFlagsVars) {
+                [Environment]::SetEnvironmentVariable($varName, $savedRustFlags[$varName], 'Process')
             }
         }
     } finally {
@@ -225,15 +236,19 @@ Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $cliExe -ForbiddenPattern $
 Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $restoreExe -ForbiddenPattern $winreForbidden -ProfileName 'WinRE static'
 
 $scriptsSrcDir = Join-Path $PSScriptRoot 'scripts'
-$installScriptSrc = Join-Path $scriptsSrcDir 'Install-StrataDriver.ps1'
-$uninstallScriptSrc = Join-Path $scriptsSrcDir 'Uninstall-StrataDriver.ps1'
-foreach ($scriptFile in @($installScriptSrc, $uninstallScriptSrc)) {
+$driverScriptNames = @(
+    'StrataDriverCommon.ps1',
+    'Install-StrataDriver.ps1',
+    'Uninstall-StrataDriver.ps1'
+)
+foreach ($scriptName in $driverScriptNames) {
+    $scriptFile = Join-Path $scriptsSrcDir $scriptName
     if (-not (Test-Path -LiteralPath $scriptFile -PathType Leaf)) {
         throw "Expected driver lifecycle script not found: '$scriptFile'."
     }
 }
 
-$stageDir = Join-Path (Join-Path $repoRoot 'target') 'msi-stage'
+$stageDir = Join-Path $defaultTargetDir 'msi-stage'
 $stageScriptsDir = Join-Path $stageDir 'scripts'
 if (Test-Path -LiteralPath $stageDir) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force
@@ -244,8 +259,9 @@ Copy-Item -LiteralPath $svcExe -Destination (Join-Path $stageDir 'strata-svc.exe
 Copy-Item -LiteralPath $cliExe -Destination (Join-Path $stageDir 'strata.exe') -Force
 Copy-Item -LiteralPath $uiExe -Destination (Join-Path $stageDir 'strata-ui.exe') -Force
 Copy-Item -LiteralPath $restoreExe -Destination (Join-Path $stageDir 'strata-restore.exe') -Force
-Copy-Item -LiteralPath $installScriptSrc -Destination (Join-Path $stageScriptsDir 'Install-StrataDriver.ps1') -Force
-Copy-Item -LiteralPath $uninstallScriptSrc -Destination (Join-Path $stageScriptsDir 'Uninstall-StrataDriver.ps1') -Force
+foreach ($scriptName in $driverScriptNames) {
+    Copy-Item -LiteralPath (Join-Path $scriptsSrcDir $scriptName) -Destination (Join-Path $stageScriptsDir $scriptName) -Force
+}
 
 if ($null -eq (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     throw "dotnet SDK not found on PATH; install the .NET SDK to build MesaStrata.wixproj."

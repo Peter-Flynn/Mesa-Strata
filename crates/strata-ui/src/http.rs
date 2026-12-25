@@ -5,26 +5,30 @@
 //! Security invariants:
 //! - Binds strictly to `127.0.0.1:0` (OS ephemeral port).
 //! - Rejects any request whose `Host` header does not exactly match `127.0.0.1:<port>` (`403`).
-//! - Exchanges single-use 60s launch tokens at `GET /auth?token=...` for an `HttpOnly; SameSite=Strict`
-//!   session cookie; every other route requires a valid session cookie (`401`).
-//! - Every `POST /api/*` mutation requires valid `X-Strata-Csrf`, `Origin` (if present), and
-//!   `Sec-Fetch-Site` (if present) headers (`403`).
+//! - Exchanges single-use 60s launch tokens at `GET /auth?token=...` for a port-qualified,
+//!   path-scoped `strata_session_<port>` `HttpOnly; SameSite=Strict; Path=/s/<path_scope>/` cookie
+//!   and redirects (`303`) to `/s/<path_scope>/`; unauthenticated requests fail with `401` and
+//!   authenticated routes are gated strictly under `/s/<path_scope>/`.
+//! - Every `POST /s/<path_scope>/api/*` mutation requires valid `X-Strata-Csrf`, `Origin` (if
+//!   present), and `Sec-Fetch-Site` (if present) headers (`403`).
 //! - Caps concurrent connections at `MAX_HTTP_CONNS = 8`, headers at 8 KiB, bodies at 16 KiB,
 //!   socket I/O timeouts at 5s, and emits strict CSP/anti-framing/no-store headers on every reply.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use strata_proto::local::ConnSemaphore;
 use strata_proto::msg::SnapshotInfo;
 use zeroize::Zeroizing;
 
-use crate::auth::{AuthManager, SESSION_COOKIE_NAME, validate_host};
+use crate::auth::{AuthManager, session_cookie_name, validate_host};
 use crate::backend::{ActionOutcome, DashboardSnapshot, SnapshotOutcome, UiBackend};
 use crate::state::{TrayHealth, compute_health, validate_source_name, validate_target_dir};
 
@@ -63,14 +67,14 @@ impl LoopbackServer {
             TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).context("binding loopback HTTP listener")?;
         let port = listener.local_addr().context("querying bound loopback port")?.port();
         let stopped = Arc::new(AtomicBool::new(false));
-        let active_conns = Arc::new(AtomicUsize::new(0));
+        let conns = ConnSemaphore::new(MAX_HTTP_CONNS);
 
         let stopped_bg = Arc::clone(&stopped);
         let auth_bg = Arc::clone(&auth);
         let handle = thread::Builder::new()
             .name("strata-ui-http".to_string())
             .spawn(move || {
-                accept_loop(listener, port, io_timeout, backend, auth_bg, stopped_bg, active_conns);
+                accept_loop(listener, port, io_timeout, backend, auth_bg, stopped_bg, conns);
             })
             .context("spawning loopback HTTP accept thread")?;
 
@@ -118,29 +122,6 @@ impl Drop for LoopbackServer {
     }
 }
 
-struct ConnGuard(Arc<AtomicUsize>);
-
-impl ConnGuard {
-    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
-        let mut cur = counter.load(Ordering::Acquire);
-        loop {
-            if cur >= MAX_HTTP_CONNS {
-                return None;
-            }
-            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Self(Arc::clone(counter))),
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-}
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 fn accept_loop(
     listener: TcpListener,
     port: u16,
@@ -148,7 +129,7 @@ fn accept_loop(
     backend: Arc<dyn UiBackend>,
     auth: Arc<AuthManager>,
     stopped: Arc<AtomicBool>,
-    active_conns: Arc<AtomicUsize>,
+    conns: Arc<ConnSemaphore>,
 ) {
     for incoming in listener.incoming() {
         if stopped.load(Ordering::Acquire) {
@@ -168,11 +149,11 @@ fn accept_loop(
             break;
         }
 
-        let Some(guard) = ConnGuard::try_acquire(&active_conns) else {
+        let Some(permit) = conns.try_acquire() else {
             let _ = stream.set_write_timeout(Some(OVERLOAD_WRITE_TIMEOUT));
             let _ = write_response(
                 &mut stream,
-                &HttpResponse::json(503, "Service Unavailable", r#"{"error":"too many concurrent requests"}"#),
+                &HttpResponse::error(503, "Service Unavailable", "too many concurrent requests"),
             );
             continue;
         };
@@ -180,7 +161,7 @@ fn accept_loop(
         let backend = Arc::clone(&backend);
         let auth = Arc::clone(&auth);
         if let Err(e) = thread::Builder::new().name("strata-ui-conn".to_string()).spawn(move || {
-            let _guard = guard;
+            let _permit = permit;
             handle_connection(stream, port, io_timeout, &backend, &auth);
         }) {
             log::warn!("failed to spawn HTTP connection worker: {e}");
@@ -223,6 +204,10 @@ impl HttpResponse {
         }
     }
 
+    fn error(status: u16, reason: &'static str, message: &str) -> Self {
+        Self::json_value(status, reason, &ErrorResponse { error: message })
+    }
+
     fn with_header(mut self, name: &str, value: Zeroizing<String>) -> Self {
         self.extra_headers.push((name.to_string(), value));
         self
@@ -252,32 +237,30 @@ fn remaining_read_timeout(deadline: Instant) -> Result<Duration, ParseError> {
 
 fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duration) -> Result<HttpRequest, ParseError> {
     let deadline = Instant::now() + io_timeout;
-    let mut raw = Zeroizing::new(Vec::with_capacity(1024));
-    let mut chunk = Zeroizing::new([0u8; 2048]);
+    // Fixed-capacity boxed buffer avoids heap reallocations that would leave unzeroized copies of
+    // `Cookie`, `X-Strata-Csrf`, or `/auth?token=...` in freed memory.
+    let mut raw = Box::new(Zeroizing::new([0u8; MAX_HEADER_BYTES]));
+    let mut len = 0usize;
     let mut scan_from = 0usize;
     let header_end = loop {
-        if let Some(rel) = find_header_end(&raw[scan_from..]) {
-            let end = scan_from + rel;
-            if end > MAX_HEADER_BYTES {
-                return Err(ParseError::HeadersTooLarge);
-            }
-            break end;
+        if let Some(rel) = find_header_end(&raw[scan_from..len]) {
+            break scan_from + rel;
         }
-        scan_from = raw.len().saturating_sub(3);
-        if raw.len() >= MAX_HEADER_BYTES {
+        scan_from = len.saturating_sub(3);
+        if len >= MAX_HEADER_BYTES {
             return Err(ParseError::HeadersTooLarge);
         }
         let rem = remaining_read_timeout(deadline)?;
         let _ = stream.set_read_timeout(Some(rem));
-        match stream.read(&mut *chunk) {
+        match stream.read(&mut raw[len..]) {
             Ok(0) => {
-                if raw.is_empty() {
+                if len == 0 {
                     return Err(ParseError::Empty);
                 }
                 return Err(ParseError::BadRequest("truncated request headers"));
             }
             Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
+                len += n;
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
@@ -390,20 +373,18 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duratio
         return Err(ParseError::PayloadTooLarge);
     }
 
-    let mut body = Vec::with_capacity(want_len);
-    let already = &raw[header_end..];
-    if !already.is_empty() {
-        let take = already.len().min(want_len);
-        body.extend_from_slice(&already[..take]);
+    let mut body = vec![0u8; want_len];
+    let already = &raw[header_end..len];
+    let mut written = already.len().min(want_len);
+    if written > 0 {
+        body[..written].copy_from_slice(&already[..written]);
     }
-    while body.len() < want_len {
+    while written < want_len {
         let rem_timeout = remaining_read_timeout(deadline)?;
         let _ = stream.set_read_timeout(Some(rem_timeout));
-        let rem = want_len - body.len();
-        let to_read = rem.min(chunk.len());
-        match stream.read(&mut chunk[..to_read]) {
+        match stream.read(&mut body[written..]) {
             Ok(0) => return Err(ParseError::BadRequest("truncated request body")),
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Ok(n) => written += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                 return Err(ParseError::RequestTimeout);
@@ -462,6 +443,10 @@ fn query_param(query: Option<&str>, key: &str) -> Option<Zeroizing<String>> {
     None
 }
 
+fn parse_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, HttpResponse> {
+    serde_json::from_slice(body).map_err(|_| HttpResponse::error(400, "Bad Request", "invalid JSON body"))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StateResponse<'a> {
@@ -497,7 +482,7 @@ struct ExportRecoveryRequest {
     include_drivers: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ActionResponse {
     status: &'static str,
@@ -521,34 +506,21 @@ fn action_to_response(outcome: ActionOutcome) -> HttpResponse {
         ActionOutcome::Accepted(msg) => HttpResponse::json_value(
             202,
             "Accepted",
-            &ActionResponse {
-                status: "accepted",
-                message: Some(msg),
-                error: None,
-                elevation_required: false,
-                cancelled: false,
-            },
+            &ActionResponse { status: "accepted", message: Some(msg), ..Default::default() },
         ),
         ActionOutcome::Completed(msg) => HttpResponse::json_value(
             200,
             "OK",
-            &ActionResponse {
-                status: "completed",
-                message: Some(msg),
-                error: None,
-                elevation_required: false,
-                cancelled: false,
-            },
+            &ActionResponse { status: "completed", message: Some(msg), ..Default::default() },
         ),
         ActionOutcome::ElevationRequired => HttpResponse::json_value(
             403,
             "Forbidden",
             &ActionResponse {
                 status: "elevation_required",
-                message: None,
                 error: Some("Administrator privileges required".to_string()),
                 elevation_required: true,
-                cancelled: false,
+                ..Default::default()
             },
         ),
         ActionOutcome::Cancelled => HttpResponse::json_value(
@@ -557,21 +529,14 @@ fn action_to_response(outcome: ActionOutcome) -> HttpResponse {
             &ActionResponse {
                 status: "cancelled",
                 message: Some("Elevation prompt was cancelled".to_string()),
-                error: None,
-                elevation_required: false,
                 cancelled: true,
+                ..Default::default()
             },
         ),
         ActionOutcome::Failed(err) => HttpResponse::json_value(
             500,
             "Internal Server Error",
-            &ActionResponse {
-                status: "failed",
-                message: None,
-                error: Some(err),
-                elevation_required: false,
-                cancelled: false,
-            },
+            &ActionResponse { status: "failed", error: Some(err), ..Default::default() },
         ),
     }
 }
@@ -579,30 +544,37 @@ fn action_to_response(outcome: ActionOutcome) -> HttpResponse {
 fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &AuthManager) -> HttpResponse {
     if req.path == "/auth" {
         if req.method != "GET" {
-            return HttpResponse::json_value(405, "Method Not Allowed", &ErrorResponse { error: "method not allowed" });
+            return HttpResponse::error(405, "Method Not Allowed", "method not allowed");
         }
         let Some(token) = query_param(req.query.as_deref().map(String::as_str), "token") else {
-            return HttpResponse::json_value(401, "Unauthorized", &ErrorResponse { error: "missing launch token" });
+            return HttpResponse::error(401, "Unauthorized", "missing launch token");
         };
         let Some(session) = auth.exchange_launch_token(&token) else {
-            return HttpResponse::json_value(
-                401,
-                "Unauthorized",
-                &ErrorResponse { error: "invalid or expired launch token" },
-            );
+            return HttpResponse::error(401, "Unauthorized", "invalid or expired launch token");
         };
-        let cookie =
-            Zeroizing::new(format!("{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/", session.as_str()));
+        let scope_path = auth.scope_prefix();
+        let cookie_name = session_cookie_name(port);
+        let cookie = Zeroizing::new(format!(
+            "{cookie_name}={}; HttpOnly; SameSite=Strict; Path={}",
+            session.as_str(),
+            scope_path.as_str(),
+        ));
         return HttpResponse::new(303, "See Other", "text/plain; charset=utf-8", Vec::new())
-            .with_header("Location", Zeroizing::new("/".to_string()))
+            .with_header("Location", scope_path)
             .with_header("Set-Cookie", cookie);
     }
 
-    if !auth.validate_session(req.cookie.as_deref().map(String::as_str)) {
-        return HttpResponse::json_value(401, "Unauthorized", &ErrorResponse { error: "authentication required" });
+    // Validate the port-qualified session cookie before checking the path scope so unauthenticated
+    // probes to `/`, `/api/*`, or `/s/<scope>/*` consistently return 401.
+    if !auth.validate_session(req.cookie.as_deref().map(String::as_str), port) {
+        return HttpResponse::error(401, "Unauthorized", "authentication required");
     }
 
-    match (req.method.as_str(), req.path.as_str()) {
+    let Some(route) = auth.strip_scope(&req.path) else {
+        return HttpResponse::error(404, "Not Found", "not found");
+    };
+
+    match (req.method.as_str(), route) {
         ("GET", "/") => HttpResponse::new(200, "OK", "text/html; charset=utf-8", ASSET_INDEX_HTML),
         ("GET", "/app.css") => HttpResponse::new(200, "OK", "text/css; charset=utf-8", ASSET_APP_CSS),
         ("GET", "/app.js") => HttpResponse::new(200, "OK", "application/javascript; charset=utf-8", ASSET_APP_JS),
@@ -618,10 +590,10 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
         }
         ("GET", "/api/snapshots") => {
             let Some(source) = query_param(req.query.as_deref().map(String::as_str), "source") else {
-                return HttpResponse::json_value(400, "Bad Request", &ErrorResponse { error: "missing source" });
+                return HttpResponse::error(400, "Bad Request", "missing source");
             };
             if !validate_source_name(&source) {
-                return HttpResponse::json_value(400, "Bad Request", &ErrorResponse { error: "invalid source name" });
+                return HttpResponse::error(400, "Bad Request", "invalid source name");
             }
             match backend.fetch_snapshots(&source) {
                 SnapshotOutcome::Ok(snapshots) => HttpResponse::json_value(
@@ -634,9 +606,7 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
                     "OK",
                     &SnapshotsResponse { source: &source, elevation_required: true, snapshots: Vec::new() },
                 ),
-                SnapshotOutcome::Failed(err) => {
-                    HttpResponse::json_value(502, "Bad Gateway", &ErrorResponse { error: &err })
-                }
+                SnapshotOutcome::Failed(err) => HttpResponse::error(502, "Bad Gateway", &err),
             }
         }
         ("POST", "/api/backup" | "/api/reload" | "/api/export-recovery" | "/api/open-admin") => {
@@ -646,48 +616,28 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
                 req.csrf.as_deref().map(String::as_str),
                 port,
             ) {
-                return HttpResponse::json_value(403, "Forbidden", &ErrorResponse { error: "CSRF validation failed" });
+                return HttpResponse::error(403, "Forbidden", "CSRF validation failed");
             }
-            match req.path.as_str() {
+            match route {
                 "/api/backup" => {
-                    let parsed: BackupRequest = match serde_json::from_slice(&req.body) {
+                    let parsed: BackupRequest = match parse_json_body(&req.body) {
                         Ok(v) => v,
-                        Err(_) => {
-                            return HttpResponse::json_value(
-                                400,
-                                "Bad Request",
-                                &ErrorResponse { error: "invalid JSON body" },
-                            );
-                        }
+                        Err(resp) => return resp,
                     };
                     if !validate_source_name(&parsed.source) {
-                        return HttpResponse::json_value(
-                            400,
-                            "Bad Request",
-                            &ErrorResponse { error: "invalid source name" },
-                        );
+                        return HttpResponse::error(400, "Bad Request", "invalid source name");
                     }
                     action_to_response(backend.trigger_backup(&parsed.source))
                 }
                 "/api/reload" => action_to_response(backend.reload_config()),
                 "/api/export-recovery" => {
-                    let parsed: ExportRecoveryRequest = match serde_json::from_slice(&req.body) {
+                    let parsed: ExportRecoveryRequest = match parse_json_body(&req.body) {
                         Ok(v) => v,
-                        Err(_) => {
-                            return HttpResponse::json_value(
-                                400,
-                                "Bad Request",
-                                &ErrorResponse { error: "invalid JSON body" },
-                            );
-                        }
+                        Err(resp) => return resp,
                     };
                     let target_dir = parsed.target_dir.trim();
                     if !validate_target_dir(target_dir) {
-                        return HttpResponse::json_value(
-                            400,
-                            "Bad Request",
-                            &ErrorResponse { error: "invalid target directory" },
-                        );
+                        return HttpResponse::error(400, "Bad Request", "invalid target directory");
                     }
                     action_to_response(backend.export_recovery(target_dir, parsed.include_drivers))
                 }
@@ -707,13 +657,16 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
             | "/api/reload"
             | "/api/export-recovery"
             | "/api/open-admin",
-        ) => HttpResponse::json_value(405, "Method Not Allowed", &ErrorResponse { error: "method not allowed" }),
-        _ => HttpResponse::json_value(404, "Not Found", &ErrorResponse { error: "not found" }),
+        ) => HttpResponse::error(405, "Method Not Allowed", "method not allowed"),
+        _ => HttpResponse::error(404, "Not Found", "not found"),
     }
 }
 
 fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
-    let mut head = Zeroizing::new(String::with_capacity(512));
+    let extra_len: usize = resp.extra_headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    // Fixed headers are ~420 B; pre-sizing past 512 + extra_headers (min 1024 B) ensures `/auth`
+    // 303 responses never reallocate a heap buffer containing `Set-Cookie`.
+    let mut head = Zeroizing::new(String::with_capacity(512usize.saturating_add(extra_len).max(1024)));
     use std::fmt::Write as _;
     let _ = write!(head, "HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
     if resp.status != 204 {
@@ -760,23 +713,15 @@ fn handle_connection(
     let resp = match read_and_parse_request(&mut stream, port, io_timeout) {
         Ok(req) => dispatch(&req, port, backend, auth),
         Err(ParseError::Empty) => return,
-        Err(ParseError::HostForbidden) => {
-            HttpResponse::json_value(403, "Forbidden", &ErrorResponse { error: "invalid Host header" })
+        Err(ParseError::HostForbidden) => HttpResponse::error(403, "Forbidden", "invalid Host header"),
+        Err(ParseError::RequestTimeout) => HttpResponse::error(408, "Request Timeout", "request timed out"),
+        Err(ParseError::HeadersTooLarge) => {
+            HttpResponse::error(431, "Request Header Fields Too Large", "request headers exceed 8 KiB limit")
         }
-        Err(ParseError::RequestTimeout) => {
-            HttpResponse::json_value(408, "Request Timeout", &ErrorResponse { error: "request timed out" })
+        Err(ParseError::PayloadTooLarge) => {
+            HttpResponse::error(413, "Payload Too Large", "request body exceeds 16 KiB limit")
         }
-        Err(ParseError::HeadersTooLarge) => HttpResponse::json_value(
-            431,
-            "Request Header Fields Too Large",
-            &ErrorResponse { error: "request headers exceed 8 KiB limit" },
-        ),
-        Err(ParseError::PayloadTooLarge) => HttpResponse::json_value(
-            413,
-            "Payload Too Large",
-            &ErrorResponse { error: "request body exceeds 16 KiB limit" },
-        ),
-        Err(ParseError::BadRequest(msg)) => HttpResponse::json_value(400, "Bad Request", &ErrorResponse { error: msg }),
+        Err(ParseError::BadRequest(msg)) => HttpResponse::error(400, "Bad Request", msg),
     };
 
     let _ = write_response(&mut stream, &resp);
@@ -784,6 +729,8 @@ fn handle_connection(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use strata_svc::ipc::{ServiceSummary, SourceRunState, SourceStatus};
 
@@ -912,15 +859,28 @@ mod tests {
     }
 
     #[test]
-    fn auth_host_pinning_csrf_and_api_routes() {
+    fn auth_host_pinning_scope_csrf_and_api_routes() {
         let backend = Arc::new(MockBackend::new(true));
         let auth = Arc::new(AuthManager::new().unwrap());
         let server = LoopbackServer::start(backend.clone(), auth.clone()).unwrap();
         let port = server.port();
+        let scope_base = format!("/s/{}", auth.path_scope());
+        let expected_cookie_name = session_cookie_name(port);
 
-        for path in ["/", "/app.js", "/api/state"] {
-            let r = send_raw(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
-            assert_eq!(r.status, 401, "expected 401 for {path}");
+        // Preserve unauthenticated VERIFY.md probes (`Host` -> 403, missing session -> 401).
+        let bad_host_root = send_raw(port, &format!("GET / HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"));
+        assert_eq!(bad_host_root.status, 403);
+        assert_security_headers(&bad_host_root);
+
+        for req in [
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!("POST /api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\n\r\n"),
+            format!("GET {scope_base}/api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        ] {
+            let r = send_raw(port, &req);
+            assert_eq!(r.status, 401, "expected 401 for {req:?}");
             assert_security_headers(&r);
         }
 
@@ -937,12 +897,13 @@ mod tests {
             &format!("GET /auth?token={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n", launch_tok.as_str()),
         );
         assert_eq!(auth_ok.status, 303);
-        assert_eq!(auth_ok.header("location"), Some("/"));
+        let expected_loc = format!("{scope_base}/");
+        assert_eq!(auth_ok.header("location"), Some(expected_loc.as_str()));
         let set_cookie = auth_ok.header("set-cookie").expect("Set-Cookie missing");
-        assert!(set_cookie.starts_with("strata_session="));
+        assert!(set_cookie.starts_with(&format!("{expected_cookie_name}=")));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Strict"));
-        assert!(set_cookie.contains("Path=/"));
+        assert!(set_cookie.contains(&format!("Path={expected_loc}")));
         assert_security_headers(&auth_ok);
 
         let replay = send_raw(
@@ -952,16 +913,38 @@ mod tests {
         assert_eq!(replay.status, 401);
 
         let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let sess_val = cookie_pair.split_once('=').unwrap().1;
+
+        // Cross-port cookie carrying even the real session value must fail with 401.
+        let other_port = port.wrapping_add(1).max(1);
+        let cross_port = send_raw(
+            port,
+            &format!(
+                "GET {scope_base}/api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: strata_session_{other_port}={sess_val}\r\n\r\n"
+            ),
+        );
+        assert_eq!(cross_port.status, 401);
+
+        // Authenticated requests outside `/s/<path_scope>/` or with a wrong scope fail with 404.
+        for bad_path in ["/", "/api/state", "/s/00000000000000000000000000000000/api/state"] {
+            let r = send_raw(
+                port,
+                &format!("GET {bad_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
+            );
+            assert_eq!(r.status, 404, "expected 404 for {bad_path}");
+        }
 
         let bad_host_cookie = send_raw(
             port,
-            &format!("GET /api/state HTTP/1.1\r\nHost: evil.example:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
+            &format!(
+                "GET {scope_base}/api/state HTTP/1.1\r\nHost: evil.example:{port}\r\nCookie: {cookie_pair}\r\n\r\n"
+            ),
         );
         assert_eq!(bad_host_cookie.status, 403);
 
         let state_r = send_raw(
             port,
-            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
+            &format!("GET {scope_base}/api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
         );
         assert_eq!(state_r.status, 200);
         assert_security_headers(&state_r);
@@ -970,15 +953,20 @@ mod tests {
         assert_eq!(state_json["health"], "healthy");
         assert_eq!(state_json["elevated"], true);
 
-        let idx_r =
-            send_raw(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"));
+        let idx_r = send_raw(
+            port,
+            &format!("GET {scope_base}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
+        );
         assert_eq!(idx_r.status, 200);
         assert_eq!(idx_r.header("content-type"), Some("text/html; charset=utf-8"));
+        assert!(idx_r.body.contains("href=\"app.css\"") && idx_r.body.contains("src=\"app.js\""));
         assert_security_headers(&idx_r);
 
         let fav_r = send_raw(
             port,
-            &format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
+            &format!(
+                "GET {scope_base}/favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"
+            ),
         );
         assert_eq!(fav_r.status, 204);
         assert_eq!(fav_r.header("content-length"), None);
@@ -987,14 +975,16 @@ mod tests {
 
         let fav_post = send_raw(
             port,
-            &format!("POST /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
+            &format!(
+                "POST {scope_base}/favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"
+            ),
         );
         assert_eq!(fav_post.status, 405);
 
         let snaps_r = send_raw(
             port,
             &format!(
-                "GET /api/snapshots?source=sys HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"
+                "GET {scope_base}/api/snapshots?source=sys HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"
             ),
         );
         assert_eq!(snaps_r.status, 200);
@@ -1005,7 +995,7 @@ mod tests {
         let bad_snap = send_raw(
             port,
             &format!(
-                "GET /api/snapshots?source=../bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"
+                "GET {scope_base}/api/snapshots?source=../bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"
             ),
         );
         assert_eq!(bad_snap.status, 400);
@@ -1014,7 +1004,7 @@ mod tests {
         let missing_csrf = send_raw(
             port,
             &format!(
-                "POST /api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST {scope_base}/api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         );
@@ -1023,7 +1013,7 @@ mod tests {
         let wrong_csrf = send_raw(
             port,
             &format!(
-                "POST /api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nX-Strata-Csrf: wrong\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST {scope_base}/api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nX-Strata-Csrf: wrong\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         );
@@ -1032,7 +1022,7 @@ mod tests {
         let bad_origin = send_raw(
             port,
             &format!(
-                "POST /api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nOrigin: http://evil.example\r\nX-Strata-Csrf: {csrf}\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST {scope_base}/api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nOrigin: http://evil.example\r\nX-Strata-Csrf: {csrf}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         );
@@ -1041,17 +1031,17 @@ mod tests {
         let bad_fetch_site = send_raw(
             port,
             &format!(
-                "POST /api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nSec-Fetch-Site: cross-site\r\nX-Strata-Csrf: {csrf}\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST {scope_base}/api/backup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nSec-Fetch-Site: cross-site\r\nX-Strata-Csrf: {csrf}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         );
         assert_eq!(bad_fetch_site.status, 403);
 
-        let post_ok = |path: &str, payload: &str| {
+        let post_ok = |route: &str, payload: &str| {
             send_raw(
                 port,
                 &format!(
-                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nX-Strata-Csrf: {csrf}\r\nContent-Length: {}\r\n\r\n{payload}",
+                    "POST {scope_base}{route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nX-Strata-Csrf: {csrf}\r\nContent-Length: {}\r\n\r\n{payload}",
                     payload.len()
                 ),
             )
@@ -1090,23 +1080,36 @@ mod tests {
         assert_eq!(open_admin.status, 202);
         assert_security_headers(&open_admin);
 
-        server.shutdown();
-
+        // Concurrent Standard + Admin instances carry distinct port-qualified cookies and scopes.
         let std_auth = Arc::new(AuthManager::new().unwrap());
         let std_server = LoopbackServer::start(Arc::new(MockBackend::new(false)), std_auth.clone()).unwrap();
         let sp = std_server.port();
+        assert_ne!(sp, port);
+        let std_scope_base = format!("/s/{}", std_auth.path_scope());
         let tok = std_auth.mint_launch_token().unwrap();
         let r = send_raw(sp, &format!("GET /auth?token={} HTTP/1.1\r\nHost: 127.0.0.1:{sp}\r\n\r\n", tok.as_str()));
         assert_eq!(r.status, 303);
         let c = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
+        assert!(c.starts_with(&format!("strata_session_{sp}=")));
+
+        let cross_srv = send_raw(
+            port,
+            &format!("GET {scope_base}/api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {c}\r\n\r\n"),
+        );
+        assert_eq!(cross_srv.status, 401);
+
         let snaps = send_raw(
             sp,
-            &format!("GET /api/snapshots?source=sys HTTP/1.1\r\nHost: 127.0.0.1:{sp}\r\nCookie: {c}\r\n\r\n"),
+            &format!(
+                "GET {std_scope_base}/api/snapshots?source=sys HTTP/1.1\r\nHost: 127.0.0.1:{sp}\r\nCookie: {c}\r\n\r\n"
+            ),
         );
         assert_eq!(snaps.status, 200);
         let snaps_json: serde_json::Value = serde_json::from_str(&snaps.body).unwrap();
         assert_eq!(snaps_json["elevationRequired"], true);
+
         std_server.shutdown();
+        server.shutdown();
     }
 
     #[test]
@@ -1125,6 +1128,16 @@ mod tests {
             let r = send_raw(port, &bad_req);
             assert_eq!(r.status, 400, "expected 400 for {bad_req:?}");
         }
+
+        // Headers up to exact 8 KiB parse cleanly (401 unauthenticated); 8 KiB without terminator returns 431.
+        let exact_prefix = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad: ");
+        let exact_ok = format!("{exact_prefix}{}\r\n\r\n", "a".repeat(MAX_HEADER_BYTES - exact_prefix.len() - 4));
+        assert_eq!(exact_ok.len(), MAX_HEADER_BYTES);
+        assert_eq!(send_raw(port, &exact_ok).status, 401);
+
+        let too_large_req = format!("{exact_prefix}{}", "a".repeat(MAX_HEADER_BYTES - exact_prefix.len()));
+        assert_eq!(too_large_req.len(), MAX_HEADER_BYTES);
+        assert_eq!(send_raw(port, &too_large_req).status, 431);
 
         // Slow-drip headers past the end-to-end deadline must time out with 408.
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();

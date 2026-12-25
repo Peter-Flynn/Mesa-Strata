@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub const SESSION_COOKIE_NAME: &str = "strata_session";
+pub const SESSION_COOKIE_PREFIX: &str = "strata_session_";
 pub const MAX_LAUNCH_TOKENS: usize = 16;
 pub const LAUNCH_TOKEN_TTL: Duration = Duration::from_secs(60);
 
@@ -18,8 +18,8 @@ pub const LAUNCH_TOKEN_TTL: Duration = Duration::from_secs(60);
 struct SecretToken(String);
 
 impl SecretToken {
-    fn generate() -> anyhow::Result<Self> {
-        let mut raw = Zeroizing::new([0u8; 32]);
+    fn generate_bytes<const N: usize>() -> anyhow::Result<Self> {
+        let mut raw = Zeroizing::new([0u8; N]);
         getrandom::fill(&mut *raw).map_err(|e| anyhow!("OS CSPRNG failed: {e}"))?;
         Ok(Self(hex::encode(raw.as_slice())))
     }
@@ -41,14 +41,16 @@ struct LaunchToken {
 pub struct AuthManager {
     session_token: SecretToken,
     csrf_token: SecretToken,
+    path_scope: SecretToken,
     launch_tokens: Mutex<VecDeque<LaunchToken>>,
 }
 
 impl AuthManager {
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
-            session_token: SecretToken::generate()?,
-            csrf_token: SecretToken::generate()?,
+            session_token: SecretToken::generate_bytes::<32>()?,
+            csrf_token: SecretToken::generate_bytes::<32>()?,
+            path_scope: SecretToken::generate_bytes::<16>()?,
             launch_tokens: Mutex::new(VecDeque::with_capacity(MAX_LAUNCH_TOKENS)),
         })
     }
@@ -57,17 +59,30 @@ impl AuthManager {
         self.csrf_token.as_str()
     }
 
+    pub fn path_scope(&self) -> &str {
+        self.path_scope.as_str()
+    }
+
+    pub fn scope_prefix(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("/s/{}/", self.path_scope.as_str()))
+    }
+
+    pub fn strip_scope<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let rest = path.strip_prefix("/s/")?;
+        let (scope, _) = rest.split_once('/')?;
+        if ct_eq(scope.as_bytes(), self.path_scope.as_bytes()) { Some(&rest[scope.len()..]) } else { None }
+    }
+
     pub fn mint_launch_token(&self) -> anyhow::Result<Zeroizing<String>> {
         self.mint_launch_token_at(Instant::now())
     }
 
     pub(crate) fn mint_launch_token_at(&self, now: Instant) -> anyhow::Result<Zeroizing<String>> {
-        let secret = SecretToken::generate()?;
+        let secret = SecretToken::generate_bytes::<32>()?;
         let minted = Zeroizing::new(secret.as_str().to_string());
         let mut queue = self.launch_tokens.lock().unwrap_or_else(|p| p.into_inner());
         prune_expired(&mut queue, now);
         while queue.len() >= MAX_LAUNCH_TOKENS {
-            // Dropping the popped `SecretToken` zeroizes it in place.
             queue.pop_front();
         }
         queue.push_back(LaunchToken { token: secret, expires_at: now + LAUNCH_TOKEN_TTL });
@@ -94,8 +109,9 @@ impl AuthManager {
         Some(Zeroizing::new(self.session_token.as_str().to_string()))
     }
 
-    pub fn validate_session(&self, cookie_header: Option<&str>) -> bool {
-        extract_session_cookie(cookie_header).is_some_and(|val| ct_eq(val.as_bytes(), self.session_token.as_bytes()))
+    pub fn validate_session(&self, cookie_header: Option<&str>, port: u16) -> bool {
+        extract_session_cookie(cookie_header, port)
+            .is_some_and(|val| ct_eq(val.as_bytes(), self.session_token.as_bytes()))
     }
 
     pub fn validate_csrf(
@@ -149,15 +165,20 @@ pub fn validate_host(host: Option<&str>, port: u16) -> bool {
     host == format!("127.0.0.1:{port}")
 }
 
-pub fn extract_session_cookie(cookie_header: Option<&str>) -> Option<&str> {
+pub fn session_cookie_name(port: u16) -> String {
+    format!("{SESSION_COOKIE_PREFIX}{port}")
+}
+
+pub fn extract_session_cookie(cookie_header: Option<&str>, port: u16) -> Option<&str> {
     let header = cookie_header?;
+    let expected = session_cookie_name(port);
     let mut found: Option<&str> = None;
     for part in header.split(';') {
         let trimmed = part.trim();
         let Some((name, val)) = trimmed.split_once('=') else {
             continue;
         };
-        if name.trim() == SESSION_COOKIE_NAME {
+        if name.trim() == expected {
             let val = val.trim();
             if val.is_empty() || found.is_some() {
                 return None;
@@ -196,8 +217,19 @@ mod tests {
     }
 
     #[test]
-    fn host_cookie_and_csrf_checks_enforce_exact_loopback_origin() {
+    fn host_cookie_scope_and_csrf_checks_enforce_port_and_path_isolation() {
         let auth = AuthManager::new().unwrap();
+        let other = AuthManager::new().unwrap();
+        assert_eq!(auth.path_scope().len(), 32);
+        assert_ne!(auth.path_scope(), other.path_scope());
+
+        let scope = auth.path_scope();
+        assert_eq!(auth.strip_scope(&format!("/s/{scope}/")), Some("/"));
+        assert_eq!(auth.strip_scope(&format!("/s/{scope}/api/state")), Some("/api/state"));
+        assert_eq!(auth.strip_scope(&format!("/s/{scope}")), None);
+        assert_eq!(auth.strip_scope(&format!("/s/{}/api/state", other.path_scope())), None);
+        assert_eq!(auth.strip_scope("/api/state"), None);
+
         let tok = auth.mint_launch_token().unwrap();
         let sess = auth.exchange_launch_token(&tok).unwrap();
 
@@ -207,11 +239,16 @@ mod tests {
         assert!(!validate_host(Some("127.0.0.1:43211"), 43210));
         assert!(!validate_host(None, 43210));
 
-        let header = format!("foo=bar; {SESSION_COOKIE_NAME}={}; theme=dark", sess.as_str());
-        assert_eq!(extract_session_cookie(Some(&header)), Some(sess.as_str()));
-        assert!(auth.validate_session(Some(&header)));
-        assert!(!auth.validate_session(Some("strata_session=deadbeef")));
-        assert!(!auth.validate_session(None));
+        let cookie_name = session_cookie_name(43210);
+        assert_eq!(cookie_name, "strata_session_43210");
+        let header = format!("strata_session_43211=other; {cookie_name}={}; theme=dark", sess.as_str());
+        assert_eq!(extract_session_cookie(Some(&header), 43210), Some(sess.as_str()));
+        assert!(auth.validate_session(Some(&header), 43210));
+        // Cross-port and unscoped cookies must never authenticate port 43210.
+        assert!(!auth.validate_session(Some(&format!("strata_session_43211={}", sess.as_str())), 43210));
+        assert!(!auth.validate_session(Some(&format!("strata_session={}", sess.as_str())), 43210));
+        assert!(!auth.validate_session(Some(&format!("{cookie_name}=deadbeef")), 43210));
+        assert!(!auth.validate_session(None, 43210));
 
         let csrf = auth.csrf_token();
         assert!(auth.validate_csrf(Some("http://127.0.0.1:9999"), Some("same-origin"), Some(csrf), 9999));

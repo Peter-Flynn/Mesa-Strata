@@ -174,17 +174,12 @@ pub struct TrayNotification {
 
 #[derive(Debug, Default)]
 pub struct NotificationTracker {
-    last_health: Option<TrayHealth>,
     failing_sources: BTreeMap<String, String>,
     driver_alert_active: bool,
 }
 
 impl NotificationTracker {
     pub fn update(&mut self, dashboard: &DashboardSnapshot) -> Option<TrayNotification> {
-        let health = compute_health(dashboard);
-        let prev_health = self.last_health;
-        self.last_health = Some(health);
-
         if !dashboard.service_reachable {
             return None;
         }
@@ -203,30 +198,21 @@ impl NotificationTracker {
             }
         }
 
-        let new_failure = current_failures
-            .iter()
-            .find(|(name, err)| self.failing_sources.get(*name) != Some(*err))
-            .map(|(name, err)| (name.clone(), err.clone()));
-
-        self.failing_sources = current_failures;
+        // Drop recovered entries while deferring any additional simultaneous failures to later polls.
+        self.failing_sources.retain(|name, _| current_failures.contains_key(name));
 
         let drv_reason = driver_warning_reason(dashboard);
         if drv_reason.is_none() {
             self.driver_alert_active = false;
         }
 
-        if let Some((name, err)) = new_failure {
+        if let Some((name, err)) =
+            current_failures.iter().find(|(name, err)| self.failing_sources.get(*name) != Some(*err))
+        {
+            self.failing_sources.insert(name.clone(), err.clone());
             return Some(TrayNotification {
                 title: truncate_utf16(&format!("MesaStrata backup failed: {name}"), MAX_BALLOON_TITLE_UTF16),
-                body: truncate_utf16(&err, MAX_BALLOON_BODY_UTF16),
-                is_error: true,
-            });
-        }
-
-        if health == TrayHealth::Error && prev_health != Some(TrayHealth::Error) {
-            return Some(TrayNotification {
-                title: truncate_utf16("MesaStrata backup error", MAX_BALLOON_TITLE_UTF16),
-                body: truncate_utf16("One or more backup sources failed", MAX_BALLOON_BODY_UTF16),
+                body: truncate_utf16(err, MAX_BALLOON_BODY_UTF16),
                 is_error: true,
             });
         }
@@ -409,8 +395,17 @@ mod tests {
         assert_eq!(first.body, "backup failed");
         assert!(tracker.update(&err).is_none());
 
-        let mut err2 = err.clone();
-        err2.sources.push(SourceStatus {
+        // Service restart while the same failure persists must NOT emit a spurious generic balloon.
+        let mut offline = err.clone();
+        offline.service_reachable = false;
+        assert!(tracker.update(&offline).is_none());
+        assert!(tracker.update(&err).is_none());
+
+        // Two brand-new simultaneous failures plus a driver warning must notify one per poll without drops.
+        let mut multi = base_dashboard();
+        multi.sources[0].state = SourceRunState::Error;
+        multi.sources[0].last_error = Some("disk offline".into());
+        multi.sources.push(SourceStatus {
             name: "data".into(),
             volume: "D:".into(),
             state: SourceRunState::Error,
@@ -421,14 +416,15 @@ mod tests {
             mode: None,
             progress: None,
         });
-        // Simultaneous driver warning must NOT be suppressed while source error is emitted first.
-        err2.driver.as_mut().unwrap().disable_tracking = true;
-        let second = tracker.update(&err2).expect("expected second source notification");
-        assert!(second.is_error);
-        assert!(second.title.contains("data"));
-        let deferred_warn = tracker.update(&err2).expect("driver warning must fire on subsequent poll");
+        multi.driver.as_mut().unwrap().disable_tracking = true;
+
+        let n1 = tracker.update(&multi).expect("first simultaneous failure");
+        assert!(n1.is_error && n1.title.contains("data"));
+        let n2 = tracker.update(&multi).expect("second simultaneous failure deferred to next poll");
+        assert!(n2.is_error && n2.title.contains("sys") && n2.body == "disk offline");
+        let deferred_warn = tracker.update(&multi).expect("driver warning must fire after source failures");
         assert!(!deferred_warn.is_error);
-        assert!(tracker.update(&err2).is_none());
+        assert!(tracker.update(&multi).is_none());
 
         assert!(tracker.update(&healthy).is_none());
         assert!(tracker.update(&err).is_some());

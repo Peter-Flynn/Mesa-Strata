@@ -9,14 +9,13 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use strata_svc::ipc::SourceRunState;
-use strata_svc::win::{OwnedHandle, last_os_error, last_win32_error, to_wide};
+use strata_svc::win::{OwnedHandle, last_os_error, last_win32_error, to_wide, win32_io_error};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -36,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use zeroize::Zeroizing;
 
-use crate::backend::{DashboardSnapshot, ExportJobState, UiBackend};
+use crate::backend::{ActionOutcome, DashboardSnapshot, ExportJobState, UiBackend};
 use crate::http::LoopbackServer;
 use crate::state::{NotificationTracker, TrayHealth, TrayNotification, compute_health, format_tooltip};
 use crate::win::ComStaGuard;
@@ -72,9 +71,6 @@ pub struct SingleInstance {
 }
 
 impl SingleInstance {
-    /// Acquires the per-privilege single-instance mutex before binding any loopback socket.
-    /// Returns `Ok(None)` when an instance is already running (signaling it to open a fresh
-    /// dashboard tab when `activate_existing` is true).
     pub fn acquire(elevated: bool, activate_existing: bool) -> anyhow::Result<Option<Self>> {
         let (mutex_name, class_name, window_title) = if elevated {
             (ADMIN_MUTEX_NAME, ADMIN_WINDOW_CLASS, "MesaStrata (Admin)")
@@ -91,8 +87,9 @@ impl SingleInstance {
         let raw_mutex = unsafe { CreateMutexW(null(), 0, mutex_w.as_ptr()) };
         let mutex_err = last_win32_error();
         // SAFETY: `CreateMutexW` returns null on failure or an owned kernel mutex handle.
-        let mutex = unsafe { OwnedHandle::from_raw(raw_mutex) }
-            .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("CreateMutexW({mutex_name})")))?;
+        let mutex = unsafe { OwnedHandle::from_raw(raw_mutex) }.ok_or_else(|| {
+            anyhow::Error::new(win32_io_error(mutex_err)).context(format!("CreateMutexW({mutex_name})"))
+        })?;
 
         if mutex_err == ERROR_ALREADY_EXISTS {
             if activate_existing && activate_msg != 0 {
@@ -101,7 +98,7 @@ impl SingleInstance {
                     // SAFETY: `class_w` is NUL-terminated UTF-16.
                     let existing = unsafe { FindWindowW(class_w.as_ptr(), null()) };
                     if !existing.is_null() {
-                        // SAFETY: `existing` is the running instance's hidden top-level tray window.
+                        // SAFETY: `existing` is a non-null HWND and `activate_msg` carries no pointer payloads.
                         unsafe {
                             PostMessageW(existing, activate_msg, 0, 0);
                         }
@@ -132,6 +129,26 @@ impl SendHwnd {
     }
 }
 
+#[derive(Default)]
+struct PollerSignal {
+    stop: bool,
+    poll_now: bool,
+}
+
+fn nudge_poller(signal: &(Mutex<PollerSignal>, Condvar)) {
+    let (lock, cv) = signal;
+    let mut sig = lock.lock().unwrap_or_else(|p| p.into_inner());
+    sig.poll_now = true;
+    cv.notify_all();
+}
+
+fn stop_poller(signal: &(Mutex<PollerSignal>, Condvar)) {
+    let (lock, cv) = signal;
+    let mut sig = lock.lock().unwrap_or_else(|p| p.into_inner());
+    sig.stop = true;
+    cv.notify_all();
+}
+
 struct OwnedMenu(HMENU);
 
 impl Drop for OwnedMenu {
@@ -158,7 +175,7 @@ impl OwnedWindow {
 impl Drop for OwnedWindow {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` is owned by this setup guard before `TrayWindowGuard` takes over.
+            // SAFETY: `self.0` is a valid HWND owned by this thread before `TrayWindowGuard` takes over.
             unsafe {
                 DestroyWindow(self.0);
             }
@@ -188,7 +205,7 @@ fn copy_wide_trunc(dst: &mut [u16], text: &str) {
 fn open_url_in_browser(url: &str) {
     let verb_w = to_wide("open");
     let url_w = Zeroizing::new(to_wide(url));
-    // SAFETY: `verb_w` and `url_w` are NUL-terminated UTF-16 strings; `ShellExecuteW` launches the default browser.
+    // SAFETY: `verb_w` and `url_w` are NUL-terminated UTF-16 buffers live across the call; null optional args are permitted.
     let rc =
         unsafe { ShellExecuteW(null_mut(), verb_w.as_ptr(), url_w.as_ptr(), null(), null(), SW_SHOWNORMAL) } as isize;
     if rc <= 32 {
@@ -225,8 +242,7 @@ struct TrayAppState {
     server: Arc<LoopbackServer>,
     backend: Arc<dyn UiBackend>,
     latest_snapshot: Arc<Mutex<Option<DashboardSnapshot>>>,
-    poller_stop: Arc<AtomicBool>,
-    poller_wake: Arc<(Mutex<bool>, Condvar)>,
+    poller_signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     taskbar_created_msg: u32,
     activate_msg: u32,
     elevated: bool,
@@ -403,7 +419,7 @@ impl TrayAppState {
         };
         let _menu_guard = MenuOpenGuard(&self.mutable);
 
-        // SAFETY: Creates a new popup menu owned by `OwnedMenu` below.
+        // SAFETY: `CreatePopupMenu` takes no pointers and returns null or a fresh `HMENU` adopted by `OwnedMenu`.
         let raw_menu = unsafe { CreatePopupMenu() };
         if raw_menu.is_null() {
             return;
@@ -418,7 +434,7 @@ impl TrayAppState {
             }
         };
         let append_sep = || {
-            // SAFETY: `menu.0` is a valid `HMENU`.
+            // SAFETY: `menu.0` is a valid `HMENU`; null `lpNewItem` is ignored for `MF_SEPARATOR`.
             unsafe {
                 AppendMenuW(menu.0, MF_SEPARATOR, 0, null());
             }
@@ -438,27 +454,28 @@ impl TrayAppState {
 
         let pt = anchor.unwrap_or_else(|| {
             let mut p = POINT { x: 0, y: 0 };
-            // SAFETY: `p` is a valid out-pointer.
+            // SAFETY: `&mut p` is a valid writable `POINT` out-pointer.
             unsafe {
                 GetCursorPos(&mut p);
             }
             p
         });
 
-        // SAFETY: `SetForegroundWindow` and `TrackPopupMenu` can re-enter `tray_wnd_proc`;
-        // all `RefCell` borrows were released before entering this block.
+        // SAFETY: `self.hwnd` and `menu.0` are valid handles on this UI thread; all `RefCell`
+        // borrows were dropped before entering `TrackPopupMenu`, which can re-enter `tray_wnd_proc`.
         let cmd = unsafe {
             SetForegroundWindow(self.hwnd);
             TrackPopupMenu(menu.0, TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD, pt.x, pt.y, 0, self.hwnd, null())
         } as u32;
 
-        // SAFETY: Forces a task switch after `TrackPopupMenu` per KB Q135788.
-        unsafe {
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
-        }
-
         if self.mutable.borrow().shutting_down {
             return;
+        }
+
+        // Force a task switch after `TrackPopupMenu` per KB Q135788 so subsequent clicks re-open cleanly.
+        // SAFETY: `self.hwnd` is still live (`!shutting_down`) and `WM_NULL` takes no pointer payloads.
+        unsafe {
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
         }
 
         match cmd {
@@ -466,12 +483,21 @@ impl TrayAppState {
             CMD_OPEN => self.open_dashboard(),
             CMD_RELOAD => {
                 let backend = Arc::clone(&self.backend);
+                let signal = Arc::clone(&self.poller_signal);
                 thread::spawn(move || {
-                    let _ = backend.reload_config();
+                    let outcome = backend.reload_config();
+                    match &outcome {
+                        ActionOutcome::Failed(err) => log::warn!("tray reload config failed: {err}"),
+                        ActionOutcome::ElevationRequired => log::warn!("tray reload config requires elevation"),
+                        ActionOutcome::Cancelled | ActionOutcome::Accepted(_) | ActionOutcome::Completed(_) => {}
+                    }
+                    if !matches!(outcome, ActionOutcome::Cancelled) {
+                        nudge_poller(&signal);
+                    }
                 });
             }
             CMD_EXIT => {
-                // SAFETY: `self.hwnd` is valid; routing through `WM_CLOSE` shares teardown with WiX upgrades.
+                // SAFETY: `self.hwnd` is live on this UI thread and `WM_CLOSE` carries no pointer payloads.
                 unsafe {
                     PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
                 }
@@ -479,8 +505,17 @@ impl TrayAppState {
             id if id >= CMD_BACKUP_BASE && ((id - CMD_BACKUP_BASE) as usize) < menu_sources.len() => {
                 let source = menu_sources[(id - CMD_BACKUP_BASE) as usize].clone();
                 let backend = Arc::clone(&self.backend);
+                let signal = Arc::clone(&self.poller_signal);
                 thread::spawn(move || {
-                    let _ = backend.trigger_backup(&source);
+                    let outcome = backend.trigger_backup(&source);
+                    match &outcome {
+                        ActionOutcome::Failed(err) => log::warn!("tray backup '{source}' failed: {err}"),
+                        ActionOutcome::ElevationRequired => log::warn!("tray backup '{source}' requires elevation"),
+                        ActionOutcome::Cancelled | ActionOutcome::Accepted(_) | ActionOutcome::Completed(_) => {}
+                    }
+                    if !matches!(outcome, ActionOutcome::Cancelled) {
+                        nudge_poller(&signal);
+                    }
                 });
             }
             _ => {}
@@ -496,13 +531,7 @@ impl TrayAppState {
             m.shutting_down = true;
         }
         self.remove_tray_icon();
-        self.poller_stop.store(true, Ordering::Release);
-        {
-            let (lock, cv) = &*self.poller_wake;
-            let mut flag = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *flag = true;
-            cv.notify_all();
-        }
+        stop_poller(&self.poller_signal);
         self.server.shutdown();
     }
 }
@@ -528,8 +557,8 @@ impl Drop for TrayWindowGuard {
             state.mutable.borrow().window_destroyed
         };
         if !destroyed {
-            // SAFETY: Clear `GWLP_USERDATA` to 0 before destroying `self.hwnd` synchronously so
-            // `tray_wnd_proc` never dereferences `self.state_ptr` during teardown.
+            // SAFETY: `self.hwnd` is a live window owned by this UI thread; zeroing `GWLP_USERDATA`
+            // before `DestroyWindow` ensures `tray_wnd_proc` never dereferences `self.state_ptr` during teardown.
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
@@ -552,7 +581,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         // SAFETY: `GWLP_USERDATA` is either `0` or a live `*mut TrayAppState` owned by `TrayWindowGuard`.
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayAppState;
         if ptr.is_null() {
-            // SAFETY: Default window processing before `GWLP_USERDATA` is installed or after teardown.
+            // SAFETY: `hwnd`, `msg`, `wparam`, and `lparam` are forwarded unchanged from the Win32 wndproc callback.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         // SAFETY: Shared `&TrayAppState` is aliasing-safe across re-entrant Win32 callbacks; interior
@@ -609,7 +638,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_ENDSESSION => {
                 if wparam != 0 {
                     state.begin_shutdown();
-                    // SAFETY: Terminates the Win32 message loop promptly on Windows logoff/shutdown.
+                    // SAFETY: Called on the UI thread owning the message queue; `PostQuitMessage` takes no pointers.
                     unsafe {
                         PostQuitMessage(0);
                     }
@@ -627,14 +656,15 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_DESTROY => {
                 state.begin_shutdown();
                 state.mutable.borrow_mut().window_destroyed = true;
-                // SAFETY: Clears state pointer before window destruction completes and posts quit.
+                // SAFETY: `hwnd` is live inside its own `WM_DESTROY` on the UI thread; zeroing `GWLP_USERDATA`
+                // detaches `TrayAppState` before teardown finishes and `PostQuitMessage` takes no pointers.
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     PostQuitMessage(0);
                 }
                 0
             }
-            // SAFETY: Forward unhandled messages to `DefWindowProcW`.
+            // SAFETY: `hwnd`, `msg`, `wparam`, and `lparam` are forwarded unchanged from the Win32 wndproc callback.
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }));
@@ -642,7 +672,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     match handled {
         Ok(res) => res,
         Err(_) => {
-            // SAFETY: Never unwind across the Win32 FFI boundary; forward to `DefWindowProcW` on panic.
+            // SAFETY: `hwnd`, `msg`, `wparam`, and `lparam` are forwarded unchanged without unwinding across FFI.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
     }
@@ -652,30 +682,44 @@ fn spawn_poller(
     hwnd: SendHwnd,
     backend: Arc<dyn UiBackend>,
     latest_snapshot: Arc<Mutex<Option<DashboardSnapshot>>>,
-    stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<bool>, Condvar)>,
+    signal: Arc<(Mutex<PollerSignal>, Condvar)>,
 ) {
     let _ = thread::Builder::new().name("strata-ui-poll".to_string()).spawn(move || {
-        while !stop.load(Ordering::Acquire) {
+        let (lock, cv) = &*signal;
+        loop {
+            if lock.lock().unwrap_or_else(|p| p.into_inner()).stop {
+                break;
+            }
             let snap = backend.fetch_dashboard();
             let fast = snap.sources.iter().any(|s| s.state == SourceRunState::Running)
                 || matches!(snap.export_job, ExportJobState::Running { .. });
             *latest_snapshot.lock().unwrap_or_else(|p| p.into_inner()) = Some(snap);
 
-            if !stop.load(Ordering::Acquire) {
-                // SAFETY: `PostMessageW` is thread-safe and fails harmlessly if `hwnd` was just destroyed.
+            if !lock.lock().unwrap_or_else(|p| p.into_inner()).stop {
+                // SAFETY: `PostMessageW` is thread-safe, carries no pointer payloads, and fails harmlessly if `hwnd` was destroyed.
                 unsafe {
                     PostMessageW(hwnd.as_raw(), WM_APP_STATE_UPDATE, 0, 0);
                 }
             }
 
             let delay = if fast { POLL_FAST } else { POLL_IDLE };
-            let (lock, cv) = &*wake;
-            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if *guard || stop.load(Ordering::Acquire) {
+            let deadline = Instant::now() + delay;
+            let mut sig = lock.lock().unwrap_or_else(|p| p.into_inner());
+            while !sig.stop && !sig.poll_now {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, res) = cv.wait_timeout(sig, deadline - now).unwrap_or_else(|p| p.into_inner());
+                sig = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            if sig.stop {
                 break;
             }
-            let _ = cv.wait_timeout(guard, delay);
+            sig.poll_now = false;
         }
     });
 }
@@ -694,7 +738,7 @@ pub fn run_tray(
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_w.as_ptr()) };
 
     let class_w = to_wide(instance.class_name);
-    // SAFETY: `GetModuleHandleW(null())` returns the current executable's `HINSTANCE`.
+    // SAFETY: Passing null queries the current process image's `HINSTANCE` with no pointer dereference.
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -745,8 +789,7 @@ pub fn run_tray(
     let light_taskbar = system_uses_light_theme();
     let icons = Rc::new(IconSet::build(light_taskbar)?);
     let latest_snapshot = Arc::new(Mutex::new(None));
-    let poller_stop = Arc::new(AtomicBool::new(false));
-    let poller_wake = Arc::new((Mutex::new(false), Condvar::new()));
+    let poller_signal = Arc::new((Mutex::new(PollerSignal::default()), Condvar::new()));
     let elevated = backend.is_elevated();
 
     let state_ptr = Box::into_raw(Box::new(TrayAppState {
@@ -754,8 +797,7 @@ pub fn run_tray(
         server: Arc::clone(&server),
         backend: Arc::clone(&backend),
         latest_snapshot: Arc::clone(&latest_snapshot),
-        poller_stop: Arc::clone(&poller_stop),
-        poller_wake: Arc::clone(&poller_wake),
+        poller_signal: Arc::clone(&poller_signal),
         taskbar_created_msg,
         activate_msg: instance.activate_msg,
         elevated,
@@ -786,7 +828,7 @@ pub fn run_tray(
     if let Err(e) = window_guard.state().add_tray_icon() {
         log::warn!("initial tray icon registration failed (will retry): {e:#}");
     }
-    spawn_poller(SendHwnd::new(window_guard.hwnd), backend, latest_snapshot, poller_stop, poller_wake);
+    spawn_poller(SendHwnd::new(window_guard.hwnd), backend, latest_snapshot, poller_signal);
 
     if open_on_launch {
         window_guard.state().open_dashboard();
@@ -794,7 +836,7 @@ pub fn run_tray(
 
     let mut msg = MSG::default();
     loop {
-        // SAFETY: Standard Win32 message pump; returns `> 0` for messages, `0` on `WM_QUIT`, `-1` on error.
+        // SAFETY: `&mut msg` is a valid writable `MSG` buffer and null `HWND` polls this thread's message queue.
         let r = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if r == 0 {
             break;
@@ -802,7 +844,7 @@ pub fn run_tray(
         if r == -1 {
             return Err(last_os_error()).context("GetMessageW");
         }
-        // SAFETY: `msg` was populated by `GetMessageW`.
+        // SAFETY: `msg` was populated by `GetMessageW` and no `RefCell` borrow is held across dispatch.
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

@@ -78,8 +78,8 @@ mod win_impl {
     use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverSummary};
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::win::pipe::{
-        is_pipe_access_denied, pipe_exists, query_driver_status, query_recent_events, query_snapshots, query_status,
-        request_reload, trigger_backup,
+        is_pipe_access_denied, is_pipe_not_found, pipe_exists, query_driver_status, query_recent_events,
+        query_snapshots, query_status, request_reload, trigger_backup,
     };
     use strata_svc::win::{OwnedHandle, last_win32_error, open_process_token, to_wide, to_wide_os, win32_io_error};
     use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -172,15 +172,42 @@ mod win_impl {
         Ok(unsafe { OwnedHandle::from_raw(sei.hProcess) })
     }
 
-    fn wait_process_exit_code(handle: &OwnedHandle, timeout_ms: u32) -> Option<u32> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ProcessWait {
+        Exited(u32),
+        TimedOut,
+        Failed,
+    }
+
+    fn wait_process_exit_code(handle: &OwnedHandle, timeout_ms: u32) -> ProcessWait {
         // SAFETY: `handle` is an open process handle from `ShellExecuteExW`.
         let wait = unsafe { WaitForSingleObject(handle.as_raw(), timeout_ms) };
+        if wait == WAIT_TIMEOUT {
+            return ProcessWait::TimedOut;
+        }
         if wait != WAIT_OBJECT_0 {
-            return None;
+            return ProcessWait::Failed;
         }
         let mut code = 0u32;
         // SAFETY: `handle` is valid and signaled; `code` is a valid out-pointer.
-        if unsafe { GetExitCodeProcess(handle.as_raw(), &mut code) } != 0 { Some(code) } else { None }
+        if unsafe { GetExitCodeProcess(handle.as_raw(), &mut code) } != 0 {
+            ProcessWait::Exited(code)
+        } else {
+            ProcessWait::Failed
+        }
+    }
+
+    fn offline_snapshot(err: anyhow::Error, export_job: ExportJobState) -> DashboardSnapshot {
+        DashboardSnapshot {
+            service_reachable: false,
+            service_error: Some(format!("{err:#}")),
+            service: None,
+            sources: Vec::new(),
+            driver: None,
+            driver_volumes: Vec::new(),
+            events: Vec::new(),
+            export_job,
+        }
     }
 
     struct ExportJobGuard {
@@ -251,22 +278,12 @@ mod win_impl {
             let export_job = self.current_export_job();
             let status = match query_status() {
                 Ok(st) => st,
-                Err(e) => {
-                    return DashboardSnapshot {
-                        service_reachable: false,
-                        service_error: Some(format!("{e:#}")),
-                        service: None,
-                        sources: Vec::new(),
-                        driver: None,
-                        driver_volumes: Vec::new(),
-                        events: Vec::new(),
-                        export_job,
-                    };
-                }
+                Err(e) => return offline_snapshot(e, export_job),
             };
 
             let (driver, driver_volumes) = match query_driver_status() {
                 Ok(drv) => (Some(drv.driver), drv.volumes),
+                Err(e) if is_pipe_not_found(&e) => return offline_snapshot(e, export_job),
                 Err(e) => (
                     Some(DriverSummary {
                         available: false,
@@ -337,9 +354,9 @@ mod win_impl {
             match shell_execute_elevated(&cli, &["backup", source], SW_HIDE) {
                 Ok(Some(handle)) => {
                     std::thread::spawn(move || {
-                        let code = wait_process_exit_code(&handle, INFINITE);
-                        if code != Some(0) {
-                            log::warn!("elevated strata backup '{source_owned}' exited with {code:?}");
+                        let wait = wait_process_exit_code(&handle, INFINITE);
+                        if wait != ProcessWait::Exited(0) {
+                            log::warn!("elevated strata backup '{source_owned}' exited with {wait:?}");
                         }
                     });
                     ActionOutcome::Accepted(format!("Elevated backup started for '{source}'"))
@@ -364,27 +381,14 @@ mod win_impl {
                 Err(e) => return ActionOutcome::Failed(format!("{e:#}")),
             };
             match shell_execute_elevated(&cli, &["reload"], SW_HIDE) {
-                Ok(Some(handle)) => {
-                    // SAFETY: `handle` is a valid process handle owned by us.
-                    let wait = unsafe { WaitForSingleObject(handle.as_raw(), RELOAD_SYNC_WAIT_MS) };
-                    if wait == WAIT_OBJECT_0 {
-                        let mut code = 0u32;
-                        // SAFETY: Process has exited; read exit code.
-                        if unsafe { GetExitCodeProcess(handle.as_raw(), &mut code) } != 0 {
-                            if code == 0 {
-                                ActionOutcome::Completed("Configuration reloaded".to_string())
-                            } else {
-                                ActionOutcome::Failed(format!("strata reload exited with code {code}"))
-                            }
-                        } else {
-                            ActionOutcome::Completed("Configuration reload finished".to_string())
-                        }
-                    } else if wait == WAIT_TIMEOUT {
-                        ActionOutcome::Accepted("Configuration reload in progress".to_string())
-                    } else {
-                        ActionOutcome::Accepted("Configuration reload requested".to_string())
+                Ok(Some(handle)) => match wait_process_exit_code(&handle, RELOAD_SYNC_WAIT_MS) {
+                    ProcessWait::Exited(0) => ActionOutcome::Completed("Configuration reloaded".to_string()),
+                    ProcessWait::Exited(code) => {
+                        ActionOutcome::Failed(format!("strata reload exited with code {code}"))
                     }
-                }
+                    ProcessWait::TimedOut => ActionOutcome::Accepted("Configuration reload in progress".to_string()),
+                    ProcessWait::Failed => ActionOutcome::Accepted("Configuration reload requested".to_string()),
+                },
                 Ok(None) => ActionOutcome::Accepted("Configuration reload requested".to_string()),
                 Err(ShellExecError::Cancelled) => ActionOutcome::Cancelled,
                 Err(ShellExecError::Failed(msg)) => ActionOutcome::Failed(msg),
@@ -464,15 +468,15 @@ mod win_impl {
                     let guard = ExportJobGuard::new(Arc::clone(&job), target_owned.clone());
                     if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
                         let next = match wait_process_exit_code(&handle, INFINITE) {
-                            Some(0) => ExportJobState::Done {
+                            ProcessWait::Exited(0) => ExportJobState::Done {
                                 target_dir: target_owned.clone(),
                                 summary: format!("Exported recovery bundle to {target_owned}"),
                             },
-                            Some(code) => ExportJobState::Failed {
+                            ProcessWait::Exited(code) => ExportJobState::Failed {
                                 target_dir: target_owned,
                                 error: format!("strata export-recovery exited with code {code}"),
                             },
-                            None => ExportJobState::Failed {
+                            ProcessWait::TimedOut | ProcessWait::Failed => ExportJobState::Failed {
                                 target_dir: target_owned,
                                 error: "unable to retrieve strata export-recovery exit status".to_string(),
                             },

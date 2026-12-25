@@ -121,6 +121,10 @@
         <File Id="StrataRestoreExe" Source="$(var.StageDir)\strata-restore.exe" KeyPath="yes" />
       </Component>
 
+      <Component Id="DriverCommonScriptComponent" Directory="ScriptsFolder" Guid="7E3A9B14-5D82-4C6F-9A10-3B7E5D9C1A42">
+        <File Id="StrataDriverCommonPs1" Source="$(var.StageDir)\scripts\StrataDriverCommon.ps1" KeyPath="yes" />
+      </Component>
+
       <Component Id="DriverInstallScriptComponent" Directory="ScriptsFolder" Guid="2E8F1C45-6A93-4D0B-B734-8E1A3C5F7B89">
         <File Id="InstallStrataDriverPs1" Source="$(var.StageDir)\scripts\Install-StrataDriver.ps1" KeyPath="yes" />
       </Component>
