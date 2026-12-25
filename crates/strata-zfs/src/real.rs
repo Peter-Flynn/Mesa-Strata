@@ -3,15 +3,29 @@
 //! non-resumed send, receive, and everything else.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::{
     AllowScope, AllowTarget, Bookmark, Delegation, DsType, Job, PoolScrubStatus, Receiving, RecvOpts, Result,
     ScanFunction, ScanState, SendFlags, Snap, VdevErrorSummary, Zfs, ZfsError, lzc, valid_pool_name,
 };
+
+const MAX_CHILD_STDERR_BYTES: u64 = 64 * 1024;
+
+// Sanitizes child environment (`LC_ALL=C` keeps error text parseable by `run`), working directory,
+// and stdin without coupling `strata-zfs` to `strata-proto`.
+fn clean_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    let path = std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| OsString::from("/usr/sbin:/usr/bin:/sbin:/bin"));
+    cmd.env_clear().env("PATH", path).env("LC_ALL", "C").env("TZ", "UTC").current_dir("/").stdin(Stdio::null());
+    cmd
+}
 
 pub struct Real {
     zfs: PathBuf,
@@ -34,16 +48,12 @@ impl Real {
         self
     }
 
-    /// `run` classifies failures by the English text of zfs's messages, which gettext
-    /// translates under other locales.
     fn command(&self) -> Command {
-        let mut c = Command::new(&self.zfs);
-        c.env("LC_ALL", "C");
-        c
+        clean_command(&self.zfs)
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
-        let out = self.command().args(args).stdin(Stdio::null()).output()?;
+        let out = self.command().args(args).output()?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
@@ -63,11 +73,14 @@ impl Real {
 
 fn spawn_child_job(mut cmd: Command, what: String) -> Result<Job> {
     let mut child = cmd.stderr(Stdio::piped()).spawn()?;
-    let mut err = child.stderr.take().unwrap();
+    let err = child.stderr.take().unwrap();
     let stderr = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
+        let mut buf = Vec::new();
+        let mut limited = err.take(MAX_CHILD_STDERR_BYTES);
+        let _ = limited.read_to_end(&mut buf);
+        // Drain any excess stderr so a chatty child does not die from SIGPIPE.
+        let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
+        String::from_utf8_lossy(&buf).into_owned()
     });
     Ok(Job::Child { child: Some(child), what, stderr: Some(stderr) })
 }
@@ -173,7 +186,27 @@ impl Zfs for Real {
         Ok(opt(self.run(&["get", "-Hp", "-o", "value", prop, ds])?.trim_end_matches('\n')))
     }
 
+    fn get_props(&self, ds: &str, props: &[&str]) -> Result<Vec<Option<String>>> {
+        if props.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = props.join(",");
+        let out = self.run(&["get", "-Hp", "-o", "value", &list, ds])?;
+        let vals: Vec<Option<String>> = out.lines().map(opt).collect();
+        if vals.len() != props.len() {
+            return Err(ZfsError::Failed(format!(
+                "zfs get {list} {ds}: expected {} values, got {}",
+                props.len(),
+                vals.len()
+            )));
+        }
+        Ok(vals)
+    }
+
     fn set_props(&self, target: &str, props: &[(&str, &str)]) -> Result<()> {
+        if props.is_empty() {
+            return Ok(());
+        }
         let kv: Vec<String> = props.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let mut args = vec!["set"];
         args.extend(kv.iter().map(String::as_str));
@@ -193,6 +226,9 @@ impl Zfs for Real {
     }
 
     fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
         lzc::snapshot(snaps, props)
     }
 
@@ -377,66 +413,32 @@ impl Zfs for Real {
     }
 
     fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> Result<()> {
-        match lzc::clone(target_ds, origin_snap) {
-            Ok(()) => {
-                if !props.is_empty()
-                    && let Err(e) = self.set_props(target_ds, props)
-                {
-                    let _ = self.destroy(target_ds);
-                    return Err(e);
-                }
-                Ok(())
-            }
-            Err(ZfsError::Unsupported) => {
-                let kv: Vec<String> = props.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                let mut args = vec!["clone"];
-                for p in &kv {
-                    args.extend(["-o", p.as_str()]);
-                }
-                args.push(origin_snap);
-                args.push(target_ds);
-                self.run(&args).map(drop)
-            }
-            Err(e) => Err(e),
+        lzc::clone(target_ds, origin_snap)?;
+        if !props.is_empty()
+            && let Err(e) = self.set_props(target_ds, props)
+        {
+            let _ = self.destroy(target_ds);
+            return Err(e);
         }
+        Ok(())
     }
 
     fn rollback(&self, ds: &str) -> Result<()> {
-        match lzc::rollback(ds) {
-            Ok(()) => Ok(()),
-            Err(ZfsError::Unsupported) => {
-                let snaps = self.snapshots(ds, &[])?;
-                let latest =
-                    snaps.last().ok_or_else(|| ZfsError::NotFound(format!("{ds}: no snapshots to roll back to")))?;
-                // Never pass `-r`: rollback must only discard uncommitted working-file writes.
-                self.run(&["rollback", &format!("{ds}@{}", latest.name)]).map(drop)
-            }
-            Err(e) => Err(e),
-        }
+        lzc::rollback(ds)
     }
 
     fn pool_scrub_status(&self, pool: &str) -> Result<PoolScrubStatus> {
         if !valid_pool_name(pool) {
             return Err(ZfsError::Failed(format!("invalid pool name {pool:?}")));
         }
-        let mut cmd = Command::new(&self.zpool);
-        cmd.env_clear()
-            .env("LC_ALL", "C")
-            .env("TZ", "UTC")
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .args(["status", "-j", "--json-int", "--", pool]);
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
+        let mut cmd = clean_command(&self.zpool);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).args(["status", "-j", "--json-int", "--", pool]);
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let stderr_thread = std::thread::spawn(move || {
             let mut err_bytes = Vec::new();
-            let _ = stderr.take(64 * 1024).read_to_end(&mut err_bytes);
+            let _ = stderr.take(MAX_CHILD_STDERR_BYTES).read_to_end(&mut err_bytes);
             String::from_utf8_lossy(&err_bytes).trim().to_string()
         });
         let mut out_bytes = Vec::new();

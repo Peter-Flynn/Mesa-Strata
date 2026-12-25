@@ -8,7 +8,6 @@ pub mod retention;
 pub mod server;
 
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -67,9 +66,7 @@ pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>, sd_fds: Vec<(Option<String>, Owne
     };
     if admin_listener.is_none() && (srv.cfg.admin_socket.is_some() || srv.cfg.socket.is_some()) {
         let admin_path = srv.cfg.resolved_admin_socket();
-        let l = LocalListener::bind(&admin_path)?;
-        let _ = std::fs::set_permissions(&admin_path, std::fs::Permissions::from_mode(0o600));
-        admin_listener = Some(l);
+        admin_listener = Some(LocalListener::bind_group(&admin_path, None, 0o600)?);
     }
     server::serve_with_admin(srv, listener, admin_listener)
 }

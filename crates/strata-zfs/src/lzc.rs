@@ -136,41 +136,69 @@ mod imp {
         }
     }
 
+    struct OwnedNv(*mut nvlist_t);
+
+    impl OwnedNv {
+        fn iter(&self) -> NvPairIter<'_> {
+            NvPairIter { list: self, cur: std::ptr::null_mut() }
+        }
+    }
+
+    impl Drop for OwnedNv {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by libzfs_core for the caller to free and is freed only here.
+                unsafe { nvlist_free(self.0) };
+            }
+        }
+    }
+
+    struct NvPairIter<'a> {
+        list: &'a OwnedNv,
+        cur: *mut nvpair_t,
+    }
+
+    impl Iterator for NvPairIter<'_> {
+        type Item = (*mut nvpair_t, String);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.list.0.is_null() {
+                return None;
+            }
+            // SAFETY: `self.list.0` is a live nvlist owned by `self.list` for `'a`; `self.cur`
+            // is null or the previous pair returned by `nvlist_next_nvpair`.
+            let next = unsafe { nvlist_next_nvpair(self.list.0, self.cur) };
+            if next.is_null() {
+                return None;
+            }
+            self.cur = next;
+            // SAFETY: `next` is a live pair of `self.list.0`; `nvpair_name` returns a
+            // NUL-terminated string owned by the pair, copied before `self.list` drops.
+            let name = unsafe { CStr::from_ptr(nvpair_name(next)) }.to_string_lossy().into_owned();
+            Some((next, name))
+        }
+    }
+
     fn with_errlist(
         what: &str,
         f: impl FnOnce(*mut *mut nvlist_t) -> c_int,
     ) -> Result<Vec<(String, ZfsError)>, ZfsError> {
-        let mut errlist: *mut nvlist_t = std::ptr::null_mut();
-        let rc = f(&mut errlist);
+        let mut raw: *mut nvlist_t = std::ptr::null_mut();
+        let rc = f(&mut raw);
+        let errlist = OwnedNv(raw);
         let mut errs = Vec::new();
-        if !errlist.is_null() {
-            let mut p: *mut nvpair_t = std::ptr::null_mut();
-            loop {
-                // SAFETY: errlist is a valid nvlist returned by libzfs_core; p is null or
-                // the pair the previous call returned.
-                p = unsafe { nvlist_next_nvpair(errlist, p) };
-                if p.is_null() {
-                    break;
-                }
-                // SAFETY: p is a live pair of errlist; nvpair_name returns a NUL-terminated
-                // string owned by the pair, copied before errlist is freed.
-                let name = unsafe { CStr::from_ptr(nvpair_name(p)) }.to_string_lossy().into_owned();
-                let mut v: i32 = 0;
-                // SAFETY: p is a live pair; v is a valid out-pointer.
-                let pv_rc = unsafe { nvpair_value_int32(p, &mut v) };
-                let err = if pv_rc == 0 && v != 0 {
-                    errno_err(&name, v)
-                } else if rc != 0 {
-                    errno_err(&name, rc)
-                } else {
-                    ZfsError::Failed(format!(
-                        "{name}: unexpected errlist entry (nvpair_value_int32 rc={pv_rc}, val={v})"
-                    ))
-                };
-                errs.push((name, err));
-            }
-            // SAFETY: errlist was allocated by libzfs_core for the caller to free.
-            unsafe { nvlist_free(errlist) };
+        for (p, name) in errlist.iter() {
+            let mut v: i32 = 0;
+            // SAFETY: `p` is a live pair of `errlist`; `v` is a valid out-pointer.
+            let pv_rc = unsafe { nvpair_value_int32(p, &mut v) };
+            let err = if pv_rc == 0 && v != 0 {
+                errno_err(&name, v)
+            } else if rc != 0 {
+                errno_err(&name, rc)
+            } else {
+                ZfsError::Failed(format!("{name}: unexpected errlist entry (nvpair_value_int32 rc={pv_rc}, val={v})"))
+            };
+            errs.push((name, err));
         }
         if rc != 0 && errs.is_empty() {
             return Err(errno_err(what, rc));
@@ -186,6 +214,9 @@ mod imp {
     }
 
     pub fn snapshot(snaps: &[String], props: &[(&str, &str)]) -> Result<(), ZfsError> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
         init()?;
         let mut s = Nv::new();
         for n in snaps {
@@ -228,34 +259,14 @@ mod imp {
     pub fn get_holds(snap: &str) -> Result<Vec<String>, ZfsError> {
         init()?;
         let s = cstr(snap)?;
-        let mut nvl: *mut nvlist_t = std::ptr::null_mut();
-        // SAFETY: s is NUL-terminated and outlives the call; nvl is a valid out-pointer.
-        let rc = unsafe { lzc_get_holds(s.as_ptr(), &mut nvl) };
+        let mut raw: *mut nvlist_t = std::ptr::null_mut();
+        // SAFETY: s is NUL-terminated and outlives the call; raw is a valid out-pointer.
+        let rc = unsafe { lzc_get_holds(s.as_ptr(), &mut raw) };
+        let nvl = OwnedNv(raw);
         if rc != 0 {
-            if !nvl.is_null() {
-                // SAFETY: nvl was allocated by libzfs_core.
-                unsafe { nvlist_free(nvl) };
-            }
             return Err(errno_err(snap, rc));
         }
-        let mut out = Vec::new();
-        if !nvl.is_null() {
-            let mut p: *mut nvpair_t = std::ptr::null_mut();
-            loop {
-                // SAFETY: nvl is a live nvlist returned by lzc_get_holds; p is null or
-                // the previous pair returned by nvlist_next_nvpair.
-                p = unsafe { nvlist_next_nvpair(nvl, p) };
-                if p.is_null() {
-                    break;
-                }
-                // SAFETY: p is a live pair of nvl; nvpair_name returns a NUL-terminated
-                // string owned by the pair, copied before nvl is freed.
-                out.push(unsafe { CStr::from_ptr(nvpair_name(p)) }.to_string_lossy().into_owned());
-            }
-            // SAFETY: nvl was allocated by lzc_get_holds for the caller to free.
-            unsafe { nvlist_free(nvl) };
-        }
-        Ok(out)
+        Ok(nvl.iter().map(|(_, name)| name).collect())
     }
 
     pub fn destroy_snaps(snaps: &[String]) -> Result<Vec<(String, ZfsError)>, ZfsError> {
@@ -379,7 +390,10 @@ mod imp {
     use crate::{SendFlags, ZfsError};
     use std::os::fd::OwnedFd;
 
-    pub fn snapshot(_: &[String], _: &[(&str, &str)]) -> Result<(), ZfsError> {
+    pub fn snapshot(snaps: &[String], _: &[(&str, &str)]) -> Result<(), ZfsError> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
         Err(ZfsError::Unsupported)
     }
     pub fn hold(_: &str, _: &str) -> Result<(), ZfsError> {

@@ -10,21 +10,20 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Gid, Uid};
+pub use strata_proto::fs::ZFS_SUPER_MAGIC;
 use strata_proto::local::{LocalListener, LocalSock};
 use strata_proto::names::valid_name;
 use strata_proto::zipc::{DS_MAX, MountReq, MountResp};
-use strata_zfs::{Zfs, ZfsError, valid_pool_name};
+use strata_zfs::{Zfs, ZfsError, unmount_idempotent, valid_pool_name};
 
 use crate::config::ServerConfig;
 
-// From OpenZFS `include/sys/fs/zfs.h`.
-pub const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
 pub const CLONE_MOUNT_PREFIX: &str = "/run/strata-mountd";
 pub const BLK_MOUNT_PREFIX: &str = "/var/lib/strata/blk";
 
@@ -69,15 +68,15 @@ pub struct Mountd {
     pool: String,
     zfs_uid: u32,
     zfs_gid: u32,
-    zfs: PathBuf,
+    zfs: Arc<dyn Zfs>,
 }
 
 impl Mountd {
-    pub fn new(pool: String, zfs_uid: u32, zfs_gid: u32) -> anyhow::Result<Self> {
+    pub fn new(pool: String, zfs_uid: u32, zfs_gid: u32, zfs: Arc<dyn Zfs>) -> anyhow::Result<Self> {
         if !valid_pool_name(&pool) {
             bail!("invalid pool {pool:?}");
         }
-        Ok(Self { pool, zfs_uid, zfs_gid, zfs: PathBuf::from("zfs") })
+        Ok(Self { pool, zfs_uid, zfs_gid, zfs })
     }
 
     pub fn serve(&self, listener: LocalListener) -> anyhow::Result<()> {
@@ -138,20 +137,6 @@ impl Mountd {
         Ok(())
     }
 
-    fn run_zfs(&self, args: &[&str]) -> Result<String, String> {
-        let mut cmd = Command::new(&self.zfs);
-        cmd.env_clear().env("LC_ALL", "C").current_dir("/").stdin(Stdio::null()).args(args);
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
-        let out = cmd.output().map_err(|e| format!("running zfs {}: {e}", args.join(" ")))?;
-        if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-        }
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(format!("zfs {}: {err}", args.join(" ")))
-    }
-
     fn mount_open(&self, dataset: &str, readonly: bool) -> (MountResp, Option<OwnedFd>) {
         struct ParentOwnerGuard {
             fd: OwnedFd,
@@ -185,12 +170,11 @@ impl Mountd {
                 let _ = std::fs::set_permissions(CLONE_MOUNT_PREFIX, std::fs::Permissions::from_mode(0o700));
                 // Non-root strata-zfs has no canmount/mountpoint delegation. Set canmount=noauto
                 // before mountpoint so ZFS never auto-mounts while changing mountpoint.
-                if let Err(e) = self.run_zfs(&["set", "canmount=noauto", "readonly=on", dataset]) {
-                    return (MountResp::err(e), None);
+                if let Err(e) = self.zfs.set_props(dataset, &[("canmount", "noauto"), ("readonly", "on")]) {
+                    return (MountResp::err(e.to_string()), None);
                 }
-                let mp_arg = format!("mountpoint={mp}");
-                if let Err(e) = self.run_zfs(&["set", &mp_arg, dataset]) {
-                    return (MountResp::err(e), None);
+                if let Err(e) = self.zfs.set_props(dataset, &[("mountpoint", mp.as_str())]) {
+                    return (MountResp::err(e.to_string()), None);
                 }
                 mp
             }
@@ -274,25 +258,24 @@ impl Mountd {
             }
         };
 
-        let out = match self.run_zfs(&["get", "-Hp", "-o", "value", "mounted,mountpoint", dataset]) {
-            Ok(o) => o,
-            Err(e) => return (MountResp::err(e), None),
+        let props = match self.zfs.get_props(dataset, &["mounted", "mountpoint"]) {
+            Ok(v) => v,
+            Err(e) => return (MountResp::err(e.to_string()), None),
         };
-        let mut lines = out.lines();
-        let Some(mounted) = lines.next() else {
+        let Some(mounted) = props[0].as_deref() else {
             return (MountResp::err(format!("{dataset}: missing mounted property")), None);
         };
-        let Some(mountpoint) = lines.next() else {
+        let Some(mountpoint) = props[1].as_deref() else {
             return (MountResp::err(format!("{dataset}: missing mountpoint property")), None);
         };
         if mountpoint != expected_mp {
             return (MountResp::err(format!("{dataset}: mountpoint {mountpoint:?} != expected {expected_mp:?}")), None);
         }
         let did_mount = if mounted != "yes" {
-            match self.run_zfs(&["mount", dataset]) {
-                Ok(_) => true,
-                Err(e) if e.contains("already mounted") => false,
-                Err(e) => return (MountResp::err(e), None),
+            match self.zfs.mount(dataset) {
+                Ok(()) => true,
+                Err(ZfsError::Failed(e)) if e.contains("already mounted") => false,
+                Err(e) => return (MountResp::err(e.to_string()), None),
             }
         } else {
             false
@@ -336,7 +319,10 @@ impl Mountd {
             Ok(dir_fd) => (MountResp::Ok, Some(dir_fd)),
             Err(msg) => {
                 if did_mount {
-                    let _ = self.run_zfs(&["unmount", dataset]);
+                    let _ = unmount_idempotent(&*self.zfs, dataset);
+                    if let MountTarget::Clone { clone_id } = &target {
+                        let _ = std::fs::remove_dir(format!("{CLONE_MOUNT_PREFIX}/{clone_id}"));
+                    }
                 }
                 (MountResp::err(msg), None)
             }
@@ -348,11 +334,8 @@ impl Mountd {
             Ok(t) => t,
             Err(e) => return MountResp::err(e),
         };
-        if let Err(e) = self.run_zfs(&["unmount", dataset])
-            && !e.contains("not currently mounted")
-            && !e.contains("does not exist")
-        {
-            return MountResp::err(e);
+        if let Err(e) = unmount_idempotent(&*self.zfs, dataset) {
+            return MountResp::err(e.to_string());
         }
         if let MountTarget::Clone { clone_id } = target {
             let _ = std::fs::remove_dir(format!("{CLONE_MOUNT_PREFIX}/{clone_id}"));
@@ -362,28 +345,18 @@ impl Mountd {
 
     fn sweep_clones(&self) -> MountResp {
         let root = format!("{}/strata/_clones", self.pool);
-        let out = match self.run_zfs(&["list", "-Hp", "-o", "name,mounted", "-d", "1", &root]) {
-            Ok(o) => o,
-            Err(e) if e.contains("does not exist") => return MountResp::Ok,
-            Err(e) => return MountResp::err(e),
+        let children = match self.zfs.children(&root) {
+            Ok(c) => c,
+            Err(ZfsError::NotFound(_)) => return MountResp::Ok,
+            Err(e) => return MountResp::err(e.to_string()),
         };
         let mut first_err: Option<String> = None;
-        for line in out.lines() {
-            let Some((name, mounted)) = line.split_once('\t') else {
+        for name in children {
+            let Ok(MountTarget::Clone { clone_id }) = validate_mount_dataset(&self.pool, &name) else {
                 continue;
             };
-            if name == root {
-                continue;
-            }
-            let Ok(MountTarget::Clone { clone_id }) = validate_mount_dataset(&self.pool, name) else {
-                continue;
-            };
-            if mounted == "yes"
-                && let Err(e) = self.run_zfs(&["unmount", name])
-                && !e.contains("not currently mounted")
-                && !e.contains("does not exist")
-            {
-                first_err.get_or_insert(e);
+            if let Err(e) = unmount_idempotent(&*self.zfs, &name) {
+                first_err.get_or_insert(e.to_string());
                 continue;
             }
             let _ = std::fs::remove_dir(format!("{CLONE_MOUNT_PREFIX}/{clone_id}"));
@@ -465,11 +438,7 @@ impl MountClient {
                     MountResp::Err(msg) => bail!("strata-mountd Unmount {dataset}: {msg}"),
                 }
             }
-            MountClient::Direct => match zfs.unmount(dataset) {
-                Ok(()) | Err(ZfsError::NotFound(_)) => Ok(()),
-                Err(ZfsError::Failed(m)) if m.contains("not currently mounted") => Ok(()),
-                Err(e) => Err(e.into()),
-            },
+            MountClient::Direct => Ok(unmount_idempotent(zfs, dataset)?),
         }
     }
 
@@ -486,13 +455,13 @@ impl MountClient {
                 }
             }
             MountClient::Direct => {
-                if !zfs.exists(clones_root)? {
-                    return Ok(());
-                }
-                for child in zfs.children(clones_root)? {
-                    if zfs.get_prop(&child, "mounted")?.as_deref() == Some("yes") {
-                        self.unmount(zfs, &child)?;
-                    }
+                let children = match zfs.children(clones_root) {
+                    Ok(c) => c,
+                    Err(ZfsError::NotFound(_)) => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                for child in children {
+                    unmount_idempotent(zfs, &child)?;
                 }
                 Ok(())
             }
@@ -571,18 +540,19 @@ mod tests {
     #[test]
     fn mountd_rejects_disallowed_dataset_and_rw_clone_over_socket() {
         let dir = tempfile::tempdir().unwrap();
+        let fake = strata_zfs::Fake::open(dir.path().join("zfs")).unwrap();
+        let zfs: Arc<dyn Zfs> = Arc::new(fake.clone());
         let sock_path = dir.path().join("mountd.sock");
         let listener = LocalListener::bind(&sock_path).unwrap();
         let my_uid = rustix::process::geteuid().as_raw();
         let my_gid = rustix::process::getegid().as_raw();
-        let mountd = Mountd::new("tank".into(), my_uid, my_gid).unwrap();
+        let mountd = Mountd::new("tank".into(), my_uid, my_gid, zfs.clone()).unwrap();
 
         std::thread::spawn(move || {
             let _ = mountd.serve(listener);
         });
 
         let client = MountClient::Socket(sock_path.clone());
-        let fake = strata_zfs::Fake::open(dir.path().join("zfs")).unwrap();
         assert!(client.mount_open(&fake, "tank/strata/nas/ds/home", true).is_err());
         assert!(client.mount_open(&fake, "tank/strata/_clones/c1", false).is_err());
         assert!(client.unmount(&fake, "tank/strata/_server").is_err());
@@ -591,7 +561,7 @@ mod tests {
         let sock_path2 = dir.path().join("mountd-other.sock");
         let listener2 = LocalListener::bind(&sock_path2).unwrap();
         let other_uid = if my_uid == u32::MAX - 1 { my_uid - 1 } else { my_uid + 1 };
-        let mountd2 = Mountd::new("tank".into(), other_uid, my_gid).unwrap();
+        let mountd2 = Mountd::new("tank".into(), other_uid, my_gid, zfs).unwrap();
         if my_uid != 0 {
             std::thread::spawn(move || {
                 let _ = mountd2.serve(listener2);

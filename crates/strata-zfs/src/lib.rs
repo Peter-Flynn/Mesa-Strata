@@ -277,6 +277,10 @@ pub trait Zfs: Send + Sync {
     fn bookmarks(&self, ds: &str) -> Result<Vec<Bookmark>>;
     /// A property's value; `None` when unset (`-`).
     fn get_prop(&self, ds: &str, prop: &str) -> Result<Option<String>>;
+    /// Multiple property values in the order requested; `None` when unset (`-`).
+    fn get_props(&self, ds: &str, props: &[&str]) -> Result<Vec<Option<String>>> {
+        props.iter().map(|p| self.get_prop(ds, p)).collect()
+    }
     fn set_props(&self, target: &str, props: &[(&str, &str)]) -> Result<()>;
     fn create(&self, ds: &str, props: &[(&str, &str)]) -> Result<()>;
     /// Creates the snapshots atomically, with user properties set at creation.
@@ -328,6 +332,14 @@ pub trait Zfs: Send + Sync {
     fn pool_scrub_status(&self, pool: &str) -> Result<PoolScrubStatus>;
     fn dataset_dir(&self, _ds: &str) -> Option<PathBuf> {
         None
+    }
+}
+
+pub fn unmount_idempotent(zfs: &dyn Zfs, ds: &str) -> Result<()> {
+    match zfs.unmount(ds) {
+        Ok(()) | Err(ZfsError::NotFound(_)) => Ok(()),
+        Err(ZfsError::Failed(m)) if m.contains("not currently mounted") => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

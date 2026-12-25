@@ -18,10 +18,12 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, bail};
-use strata_blockio::hash::{MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES};
+use strata_blockio::hash::{
+    MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
+};
 use strata_blockio::pipe::{MAX_EXTENT_HASHES, ReadOp, WriteOp};
 use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::fault;
@@ -29,12 +31,14 @@ use strata_proto::hs::server_handshake;
 use strata_proto::local::{LocalSock, MAX_CLIENT_HASH_RANGE};
 use strata_proto::msg::{ErrorCode, HeadRef, MAX_LAYOUT_BYTES, Msg, RestoreMode, SourceInfo, SourceKind, ZFS_CHUNK};
 use strata_proto::names::valid_name;
-use strata_proto::session::{Compression, Session};
+use strata_proto::session::{Compression, DEFAULT_IDLE_TIMEOUT, Session};
 use strata_proto::zipc::{BLOCK_RANGES_MAX, LAYOUT_IPC_CHUNK, SNAP_MAX, ZReq, ZResp};
 
 use crate::limit::{PreAuthPermit, RateLimiter};
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const _: () = assert!(MAX_HASH_RANGE == MAX_CLIENT_HASH_RANGE);
+const _: () = assert!(MAX_RESTORE_RANGES == BLOCK_RANGES_MAX);
+
 const COMPRESS_THREADS: usize = 2;
 /// Forwarded-byte count at which the `netd.receive.midstream` fault point fires.
 const MIDSTREAM: u64 = 1 << 20;
@@ -187,6 +191,60 @@ fn abort_after_pipe_err(
     Ok(())
 }
 
+fn bad_request(s: &mut Session, message: impl Into<String>) -> anyhow::Result<()> {
+    s.writer.send_now(&Msg::Error { code: ErrorCode::BadRequest, message: message.into() })?;
+    Ok(())
+}
+
+enum PipeOpOutcome {
+    Sent,
+    Rejected,
+    Aborted,
+}
+
+fn send_block_write_op(
+    s: &mut Session,
+    z: &Zfsd,
+    backup: &mut Option<Backup>,
+    client: &str,
+    op: WriteOp,
+) -> anyhow::Result<PipeOpOutcome> {
+    let Some(Backup::Block { pipe } | Backup::Disk { pipe }) = backup.as_mut() else { unreachable!() };
+    let p = match ensure_block_pipe(z, pipe)? {
+        Ok(p) => p,
+        Err(m) => {
+            *backup = None;
+            s.writer.send_now(&m)?;
+            return Ok(PipeOpOutcome::Rejected);
+        }
+    };
+    if let Err(e) = op.write_to(p) {
+        drop(backup.take());
+        abort_after_pipe_err(s, z, client, "block write pipe closed", e)?;
+        return Ok(PipeOpOutcome::Aborted);
+    }
+    Ok(PipeOpOutcome::Sent)
+}
+
+fn finish_block_restore(
+    s: &mut Session,
+    z: &Zfsd,
+    size_bytes: u64,
+    block_size: u32,
+    fd: OwnedFd,
+) -> anyhow::Result<()> {
+    s.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size })?;
+    let pipe_err = forward_block_restore_pipe(s, fd)?;
+    s.writer.flush()?;
+    let reply = match (z.call(&ZReq::RestoreStatus)?, pipe_err) {
+        (ZResp::Ok, None) => Msg::RestoreDone,
+        (ZResp::Ok, Some(e)) => Msg::Error { code: ErrorCode::Internal, message: e },
+        (other, _) => zresp_to_msg(other),
+    };
+    s.writer.send_now(&reply)?;
+    Ok(())
+}
+
 fn forward_block_restore_pipe(s: &mut Session, fd: OwnedFd) -> anyhow::Result<Option<String>> {
     let mut pipe = File::from(fd);
     loop {
@@ -239,6 +297,10 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 s.writer.send_now(&reply)?;
             }
             Msg::ListSnapshots { source } => {
+                if !valid_name(&source) {
+                    bad_request(&mut s, "invalid source name")?;
+                    continue;
+                }
                 let reply = match z.list(&ZReq::ListSnapshots { source })? {
                     Ok(items) => Msg::Snapshots(
                         items
@@ -255,8 +317,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
             }
             Msg::CheckBlockHead { source } => {
                 if !valid_name(&source) {
-                    s.writer
-                        .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: "invalid source name".into() })?;
+                    bad_request(&mut s, "invalid source name")?;
                     continue;
                 }
                 let reply = match z.call(&ZReq::CheckBlockHead { source })? {
@@ -272,33 +333,26 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     bail!("BeginBackup during a backup");
                 }
                 if !valid_name(&source) {
-                    s.writer
-                        .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: "invalid source name".into() })?;
+                    bad_request(&mut s, "invalid source name")?;
                     continue;
                 }
                 if kind == SourceKind::Block
                     && let Some(geom) = geometry
                     && geom.size_bytes > MAX_BLOCK_SIZE_BYTES
                 {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geom.size_bytes),
-                    })?;
+                    bad_request(
+                        &mut s,
+                        format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geom.size_bytes),
+                    )?;
                     continue;
                 }
                 if kind == SourceKind::Disk {
                     if raw {
-                        s.writer.send_now(&Msg::Error {
-                            code: ErrorCode::BadRequest,
-                            message: "raw streams are not valid for disk sources".into(),
-                        })?;
+                        bad_request(&mut s, "raw streams are not valid for disk sources")?;
                         continue;
                     }
                     if geometry.is_some() {
-                        s.writer.send_now(&Msg::Error {
-                            code: ErrorCode::BadRequest,
-                            message: "disk backup must not specify top-level geometry".into(),
-                        })?;
+                        bad_request(&mut s, "disk backup must not specify top-level geometry")?;
                         continue;
                     }
                 }
@@ -311,10 +365,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     bail!("PutDiskLayout outside a disk backup");
                 }
                 if layout.len() > MAX_LAYOUT_BYTES {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!("disk layout exceeds {MAX_LAYOUT_BYTES} bytes"),
-                    })?;
+                    bad_request(&mut s, format!("disk layout exceeds {MAX_LAYOUT_BYTES} bytes"))?;
                     continue;
                 }
                 let mut err_msg: Option<Msg> = None;
@@ -324,10 +375,10 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         other => err_msg = Some(zresp_to_msg(other)),
                     }
                 } else {
-                    let chunks: Vec<&[u8]> = layout.chunks(LAYOUT_IPC_CHUNK).collect();
-                    let last = chunks.len() - 1;
-                    for (i, chunk) in chunks.into_iter().enumerate() {
-                        match z.call(&ZReq::PutDiskLayoutChunk { data: chunk.to_vec(), final_chunk: i == last })? {
+                    let mut chunks = layout.chunks(LAYOUT_IPC_CHUNK).peekable();
+                    while let Some(chunk) = chunks.next() {
+                        let final_chunk = chunks.peek().is_none();
+                        match z.call(&ZReq::PutDiskLayoutChunk { data: chunk.to_vec(), final_chunk })? {
                             ZResp::Ok => {}
                             other => {
                                 err_msg = Some(zresp_to_msg(other));
@@ -346,17 +397,14 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     bail!("SelectPartition outside a disk backup");
                 }
                 if !valid_name(&part) {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: "invalid partition name".into(),
-                    })?;
+                    bad_request(&mut s, "invalid partition name")?;
                     continue;
                 }
                 if geometry.size_bytes > MAX_BLOCK_SIZE_BYTES {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geometry.size_bytes),
-                    })?;
+                    bad_request(
+                        &mut s,
+                        format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geometry.size_bytes),
+                    )?;
                     continue;
                 }
                 let Some(Backup::Disk { pipe }) = backup.as_mut() else { unreachable!() };
@@ -426,28 +474,20 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if data.len() > MAX_EXTENT_BYTES || hashes.len() > MAX_EXTENT_HASHES {
                     drop(backup.take());
                     let _ = z.call(&ZReq::Abort)?;
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!(
+                    bad_request(
+                        &mut s,
+                        format!(
                             "extent exceeds bounds (data {} > {MAX_EXTENT_BYTES} or hashes {} > {MAX_EXTENT_HASHES})",
                             data.len(),
                             hashes.len()
                         ),
-                    })?;
+                    )?;
                     return Ok(());
                 }
-                let Some(Backup::Block { pipe } | Backup::Disk { pipe }) = backup.as_mut() else { unreachable!() };
-                let p = match ensure_block_pipe(z, pipe)? {
-                    Ok(p) => p,
-                    Err(m) => {
-                        backup = None;
-                        s.writer.send_now(&m)?;
-                        continue;
-                    }
-                };
-                if let Err(e) = (WriteOp::Extent { offset, hashes, data }).write_to(p) {
-                    drop(backup.take());
-                    abort_after_pipe_err(&mut s, z, client, "block write pipe closed", e)?;
+                if matches!(
+                    send_block_write_op(&mut s, z, &mut backup, client, WriteOp::Extent { offset, hashes, data })?,
+                    PipeOpOutcome::Aborted
+                ) {
                     return Ok(());
                 }
             }
@@ -458,43 +498,24 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if len > MAX_DISCARD_BYTES {
                     drop(backup.take());
                     let _ = z.call(&ZReq::Abort)?;
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: format!("discard length {len} exceeds {MAX_DISCARD_BYTES}"),
-                    })?;
+                    bad_request(&mut s, format!("discard length {len} exceeds {MAX_DISCARD_BYTES}"))?;
                     return Ok(());
                 }
-                let Some(Backup::Block { pipe } | Backup::Disk { pipe }) = backup.as_mut() else { unreachable!() };
-                let p = match ensure_block_pipe(z, pipe)? {
-                    Ok(p) => p,
-                    Err(m) => {
-                        backup = None;
-                        s.writer.send_now(&m)?;
-                        continue;
-                    }
-                };
-                if let Err(e) = (WriteOp::Discard { offset, len }).write_to(p) {
-                    drop(backup.take());
-                    abort_after_pipe_err(&mut s, z, client, "block write pipe closed", e)?;
+                if matches!(
+                    send_block_write_op(&mut s, z, &mut backup, client, WriteOp::Discard { offset, len })?,
+                    PipeOpOutcome::Aborted
+                ) {
                     return Ok(());
                 }
             }
             Msg::Checkpoint { seq } => {
-                let Some(Backup::Block { pipe } | Backup::Disk { pipe }) = backup.as_mut() else {
+                if !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
                     bail!("Checkpoint outside a block or disk backup");
-                };
-                let p = match ensure_block_pipe(z, pipe)? {
-                    Ok(p) => p,
-                    Err(m) => {
-                        backup = None;
-                        s.writer.send_now(&m)?;
-                        continue;
-                    }
-                };
-                if let Err(e) = (WriteOp::Checkpoint { seq }).write_to(p) {
-                    drop(backup.take());
-                    abort_after_pipe_err(&mut s, z, client, "block write pipe closed", e)?;
-                    return Ok(());
+                }
+                match send_block_write_op(&mut s, z, &mut backup, client, WriteOp::Checkpoint { seq })? {
+                    PipeOpOutcome::Sent => {}
+                    PipeOpOutcome::Rejected => continue,
+                    PipeOpOutcome::Aborted => return Ok(()),
                 }
                 match z.call(&ZReq::BlockCheckpoint { seq })? {
                     ZResp::CheckpointAck { seq } => s.writer.send_now(&Msg::CheckpointAck { seq })?,
@@ -505,11 +526,18 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 }
             }
             Msg::HashRange { source, snapshot, level, start_index, count } => {
+                if source.as_deref().is_some_and(|src| !valid_name(src))
+                    || snapshot.as_deref().is_some_and(|sn| !valid_snap_arg(sn))
+                {
+                    bad_request(&mut s, "invalid source or snapshot name")?;
+                    continue;
+                }
+                if snapshot.is_some() && source.is_none() {
+                    bad_request(&mut s, "snapshot HashRange requires source")?;
+                    continue;
+                }
                 if snapshot.is_none() && !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: "HashRange without snapshot requires an active block backup".into(),
-                    })?;
+                    bad_request(&mut s, "HashRange without snapshot requires an active block backup")?;
                     continue;
                 }
                 let drop_on_fatal = snapshot.is_none().then_some(&mut backup);
@@ -528,10 +556,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     bail!("GetDiskLayout during a backup");
                 }
                 if !valid_name(&source) || !valid_snap_arg(&snapshot) {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: "invalid source or snapshot name".into(),
-                    })?;
+                    bad_request(&mut s, "invalid source or snapshot name")?;
                     continue;
                 }
                 let reply = match z.get_disk_layout(source, snapshot)? {
@@ -545,10 +570,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     bail!("HashPartitionRange during a backup");
                 }
                 if !valid_name(&source) || !valid_name(&part) || !valid_snap_arg(&snapshot) {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: "invalid source, snapshot, or partition name".into(),
-                    })?;
+                    bad_request(&mut s, "invalid source, snapshot, or partition name")?;
                     continue;
                 }
                 forward_hash_range(&mut s, z, level, start_index, count, None, |cur, chunk| {
@@ -595,6 +617,10 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if backup.is_some() {
                     bail!("Rebase during a backup");
                 }
+                if !valid_name(&source) || !valid_snap_arg(&snapshot) {
+                    bad_request(&mut s, "invalid source or snapshot name")?;
+                    continue;
+                }
                 log::info!("{client}: rebase of {source} onto {snapshot} requested");
                 let reply = match z.call(&ZReq::Rebase { source, snapshot })? {
                     ZResp::Ok => Msg::Rebased,
@@ -606,12 +632,22 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if backup.is_some() {
                     bail!("BeginRestore during a backup");
                 }
+                if !valid_name(&source) || !valid_snap_arg(&snapshot) {
+                    bad_request(&mut s, "invalid source or snapshot name")?;
+                    continue;
+                }
                 log::info!("{client}: restore of {source}@{snapshot} requested");
                 match mode {
                     RestoreMode::Full | RestoreMode::Delta { .. } => {
                         let from = match mode {
                             RestoreMode::Full => None,
-                            RestoreMode::Delta { from } => Some(from),
+                            RestoreMode::Delta { from } => {
+                                if !valid_snap_arg(&from) {
+                                    bad_request(&mut s, "invalid delta base snapshot name")?;
+                                    continue;
+                                }
+                                Some(from)
+                            }
                             RestoreMode::Ranges { .. } => unreachable!(),
                         };
                         match z.call_fd(&ZReq::BeginRestore { source, snapshot, from }, None)? {
@@ -652,15 +688,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                                 s.writer.send_now(&reply)?;
                             }
                             (ZResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
-                                s.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size })?;
-                                let pipe_err = forward_block_restore_pipe(&mut s, fd)?;
-                                s.writer.flush()?;
-                                let reply = match (z.call(&ZReq::RestoreStatus)?, pipe_err) {
-                                    (ZResp::Ok, None) => Msg::RestoreDone,
-                                    (ZResp::Ok, Some(e)) => Msg::Error { code: ErrorCode::Internal, message: e },
-                                    (other, _) => zresp_to_msg(other),
-                                };
-                                s.writer.send_now(&reply)?;
+                                finish_block_restore(&mut s, z, size_bytes, block_size, fd)?;
                             }
                             (other, _) => s.writer.send_now(&zresp_to_msg(other))?,
                         }
@@ -679,10 +707,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     bail!("BeginPartitionRestore during a backup");
                 }
                 if !valid_name(&source) || !valid_name(&part) || !valid_snap_arg(&snapshot) {
-                    s.writer.send_now(&Msg::Error {
-                        code: ErrorCode::BadRequest,
-                        message: "invalid source, snapshot, or partition name".into(),
-                    })?;
+                    bad_request(&mut s, "invalid source, snapshot, or partition name")?;
                     continue;
                 }
                 log::info!("{client}: partition restore of {source}/{part}@{snapshot} requested");
@@ -692,10 +717,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                             RestoreMode::Full => None,
                             RestoreMode::Delta { from } => {
                                 if !valid_snap_arg(&from) {
-                                    s.writer.send_now(&Msg::Error {
-                                        code: ErrorCode::BadRequest,
-                                        message: "invalid delta base snapshot name".into(),
-                                    })?;
+                                    bad_request(&mut s, "invalid delta base snapshot name")?;
                                     continue;
                                 }
                                 Some(from)
@@ -704,15 +726,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         };
                         match z.call_fd(&ZReq::BeginPartitionRestore { source, snapshot, part, from }, None)? {
                             (ZResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
-                                s.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size })?;
-                                let pipe_err = forward_block_restore_pipe(&mut s, fd)?;
-                                s.writer.flush()?;
-                                let reply = match (z.call(&ZReq::RestoreStatus)?, pipe_err) {
-                                    (ZResp::Ok, None) => Msg::RestoreDone,
-                                    (ZResp::Ok, Some(e)) => Msg::Error { code: ErrorCode::Internal, message: e },
-                                    (other, _) => zresp_to_msg(other),
-                                };
-                                s.writer.send_now(&reply)?;
+                                finish_block_restore(&mut s, z, size_bytes, block_size, fd)?;
                             }
                             (other, _) => s.writer.send_now(&zresp_to_msg(other))?,
                         }
@@ -742,15 +756,11 @@ fn forward_hash_range(
     make_req: impl Fn(u64, u32) -> ZReq,
 ) -> anyhow::Result<()> {
     if level > 1 {
-        s.writer
-            .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: format!("invalid hash level {level}") })?;
+        bad_request(s, format!("invalid hash level {level}"))?;
         return Ok(());
     }
     if count > MAX_CLIENT_HASH_RANGE {
-        s.writer.send_now(&Msg::Error {
-            code: ErrorCode::BadRequest,
-            message: format!("hash range count {count} exceeds {MAX_CLIENT_HASH_RANGE}"),
-        })?;
+        bad_request(s, format!("hash range count {count} exceeds {MAX_CLIENT_HASH_RANGE}"))?;
         return Ok(());
     }
     let mut all = Vec::with_capacity(count as usize);
@@ -796,10 +806,7 @@ fn forward_ranges_restore(
     make_req: impl Fn(&[(u64, u32)]) -> ZReq,
 ) -> anyhow::Result<()> {
     if ranges.len() > MAX_CLIENT_BLOCK_RANGES {
-        s.writer.send_now(&Msg::Error {
-            code: ErrorCode::BadRequest,
-            message: format!("block ranges count {} exceeds {MAX_CLIENT_BLOCK_RANGES}", ranges.len()),
-        })?;
+        bad_request(s, format!("block ranges count {} exceeds {MAX_CLIENT_BLOCK_RANGES}", ranges.len()))?;
         return Ok(());
     }
     let chunks: Vec<&[(u64, u32)]> =
@@ -887,7 +894,7 @@ pub fn serve_connected(tcp: TcpStream, zfsd_sock: LocalSock, notify_stdout: bool
         },
         Compression::Fast,
         COMPRESS_THREADS,
-        Some(IDLE_TIMEOUT),
+        Some(DEFAULT_IDLE_TIMEOUT),
     )?;
     let Some(authed) = authed else {
         log::info!("{peer:?}: handshake rejected");
@@ -923,6 +930,7 @@ pub fn spawn_worker(
     cmd.args(worker_args)
         .args(["--tcp-fd", &tcp_arg, "--zfsd-fd", &zfsd_arg])
         .env_clear()
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());

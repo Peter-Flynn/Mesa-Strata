@@ -16,11 +16,14 @@ use crate::config::ServerConfig;
 pub const ZFSD_PERMISSIONS: &str = "create,destroy,mount,receive,send,snapshot,rollback,clone,hold,release,userprop,readonly,recordsize,compression,checksum,dedup,direct";
 
 fn ensure(zfs: &dyn Zfs, ds: &str, create_props: &[(&str, &str)]) -> anyhow::Result<()> {
-    if !zfs.exists(ds)? {
-        zfs.create(ds, create_props).with_context(|| format!("creating {ds}"))?;
-        log::info!("created {ds}");
+    match zfs.create(ds, create_props) {
+        Ok(()) => {
+            log::info!("created {ds}");
+            Ok(())
+        }
+        Err(strata_zfs::ZfsError::Exists(_)) => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("creating {ds}")),
     }
-    Ok(())
 }
 
 pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Result<Ed25519PublicKey> {
@@ -92,10 +95,7 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
 /// and writes the matching public key to `pub_path`. Never overwrites an existing key.
 pub fn ensure_server_key(key_path: &Path, pub_path: &Path, zfsd_user: &str) -> anyhow::Result<Ed25519PublicKey> {
     let seed = if key_path.exists() {
-        let text = Zeroizing::new(
-            std::fs::read_to_string(key_path).with_context(|| format!("reading {}", key_path.display()))?,
-        );
-        Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)?
+        Ed25519Seed::read_file(key_path).with_context(|| format!("reading {}", key_path.display()))?
     } else {
         let seed = Ed25519Seed::generate();
         let encoded = seed.encode();

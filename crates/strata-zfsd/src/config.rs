@@ -5,7 +5,6 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed};
 use strata_proto::names::check_name;
-use zeroize::Zeroizing;
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -186,10 +185,7 @@ impl ServerConfig {
 
     pub fn read_server_key(&self) -> anyhow::Result<Ed25519Seed> {
         let p = self.server_key_path();
-        let text = Zeroizing::new(
-            std::fs::read_to_string(&p).with_context(|| format!("reading {} (has strata-init run?)", p.display()))?,
-        );
-        Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)
+        Ed25519Seed::read_file(&p).with_context(|| format!("reading {} (has strata-init run?)", p.display()))
     }
 
     pub fn client_keys(&self) -> anyhow::Result<BTreeMap<String, ClientKeys>> {

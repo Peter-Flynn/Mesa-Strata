@@ -70,6 +70,8 @@ enum Cmd {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     strata_zfsd::init_logging();
     let args = Args::parse();
     match args.cmd {

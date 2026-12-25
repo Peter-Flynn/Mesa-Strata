@@ -1,9 +1,8 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use rustix::process::Gid;
 use strata_proto::local::LocalListener;
 use strata_zfsd::init::lookup_user;
 use strata_zfsd::mountd::Mountd;
@@ -28,20 +27,10 @@ fn main() -> anyhow::Result<()> {
         lookup_user(&args.zfs_user).with_context(|| format!("unknown zfs user {:?}", args.zfs_user))?;
     let listener = match (sd_fd, args.socket) {
         (Some(fd), _) => LocalListener::from_fd(fd),
-        (None, Some(path)) => {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let l = LocalListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
-            if rustix::process::geteuid().is_root() {
-                rustix::fs::chown(&path, None, Some(Gid::from_raw(zfs_gid)))
-                    .with_context(|| format!("chown {}", path.display()))?;
-            }
-            l
-        }
+        (None, Some(path)) => LocalListener::bind_group(&path, Some(zfs_gid), 0o660)
+            .with_context(|| format!("binding {}", path.display()))?,
         (None, None) => anyhow::bail!("no socket passed by systemd and no --socket given"),
     };
-    let mountd = Mountd::new(args.pool, zfs_uid, zfs_gid)?;
+    let mountd = Mountd::new(args.pool, zfs_uid, zfs_gid, Arc::new(strata_zfs::Real::default()))?;
     mountd.serve(listener)
 }

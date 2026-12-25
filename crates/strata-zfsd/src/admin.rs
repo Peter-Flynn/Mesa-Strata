@@ -12,15 +12,15 @@ use strata_proto::fs::atomic_write_file;
 use strata_proto::local::LocalSock;
 use strata_proto::names::{DurationError, parse_duration_secs, utc_readable, valid_name};
 use strata_proto::zipc::{ZReq, ZResp};
-use strata_zfs::{PoolScrubStatus, ScanFunction, ScanState, Zfs};
+use strata_zfs::{PoolScrubStatus, ScanFunction, ScanState, Zfs, ZfsError, unmount_idempotent};
 use zeroize::Zeroizing;
 
 use crate::auth::MAX_RESTORE_TOKEN_TTL_SECS;
 use crate::config::ServerConfig;
 use crate::mountd::MountClient;
 use crate::ops::{
-    BASE_HOLD, ListSourcesError, LocatedSource, RoCloneGuard, SourceSet, SourceTree, full, is_disk_source,
-    list_client_sources, locate_source, parse_and_validate_layout, read_layout_at,
+    BASE_HOLD, ClientSource, ListSourcesError, LocatedSource, PROP_INTERVAL, RoCloneGuard, SourceSet, SourceTree, full,
+    is_disk_source, list_client_sources, locate_source, parse_and_validate_layout, read_layout_at, rebase_prop,
 };
 
 pub struct SourceStatus {
@@ -48,10 +48,12 @@ impl SourceStatus {
 pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceStatus>> {
     let root = cfg.root();
     let mut out = Vec::new();
-    if !zfs.exists(&root)? {
-        return Ok(out);
-    }
-    for cds in zfs.children(&root)? {
+    let client_datasets = match zfs.children(&root) {
+        Ok(c) => c,
+        Err(ZfsError::NotFound(_)) => return Ok(out),
+        Err(e) => return Err(e.into()),
+    };
+    for cds in client_datasets {
         let client = cds.rsplit('/').next().unwrap_or_default().to_string();
         if !valid_name(&client) {
             continue;
@@ -66,12 +68,12 @@ pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceSt
             Err(ListSourcesError::Zfs(e)) => return Err(e.into()),
         };
 
-        for (source, tree) in sources {
-            let parent = match tree {
+        for src in sources {
+            let parent = match src.tree {
                 SourceTree::Dataset => &ds_parent,
                 SourceTree::Block => &blk_parent,
             };
-            let set = SourceSet::load(zfs, parent, &source)?;
+            let set = SourceSet::load_from_members(zfs, parent, &src.name, src.members)?;
             let newest = set.head().map(|(_, s)| s);
             let mut used = 0;
             for m in &set.members {
@@ -79,12 +81,12 @@ pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceSt
             }
             out.push(SourceStatus {
                 configured: cfg.clients.contains_key(&client),
-                interval: newest.and_then(|s| s.props.get("strata:interval")).and_then(|v| v.parse().ok()),
+                interval: newest.and_then(|s| s.props.get(PROP_INTERVAL)).and_then(|v| v.parse().ok()),
                 newest: newest.map(|s| (s.name.clone(), s.creation)),
                 snapshots: set.snaps.len(),
                 used,
                 client: client.clone(),
-                source,
+                source: src.name,
             });
         }
     }
@@ -199,17 +201,30 @@ pub fn write_private_key(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> 
 }
 
 pub fn pubkey_from_path(path: Option<&Path>) -> anyhow::Result<Ed25519PublicKey> {
-    let text = match path {
+    let seed = match path {
         Some(p) if p != Path::new("-") => {
-            Zeroizing::new(std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)
+            Ed25519Seed::read_file(p).with_context(|| format!("reading {}", p.display()))?
         }
         _ => {
-            let mut s = Zeroizing::new(String::new());
-            std::io::stdin().read_to_string(&mut s)?;
-            s
+            const MAX_KEY_BYTES: usize = 4096;
+            let mut buf = Zeroizing::new(vec![0u8; MAX_KEY_BYTES + 1]);
+            let mut stdin = std::io::stdin().lock();
+            let mut len = 0usize;
+            while len < buf.len() {
+                match stdin.read(&mut buf[len..]) {
+                    Ok(0) => break,
+                    Ok(n) => len += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if len > MAX_KEY_BYTES {
+                bail!("private key on stdin exceeds maximum size of {MAX_KEY_BYTES} bytes");
+            }
+            let text = std::str::from_utf8(&buf[..len]).context("private key on stdin is not valid UTF-8")?;
+            Ed25519Seed::parse(text).map_err(anyhow::Error::msg)?
         }
     };
-    let seed = Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)?;
     Ok(seed.public_key())
 }
 
@@ -287,42 +302,43 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
         }
     }
     for (ds, s) in &set.snaps {
-        let full = format!("{ds}@{}", s.name);
-        zfs.release(&full, BASE_HOLD)?;
+        if s.userrefs > 0 {
+            zfs.release(&full(ds, &s.name), BASE_HOLD)?;
+        }
     }
+    let mut member_children = Vec::new();
     if is_disk {
+        member_children.reserve(set.members.len());
         for m in &set.members {
-            for child in zfs.children(m)? {
-                for s in zfs.snapshots(&child, &[])? {
+            let children = zfs.children(m)?;
+            for child in &children {
+                for s in zfs.snapshots(child, &[])? {
                     if s.userrefs > 0 {
-                        zfs.release(&format!("{child}@{}", s.name), BASE_HOLD)?;
+                        zfs.release(&full(child, &s.name), BASE_HOLD)?;
                     }
                 }
             }
+            member_children.push(children);
         }
     }
-    let _ = zfs.inherit(&set.client_ds, &format!("strata:rebase:{source}"));
+    let _ = zfs.inherit(&set.client_ds, &rebase_prop(source));
     let mount = is_block.then(|| MountClient::for_config(cfg, zfs));
     let unmount_one = |mc: &MountClient, ds: &str| -> anyhow::Result<()> {
         if let Err(e) = mc.unmount(zfs, ds) {
             if rustix::process::geteuid().is_root() {
-                match zfs.unmount(ds) {
-                    Ok(()) | Err(strata_zfs::ZfsError::NotFound(_)) => {}
-                    Err(strata_zfs::ZfsError::Failed(msg)) if msg.contains("not currently mounted") => {}
-                    Err(_) => return Err(e),
-                }
+                unmount_idempotent(zfs, ds).map_err(|_| e)?;
             } else {
                 return Err(e);
             }
         }
         Ok(())
     };
-    for m in &set.members {
+    for (i, m) in set.members.iter().enumerate() {
         if let Some(mc) = &mount {
             if is_disk {
                 // Unmount all partition children strictly before the parent disk dataset.
-                for child in zfs.children(m)? {
-                    unmount_one(mc, &child)?;
+                for child in &member_children[i] {
+                    unmount_one(mc, child)?;
                 }
             }
             unmount_one(mc, m)?;
@@ -568,11 +584,7 @@ fn verify_block_snapshot(
 ) -> anyhow::Result<strata_blockio::store::BlockVerifyReport> {
     let ro = RoCloneGuard::create(zfs, mount, clones_root, origin_snap)?;
     let mut store = BlockStore::open_at(ro.dir_fd(), true, None)?;
-    let report = store.verify(mode)?;
-    // Drop open file handles strictly before RoCloneGuard unmounts and destroys the clone.
-    drop(store);
-    drop(ro);
-    Ok(report)
+    Ok(store.verify(mode)?)
 }
 
 fn verify_blk_source(
@@ -580,12 +592,13 @@ fn verify_blk_source(
     zfs: &dyn Zfs,
     mount: &MountClient,
     client: &str,
-    source: &str,
+    src: ClientSource,
     mode: VerifyMode,
     issues: &mut Vec<String>,
 ) -> Option<ManifestVerifyStatus> {
+    let source = src.name.as_str();
     let blk_parent = cfg.client_blk(client);
-    let set = match SourceSet::load(zfs, &blk_parent, source) {
+    let set = match SourceSet::load_from_members(zfs, &blk_parent, source, src.members) {
         Ok(s) => s,
         Err(e) => {
             issues.push(format!("{client}/{source}: loading source set: {e}"));
@@ -840,44 +853,46 @@ pub fn run_scrub_report(
     };
     if let Some(mode) = block_mode {
         let root = cfg.root();
-        if zfs.exists(&root)? {
-            let mut clients: Vec<String> = zfs
-                .children(&root)?
-                .into_iter()
-                .filter_map(|cds| {
-                    let c = cds.rsplit('/').next().unwrap_or_default().to_string();
-                    valid_name(&c).then_some(c)
-                })
-                .collect();
-            clients.sort();
-            for client in clients {
-                let ds_parent = cfg.client_ds(&client);
-                let blk_parent = cfg.client_blk(&client);
-                let sources = match list_client_sources(zfs, &ds_parent, &blk_parent) {
-                    Ok(s) => s,
-                    Err(ListSourcesError::Collision(dup)) => {
-                        issues.push(format!("client {client}: source {dup} exists under both ds/ and blk/"));
-                        manifests.push(ManifestVerifyStatus::failed(
-                            client.clone(),
-                            dup,
-                            "block",
-                            "",
-                            "source exists under both ds/ and blk/",
-                        ));
-                        continue;
-                    }
-                    Err(ListSourcesError::Zfs(e)) => {
-                        issues.push(format!("client {client}: listing sources failed: {e}"));
-                        continue;
-                    }
-                };
-                for (source, tree) in sources {
-                    if tree != SourceTree::Block {
-                        continue;
-                    }
-                    if let Some(res) = verify_blk_source(cfg, zfs, mount, &client, &source, mode, &mut issues) {
-                        manifests.push(res);
-                    }
+        let client_datasets = match zfs.children(&root) {
+            Ok(c) => c,
+            Err(ZfsError::NotFound(_)) => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut clients: Vec<String> = client_datasets
+            .into_iter()
+            .filter_map(|cds| {
+                let c = cds.rsplit('/').next().unwrap_or_default().to_string();
+                valid_name(&c).then_some(c)
+            })
+            .collect();
+        clients.sort();
+        for client in clients {
+            let ds_parent = cfg.client_ds(&client);
+            let blk_parent = cfg.client_blk(&client);
+            let sources = match list_client_sources(zfs, &ds_parent, &blk_parent) {
+                Ok(s) => s,
+                Err(ListSourcesError::Collision(dup)) => {
+                    issues.push(format!("client {client}: source {dup} exists under both ds/ and blk/"));
+                    manifests.push(ManifestVerifyStatus::failed(
+                        client.clone(),
+                        dup,
+                        "block",
+                        "",
+                        "source exists under both ds/ and blk/",
+                    ));
+                    continue;
+                }
+                Err(ListSourcesError::Zfs(e)) => {
+                    issues.push(format!("client {client}: listing sources failed: {e}"));
+                    continue;
+                }
+            };
+            for src in sources {
+                if src.tree != SourceTree::Block {
+                    continue;
+                }
+                if let Some(res) = verify_blk_source(cfg, zfs, mount, &client, src, mode, &mut issues) {
+                    manifests.push(res);
                 }
             }
         }

@@ -740,6 +740,35 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
     })
 }
 
+fn fake_prop_value(st: &State, ds: &str, prop: &str) -> Result<Option<String>> {
+    if ds.contains('@') {
+        return Ok(st.snap(ds)?.props.get(prop).cloned());
+    }
+    let d = st.ds(ds)?;
+    Ok(match prop {
+        "receive_resume_token" => d.partial.as_ref().map(|p| {
+            ResumeToken {
+                fromguid: p.fromguid,
+                toguid: p.toguid,
+                object: p.resume_object,
+                offset: p.resume_offset,
+                bytes: p.bytes,
+                toname: p.toname.clone(),
+                largeblockok: true,
+                embedok: true,
+                compressok: true,
+                rawok: p.raw,
+            }
+            .encode()
+        }),
+        "type" => Some(if d.kind == DsType::Volume { "volume" } else { "filesystem" }.to_string()),
+        "mounted" => (d.kind == DsType::Filesystem).then(|| if d.mounted { "yes" } else { "no" }.into()),
+        "origin" => d.origin.clone(),
+        "encryption" => Some(d.props.get("encryption").cloned().unwrap_or_else(|| "off".into())),
+        _ => st.inherited_prop(ds, prop).map(str::to_string),
+    })
+}
+
 impl Zfs for Fake {
     fn exists(&self, ds: &str) -> Result<bool> {
         self.with(|st| Ok(st.datasets.contains_key(ds)))
@@ -799,37 +828,20 @@ impl Zfs for Fake {
     }
 
     fn get_prop(&self, ds: &str, prop: &str) -> Result<Option<String>> {
-        self.with(|st| {
-            if ds.contains('@') {
-                return Ok(st.snap(ds)?.props.get(prop).cloned());
-            }
-            let d = st.ds(ds)?;
-            Ok(match prop {
-                "receive_resume_token" => d.partial.as_ref().map(|p| {
-                    ResumeToken {
-                        fromguid: p.fromguid,
-                        toguid: p.toguid,
-                        object: p.resume_object,
-                        offset: p.resume_offset,
-                        bytes: p.bytes,
-                        toname: p.toname.clone(),
-                        largeblockok: true,
-                        embedok: true,
-                        compressok: true,
-                        rawok: p.raw,
-                    }
-                    .encode()
-                }),
-                "type" => Some(if d.kind == DsType::Volume { "volume" } else { "filesystem" }.to_string()),
-                "mounted" => (d.kind == DsType::Filesystem).then(|| if d.mounted { "yes" } else { "no" }.into()),
-                "origin" => d.origin.clone(),
-                "encryption" => Some(d.props.get("encryption").cloned().unwrap_or_else(|| "off".into())),
-                _ => st.inherited_prop(ds, prop).map(str::to_string),
-            })
-        })
+        self.with(|st| fake_prop_value(st, ds, prop))
+    }
+
+    fn get_props(&self, ds: &str, props: &[&str]) -> Result<Vec<Option<String>>> {
+        if props.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with(|st| props.iter().map(|p| fake_prop_value(st, ds, p)).collect())
     }
 
     fn set_props(&self, target: &str, props: &[(&str, &str)]) -> Result<()> {
+        if props.is_empty() {
+            return Ok(());
+        }
         self.with(|st| {
             let map =
                 if target.contains('@') { &mut st.snap_mut(target)?.props } else { &mut st.ds_mut(target)?.props };
@@ -863,6 +875,9 @@ impl Zfs for Fake {
     }
 
     fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
         self.with(|st| {
             for s in snaps {
                 let (ds, name) = s.split_once('@').ok_or_else(|| ZfsError::Failed(format!("not a snapshot: {s}")))?;
