@@ -12,13 +12,25 @@ $volumeClassSubKey = 'SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0
 $scExe = Join-Path (Join-Path $env:SystemRoot 'System32') 'sc.exe'
 $pnputilExe = Join-Path (Join-Path $env:SystemRoot 'System32') 'pnputil.exe'
 
-if (-not ('StrataCbtDeviceProbe' -as [type])) {
+if (-not ('StrataUninstallNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
-public static class StrataCbtDeviceProbe {
+public static class StrataUninstallNative {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(
         string lpFileName,
@@ -29,14 +41,57 @@ public static class StrataCbtDeviceProbe {
         uint dwFlagsAndAttributes,
         IntPtr hTemplateFile);
 
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenSCManagerW(string lpMachineName, string lpDatabaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceStatus(IntPtr hService, out SERVICE_STATUS lpServiceStatus);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
     // Fails closed: returns false only on ERROR_FILE_NOT_FOUND (2) or ERROR_PATH_NOT_FOUND (3).
-    public static bool IsPresent() {
+    public static bool IsCbtDevicePresent() {
         using (var h = CreateFileW(@"\\.\MesaStrataCbt", 0u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero)) {
             if (!h.IsInvalid) {
                 return true;
             }
             int err = Marshal.GetLastWin32Error();
             return !(err == 2 || err == 3);
+        }
+    }
+
+    // Returns -1 when ERROR_SERVICE_DOES_NOT_EXIST (1060), else SERVICE_STATUS.dwCurrentState (1 = STOPPED, 4 = RUNNING).
+    public static int QueryServiceState(string serviceName) {
+        IntPtr scm = OpenSCManagerW(null, null, 0x0001u);
+        if (scm == IntPtr.Zero) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try {
+            IntPtr svc = OpenServiceW(scm, serviceName, 0x0004u);
+            if (svc == IntPtr.Zero) {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 1060) {
+                    return -1;
+                }
+                throw new Win32Exception(err);
+            }
+            try {
+                SERVICE_STATUS status;
+                if (!QueryServiceStatus(svc, out status)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                return unchecked((int)status.dwCurrentState);
+            } finally {
+                CloseServiceHandle(svc);
+            }
+        } finally {
+            CloseServiceHandle(scm);
         }
     }
 }
@@ -65,9 +120,9 @@ function Get-VolumeUpperFilters {
     try {
         $raw = $key.GetValue('UpperFilters', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
         if ($null -eq $raw) {
-            return [string[]]@()
+            return ,([string[]]@())
         }
-        return [string[]]@($raw | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' })
+        return ,([string[]]@($raw | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' }))
     } finally {
         $key.Close()
     }
@@ -101,28 +156,55 @@ function Test-ListContains {
 }
 
 function Get-StrataKernelServiceState {
-    # PowerShell Get-Service omits kernel drivers; sc.exe query reports locale-independent numeric states.
-    $res = Invoke-NativeCapture -Command { & $scExe query strata_drv }
-    if ($res.ExitCode -eq 1060) {
-        return 'NotFound'
+    $state = [StrataUninstallNative]::QueryServiceState('strata_drv')
+    switch ($state) {
+        -1 { return 'NotFound' }
+        1  { return 'Stopped' }
+        4  { return 'Running' }
+        default { return "Active($state)" }
     }
-    $text = ($res.Lines | Out-String)
-    if ($res.ExitCode -ne 0) {
-        throw "sc.exe query strata_drv failed ($($res.ExitCode)): $text"
+}
+
+function Get-StrataDriverPackages {
+    $enumRes = Invoke-NativeCapture -Command { & $pnputilExe /enum-drivers }
+    if ($enumRes.ExitCode -ne 0) {
+        throw "pnputil /enum-drivers failed with exit code $($enumRes.ExitCode): $($enumRes.Lines | Out-String)"
     }
-    if ($text -match 'STATE\s*:\s*(\d+)') {
-        switch ([int]$Matches[1]) {
-            1 { return 'Stopped' }
-            4 { return 'Running' }
-            default { return "Active($($Matches[1]))" }
+
+    $publishedNames = New-Object System.Collections.Generic.List[string]
+    $stanzaPublished = $null
+    $stanzaIsStrata = $false
+
+    # Trailing blank sentinel flushes the final stanza at EOF without duplicating flush logic.
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($rawLine in $enumRes.Lines) {
+        $lines.Add([string]$rawLine)
+    }
+    $lines.Add('')
+
+    foreach ($line in $lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            if ($stanzaIsStrata -and $null -ne $stanzaPublished -and -not $publishedNames.Contains($stanzaPublished)) {
+                $publishedNames.Add($stanzaPublished)
+            }
+            $stanzaPublished = $null
+            $stanzaIsStrata = $false
+            continue
+        }
+        if ($line -imatch '^\s*[^:]+:\s*(oem\d+\.inf)\s*$') {
+            $stanzaPublished = $Matches[1].ToLowerInvariant()
+        } elseif ($line -imatch '^\s*[^:]+:\s*(?:.+[\\/])?strata_drv\.inf\s*$') {
+            $stanzaIsStrata = $true
         }
     }
-    throw "Unable to parse sc.exe query strata_drv state:`n$text"
+
+    return ,([string[]]$publishedNames.ToArray())
 }
 
 if (-not $Finalize) {
-    # Phase 1: strip strata_drv from Volume\UpperFilters only. Never delete the boot-start service
-    # or driver store package prior to reboot, or the next boot can hit INACCESSIBLE_BOOT_DEVICE.
+    # Phase 1: strip strata_drv from Volume\UpperFilters first, verify volsnap remains, then
+    # disable boot-start loading so winload.efi skips strata_drv.sys on the next boot without
+    # risking INACCESSIBLE_BOOT_DEVICE. Never stop or delete the service prior to reboot.
     $before = @(Get-VolumeUpperFilters)
     Write-Host "Phase 1 — Pre-removal Volume UpperFilters: $($before -join ', ')"
 
@@ -152,8 +234,20 @@ if (-not $Finalize) {
         exit 1
     }
 
+    # Run unconditionally after UpperFilters verification (even when $removedCount -eq 0) so a
+    # StartType=0 boot-start driver does not reload on reboot and deadlock -Finalize.
+    $cfgRes = Invoke-NativeCapture -Command { & $scExe config strata_drv start= disabled }
+    if ($cfgRes.ExitCode -eq 0) {
+        Write-Host "Disabled boot-start service strata_drv (takes effect on reboot)."
+    } elseif ($cfgRes.ExitCode -eq 1060) {
+        Write-Host "Kernel service strata_drv is not registered."
+    } else {
+        [Console]::Error.WriteLine("sc.exe config strata_drv start= disabled failed ($($cfgRes.ExitCode)): $($cfgRes.Lines | Out-String)")
+        exit 1
+    }
+
     Write-Host "Phase 1 complete — Volume UpperFilters: $($after -join ', ')"
-    Write-Host "Refusing to delete strata_drv service or driver store package prior to reboot."
+    Write-Host "Refusing to stop or delete strata_drv service or driver store package prior to reboot."
     Write-Host "Next steps: reboot Windows, then run Uninstall-StrataDriver.ps1 -Finalize (exit 3010)."
     exit 3010
 }
@@ -165,13 +259,18 @@ if (Test-ListContains -Items $filters -Needle 'strata_drv') {
     exit 1
 }
 
-$svcState = Get-StrataKernelServiceState
+try {
+    $svcState = Get-StrataKernelServiceState
+} catch {
+    [Console]::Error.WriteLine("Failed to query strata_drv service state: $($_.Exception.Message)")
+    exit 1
+}
 if ($svcState -ne 'NotFound' -and $svcState -ne 'Stopped') {
     [Console]::Error.WriteLine("Cannot finalize: strata_drv kernel service is still active (state=$svcState). Reboot Windows before running -Finalize.")
     exit 1
 }
 
-if ([StrataCbtDeviceProbe]::IsPresent()) {
+if ([StrataUninstallNative]::IsCbtDevicePresent()) {
     [Console]::Error.WriteLine("Cannot finalize: \\.\MesaStrataCbt control device is still loaded. Reboot Windows before running -Finalize.")
     exit 1
 }
@@ -187,30 +286,11 @@ if ($svcState -ne 'NotFound') {
     Write-Host "Kernel service strata_drv is already absent."
 }
 
-$enumRes = Invoke-NativeCapture -Command { & $pnputilExe /enum-drivers }
-if ($enumRes.ExitCode -ne 0) {
-    [Console]::Error.WriteLine("pnputil /enum-drivers failed with exit code $($enumRes.ExitCode): $($enumRes.Lines | Out-String)")
+try {
+    $publishedNames = @(Get-StrataDriverPackages)
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
-}
-
-$publishedNames = New-Object System.Collections.Generic.List[string]
-$currentPublished = $null
-foreach ($rawLine in $enumRes.Lines) {
-    $line = [string]$rawLine
-    if ([string]::IsNullOrWhiteSpace($line)) {
-        $currentPublished = $null
-        continue
-    }
-    if ($line -imatch '^\s*Published Name\s*:\s*(oem\d+\.inf)\s*$') {
-        $currentPublished = $Matches[1].ToLowerInvariant()
-        continue
-    }
-    if ($line -imatch '^\s*Original Name\s*:\s*strata_drv\.inf\s*$' -and $null -ne $currentPublished) {
-        if (-not $publishedNames.Contains($currentPublished)) {
-            $publishedNames.Add($currentPublished)
-        }
-        $currentPublished = $null
-    }
 }
 
 foreach ($oemInf in $publishedNames) {

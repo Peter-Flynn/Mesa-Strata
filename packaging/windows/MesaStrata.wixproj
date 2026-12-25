@@ -3,11 +3,11 @@
 <Project Sdk="WixToolset.Sdk/6.0.0">
   <PropertyGroup>
     <InstallerPlatform>x64</InstallerPlatform>
-    <OutputName>MesaStrata</OutputName>
+    <OutputName Condition="'$(OutputName)' == ''">MesaStrata</OutputName>
     <ProductVersion Condition="'$(ProductVersion)' == ''">0.1.0</ProductVersion>
     <StageDir Condition="'$(StageDir)' == ''">$(MSBuildProjectDirectory)\..\..\target\msi-stage</StageDir>
     <DefineConstants>StageDir=$(StageDir);ProductVersion=$(ProductVersion)</DefineConstants>
-    <!-- WIX1149 warns on MSI 5.0 ServiceConfig; util:ServiceConfig does not expose FailureActionsWhen or PreShutdownDelay. -->
+    <!-- WIX1149 warns on MSI 5.0 ServiceConfig and ServiceConfigFailureActions; util:ServiceConfig lacks FailureActionsWhen, PreShutdownDelay, and escalating delays. -->
     <SuppressSpecificWarnings>1149</SuppressSpecificWarnings>
   </PropertyGroup>
 

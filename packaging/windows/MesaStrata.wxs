@@ -16,7 +16,15 @@
                   DowngradeErrorMessage="A newer version of MesaStrata is already installed."
                   AllowSameVersionUpgrades="yes" />
 
-    <Launch Condition="VersionNT64 >= 603"
+    <Property Id="WINDOWSBUILDNUMBER">
+      <RegistrySearch Id="WinBuildSearch"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber"
+                      Type="raw" />
+    </Property>
+
+    <Launch Condition="VersionNT64 >= 603 AND WINDOWSBUILDNUMBER >= 22000"
             Message="MesaStrata requires 64-bit Windows 11." />
 
     <!-- Materializes the advertised Start Menu shortcut as a regular per-machine .lnk while
@@ -24,12 +32,15 @@
          HKCU registry leftovers). -->
     <Property Id="DISABLEADVTSHORTCUTS" Value="1" />
 
-    <!-- Gracefully closes both standard and elevated strata-ui.exe tray windows before file
-         replacement so userspace upgrades complete with zero reboot prompt. -->
+    <!-- Sends WM_CLOSE and WM_QUERYENDSESSION/WM_ENDSESSION for graceful same-session shutdown
+         of strata-ui.exe, with a deferred TerminateProcess="0" (exit code 0) fallback for
+         Session 0 silent upgrades where cross-session window messages cannot be delivered. -->
     <util:CloseApplication Id="CloseStrataUi"
                            Target="strata-ui.exe"
                            CloseMessage="yes"
                            ElevatedCloseMessage="yes"
+                           EndSessionMessage="yes"
+                           ElevatedEndSessionMessage="yes"
                            Timeout="5"
                            TerminateProcess="0"
                            RebootPrompt="no" />
@@ -65,17 +76,17 @@
                         ErrorControl="normal"
                         Vital="yes"
                         Arguments='--config "C:\ProgramData\Strata\config.json"'>
-          <!-- MSI 5.0 ServiceConfig sets FailureActionsWhen and PreShutdownDelay, which
-               util:ServiceConfig does not expose. -->
           <ServiceConfig OnInstall="yes"
                          OnReinstall="yes"
                          FailureActionsWhen="failedToStopOrReturnedError"
                          PreShutdownDelay="30000" />
-          <util:ServiceConfig FirstFailureActionType="restart"
-                              SecondFailureActionType="restart"
-                              ThirdFailureActionType="restart"
-                              RestartServiceDelayInSeconds="30"
-                              ResetPeriodInDays="1" />
+          <ServiceConfigFailureActions OnInstall="yes"
+                                       OnReinstall="yes"
+                                       ResetPeriod="86400">
+            <Failure Action="restartService" Delay="10000" />
+            <Failure Action="restartService" Delay="30000" />
+            <Failure Action="restartService" Delay="60000" />
+          </ServiceConfigFailureActions>
         </ServiceInstall>
         <ServiceControl Id="ControlMesaStrata"
                         Name="MesaStrata"

@@ -32,8 +32,19 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
-if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
-    throw "Invalid MSI version '$Version'; expected numeric dotted version (for example, 0.1.0)."
+if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+    throw "Invalid MSI ProductVersion '$Version'; expected 3-part Major.Minor.Build (for example, 0.1.0; MSI MajorUpgrade ignores a 4th field)."
+}
+$verMajor = 0
+$verMinor = 0
+$verBuild = 0
+if (-not [int]::TryParse($Matches[1], [ref]$verMajor) -or
+    -not [int]::TryParse($Matches[2], [ref]$verMinor) -or
+    -not [int]::TryParse($Matches[3], [ref]$verBuild) -or
+    $verMajor -lt 0 -or $verMajor -gt 255 -or
+    $verMinor -lt 0 -or $verMinor -gt 255 -or
+    $verBuild -lt 0 -or $verBuild -gt 65535) {
+    throw "Invalid MSI ProductVersion '$Version'; Major and Minor must be 0..255 and Build must be 0..65535."
 }
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
@@ -63,8 +74,56 @@ function Invoke-External {
     }
 }
 
+function Resolve-DumpbinPath {
+    $cmd = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) {
+        return $cmd.Source
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $prevPref = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $global:LASTEXITCODE = 0
+                $vsLines = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>&1)
+                $vsExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevPref
+            }
+            $vsPaths = @($vsLines | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
+            if ($vsExit -eq 0 -and $vsPaths.Count -gt 0) {
+                $msvcRoot = Join-Path $vsPaths[0] 'VC\Tools\MSVC'
+                if (Test-Path -LiteralPath $msvcRoot -PathType Container) {
+                    $candidates = @(
+                        Get-ChildItem -LiteralPath $msvcRoot -Directory | ForEach-Object {
+                            $candidateExe = Join-Path $_.FullName 'bin\Hostx64\x64\dumpbin.exe'
+                            if (Test-Path -LiteralPath $candidateExe -PathType Leaf) {
+                                $parsedVer = $null
+                                [void][System.Version]::TryParse($_.Name, [ref]$parsedVer)
+                                [pscustomobject]@{
+                                    Version = if ($null -ne $parsedVer) { $parsedVer } else { New-Object System.Version -ArgumentList 0, 0 }
+                                    Name    = $_.Name
+                                    Path    = $candidateExe
+                                }
+                            }
+                        } | Sort-Object -Property Version, Name -Descending
+                    )
+                    if ($candidates.Count -gt 0) {
+                        return $candidates[0].Path
+                    }
+                }
+            }
+        }
+    }
+
+    throw "dumpbin.exe not found on PATH or via vswhere.exe (Microsoft.VisualStudio.Component.VC.Tools.x86.x64); install Visual Studio C++ x64 build tools or run from an x64 Native Tools Command Prompt."
+}
+
 function Assert-DllImports {
     param(
+        [Parameter(Mandatory = $true)][string]$DumpbinPath,
         [Parameter(Mandatory = $true)][string]$ExePath,
         [Parameter(Mandatory = $true)][string]$ForbiddenPattern,
         [Parameter(Mandatory = $true)][string]$ProfileName
@@ -73,7 +132,7 @@ function Assert-DllImports {
     try {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = 0
-        $lines = & dumpbin.exe /imports $ExePath 2>&1
+        $lines = & $DumpbinPath /imports $ExePath 2>&1
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevPref
@@ -111,11 +170,13 @@ if (-not $SkipBuild) {
 
     Push-Location -LiteralPath $repoRoot
     try {
-        # Clear any caller-provided RUSTFLAGS while building normal userspace binaries so
-        # +crt-static applies exclusively to the WinRE strata-restore target.
+        # Clear caller-provided RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS (which takes precedence
+        # over RUSTFLAGS in Cargo) so +crt-static applies exclusively to strata-restore.
         $prevRustFlags = $env:RUSTFLAGS
+        $prevEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
         try {
             Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
+            Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
             Write-Host "Building strata-svc, strata-cli, and strata-ui (--release, $targetTriple)..."
             Invoke-External -Label 'cargo build (strata-svc, strata-ui)' -Command {
                 & cargo build --release --target $targetTriple -p strata-svc -p strata-ui
@@ -131,6 +192,11 @@ if (-not $SkipBuild) {
                 Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
             } else {
                 $env:RUSTFLAGS = $prevRustFlags
+            }
+            if ($null -eq $prevEncodedRustFlags) {
+                Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+            } else {
+                $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedRustFlags
             }
         }
     } finally {
@@ -149,16 +215,14 @@ foreach ($bin in @($svcExe, $cliExe, $uiExe, $restoreExe)) {
     }
 }
 
-if ($null -eq (Get-Command dumpbin.exe -ErrorAction SilentlyContinue)) {
-    throw "dumpbin.exe not found on PATH; run from an x64 Native Tools Command Prompt."
-}
+$dumpbinPath = Resolve-DumpbinPath
 
 $session0Forbidden = '^(user32|gdi32|shell32)\.dll$'
 $winreForbidden = '^(vcruntime.*|ucrtbase.*|api-ms-win-crt-.*|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|user32|gdi32|shell32|rpcrt4)\.dll$'
 
-Assert-DllImports -ExePath $svcExe -ForbiddenPattern $session0Forbidden -ProfileName 'Session-0'
-Assert-DllImports -ExePath $cliExe -ForbiddenPattern $session0Forbidden -ProfileName 'CLI'
-Assert-DllImports -ExePath $restoreExe -ForbiddenPattern $winreForbidden -ProfileName 'WinRE static'
+Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $svcExe -ForbiddenPattern $session0Forbidden -ProfileName 'Session-0'
+Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $cliExe -ForbiddenPattern $session0Forbidden -ProfileName 'CLI'
+Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $restoreExe -ForbiddenPattern $winreForbidden -ProfileName 'WinRE static'
 
 $scriptsSrcDir = Join-Path $PSScriptRoot 'scripts'
 $installScriptSrc = Join-Path $scriptsSrcDir 'Install-StrataDriver.ps1'
@@ -183,21 +247,32 @@ Copy-Item -LiteralPath $restoreExe -Destination (Join-Path $stageDir 'strata-res
 Copy-Item -LiteralPath $installScriptSrc -Destination (Join-Path $stageScriptsDir 'Install-StrataDriver.ps1') -Force
 Copy-Item -LiteralPath $uninstallScriptSrc -Destination (Join-Path $stageScriptsDir 'Uninstall-StrataDriver.ps1') -Force
 
-if ($null -eq (Get-Command wix -ErrorAction SilentlyContinue)) {
-    throw "wix CLI not found on PATH; install WiX Toolset v5/v6 and WixToolset.Util.wixext."
+if ($null -eq (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+    throw "dotnet SDK not found on PATH; install the .NET SDK to build MesaStrata.wixproj."
 }
 
-$wxsPath = Join-Path $PSScriptRoot 'MesaStrata.wxs'
-$msiPath = Join-Path $outDirResolved "MesaStrata-$Version-x64.msi"
+$wixprojPath = Join-Path $PSScriptRoot 'MesaStrata.wixproj'
+$outputName = "MesaStrata-$Version-x64"
+$msiWorkOut = Join-Path (Join-Path $repoRoot 'target') 'msi-out'
+if (Test-Path -LiteralPath $msiWorkOut) {
+    Remove-Item -LiteralPath $msiWorkOut -Recurse -Force
+}
+New-Item -ItemType Directory -Path $msiWorkOut -Force | Out-Null
+$msiPath = Join-Path $outDirResolved "$outputName.msi"
 
-Write-Host "Building MSI '$msiPath' (ProductVersion=$Version)..."
-Invoke-External -Label 'wix build' -Command {
-    & wix build -arch x64 -ext WixToolset.Util.wixext -d "StageDir=$stageDir" -d "ProductVersion=$Version" -o $msiPath $wxsPath
+# Build into an isolated target\msi-out directory with --no-incremental so changing only
+# -Version (for example, 0.1.0 then 0.1.1 -SkipBuild) always recompiles MesaStrata.wxs
+# without MSBuild Clean deleting prior MSIs from $OutDir.
+Write-Host "Building MSI '$msiPath' (ProductVersion=$Version) via MesaStrata.wixproj..."
+Invoke-External -Label 'dotnet build (MesaStrata.wixproj)' -Command {
+    & dotnet build $wixprojPath -c Release --no-incremental "-p:StageDir=$stageDir" "-p:ProductVersion=$Version" "-p:OutputName=$outputName" -o $msiWorkOut
 }
 
-if (-not (Test-Path -LiteralPath $msiPath -PathType Leaf)) {
-    throw "wix build succeeded but expected MSI output was not created: '$msiPath'."
+$builtMsiPath = Join-Path $msiWorkOut "$outputName.msi"
+if (-not (Test-Path -LiteralPath $builtMsiPath -PathType Leaf)) {
+    throw "dotnet build succeeded but expected MSI output was not created: '$builtMsiPath'."
 }
+Copy-Item -LiteralPath $builtMsiPath -Destination $msiPath -Force
 
 $msiHash = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash
 Write-Host "Built $msiPath"
