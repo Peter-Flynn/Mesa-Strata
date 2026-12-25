@@ -272,6 +272,7 @@ pub fn materialize_browse_vhdx<C, D>(
     source: &str,
     snapshot_arg: Option<&str>,
     partition: Option<&str>,
+    sector_size: Option<u32>,
     vhdx_path: &Path,
     delta: bool,
     verify: bool,
@@ -281,6 +282,12 @@ where
     C: Read + Write,
     D: Read + Write,
 {
+    if let Some(ss) = sector_size
+        && ss != 512
+        && ss != 4096
+    {
+        bail!("--sector-size must be 512 or 4096 (got {ss})");
+    }
     let sources = session.list_sources()?;
     let src_info = sources
         .iter()
@@ -295,7 +302,8 @@ where
             if partition.is_some() {
                 bail!("--partition only applies to Disk sources, not Block volume source {source:?}");
             }
-            let mut target = VolumeVhdxTarget::new(vhdx_path, 512, Arc::clone(cancel));
+            let logical_sector_size = sector_size.unwrap_or(512);
+            let mut target = VolumeVhdxTarget::new(vhdx_path, logical_sector_size, Arc::clone(cancel));
             let stats = run_block_restore(session, source, &snap_name, &mut target, delta, verify, false, cancel)?;
             Ok(BrowseMaterializeResult {
                 source_kind: SourceKind::Block,
@@ -311,6 +319,14 @@ where
         SourceKind::Disk => {
             let layout_bytes = session.get_disk_layout(source, &snap_name)?;
             let layout = DiskLayout::from_json_bytes(&layout_bytes)?;
+            if let Some(ss) = sector_size
+                && ss != layout.logical_sector_size
+            {
+                bail!(
+                    "--sector-size {ss} does not match recorded disk layout logical sector size {} for {source}@{snap_name}",
+                    layout.logical_sector_size
+                );
+            }
             if let Some(part_name) = partition {
                 let Some(part_rec) = layout.partitions.iter().find(|p| p.part_name == part_name) else {
                     let avail: Vec<&str> = layout

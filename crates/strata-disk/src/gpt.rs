@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_ENTRY_ARRAY_BYTES, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE, GPT_MAX_NAME_UTF16_UNITS,
@@ -649,6 +649,31 @@ pub fn parse_mbr_sector(sector_size: u32, disk_size: u64, lba0: &[u8]) -> anyhow
     };
     layout.validate()?;
     Ok(layout)
+}
+
+pub fn read_partition_layout<E: Into<anyhow::Error>>(
+    logical_sector_size: u32,
+    disk_size_bytes: u64,
+    mut read_exact_at: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> anyhow::Result<DiskLayout> {
+    ensure!(valid_logical_sector_size(logical_sector_size), "invalid logical sector size {logical_sector_size}");
+    let sector = u64::from(logical_sector_size);
+    let pri_bytes = (gpt_first_usable_lba(logical_sector_size) * sector) as usize;
+    let bkp_bytes = (gpt_backup_reserved_sectors(logical_sector_size) * sector) as usize;
+    let pri_len = usize::try_from(disk_size_bytes).map_or(pri_bytes, |d| pri_bytes.min(d));
+    let mut pri = vec![0u8; pri_len];
+    read_exact_at(0, &mut pri).map_err(Into::into).context("reading primary partition table sectors")?;
+
+    let has_protective =
+        pri.len() >= 512 && pri[510] == 0x55 && pri[511] == 0xaa && (0..4).any(|s| pri[446 + s * 16 + 4] == 0xee);
+    if has_protective && disk_size_bytes >= bkp_bytes as u64 {
+        let mut bkp = vec![0u8; bkp_bytes];
+        let bkp_off = disk_size_bytes - bkp_bytes as u64;
+        read_exact_at(bkp_off, &mut bkp).map_err(Into::into).context("reading backup GPT sectors")?;
+        parse_gpt_from_sectors(logical_sector_size, disk_size_bytes, &pri, &bkp)
+    } else {
+        parse_mbr_sector(logical_sector_size, disk_size_bytes, &pri)
+    }
 }
 
 #[cfg(test)]

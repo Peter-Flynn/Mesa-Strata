@@ -25,7 +25,7 @@ use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::is_all_zero;
 use strata_blockio::restore::RestoreTarget;
 
-use crate::gpt::{build_gpt_tables, build_mbr_sector, parse_gpt_from_sectors, parse_mbr_sector};
+use crate::gpt::{build_gpt_tables, build_mbr_sector, read_partition_layout};
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, ONE_MIB, PartitionRecord, PartitionRole, PartitionStyle,
     gpt_backup_reserved_sectors, gpt_first_usable_lba, guid_from_fields, new_guid_v4,
@@ -449,6 +449,7 @@ fn parse_metadata_region(raw: &[u8]) -> anyhow::Result<ParsedMetadata> {
                 (VHDX_MIN_BLOCK_SIZE..=VHDX_MAX_BLOCK_SIZE).contains(&bs) && bs.is_power_of_two(),
                 "invalid VHDX BlockSize {bs}"
             );
+            ensure!((fp_flags & 0x1) == 0, "fixed VHDX (LeaveBlocksAllocated=1) is not supported (dynamic only)");
             ensure!((fp_flags & 0x2) == 0, "differencing VHDX (HasParent=1) is not supported");
             ensure!((fp_flags & !0x3) == 0, "unsupported FileParameters reserved flags 0x{fp_flags:08x}");
             block_size = Some(bs);
@@ -480,6 +481,7 @@ fn parse_metadata_region(raw: &[u8]) -> anyhow::Result<ParsedMetadata> {
     let physical_sector_size =
         physical_sector_size.ok_or_else(|| anyhow::anyhow!("VHDX metadata missing PhysicalSectorSize"))?;
 
+    ensure!(page83_guid != [0u8; 16], "VHDX Page83Data GUID must be non-zero");
     ensure!(
         logical_sector_size == 512 || logical_sector_size == 4096,
         "unsupported VHDX LogicalSectorSize {logical_sector_size}"
@@ -487,6 +489,10 @@ fn parse_metadata_region(raw: &[u8]) -> anyhow::Result<ParsedMetadata> {
     ensure!(
         physical_sector_size == 512 || physical_sector_size == 4096,
         "unsupported VHDX PhysicalSectorSize {physical_sector_size}"
+    );
+    ensure!(
+        physical_sector_size >= logical_sector_size,
+        "VHDX PhysicalSectorSize {physical_sector_size} < LogicalSectorSize {logical_sector_size}"
     );
     ensure!(
         virtual_disk_size > 0
@@ -635,7 +641,11 @@ impl VhdxFile {
             .open(path)
             .with_context(|| format!("opening existing VHDX {}", path.display()))?;
         let file_len = file.metadata().with_context(|| format!("stat {}", path.display()))?.len();
-        ensure!(file_len >= 3 * ONE_MIB, "VHDX {} is too small ({file_len} bytes)", path.display());
+        ensure!(
+            file_len >= 3 * ONE_MIB && file_len.is_multiple_of(ONE_MIB),
+            "VHDX {} size ({file_len} bytes) must be >= 3 MiB and 1 MiB-aligned",
+            path.display()
+        );
 
         let mut sig = [0u8; 8];
         file.seek(SeekFrom::Start(0))?;
@@ -687,6 +697,11 @@ impl VhdxFile {
             .iter()
             .find(|r| r.guid == REGION_METADATA_GUID)
             .ok_or_else(|| anyhow::anyhow!("VHDX region table missing Metadata Region"))?;
+        ensure!(
+            meta_region.length <= METADATA_LENGTH,
+            "VHDX metadata region length {} exceeds MS-VHDX 1 MiB limit ({METADATA_LENGTH})",
+            meta_region.length
+        );
         let bat_region = regions
             .iter()
             .find(|r| r.guid == REGION_BAT_GUID)
@@ -951,16 +966,14 @@ impl VhdxFile {
             let state = entry & BAT_STATE_MASK;
 
             if state == PAYLOAD_BLOCK_FULLY_PRESENT {
-                let mut file_off = (entry & BAT_OFFSET_MASK) + in_block;
+                let file_off = (entry & BAT_OFFSET_MASK) + in_block;
                 let mut rem = take;
                 self.file.seek(SeekFrom::Start(file_off))?;
                 while rem > 0 {
                     let n = usize::try_from(rem.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
                     self.file.write_all(&ZERO_CHUNK[..n])?;
-                    file_off += n as u64;
                     rem -= n as u64;
                 }
-                let _ = file_off;
                 self.data_dirty = true;
             } else if state != PAYLOAD_BLOCK_NOT_PRESENT {
                 self.bat[bat_idx] = PAYLOAD_BLOCK_NOT_PRESENT;
@@ -1025,26 +1038,9 @@ impl VhdxFile {
         }
         Ok(())
     }
-}
 
-fn read_vhdx_layout(vhdx: &mut VhdxFile) -> anyhow::Result<DiskLayout> {
-    let sector_size = vhdx.logical_sector_size();
-    let disk_size = vhdx.virtual_disk_size();
-    let sector = u64::from(sector_size);
-    let pri_bytes = (gpt_first_usable_lba(sector_size) * sector) as usize;
-    let bkp_bytes = (gpt_backup_reserved_sectors(sector_size) * sector) as usize;
-    let mut pri = vec![0u8; pri_bytes.min(disk_size as usize)];
-    vhdx.read_at(0, &mut pri).context("reading VHDX primary partition table sectors")?;
-
-    let has_protective =
-        pri.len() >= 512 && pri[510] == 0x55 && pri[511] == 0xaa && (0..4).any(|s| pri[446 + s * 16 + 4] == 0xee);
-    if has_protective && disk_size >= bkp_bytes as u64 {
-        let mut bkp = vec![0u8; bkp_bytes];
-        let bkp_off = disk_size - bkp_bytes as u64;
-        vhdx.read_at(bkp_off, &mut bkp).context("reading VHDX backup GPT sectors")?;
-        parse_gpt_from_sectors(sector_size, disk_size, &pri, &bkp)
-    } else {
-        parse_mbr_sector(sector_size, disk_size, &pri)
+    pub fn read_partition_layout(&mut self) -> anyhow::Result<DiskLayout> {
+        read_partition_layout(self.logical_sector_size, self.virtual_disk_size, |off, buf| self.read_at(off, buf))
     }
 }
 
@@ -1169,7 +1165,7 @@ impl RestoreTarget for VolumeVhdxTarget {
                     self.logical_sector_size,
                 )));
             }
-            let layout = read_vhdx_layout(&mut existing).map_err(vhdx_err)?;
+            let layout = existing.read_partition_layout().map_err(vhdx_err)?;
             let matches_synth = layout.style == PartitionStyle::Gpt
                 && layout.partitions.len() == 1
                 && layout.partitions[0].start_offset == ONE_MIB
@@ -1399,7 +1395,7 @@ impl RawDiskBackend for DiskVhdxBackend {
     }
 
     fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
-        read_vhdx_layout(&mut self.vhdx)
+        self.vhdx.read_partition_layout()
     }
 
     fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
@@ -1691,7 +1687,7 @@ mod tests {
         drop(target);
 
         let mut vhdx = VhdxFile::open_existing(&path).unwrap();
-        let layout1 = read_vhdx_layout(&mut vhdx).unwrap();
+        let layout1 = vhdx.read_partition_layout().unwrap();
         assert_eq!(layout1.style, PartitionStyle::Gpt);
         assert_eq!(layout1.disk_size_bytes, 5 * ONE_MIB);
         assert_eq!(layout1.partitions.len(), 1);
@@ -1725,12 +1721,89 @@ mod tests {
         drop(target2);
 
         let mut vhdx2 = VhdxFile::open_existing(&path).unwrap();
-        let layout2 = read_vhdx_layout(&mut vhdx2).unwrap();
+        let layout2 = vhdx2.read_partition_layout().unwrap();
         assert_ne!(layout2.disk_guid, layout1.disk_guid);
         assert_ne!(layout2.partitions[0].gpt_part_guid, layout1.partitions[0].gpt_part_guid);
         let mut payload2 = vec![0u8; vol_size];
         vhdx2.read_at(ONE_MIB, &mut payload2).unwrap();
         assert_eq!(payload2, vol_v2);
+    }
+
+    #[test]
+    fn open_existing_rejects_malformed_alignment_fixed_and_metadata_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_valid = |name: &str, logical_ss: u32| -> PathBuf {
+            let p = dir.path().join(name);
+            let mut v = VhdxFile::create(&p, 8 * ONE_MIB, logical_ss).unwrap();
+            v.flush().unwrap();
+            p
+        };
+
+        // 1. Non-1 MiB-aligned file length rejected.
+        let p_unaligned = make_valid("unaligned.vhdx", 512);
+        let mut f = OpenOptions::new().append(true).open(&p_unaligned).unwrap();
+        f.write_all(&[0u8; 512]).unwrap();
+        drop(f);
+        assert!(VhdxFile::open_existing(&p_unaligned).is_err());
+
+        // 2. Metadata region length > 1 MiB rejected.
+        let p_bigmeta = make_valid("bigmeta.vhdx", 512);
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_bigmeta).unwrap();
+        f.set_len(5 * ONE_MIB).unwrap();
+        let bad_regions = encode_region_table(&[
+            RegionEntry {
+                guid: REGION_METADATA_GUID,
+                file_offset: METADATA_OFFSET,
+                length: 2 * METADATA_LENGTH,
+                required: 1,
+            },
+            RegionEntry { guid: REGION_BAT_GUID, file_offset: 4 * ONE_MIB, length: ONE_MIB as u32, required: 1 },
+        ]);
+        f.seek(SeekFrom::Start(REGION1_OFFSET)).unwrap();
+        f.write_all(&bad_regions).unwrap();
+        f.seek(SeekFrom::Start(REGION2_OFFSET)).unwrap();
+        f.write_all(&bad_regions).unwrap();
+        drop(f);
+        assert!(VhdxFile::open_existing(&p_bigmeta).is_err());
+
+        // 3. Fixed VHDX (LeaveBlocksAllocated = 1) rejected (dynamic only).
+        let p_fixed = make_valid("fixed.vhdx", 512);
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_fixed).unwrap();
+        // Item 0 (FileParameters) payload sits at METADATA_OFFSET + METADATA_PAYLOAD_START; flags at +4.
+        f.seek(SeekFrom::Start(METADATA_OFFSET + u64::from(METADATA_PAYLOAD_START) + 4)).unwrap();
+        f.write_all(&1u32.to_le_bytes()).unwrap();
+        drop(f);
+        assert!(VhdxFile::open_existing(&p_fixed).is_err());
+
+        // 4. PhysicalSectorSize < LogicalSectorSize rejected.
+        let p_bad_ss = make_valid("bad_ss.vhdx", 4096);
+        let bad_ss_meta = encode_metadata_region(&ParsedMetadata {
+            block_size: VHDX_DEFAULT_BLOCK_SIZE,
+            virtual_disk_size: 8 * ONE_MIB,
+            page83_guid: new_guid_v4().unwrap(),
+            logical_sector_size: 4096,
+            physical_sector_size: 512,
+        });
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_bad_ss).unwrap();
+        f.seek(SeekFrom::Start(METADATA_OFFSET)).unwrap();
+        f.write_all(&bad_ss_meta).unwrap();
+        drop(f);
+        assert!(VhdxFile::open_existing(&p_bad_ss).is_err());
+
+        // 5. All-zero Page83Data GUID rejected.
+        let p_zero_p83 = make_valid("zero_p83.vhdx", 512);
+        let zero_p83_meta = encode_metadata_region(&ParsedMetadata {
+            block_size: VHDX_DEFAULT_BLOCK_SIZE,
+            virtual_disk_size: 8 * ONE_MIB,
+            page83_guid: [0u8; 16],
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+        });
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_zero_p83).unwrap();
+        f.seek(SeekFrom::Start(METADATA_OFFSET)).unwrap();
+        f.write_all(&zero_p83_meta).unwrap();
+        drop(f);
+        assert!(VhdxFile::open_existing(&p_zero_p83).is_err());
     }
 
     #[test]

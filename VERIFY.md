@@ -9,7 +9,7 @@ nix build -L .#checks.x86_64-linux.{fmt,clippy,package,vm-backup-restore,vm-cras
 ```
 
 Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + C11 CBT driver core + Windows cross-check + UI/packaging checks):
-`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo build --workspace`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check --target x86_64-pc-windows-gnu -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui`, `cargo clippy -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu`, `cargo build --release -p strata-restore --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/strata-restore.exe | grep -i 'DLL Name:'` (minimal WinRE DLLs: zero `user32`/`gdi32`/`shell32`/`ole32`/`oleaut32`/`userenv`/`crypt32`/`setupapi`/`vssapi`/`rpcrt4`; note GNU debug builds retain uncalled `libstd` `std::env::home_dir` -> `USERENV.dll` until section GC/LTO runs in `--release` or MSVC `+crt-static`), `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `node --check crates/strata-ui/assets/app.js`, `python3 -c 'import xml.etree.ElementTree as ET; [ET.parse(p) for p in ("packaging/windows/MesaStrata.wxs", "packaging/windows/MesaStrata.wixproj")]'`, `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
+`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo build --workspace`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check --target x86_64-pc-windows-gnu -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui`, `cargo clippy -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu`, `cargo build --release -p strata-restore --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/strata-restore.exe | grep -i 'DLL Name:'` (minimal WinRE DLLs: zero `user32`/`gdi32`/`shell32`/`ole32`/`oleaut32`/`userenv`/`crypt32`/`setupapi`/`vssapi`/`virtdisk`/`rpcrt4`; note GNU debug builds retain uncalled `libstd` `std::env::home_dir` -> `USERENV.dll` until section GC/LTO runs in `--release` or MSVC `+crt-static`), `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `node --check crates/strata-ui/assets/app.js`, `python3 -c 'import xml.etree.ElementTree as ET; [ET.parse(p) for p in ("packaging/windows/MesaStrata.wxs", "packaging/windows/MesaStrata.wixproj")]'`, `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 
@@ -434,7 +434,7 @@ Latest result: not run yet.
 
 Verifies end-to-end Milestone 5 behavior that the Linux dev sandbox cannot execute (Windows MSVC static CRT WinRE build, real Hyper-V Gen 2 hardware/VHDX probing, multi-volume VSS + `strata-drv` CBT coordination, unmodified Windows 11 Setup ISO / WinRE bare-metal recovery, dynamic system disk capture to plain GPT, and NixOS live ISO raw block-device restore):
 
-1. **Static WinRE MSVC build & strict DLL footprint:** Build `strata-restore.exe` with static CRT (`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p strata-restore --target x86_64-pc-windows-msvc`) and assert via `dumpbin /imports` that it imports **zero** of `vcruntime*`, `ucrtbase*`, `api-ms-win-crt-*`, `ole32`, `oleaut32`, `userenv`, `crypt32`, `setupapi`, `vssapi`, `user32`, `gdi32`, `shell32`, or `rpcrt4` (strictly WinRE-resident `kernel32`, `advapi32`, `ws2_32`, `bcryptprimitives`, `ntdll`, and `api-ms-win-core-synch-*`).
+1. **Static WinRE MSVC build & strict DLL footprint:** Build `strata-restore.exe` with static CRT (`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p strata-restore --target x86_64-pc-windows-msvc`) and assert via `dumpbin /imports` that it imports **zero** of `vcruntime*`, `ucrtbase*`, `api-ms-win-crt-*`, `ole32`, `oleaut32`, `userenv`, `crypt32`, `setupapi`, `vssapi`, `virtdisk`, `user32`, `gdi32`, `shell32`, or `rpcrt4` (strictly WinRE-resident `kernel32`, `advapi32`, `ws2_32`, `bcryptprimitives`, `ntdll`, and `api-ms-win-core-synch-*`).
 2. **Driver export bundle & non-secret recovery media staging:** Export inbox/third-party storage and NIC drivers (`pnputil /export-driver * D:\recovery\drivers`) and stage `strata-restore.exe` alongside non-secret `recovery.json` (`{ "server", "serverPubkey", "client" }` — zero secrets) on a dedicated recovery VHDX or ISO.
 3. **Live Windows 11 Gen 2 VM whole-disk admission, multi-volume VSS + CBT, and offline restore (`strata-svc` / `strata.exe`):**
    - Whole-disk admission refusals (`refusals::check_disk`): reject `USB`/`SD`/`MMC`/`1394`/`ATAPI` disks, TCG Opal locked disks, non-system Dynamic Disks, BitLocker WMI volumes, and raw `-FVE-FS-` partition headers; deduplicate selectors resolving to the same physical disk (`system`, `guid:...`, `drive:0`).
@@ -458,7 +458,7 @@ Remove-Item Env:\RUSTFLAGS
 
 $imp = dumpbin /imports .\target\x86_64-pc-windows-msvc\release\strata-restore.exe
 if ($LASTEXITCODE -ne 0) { throw "dumpbin failed ($LASTEXITCODE)" }
-$bad = $imp | Select-String -Pattern "vcruntime|ucrtbase|api-ms-win-crt|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|user32|gdi32|shell32|rpcrt4"
+$bad = $imp | Select-String -Pattern "vcruntime|ucrtbase|api-ms-win-crt|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|virtdisk|user32|gdi32|shell32|rpcrt4"
 if ($bad) { throw "Forbidden WinRE DLL import in strata-restore.exe:`n$bad" }
 $imp | Select-String -Pattern "\.dll"
 
@@ -798,12 +798,12 @@ Latest result: not run yet.
 
 Verifies Windows native read-only MS-VHDX v1.0 attachment (`virtdisk.dll` / `vhdmp.sys`), synthetic GPT volume wrapping, whole-disk and `--partition` browsing, `--mount-dir` binding, `--delta` incremental VHDX refresh, read-only enforcement, and handle-scoped auto-detach on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because `vhdmp.sys`, `virtdisk.dll`, and Win32 `SetVolumeMountPointW` are Windows-only):
 
-1. **Import hygiene:** `dumpbin /imports` confirms `strata-svc.exe` and `strata-cli.exe` carry zero `user32.dll`, `gdi32.dll`, or `shell32.dll` imports, and `strata-restore.exe` carries zero `virtdisk.dll` imports.
-2. **Offline export (`--no-mount`) & Hyper-V/Windows compatibility:** `strata.exe browse data --out C:\Temp\data.vhdx --no-mount --verify` (and `--restore-token`) emits a valid dynamic MS-VHDX v1.0 image that `Test-VHD` / `Get-VHD` accept as `Dynamic` (`BlockSize = 2 MiB`, container-sparse on disk) and `Mount-VHD -ReadOnly` mounts cleanly without colliding with the live `D:\` disk GUID.
+1. **Import hygiene:** `dumpbin /imports` (enforced by `Build-WindowsRelease.ps1`) confirms `strata-svc.exe` and `strata-cli.exe` carry zero `user32.dll`, `gdi32.dll`, or `shell32.dll` imports, and `strata-restore.exe` carries zero `virtdisk.dll` (or other forbidden WinRE) imports.
+2. **Offline export (`--no-mount`) & Hyper-V/Windows compatibility:** `strata.exe browse data --out C:\Temp\data.vhdx --no-mount --verify` (and `--restore-token`, plus `--sector-size 4096` for 4Kn standalone volumes) emits a valid dynamic MS-VHDX v1.0 image. On a Windows host with the `Hyper-V-PowerShell` feature enabled, `Test-VHD` / `Get-VHD` accept it as `Dynamic` (`BlockSize = 2 MiB`, container-sparse on disk) and `Mount-VHD -ReadOnly` mounts cleanly without colliding with the live `D:\` disk GUID; inside a guest VM without `Hyper-V-PowerShell`, inbox `Mount-DiskImage -ImagePath C:\Temp\data.vhdx -Access ReadOnly` / `Dismount-DiskImage` verifies native Windows VHDX attachment.
 3. **Interactive read-only mount, `--mount-dir`, `--delta`, and auto-detach:**
-   - `strata.exe browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt` (also verifying non-empty dir and junction/reparse point are rejected) binds the read-only volume at `C:\Temp\mnt`, serves readable backup files with exact SHA-256 hashes, rejects writes (`ERROR_WRITE_PROTECT`), and cleanly calls `DeleteVolumeMountPointW` + `DetachVirtualDisk` on Enter or Ctrl+C.
+   - `strata.exe browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt` (also verifying non-empty dir and `mklink /J` junction/reparse point are rejected) binds the read-only volume at `C:\Temp\mnt`, serves readable backup files with exact SHA-256 hashes, rejects writes (`ERROR_WRITE_PROTECT`), and cleanly calls `DeleteVolumeMountPointW` + `DetachVirtualDisk` on Enter, Ctrl+C, or console-window close (`CTRL_CLOSE_EVENT`).
    - Mutating `D:\`, backing up gen 2, and re-running `strata.exe browse data latest --out C:\Temp\data.vhdx --delta --verify --mount-dir C:\Temp\mnt` refreshes only changed blocks and exposes the updated files.
-   - `strata.exe browse sys latest` and `strata.exe browse sys latest --partition p3_os` attach whole-disk and single-partition VHDX images with fresh GUIDs (leaving live `C:` untouched).
+   - `strata.exe browse sys latest` (including `--mount-dir`, verifying volume polling waits for NTFS OS partition rather than mounting ESP/WinRE) and `strata.exe browse sys latest --partition p3_os` attach whole-disk and single-partition VHDX images with fresh GUIDs (leaving live `C:` untouched).
    - Terminating `strata.exe browse data` unexpectedly (without `--keep`) verifies `vhdmp.sys` automatically detaches the virtual disk (no `ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME`).
 
 ```powershell
@@ -811,47 +811,62 @@ Verifies Windows native read-only MS-VHDX v1.0 attachment (`virtdisk.dll` / `vhd
 $bin = "C:\Program Files\Strata"
 New-Item -ItemType Directory -Force C:\Temp\mnt | Out-Null
 
-# 1. Offline VHDX export + native Windows VHD parser check:
+# 1. Offline VHDX export + native Windows VHDX attach check:
+#    (Get-VHD / Test-VHD require the Hyper-V-PowerShell feature on the host; inside a guest VM
+#     without Hyper-V tools, inbox Mount-DiskImage -Access ReadOnly exercises vhdmp.sys directly.)
 & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --no-mount --verify
-Get-VHD C:\Temp\data.vhdx | Select-Object VhdFormat, VhdType, BlockSize, Size, FileSize
+if (Get-Command Get-VHD -ErrorAction SilentlyContinue) {
+    Get-VHD C:\Temp\data.vhdx | Select-Object VhdFormat, VhdType, BlockSize, Size, FileSize
+    Test-VHD C:\Temp\data.vhdx
+} else {
+    Mount-DiskImage -ImagePath C:\Temp\data.vhdx -Access ReadOnly | Out-Null
+    Get-DiskImage -ImagePath C:\Temp\data.vhdx | Get-Disk | Get-Partition | Get-Volume
+    Dismount-DiskImage -ImagePath C:\Temp\data.vhdx
+}
 
-# 2. Negative --mount-dir guards (non-empty dir and junction must fail):
+# 2. Negative --mount-dir guards (non-empty dir and NTFS junction/reparse point must fail):
 Set-Content C:\Temp\mnt\block.txt "x"
 & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt; if ($LASTEXITCODE -eq 0) { throw "non-empty --mount-dir unexpectedly accepted" }
 Remove-Item C:\Temp\mnt\block.txt -Force
+cmd /c mklink /J C:\Temp\mnt-junc C:\Temp\mnt | Out-Null
+& "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt-junc; if ($LASTEXITCODE -eq 0) { throw "junction --mount-dir unexpectedly accepted" }
+cmd /c rmdir C:\Temp\mnt-junc
 
 # 3. Interactive read-only mount at --mount-dir (or auto drive letter), write-protect check, and clean detach:
 # In terminal 1:  & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt
 # In terminal 2:  Get-ChildItem C:\Temp\mnt; try { Set-Content C:\Temp\mnt\ro.txt "fail" -EA Stop; throw "RO failed" } catch {}
-# Press Enter (or Ctrl+C) in terminal 1 -> confirm C:\Temp\mnt is empty/unbound and Get-Disk shows VHDX detached.
+# Press Enter (or Ctrl+C / close console) in terminal 1 -> confirm C:\Temp\mnt is empty/unbound and Get-Disk shows VHDX detached.
 
 # 4. Incremental --delta refresh + whole-disk / --partition browse:
 & "$bin\strata.exe" browse data latest --out C:\Temp\data.vhdx --delta --verify --no-mount
 & "$bin\strata.exe" browse sys latest --out C:\Temp\sys.vhdx --no-mount --verify
 & "$bin\strata.exe" browse sys latest --partition p3_os --out C:\Temp\p3.vhdx --no-mount --verify
-Get-VHD C:\Temp\sys.vhdx, C:\Temp\p3.vhdx | Select-Object Path, VhdFormat, VhdType, Size, FileSize
+if (Get-Command Get-VHD -ErrorAction SilentlyContinue) {
+    Get-VHD C:\Temp\sys.vhdx, C:\Temp\p3.vhdx | Select-Object Path, VhdFormat, VhdType, Size, FileSize
+}
 ```
 
-Expected: zero forbidden DLL imports (`strata-restore.exe` has zero `virtdisk.dll`); `Get-VHD` reports `VHDX` / `Dynamic` / `2097152` block size; `--mount-dir` rejects non-empty directories and reparse points, mounts read-only (refusing writes), and unbinds + detaches cleanly on Enter, Ctrl+C, or abrupt process termination; `--delta` refreshes only modified blocks; and live host disks/volumes remain untouched.
+Expected: zero forbidden DLL imports (`strata-restore.exe` has zero `virtdisk.dll`); `Get-VHD` reports `VHDX` / `Dynamic` / `2097152` block size (or `Mount-DiskImage -Access ReadOnly` attaches cleanly in a guest VM); `--mount-dir` rejects non-empty directories and `mklink /J` junctions, mounts the OS/data NTFS volume read-only (refusing writes), and unbinds + detaches cleanly on Enter, Ctrl+C, console close, or abrupt process termination; `--delta` refreshes only modified blocks; and live host disks/volumes remain untouched.
 
 Latest result: not run yet.
 
 ## Milestone 7 Pillar 2 — Windows File Sources (`FSCTL_GET_RETRIEVAL_POINTERS` + CBT) & `VolumeCbtHub` Multiplexing (Hyper-V Gen 2)
 
-Verifies Windows File sources backed by `FSCTL_GET_RETRIEVAL_POINTERS` intersected with `strata-drv` CBT and userspace per-volume `VolumeCbtHub` sharing on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because Win32 `GetFinalPathNameByHandleW`, `FSCTL_GET_RETRIEVAL_POINTERS`, NTFS sparse/compressed/MFT-resident attributes, VSS shadow copies, and `strata_drv.sys` are Windows-only):
+Verifies Windows File sources backed by `FSCTL_GET_RETRIEVAL_POINTERS` + `FSCTL_QUERY_FILE_REGIONS` + persisted `<state_dir>\extents-<source>.bin` diff intersected with `strata-drv` CBT and userspace per-volume `VolumeCbtHub` sharing on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because Win32 `GetFinalPathNameByHandleW`, `FSCTL_GET_RETRIEVAL_POINTERS`, `FSCTL_QUERY_FILE_REGIONS`, NTFS/ReFS sparse/compressed/MFT-resident/block-cloning/VDL attributes, VSS shadow copies, and `strata_drv.sys` are Windows-only):
 
 1. **Admission refusals & canonical mount-point/junction dedup:**
-   - Reject UNC paths (`\\server\share\a.vhdx`), Win32 device paths (`\\.\PhysicalDrive0`, `\\?\Pipe\...`), directories (`D:\VMs`), EFS-encrypted files (`cipher /e`), `--exclude` on `--file`, and files hosted on refused volumes (BitLocker / removable USB/SD / TCG Opal).
+   - Reject UNC paths (`\\server\share\a.vhdx`), Win32 device paths (`\\.\PhysicalDrive0`, `\\?\Pipe\...`), Alternate Data Streams (`D:\VMs\dev.img:ads`), WOF/Cloud/reparse-point files, directories (`D:\VMs`), EFS-encrypted files (`cipher /e`), `--exclude` on `--file`, and files hosted on refused volumes (BitLocker / removable USB/SD / TCG Opal).
    - Mount `D:\` at an NTFS directory mount point `C:\MntD` (or create a junction `C:\LinkVMs -> D:\VMs`): verify `strata add vm1 --file C:\MntD\vm.vhdx --interval 15m` resolves the true hosting volume `D:\` (inheriting `D:\`'s refusal checks and CBT tracking), and `strata add vm1dup --file D:\vm.vhdx --interval 15m` is rejected as a duplicate while co-locating `data` (`--volume D:\`) and `vm1` (`--file D:\vm.vhdx`) succeeds.
 2. **Co-located Volume + File alternating CBT backups (`VolumeCbtHub`):**
-   - Run baseline `mode=resync` on both `data` (`--volume D:\`) and `vm1` (`--file D:\vm.vhdx`), confirm `strata driver status` shows both sources in `tracking` state on the same NT volume device.
+   - Run baseline `mode=resync` on both `data` (`--volume D:\`) and `vm1` (`--file D:\vm.vhdx`), confirm `strata driver status` shows both sources in `tracking` state on the same NT volume device and `<state_dir>\extents-vm1.bin` is written.
    - Alternate writes + backups (`mutate D:\other.bin` -> `backup data` -> `mutate D:\vm.vhdx` -> `backup vm1` -> `mutate both` -> `backup data` -> `backup vm1`): verify EVERY subsequent backup of both sources completes in `mode=cbt` with zero ping-pong resyncs and exact restored SHA-256 hashes (including writes that occurred before the sibling's backup).
-3. **Moved-run dedup, sparse-hole discard & fail-closed fallbacks:**
-   - Defrag / move `D:\vm.vhdx` extents (`defrag D: /D` or copy-on-write clone on ReFS) without altering content: verify next `strata backup vm1` runs in `mode=cbt` with `blocks_sent=0`.
+3. **Moved-run dedup, ReFS block cloning, `ValidDataLength < FileSize`, sparse-hole discard & fail-closed fallbacks:**
+   - Defrag / move `D:\vm.vhdx` extents (`defrag D: /D`) without altering content: verify next `strata backup vm1` runs in `mode=cbt` with `blocks_sent=0`.
+   - On ReFS (block cloning via `FSCTL_DUPLICATE_EXTENTS_TO_FILE` pointing at clean clusters) and NTFS/ReFS truncate + re-extend (`ValidDataLength < FileSize` via `FSCTL_QUERY_FILE_REGIONS`): verify persisted `extents-<source>.bin` diff + VDL clamping catch every logical change and zero-beyond-VDL block in `mode=cbt` with exact restored SHA-256 (and deleting `extents-<source>.bin` fails closed to `mode=resync`).
    - Enable sparse (`fsutil sparse setflag D:\vm.vhdx`) and punch a 256 KiB hole (`fsutil sparse setrange D:\vm.vhdx 65536 262144`): verify next `strata backup vm1` runs in `mode=cbt` with `blocks_discarded=4` and `blocks_sent=0`.
    - Test fail-closed `mode=resync` fallbacks: (a) NTFS-compressed file (`compact /c`), (b) MFT-resident tiny file (`< 512` bytes), and (c) atomic file replacement (`Move-Item -Force tmp.vhdx D:\vm.vhdx` changing `FileIdentity` file index); verify every case succeeds in `mode=resync` with exact restored bytes and then resumes `mode=cbt` (for non-compressed/non-resident files).
-4. **File restore (`--yes`, beside-original, `--replace`, sparse preservation):**
-   - Restore beside the original (`strata restore vm1 latest --to D:\vm-restored.vhdx --verify`) WITHOUT `--yes`: succeeds, preserves sparse holes (`fsutil file queryallocatedranges D:\vm-restored.vhdx`), and matches SHA-256.
+4. **File restore (`--yes`, beside-original, `--replace`, `\\?\` paths, sparse preservation):**
+   - Restore beside the original (`strata restore vm1 latest --to D:\vm-restored.vhdx --verify`, also verifying `\\?\D:\vm-restored2.vhdx` / `\\?\Volume{uuid}\...` file paths) WITHOUT `--yes`: succeeds, preserves sparse holes (`fsutil file queryallocatedranges D:\vm-restored.vhdx`), and matches SHA-256.
    - Restore over an existing file WITHOUT `--yes` (`strata restore vm1 latest --to D:\vm-restored.vhdx`): rejected; succeeds with `--yes`.
    - Restore in place with rebase omitting `--to` (`strata restore vm1 <gen1-snap> --replace --yes`): defaults to configured `D:\vm.vhdx`, restores gen 1 bytes, and rebases server history cleanly.
 
@@ -860,12 +875,19 @@ Verifies Windows File sources backed by `FSCTL_GET_RETRIEVAL_POINTERS` intersect
 $bin = "C:\Program Files\Strata"
 New-Item -ItemType Directory -Force D:\VMs | Out-Null
 
+function Fill-Bytes([byte[]]$Buf, [byte]$Val) {
+    $Buf[0] = $Val
+    for ($k = 1; $k -lt $Buf.Length; $k *= 2) {
+        [Buffer]::BlockCopy($Buf, 0, $Buf, $k, [Math]::Min($k, $Buf.Length - $k))
+    }
+}
+
 # Create a 4 MiB sparse test file with non-zero pattern + sparse hole:
 fsutil file createnew D:\VMs\dev.img 4194304
 fsutil sparse setflag D:\VMs\dev.img
 $fs = [IO.File]::OpenWrite('D:\VMs\dev.img')
 $buf = New-Object byte[] 65536
-for ($i = 0; $i -lt 16; $i++) { [Array]::Fill($buf, [byte](0x20 + $i)); $fs.Position = $i * 65536; $fs.Write($buf, 0, $buf.Length) }
+for ($i = 0; $i -lt 16; $i++) { Fill-Bytes $buf ([byte](0x20 + $i)); $fs.Position = $i * 65536; $fs.Write($buf, 0, $buf.Length) }
 $fs.Dispose()
 fsutil sparse setrange D:\VMs\dev.img 131072 131072
 
@@ -873,6 +895,7 @@ fsutil sparse setrange D:\VMs\dev.img 131072 131072
 & "$bin\strata.exe" add bad1 --file \\server\share\x.img --interval 15m; if ($LASTEXITCODE -eq 0) { throw "UNC accepted" }
 & "$bin\strata.exe" add bad2 --file D:\VMs --interval 15m; if ($LASTEXITCODE -eq 0) { throw "Directory accepted" }
 & "$bin\strata.exe" add bad3 --file D:\VMs\dev.img --exclude '*.tmp' --interval 15m; if ($LASTEXITCODE -eq 0) { throw "--exclude accepted on file" }
+& "$bin\strata.exe" add bad4 --file D:\VMs\dev.img:ads --interval 15m; if ($LASTEXITCODE -eq 0) { throw "ADS accepted" }
 & "$bin\strata.exe" add vmfile --file D:\VMs\dev.img --interval 15m
 & "$bin\strata.exe" driver status   # Both 'data' and 'vmfile' show STATE=tracking on D:\
 
@@ -881,7 +904,7 @@ fsutil sparse setrange D:\VMs\dev.img 131072 131072
 & "$bin\strata.exe" backup vmfile   # Gen 1: mode=resync
 Set-Content D:\other.txt "vol-change-1"
 $bVol = & "$bin\strata.exe" backup data; if ($bVol -notmatch 'mode=cbt') { throw "Expected mode=cbt on data: $bVol" }
-$fs = [IO.File]::OpenWrite('D:\VMs\dev.img'); [Array]::Fill($buf, [byte]0xAA); $fs.Position = 65536; $fs.Write($buf, 0, $buf.Length); $fs.Dispose()
+$fs = [IO.File]::OpenWrite('D:\VMs\dev.img'); Fill-Bytes $buf 0xAA; $fs.Position = 65536; $fs.Write($buf, 0, $buf.Length); $fs.Dispose()
 $bFile = & "$bin\strata.exe" backup vmfile; if ($bFile -notmatch 'mode=cbt') { throw "Expected mode=cbt on vmfile: $bFile" }
 
 # 3. Sparse-hole punch (CBT discard) + atomic replace (fail-closed resync):
@@ -901,7 +924,7 @@ $snaps = & "$bin\strata.exe" snapshots vmfile
 # & "$bin\strata.exe" restore vmfile <gen1-snap> --replace --yes
 ```
 
-Expected: admission rejects UNC/device/directory/EFS/`--exclude`/duplicates across mount points while permitting Volume + File co-location; alternating Volume and File backups stay in `mode=cbt` with zero ping-pong resyncs and zero missed dirty bits; moved runs deduplicate to `blocks_sent=0`; newly punched sparse holes emit `Discard` in `mode=cbt`; compressed, MFT-resident, and atomically replaced files fail closed to `mode=resync`; and file restores preserve sparse ranges, allow beside-original without `--yes`, enforce `--yes` on overwrite, and default `--to` to the configured file path under `--replace`.
+Expected: admission rejects UNC/device/ADS/reparse/directory/EFS/`--exclude`/duplicates across mount points while permitting Volume + File co-location; alternating Volume and File backups stay in `mode=cbt` with zero ping-pong resyncs and zero missed dirty bits; moved runs deduplicate to `blocks_sent=0`, ReFS block clones and `ValidDataLength < FileSize` ranges reconcile cleanly via `extents-<source>.bin` diff + `FSCTL_QUERY_FILE_REGIONS`; newly punched sparse holes emit `Discard` in `mode=cbt`; compressed, MFT-resident, missing-extent-map, and atomically replaced files fail closed to `mode=resync`; and file restores preserve sparse ranges, accept `\\?\` file paths, allow beside-original without `--yes`, enforce `--yes` on overwrite, and default `--to` to the configured file path under `--replace`.
 
 Latest result: not run yet.
 

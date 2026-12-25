@@ -16,7 +16,7 @@ use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use strata_blockio::restore::RestoreTarget;
 
-use crate::gpt::{build_gpt_tables, build_mbr_sector, parse_gpt_from_sectors, parse_mbr_sector};
+use crate::gpt::{build_gpt_tables, build_mbr_sector, read_partition_layout};
 use crate::layout::{
     DiskLayout, MAX_PHYSICAL_SECTOR_SIZE, PartitionRecord, PartitionStyle, gpt_backup_reserved_sectors,
     gpt_first_usable_lba, valid_logical_sector_size,
@@ -473,22 +473,9 @@ impl RawDiskBackend for LinuxRawDiskBackend {
     }
 
     fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
-        let sector = u64::from(self.logical_sector_size);
-        let pri_bytes = (gpt_first_usable_lba(self.logical_sector_size) * sector) as usize;
-        let bkp_bytes = (gpt_backup_reserved_sectors(self.logical_sector_size) * sector) as usize;
-        let mut pri = vec![0u8; pri_bytes.min(self.disk_size_bytes as usize)];
-        pread_exact(&self.file, 0, &mut pri).context("reading primary partition table sectors")?;
-
-        let has_protective =
-            pri.len() >= 512 && pri[510] == 0x55 && pri[511] == 0xaa && (0..4).any(|s| pri[446 + s * 16 + 4] == 0xee);
-        if has_protective && self.disk_size_bytes >= bkp_bytes as u64 {
-            let mut bkp = vec![0u8; bkp_bytes];
-            let bkp_off = self.disk_size_bytes - bkp_bytes as u64;
-            pread_exact(&self.file, bkp_off, &mut bkp).context("reading backup GPT sectors")?;
-            parse_gpt_from_sectors(self.logical_sector_size, self.disk_size_bytes, &pri, &bkp)
-        } else {
-            parse_mbr_sector(self.logical_sector_size, self.disk_size_bytes, &pri)
-        }
+        read_partition_layout(self.logical_sector_size, self.disk_size_bytes, |off, buf| {
+            pread_exact(&self.file, off, buf)
+        })
     }
 
     fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {

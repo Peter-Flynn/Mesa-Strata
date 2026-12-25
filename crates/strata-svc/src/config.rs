@@ -307,9 +307,6 @@ pub enum RestoreTargetSpec {
     File(PathBuf),
 }
 
-/// Classifies `strata restore --to` into a raw Windows volume, explicit `\\.\PhysicalDrive<N>`
-/// raw disk, or ordinary file, rejecting all other Win32/NT device paths (`\\.\...`, `\\?\...`,
-/// `\??\...`) so unrecognized device paths never fall through to `FileRestoreTarget`.
 pub fn parse_restore_target(raw: &str) -> anyhow::Result<RestoreTargetSpec> {
     if raw.is_empty() || raw.contains('\0') {
         bail!("restore target must be non-empty and contain no NUL");
@@ -321,6 +318,11 @@ pub fn parse_restore_target(raw: &str) -> anyhow::Result<RestoreTargetSpec> {
         return Ok(RestoreTargetSpec::Volume(vol));
     }
     let norm = raw.replace('/', "\\");
+    if norm.starts_with(r"\\?\")
+        && let Ok(file_path) = normalize_file_path(raw)
+    {
+        return Ok(RestoreTargetSpec::File(PathBuf::from(file_path)));
+    }
     if norm.starts_with(r"\\.\") || norm.starts_with(r"\\?\") || norm.starts_with(r"\??\") {
         bail!(
             "unrecognized Windows device path {raw:?}: raw restore targets must be a drive root (E:\\), \\\\.\\X:, \\\\?\\Volume{{uuid}}\\, or \\\\.\\PhysicalDrive<N>"
@@ -349,9 +351,17 @@ fn collapse_rel_backslashes(raw: &str) -> String {
     out
 }
 
-/// Validates a Windows local file source path (rejecting UNC, Win32/NT device paths, relative
-/// paths, and bare volume roots) and normalizes separators to backslashes.
-pub fn normalize_file_path(raw: &str) -> anyhow::Result<String> {
+fn validate_file_rel(raw: &str, rel_raw: &str) -> anyhow::Result<String> {
+    let rel = collapse_rel_backslashes(rel_raw);
+    ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
+    ensure!(
+        !rel.contains(':'),
+        "refusing Alternate Data Stream path {raw:?}: file sources must target the default data stream"
+    );
+    Ok(rel)
+}
+
+pub fn reject_unsafe_file_prefix(raw: &str) -> anyhow::Result<String> {
     if raw.is_empty() || raw.trim().is_empty() || raw.contains('\0') {
         bail!("file path must be non-empty and contain no NUL");
     }
@@ -369,10 +379,20 @@ pub fn normalize_file_path(raw: &str) -> anyhow::Result<String> {
         if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(r"Pipe\") {
             bail!("refusing Win32 pipe device path {raw:?}: file sources must be local filesystem paths");
         }
+        return Ok(norm);
+    }
+    if norm.starts_with(r"\\") {
+        bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
+    }
+    Ok(norm)
+}
+
+pub fn normalize_file_path(raw: &str) -> anyhow::Result<String> {
+    let norm = reject_unsafe_file_prefix(raw)?;
+    if let Some(rest) = norm.strip_prefix(r"\\?\") {
         let rb = rest.as_bytes();
         if rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == b'\\' {
-            let rel = collapse_rel_backslashes(&rest[3..]);
-            ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
+            let rel = validate_file_rel(raw, &rest[3..])?;
             let drive = (rb[0] as char).to_ascii_uppercase();
             return Ok(format!(r"\\?\{drive}:\{rel}"));
         }
@@ -383,20 +403,15 @@ pub fn normalize_file_path(raw: &str) -> anyhow::Result<String> {
         {
             let uuid = &rest[7..7 + 36];
             if is_uuid(uuid) {
-                let rel = collapse_rel_backslashes(&rest[7 + 38..]);
-                ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
+                let rel = validate_file_rel(raw, &rest[7 + 38..])?;
                 return Ok(format!(r"\\?\Volume{{{}}}\{rel}", uuid.to_ascii_lowercase()));
             }
         }
         bail!("refusing Win32 extended/device path {raw:?}: expected local drive or Volume{{uuid}} file path");
     }
-    if norm.starts_with(r"\\") {
-        bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
-    }
     let b = norm.as_bytes();
     if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-        let rel = collapse_rel_backslashes(&norm[3..]);
-        ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
+        let rel = validate_file_rel(raw, &norm[3..])?;
         let drive = (b[0] as char).to_ascii_uppercase();
         return Ok(format!(r"{drive}:\{rel}"));
     }
@@ -577,8 +592,12 @@ mod tests {
         assert!(normalize_file_path(r"\??\C:\disk.vhdx").is_err());
         assert!(normalize_file_path(r"D:\").is_err());
         assert!(normalize_file_path(r"relative\disk.vhdx").is_err());
+        assert!(normalize_file_path(r"D:\VMs\disk.vhdx:secret").is_err());
+        assert!(normalize_file_path(r"\\?\D:\VMs\disk.vhdx:$DATA").is_err());
+        assert!(normalize_file_path(r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\VMs\disk.vhdx:ads").is_err());
 
-        // Restore targets: explicit `\\.\PhysicalDrive<N>` -> Disk(N), all other NT/Win32 paths rejected.
+        // Restore targets: explicit `\\.\PhysicalDrive<N>` -> Disk(N), valid `\\?\Volume{uuid}\...`
+        // and `\\?\D:\...` file paths -> File, all other NT/Win32 device paths rejected.
         assert_eq!(parse_restore_target(r"E:\").unwrap(), RestoreTargetSpec::Volume(r"E:\".into()));
         assert_eq!(parse_restore_target(r"\\.\e:").unwrap(), RestoreTargetSpec::Volume(r"E:\".into()));
         assert_eq!(parse_restore_target(guid).unwrap(), RestoreTargetSpec::Volume(norm));
@@ -588,12 +607,24 @@ mod tests {
             parse_restore_target(r"C:\restore\disk.img").unwrap(),
             RestoreTargetSpec::File(PathBuf::from(r"C:\restore\disk.img"))
         );
+        assert_eq!(
+            parse_restore_target(r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\VMs\disk.vhdx").unwrap(),
+            RestoreTargetSpec::File(PathBuf::from(r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}\VMs\disk.vhdx"))
+        );
+        assert_eq!(
+            parse_restore_target(r"\\?\d:\VMs\disk.vhdx").unwrap(),
+            RestoreTargetSpec::File(PathBuf::from(r"\\?\D:\VMs\disk.vhdx"))
+        );
         assert!(parse_restore_target(r"//./PhysicalDrive0").is_err());
         assert!(parse_restore_target(r"\\.\PhysicalDrive0\").is_err());
         assert!(parse_restore_target(r"\\.\PhysicalDrive00").is_err());
         assert!(parse_restore_target(r"\\?\PhysicalDrive0").is_err());
+        assert!(parse_restore_target(r"\\?\UNC\server\share\disk.vhdx").is_err());
+        assert!(parse_restore_target(r"\\?\Pipe\strata-svc").is_err());
         assert!(parse_restore_target(r"\\?\GLOBALROOT\Device\Harddisk0\DR0").is_err());
         assert!(parse_restore_target(r"\\?\Volume{not-a-guid}\").is_err());
+        assert!(parse_restore_target(r"\\?\D:\").is_err());
+        assert!(parse_restore_target(r"\\?\D:\VMs\disk.vhdx:ads").is_err());
         assert!(parse_restore_target(r"\??\PhysicalDrive0").is_err());
     }
 

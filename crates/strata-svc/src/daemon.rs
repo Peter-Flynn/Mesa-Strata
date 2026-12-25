@@ -14,6 +14,7 @@ use strata_proto::msg::SnapshotInfo;
 use strata_proto::names::check_name;
 
 use crate::backup::{BlockBackupOutcome, SourceSummary};
+use crate::cbt_hub::VolumeCbtHub;
 use crate::config::{SourceConfig, SvcConfig, atomic_write_bytes};
 use crate::ipc::{
     ActivityEvent, ActivityLevel, BackupProgress, CliReq, CliResp, DriverSummary, DriverVolumeInfo, MODE_MAX, NAME_MAX,
@@ -288,6 +289,7 @@ pub struct ServiceState {
     running_sources: BTreeSet<String>,
     next_identity: u64,
     recent_events: VecDeque<ActivityEvent>,
+    cbt_hub: Arc<VolumeCbtHub>,
 }
 
 impl ServiceState {
@@ -298,6 +300,7 @@ impl ServiceState {
             running_sources: BTreeSet::new(),
             next_identity: 1,
             recent_events: VecDeque::new(),
+            cbt_hub: Arc::new(VolumeCbtHub::new()),
         }
     }
 
@@ -322,7 +325,16 @@ impl ServiceState {
             running_sources: BTreeSet::new(),
             next_identity,
             recent_events: VecDeque::new(),
+            cbt_hub: Arc::new(VolumeCbtHub::new()),
         })
+    }
+
+    pub fn cbt_hub(&self) -> Arc<VolumeCbtHub> {
+        Arc::clone(&self.cbt_hub)
+    }
+
+    pub fn run_identity_matches(&self, source: &str, run_identity: u64) -> bool {
+        matches!(self.sources.get(source), Some(st) if st.identity == run_identity)
     }
 
     fn alloc_identity(&mut self) -> u64 {
@@ -449,6 +461,17 @@ impl ServiceState {
         Ok((cfg.clone(), st.identity))
     }
 
+    fn finish_run_prefix(&mut self, source: &str, run_identity: u64) -> bool {
+        let matched = self.run_identity_matches(source, run_identity);
+        if !matched {
+            // Purge any subscriber re-inserted by a racing in-flight capture BEFORE releasing
+            // `running_sources` so a removed or reconfigured source never leaks a zombie entry.
+            self.cbt_hub.invalidate_source(source);
+        }
+        self.running_sources.remove(source);
+        matched
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_success(
         &mut self,
@@ -461,12 +484,12 @@ impl ServiceState {
         last_boot_id: Option<[u8; 16]>,
         last_file_identity: Option<PersistedFileIdentity>,
         now_unix: i64,
-    ) {
-        self.running_sources.remove(source);
+    ) -> bool {
+        let matched = self.finish_run_prefix(source, run_identity);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
             st.progress = None;
-            if st.identity == run_identity {
+            if matched {
                 st.persisted.record_success(
                     snapshot,
                     mode,
@@ -483,14 +506,15 @@ impl ServiceState {
                 st.next_due_unix = st.effective_next_due(now_unix);
             }
         }
+        matched
     }
 
-    pub fn record_busy(&mut self, source: &str, run_identity: u64, retry_after_ms: u32, now_unix: i64) {
-        self.running_sources.remove(source);
+    pub fn record_busy(&mut self, source: &str, run_identity: u64, retry_after_ms: u32, now_unix: i64) -> bool {
+        let matched = self.finish_run_prefix(source, run_identity);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
             st.progress = None;
-            if st.identity == run_identity {
+            if matched {
                 st.busy_attempts = st.busy_attempts.saturating_add(1);
                 let base_secs = u64::from(retry_after_ms).div_ceil(1000).max(1);
                 let jitter_cap = (base_secs / 2).max(1);
@@ -502,14 +526,15 @@ impl ServiceState {
                 st.last_error = Some(format!("server busy; retry in {delay}s"));
             }
         }
+        matched
     }
 
-    pub fn record_error(&mut self, source: &str, run_identity: u64, err: String, now_unix: i64) {
-        self.running_sources.remove(source);
+    pub fn record_error(&mut self, source: &str, run_identity: u64, err: String, now_unix: i64) -> bool {
+        let matched = self.finish_run_prefix(source, run_identity);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
             st.progress = None;
-            if st.identity == run_identity {
+            if matched {
                 st.busy_attempts = st.busy_attempts.saturating_add(1);
                 let (interval, _) = st.interval_and_jitter();
                 let shift = st.busy_attempts.saturating_sub(1).min(MAX_ERROR_BACKOFF_EXP);
@@ -523,22 +548,21 @@ impl ServiceState {
                 st.last_error = Some(sanitize_text(err));
             }
         }
+        matched
     }
 
-    pub fn finish_cancelled(&mut self, source: &str, run_identity: u64, now_unix: i64) {
-        self.running_sources.remove(source);
+    pub fn finish_cancelled(&mut self, source: &str, run_identity: u64, now_unix: i64) -> bool {
+        let matched = self.finish_run_prefix(source, run_identity);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
             st.progress = None;
-            if st.identity == run_identity {
+            if matched {
                 st.next_due_unix = st.effective_next_due(now_unix);
             }
         }
+        matched
     }
 
-    /// Replaces the configuration (or transitions Standby -> Active) while preserving runtime
-    /// history and in-flight running status for sources that remain configured. Newly added sources
-    /// are scheduled after their normal interval + jitter rather than immediately at `now_unix`.
     pub fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<ReloadInvalidation> {
         self.reload_config_with_persisted(new_cfg, None, now_unix)
     }
@@ -590,6 +614,13 @@ impl ServiceState {
             next_sources.insert(name.clone(), st);
         }
         invalidated_sources.extend(self.sources.keys().cloned());
+        if server_changed {
+            self.cbt_hub.clear_all();
+        } else {
+            for src in &invalidated_sources {
+                self.cbt_hub.invalidate_source(src);
+            }
+        }
         self.cfg = Some(new_cfg);
         self.sources = next_sources;
         Ok(ReloadInvalidation { server_changed, invalidated_sources })
@@ -854,6 +885,7 @@ mod win_daemon {
     use crate::cbt_hub::VolumeCbtHub;
     use crate::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
     use crate::config::{SourceTarget, SvcConfig};
+    use crate::file_cbt::delete_extent_map;
     use crate::ipc::{
         ADMIN_PIPE_NAME, ActivityEvent, ActivityLevel, BackupProgress, CliReq, CliResp, DriverSummary,
         DriverVolumeInfo, STATUS_PIPE_NAME, ServiceSummary, SourceStatus, recv_msg, send_msg,
@@ -885,16 +917,33 @@ mod win_daemon {
         volumes: Vec<DriverVolumeInfo>,
     }
 
+    fn delete_extent_map_in_dirs(primary: &Path, secondary: Option<&Path>, source: &str) {
+        delete_extent_map(primary, source);
+        if let Some(dir) = secondary
+            && dir != primary
+        {
+            delete_extent_map(dir, source);
+        }
+    }
+
     struct RunningGuard<'a> {
         inner: &'a Mutex<RuntimeInner>,
+        persist_lock: &'a Mutex<()>,
+        state_dir: PathBuf,
         source: String,
         run_identity: u64,
         armed: bool,
     }
 
     impl<'a> RunningGuard<'a> {
-        fn new(inner: &'a Mutex<RuntimeInner>, source: String, run_identity: u64) -> Self {
-            Self { inner, source, run_identity, armed: true }
+        fn new(
+            inner: &'a Mutex<RuntimeInner>,
+            persist_lock: &'a Mutex<()>,
+            state_dir: PathBuf,
+            source: String,
+            run_identity: u64,
+        ) -> Self {
+            Self { inner, persist_lock, state_dir, source, run_identity, armed: true }
         }
 
         fn disarm(&mut self) {
@@ -905,7 +954,12 @@ mod win_daemon {
     impl Drop for RunningGuard<'_> {
         fn drop(&mut self) {
             if self.armed {
+                let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !rt.state.run_identity_matches(&self.source, self.run_identity) {
+                    let cur_dir = rt.state.config().map(|c| c.state_dir.as_path());
+                    delete_extent_map_in_dirs(&self.state_dir, cur_dir, &self.source);
+                }
                 rt.state.finish_cancelled(&self.source, self.run_identity, unix_now());
             }
         }
@@ -916,8 +970,8 @@ mod win_daemon {
         inner: Mutex<RuntimeInner>,
         // Serializes `reload_config` (lock order: `reload_lock` -> `persist_lock` -> `inner`).
         reload_lock: Mutex<()>,
-        // Serializes `schedule.json` atomic saves (lock order: `persist_lock` -> `inner`) so
-        // concurrent completions/reloads cannot overwrite a newer state snapshot with an older one.
+        // Serializes `extents-*.bin` and `schedule.json` atomic saves (lock order: `persist_lock` -> `inner`)
+        // so concurrent completions/reloads cannot overwrite a newer state snapshot with an older one.
         persist_lock: Mutex<()>,
         // Caches driver/volume probes for `DRIVER_STATUS_CACHE_TTL` so unprivileged status-pipe
         // polling cannot hammer `\\.\MesaStrataCbt` (lock order: `driver_cache` -> `inner`, never reverse).
@@ -951,20 +1005,6 @@ mod win_daemon {
             (summary, volumes)
         }
 
-        fn persist_state(&self, what: &str) {
-            let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (state_dir, persisted) = {
-                let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(cfg) = rt.state.config() else {
-                    return;
-                };
-                (cfg.state_dir.clone(), rt.state.persisted_state())
-            };
-            if let Err(e) = persisted.save_atomic(&state_dir) {
-                self.logger.warn(&format!("failed to persist {what}: {e:#}"));
-            }
-        }
-
         fn run_backup_inner(&self, source: &str, scheduled: bool) -> anyhow::Result<Option<BlockBackupOutcome>> {
             let (cfg_snap, seed_snap, run_identity, prev_cbt, prev_partition_cbt, prev_file_identity) = {
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -995,7 +1035,13 @@ mod win_daemon {
                 }
             };
 
-            let mut guard = RunningGuard::new(&self.inner, source.to_string(), run_identity);
+            let mut guard = RunningGuard::new(
+                &self.inner,
+                &self.persist_lock,
+                cfg_snap.state_dir.clone(),
+                source.to_string(),
+                run_identity,
+            );
             let _com = ComGuard::init()?;
 
             self.logger.info(&format!("starting backup for source '{source}'"));
@@ -1003,7 +1049,9 @@ mod win_daemon {
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 rt.state.set_progress(source, run_identity, progress);
             };
-            let res = match cfg_snap.source(source)?.target()? {
+            let target = cfg_snap.source(source)?.target()?;
+            let is_file_source = matches!(target, SourceTarget::File(_));
+            let res = match target {
                 SourceTarget::Volume(_) => crate::backup::backup_volume_source(
                     &cfg_snap,
                     source,
@@ -1043,7 +1091,29 @@ mod win_daemon {
                         out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded
                     );
                     {
+                        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let matched = rt.state.run_identity_matches(source, run_identity);
+                        if matched {
+                            let state_dir = rt
+                                .state
+                                .config()
+                                .map(|c| c.state_dir.clone())
+                                .unwrap_or_else(|| cfg_snap.state_dir.clone());
+                            // Persist `extents-<source>.bin` strictly BEFORE `schedule.json` so a
+                            // crash between the two leaves a snapshot-head mismatch and fails closed.
+                            if let Some(ext) = out.file_extents.as_ref() {
+                                if let Err(e) = ext.save_atomic(&state_dir, source) {
+                                    self.logger.warn(&format!("failed to persist extent map for '{source}': {e:#}"));
+                                    delete_extent_map(&state_dir, source);
+                                }
+                            } else if is_file_source {
+                                delete_extent_map(&state_dir, source);
+                            }
+                        } else {
+                            let cur_dir = rt.state.config().map(|c| c.state_dir.as_path());
+                            delete_extent_map_in_dirs(&cfg_snap.state_dir, cur_dir, source);
+                        }
                         rt.state.record_success(
                             source,
                             run_identity,
@@ -1063,10 +1133,16 @@ mod win_daemon {
                             summary,
                             out.stats.bytes_sent,
                         );
+                        let save = rt.state.config().map(|c| (c.state_dir.clone(), rt.state.persisted_state()));
+                        drop(rt);
+                        if let Some((state_dir, persisted)) = save
+                            && let Err(e) = persisted.save_atomic(&state_dir)
+                        {
+                            self.logger.warn(&format!("failed to persist schedule state: {e:#}"));
+                        }
                     }
                     guard.disarm();
                     self.invalidate_driver_cache();
-                    self.persist_state("schedule state");
                     self.logger.info(&format!(
                         "backup completed for source '{source}': mode={mode} snapshot={} blocks_sent={} blocks_discarded={} bytes_sent={}",
                         out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded, out.stats.bytes_sent
@@ -1076,7 +1152,12 @@ mod win_daemon {
                 Err(e) => {
                     let cancelled = self.cancel.load(Ordering::Acquire);
                     {
+                        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if !rt.state.run_identity_matches(source, run_identity) {
+                            let cur_dir = rt.state.config().map(|c| c.state_dir.as_path());
+                            delete_extent_map_in_dirs(&cfg_snap.state_dir, cur_dir, source);
+                        }
                         if cancelled {
                             rt.state.finish_cancelled(source, run_identity, now);
                             rt.state.record_event(now, Some(source), ActivityLevel::Warn, None, "backup cancelled", 0);
@@ -1188,29 +1269,42 @@ mod win_daemon {
             }
             let now = unix_now();
             let src_count = new_cfg.sources.len();
-            let inv = {
-                let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let inv = rt.state.reload_config_with_persisted(new_cfg, persisted.as_ref(), now)?;
-                rt.seed = Some(new_seed);
-                let msg = if was_standby {
-                    format!("activated from Standby mode ({src_count} sources)")
-                } else {
-                    format!("reloaded configuration ({src_count} sources)")
+            let new_state_dir = new_cfg.state_dir.clone();
+            let new_source_names: Vec<String> = new_cfg.sources.keys().cloned().collect();
+            {
+                let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (old_state_dir, old_source_names, inv, save_state) = {
+                    let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let old_dir = rt.state.config().map(|c| c.state_dir.clone());
+                    let old_names: Vec<String> =
+                        rt.state.config().map(|c| c.sources.keys().cloned().collect()).unwrap_or_default();
+                    let inv = rt.state.reload_config_with_persisted(new_cfg, persisted.as_ref(), now)?;
+                    rt.seed = Some(new_seed);
+                    let msg = if was_standby {
+                        format!("activated from Standby mode ({src_count} sources)")
+                    } else {
+                        format!("reloaded configuration ({src_count} sources)")
+                    };
+                    rt.state.record_event(now, None, ActivityLevel::Info, None, msg, 0);
+                    let save_state = should_persist.then(|| rt.state.persisted_state());
+                    (old_dir, old_names, inv, save_state)
                 };
-                rt.state.record_event(now, None, ActivityLevel::Info, None, msg, 0);
-                inv
-            };
-            if inv.server_changed {
-                self.cbt_hub.clear_all();
-            } else {
-                for src in &inv.invalidated_sources {
-                    self.cbt_hub.invalidate_source(src);
+                if inv.server_changed {
+                    for src in old_source_names.iter().chain(new_source_names.iter()) {
+                        delete_extent_map_in_dirs(&new_state_dir, old_state_dir.as_deref(), src);
+                    }
+                } else {
+                    for src in &inv.invalidated_sources {
+                        delete_extent_map_in_dirs(&new_state_dir, old_state_dir.as_deref(), src);
+                    }
+                }
+                if let Some(st) = save_state
+                    && let Err(e) = st.save_atomic(&new_state_dir)
+                {
+                    self.logger.warn(&format!("failed to persist schedule state after reload: {e:#}"));
                 }
             }
             self.invalidate_driver_cache();
-            if should_persist {
-                self.persist_state("schedule state after reload");
-            }
             self.wake_cv.notify_all();
             self.logger.info(&format!("reloaded configuration from {}", self.config_path.display()));
             Ok(())
@@ -1440,13 +1534,14 @@ mod win_daemon {
         state.record_event(unix_now(), None, drv_lvl, None, drv_msg, 0);
 
         let configured = state.is_configured();
+        let cbt_hub = state.cbt_hub();
         let runtime = DaemonRuntime {
             config_path: config_path.to_path_buf(),
             inner: Mutex::new(RuntimeInner { state, seed }),
             reload_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
             driver_cache: Mutex::new(None),
-            cbt_hub: Arc::new(VolumeCbtHub::new()),
+            cbt_hub,
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
             cancel: Arc::clone(&cancel),
@@ -2006,6 +2101,7 @@ mod tests {
                     partition_cbt: BTreeMap::new(),
                     last_boot_id: None,
                     file_identity: None,
+                    file_extents: None,
                 })
             }
             fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>> {
@@ -2156,6 +2252,63 @@ mod tests {
             let resp = CliResp::SourceStatus(status);
             let wire = resp.encode().expect("SourceStatus must encode cleanly");
             assert_eq!(CliResp::decode(&wire).unwrap(), resp);
+        }
+    }
+
+    #[test]
+    fn stale_inflight_completion_purges_zombie_cbt_hub_subscriber() {
+        use crate::cbt_hub::{FrozenEpochMeta, SubscriberId};
+
+        let vol = r"\Device\HarddiskVolume2";
+        let meta = FrozenEpochMeta {
+            boot_id: [0x11; 16],
+            continuity_id: [0x22; 16],
+            instance_id: 1,
+            epoch_id: 1,
+            epoch_flags: 0,
+            volume_size_bytes: 16 * 65_536,
+            block_count: 16,
+        };
+
+        for mode in 0..4 {
+            let cfg = sample_config();
+            let mut st = ServiceState::new(cfg.clone(), 10_000).unwrap();
+            let hub = st.cbt_hub();
+            let sub = SubscriberId::source("sys");
+
+            let (_, stale_id) = st.try_begin_run("sys").unwrap();
+            // Simulate racing `strata remove sys` / target change while backup is in-flight.
+            let mut reloaded = cfg;
+            if mode % 2 == 0 {
+                reloaded.sources.remove("sys");
+            } else {
+                reloaded.sources.get_mut("sys").unwrap().volume = Some(r"F:\".into());
+            }
+            st.reload_config(reloaded, 10_010).unwrap();
+
+            // Simulate the racing backup completing capture AFTER `reload_config` ran invalidate_source.
+            let lease = hub.prepare_epoch_capture(vol, sub.clone(), meta, None, None);
+            let _ = lease.commit(1, "snap-g1");
+            assert!(hub.subscriber_snapshot(vol, &sub).is_some());
+
+            let applied = match mode {
+                0 => st.record_success(
+                    "sys",
+                    stale_id,
+                    "snap-g1".into(),
+                    Some("resync".into()),
+                    None,
+                    BTreeMap::new(),
+                    None,
+                    None,
+                    10_020,
+                ),
+                1 => st.record_busy("sys", stale_id, 5_000, 10_020),
+                2 => st.record_error("sys", stale_id, "boom".into(), 10_020),
+                _ => st.finish_cancelled("sys", stale_id, 10_020),
+            };
+            assert!(!applied);
+            assert_eq!(hub.subscriber_snapshot(vol, &sub), None, "mode={mode} leaked zombie SubscriberId");
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Parent-side authenticated `NetSession` client, portable volume/disk/file backup pipelines
 //! (`run_block_backup`, `run_planned_block_backup`, `run_planned_disk_backup`,
-//! `run_planned_file_backup`, `upload_file_cbt_delta`), and Windows VSS + `VolumeCbtHub` +
-//! AppContainer orchestrators (`backup_volume_source`, `backup_disk_source`, `backup_file_source`).
+//! `run_planned_file_backup`), and Windows VSS + `VolumeCbtHub` + AppContainer orchestrators
+//! (`backup_volume_source`, `backup_disk_source`, `backup_file_source`).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -32,7 +32,7 @@ use thiserror::Error;
 use crate::bitmap::BlockMask;
 use crate::daemon::PersistedFileIdentity;
 use crate::exclusions::ExclusionSet;
-use crate::file_cbt::FileDirtyPlan;
+use crate::file_cbt::{FileDirtyPlan, PersistedExtentMap};
 use crate::ipc::{BackupPhase, BackupProgress, BlockRestoreMode, LAYOUT_IPC_CHUNK, WReq, WResp, recv_msg, send_msg};
 use crate::tracker::{ChangeMap, PersistedCbtState};
 
@@ -80,7 +80,7 @@ fn dirty_work_bytes(dirty: &BlockMask, logical_size: u64, block_size: u32) -> u6
 }
 
 fn can_use_cbt(
-    change_map: &ChangeMap,
+    local_ready: bool,
     in_progress: bool,
     server_gen: u64,
     head_snapshot: Option<&str>,
@@ -95,31 +95,7 @@ fn can_use_cbt(
     let Some(server_head) = head_snapshot.filter(|s| !s.is_empty()) else {
         return false;
     };
-    !change_map.full_resync
-        && !in_progress
-        && server_gen > 0
-        && expected.server_gen == server_gen
-        && server_head == expected_head
-        && change_map.allocated_blocks.is_some()
-}
-
-fn can_use_file_cbt(
-    has_plan: bool,
-    in_progress: bool,
-    server_gen: u64,
-    head_snapshot: Option<&str>,
-    expected_cbt: Option<&PersistedCbtState>,
-) -> bool {
-    let Some(expected) = expected_cbt else {
-        return false;
-    };
-    let Some(expected_head) = expected.head_snapshot.as_deref().filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let Some(server_head) = head_snapshot.filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    has_plan && !in_progress && server_gen > 0 && expected.server_gen == server_gen && server_head == expected_head
+    local_ready && !in_progress && server_gen > 0 && expected.server_gen == server_gen && server_head == expected_head
 }
 
 struct ProgressTracker<'a> {
@@ -264,6 +240,7 @@ pub struct BlockBackupOutcome {
     pub partition_cbt: BTreeMap<String, PersistedCbtState>,
     pub last_boot_id: Option<[u8; 16]>,
     pub file_identity: Option<PersistedFileIdentity>,
+    pub file_extents: Option<PersistedExtentMap>,
 }
 
 impl BlockBackupOutcome {
@@ -994,7 +971,13 @@ where
     let expected_head = expected_cbt.and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
     let (server_gen, head_snapshot, in_progress) = session.begin_block_backup(source_name, geometry, expected_gen)?;
 
-    let use_cbt = can_use_cbt(&change_map, in_progress, server_gen, head_snapshot.as_deref(), expected_cbt);
+    let use_cbt = can_use_cbt(
+        !change_map.full_resync && change_map.allocated_blocks.is_some(),
+        in_progress,
+        server_gen,
+        head_snapshot.as_deref(),
+        expected_cbt,
+    );
 
     if !change_map.full_resync && !use_cbt {
         log::info!(
@@ -1109,6 +1092,7 @@ where
         partition_cbt: BTreeMap::new(),
         last_boot_id: None,
         file_identity: None,
+        file_extents: None,
     })
 }
 
@@ -1207,7 +1191,7 @@ where
         .iter()
         .map(|p| {
             if can_use_cbt(
-                &p.change_map,
+                !p.change_map.full_resync && p.change_map.allocated_blocks.is_some(),
                 disk_in_progress,
                 server_gen,
                 head_snapshot.as_deref(),
@@ -1251,7 +1235,7 @@ where
         let expected_head =
             plan.expected_cbt.as_ref().and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
         let use_cbt = can_use_cbt(
-            &plan.change_map,
+            !plan.change_map.full_resync && plan.change_map.allocated_blocks.is_some(),
             disk_in_progress || part_in_progress,
             server_gen,
             head_snapshot.as_deref(),
@@ -1396,6 +1380,7 @@ where
         partition_cbt: BTreeMap::new(),
         last_boot_id: None,
         file_identity: None,
+        file_extents: None,
     })
 }
 
@@ -1590,28 +1575,6 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn upload_file_cbt_delta<C, D, S>(
-    session: &mut NetSession<C, D>,
-    source: &mut S,
-    logical_size: u64,
-    block_size: u32,
-    plan: &FileDirtyPlan,
-    checkpoint_bytes: u64,
-    progress: Option<ProgressCallback<'_>>,
-) -> anyhow::Result<ResyncStats>
-where
-    C: Read + Write,
-    D: Read + Write,
-    S: ResyncSource,
-{
-    let mut tracker = ProgressTracker::new(progress, 0);
-    upload_file_cbt_delta_tracked(session, source, logical_size, block_size, plan, checkpoint_bytes, &mut tracker)
-}
-
-/// Runs a File source backup over the existing `SourceKind::Block` protocol: uses the CBT extent
-/// intersection fast path (`upload_file_cbt_delta`) when `cbt_plan` is present and server
-/// generation + `head_snapshot` match, or fails closed to full two-step XXH3-128 `resync`.
-#[allow(clippy::too_many_arguments)]
 pub fn run_planned_file_backup<C, D, S, OpenSrc>(
     session: &mut NetSession<C, D>,
     source_name: &str,
@@ -1633,7 +1596,7 @@ where
     let expected_head = expected_cbt.and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
     let (server_gen, head_snapshot, in_progress) = session.begin_block_backup(source_name, geometry, expected_gen)?;
 
-    let use_cbt = can_use_file_cbt(cbt_plan.is_some(), in_progress, server_gen, head_snapshot.as_deref(), expected_cbt);
+    let use_cbt = can_use_cbt(cbt_plan.is_some(), in_progress, server_gen, head_snapshot.as_deref(), expected_cbt);
     if cbt_plan.is_some() && !use_cbt {
         log::info!(
             "file source {source_name}: server requires full resync (in_progress={in_progress}, server_gen={server_gen}, expected_gen={expected_gen:?}, head_snapshot={head_snapshot:?}, expected_head={expected_head:?})"
@@ -1723,6 +1686,7 @@ where
         partition_cbt: BTreeMap::new(),
         last_boot_id: None,
         file_identity: None,
+        file_extents: None,
     })
 }
 
@@ -2075,6 +2039,17 @@ where
         .ok();
     let is_compressed = (info.file_attributes & FILE_ATTRIBUTE_COMPRESSED) != 0;
 
+    let valid_data_length = match file::query_valid_data_length(&file_handle, info.file_size) {
+        Ok(vdl) => Some(vdl),
+        Err(e) => {
+            log::warn!(
+                "file source {source_name}: FSCTL_QUERY_FILE_REGIONS failed ({e:#}); falling back to full checksum resync"
+            );
+            None
+        }
+    };
+
+    let mut captured_extents = None;
     let (allocated_mask, cbt_plan) = if is_compressed {
         // NTFS-compressed files report `Lcn == -1` compression-unit padding that is NOT a sparse
         // zero hole, so skip `allocated_mask` and fail closed to full checksum resync.
@@ -2085,19 +2060,48 @@ where
             RetrievalExtents::Mapped(extents) => {
                 let alloc = build_allocated_file_mask(info.file_size, block_size, cs, &extents);
                 let plan = match (
+                    valid_data_length,
                     lease.as_ref().and_then(|l| l.dirty_bitmap_64k()),
                     prev_file_identity.filter(|p| p.matches_identity(info.identity)),
                     prev_cbt.as_ref(),
                 ) {
-                    (Some(vol_dirty), Some(prev_id), Some(_)) => Some(intersect_extents_with_dirty_bitmap(
-                        info.file_size,
-                        prev_id.file_size,
-                        block_size,
-                        cs,
-                        &extents,
-                        vol_dirty,
-                    )),
-                    (_, None, Some(_)) => {
+                    (Some(vdl), Some(vol_dirty), Some(prev_id), Some(pcbt)) => {
+                        let loaded_prev = match PersistedExtentMap::load(&cfg.state_dir, source_name) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                log::warn!(
+                                    "file source {source_name}: prior extent map unreadable ({e:#}); falling back to full checksum resync"
+                                );
+                                None
+                            }
+                        };
+                        match loaded_prev {
+                            Some(prev_map)
+                                if pcbt.head_snapshot.as_deref() == Some(prev_map.head_snapshot.as_str())
+                                    && pcbt.continuity_id == prev_map.continuity_id
+                                    && prev_map.cluster_size == cs
+                                    && prev_map.file_size == prev_id.file_size =>
+                            {
+                                Some(intersect_extents_with_dirty_bitmap(
+                                    info.file_size,
+                                    prev_id.file_size.min(prev_map.valid_data_length),
+                                    block_size,
+                                    cs,
+                                    &extents,
+                                    &prev_map.extents,
+                                    vdl,
+                                    vol_dirty,
+                                ))
+                            }
+                            _ => {
+                                log::info!(
+                                    "file source {source_name}: prior extent map missing or mismatched with committed snapshot; falling back to full checksum resync"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    (_, _, None, Some(_)) => {
                         log::info!(
                             "file source {source_name}: file identity changed or absent; falling back to full checksum resync"
                         );
@@ -2105,6 +2109,9 @@ where
                     }
                     _ => None,
                 };
+                if let Some(vdl) = valid_data_length {
+                    captured_extents = Some((cs, vdl, extents));
+                }
                 (Some(alloc), plan)
             }
             RetrievalExtents::Resident => {
@@ -2148,6 +2155,18 @@ where
         file_index: info.identity.file_index,
         file_size: info.file_size,
     });
+    if let (Some(cbt_st), Some((cs, vdl, extents))) = (&outcome.cbt_state, captured_extents)
+        && let Some(snap) = cbt_st.head_snapshot.as_ref()
+    {
+        outcome.file_extents = Some(PersistedExtentMap {
+            head_snapshot: snap.clone(),
+            continuity_id: cbt_st.continuity_id,
+            cluster_size: cs,
+            file_size: info.file_size,
+            valid_data_length: vdl,
+            extents,
+        });
+    }
 
     if let Err(e) = snapshot.complete() {
         log::warn!("post-commit VSS completion warning for {source_name}: {e:#}");

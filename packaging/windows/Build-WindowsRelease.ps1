@@ -218,7 +218,7 @@ foreach ($bin in @($svcExe, $cliExe, $uiExe, $restoreExe)) {
 $dumpbinPath = Resolve-DumpbinPath
 
 $session0Forbidden = '^(user32|gdi32|shell32)\.dll$'
-$winreForbidden = '^(vcruntime.*|ucrtbase.*|api-ms-win-crt-.*|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|user32|gdi32|shell32|rpcrt4)\.dll$'
+$winreForbidden = '^(vcruntime.*|ucrtbase.*|api-ms-win-crt-.*|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|virtdisk|user32|gdi32|shell32|rpcrt4)\.dll$'
 
 Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $svcExe -ForbiddenPattern $session0Forbidden -ProfileName 'Session-0'
 Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $cliExe -ForbiddenPattern $session0Forbidden -ProfileName 'CLI'

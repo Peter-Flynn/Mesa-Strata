@@ -9,7 +9,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
@@ -546,7 +546,20 @@ pub fn sleep_cancellable(wait: Duration, cancel: Option<&AtomicBool>) -> anyhow:
     }
 }
 
-static CONSOLE_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+// Windows allows ~5 s before terminating a process on `CTRL_CLOSE_EVENT`, and terminates it as
+// soon as the handler returns; waiting up to 4 s lets `ConsoleCtrlGuard::drop` complete after
+// teardown (`DeleteVolumeMountPointW`, `DetachVirtualDisk`, temp `.vhdx` removal).
+const CTRL_CLOSE_GRACE: Duration = Duration::from_secs(4);
+
+struct ConsoleCtrlState {
+    cancel: Option<Arc<AtomicBool>>,
+    done: bool,
+}
+
+fn console_ctrl_state() -> &'static (Mutex<ConsoleCtrlState>, Condvar) {
+    static STATE: OnceLock<(Mutex<ConsoleCtrlState>, Condvar)> = OnceLock::new();
+    STATE.get_or_init(|| (Mutex::new(ConsoleCtrlState { cancel: None, done: true }), Condvar::new()))
+}
 
 /// # Safety
 ///
@@ -554,9 +567,29 @@ static CONSOLE_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// `SetConsoleCtrlHandler`.
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
     match ctrl_type {
-        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {
-            if let Some(flag) = CONSOLE_CANCEL.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+            let (lock, _) = console_ctrl_state();
+            if let Some(flag) = lock.lock().unwrap_or_else(|e| e.into_inner()).cancel.as_ref() {
                 flag.store(true, Ordering::Release);
+            }
+            1
+        }
+        CTRL_CLOSE_EVENT => {
+            let (lock, cv) = console_ctrl_state();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(flag) = st.cancel.as_ref() {
+                flag.store(true, Ordering::Release);
+            }
+            let deadline = Instant::now() + CTRL_CLOSE_GRACE;
+            while !st.done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next, res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                st = next;
+                if res.timed_out() {
+                    break;
+                }
             }
             1
         }
@@ -570,12 +603,20 @@ pub struct ConsoleCtrlGuard {
 
 impl ConsoleCtrlGuard {
     pub fn install(cancel: Arc<AtomicBool>) -> Self {
-        *CONSOLE_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel);
-        // SAFETY: `console_ctrl_handler` matches `PHANDLER_ROUTINE` and only accesses a mutex-guarded `AtomicBool`.
+        let (lock, cv) = console_ctrl_state();
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.cancel = Some(cancel);
+            st.done = false;
+        }
+        // SAFETY: `console_ctrl_handler` matches `PHANDLER_ROUTINE` and only accesses the static mutex/condvar state.
         let ok = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) };
         if ok == 0 {
             log::warn!("SetConsoleCtrlHandler(add) failed: {}", last_os_error());
-            *CONSOLE_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.cancel = None;
+            st.done = true;
+            cv.notify_all();
             return Self { installed: false };
         }
         Self { installed: true }
@@ -585,11 +626,19 @@ impl ConsoleCtrlGuard {
 impl Drop for ConsoleCtrlGuard {
     fn drop(&mut self) {
         if self.installed {
+            // Wake any `CTRL_CLOSE_EVENT` thread BEFORE removing the handler so Windows does not
+            // deadlock handler unregistration against an active callback.
+            let (lock, cv) = console_ctrl_state();
+            {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.cancel = None;
+                st.done = true;
+                cv.notify_all();
+            }
             // SAFETY: Removes the handler registered in `install`.
             unsafe {
                 SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
             }
-            *CONSOLE_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 }

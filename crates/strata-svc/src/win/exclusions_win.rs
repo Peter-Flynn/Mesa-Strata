@@ -272,6 +272,7 @@ fn read_files_not_to_snapshot_entries() -> Vec<String> {
 
 enum RetrievalErr {
     Cancelled,
+    Truncated,
     Win32(u32),
 }
 
@@ -310,9 +311,9 @@ fn query_retrieval_pointers_raw(
         };
 
         saw_any_page = true;
-        let returned = (returned as usize).min(buf_bytes);
-        if returned < header_len {
-            break;
+        let returned = returned as usize;
+        if returned < header_len || returned > buf_bytes {
+            return Err(RetrievalErr::Truncated);
         }
         let base = scratch.as_ptr().cast::<u8>();
         // SAFETY: `scratch` has length `buf_bytes >= returned >= header_len` (16 bytes on x64),
@@ -323,50 +324,36 @@ fn query_retrieval_pointers_raw(
             std::ptr::read_unaligned(base.add(offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn)).cast::<i64>())
         };
         let max_fit = (returned - header_len) / elem_len;
-        let n = extent_count.min(max_fit);
+        if extent_count > max_fit {
+            return Err(RetrievalErr::Truncated);
+        }
 
         let mut prev_vcn = starting_vcn;
-        for i in 0..n {
-            // SAFETY: `i < n <= max_fit` implies `header_len + (i + 1) * elem_len <= returned <= buf_bytes`.
+        for i in 0..extent_count {
+            // SAFETY: `i < extent_count <= max_fit` implies `header_len + (i + 1) * elem_len <= returned <= buf_bytes`.
             let ext = unsafe {
                 std::ptr::read_unaligned(base.add(header_len + i * elem_len).cast::<RETRIEVAL_POINTERS_BUFFER_0>())
             };
-            let run_clusters = ext.NextVcn.saturating_sub(prev_vcn);
-            if prev_vcn >= 0 && run_clusters > 0 {
+            if prev_vcn < 0 || ext.NextVcn < prev_vcn {
+                return Err(RetrievalErr::Truncated);
+            }
+            let run_clusters = ext.NextVcn - prev_vcn;
+            if run_clusters > 0 {
                 let lcn = if ext.Lcn < 0 { None } else { Some(ext.Lcn as u64) };
                 on_extent(RetrievalExtent { vcn_start: prev_vcn as u64, cluster_count: run_clusters as u64, lcn });
             }
             prev_vcn = ext.NextVcn;
         }
 
-        if !more || n == 0 || prev_vcn <= input.StartingVcn {
+        if !more {
             break;
+        }
+        if extent_count == 0 || prev_vcn <= input.StartingVcn {
+            return Err(RetrievalErr::Truncated);
         }
         input.StartingVcn = prev_vcn;
     }
     Ok(false)
-}
-
-fn query_retrieval_extents_inner(
-    handle: &OwnedHandle,
-    file_size: u64,
-    cancel: Option<&AtomicBool>,
-) -> anyhow::Result<RetrievalExtents> {
-    let mut scratch = vec![0u64; RETRIEVAL_BUF_WORDS];
-    let mut extents = Vec::new();
-    match query_retrieval_pointers_raw(handle, &mut scratch, cancel, |ext| extents.push(ext)) {
-        Ok(true) if file_size > 0 => Ok(RetrievalExtents::Resident),
-        Ok(_) => Ok(RetrievalExtents::Mapped(extents)),
-        Err(RetrievalErr::Cancelled) => bail!("file retrieval extent query cancelled"),
-        Err(RetrievalErr::Win32(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) => Ok(RetrievalExtents::Unsupported),
-        Err(RetrievalErr::Win32(err)) => {
-            Err(anyhow::Error::new(win32_io_error(err)).context("FSCTL_GET_RETRIEVAL_POINTERS"))
-        }
-    }
-}
-
-pub fn query_retrieval_extents(handle: &OwnedHandle, file_size: u64) -> anyhow::Result<RetrievalExtents> {
-    query_retrieval_extents_inner(handle, file_size, None)
 }
 
 pub fn query_retrieval_extents_cancellable(
@@ -374,7 +361,23 @@ pub fn query_retrieval_extents_cancellable(
     file_size: u64,
     cancel: &AtomicBool,
 ) -> anyhow::Result<RetrievalExtents> {
-    query_retrieval_extents_inner(handle, file_size, Some(cancel))
+    let mut scratch = vec![0u64; RETRIEVAL_BUF_WORDS];
+    let mut extents = Vec::new();
+    match query_retrieval_pointers_raw(handle, &mut scratch, Some(cancel), |ext| extents.push(ext)) {
+        Ok(true) if file_size > 0 => Ok(RetrievalExtents::Resident),
+        Ok(_) => Ok(RetrievalExtents::Mapped(extents)),
+        Err(RetrievalErr::Cancelled) => bail!("file retrieval extent query cancelled"),
+        Err(RetrievalErr::Truncated) => {
+            log::warn!(
+                "FSCTL_GET_RETRIEVAL_POINTERS returned truncated/malformed extent page; failing closed to full checksum resync"
+            );
+            Ok(RetrievalExtents::Unsupported)
+        }
+        Err(RetrievalErr::Win32(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) => Ok(RetrievalExtents::Unsupported),
+        Err(RetrievalErr::Win32(err)) => {
+            Err(anyhow::Error::new(win32_io_error(err)).context("FSCTL_GET_RETRIEVAL_POINTERS"))
+        }
+    }
 }
 
 struct ExclusionCollector<'a> {
@@ -419,7 +422,7 @@ impl<'a> ExclusionCollector<'a> {
         // directly on the volume handle with `SeManageVolumePrivilege` returns `$BadClus:$Bad` extents.
         let shadow_err = match open_existing_raw(self.shadow_root, GENERIC_READ, FILE_SHARE_ALL, 0) {
             Ok(h) => match self.query_retrieval_pointers(&h) {
-                Ok(()) => return Ok(()),
+                Ok(()) | Err(RetrievalErr::Truncated) => return Ok(()),
                 Err(RetrievalErr::Cancelled) => bail!("volume exclusion collection cancelled"),
                 Err(RetrievalErr::Win32(err)) => err,
             },
@@ -430,7 +433,7 @@ impl<'a> ExclusionCollector<'a> {
         let live_trimmed = live_vol_dev.trim_end_matches('\\');
         match open_existing_raw(live_trimmed, GENERIC_READ, FILE_SHARE_ALL, 0) {
             Ok(h) => match self.query_retrieval_pointers(&h) {
-                Ok(()) => {}
+                Ok(()) | Err(RetrievalErr::Truncated) => {}
                 Err(RetrievalErr::Cancelled) => bail!("volume exclusion collection cancelled"),
                 Err(RetrievalErr::Win32(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) => {
                     log::debug!("volume {live_trimmed} does not support volume-handle $BadClus query (non-NTFS)");
@@ -485,7 +488,7 @@ impl<'a> ExclusionCollector<'a> {
         }
 
         match self.query_retrieval_pointers(&handle) {
-            Ok(()) => {}
+            Ok(()) | Err(RetrievalErr::Truncated) => {}
             Err(RetrievalErr::Cancelled) => bail!("volume exclusion collection cancelled"),
             Err(RetrievalErr::Win32(err))
                 if !matches!(

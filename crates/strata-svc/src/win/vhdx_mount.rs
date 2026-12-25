@@ -66,8 +66,24 @@ fn mount_dir_wide_with_trailing_sep(dir: &Path) -> Vec<u16> {
     wide
 }
 
-/// Validates that `dir` is an existing, empty, non-reparse non-root directory suitable for
-/// `SetVolumeMountPointW`.
+pub fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
+    for attempt in 0..DELETE_RETRY_ATTEMPTS {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if attempt + 1 < DELETE_RETRY_ATTEMPTS
+                    && (e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                        || e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                std::thread::sleep(DELETE_RETRY_WAIT);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_mount_dir(dir: &Path) -> anyhow::Result<PathBuf> {
     let abs = std::path::absolute(dir).with_context(|| format!("resolving --mount-dir {}", dir.display()))?;
     ensure!(abs.parent().is_some(), "--mount-dir {} must be an empty subdirectory, not a drive root", abs.display());
@@ -156,10 +172,13 @@ fn poll_attached_volumes(
         }
         if let Ok(vols) = enumerate_volumes_on_disk(disk_number) {
             latest = vols;
+            // Require all expected volumes to have recognized filesystems so fast FAT32 ESP/WinRE
+            // partitions cannot satisfy polling before the NTFS OS partition finishes mounting.
+            let fs_ready = latest.iter().filter(|v| v.filesystem.is_some()).count() >= target_count;
             let settled = if expect_drive_letters {
-                latest.len() >= target_count && latest.iter().any(|v| !v.mount_points.is_empty())
+                fs_ready && latest.iter().any(|v| !v.mount_points.is_empty())
             } else {
-                latest.len() >= target_count && latest.iter().any(|v| v.filesystem.is_some())
+                fs_ready
             };
             if settled {
                 return Ok(latest);
@@ -172,7 +191,6 @@ fn poll_attached_volumes(
     }
 }
 
-/// RAII handle for a read-only attached VHDX virtual disk and optional directory mount point.
 pub struct AttachedVhdx {
     handle: Option<OwnedHandle>,
     attached: bool,
@@ -194,6 +212,9 @@ impl AttachedVhdx {
         expected_volumes: usize,
         cancel: &AtomicBool,
     ) -> anyhow::Result<Self> {
+        if cancel.load(Ordering::Acquire) {
+            bail!("cancelled before attaching VHDX {}", vhdx_path.display());
+        }
         let abs_vhdx =
             std::path::absolute(&vhdx_path).with_context(|| format!("resolving VHDX path {}", vhdx_path.display()))?;
         let validated_mount = mount_dir.map(validate_mount_dir).transpose()?;
@@ -349,25 +370,11 @@ impl AttachedVhdx {
         if !self.keep_file {
             // Mark kept so a subsequent `Drop` after explicit `detach()` will not retry deletion.
             self.keep_file = true;
-            for attempt in 0..DELETE_RETRY_ATTEMPTS {
-                match std::fs::remove_file(&self.vhdx_path) {
-                    Ok(()) => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e)
-                        if attempt + 1 < DELETE_RETRY_ATTEMPTS
-                            && (e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
-                                || e.kind() == std::io::ErrorKind::PermissionDenied) =>
-                    {
-                        std::thread::sleep(DELETE_RETRY_WAIT);
-                    }
-                    Err(e) => {
-                        let err = anyhow::Error::new(e)
-                            .context(format!("removing temporary VHDX {}", self.vhdx_path.display()));
-                        log::warn!("{err:#}");
-                        first_err.get_or_insert(err);
-                        break;
-                    }
-                }
+            if let Err(e) = remove_file_with_retry(&self.vhdx_path) {
+                let err =
+                    anyhow::Error::new(e).context(format!("removing temporary VHDX {}", self.vhdx_path.display()));
+                log::warn!("{err:#}");
+                first_err.get_or_insert(err);
             }
         }
 

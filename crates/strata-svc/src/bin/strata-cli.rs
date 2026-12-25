@@ -170,6 +170,8 @@ enum Cmd {
         snapshot: Option<String>,
         #[arg(long)]
         partition: Option<String>,
+        #[arg(long, value_parser = parse_sector_size)]
+        sector_size: Option<u32>,
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long)]
@@ -470,6 +472,14 @@ fn with_direct_session<T>(
     res
 }
 
+fn parse_sector_size(raw: &str) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(512) => Ok(512),
+        Ok(4096) => Ok(4096),
+        _ => Err(format!("expected 512 or 4096 (got {raw:?})")),
+    }
+}
+
 struct TempFileGuard(Option<PathBuf>);
 
 impl TempFileGuard {
@@ -481,6 +491,9 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
+            #[cfg(windows)]
+            let _ = strata_svc::win::vhdx_mount::remove_file_with_retry(&path);
+            #[cfg(not(windows))]
             let _ = std::fs::remove_file(path);
         }
     }
@@ -506,6 +519,7 @@ fn cmd_browse(
     source: String,
     snapshot: Option<String>,
     partition: Option<String>,
+    sector_size: Option<u32>,
     out: Option<PathBuf>,
     mount_dir: Option<PathBuf>,
     keep: bool,
@@ -556,12 +570,14 @@ fn cmd_browse(
         }
     };
     let existed_before = vhdx_path.exists();
-    let mut temp_guard = TempFileGuard((is_temp || (!delta && !existed_before)).then(|| vhdx_path.clone()));
 
     let resolved = resolve_direct_conn(config_path, conn)?;
+    // Install `ConsoleCtrlGuard` BEFORE `temp_guard` and `AttachedVhdx` so it drops LAST; on
+    // `CTRL_CLOSE_EVENT` Windows waits until `ConsoleCtrlGuard::drop` runs after unmount & delete.
     let cancel = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     let _ctrl = strata_svc::win::ConsoleCtrlGuard::install(Arc::clone(&cancel));
+    let mut temp_guard = TempFileGuard((is_temp || !existed_before).then(|| vhdx_path.clone()));
 
     let res = with_direct_session(&resolved, Arc::clone(&cancel), |session| {
         materialize_browse_vhdx(
@@ -569,6 +585,7 @@ fn cmd_browse(
             &source,
             snapshot.as_deref(),
             partition.as_deref(),
+            sector_size,
             &vhdx_path,
             delta,
             verify,
@@ -610,7 +627,26 @@ fn cmd_browse(
 
         println!("Attached read-only VHDX: {}", attached.physical_path());
         if let Some(dir) = attached.mount_dir() {
-            println!("Mounted volume {} at {}", attached.mounted_volume_guid().unwrap_or("-"), dir.display());
+            let mounted_guid = attached.mounted_volume_guid().unwrap_or("-");
+            if let Some(sel) = attached.volumes().iter().find(|v| v.volume_guid == mounted_guid) {
+                let fs = sel.filesystem.as_deref().unwrap_or("RAW");
+                println!(
+                    "Mounted volume {} (fs={fs}, size={} B) at {}",
+                    sel.volume_guid,
+                    sel.extent_length,
+                    dir.display()
+                );
+            } else {
+                println!("Mounted volume {mounted_guid} at {}", dir.display());
+            }
+            let others: Vec<_> = attached.volumes().iter().filter(|v| v.volume_guid != mounted_guid).collect();
+            if !others.is_empty() {
+                println!("Other volumes on this virtual disk (use --partition <name> to browse a specific partition):");
+                for v in others {
+                    let fs = v.filesystem.as_deref().unwrap_or("RAW");
+                    println!("  volume: {} (fs={fs}, size={} B)", v.volume_guid, v.extent_length);
+                }
+            }
         } else if attached.volumes().is_empty() {
             println!("No mounted volumes detected yet on {} (check Disk Management).", attached.physical_path());
         } else {
@@ -1018,6 +1054,7 @@ mod win_cli {
             bail!("no source {source:?} in {}", config_path.display());
         }
         cfg.save_atomic(config_path)?;
+        strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
         eprintln!("Removed source {source:?}.");
         notify_service_reload()
     }
@@ -1115,6 +1152,14 @@ mod win_cli {
         let svc_stopped = !pipe::pipe_exists(ADMIN_PIPE_NAME);
         let mode = out.mode_str();
         if svc_stopped {
+            if let Some(ext_map) = &out.file_extents {
+                if let Err(e) = ext_map.save_atomic(&cfg.state_dir, &source) {
+                    log::warn!("failed to persist standalone extent map for {source}: {e:#}");
+                    strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
+                }
+            } else {
+                strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
+            }
             update_standalone_schedule_state(&cfg.state_dir, "standalone schedule state", |latest| {
                 latest.record_success(
                     &source,
@@ -1659,9 +1704,32 @@ fn main() -> anyhow::Result<()> {
             println!("{}", seed.public_key().encode());
             Ok(())
         }
-        Cmd::Browse { source, snapshot, partition, out, mount_dir, keep, no_mount, delta, verify, conn } => {
-            cmd_browse(&cli.config, source, snapshot, partition, out, mount_dir, keep, no_mount, delta, verify, &conn)
-        }
+        Cmd::Browse {
+            source,
+            snapshot,
+            partition,
+            sector_size,
+            out,
+            mount_dir,
+            keep,
+            no_mount,
+            delta,
+            verify,
+            conn,
+        } => cmd_browse(
+            &cli.config,
+            source,
+            snapshot,
+            partition,
+            sector_size,
+            out,
+            mount_dir,
+            keep,
+            no_mount,
+            delta,
+            verify,
+            &conn,
+        ),
         #[cfg(windows)]
         Cmd::Init { server, server_pubkey, name, compression, key_file, state_dir } => {
             win_cli::cmd_init(&cli.config, server, server_pubkey, name, compression, key_file, state_dir)
@@ -1771,6 +1839,8 @@ mod tests {
             "strata",
             "browse",
             "winvol",
+            "--sector-size",
+            "4096",
             "--out",
             "out.vhdx",
             "--no-mount",
@@ -1787,25 +1857,32 @@ mod tests {
         ])
         .unwrap();
         match parsed.cmd {
-            Cmd::Browse { source, snapshot, partition, out, no_mount, delta, verify, conn, .. } => {
+            Cmd::Browse { source, snapshot, partition, sector_size, out, no_mount, delta, verify, conn, .. } => {
                 assert_eq!(source, "winvol");
                 assert!(snapshot.is_none());
                 assert!(partition.is_none());
+                assert_eq!(sector_size, Some(4096));
                 assert_eq!(out, Some(PathBuf::from("out.vhdx")));
                 assert!(no_mount && delta && verify);
                 assert!(conn.restore_token.is_some());
             }
             _ => panic!("expected Cmd::Browse"),
         }
+        match Cli::try_parse_from(["strata", "browse", "winvol", "--sector-size", "512"]).unwrap().cmd {
+            Cmd::Browse { sector_size, .. } => assert_eq!(sector_size, Some(512)),
+            _ => panic!("expected Cmd::Browse"),
+        }
+        assert!(Cli::try_parse_from(["strata", "browse", "winvol", "--sector-size", "1024"]).is_err());
 
         // Guard checks: --no-mount without --out, --no-mount with --mount-dir, and --delta without --out must fail.
         let cfg = Path::new("/nonexistent/config.json");
         let conn = ConnectArgs::default();
-        assert!(cmd_browse(cfg, "src".into(), None, None, None, None, false, true, false, false, &conn).is_err());
+        assert!(cmd_browse(cfg, "src".into(), None, None, None, None, None, false, true, false, false, &conn).is_err());
         assert!(
             cmd_browse(
                 cfg,
                 "src".into(),
+                None,
                 None,
                 None,
                 Some(PathBuf::from("a.vhdx")),
@@ -1818,7 +1895,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(cmd_browse(cfg, "src".into(), None, None, None, None, false, false, true, false, &conn).is_err());
+        assert!(cmd_browse(cfg, "src".into(), None, None, None, None, None, false, false, true, false, &conn).is_err());
     }
 
     #[test]

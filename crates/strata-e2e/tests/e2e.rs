@@ -3365,8 +3365,7 @@ fn strata_cli_bin() -> Option<PathBuf> {
 
 fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
     use strata_blockio::resync::ResyncSource;
-    use strata_disk::gpt::parse_gpt_from_sectors;
-    use strata_disk::layout::{ONE_MIB, PartitionStyle, gpt_backup_reserved_sectors, gpt_first_usable_lba};
+    use strata_disk::layout::{ONE_MIB, PartitionStyle};
     use strata_disk::vhdx::VhdxFile;
     use strata_proto::crypto::{RestoreToken, Role};
     use strata_proto::msg::BlockGeometry;
@@ -3412,18 +3411,6 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
             Err(_) => bail!("net_child panicked"),
         }
         res
-    }
-
-    fn parse_vhdx_gpt(vhdx: &mut VhdxFile) -> anyhow::Result<strata_disk::DiskLayout> {
-        let ss = vhdx.logical_sector_size();
-        let disk_sz = vhdx.virtual_disk_size();
-        let pri_len = (gpt_first_usable_lba(ss) * u64::from(ss)) as usize;
-        let bkp_len = (gpt_backup_reserved_sectors(ss) * u64::from(ss)) as usize;
-        let mut pri = vec![0u8; pri_len];
-        let mut bkp = vec![0u8; bkp_len];
-        vhdx.read_at(0, &mut pri)?;
-        vhdx.read_at(disk_sz - bkp_len as u64, &mut bkp)?;
-        parse_gpt_from_sectors(ss, disk_sz, &pri, &bkp)
     }
 
     let w = World::new()?;
@@ -3484,15 +3471,15 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
     let ro_auth = ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(&token_str).map_err(anyhow::Error::msg)?);
     let cancel = Arc::new(AtomicBool::new(false));
 
-    // 3. Block source full (g1) -> --delta --verify with omitted snapshot (resolves g2).
+    // 3. Block source full (g1) -> --delta --verify with omitted snapshot (resolves g2), plus 4Kn override.
     let vol_vhdx = w.path("browse-vol.vhdx");
     let (g1_disk_guid, g1_seq, g1_data_guid) = with_svc_session(&w, &ro_auth, |sess| {
         ensure!(sess.role() == Role::RestoreOnly);
-        let r1 = materialize_browse_vhdx(sess, "winvol", Some(&vol_s1), None, &vol_vhdx, false, true, &cancel)?;
+        let r1 = materialize_browse_vhdx(sess, "winvol", Some(&vol_s1), None, None, &vol_vhdx, false, true, &cancel)?;
         ensure!(r1.snapshot == vol_s1 && r1.verified);
 
         let mut vf = VhdxFile::open_existing(&vol_vhdx)?;
-        let gpt = parse_vhdx_gpt(&mut vf)?;
+        let gpt = vf.read_partition_layout()?;
         ensure!(gpt.style == PartitionStyle::Gpt && gpt.partitions.len() == 1);
         ensure!(gpt.partitions[0].start_offset == ONE_MIB && gpt.partitions[0].length_bytes == vol_size as u64);
         let mut got = vec![0u8; vol_size];
@@ -3502,29 +3489,50 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
     })?;
 
     with_svc_session(&w, &ro_auth, |sess| {
-        let r2 = materialize_browse_vhdx(sess, "winvol", None, None, &vol_vhdx, true, true, &cancel)?;
+        let r2 = materialize_browse_vhdx(sess, "winvol", None, None, None, &vol_vhdx, true, true, &cancel)?;
         ensure!(r2.snapshot == vol_s2 && r2.verified);
         ensure!(r2.restore_stats.blocks_written == 1 && r2.restore_stats.blocks_discarded == 1);
         ensure!(r2.restore_stats.blocks_unchanged > 0);
 
         let mut vf = VhdxFile::open_existing(&vol_vhdx)?;
         ensure!(vf.sequence_number() > g1_seq && vf.data_write_guid() != g1_data_guid);
-        let gpt = parse_vhdx_gpt(&mut vf)?;
+        let gpt = vf.read_partition_layout()?;
         ensure!(gpt.disk_guid != g1_disk_guid, "delta refresh must rotate synthetic Disk GUID");
         let mut got = vec![0u8; vol_size];
         vf.read_at(ONE_MIB, &mut got)?;
         ensure!(got == vol_g2, "block VHDX g2 delta payload mismatch");
+
+        let vol_4k = w.path("browse-vol-4k.vhdx");
+        materialize_browse_vhdx(sess, "winvol", Some(&vol_s2), None, Some(4096), &vol_4k, false, false, &cancel)?;
+        let vf4 = VhdxFile::open_existing(&vol_4k)?;
+        ensure!(vf4.logical_sector_size() == 4096);
         Ok(())
     })?;
 
     // 4. Whole-disk source full (g1) -> --delta --verify (latest = g2) + --partition extraction.
     let disk_vhdx = w.path("browse-disk.vhdx");
     with_svc_session(&w, &ro_auth, |sess| {
-        let r1 = materialize_browse_vhdx(sess, "sysdisk", Some(&disk_s1), None, &disk_vhdx, false, true, &cancel)?;
+        ensure!(
+            materialize_browse_vhdx(
+                sess,
+                "sysdisk",
+                Some(&disk_s1),
+                None,
+                Some(4096),
+                &disk_vhdx,
+                false,
+                false,
+                &cancel
+            )
+            .is_err(),
+            "mismatched --sector-size on Disk source must be rejected"
+        );
+        let r1 =
+            materialize_browse_vhdx(sess, "sysdisk", Some(&disk_s1), None, None, &disk_vhdx, false, true, &cancel)?;
         ensure!(r1.snapshot == disk_s1 && r1.verified);
 
         let mut vf = VhdxFile::open_existing(&disk_vhdx)?;
-        let gpt = parse_vhdx_gpt(&mut vf)?;
+        let gpt = vf.read_partition_layout()?;
         ensure!(gpt.disk_guid != layout.disk_guid, "whole-disk browse VHDX must use fresh Disk GUID");
         ensure!(gpt.partitions.len() == 4);
         let mut got_p3 = vec![0u8; p3_os_g1.len()];
@@ -3534,7 +3542,7 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
     })?;
 
     with_svc_session(&w, &ro_auth, |sess| {
-        let r2 = materialize_browse_vhdx(sess, "sysdisk", Some("latest"), None, &disk_vhdx, true, true, &cancel)?;
+        let r2 = materialize_browse_vhdx(sess, "sysdisk", Some("latest"), None, None, &disk_vhdx, true, true, &cancel)?;
         ensure!(r2.snapshot == disk_s2 && r2.verified);
         ensure!(r2.restore_stats.blocks_written == 1 && r2.restore_stats.blocks_unchanged > 0);
 
@@ -3547,11 +3555,20 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
         ensure!(got_p3 == p3_os, "whole-disk VHDX g2 delta p3_os mismatch");
 
         let part_vhdx = w.path("browse-part.vhdx");
-        let rp =
-            materialize_browse_vhdx(sess, "sysdisk", Some("latest"), Some("p3_os"), &part_vhdx, false, true, &cancel)?;
+        let rp = materialize_browse_vhdx(
+            sess,
+            "sysdisk",
+            Some("latest"),
+            Some("p3_os"),
+            None,
+            &part_vhdx,
+            false,
+            true,
+            &cancel,
+        )?;
         ensure!(rp.snapshot == disk_s2 && rp.partition.as_deref() == Some("p3_os") && rp.verified);
         let mut pvf = VhdxFile::open_existing(&part_vhdx)?;
-        let pgpt = parse_vhdx_gpt(&mut pvf)?;
+        let pgpt = pvf.read_partition_layout()?;
         ensure!(pgpt.partitions.len() == 1 && pgpt.partitions[0].start_offset == ONE_MIB);
         let mut got_part = vec![0u8; p3_os.len()];
         pvf.read_at(ONE_MIB, &mut got_part)?;
@@ -3704,7 +3721,8 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
 
         // Gen 2 CBT fast path:
         //   - block 1: mutated non-zero (uploaded)
-        //   - block 2 & 8: moved to new dirty LCNs with identical content (deduped -> 0 uploaded)
+        //   - block 2: moved to new dirty LCN with identical content (deduped -> 0 uploaded)
+        //   - block 8: moved to a CLEAN LCN (ReFS block-clone / moved-run diff -> deduped, 0 uploaded)
         //   - block 3: newly punched sparse hole (lcn: None, clean volume block -> Discard with 0 reads)
         //   - block 4: allocated, overwritten with zeros (Discard after read)
         //   - blocks 16..32: already-sparse group (L1 == HASH_ZERO -> 0 L0 queries, 0 reads, 0 discards)
@@ -3712,6 +3730,19 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         img[3 * bs_u..4 * bs_u].fill(0x00);
         img[4 * bs_u..5 * bs_u].fill(0x00);
 
+        let extents1 = vec![
+            RetrievalExtent { vcn_start: 0, cluster_count: clus_per_blk, lcn: Some(10 * clus_per_blk) },
+            RetrievalExtent { vcn_start: clus_per_blk, cluster_count: clus_per_blk, lcn: Some(11 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 2 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(12 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 3 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(13 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 4 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(14 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 5 * clus_per_blk, cluster_count: 3 * clus_per_blk, lcn: None },
+            RetrievalExtent { vcn_start: 8 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(18 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 9 * clus_per_blk, cluster_count: 24 * clus_per_blk, lcn: None },
+            RetrievalExtent { vcn_start: 33 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(33 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 34 * clus_per_blk, cluster_count: 2 * clus_per_blk, lcn: None },
+            RetrievalExtent { vcn_start: 36 * clus_per_blk, cluster_count: 1, lcn: Some(36 * clus_per_blk) },
+        ];
         let extents2 = vec![
             RetrievalExtent { vcn_start: 0, cluster_count: clus_per_blk, lcn: Some(10 * clus_per_blk) },
             RetrievalExtent { vcn_start: clus_per_blk, cluster_count: clus_per_blk, lcn: Some(11 * clus_per_blk) },
@@ -3726,10 +3757,11 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
             RetrievalExtent { vcn_start: 36 * clus_per_blk, cluster_count: 1, lcn: Some(36 * clus_per_blk) },
         ];
         let mut vol_dirty2 = BlockMask::empty(64);
-        for vb in [11, 14, 50, 51] {
+        for vb in [11, 14, 50] {
             vol_dirty2.set(vb);
         }
-        let plan2 = intersect_extents_with_dirty_bitmap(size1, size1, bs, clus, &extents2, &vol_dirty2);
+        let plan2 =
+            intersect_extents_with_dirty_bitmap(size1, size1, bs, clus, &extents2, &extents1, size1, &vol_dirty2);
         ensure!(plan2.candidate_dirty_blocks == vec![1, 2, 4, 8]);
         ensure!(plan2.sparse_blocks.contains(&3) && plan2.sparse_blocks.contains(&16));
 
@@ -3786,7 +3818,8 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         extents3.push(RetrievalExtent { vcn_start: 39 * clus_per_blk, cluster_count: clus_per_blk, lcn: None });
         extents3.push(RetrievalExtent { vcn_start: 40 * clus_per_blk, cluster_count: 1, lcn: Some(40 * clus_per_blk) });
         let clean_vol = BlockMask::empty(64);
-        let plan3 = intersect_extents_with_dirty_bitmap(size3, size1, bs, clus, &extents3, &clean_vol);
+        let plan3 =
+            intersect_extents_with_dirty_bitmap(size3, size1, bs, clus, &extents3, &extents2, size3, &clean_vol);
         ensure!(plan3.candidate_dirty_blocks == vec![36, 38, 40]);
 
         let reads3 = Arc::new(Mutex::new(Vec::new()));
@@ -3816,7 +3849,8 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         img[0..bs_u].fill(0xD0);
         let mut vol_dirty4 = BlockMask::empty(64);
         vol_dirty4.set(10); // block 0 lives at LCN 10 * 16
-        let plan4 = intersect_extents_with_dirty_bitmap(size4, size3, bs, clus, &extents3, &vol_dirty4);
+        let plan4 =
+            intersect_extents_with_dirty_bitmap(size4, size3, bs, clus, &extents3, &extents3, size4, &vol_dirty4);
         ensure!(plan4.candidate_dirty_blocks == vec![0]);
 
         let reads4 = Arc::new(Mutex::new(Vec::new()));

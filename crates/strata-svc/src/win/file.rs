@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: CC0-1.0
 
-//! Windows file-source hosting-volume resolution, cluster-size/file-info queries, and
+//! Windows file-source hosting-volume resolution, cluster-size/VDL/file-info queries, and
 //! shadow-copy file reader (`ShadowFileReader`).
 //!
 //! All Win32 imports remain strictly within `kernel32.dll` (`Win32::Storage::FileSystem`) so
 //! `strata-svc.exe` and `strata-cli.exe` retain zero `user32`/`gdi32`/`shell32` imports.
 
 use std::io;
+use std::mem::{offset_of, size_of};
 use std::path::Path;
+use std::ptr::null;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail, ensure};
 use strata_blockio::resync::ResyncSource;
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GENERIC_READ};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GENERIC_READ,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_NAME_NORMALIZED,
@@ -22,16 +26,22 @@ use windows_sys::Win32::Storage::FileSystem::{
     VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::Ioctl::{
+    FILE_REGION_INFO, FILE_REGION_INPUT, FILE_REGION_OUTPUT, FILE_REGION_USAGE_VALID_CACHED_DATA,
+    FILE_REGION_USAGE_VALID_NONCACHED_DATA, FSCTL_QUERY_FILE_REGIONS,
+};
 
 use crate::bitmap::BlockMask;
-use crate::config::{normalize_file_path, normalize_volume};
+use crate::config::{normalize_file_path, normalize_volume, reject_unsafe_file_prefix};
 use crate::file_cbt::FileIdentity;
 use crate::win::{
-    FILE_SHARE_ALL, OwnedHandle, from_wide, last_os_error, last_win32_error, open_existing_raw, refusals, to_wide,
-    win32_io_error,
+    FILE_SHARE_ALL, OwnedHandle, device_io_control, from_wide, last_os_error, last_win32_error, open_existing_raw,
+    refusals, to_wide, win32_io_error,
 };
 
 const MAX_FINAL_PATH_CHARS: usize = 32_768;
+const MAX_FILE_REGION_ENTRIES: usize = 65_536;
+const INIT_FILE_REGION_WORDS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedFileSource {
@@ -47,32 +57,6 @@ pub struct ShadowFileInfo {
     pub file_size: u64,
     pub file_attributes: u32,
     pub identity: FileIdentity,
-}
-
-fn reject_raw_unsafe_path(raw: &str) -> anyhow::Result<()> {
-    if raw.is_empty() || raw.trim().is_empty() || raw.contains('\0') {
-        bail!("file path must be non-empty and contain no NUL");
-    }
-    let norm = raw.replace('/', "\\");
-    if norm.starts_with(r"\??\") {
-        bail!("refusing NT object path {raw:?}: file sources must be local filesystem paths");
-    }
-    if norm.starts_with(r"\\.\") {
-        bail!("refusing Win32 device path {raw:?}: file sources must be local filesystem paths");
-    }
-    if let Some(rest) = norm.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
-            bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
-        }
-        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(r"Pipe\") {
-            bail!("refusing Win32 pipe device path {raw:?}: file sources must be local filesystem paths");
-        }
-        return Ok(());
-    }
-    if norm.starts_with(r"\\") {
-        bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
-    }
-    Ok(())
 }
 
 fn final_path_by_handle(handle: &OwnedHandle, flags: u32) -> anyhow::Result<String> {
@@ -183,9 +167,122 @@ pub fn query_cluster_size(volume_root: &str) -> anyhow::Result<u64> {
     Ok(cluster_size)
 }
 
+/// Queries the exact `ValidDataLength` of `handle` via `FSCTL_QUERY_FILE_REGIONS` (`[MS-FSA]`
+/// §2.1.5.10.24) uniformly across NTFS and ReFS. Any failure or malformed reply returns `Err`
+/// so callers fail closed to full XXH3-128 checksum resync.
+pub fn query_valid_data_length(handle: &OwnedHandle, file_size: u64) -> anyhow::Result<u64> {
+    if file_size == 0 {
+        return Ok(0);
+    }
+
+    const VALID_USAGE: u32 = FILE_REGION_USAGE_VALID_CACHED_DATA | FILE_REGION_USAGE_VALID_NONCACHED_DATA;
+    let header_len = offset_of!(FILE_REGION_OUTPUT, Region);
+    let elem_len = size_of::<FILE_REGION_INFO>();
+    let min_out_bytes = size_of::<FILE_REGION_OUTPUT>();
+
+    let explicit_input = FILE_REGION_INPUT {
+        FileOffset: 0,
+        Length: i64::try_from(file_size).context("file_size overflows i64 for FSCTL_QUERY_FILE_REGIONS")?,
+        DesiredUsage: VALID_USAGE,
+    };
+    let mut use_explicit_input = false;
+    let mut buf = vec![0u64; INIT_FILE_REGION_WORDS];
+
+    for _attempt in 0..3 {
+        let buf_bytes = std::mem::size_of_val(buf.as_slice());
+        let (in_ptr, in_len) = if use_explicit_input {
+            ((&raw const explicit_input).cast(), size_of::<FILE_REGION_INPUT>() as u32)
+        } else {
+            (null(), 0)
+        };
+        // SAFETY: `buf` is 8-byte aligned and writable for `buf_bytes >= size_of::<FILE_REGION_OUTPUT>()`;
+        // `in_ptr` is either null with `in_len == 0` (per `[MS-FSA]` §2.1.5.10.24) or points to
+        // initialized `FILE_REGION_INPUT`.
+        let res = unsafe {
+            device_io_control(
+                handle,
+                None,
+                FSCTL_QUERY_FILE_REGIONS,
+                in_ptr,
+                in_len,
+                buf.as_mut_ptr().cast(),
+                buf_bytes as u32,
+            )
+        };
+        let (returned, overflow) = match res {
+            Ok(n) => (n as usize, false),
+            Err((ERROR_INVALID_PARAMETER, _)) if !use_explicit_input => {
+                use_explicit_input = true;
+                continue;
+            }
+            Err((ERROR_MORE_DATA, n)) => (n as usize, true),
+            Err((err, _)) => {
+                return Err(anyhow::Error::new(win32_io_error(err)).context("FSCTL_QUERY_FILE_REGIONS"));
+            }
+        };
+
+        ensure!(
+            returned >= header_len && returned <= buf_bytes,
+            "FSCTL_QUERY_FILE_REGIONS returned invalid byte count {returned} (buf={buf_bytes})"
+        );
+        let base = buf.as_ptr().cast::<u8>();
+        // SAFETY: `returned >= header_len` (16 bytes) covers `TotalRegionEntryCount` (offset 4)
+        // and `RegionEntryCount` (offset 8) inside `FILE_REGION_OUTPUT`.
+        let total_count = unsafe {
+            std::ptr::read_unaligned(base.add(offset_of!(FILE_REGION_OUTPUT, TotalRegionEntryCount)).cast::<u32>())
+        } as usize;
+        // SAFETY: `offset_of!(FILE_REGION_OUTPUT, RegionEntryCount) + 4 <= header_len <= returned`.
+        let entry_count = unsafe {
+            std::ptr::read_unaligned(base.add(offset_of!(FILE_REGION_OUTPUT, RegionEntryCount)).cast::<u32>())
+        } as usize;
+
+        if overflow || total_count > entry_count {
+            ensure!(
+                total_count <= MAX_FILE_REGION_ENTRIES,
+                "FSCTL_QUERY_FILE_REGIONS reported {total_count} regions (limit {MAX_FILE_REGION_ENTRIES})"
+            );
+            let need_bytes = header_len
+                .checked_add(total_count.checked_mul(elem_len).context("file region buffer overflow")?)
+                .context("file region buffer overflow")?
+                .max(min_out_bytes);
+            let need_words = need_bytes.div_ceil(size_of::<u64>());
+            ensure!(need_words > buf.len(), "FSCTL_QUERY_FILE_REGIONS overflowed without requiring larger buffer");
+            buf.resize(need_words, 0);
+            continue;
+        }
+
+        let max_fit = (returned - header_len) / elem_len;
+        ensure!(
+            entry_count <= max_fit,
+            "FSCTL_QUERY_FILE_REGIONS entry_count {entry_count} exceeds returned capacity {max_fit}"
+        );
+
+        let mut max_valid_end = 0u64;
+        for i in 0..entry_count {
+            // SAFETY: `i < entry_count <= max_fit` implies `header_len + (i + 1) * elem_len <= returned <= buf_bytes`.
+            let region =
+                unsafe { std::ptr::read_unaligned(base.add(header_len + i * elem_len).cast::<FILE_REGION_INFO>()) };
+            ensure!(
+                region.FileOffset >= 0 && region.Length >= 0,
+                "FSCTL_QUERY_FILE_REGIONS returned negative region ({}, {})",
+                region.FileOffset,
+                region.Length
+            );
+            if (region.Usage & VALID_USAGE) != 0 {
+                let end = (region.FileOffset as u64)
+                    .checked_add(region.Length as u64)
+                    .context("FSCTL_QUERY_FILE_REGIONS range overflow")?;
+                max_valid_end = max_valid_end.max(end);
+            }
+        }
+        return Ok(max_valid_end.min(file_size));
+    }
+    bail!("FSCTL_QUERY_FILE_REGIONS failed to converge after buffer growth")
+}
+
 pub fn resolve_file_hosting_volume(path: &Path) -> anyhow::Result<ResolvedFileSource> {
     let raw_str = path.to_str().context("file path is not valid UTF-8")?;
-    reject_raw_unsafe_path(raw_str)?;
+    reject_unsafe_file_prefix(raw_str)?;
 
     let abs = std::path::absolute(path).with_context(|| format!("resolving absolute path for {}", path.display()))?;
     let abs_str = abs.to_str().context("resolved file path is not valid UTF-8")?;
@@ -203,6 +300,11 @@ pub fn resolve_file_hosting_volume(path: &Path) -> anyhow::Result<ResolvedFileSo
     let info = query_file_info(&handle)?;
     if (info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
         bail!("refusing directory {stored_path:?}: file sources must target a regular file");
+    }
+    // Reject non-name-surrogate reparse points (WOF compact-OS, Cloud Files placeholders, HSM stubs)
+    // here so `strata add --file` matches `open_shadow_file`'s fail-closed reparse rejection.
+    if (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        bail!("refusing reparse-point file {stored_path:?} (WOF/Cloud/non-regular reparse attribute)");
     }
     if (info.file_attributes & FILE_ATTRIBUTE_ENCRYPTED) != 0 {
         bail!("refusing EFS-encrypted file {stored_path:?} (FILE_ATTRIBUTE_ENCRYPTED)");

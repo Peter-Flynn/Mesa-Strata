@@ -249,6 +249,7 @@ impl VolumeMuxState {
 }
 
 struct VolumeSlot {
+    #[cfg(test)]
     key: String,
     capture_lock: CaptureMutex,
     state: Mutex<VolumeMuxState>,
@@ -259,6 +260,7 @@ pub struct VolumeCaptureGuard {
 }
 
 impl VolumeCaptureGuard {
+    #[cfg(test)]
     pub fn locked_keys(&self) -> Vec<&str> {
         self.slots.iter().map(|s| s.key.as_str()).collect()
     }
@@ -303,24 +305,8 @@ impl CaptureLease {
         self.full_resync
     }
 
-    pub fn can_establish_baseline(&self) -> bool {
-        self.can_establish_baseline
-    }
-
     pub fn volume_size_bytes(&self) -> u64 {
         self.volume_size_bytes
-    }
-
-    pub fn boot_id(&self) -> [u8; 16] {
-        self.boot_id
-    }
-
-    pub fn continuity_id(&self) -> [u8; 16] {
-        self.continuity_id
-    }
-
-    pub fn next_epoch_id(&self) -> u64 {
-        self.next_epoch_id
     }
 
     fn mark_ack_commit_failed(&mut self, abort_merge_ok: bool) {
@@ -418,6 +404,12 @@ pub struct VolumeCbtHub {
     volumes: Mutex<BTreeMap<String, Arc<VolumeSlot>>>,
 }
 
+impl std::fmt::Debug for VolumeCbtHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeCbtHub").finish_non_exhaustive()
+    }
+}
+
 impl VolumeCbtHub {
     pub fn new() -> Self {
         Self::default()
@@ -427,6 +419,7 @@ impl VolumeCbtHub {
         let mut map = self.volumes.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(map.entry(canonical_key.to_string()).or_insert_with(|| {
             Arc::new(VolumeSlot {
+                #[cfg(test)]
                 key: canonical_key.to_string(),
                 capture_lock: CaptureMutex::new(),
                 state: Mutex::new(VolumeMuxState::default()),
@@ -441,8 +434,7 @@ impl VolumeCbtHub {
         VolumeCaptureGuard { slots: vec![slot] }
     }
 
-    /// Acquires per-volume capture locks in strictly ascending canonical key order so concurrent
-    /// multi-volume Disk captures can never AB-BA deadlock.
+    /// Acquires per-volume capture locks in ascending canonical key order to prevent AB-BA deadlocks.
     pub fn lock_volumes<'a>(&self, volume_keys: impl IntoIterator<Item = &'a str>) -> VolumeCaptureGuard {
         let sorted: BTreeSet<String> = volume_keys.into_iter().map(canonical_volume_key).collect();
         let slots: Vec<Arc<VolumeSlot>> = sorted.into_iter().map(|k| self.slot_for(&k)).collect();
@@ -470,10 +462,8 @@ impl VolumeCbtHub {
         st.subscriber_is_continuous(subscriber, meta, persisted) || st.any_sibling_continuous(subscriber, meta)
     }
 
-    /// Records a frozen driver epoch in RAM **before** `ACK_COMMIT` is issued to `strata-drv`:
-    /// propagates `force_resync` to all siblings on `RESYNC_REQUIRED`/`OVERFLOW`/discontinuity,
-    /// or fans out `frozen_bitmap` into each continuous sibling's lazy `pending_dirty` while
-    /// advancing their RAM-only `synced_epoch_id` to `epoch_id + 1`.
+    // Must run strictly before `ACK_COMMIT` so sibling dirty bits and `RESYNC_REQUIRED`/`OVERFLOW`
+    // propagation survive clearing the driver's frozen epoch.
     pub fn prepare_epoch_capture(
         &self,
         volume_key: &str,
@@ -693,9 +683,6 @@ impl VolumeCbtHub {
         Some(lease)
     }
 
-    /// Executes the short serialized `ARM -> take_snapshot -> FREEZE -> READ_BITMAP -> ACK_COMMIT`
-    /// critical section on a single canonical volume, releasing the capture lock immediately
-    /// afterward so network upload runs concurrently with other sources on the same volume.
     pub fn capture_single_volume<D, Snap, F>(
         &self,
         driver: Option<&D>,
@@ -748,9 +735,6 @@ impl VolumeCbtHub {
         Ok((snap, lease))
     }
 
-    /// Executes the short serialized multi-volume `ARM -> take_snapshot -> FREEZE -> READ_BITMAP ->
-    /// ACK_COMMIT` critical section for Disk sources, acquiring per-volume capture locks in
-    /// strictly sorted canonical key order.
     pub fn capture_multi_volume<D, Snap, F>(
         &self,
         driver: Option<&D>,
@@ -821,7 +805,11 @@ impl VolumeCbtHub {
     }
 
     #[cfg(test)]
-    fn subscriber_snapshot(&self, volume_key: &str, subscriber: &SubscriberId) -> Option<(u64, u64, bool, bool)> {
+    pub(crate) fn subscriber_snapshot(
+        &self,
+        volume_key: &str,
+        subscriber: &SubscriberId,
+    ) -> Option<(u64, u64, bool, bool)> {
         let canon = canonical_volume_key(volume_key);
         let slot = self.slot_for(&canon);
         let st = slot.state.lock().unwrap();

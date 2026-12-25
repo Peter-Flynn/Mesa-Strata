@@ -12,7 +12,10 @@ pub mod vhdx;
 #[cfg(windows)]
 pub mod win;
 
-pub use gpt::{GptTables, build_gpt_tables, build_mbr_sector, crc32_ieee, parse_gpt_from_sectors, parse_mbr_sector};
+pub use gpt::{
+    GptTables, build_gpt_tables, build_mbr_sector, crc32_ieee, parse_gpt_from_sectors, parse_mbr_sector,
+    read_partition_layout,
+};
 pub use layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
     GPT_TYPE_MSR, GPT_TYPE_WINRE, PartitionRecord, PartitionRole, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID,
