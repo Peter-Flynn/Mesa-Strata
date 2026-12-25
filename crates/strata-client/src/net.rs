@@ -6,22 +6,40 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use rustix::event::{PollFd, PollFlags};
 use strata_blockio::pipe::{ReadOp, WriteOp};
+use strata_proto::BusyBackoff;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, Role, client_auth_message};
 use strata_proto::fault;
 use strata_proto::hs::{client_handshake, connect_tcp};
 use strata_proto::local::{HASH_CHUNK_MAX, LocalSock, MAX_CLIENT_HASH_RANGE};
 use strata_proto::msg::{CommitMeta, ErrorCode, Msg, RestoreMode, SourceKind, ZFS_CHUNK};
-use strata_proto::session::{Compression, RestoreChunk, RestoreStreamOutcome, Session};
+use strata_proto::session::{
+    ABORT_WAIT_TIMEOUT, Compression, DEFAULT_IDLE_TIMEOUT, RestoreChunk, RestoreStreamOutcome, Session,
+};
 
 use crate::ipc::{CReq, CResp};
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-const ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) fn retry_busy<T>(
+    mut backoff: BusyBackoff,
+    what: &str,
+    mut attempt: impl FnMut() -> anyhow::Result<Result<T, u32>>,
+) -> anyhow::Result<T> {
+    loop {
+        match attempt()? {
+            Ok(v) => return Ok(v),
+            Err(retry_after_ms) => {
+                let Some(wait) = backoff.next_delay(retry_after_ms) else {
+                    bail!("server stayed busy during {what}");
+                };
+                log::info!("server busy during {what}; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
+                std::thread::sleep(wait);
+            }
+        }
+    }
+}
 
 pub struct Settings {
     pub server: String,
@@ -30,16 +48,28 @@ pub struct Settings {
     pub compression: Compression,
 }
 
-fn connect_and_auth(st: &Settings, local: &LocalSock) -> anyhow::Result<(Session, Role)> {
-    let tcp = connect_tcp(&st.server).with_context(|| format!("connecting to {}", st.server))?;
+fn connect_and_auth(st: &Settings, local: &LocalSock) -> strata_proto::Result<(Session, Role)> {
+    let tcp = connect_tcp(&st.server)?;
+    // Query parallelism and warm up aws-lc-rs RNG + X25519MLKEM768 KX while still single-threaded
+    // and before seccomp denies open/openat/socket so cgroup/urandom probes never fail post-sandbox.
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let (sess, role) = client_handshake(
+    let provider = strata_proto::crypto::default_crypto_provider();
+    provider
+        .secure_random
+        .fill(&mut [0u8; 32])
+        .map_err(|e| std::io::Error::other(format!("crypto RNG warmup failed: {e:?}")))?;
+    for g in &provider.kx_groups {
+        let _ = g.start().map_err(|e| std::io::Error::other(format!("kx group warmup failed: {e}")))?;
+    }
+    strata_proto::sandbox::install_net_worker_seccomp(cfg!(feature = "fault-injection"))?;
+
+    client_handshake(
         tcp,
         st.server_pubkey,
         &st.client,
         st.compression,
         threads,
-        Some(IDLE_TIMEOUT),
+        Some(DEFAULT_IDLE_TIMEOUT),
         |tls_ekm, nonce| {
             let msg = CResp::SignChallenge { tls_ekm: tls_ekm.clone(), nonce: *nonce }
                 .encode()
@@ -56,8 +86,7 @@ fn connect_and_auth(st: &Settings, local: &LocalSock) -> anyhow::Result<(Session
                 other => Err(strata_proto::Error::Protocol(format!("expected AuthSignature, got {other:?}"))),
             }
         },
-    )?;
-    Ok((sess, role))
+    )
 }
 
 fn reply(local: &LocalSock, r: CResp) -> anyhow::Result<()> {
@@ -74,6 +103,13 @@ fn msg_to_resp(m: Msg) -> CResp {
     }
 }
 
+fn err_to_resp(e: &strata_proto::Error) -> CResp {
+    match e {
+        strata_proto::Error::Remote { code, message } => CResp::error(*code, message.clone()),
+        other => CResp::error(other.error_code(), other.to_string()),
+    }
+}
+
 fn handle_hash_range(
     local: &LocalSock,
     s: &mut Session,
@@ -83,7 +119,7 @@ fn handle_hash_range(
     start_index: u64,
     count: u32,
 ) -> anyhow::Result<bool> {
-    match s.call_raw(&Msg::HashRange { source, snapshot, level, start_index, count }) {
+    match s.call_or_recover(&Msg::HashRange { source, snapshot, level, start_index, count }) {
         Ok(Msg::HashRangeReply { hashes }) => {
             for chunk in hashes.chunks(HASH_CHUNK_MAX) {
                 reply(local, CResp::HashChunk { hashes: chunk.to_vec() })?;
@@ -93,10 +129,10 @@ fn handle_hash_range(
         }
         Ok(other) => {
             reply(local, msg_to_resp(other))?;
-            Ok(true)
+            Ok(false)
         }
         Err(e) => {
-            reply(local, recover_write_err(s, e))?;
+            reply(local, err_to_resp(&e))?;
             Ok(false)
         }
     }
@@ -110,8 +146,7 @@ fn recover_write_err(s: &mut Session, err: strata_proto::Error) -> CResp {
 fn abort_resp(res: strata_proto::Result<()>) -> CResp {
     match res {
         Ok(()) => CResp::Ok,
-        Err(strata_proto::Error::Remote { code, message }) => CResp::error(code, message),
-        Err(e) => CResp::error(ErrorCode::Internal, format!("abort failed: {e}")),
+        Err(e) => err_to_resp(&e),
     }
 }
 
@@ -135,14 +170,14 @@ fn process_write_op(
                 *pipe = None;
             }
         }
-        WriteOp::Checkpoint { seq } => match s.call_raw(&Msg::Checkpoint { seq }) {
+        WriteOp::Checkpoint { seq } => match s.call_or_recover(&Msg::Checkpoint { seq }) {
             Ok(Msg::CheckpointAck { seq: ack }) => *pending_cp = Some((seq, CResp::CheckpointAck { seq: ack })),
             Ok(other) => {
                 *fatal_err = Some(msg_to_resp(other));
                 *pipe = None;
             }
             Err(e) => {
-                *fatal_err = Some(recover_write_err(s, e));
+                *fatal_err = Some(err_to_resp(&e));
                 *pipe = None;
             }
         },
@@ -262,7 +297,7 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
                     reply(local, err)?;
                     return Ok(false);
                 }
-                match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
+                match s.call_or_recover(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
                     Ok(Msg::Committed { snapshot }) => {
                         reply(local, CResp::Committed { snapshot })?;
                         return Ok(true);
@@ -272,7 +307,7 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
                         return Ok(false);
                     }
                     Err(e) => {
-                        reply(local, recover_write_err(s, e))?;
+                        reply(local, err_to_resp(&e))?;
                         return Ok(false);
                     }
                 }
@@ -290,13 +325,15 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
 
 pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()> {
     let mut settings = settings;
+    let mut authenticated = false;
     let mut sess: Option<Session> = None;
     let mut server_gen = 0u64;
     while let Some(rcv) = local.recv()? {
         let req = CReq::decode(&rcv.msg)?;
         let mut fds = rcv.fds;
-        if !matches!(req, CReq::Stream | CReq::Restore { .. } | CReq::StartBlockWrite) && !fds.is_empty() {
-            bail!("unexpected descriptor");
+        let want_fds = usize::from(matches!(req, CReq::Stream | CReq::Restore { .. } | CReq::StartBlockWrite));
+        if fds.len() != want_fds {
+            bail!("expected {want_fds} descriptor(s) for {req:?}, got {}", fds.len());
         }
         match req {
             CReq::Init { server, server_pubkey, client, compression } => {
@@ -309,9 +346,10 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                 continue;
             }
             CReq::Authenticate => {
-                if sess.is_some() {
+                if authenticated {
                     bail!("Authenticate sent twice");
                 }
+                authenticated = true;
                 let st = settings.as_ref().context("Init must come first")?;
                 match connect_and_auth(st, &local) {
                     Ok((s, role)) => {
@@ -319,10 +357,11 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         reply(&local, CResp::Authenticated { role })?;
                     }
                     Err(e) => {
-                        reply(
-                            &local,
-                            CResp::error(ErrorCode::Internal, format!("connecting to {}: {e:#}", st.server)),
-                        )?;
+                        let resp = match &e {
+                            strata_proto::Error::Remote { .. } => err_to_resp(&e),
+                            _ => CResp::error(e.error_code(), format!("connecting to {}: {e}", st.server)),
+                        };
+                        reply(&local, resp)?;
                     }
                 }
                 continue;
@@ -333,58 +372,90 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                 let s = sess.as_mut().context("Authenticate must succeed first")?;
                 match other {
                     CReq::Init { .. } | CReq::Authenticate | CReq::AuthSignature { .. } => unreachable!(),
-                    CReq::ListSources => match s.call_raw(&Msg::ListSources)? {
-                        Msg::Sources(v) => {
+                    CReq::ListSources => match s.call_or_recover(&Msg::ListSources) {
+                        Ok(Msg::Sources(v)) => {
                             for i in v {
-                                reply(
-                                    &local,
-                                    CResp::Source {
-                                        name: i.name,
-                                        kind: i.kind,
-                                        snapshots: i.snapshots,
-                                        newest: i.newest,
-                                    },
-                                )?;
+                                reply(&local, CResp::Source(i))?;
                             }
                             reply(&local, CResp::ListEnd)?;
                         }
-                        other => reply(&local, msg_to_resp(other))?,
+                        Ok(other) => {
+                            sess = None;
+                            reply(&local, msg_to_resp(other))?;
+                        }
+                        Err(e) => {
+                            if !matches!(e, strata_proto::Error::Remote { .. }) {
+                                sess = None;
+                            }
+                            reply(&local, err_to_resp(&e))?;
+                        }
                     },
-                    CReq::ListSnapshots { source } => match s.call_raw(&Msg::ListSnapshots { source })? {
-                        Msg::Snapshots(v) => {
+                    CReq::ListSnapshots { source } => match s.call_or_recover(&Msg::ListSnapshots { source }) {
+                        Ok(Msg::Snapshots(v)) => {
                             for i in v {
                                 reply(&local, CResp::Snapshot(i))?;
                             }
                             reply(&local, CResp::ListEnd)?;
                         }
-                        other => reply(&local, msg_to_resp(other))?,
+                        Ok(other) => {
+                            sess = None;
+                            reply(&local, msg_to_resp(other))?;
+                        }
+                        Err(e) => {
+                            if !matches!(e, strata_proto::Error::Remote { .. }) {
+                                sess = None;
+                            }
+                            reply(&local, err_to_resp(&e))?;
+                        }
                     },
                     CReq::Backup { source, kind, raw } => {
                         // Unconditionally disable wire compression for raw encrypted ZFS streams.
                         s.writer.set_compression(if raw { Compression::Off } else { st.compression });
-                        let r = s.call_raw(&Msg::BeginBackup { source, kind, raw, geometry: None, base_gen: None })?;
-                        if let Msg::Ready { server_gen: g, .. } = &r {
-                            server_gen = *g;
+                        match s.call_or_recover(&Msg::BeginBackup { source, kind, raw, geometry: None, base_gen: None })
+                        {
+                            Ok(r) => {
+                                if let Msg::Ready { server_gen: g, .. } = &r {
+                                    server_gen = *g;
+                                }
+                                let ok_reply = matches!(r, Msg::Ready { .. } | Msg::Busy { .. });
+                                if !ok_reply {
+                                    sess = None;
+                                }
+                                reply(&local, ready(r))?;
+                            }
+                            Err(e) => {
+                                if !matches!(e, strata_proto::Error::Remote { .. }) {
+                                    sess = None;
+                                }
+                                reply(&local, err_to_resp(&e))?;
+                            }
                         }
-                        reply(&local, ready(r))?;
                     }
-                    CReq::CheckBlockHead { source } => match s.call_raw(&Msg::CheckBlockHead { source })? {
-                        Msg::BlockHead { server_gen: g, head, in_progress } => {
+                    CReq::CheckBlockHead { source } => match s.call_or_recover(&Msg::CheckBlockHead { source }) {
+                        Ok(Msg::BlockHead { server_gen: g, head, in_progress }) => {
                             reply(&local, CResp::BlockReady { server_gen: g, head_snapshot: head, in_progress })?;
                         }
-                        other => reply(&local, msg_to_resp(other))?,
+                        Ok(other) => {
+                            sess = None;
+                            reply(&local, msg_to_resp(other))?;
+                        }
+                        Err(e) => {
+                            if !matches!(e, strata_proto::Error::Remote { .. }) {
+                                sess = None;
+                            }
+                            reply(&local, err_to_resp(&e))?;
+                        }
                     },
                     CReq::BeginBlockBackup { source, geometry, base_gen } => {
                         s.writer.set_compression(st.compression);
-                        let r = s.call_raw(&Msg::BeginBackup {
+                        match s.call_or_recover(&Msg::BeginBackup {
                             source,
                             kind: SourceKind::Block,
                             raw: false,
                             geometry: Some(geometry),
                             base_gen,
-                        })?;
-                        match r {
-                            Msg::Ready { server_gen: g, head, in_progress, .. } => {
+                        }) {
+                            Ok(Msg::Ready { server_gen: g, head, in_progress, .. }) => {
                                 server_gen = g;
                                 reply(
                                     &local,
@@ -395,7 +466,17 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                                     },
                                 )?;
                             }
-                            other => reply(&local, msg_to_resp(other))?,
+                            Ok(m @ Msg::Busy { .. }) => reply(&local, msg_to_resp(m))?,
+                            Ok(other) => {
+                                sess = None;
+                                reply(&local, msg_to_resp(other))?;
+                            }
+                            Err(e) => {
+                                if !matches!(e, strata_proto::Error::Remote { .. }) {
+                                    sess = None;
+                                }
+                                reply(&local, err_to_resp(&e))?;
+                            }
                         }
                     }
                     CReq::HashRange { source, snapshot, level, start_index, count } => {
@@ -404,7 +485,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         }
                     }
                     CReq::StartBlockWrite => {
-                        let fd = fds.pop().context("StartBlockWrite needs a descriptor")?;
+                        let fd = fds.pop().unwrap();
                         reply(&local, CResp::Ok)?;
                         let alive = serve_block_write(&local, s, File::from(fd))?;
                         if !alive {
@@ -412,29 +493,27 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         }
                     }
                     CReq::BlockCheckpoint { .. } => bail!("BlockCheckpoint without StartBlockWrite"),
-                    CReq::BlockCommit { generation, interval_secs } => {
-                        match s.call_raw(&Msg::Commit { generation, meta: CommitMeta { interval_secs } }) {
-                            Ok(Msg::Committed { snapshot }) => reply(&local, CResp::Committed { snapshot })?,
-                            Ok(other) => {
-                                sess = None;
-                                reply(&local, msg_to_resp(other))?;
+                    CReq::BlockCommit { .. } => bail!("BlockCommit without StartBlockWrite"),
+                    CReq::DiscardResume => match s.call_or_recover(&Msg::DiscardResume) {
+                        Ok(r) => {
+                            if let Msg::Ready { server_gen: g, .. } = &r {
+                                server_gen = *g;
                             }
-                            Err(e) => {
-                                let err_resp = recover_write_err(s, e);
+                            let ok_reply = matches!(r, Msg::Ready { .. } | Msg::Busy { .. });
+                            if !ok_reply {
                                 sess = None;
-                                reply(&local, err_resp)?;
                             }
+                            reply(&local, ready(r))?;
                         }
-                    }
-                    CReq::DiscardResume => {
-                        let r = s.call_raw(&Msg::DiscardResume)?;
-                        if let Msg::Ready { server_gen: g, .. } = &r {
-                            server_gen = *g;
+                        Err(e) => {
+                            if !matches!(e, strata_proto::Error::Remote { .. }) {
+                                sess = None;
+                            }
+                            reply(&local, err_to_resp(&e))?;
                         }
-                        reply(&local, ready(r))?;
-                    }
+                    },
                     CReq::Stream => {
-                        let fd = fds.pop().context("Stream needs a descriptor")?;
+                        let fd = fds.pop().unwrap();
                         let mut pipe = File::from(fd);
                         let mut chunk = Msg::ZfsChunk(vec![0u8; ZFS_CHUNK]);
                         let mut send_err = None;
@@ -447,10 +526,13 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                                         Ok(0) => break,
                                         Ok(n) => filled += n,
                                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                        Err(e) => return Err(e.into()),
+                                        Err(e) => {
+                                            send_err = Some(strata_proto::Error::Io(e));
+                                            break;
+                                        }
                                     }
                                 }
-                                if filled == 0 {
+                                if send_err.is_some() || filled == 0 {
                                     break;
                                 }
                                 if filled < ZFS_CHUNK {
@@ -490,30 +572,46 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                             CReq::StreamDone { ok: true, interval_secs } => {
                                 let commit =
                                     Msg::Commit { generation: server_gen + 1, meta: CommitMeta { interval_secs } };
-                                let r = s.call_raw(&commit);
+                                let r = s.call_or_recover(&commit);
                                 s.writer.set_compression(st.compression);
                                 match r {
                                     Ok(Msg::Committed { snapshot }) => reply(&local, CResp::Committed { snapshot })?,
-                                    Ok(other) => reply(&local, msg_to_resp(other))?,
-                                    Err(e) => {
-                                        let err_resp = recover_write_err(s, e);
+                                    Ok(other) => {
                                         sess = None;
-                                        reply(&local, err_resp)?;
+                                        reply(&local, msg_to_resp(other))?;
+                                    }
+                                    Err(e) => {
+                                        if !matches!(e, strata_proto::Error::Remote { .. }) {
+                                            sess = None;
+                                        }
+                                        reply(&local, err_to_resp(&e))?;
                                     }
                                 }
                             }
                             CReq::StreamDone { ok: false, .. } => {
-                                s.writer.send_now(&Msg::Abort)?;
+                                let resp = match s.abort_and_wait(ABORT_WAIT_TIMEOUT) {
+                                    Ok(()) => CResp::error(ErrorCode::Internal, "zfs send failed; backup aborted"),
+                                    Err(e) => err_to_resp(&e),
+                                };
                                 sess = None;
-                                reply(&local, CResp::error(ErrorCode::Internal, "zfs send failed; backup aborted"))?;
+                                reply(&local, resp)?;
                             }
                             other => bail!("expected StreamDone, got {other:?}"),
                         }
                     }
                     CReq::StreamDone { .. } => bail!("StreamDone without Stream"),
-                    CReq::Rebase { source, snapshot } => match s.call_raw(&Msg::Rebase { source, snapshot })? {
-                        Msg::Rebased => reply(&local, CResp::Ok)?,
-                        other => reply(&local, msg_to_resp(other))?,
+                    CReq::Rebase { source, snapshot } => match s.call_or_recover(&Msg::Rebase { source, snapshot }) {
+                        Ok(Msg::Rebased) => reply(&local, CResp::Ok)?,
+                        Ok(other) => {
+                            sess = None;
+                            reply(&local, msg_to_resp(other))?;
+                        }
+                        Err(e) => {
+                            if !matches!(e, strata_proto::Error::Remote { .. }) {
+                                sess = None;
+                            }
+                            reply(&local, err_to_resp(&e))?;
+                        }
                     },
                     CReq::Abort => {
                         let resp = abort_resp(s.abort_and_wait(ABORT_WAIT_TIMEOUT));
@@ -521,8 +619,8 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         reply(&local, resp)?;
                     }
                     CReq::Restore { source, snapshot, from } => {
-                        let fd = fds.pop().context("Restore needs a descriptor")?;
-                        let (r, alive) = restore(s, fd, source, snapshot, from)?;
+                        let fd = fds.pop().unwrap();
+                        let (r, alive) = restore(s, fd, source, snapshot, from);
                         if !alive {
                             sess = None;
                         }
@@ -553,38 +651,40 @@ fn ready(r: Msg) -> CResp {
     }
 }
 
-fn restore(
-    s: &mut Session,
-    fd: OwnedFd,
-    source: String,
-    snapshot: String,
-    from: Option<String>,
-) -> anyhow::Result<(CResp, bool)> {
+fn restore(s: &mut Session, fd: OwnedFd, source: String, snapshot: String, from: Option<String>) -> (CResp, bool) {
     let mode = match from {
         Some(f) => RestoreMode::Delta { from: f },
         None => RestoreMode::Full,
     };
-    s.writer.send_now(&Msg::BeginRestore { source, snapshot, mode })?;
     let mut pipe = File::from(fd);
+    if let Err(e) = s.writer.send_now(&Msg::BeginRestore { source, snapshot, mode }) {
+        drop(pipe);
+        return (recover_write_err(s, e), false);
+    }
     loop {
-        match s.reader.recv()? {
-            Msg::ZfsChunk(d) => {
+        match s.reader.recv() {
+            Ok(Msg::ZfsChunk(d)) => {
                 if let Err(e) = pipe.write_all(&d) {
-                    return Ok((CResp::error(ErrorCode::Internal, format!("validator pipe closed: {e}")), false));
+                    drop(pipe);
+                    return (CResp::error(ErrorCode::Internal, format!("validator pipe closed: {e}")), false);
                 }
             }
-            Msg::RestoreDone => {
+            Ok(Msg::RestoreDone) => {
                 // Close pipe1.w before replying so strata-zvalidate sees EOF.
                 drop(pipe);
-                return Ok((CResp::Restored, true));
+                return (CResp::Restored, true);
             }
-            m @ (Msg::Error { .. } | Msg::Busy { .. }) => {
+            Ok(m @ (Msg::Error { .. } | Msg::Busy { .. })) => {
                 drop(pipe);
-                return Ok((msg_to_resp(m), true));
+                return (msg_to_resp(m), true);
             }
-            other => {
+            Ok(other) => {
                 drop(pipe);
-                return Ok((msg_to_resp(other), false));
+                return (msg_to_resp(other), false);
+            }
+            Err(e) => {
+                drop(pipe);
+                return (err_to_resp(&e), false);
             }
         }
     }
@@ -597,41 +697,58 @@ fn block_restore(
     snapshot: String,
     mode: RestoreMode,
 ) -> anyhow::Result<bool> {
-    match s.call_raw(&Msg::BeginRestore { source, snapshot, mode })? {
-        Msg::BlockRestoreReady { size_bytes, block_size } => {
+    match s.call_or_recover(&Msg::BeginRestore { source, snapshot, mode }) {
+        Ok(Msg::BlockRestoreReady { size_bytes, block_size }) => {
             let (pipe_r, pipe_w) = strata_zfs::pipe()?;
             let ready_buf = CResp::BlockRestoreReady { size_bytes, block_size }.encode()?;
             local.send(&ready_buf, &[pipe_r.as_fd()])?;
             drop(pipe_r);
             let mut pipe = File::from(pipe_w);
-            let outcome = s.forward_restore_stream(|chunk| match chunk {
+            match s.forward_restore_stream(|chunk| match chunk {
                 RestoreChunk::Extent { offset, data, hashes } => {
                     (ReadOp::Extent { offset, hashes, data }).write_to(&mut pipe)
                 }
                 RestoreChunk::Discard { offset, len } => (ReadOp::Discard { offset, len }).write_to(&mut pipe),
-            })?;
-            match outcome {
-                RestoreStreamOutcome::Done => {
-                    let _ = ReadOp::Done.write_to(&mut pipe);
+            }) {
+                Ok(RestoreStreamOutcome::Done) => {
+                    let write_res = ReadOp::Done.write_to(&mut pipe);
                     drop(pipe);
+                    if let Err(e) = write_res {
+                        reply(local, CResp::error(ErrorCode::Internal, format!("restore pipe closed: {e}")))?;
+                        return Ok(false);
+                    }
                     reply(local, CResp::Restored)?;
                     Ok(true)
                 }
-                RestoreStreamOutcome::SinkError(e) => {
+                Ok(RestoreStreamOutcome::SinkError(e)) => {
                     drop(pipe);
                     reply(local, CResp::error(ErrorCode::Internal, format!("restore pipe closed: {e}")))?;
                     Ok(false)
                 }
-                RestoreStreamOutcome::Unexpected(other) => {
+                Ok(RestoreStreamOutcome::Unexpected(other)) => {
                     drop(pipe);
                     reply(local, msg_to_resp(other))?;
                     Ok(false)
                 }
+                Err(e) => {
+                    drop(pipe);
+                    reply(local, err_to_resp(&e))?;
+                    Ok(false)
+                }
             }
         }
-        other => {
-            reply(local, msg_to_resp(other))?;
+        Ok(m @ Msg::Busy { .. }) => {
+            reply(local, msg_to_resp(m))?;
             Ok(true)
+        }
+        Ok(other) => {
+            reply(local, msg_to_resp(other))?;
+            Ok(false)
+        }
+        Err(e) => {
+            let alive = matches!(e, strata_proto::Error::Remote { .. });
+            reply(local, err_to_resp(&e))?;
+            Ok(alive)
         }
     }
 }

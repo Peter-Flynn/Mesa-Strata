@@ -12,12 +12,106 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
 
+use crate::open_helper::MountEntry;
+
 pub fn check_not_removable_bus(dev: u64) -> anyhow::Result<()> {
     check_not_removable_bus_at(Path::new("/sys"), rustix::fs::major(dev), rustix::fs::minor(dev))
 }
 
-pub fn check_not_removable_bus_for_file(dev: u64) -> anyhow::Result<()> {
-    check_not_removable_bus_at_opt(Path::new("/sys"), rustix::fs::major(dev), rustix::fs::minor(dev), false)
+pub fn check_not_removable_bus_for_file(dev: u64, file_path: Option<&Path>) -> anyhow::Result<()> {
+    let maj = rustix::fs::major(dev);
+    let min = rustix::fs::minor(dev);
+    if maj != 0 {
+        return check_not_removable_bus_at_opt(Path::new("/sys"), maj, min, false);
+    }
+    let mounts = crate::open_helper::read_mountinfo();
+    check_anon_dev_mounts(Path::new("/sys"), &mounts, min, file_path, stat_block_rdev)
+}
+
+fn stat_block_rdev(path: &Path) -> Option<(u32, u32)> {
+    let st = rustix::fs::stat(path).ok()?;
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::BlockDevice {
+        return None;
+    }
+    Some((rustix::fs::major(st.st_rdev), rustix::fs::minor(st.st_rdev)))
+}
+
+fn parse_dev_pair(text: &str) -> Option<(u32, u32)> {
+    let (maj, min) = text.trim().split_once(':')?;
+    Some((maj.parse().ok()?, min.parse().ok()?))
+}
+
+fn check_btrfs_sibling_devices(sysfs_root: &Path, seed_maj: u32, seed_min: u32) -> anyhow::Result<()> {
+    let btrfs_dir = sysfs_root.join("fs/btrfs");
+    let entries = match std::fs::read_dir(&btrfs_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", btrfs_dir.display())),
+    };
+    let seed_canon = std::fs::canonicalize(sysfs_root.join(format!("dev/block/{seed_maj}:{seed_min}"))).ok();
+    for entry in entries.flatten() {
+        let devices_dir = entry.path().join("devices");
+        if !devices_dir.is_dir() {
+            continue;
+        }
+        let mut devs: Vec<PathBuf> = match std::fs::read_dir(&devices_dir) {
+            Ok(it) => it.flatten().map(|e| e.path()).collect(),
+            Err(_) => continue,
+        };
+        devs.sort();
+        let matched = devs.iter().any(|d| {
+            std::fs::read_to_string(d.join("dev")).ok().and_then(|t| parse_dev_pair(&t)) == Some((seed_maj, seed_min))
+                || seed_canon.as_deref().is_some_and(|sc| std::fs::canonicalize(d).ok().as_deref() == Some(sc))
+        });
+        if matched {
+            for d in &devs {
+                if let Some((maj, min)) = std::fs::read_to_string(d.join("dev")).ok().and_then(|t| parse_dev_pair(&t)) {
+                    check_not_removable_bus_at(sysfs_root, maj, min)?;
+                } else {
+                    let mut visited = HashSet::new();
+                    visit_block_dir(d, &mut visited)?;
+                }
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn check_anon_dev_mounts(
+    sysfs_root: &Path,
+    mounts: &[MountEntry],
+    minor: u32,
+    file_path: Option<&Path>,
+    mut resolve_dev: impl FnMut(&Path) -> Option<(u32, u32)>,
+) -> anyhow::Result<()> {
+    let mut matched: Vec<&MountEntry> = mounts.iter().filter(|e| e.major == 0 && e.minor == minor).collect();
+    if let Some(p) = file_path {
+        let prefixed: Vec<&MountEntry> = matched.iter().copied().filter(|e| p.starts_with(&e.mount_point)).collect();
+        if !prefixed.is_empty() {
+            matched = prefixed;
+        } else if matched.is_empty()
+            && let Some(best) =
+                mounts.iter().filter(|e| p.starts_with(&e.mount_point)).max_by_key(|e| e.mount_point.as_os_str().len())
+        {
+            // Nested unmounted btrfs subvolumes get a fresh anonymous st_dev minor absent from
+            // mountinfo; fall back to the enclosing mountpoint so their backing disks are checked.
+            matched.push(best);
+        }
+    }
+    for m in matched {
+        if !m.mount_source.starts_with("/dev/") {
+            continue;
+        }
+        let Some((bmaj, bmin)) = resolve_dev(Path::new(&m.mount_source)) else {
+            continue;
+        };
+        check_not_removable_bus_at(sysfs_root, bmaj, bmin)?;
+        if m.fs_type == "btrfs" {
+            check_btrfs_sibling_devices(sysfs_root, bmaj, bmin)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn check_not_removable_bus_at(sysfs_root: &Path, major: u32, minor: u32) -> anyhow::Result<()> {
@@ -151,6 +245,7 @@ mod tests {
         std::fs::create_dir_all(nvme_disk.join("device")).unwrap();
         std::fs::create_dir_all(&nvme_part).unwrap();
         std::fs::write(nvme_part.join("partition"), "1\n").unwrap();
+        std::fs::write(nvme_part.join("dev"), "259:1\n").unwrap();
         symlink(&bus_nvme, nvme_disk.join("device/subsystem")).unwrap();
         mk_dev_link(sys, 259, 1, &nvme_part);
         check_not_removable_bus_at(sys, 259, 1).unwrap();
@@ -158,6 +253,7 @@ mod tests {
         let sata_disk = sys.join("devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda");
         std::fs::create_dir_all(sata_disk.join("device")).unwrap();
         std::fs::write(sata_disk.join("removable"), "1\n").unwrap();
+        std::fs::write(sata_disk.join("dev"), "8:0\n").unwrap();
         symlink(&bus_scsi, sata_disk.join("device/subsystem")).unwrap();
         mk_dev_link(sys, 8, 0, &sata_disk);
         check_not_removable_bus_at(sys, 8, 0).unwrap();
@@ -187,6 +283,7 @@ mod tests {
         std::fs::create_dir_all(usb_disk.join("device")).unwrap();
         std::fs::create_dir_all(&usb_part).unwrap();
         std::fs::write(usb_part.join("partition"), "1\n").unwrap();
+        std::fs::write(usb_part.join("dev"), "8:17\n").unwrap();
         symlink(&bus_scsi, usb_disk.join("device/subsystem")).unwrap();
         mk_dev_link(sys, 8, 17, &usb_part);
         assert!(check_not_removable_bus_at(sys, 8, 17).is_err());
@@ -207,5 +304,29 @@ mod tests {
 
         check_not_removable_bus_at_opt(sys, 0, 42, false).unwrap();
         assert!(check_not_removable_bus_at_opt(sys, 0, 42, true).is_err());
+
+        // Multi-device btrfs (major 0): mountinfo lists NVMe, /sys/fs/btrfs/<fsid>/devices/* adds USB.
+        let btrfs_devs = sys.join("fs/btrfs/11111111-2222-3333-4444-555555555555/devices");
+        std::fs::create_dir_all(&btrfs_devs).unwrap();
+        symlink(&nvme_part, btrfs_devs.join("nvme0n1p1")).unwrap();
+        let mounts = vec![MountEntry {
+            major: 0,
+            minor: 42,
+            root: "/".into(),
+            mount_point: PathBuf::from("/mnt/btrfs"),
+            fs_type: "btrfs".into(),
+            mount_source: "/dev/nvme0n1p1".into(),
+        }];
+        let resolver = |p: &Path| match p.to_str() {
+            Some("/dev/nvme0n1p1") => Some((259, 1)),
+            _ => None,
+        };
+        check_anon_dev_mounts(sys, &mounts, 42, Some(Path::new("/mnt/btrfs/vm.img")), resolver).unwrap();
+
+        // Adding a USB sibling device to the btrfs filesystem must refuse files on that mount
+        // (including nested unmounted subvolumes with a distinct anonymous minor).
+        symlink(&usb_part, btrfs_devs.join("sdb1")).unwrap();
+        assert!(check_anon_dev_mounts(sys, &mounts, 42, Some(Path::new("/mnt/btrfs/vm.img")), resolver).is_err());
+        assert!(check_anon_dev_mounts(sys, &mounts, 99, Some(Path::new("/mnt/btrfs/sub/vm.img")), resolver).is_err());
     }
 }

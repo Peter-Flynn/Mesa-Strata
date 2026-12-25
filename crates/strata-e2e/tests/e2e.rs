@@ -110,7 +110,7 @@ fn client_role() -> anyhow::Result<()> {
         "snapshots" => {
             print!(
                 "{}",
-                strata_client::restore::snapshots_table(&strata_client::restore::list_snapshots(&net, &args[1])?)
+                strata_proto::msg::format_snapshots_table(&strata_client::restore::list_snapshots(&net, &args[1])?)
             );
             Ok(())
         }
@@ -155,7 +155,7 @@ fn client_role() -> anyhow::Result<()> {
                     yes: true,
                     full,
                 };
-                println!("{}", strata_client::restore::restore(&zfs, &net, src, &opts)?);
+                println!("{}", strata_client::restore::restore(&zfs, &net, Some(src), &opts)?);
             }
             Ok(())
         }
@@ -1878,7 +1878,7 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
 
     let cache = strata_client::block_backup::load_stat_cache(&w.path("client-state"), "vm1")
         .context("missing vm1.stat.json after g2")?;
-    ensure!(cache.server_gen == 2 && cache.head_snapshot.as_deref() == Some(s2.as_str()));
+    ensure!(cache.server_gen == 2 && cache.head_snapshot == s2);
 
     // Before rebase, unchanged file + matching stat cache skips cleanly.
     let (st, out, err) = w.client_cmd("rb-skip.json", &["backup", "vm1"])?;

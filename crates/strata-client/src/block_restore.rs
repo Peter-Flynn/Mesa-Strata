@@ -20,12 +20,16 @@ use strata_proto::crypto::Role;
 use crate::block_backup::remove_stat_cache;
 use crate::config::{SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp, RestoreMode};
-use crate::net::NetClient;
-use crate::open_helper::{block_device_size, pwrite_all, random_hex};
+use crate::net::{NetClient, retry_busy};
+use crate::open_helper::{
+    block_device_size, find_mounts_for_device, flush_bdev_cache, pwrite_all, random_hex, read_mountinfo,
+};
 use crate::restore::{confirm, list_snapshots, select_snapshot};
 
 // Linux `<linux/fs.h>` `BLKZEROOUT` = `_IO(0x12, 127)` = `0x127f`, takes `[u64; 2]` (`[offset, len]`).
 const BLKZEROOUT_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 127);
+// Linux `NAME_MAX` (255 bytes); clamp temp filename prefix so rename staging never hits ENAMETOOLONG.
+const LINUX_NAME_MAX: usize = 255;
 
 pub struct BlockRestoreOpts {
     pub source: String,
@@ -105,19 +109,39 @@ fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
         .with_context(|| format!("opening block device {}", path.display()))?;
     let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
     ensure!(FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice, "{} is not a block device", path.display());
+    let maj = rustix::fs::major(st.st_rdev);
+    let min = rustix::fs::minor(st.st_rdev);
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mounts = read_mountinfo();
+    let dev_mounts = find_mounts_for_device(&mounts, maj, min, &canon);
+    if let Some(m) = dev_mounts.first() {
+        bail!(
+            "refusing to overwrite mounted block device {} (mounted at {}); unmount it first",
+            path.display(),
+            m.mount_point.display()
+        );
+    }
     let dev_size = block_device_size(fd.as_fd())?;
     ensure!(
         dev_size >= required_size,
         "target block device {} ({dev_size} bytes) is smaller than snapshot ({required_size} bytes)",
         path.display()
     );
+    flush_bdev_cache(fd.as_fd(), path);
     Ok(File::from(fd))
 }
 
 fn temp_sibling_path(target: &Path) -> PathBuf {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
-    parent.join(format!(".{name}.strata-restore-{}.tmp", random_hex(4)))
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let suffix = format!(".strata-restore-{}.tmp", random_hex(4));
+    let raw_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
+    let max_name = LINUX_NAME_MAX.saturating_sub(1 + suffix.len());
+    let mut cut = raw_name.len().min(max_name);
+    while cut > 0 && !raw_name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let name = if cut == 0 { "strata" } else { &raw_name[..cut] };
+    parent.join(format!(".{name}{suffix}"))
 }
 
 struct TempCleanup(Option<PathBuf>);
@@ -150,6 +174,12 @@ impl UnixRestoreTarget {
 
 impl RestoreTarget for UnixRestoreTarget {
     fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
+        if !self.is_device
+            && let Some(parent) = self.target_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         let file = if self.is_device {
             open_device_rw(&self.target_path, size_bytes)
                 .map_err(|e| strata_blockio::Error::Io(io::Error::other(format!("{e:#}"))))?
@@ -173,11 +203,6 @@ impl RestoreTarget for UnixRestoreTarget {
             rustix::fs::ftruncate(&f, size_bytes).map_err(io::Error::from)?;
             f
         } else {
-            if let Some(parent) = self.target_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
             let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&self.target_path)?;
             rustix::fs::ftruncate(&f, size_bytes).map_err(io::Error::from)?;
             f
@@ -214,6 +239,11 @@ impl RestoreTarget for UnixRestoreTarget {
         if let Some(tmp) = self.final_rename.take() {
             std::fs::rename(&tmp, &self.target_path)?;
             self.cleanup.0 = None;
+            let parent =
+                self.target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let dir = rustix::fs::open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+                .map_err(io::Error::from)?;
+            rustix::fs::fsync(&dir).map_err(io::Error::from)?;
         }
         Ok(())
     }
@@ -226,37 +256,18 @@ fn start_restore_stream(
     mode: RestoreMode,
 ) -> anyhow::Result<(u64, u32, OwnedFd)> {
     let req = CReq::StartBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
-    let mut backoff = BusyBackoff::restore(1.0);
-    loop {
-        match net.call_with_fd(&req, None)? {
-            (CResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
-                ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
-                return Ok((size_bytes, block_size, fd));
-            }
-            (CResp::BlockRestoreReady { .. }, None) => {
-                bail!("network half returned BlockRestoreReady without pipe fd")
-            }
-            (CResp::Busy { retry_after_ms }, _) => {
-                let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                    bail!("server stayed busy during restore");
-                };
-                log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
-                std::thread::sleep(wait);
-            }
-            (CResp::Error { code, message }, _) => bail!("server: {code:?}: {message}"),
-            (other, _) => bail!("unexpected reply to StartBlockRestore: {other:?}"),
+    retry_busy(BusyBackoff::restore(1.0), "restore", || match net.call_with_fd(&req, None)? {
+        (CResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
+            ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
+            Ok(Ok((size_bytes, block_size, fd)))
         }
-    }
-}
-
-fn finish_restore_stream(net: &NetClient, pipe: File, saw_done: bool) -> anyhow::Result<()> {
-    drop(pipe);
-    match net.recv()? {
-        CResp::Restored if saw_done => Ok(()),
-        CResp::Restored => bail!("restore stream ended before Done marker"),
-        CResp::Error { code, message } => bail!("server restore failed: {code:?}: {message}"),
-        other => bail!("unexpected reply finishing block restore: {other:?}"),
-    }
+        (CResp::BlockRestoreReady { .. }, None) => {
+            bail!("network half returned BlockRestoreReady without pipe fd")
+        }
+        (CResp::Busy { retry_after_ms }, _) => Ok(Err(retry_after_ms)),
+        (CResp::Error { code, message }, _) => bail!("server: {code:?}: {message}"),
+        (other, _) => bail!("unexpected reply to StartBlockRestore: {other:?}"),
+    })
 }
 
 fn transport_err(e: anyhow::Error) -> strata_blockio::Error {
@@ -278,16 +289,54 @@ impl NetRestoreTransport<'_> {
         let (size_bytes, block_size, pipe_r) =
             start_restore_stream(self.net, self.source, self.snapshot, mode).map_err(transport_err)?;
         let mut pipe = File::from(pipe_r);
-        on_event(RestoreEvent::Ready { size_bytes, block_size })?;
         let mut saw_done = false;
-        while let Some(op) = ReadOp::read_from(&mut pipe)? {
-            if matches!(op, ReadOp::Done) {
-                saw_done = true;
-                break;
+        let mut event_err: Option<strata_blockio::Error> = None;
+        let mut pipe_err: Option<strata_blockio::Error> = None;
+
+        if let Err(e) = on_event(RestoreEvent::Ready { size_bytes, block_size }) {
+            event_err = Some(e);
+        } else {
+            loop {
+                match ReadOp::read_from(&mut pipe) {
+                    Ok(Some(ReadOp::Done)) => {
+                        saw_done = true;
+                        break;
+                    }
+                    Ok(Some(op)) => {
+                        if let Err(e) = on_event(RestoreEvent::Op(op)) {
+                            event_err = Some(e);
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        pipe_err = Some(e);
+                        break;
+                    }
+                }
             }
-            on_event(RestoreEvent::Op(op))?;
         }
-        finish_restore_stream(self.net, pipe, saw_done).map_err(transport_err)
+
+        // Always close the read end of the pipe before draining the trailing `CResp` so `net-child`
+        // hits EPIPE and replies cleanly instead of leaving `LocalSock` desynchronized.
+        drop(pipe);
+        let trailing = self.net.recv();
+
+        if let Some(e) = event_err {
+            return Err(e);
+        }
+        match trailing {
+            Ok(CResp::Restored) if saw_done && pipe_err.is_none() => Ok(()),
+            Ok(CResp::Error { code, message }) => {
+                Err(strata_blockio::Error::Transport(format!("server restore failed: {code:?}: {message}")))
+            }
+            Ok(CResp::Restored) => Err(pipe_err
+                .unwrap_or_else(|| strata_blockio::Error::Transport("restore stream ended before Done marker".into()))),
+            Ok(other) => {
+                Err(strata_blockio::Error::Transport(format!("unexpected reply finishing block restore: {other:?}")))
+            }
+            Err(e) => Err(pipe_err.unwrap_or_else(|| transport_err(e))),
+        }
     }
 }
 
@@ -360,6 +409,14 @@ pub fn restore_block(
         (p, is_blk)
     };
 
+    // Invalidate stat cache strictly before mutating the target so a crash mid-restore can never
+    // leave a stale stat cache on disk.
+    if o.replace
+        && let Some(state_dir) = &o.state_dir
+    {
+        remove_stat_cache(state_dir, &o.source);
+    }
+
     let use_delta = !o.full && (o.delta || o.replace) && target_path.exists();
     let mut transport = NetRestoreTransport { net, source: &o.source, snapshot: &snap.name };
     let mut target = UnixRestoreTarget::new(target_path.clone(), is_device, !use_delta && o.replace && !is_device);
@@ -381,9 +438,6 @@ pub fn restore_block(
     );
 
     if o.replace {
-        if let Some(state_dir) = &o.state_dir {
-            remove_stat_cache(state_dir, &o.source);
-        }
         match net.call(&CReq::Rebase { source: o.source.clone(), snapshot: snap.name.clone() })? {
             CResp::Ok => {}
             CResp::Error { code, message } => bail!(
@@ -400,11 +454,11 @@ pub fn restore_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strata_proto::local::LocalSock;
+    use strata_proto::msg::ErrorCode;
 
     #[test]
     fn delta_restore_retries_busy_and_rejects_truncated_hash_range() {
-        use strata_proto::local::LocalSock;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("delta.img");
         let orig = vec![0x42u8; 4096 * 16];
@@ -442,5 +496,66 @@ mod tests {
         assert!(err.to_string().contains("truncated L1 HashRangeReply"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), orig, "target mutated despite truncated HashRangeReply");
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn run_stream_drains_trailing_cresp_on_event_error_and_surfaces_cresp_on_truncation() {
+        use std::io::Write;
+
+        // 1. Truncated pipe record: trailing CResp::Error from server must surface over UnexpectedEof.
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let _ = peer_sock.recv().unwrap().unwrap();
+            let (r, w) = strata_zfs::pipe().unwrap();
+            peer_sock
+                .send(&CResp::BlockRestoreReady { size_bytes: 4096, block_size: 4096 }.encode().unwrap(), &[r.as_fd()])
+                .unwrap();
+            drop(r);
+            let mut wf = File::from(w);
+            let _ = wf.write_all(&[1u8, 0, 0]); // truncated ReadOp header
+            drop(wf);
+            peer_sock
+                .send(&CResp::error(ErrorCode::Internal, "backend disk read failed").encode().unwrap(), &[])
+                .unwrap();
+        });
+        let net = NetClient::new(client_sock);
+        let mut transport = NetRestoreTransport { net: &net, source: "vm1", snapshot: "s1" };
+        let err = transport.run_stream(RestoreMode::Full, &mut |_| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("backend disk read failed"), "{err}");
+        peer.join().unwrap();
+
+        // 2. on_event HashMismatch: pipe is dropped, trailing CResp is drained, HashMismatch is preserved.
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let _ = peer_sock.recv().unwrap().unwrap();
+            let (r, w) = strata_zfs::pipe().unwrap();
+            peer_sock
+                .send(&CResp::BlockRestoreReady { size_bytes: 4096, block_size: 4096 }.encode().unwrap(), &[r.as_fd()])
+                .unwrap();
+            drop(r);
+            let mut wf = File::from(w);
+            (ReadOp::Discard { offset: 0, len: 4096 }).write_to(&mut wf).unwrap();
+            drop(wf);
+            peer_sock.send(&CResp::error(ErrorCode::Internal, "restore pipe closed").encode().unwrap(), &[]).unwrap();
+            // Verify LocalSock stays synchronized for a subsequent request.
+            let _ = peer_sock.recv().unwrap().unwrap();
+            peer_sock.send(&CResp::Ok.encode().unwrap(), &[]).unwrap();
+        });
+        let net = NetClient::new(client_sock);
+        let mut transport = NetRestoreTransport { net: &net, source: "vm1", snapshot: "s1" };
+        let err = transport
+            .run_stream(RestoreMode::Full, &mut |ev| match ev {
+                RestoreEvent::Op(_) => Err(strata_blockio::Error::HashMismatch { block: 0 }),
+                RestoreEvent::Ready { .. } => Ok(()),
+            })
+            .unwrap_err();
+        assert!(matches!(err, strata_blockio::Error::HashMismatch { block: 0 }), "{err}");
+        assert_eq!(net.call(&CReq::Abort).unwrap(), CResp::Ok);
+        peer.join().unwrap();
+
+        // 3. temp_sibling_path clamps long filenames to LINUX_NAME_MAX.
+        let long = PathBuf::from(format!("/tmp/{}", "a".repeat(250)));
+        let sib = temp_sibling_path(&long);
+        assert!(sib.file_name().unwrap().len() <= LINUX_NAME_MAX);
     }
 }

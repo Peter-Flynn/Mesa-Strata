@@ -1,14 +1,23 @@
+use std::ffi::c_int;
 use std::fs::File;
-use std::os::fd::OwnedFd;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use strata_proto::crypto::Ed25519Seed;
 use strata_proto::local::LocalSock;
+use strata_proto::sandbox::{close_fds_from, dup_raw_cloexec};
 
 use crate::config::ClientConfig;
 use crate::ipc::{CReq, CResp};
 use crate::net::NetClient;
+
+const NET_CHILD_SOCK_FD: RawFd = 3;
+
+unsafe extern "C" {
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+}
 
 fn kill_and_wait(net: NetClient, mut child: Child) {
     drop(net);
@@ -93,10 +102,29 @@ pub fn spawn_net_child_for_test(
 
 pub fn net_child_socket() -> anyhow::Result<LocalSock> {
     rustix::thread::set_no_new_privs(true)?;
-    let fd = rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3)?;
-    // Redirect fd 0 to /dev/null so the inherited LocalSock fd does not remain open on stdin.
+    // Park stdin on a temporary fd >= 4 first so relocating onto fd 3 succeeds even if fd 3
+    // was inherited open, then close every fd >= 4 after redirecting fd 0 to /dev/null.
+    let tmp = dup_raw_cloexec(0, 4)?;
+    loop {
+        // SAFETY: `tmp` is a live `OwnedFd` >= 4 distinct from `NET_CHILD_SOCK_FD` (3), and
+        // `net_child_socket` runs single-threaded at child startup before other code uses fd 3.
+        if unsafe { dup2(tmp.as_raw_fd(), NET_CHILD_SOCK_FD) } >= 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err.into());
+        }
+    }
+    // SAFETY: `dup2` just installed a fresh open descriptor at fd 3 owned solely here.
+    let fd = unsafe { OwnedFd::from_raw_fd(NET_CHILD_SOCK_FD) };
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).map_err(io::Error::from)?;
+    drop(tmp);
+
     let null = File::open("/dev/null")?;
     rustix::stdio::dup2_stdin(&null)?;
+    drop(null);
+    close_fds_from(4)?;
     Ok(LocalSock::from_fd(fd))
 }
 

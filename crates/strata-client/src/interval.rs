@@ -1,7 +1,7 @@
 //! The backup interval a source reports to the server for staleness checks, worked out
 //! from its systemd `OnCalendar` expression with `systemd-analyze calendar`.
 
-use std::process::{Command, Stdio};
+use strata_proto::fs::clean_tool_command;
 
 /// Seconds from a `Next elapse:` or `Iteration #N:` line printed under `TZ=UTC`, such as
 /// `Next elapse: Tue 2026-11-17 14:15:00 UTC`. Other lines (`Normalized form:`, etc.) are ignored.
@@ -36,19 +36,9 @@ pub fn parse_calendar_output(out: &str) -> Option<u64> {
 }
 
 pub fn interval_secs(spec: &str) -> Option<u64> {
-    // TZ=UTC avoids offset-0 zones like GMT omitting `(in UTC):` while printing non-"UTC" suffixes;
-    // `--` stops specs beginning with `-` from being parsed as options.
-    let mut cmd = Command::new("systemd-analyze");
-    cmd.env_clear().env("TZ", "UTC").env("LC_ALL", "C").current_dir("/").stdin(Stdio::null()).args([
-        "calendar",
-        "--iterations=10",
-        "--",
-        spec,
-    ]);
-    if let Some(path) = std::env::var_os("PATH") {
-        cmd.env("PATH", path);
-    }
-    let out = cmd.output().ok()?;
+    // clean_tool_command sets TZ=UTC (so offset-0 zones like GMT print UTC) and `--` stops specs
+    // beginning with `-` from being parsed as options.
+    let out = clean_tool_command("systemd-analyze").args(["calendar", "--iterations=10", "--", spec]).output().ok()?;
     out.status.success().then(|| parse_calendar_output(&String::from_utf8_lossy(&out.stdout)))?
 }
 
@@ -67,6 +57,7 @@ pub fn effective_interval_secs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn parses_max_gap_and_ignores_normalized_form() {

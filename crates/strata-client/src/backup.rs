@@ -22,7 +22,7 @@ use strata_zfs::{Bookmark, DsType, SendFlags, Snap, Zfs, ZfsError};
 
 use crate::config::{SourceConfig, glob};
 use crate::ipc::{CReq, CResp};
-use crate::net::NetClient;
+use crate::net::{NetClient, retry_busy};
 
 pub fn cursor_name(source: &str, guid: u64) -> String {
     format!("strata_{source}_G_{guid:016x}")
@@ -30,7 +30,10 @@ pub fn cursor_name(source: &str, guid: u64) -> String {
 
 fn parse_cursor(source: &str, name: &str) -> Option<u64> {
     let (prefix, guid) = name.rsplit_once("_G_")?;
-    if prefix != format!("strata_{source}") || guid.len() != 16 {
+    if prefix.strip_prefix("strata_") != Some(source)
+        || guid.len() != 16
+        || !guid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     u64::from_str_radix(guid, 16).ok()
@@ -41,15 +44,16 @@ pub fn own_snapshot_name(source: &str, unix: i64) -> String {
 }
 
 fn is_own_snapshot(source: &str, name: &str) -> bool {
-    match name.rsplit_once('_') {
-        Some((prefix, stamp)) => {
-            prefix == format!("strata_{source}")
-                && stamp.len() == 16
-                && stamp.ends_with('Z')
-                && stamp.as_bytes()[8] == b'T'
-        }
-        None => false,
-    }
+    let Some((prefix, stamp)) = name.rsplit_once('_') else {
+        return false;
+    };
+    let b = stamp.as_bytes();
+    prefix.strip_prefix("strata_") == Some(source)
+        && b.len() == 16
+        && b[8] == b'T'
+        && b[15] == b'Z'
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[9..15].iter().all(u8::is_ascii_digit)
 }
 
 fn hold_tag(source: &str) -> String {
@@ -76,19 +80,9 @@ fn expect_ready(r: CResp) -> anyhow::Result<Result<Ready, u32>> {
 }
 
 fn begin(net: &NetClient, source: &str, kind: SourceKind, raw: bool, retry_scale: f64) -> anyhow::Result<Ready> {
-    let mut backoff = BusyBackoff::backup(retry_scale);
-    loop {
-        match expect_ready(net.call(&CReq::Backup { source: source.into(), kind, raw })?)? {
-            Ok(ready) => return Ok(ready),
-            Err(retry_after_ms) => {
-                let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                    bail!("server stayed busy");
-                };
-                log::info!("server busy; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
-                std::thread::sleep(wait);
-            }
-        }
-    }
+    retry_busy(BusyBackoff::backup(retry_scale), "backup", || {
+        expect_ready(net.call(&CReq::Backup { source: source.into(), kind, raw })?)
+    })
 }
 
 struct Ctx<'a> {
@@ -243,23 +237,38 @@ pub fn backup(
             // The resume fields come from the server and are untrusted: only a snapshot
             // and base this client holds are resumed, always with the client's own flags;
             // anything else makes the server discard its partial receive.
-            match snap {
+            let resumable = match snap {
                 Some(snap) if r.fromguid == base_guid && r.raw == src.raw => {
-                    log::info!("{source}: resuming {}@{} at object {} offset {}", ds, snap.name, r.object, r.offset);
                     if !src.create_snapshots {
-                        let _ = zfs.hold(&format!("{ds}@{}", snap.name), &hold_tag(source));
+                        match zfs.hold(&format!("{ds}@{}", snap.name), &hold_tag(source)) {
+                            Ok(()) | Err(ZfsError::Exists(_)) => Some(snap),
+                            Err(ZfsError::NotFound(_)) => {
+                                log::info!(
+                                    "{source}: {}@{} vanished before resume hold; discarding resume",
+                                    ds,
+                                    snap.name
+                                );
+                                None
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else {
+                        Some(snap)
                     }
-                    let committed = cx.stream(&snap, base.as_ref(), Some((r.object, r.offset)))?;
-                    fault::point("client.committed");
-                    cx.advance(&snap, base.as_ref())?;
-                    out.committed.push(committed);
-                    ready = begin(net, source, kind, src.raw, busy_retry_scale)?;
                 }
-                _ => {
-                    log::info!("{source}: the server's partial receive can't be resumed from here; discarding it");
-                    ready = expect_ready(net.call(&CReq::DiscardResume)?)?
-                        .map_err(|_| anyhow::anyhow!("server busy after DiscardResume"))?;
-                }
+                _ => None,
+            };
+            if let Some(snap) = resumable {
+                log::info!("{source}: resuming {}@{} at object {} offset {}", ds, snap.name, r.object, r.offset);
+                let committed = cx.stream(&snap, base.as_ref(), Some((r.object, r.offset)))?;
+                fault::point("client.committed");
+                cx.advance(&snap, base.as_ref())?;
+                out.committed.push(committed);
+                ready = begin(net, source, kind, src.raw, busy_retry_scale)?;
+            } else {
+                log::info!("{source}: the server's partial receive can't be resumed from here; discarding it");
+                ready = expect_ready(net.call(&CReq::DiscardResume)?)?
+                    .map_err(|_| anyhow::anyhow!("server busy after DiscardResume"))?;
             }
             continue;
         }
@@ -269,10 +278,11 @@ pub fn backup(
             fault::point("client.snapshot.taken");
             cx.snaps()?.into_iter().find(|s| s.name == name).context("new snapshot vanished")?
         } else {
+            const MAX_HOLD_ATTEMPTS: usize = 5;
             let base_txg = base.as_ref().map_or(0, |b| b.createtxg);
             let head_guid = ready.head.as_ref().map(|h| h.1);
             let mut held = None;
-            for attempt in 0..2 {
+            for attempt in 0..MAX_HOLD_ATTEMPTS {
                 let Some(t) = cx
                     .snaps()?
                     .into_iter()
@@ -283,11 +293,11 @@ pub fn backup(
                     return Ok(out);
                 };
                 match zfs.hold(&format!("{ds}@{}", t.name), &hold_tag(source)) {
-                    Ok(()) => {
+                    Ok(()) | Err(ZfsError::Exists(_)) => {
                         held = Some(t);
                         break;
                     }
-                    Err(ZfsError::NotFound(_)) if attempt == 0 => {
+                    Err(ZfsError::NotFound(_)) if attempt + 1 < MAX_HOLD_ATTEMPTS => {
                         log::info!("{source}: {}@{} vanished before hold; re-listing snapshots", ds, t.name);
                         continue;
                     }
@@ -388,10 +398,13 @@ mod tests {
         assert_eq!(parse_cursor("home", &cursor_name("home", 0xabc)), Some(0xabc));
         assert_eq!(parse_cursor("home", &cursor_name("home_G_1", 5)), None);
         assert_eq!(parse_cursor("home_G_1", &cursor_name("home_G_1", 5)), Some(5));
+        assert_eq!(parse_cursor("home", "strata_home_G_+000000000000001"), None);
         let n = own_snapshot_name("home", 0);
         assert!(is_own_snapshot("home", &n));
         assert!(!is_own_snapshot("hom", &n));
         assert!(!is_own_snapshot("home", &own_snapshot_name("home_x", 0)));
         assert!(is_own_snapshot("home_x", &own_snapshot_name("home_x", 0)));
+        assert!(!is_own_snapshot("home", "strata_home_abcdefghT123456Z"));
+        assert!(!is_own_snapshot("home", "strata_home_20260101TabcdefZ"));
     }
 }

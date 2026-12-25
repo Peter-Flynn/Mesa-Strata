@@ -8,7 +8,7 @@ use strata_proto::crypto::{Role, TlsEkm};
 pub use strata_proto::local::ADDR_MAX;
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, NAME_MAX, SNAP_MAX, TEXT_MAX, sanitize_text};
 pub use strata_proto::msg::RestoreMode;
-use strata_proto::msg::{BlockGeometry, ErrorCode, ResumePoint, SnapshotInfo, SourceKind};
+use strata_proto::msg::{BlockGeometry, ErrorCode, ResumePoint, SnapshotInfo, SourceInfo, SourceKind};
 use strata_proto::session::Compression;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub enum CResp {
     Authenticated { role: Role },
     Ready { server_gen: u64, head: Option<(String, u64)>, resume: Option<ResumePoint> },
     Busy { retry_after_ms: u32 },
-    Source { name: String, kind: SourceKind, snapshots: u32, newest: Option<SnapshotInfo> },
+    Source(SourceInfo),
     Snapshot(SnapshotInfo),
     ListEnd,
     Committed { snapshot: String },
@@ -72,12 +72,9 @@ impl CReq {
             }
             CReq::Abort => Enc::new(11).finish(),
             CReq::Rebase { source, snapshot } => Enc::new(12).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
-            CReq::BeginBlockBackup { source, geometry, base_gen } => Enc::new(13)
-                .str(source, NAME_MAX)
-                .u64(geometry.size_bytes)
-                .u32(geometry.block_size)
-                .opt_u64(*base_gen)
-                .finish(),
+            CReq::BeginBlockBackup { source, geometry, base_gen } => {
+                Enc::new(13).str(source, NAME_MAX).opt_geometry(Some(*geometry)).opt_u64(*base_gen).finish()
+            }
             CReq::HashRange { source, snapshot, level, start_index, count } => Enc::new(14)
                 .opt_str(source.as_deref(), NAME_MAX)
                 .opt_str(snapshot.as_deref(), SNAP_MAX)
@@ -119,7 +116,7 @@ impl CReq {
             12 => CReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
             13 => CReq::BeginBlockBackup {
                 source: d.str(NAME_MAX)?,
-                geometry: BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? },
+                geometry: d.opt_geometry()?.ok_or(Malformed("missing geometry"))?,
                 base_gen: d.opt_u64()?,
             },
             14 => CReq::HashRange {
@@ -161,9 +158,7 @@ impl CResp {
                 .opt_resume(resume.as_ref())
                 .finish(),
             CResp::Busy { retry_after_ms } => Enc::new(4).u32(*retry_after_ms).finish(),
-            CResp::Source { name, kind, snapshots, newest } => {
-                Enc::new(5).str(name, NAME_MAX).kind(*kind).u32(*snapshots).opt_snapshot(newest.as_ref()).finish()
-            }
+            CResp::Source(s) => Enc::new(5).source_info(s).finish(),
             CResp::Snapshot(s) => Enc::new(6).snapshot(s).finish(),
             CResp::ListEnd => Enc::new(7).finish(),
             CResp::Committed { snapshot } => Enc::new(8).str(snapshot, SNAP_MAX).finish(),
@@ -175,9 +170,9 @@ impl CResp {
             }
             CResp::HashChunk { hashes } => Enc::new(13).hash_chunk(hashes).finish(),
             CResp::CheckpointAck { seq } => Enc::new(14).u64(*seq).finish(),
-            CResp::BlockRestoreReady { size_bytes, block_size } => {
-                Enc::new(15).u64(*size_bytes).u32(*block_size).finish()
-            }
+            CResp::BlockRestoreReady { size_bytes, block_size } => Enc::new(15)
+                .opt_geometry(Some(BlockGeometry { size_bytes: *size_bytes, block_size: *block_size }))
+                .finish(),
         }
     }
 
@@ -196,12 +191,7 @@ impl CResp {
                 CResp::Ready { server_gen, head: name.map(|n| (n, guid)), resume: d.opt_resume()? }
             }
             4 => CResp::Busy { retry_after_ms: d.u32()? },
-            5 => CResp::Source {
-                name: d.str(NAME_MAX)?,
-                kind: d.kind()?,
-                snapshots: d.u32()?,
-                newest: d.opt_snapshot()?,
-            },
+            5 => CResp::Source(d.source_info()?),
             6 => CResp::Snapshot(d.snapshot()?),
             7 => CResp::ListEnd,
             8 => CResp::Committed { snapshot: d.str(SNAP_MAX)? },
@@ -213,7 +203,10 @@ impl CResp {
             }
             13 => CResp::HashChunk { hashes: d.hash_chunk()? },
             14 => CResp::CheckpointAck { seq: d.u64()? },
-            15 => CResp::BlockRestoreReady { size_bytes: d.u64()?, block_size: d.u32()? },
+            15 => {
+                let g = d.opt_geometry()?.ok_or(Malformed("missing geometry"))?;
+                CResp::BlockRestoreReady { size_bytes: g.size_bytes, block_size: g.block_size }
+            }
             _ => return Err(Malformed("unknown response tag")),
         };
         d.finish()?;
@@ -277,6 +270,7 @@ mod tests {
             CResp::Authenticated { role: Role::RestoreOnly },
             CResp::Ready { server_gen: 1, head: Some(("x".into(), 2)), resume: None },
             CResp::Busy { retry_after_ms: 5 },
+            CResp::Source(SourceInfo { name: "home".into(), kind: SourceKind::Dataset, snapshots: 2, newest: None }),
             CResp::Committed { snapshot: "s".into() },
             CResp::error(ErrorCode::Forbidden, "nope"),
             CResp::BlockReady { server_gen: 7, head_snapshot: Some("strata-x-g7".into()), in_progress: true },

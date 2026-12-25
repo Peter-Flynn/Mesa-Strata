@@ -28,7 +28,7 @@ use strata_proto::names::parse_server_snapshot_name;
 
 use crate::config::{DEFAULT_STATE_DIR, SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp};
-use crate::net::NetClient;
+use crate::net::{NetClient, retry_busy};
 use crate::open_helper::{FileStatMeta, OpenClient};
 
 const MAX_LIVE_FILE_RETRIES: usize = 3;
@@ -36,8 +36,7 @@ const MAX_LIVE_FILE_RETRIES: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatCache {
     pub server_gen: u64,
-    #[serde(default)]
-    pub head_snapshot: Option<String>,
+    pub head_snapshot: String,
     pub meta: FileStatMeta,
 }
 
@@ -90,15 +89,14 @@ fn save_stat_cache(state_dir: &Path, source: &str, cache: &StatCache) -> anyhow:
     Ok(())
 }
 
-/// Requires `mtime` to be at least 1 second behind wall-clock `now` so edits landing in the
-/// same coarse filesystem timestamp tick are always re-checked on the next run.
-fn mtime_older_than_one_tick(meta: &FileStatMeta, now: SystemTime) -> bool {
+// Require both `mtime` and `ctime` to be at least 1 second behind wall-clock `now` so edits
+// landing in the same coarse filesystem timestamp tick are always re-checked on the next run.
+fn older_than_one_tick(meta: &FileStatMeta, now: SystemTime) -> bool {
     let Ok(dur) = now.duration_since(UNIX_EPOCH) else {
         return false;
     };
-    let cutoff_sec = dur.as_secs() as i64 - 1;
-    let cutoff_nsec = dur.subsec_nanos() as i64;
-    meta.mtime_sec < cutoff_sec || (meta.mtime_sec == cutoff_sec && meta.mtime_nsec <= cutoff_nsec)
+    let cutoff = (dur.as_secs() as i64 - 1, dur.subsec_nanos() as i64);
+    (meta.mtime_sec, meta.mtime_nsec) <= cutoff && (meta.ctime_sec, meta.ctime_nsec) <= cutoff
 }
 
 fn check_block_head(net: &NetClient, source: &str) -> anyhow::Result<(u64, Option<String>, bool)> {
@@ -116,23 +114,16 @@ fn begin_block(
     base_gen: Option<u64>,
     retry_scale: f64,
 ) -> anyhow::Result<(u64, Option<String>, bool)> {
-    let mut backoff = BusyBackoff::backup(retry_scale);
-    loop {
+    retry_busy(BusyBackoff::backup(retry_scale), "block backup", || {
         match net.call(&CReq::BeginBlockBackup { source: source.into(), geometry, base_gen })? {
             CResp::BlockReady { server_gen, head_snapshot, in_progress } => {
-                return Ok((server_gen, head_snapshot, in_progress));
+                Ok(Ok((server_gen, head_snapshot, in_progress)))
             }
-            CResp::Busy { retry_after_ms } => {
-                let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                    bail!("server stayed busy");
-                };
-                log::info!("server busy; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
-                std::thread::sleep(wait);
-            }
+            CResp::Busy { retry_after_ms } => Ok(Err(retry_after_ms)),
             CResp::Error { code, message } => bail!("server: {code:?}: {message}"),
             other => bail!("unexpected reply {other:?}"),
         }
-    }
+    })
 }
 
 struct FileResyncSource<'a> {
@@ -161,7 +152,7 @@ impl ResyncSource for FileResyncSource<'_> {
         if len == 0 {
             return Ok(true);
         }
-        if !self.is_regular_file || self.is_block_dev || self.seek_data_unsupported {
+        if !self.is_regular_file || self.seek_data_unsupported {
             return Ok(false);
         }
         let end = offset
@@ -301,16 +292,15 @@ pub fn backup_block(
         && net.role() != Some(Role::RestoreOnly)
         && let Some(cache) = &cached
         && cache.server_gen > 0
-        && cache.head_snapshot.is_some()
+        && !cache.head_snapshot.is_empty()
         && let Ok((force_resync, meta)) = open_client.stat_file(source, src)
         && !force_resync
         && meta == cache.meta
-        && mtime_older_than_one_tick(&meta, SystemTime::now())
+        && older_than_one_tick(&meta, SystemTime::now())
         && let Ok((server_gen, head_snapshot, in_progress)) = check_block_head(net, source)
         && !in_progress
         && server_gen == cache.server_gen
-        && head_snapshot.is_some()
-        && head_snapshot == cache.head_snapshot
+        && head_snapshot.as_deref() == Some(cache.head_snapshot.as_str())
     {
         log::info!("{source}: unchanged since gen {}; skipping backup", cache.server_gen);
         return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
@@ -335,10 +325,10 @@ pub fn backup_block(
         && let Some(meta) = opened.stat_meta
         && let Some(cache) = &cached
         && cache.server_gen == server_gen
-        && head_snapshot.is_some()
-        && head_snapshot == cache.head_snapshot
+        && !cache.head_snapshot.is_empty()
+        && head_snapshot.as_deref() == Some(cache.head_snapshot.as_str())
         && cache.meta == meta
-        && mtime_older_than_one_tick(&meta, SystemTime::now())
+        && older_than_one_tick(&meta, SystemTime::now())
     {
         log::info!("{source}: unchanged since gen {server_gen}; skipping backup");
         if matches!(net.call(&CReq::Abort), Ok(CResp::Ok)) {
@@ -441,7 +431,7 @@ pub fn backup_block(
         if let Err(e) = save_stat_cache(
             &opts.state_dir,
             source,
-            &StatCache { server_gen: committed_gen, head_snapshot: Some(snapshot.clone()), meta },
+            &StatCache { server_gen: committed_gen, head_snapshot: snapshot.clone(), meta },
         ) {
             log::warn!("{source}: saving stat cache: {e:#}");
         }
@@ -482,5 +472,26 @@ mod tests {
         assert!(src.is_zero_range(mb, mb).unwrap());
         assert!(!src.is_zero_range(2 * mb, mb).unwrap());
         assert!(src.is_zero_range(3 * mb, mb).unwrap(), "trailing sparse hole must return Ok(true) via ENXIO");
+    }
+
+    #[test]
+    fn older_than_one_tick_checks_both_mtime_and_ctime() {
+        let now = UNIX_EPOCH + std::time::Duration::new(1_700_000_010, 500_000_000);
+        let base = FileStatMeta {
+            dev: 1,
+            ino: 2,
+            size: 4096,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 100,
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 100,
+        };
+        assert!(older_than_one_tick(&base, now));
+
+        let fresh_ctime = FileStatMeta { ctime_sec: 1_700_000_010, ctime_nsec: 100, ..base };
+        assert!(!older_than_one_tick(&fresh_ctime, now));
+
+        let fresh_mtime = FileStatMeta { mtime_sec: 1_700_000_010, mtime_nsec: 100, ..base };
+        assert!(!older_than_one_tick(&fresh_mtime, now));
     }
 }

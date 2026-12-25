@@ -4,9 +4,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
+use strata_proto::local::ADDR_MAX;
 use strata_proto::names::check_name;
 use strata_proto::session::Compression;
-use zeroize::Zeroizing;
+
+pub fn valid_dataset_name(ds: &str) -> bool {
+    !ds.is_empty()
+        && !ds.starts_with('-')
+        && !ds.contains(['@', '#', '\0'])
+        && !ds.chars().any(|c| c.is_control() || c.is_whitespace())
+}
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(untagged)]
@@ -79,7 +86,6 @@ pub const DEFAULT_STATE_DIR: &str = "/var/lib/strata-client";
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ClientConfig {
     pub server: String,
-    #[serde(alias = "serverPubkey")]
     pub server_public_key: String,
     pub name: String,
     pub key_file: Option<PathBuf>,
@@ -113,8 +119,8 @@ impl ClientConfig {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         check_name("client", &self.name).map_err(anyhow::Error::msg)?;
-        if self.server.len() > 255 {
-            bail!("server address too long");
+        if self.server.is_empty() || self.server.len() > ADDR_MAX || self.server.contains('\0') {
+            bail!("invalid server address {:?}", self.server);
         }
         Ed25519PublicKey::parse(&self.server_public_key).map_err(|e| anyhow::anyhow!("bad serverPublicKey: {e}"))?;
         for (name, s) in &self.sources {
@@ -125,7 +131,7 @@ impl ClientConfig {
                 bail!("source {name}: must set exactly one of dataset, file, or device");
             }
             if let Some(ds) = &s.dataset {
-                if ds.is_empty() || ds.starts_with('-') || ds.contains('@') || ds.contains('#') {
+                if !valid_dataset_name(ds) {
                     bail!("source {name}: invalid dataset {ds:?}");
                 }
                 if s.create_snapshots {
@@ -211,9 +217,7 @@ impl ClientConfig {
         } else {
             bail!("no client key provided (set keyFile, --key-file, or --restore-token)");
         };
-        let text =
-            Zeroizing::new(std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?);
-        Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)
+        Ed25519Seed::read_file(&path).with_context(|| format!("reading {}", path.display()))
     }
 }
 
@@ -267,16 +271,39 @@ mod tests {
         assert_eq!(c.compression, Compression::Fast);
         assert!(c.sources["home"].create_snapshots);
 
-        let c_alias: ClientConfig = serde_json::from_value(serde_json::json!({
-            "server": "b:7420",
-            "serverPubkey": spk,
-            "name": "nas2",
-            "compression": "wan",
-            "sources": {}
-        }))
-        .unwrap();
-        c_alias.validate().unwrap();
-        assert_eq!(c_alias.compression, Compression::Wan);
+        assert!(
+            serde_json::from_value::<ClientConfig>(serde_json::json!({
+                "server": "b:7420",
+                "serverPubkey": spk,
+                "name": "nas2",
+                "sources": {}
+            }))
+            .is_err(),
+            "removed serverPubkey alias must be rejected"
+        );
+
+        assert!(
+            serde_json::from_value::<ClientConfig>(serde_json::json!({
+                "server": "",
+                "serverPublicKey": spk,
+                "name": "nas2",
+                "sources": {}
+            }))
+            .unwrap()
+            .validate()
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ClientConfig>(serde_json::json!({
+                "server": "b:7420\0x",
+                "serverPublicKey": spk,
+                "name": "nas2",
+                "sources": {}
+            }))
+            .unwrap()
+            .validate()
+            .is_err()
+        );
 
         assert!(
             serde_json::from_value::<ClientConfig>(serde_json::json!({
@@ -300,6 +327,10 @@ mod tests {
             .validate()
         };
         assert!(check_src(serde_json::json!({"dataset": "-rpool/home"})).is_err());
+        assert!(check_src(serde_json::json!({"dataset": "rpool/home bad"})).is_err());
+        assert!(check_src(serde_json::json!({"dataset": "rpool/home\n"})).is_err());
+        assert!(check_src(serde_json::json!({"dataset": "rpool/home@s1"})).is_err());
+        assert!(check_src(serde_json::json!({"dataset": "rpool/home#bm"})).is_err());
         assert!(check_src(serde_json::json!({"dataset": "rpool/home", "snapshotPattern": "a*"})).is_err());
         assert!(
             check_src(serde_json::json!({"dataset": "rpool/home", "createSnapshots": false, "snapshotPattern": ""}))

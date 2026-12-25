@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -8,7 +9,7 @@ use strata_client::config::ClientConfig;
 use strata_client::net::{NetClient, Settings, serve};
 use strata_client::{backup, interval, restore, spawn};
 use strata_proto::local::LocalSock;
-use strata_proto::msg::SourceKind;
+use strata_proto::msg::{SourceKind, format_snapshots_table};
 
 #[derive(Parser)]
 #[command(name = "strata", about = "Strata backup client")]
@@ -16,7 +17,7 @@ struct Args {
     #[arg(long, default_value = "/etc/strata/client.json")]
     config: PathBuf,
     /// Override the client's Ed25519 private key file (e.g. an offline recovery key).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "restore_token")]
     key_file: Option<PathBuf>,
     /// Authenticate with an ephemeral Crockford Base32 restore token ("-" reads from stdin).
     #[arg(long)]
@@ -62,14 +63,18 @@ enum Cmd {
     },
 }
 
-fn reap_child(net: NetClient, child: Option<std::process::Child>, kill: bool) {
+fn reap_child(net: NetClient, mut child: std::process::Child) {
     drop(net);
-    if let Some(mut c) = child {
-        if kill {
-            let _ = c.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => break,
         }
-        let _ = c.wait();
     }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn with_net_child<T>(
@@ -80,7 +85,7 @@ fn with_net_child<T>(
     let (net, child) = spawn::spawn_net_child(&std::env::current_exe()?, &["net-child"], cfg, &seed)?;
     drop(seed);
     let res = f(&net);
-    reap_child(net, Some(child), res.is_err());
+    reap_child(net, child);
     res
 }
 
@@ -106,6 +111,8 @@ fn run_backup(
 fn main() -> anyhow::Result<()> {
     // SAFETY: First call in main() during single-threaded startup before spawning any threads.
     let fds = unsafe { strata_proto::sd::listen_fds() };
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .context("disabling core dumps")?;
     strata_client::init_logging();
     let args = Args::parse();
     match args.cmd {
@@ -157,7 +164,7 @@ fn main() -> anyhow::Result<()> {
             let cfg = ClientConfig::load(&args.config)?;
             let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
             let snaps = with_net_child(&cfg, seed, |net| restore::list_snapshots(net, &source))?;
-            print!("{}", restore::snapshots_table(&snaps));
+            print!("{}", format_snapshots_table(&snaps));
             Ok(())
         }
         Cmd::Restore { source, snapshot, target, delta, replace, yes, full } => {
@@ -189,10 +196,9 @@ fn main() -> anyhow::Result<()> {
                     let (path, _) = restore_block(net, cfg.sources.get(&source), &bopts)?;
                     Ok(path.display().to_string())
                 } else {
-                    let src = cfg.source(&source)?;
                     let zfs = strata_zfs::Real::default();
-                    let opts = restore::RestoreOpts { source, snapshot, target, replace, yes, full };
-                    restore::restore(&zfs, net, src, &opts)
+                    let opts = restore::RestoreOpts { source: source.clone(), snapshot, target, replace, yes, full };
+                    restore::restore(&zfs, net, cfg.sources.get(&source), &opts)
                 }
             })?;
             println!("{out}");

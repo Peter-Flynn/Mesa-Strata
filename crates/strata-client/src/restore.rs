@@ -2,17 +2,18 @@
 //! (normally root), with all network traffic in an unprivileged network-half child.
 
 use std::io::BufRead;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use strata_proto::BusyBackoff;
 use strata_proto::crypto::Role;
-use strata_proto::msg::{ErrorCode, SnapshotInfo, SourceInfo, format_snapshots_table, format_sources_table};
+use strata_proto::msg::{ErrorCode, SnapshotInfo, SourceInfo, format_sources_table};
 use strata_proto::names::{unix_now, utc_compact};
 use strata_zfs::{DsType, RecvOpts, Zfs};
 
-use crate::config::SourceConfig;
+use crate::config::{SourceConfig, valid_dataset_name};
 use crate::ipc::{CReq, CResp};
-use crate::net::NetClient;
+use crate::net::{NetClient, retry_busy};
 
 pub fn list_snapshots(net: &NetClient, source: &str) -> anyhow::Result<Vec<SnapshotInfo>> {
     Ok(net
@@ -30,15 +31,11 @@ pub fn sources_table(net: &NetClient) -> anyhow::Result<String> {
         .list(&CReq::ListSources)?
         .into_iter()
         .filter_map(|r| match r {
-            CResp::Source { name, kind, snapshots, newest } => Some(SourceInfo { name, kind, snapshots, newest }),
+            CResp::Source(s) => Some(s),
             _ => None,
         })
         .collect();
     Ok(format_sources_table(&rows))
-}
-
-pub fn snapshots_table(snaps: &[SnapshotInfo]) -> String {
-    format_snapshots_table(snaps)
 }
 
 pub struct RestoreOpts {
@@ -70,33 +67,56 @@ pub(crate) fn select_snapshot<'a>(
 
 pub fn source_kind(net: &NetClient, source: &str) -> anyhow::Result<Option<strata_proto::msg::SourceKind>> {
     for r in net.list(&CReq::ListSources)? {
-        if let CResp::Source { name, kind, .. } = r
-            && name == source
+        if let CResp::Source(s) = r
+            && s.name == source
         {
-            return Ok(Some(kind));
+            return Ok(Some(s.kind));
         }
     }
     Ok(None)
 }
 
-pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOpts) -> anyhow::Result<String> {
+pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &RestoreOpts) -> anyhow::Result<String> {
     if o.replace && net.role() == Some(Role::RestoreOnly) {
         bail!(
             "--replace requires a ReadWrite key to rebase server history; \
              restore to a new --target dataset instead or authenticate with a ReadWrite key"
         );
     }
-    let ds = src.dataset.as_deref().with_context(|| format!("source {} is not a dataset source", o.source))?;
-    if o.replace && o.target.as_deref() == Some(ds) {
-        bail!("--target cannot equal {ds} with --replace; omit --target to stage into a temporary dataset");
+    if let Some(t) = o.target.as_deref()
+        && !valid_dataset_name(t)
+    {
+        bail!("invalid --target dataset {t:?}");
     }
+    let ds = match src {
+        Some(s) => Some(s.dataset.as_deref().with_context(|| format!("source {} is not a dataset source", o.source))?),
+        None => None,
+    };
+    if o.replace && ds.is_none() {
+        bail!("--replace requires source {:?} to be configured in client.json", o.source);
+    }
+    if o.replace && o.target.as_deref() == ds {
+        let ds_name = ds.unwrap();
+        bail!("--target cannot equal {ds_name} with --replace; omit --target to stage into a temporary dataset");
+    }
+    let allow_raw = src.is_some_and(|s| s.raw);
     let snaps = list_snapshots(net, &o.source)?;
     let s = select_snapshot(&snaps, &o.source, o.snapshot.as_deref())?;
-    let target = o.target.clone().unwrap_or_else(|| format!("{ds}-restore-g{}", s.generation));
+    let target = match &o.target {
+        Some(t) => t.clone(),
+        None => {
+            let ds =
+                ds.with_context(|| format!("source {:?} is not in client.json; pass --target <dataset>", o.source))?;
+            format!("{ds}-restore-g{}", s.generation)
+        }
+    };
     if zfs.exists(&target)? {
         bail!("{target} already exists; pick another --target");
     }
-    if o.replace && zfs.exists(ds)? {
+    if o.replace
+        && let Some(ds) = ds
+        && zfs.exists(ds)?
+    {
         let kids = zfs.children(ds)?;
         if !kids.is_empty() {
             bail!(
@@ -106,7 +126,10 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOp
         }
     }
     let mut base = None;
-    if !o.full && zfs.exists(ds)? {
+    if !o.full
+        && let Some(ds) = ds
+        && zfs.exists(ds)?
+    {
         let local = zfs.snapshots(ds, &[])?;
         let older = snaps.iter().take_while(|x| x.name != s.name);
         base = older
@@ -115,41 +138,49 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: &SourceConfig, o: &RestoreOp
     }
     // Keep target unmounted during --replace so it never mounts before local_props (canmount,
     // mountpoint) are re-applied onto `ds`; raw streams also arrive with keys unloaded.
-    let no_mount = o.replace || src.raw;
-    let mut backoff = BusyBackoff::restore(1.0);
-    loop {
-        let base_ref = base.as_ref().map(|(srv, loc)| (*srv, loc.as_str()));
-        match receive(zfs, net, &o.source, src, &target, s, base_ref, no_mount)? {
-            Ok(()) => break,
-            Err(Refused::NotAncestor) if base.is_some() => {
-                log::info!("the shared snapshot is not an ancestor of {}; restoring the full snapshot", s.name);
-                base = None;
+    let no_mount = o.replace || allow_raw;
+    retry_busy(BusyBackoff::restore(1.0), "restore", || {
+        loop {
+            let base_ref = base.as_ref().map(|(srv, loc)| (*srv, loc.as_str()));
+            match receive(zfs, net, &o.source, allow_raw, &target, s, base_ref, no_mount)? {
+                Ok(()) => return Ok(Ok(())),
+                Err(Refused::NotAncestor) if base.is_some() => {
+                    log::info!("the shared snapshot is not an ancestor of {}; restoring the full snapshot", s.name);
+                    base = None;
+                }
+                Err(Refused::NotAncestor) => bail!("restore failed: the server refused the incremental base"),
+                Err(Refused::Busy(retry_after_ms)) => return Ok(Err(retry_after_ms)),
+                Err(Refused::Other(e)) => bail!("restore failed: {e}"),
             }
-            Err(Refused::NotAncestor) => bail!("restore failed: the server refused the incremental base"),
-            Err(Refused::Busy(retry_after_ms)) => {
-                let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                    bail!("server stayed busy during restore");
-                };
-                log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
-                std::thread::sleep(wait);
-            }
-            Err(Refused::Other(e)) => bail!("restore failed: {e}"),
         }
-    }
+    })?;
     eprintln!("restored {}@{} into {target}", o.source, s.name);
     if o.replace {
-        let not_carried = replace(zfs, ds, &target, o.yes, src.raw)?;
+        let ds = ds.unwrap();
+        let report = replace(zfs, ds, &target, o.yes, allow_raw)?;
         eprintln!("{ds} now holds {}@{}", o.source, s.name);
-        if src.raw {
+        if allow_raw {
             eprintln!("{ds} is encrypted: run `zfs load-key {ds}` and `zfs mount {ds}`");
         }
-        rebase(zfs, net, &o.source, src, s)?;
-        if !not_carried.is_empty() {
-            bail!("{ds} was replaced, but these properties could not be carried over: {}", not_carried.join(", "));
+        rebase(zfs, net, &o.source, ds, s)?;
+        if let Some(e) = report.mount_err {
+            if !report.not_carried.is_empty() {
+                bail!(
+                    "{ds} was replaced and rebased, but mounting failed ({e:#}) and these properties could not be carried over: {}",
+                    report.not_carried.join(", ")
+                );
+            }
+            return Err(e.context(format!("{ds} was replaced and rebased, but mounting failed")));
+        }
+        if !report.not_carried.is_empty() {
+            bail!(
+                "{ds} was replaced, but these properties could not be carried over: {}",
+                report.not_carried.join(", ")
+            );
         }
         return Ok(ds.to_string());
     }
-    if src.raw {
+    if allow_raw {
         eprintln!("{target} is encrypted: run `zfs load-key {target}` and `zfs mount {target}`");
     }
     Ok(target)
@@ -166,7 +197,7 @@ fn receive(
     zfs: &dyn Zfs,
     net: &NetClient,
     source: &str,
-    src: &SourceConfig,
+    allow_raw: bool,
     target: &str,
     s: &SnapshotInfo,
     base: Option<(&SnapshotInfo, &str)>,
@@ -181,11 +212,11 @@ fn receive(
     let zopts = strata_zfs::ZValidateOpts {
         fromguid: base.map_or(0, |b| b.0.guid),
         toguid: Some(s.guid),
-        allow_raw: src.raw,
+        allow_raw,
         drop_to_nobody: true,
     };
     let zval = strata_zfs::ZValidate::spawn(&zopts, pipe1_r, rx.stdin).context("spawning strata-zvalidate")?;
-    let mut job = rx.job;
+    let job = rx.job;
     net.send(
         &CReq::Restore { source: source.to_string(), snapshot: s.name.clone(), from: base.map(|b| b.0.name.clone()) },
         Some(&pipe1_w),
@@ -196,12 +227,12 @@ fn receive(
     let zstatus = if matches!(reply, CResp::Restored) {
         zval.wait().context("waiting for strata-zvalidate")?
     } else {
-        zval.wait_graceful(std::time::Duration::from_secs(5)).context("waiting for strata-zvalidate")?
+        zval.wait_graceful(Duration::from_secs(5)).context("waiting for strata-zvalidate")?
     };
-    if zstatus != strata_zfs::ZValidateStatus::Ok {
-        job.kill();
-    }
-    let recv = job.wait();
+    // `zval` has closed pipe2.w; reap `zfs receive` gracefully so its stderr is preserved when it
+    // exited mid-stream (e.g. ENOSPC) rather than masked as a `strata-zvalidate` broken-pipe error.
+    let recv =
+        if zstatus == strata_zfs::ZValidateStatus::Ok { job.wait() } else { job.wait_graceful(Duration::from_secs(5)) };
     if let CResp::Busy { retry_after_ms } = reply {
         return Ok(Err(Refused::Busy(retry_after_ms)));
     }
@@ -211,10 +242,20 @@ fn receive(
     match zstatus {
         strata_zfs::ZValidateStatus::Ok => {}
         strata_zfs::ZValidateStatus::Invalid(msg) => {
+            if msg.starts_with("stdout:")
+                && let Err(e) = recv
+            {
+                return Err(anyhow::Error::from(e).context("zfs receive"));
+            }
             return Ok(Err(Refused::Other(format!("Validation: restore stream refused: {msg}"))));
         }
         strata_zfs::ZValidateStatus::Truncated => {
             if let CResp::Error { code, message } = reply {
+                if message.starts_with("validator pipe closed:")
+                    && let Err(e) = recv
+                {
+                    return Err(anyhow::Error::from(e).context("zfs receive"));
+                }
                 return Ok(Err(Refused::Other(format!("{code:?}: {message}"))));
             }
             return Ok(Err(Refused::Other("Validation: restore stream ended before DRR_END".into())));
@@ -233,8 +274,7 @@ fn receive(
 /// first and the cursor bookmark comes second: if the client stops in between, `s` is
 /// still a local snapshot with the GUID the server reports, and the next backup bookmarks
 /// it itself. The local copy of `s` goes last, because the client keeps no snapshots.
-fn rebase(zfs: &dyn Zfs, net: &NetClient, source: &str, src: &SourceConfig, s: &SnapshotInfo) -> anyhow::Result<()> {
-    let ds = src.dataset.as_deref().with_context(|| format!("source {source} is not a dataset source"))?;
+fn rebase(zfs: &dyn Zfs, net: &NetClient, source: &str, ds: &str, s: &SnapshotInfo) -> anyhow::Result<()> {
     match net.call(&CReq::Rebase { source: source.to_string(), snapshot: s.name.clone() })? {
         CResp::Ok => {}
         CResp::Error { code, message } => bail!(
@@ -283,20 +323,26 @@ fn mount_if_mountable(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<()> {
     zfs.mount(ds).with_context(|| format!("mounting {ds} after replace"))
 }
 
+struct ReplaceReport {
+    not_carried: Vec<String>,
+    mount_err: Option<anyhow::Error>,
+}
+
 /// Swaps the restored `target` into `ds`'s place. Order: snapshot `ds`'s local properties and
 /// `zfs allow` delegations, unmount `ds` only if currently mounted (a busy dataset aborts
 /// here before any mutation), mark `ds` `canmount=noauto`, rename `ds` aside to `old`, rename
 /// `target` into `ds`, promote `ds` if `target` was an incremental clone of `ds` (so `ds`
 /// owns shared history and `zfs destroy -r <old>` succeeds), re-apply `zfs allow` delegations
-/// onto `ds` (rolling back cleanly on failure), carry local properties over (applying
-/// `canmount` before `mountpoint`), then mount `ds` only if it was previously mounted.
-fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyhow::Result<Vec<String>> {
+/// onto `ds` (rolling back cleanly on failure), carry local properties over (holding
+/// `canmount=noauto` temporarily when `!was_mounted || raw` so `zfs set mountpoint=...` never
+/// auto-mounts), then mount `ds` only if it was previously mounted (deferring any mount error
+/// so `rebase()` always runs first).
+fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyhow::Result<ReplaceReport> {
     if !zfs.exists(ds)? {
         zfs.rename(target, ds)?;
-        if !raw && zfs.dataset_type(ds)? == DsType::Filesystem {
-            mount_if_mountable(zfs, ds)?;
-        }
-        return Ok(Vec::new());
+        let mount_err =
+            if !raw && zfs.dataset_type(ds)? == DsType::Filesystem { mount_if_mountable(zfs, ds).err() } else { None };
+        return Ok(ReplaceReport { not_carried: Vec::new(), mount_err });
     }
     let stamp = utc_compact(unix_now());
     let mut old = format!("{ds}-strata-old-{stamp}");
@@ -363,23 +409,80 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyho
         }
     }
     let mut failed = Vec::new();
-    // Apply `canmount` before `mountpoint` so a `noauto`/`off` dataset is not mounted while
-    // re-applying properties.
-    for (k, v) in props.iter().filter(|(k, _)| k == "canmount") {
-        if let Err(e) = zfs.set_props(ds, &[(k, v)]) {
-            failed.push(format!("{k}={v} ({e})"));
+    let orig_canmount = props.iter().find(|(k, _)| k == "canmount").map(|(_, v)| v.as_str());
+    let temp_noauto = is_fs && (!was_mounted || raw);
+    if temp_noauto {
+        // Suppress OpenZFS auto-mount on `zfs set mountpoint=...` while keeping the dataset
+        // unmounted (`!was_mounted`) or avoiding key-unloaded mount failures (`raw`).
+        if let Err(e) = zfs.set_props(ds, &[("canmount", "noauto")]) {
+            failed.push(format!("canmount=noauto ({e})"));
         }
+    } else if let Some(v) = orig_canmount
+        && let Err(e) = zfs.set_props(ds, &[("canmount", v)])
+    {
+        failed.push(format!("canmount={v} ({e})"));
     }
     for (k, v) in props.iter().filter(|(k, _)| k != "canmount" && !NOT_CARRIED.contains(&k.as_str())) {
         if let Err(e) = zfs.set_props(ds, &[(k, v)]) {
             failed.push(format!("{k}={v} ({e})"));
         }
     }
-    if was_mounted && !raw {
-        mount_if_mountable(zfs, ds)?;
+    if temp_noauto {
+        if let Some(v) = orig_canmount {
+            if let Err(e) = zfs.set_props(ds, &[("canmount", v)]) {
+                failed.push(format!("canmount={v} ({e})"));
+            }
+        } else if let Err(e) = zfs.inherit(ds, "canmount") {
+            failed.push(format!("inherit canmount ({e})"));
+        }
     }
+    let mount_err = if was_mounted && !raw { mount_if_mountable(zfs, ds).err() } else { None };
     eprintln!(
         "the previous contents of {ds} are in {old} (canmount=noauto); delete it with `zfs destroy -r {old}` once you no longer need it"
     );
-    Ok(failed)
+    Ok(ReplaceReport { not_carried: failed, mount_err })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_proto::local::LocalSock;
+    use strata_zfs::Fake;
+
+    #[test]
+    fn restore_validates_target_and_replace_restores_canmount_without_mounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let z = Fake::open(dir.path()).unwrap();
+        z.create_pool("rpool").unwrap();
+        z.create("rpool/home", &[("mountpoint", "/mnt/home")]).unwrap();
+        z.unmount("rpool/home").unwrap();
+        z.create("rpool/home-restore-g1", &[]).unwrap();
+        z.unmount("rpool/home-restore-g1").unwrap();
+
+        // Inherited `canmount` (not set locally) must stay inherited (not stuck at `noauto`)
+        // and dataset must remain unmounted after replace.
+        let rep = replace(&z, "rpool/home", "rpool/home-restore-g1", true, false).unwrap();
+        assert!(rep.not_carried.is_empty(), "{:?}", rep.not_carried);
+        assert!(rep.mount_err.is_none());
+        assert_eq!(z.get_prop("rpool/home", "mounted").unwrap().as_deref(), Some("no"));
+        assert!(!z.local_props("rpool/home").unwrap().iter().any(|(k, _)| k == "canmount"));
+        assert_eq!(z.get_prop("rpool/home", "mountpoint").unwrap().as_deref(), Some("/mnt/home"));
+
+        let (a, _b) = LocalSock::pair().unwrap();
+        let net = NetClient::new(a);
+        for bad in ["-rpool/x", "rpool/x@s1", "rpool/x y"] {
+            let opts = RestoreOpts {
+                source: "home".into(),
+                snapshot: None,
+                target: Some(bad.into()),
+                replace: false,
+                yes: true,
+                full: false,
+            };
+            assert!(restore(&z, &net, None, &opts).is_err(), "{bad:?} must be rejected");
+        }
+        let no_src_replace =
+            RestoreOpts { source: "home".into(), snapshot: None, target: None, replace: true, yes: true, full: false };
+        assert!(restore(&z, &net, None, &no_src_replace).is_err());
+    }
 }

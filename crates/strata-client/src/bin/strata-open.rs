@@ -1,11 +1,9 @@
 use std::os::fd::AsFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use rustix::process::Gid;
 use strata_client::open_helper::{OpenServer, is_connected_socket, lookup_user};
 use strata_proto::local::{LocalListener, LocalSock};
 
@@ -39,14 +37,7 @@ fn main() -> anyhow::Result<()> {
     let Some(path) = args.socket else {
         anyhow::bail!("no socket passed by systemd and no --socket given");
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let listener = LocalListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
-    if rustix::process::geteuid().is_root() {
-        rustix::fs::chown(&path, None, Some(Gid::from_raw(client_gid)))
-            .with_context(|| format!("chown {}", path.display()))?;
-    }
+    let listener = LocalListener::bind_group(&path, Some(client_gid), 0o660)
+        .with_context(|| format!("binding {}", path.display()))?;
     server.serve_listener(listener)
 }
