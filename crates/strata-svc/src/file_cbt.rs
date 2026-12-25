@@ -61,8 +61,8 @@ pub struct FileIdentity {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileDirtyPlan {
-    pub candidate_dirty_blocks: Vec<u64>,
-    pub sparse_blocks: Vec<u64>,
+    pub candidate_dirty: BlockMask,
+    pub newly_sparse: BlockMask,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,7 +333,7 @@ pub fn intersect_extents_with_dirty_bitmap(
         // Clamp valid allocated data to `eff_vdl`: bytes at `eff_vdl..file_size` always read as
         // zero even when NTFS/ReFS retains clean LCNs after truncate + re-extend without TRIM.
         if file_start >= eff_vdl_128 {
-            continue;
+            break;
         }
         let ext_bytes = u128::from(run.vcn_end - run.vcn_start).saturating_mul(cs);
         let file_end = file_start.saturating_add(ext_bytes).min(eff_vdl_128);
@@ -437,9 +437,11 @@ pub fn intersect_extents_with_dirty_bitmap(
     // `FSCTL_SET_ZERO_DATA` or a mid-block `valid_data_length` boundary can make part of a block
     // logically zero without dirtying the remaining allocated clusters; hash-check partially-sparse
     // blocks via `candidate_dirty` so newly punched holes and VDL boundaries are never missed.
-    let mut partially_sparse = has_allocated.clone();
-    partially_sparse.intersect_with(&has_sparse);
-    candidate_dirty.union_with(&partially_sparse);
+    // Reuse `has_sparse` in place and drop it before allocating `newly_sparse` so at most 3 masks
+    // are live simultaneously (<= 24 MiB on a 4 TiB file at 64 KiB blocks).
+    has_sparse.intersect_with(&has_allocated);
+    candidate_dirty.union_with(&has_sparse);
+    drop(has_sparse);
 
     if eff_vdl > prev_file_size {
         if prev_file_size > 0 && !prev_file_size.is_multiple_of(file_bs_u64) {
@@ -454,12 +456,30 @@ pub fn intersect_extents_with_dirty_bitmap(
         }
     }
 
-    let candidate_dirty_blocks: Vec<u64> = candidate_dirty.iter_set().collect();
-    let mut sparse_mask = BlockMask::all_set(n_file_blocks);
-    sparse_mask.difference_with(&has_allocated);
-    let sparse_blocks: Vec<u64> = sparse_mask.iter_set().collect();
+    // Only blocks that transitioned from allocated (within `prev_file_size`) to fully sparse/post-VDL
+    // can hold non-zero data on the server; already-sparse holes and newly extended sparse tails
+    // require zero L1/L0 RPCs.
+    let mut newly_sparse = BlockMask::empty(n_file_blocks);
+    let prev_limit = u128::from(prev_file_size.min(file_size));
+    if prev_limit > 0 {
+        for run in &prev_runs {
+            let file_start = u128::from(run.vcn_start).saturating_mul(cs);
+            if file_start >= prev_limit {
+                break;
+            }
+            let ext_bytes = u128::from(run.vcn_end - run.vcn_start).saturating_mul(cs);
+            let file_end = file_start.saturating_add(ext_bytes).min(prev_limit);
+            if file_end <= file_start {
+                continue;
+            }
+            let first_fb = (file_start / file_bs) as u64;
+            let last_fb = ((file_end - 1) / file_bs) as u64;
+            newly_sparse.set_range(first_fb, last_fb.saturating_add(1));
+        }
+        newly_sparse.difference_with(&has_allocated);
+    }
 
-    FileDirtyPlan { candidate_dirty_blocks, sparse_blocks }
+    FileDirtyPlan { candidate_dirty, newly_sparse }
 }
 
 #[cfg(test)]
@@ -469,6 +489,10 @@ mod tests {
     const BS_64K: u32 = 65_536;
     const BS_128K: u32 = 131_072;
     const CLUS_4K: u64 = 4_096;
+
+    fn bits(mask: &BlockMask) -> Vec<u64> {
+        mask.iter_set().collect()
+    }
 
     #[test]
     fn four_kib_clusters_and_misaligned_lcns_straddling_64k_boundaries() {
@@ -484,8 +508,8 @@ mod tests {
         let p0 = intersect_extents_with_dirty_bitmap(
             file_size, file_size, BS_64K, CLUS_4K, &extents, &extents, file_size, &vol,
         );
-        assert_eq!(p0.candidate_dirty_blocks, vec![0]);
-        assert!(p0.sparse_blocks.is_empty());
+        assert_eq!(bits(&p0.candidate_dirty), vec![0]);
+        assert!(!p0.newly_sparse.has_any_set());
 
         // Dirty vol block 1 -> straddles file blocks 0 and 1.
         let mut vol = BlockMask::empty(32);
@@ -493,8 +517,8 @@ mod tests {
         let p1 = intersect_extents_with_dirty_bitmap(
             file_size, file_size, BS_64K, CLUS_4K, &extents, &extents, file_size, &vol,
         );
-        assert_eq!(p1.candidate_dirty_blocks, vec![0, 1]);
-        assert!(p1.sparse_blocks.is_empty());
+        assert_eq!(bits(&p1.candidate_dirty), vec![0, 1]);
+        assert!(!p1.newly_sparse.has_any_set());
 
         // Dirty vol block 2 + vol block 11 -> file blocks 1 and 3.
         let mut vol = BlockMask::empty(32);
@@ -503,20 +527,21 @@ mod tests {
         let p2 = intersect_extents_with_dirty_bitmap(
             file_size, file_size, BS_64K, CLUS_4K, &extents, &extents, file_size, &vol,
         );
-        assert_eq!(p2.candidate_dirty_blocks, vec![1, 3]);
-        assert!(p2.sparse_blocks.is_empty());
+        assert_eq!(bits(&p2.candidate_dirty), vec![1, 3]);
+        assert!(!p2.newly_sparse.has_any_set());
 
         // 128 KiB file block size with dirty vol block 2 + 11 -> file blocks 0 and 1.
         let p128 = intersect_extents_with_dirty_bitmap(
             file_size, file_size, BS_128K, CLUS_4K, &extents, &extents, file_size, &vol,
         );
-        assert_eq!(p128.candidate_dirty_blocks, vec![0, 1]);
-        assert!(p128.sparse_blocks.is_empty());
+        assert_eq!(bits(&p128.candidate_dirty), vec![0, 1]);
+        assert!(!p128.newly_sparse.has_any_set());
     }
 
     #[test]
-    fn sparse_holes_partial_sparse_blocks_and_trailing_sparse_tail() {
+    fn sparse_holes_partial_sparse_blocks_and_newly_punched_holes() {
         let file_size = 5 * u64::from(BS_64K);
+        let prev_all_alloc = vec![RetrievalExtent { vcn_start: 0, cluster_count: 80, lcn: Some(32) }];
         let extents = vec![
             RetrievalExtent { vcn_start: 0, cluster_count: 16, lcn: Some(32) },
             RetrievalExtent { vcn_start: 16, cluster_count: 24, lcn: None },
@@ -524,12 +549,27 @@ mod tests {
             RetrievalExtent { vcn_start: 48, cluster_count: 16, lcn: None },
         ];
 
+        // Unchanged sparse holes incur zero `newly_sparse` work; partially sparse block 2 is hash-checked.
         let clean = BlockMask::empty(16);
         let p_clean = intersect_extents_with_dirty_bitmap(
             file_size, file_size, BS_64K, CLUS_4K, &extents, &extents, file_size, &clean,
         );
-        assert_eq!(p_clean.candidate_dirty_blocks, vec![2]);
-        assert_eq!(p_clean.sparse_blocks, vec![1, 3, 4]);
+        assert_eq!(bits(&p_clean.candidate_dirty), vec![2]);
+        assert!(!p_clean.newly_sparse.has_any_set());
+
+        // Punching previously allocated blocks [1, 3, 4] marks only those blocks as `newly_sparse`.
+        let p_punched = intersect_extents_with_dirty_bitmap(
+            file_size,
+            file_size,
+            BS_64K,
+            CLUS_4K,
+            &extents,
+            &prev_all_alloc,
+            file_size,
+            &clean,
+        );
+        assert_eq!(bits(&p_punched.candidate_dirty), vec![2]);
+        assert_eq!(bits(&p_punched.newly_sparse), vec![1, 3, 4]);
 
         let mut dirty = BlockMask::empty(16);
         dirty.set(2);
@@ -537,8 +577,8 @@ mod tests {
         let p_dirty = intersect_extents_with_dirty_bitmap(
             file_size, file_size, BS_64K, CLUS_4K, &extents, &extents, file_size, &dirty,
         );
-        assert_eq!(p_dirty.candidate_dirty_blocks, vec![0, 2]);
-        assert_eq!(p_dirty.sparse_blocks, vec![1, 3, 4]);
+        assert_eq!(bits(&p_dirty.candidate_dirty), vec![0, 2]);
+        assert!(!p_dirty.newly_sparse.has_any_set());
     }
 
     #[test]
@@ -562,8 +602,8 @@ mod tests {
             new_size,
             &clean,
         );
-        assert_eq!(plan.candidate_dirty_blocks, vec![1, 2, 4]);
-        assert_eq!(plan.sparse_blocks, vec![3]);
+        assert_eq!(bits(&plan.candidate_dirty), vec![1, 2, 4]);
+        assert!(!plan.newly_sparse.has_any_set());
 
         // Exact block-aligned prev_size does NOT force-mark block 0 when clean and LCN unchanged.
         let aligned_prev = u64::from(BS_64K);
@@ -578,8 +618,8 @@ mod tests {
             new_size,
             &clean,
         );
-        assert_eq!(plan_aligned.candidate_dirty_blocks, vec![1, 2, 4]);
-        assert_eq!(plan_aligned.sparse_blocks, vec![3]);
+        assert_eq!(bits(&plan_aligned.candidate_dirty), vec![1, 2, 4]);
+        assert!(!plan_aligned.newly_sparse.has_any_set());
 
         let empty = intersect_extents_with_dirty_bitmap(0, prev_size, BS_64K, CLUS_4K, &[], &prev_extents, 0, &clean);
         assert_eq!(empty, FileDirtyPlan::default());
@@ -619,12 +659,12 @@ mod tests {
             file_size,
             &clean,
         );
-        assert_eq!(plan.candidate_dirty_blocks, vec![0, 1, 3, 4]);
-        assert!(plan.sparse_blocks.is_empty());
+        assert_eq!(bits(&plan.candidate_dirty), vec![0, 1, 3, 4]);
+        assert!(!plan.newly_sparse.has_any_set());
     }
 
     #[test]
-    fn valid_data_length_below_file_size_routes_post_vdl_to_sparse_and_boundary_to_candidate() {
+    fn valid_data_length_below_file_size_routes_post_vdl_to_newly_sparse_and_boundary_to_candidate() {
         // 5 * 64 KiB file with identical clean LCNs and an all-zero CBT bitmap, after NTFS/ReFS
         // truncate + re-extend reusing clean clusters without TRIM (`VDL = 1 * 64 KiB + 4 KiB`).
         let file_size = 5 * u64::from(BS_64K);
@@ -636,15 +676,21 @@ mod tests {
             intersect_extents_with_dirty_bitmap(file_size, file_size, BS_64K, CLUS_4K, &extents, &extents, vdl, &clean);
         // Block 0: completely below VDL and clean -> skipped.
         // Block 1: straddles VDL (4 KiB valid + 60 KiB post-VDL zero) -> candidate_dirty.
-        // Blocks 2, 3, 4: fully post-VDL -> sparse_blocks (server non-zero blocks get Discard).
-        assert_eq!(plan.candidate_dirty_blocks, vec![1]);
-        assert_eq!(plan.sparse_blocks, vec![2, 3, 4]);
+        // Blocks 2, 3, 4: previously valid, now post-VDL -> newly_sparse (server non-zero blocks get Discard).
+        assert_eq!(bits(&plan.candidate_dirty), vec![1]);
+        assert_eq!(bits(&plan.newly_sparse), vec![2, 3, 4]);
 
-        // VDL == 0 routes every block of a non-empty file to sparse_blocks.
+        // Subsequent idle run at the same VDL skips already-post-VDL blocks 2, 3, 4.
+        let plan_repeat =
+            intersect_extents_with_dirty_bitmap(file_size, vdl, BS_64K, CLUS_4K, &extents, &extents, vdl, &clean);
+        assert_eq!(bits(&plan_repeat.candidate_dirty), vec![1]);
+        assert!(!plan_repeat.newly_sparse.has_any_set());
+
+        // VDL == 0 routes every previously-valid block of a non-empty file to newly_sparse.
         let plan_zero_vdl =
             intersect_extents_with_dirty_bitmap(file_size, file_size, BS_64K, CLUS_4K, &extents, &extents, 0, &clean);
-        assert!(plan_zero_vdl.candidate_dirty_blocks.is_empty());
-        assert_eq!(plan_zero_vdl.sparse_blocks, vec![0, 1, 2, 3, 4]);
+        assert!(!plan_zero_vdl.candidate_dirty.has_any_set());
+        assert_eq!(bits(&plan_zero_vdl.newly_sparse), vec![0, 1, 2, 3, 4]);
     }
 
     #[test]

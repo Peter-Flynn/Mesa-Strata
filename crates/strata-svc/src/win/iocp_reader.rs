@@ -17,6 +17,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use strata_blockio::resync::ResyncSource;
@@ -49,6 +50,7 @@ const SLOT_BUF_BYTES: usize = DEFAULT_MAX_RUN_BYTES as usize;
 const BITMAP_CHUNK_BYTES: usize = 1024 * 1024;
 const READ_KEY: usize = 1;
 const WAKE_KEY: usize = 2;
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeGeometry {
@@ -116,6 +118,13 @@ struct SharedState {
     mu: Mutex<QueueState>,
     cv: Condvar,
     cancel: AtomicBool,
+    ext_cancel: Arc<AtomicBool>,
+}
+
+impl SharedState {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) || self.ext_cancel.load(Ordering::Acquire)
+    }
 }
 
 struct InFlightSlot {
@@ -362,28 +371,18 @@ fn read_sync_range(
     // was asserted above, `read_len` is sector-aligned, and `ov` stays pinned behind `UnsafeCell`
     // until `GetOverlappedResult` completes below.
     let ok = unsafe { ReadFile(file_handle, buf.as_mut_ptr().add(dst_off), read_len as u32, null_mut(), ov_ptr) };
-    let mut transferred = 0u32;
-    if ok != 0 {
-        // SAFETY: `file_handle` is open, `ov_ptr` points to the pinned `UnsafeCell<OVERLAPPED>`
-        // passed to `ReadFile` above, and `transferred` is a writable stack local.
+    let err = if ok != 0 { 0 } else { last_win32_error() };
+    if ok != 0 || err == ERROR_IO_PENDING {
+        let mut transferred = 0u32;
+        // SAFETY: `file_handle` is open, `ov_ptr` remains pinned in `UnsafeCell` until
+        // `GetOverlappedResult(..., bWait = 1)` returns, and `transferred` is a writable stack local.
         if unsafe { GetOverlappedResult(file_handle, ov_ptr, &mut transferred, 1) } != 0 {
             Ok(transferred as usize)
         } else {
             Err(last_win32_error())
         }
     } else {
-        let err = last_win32_error();
-        if err == ERROR_IO_PENDING {
-            // SAFETY: `file_handle` is open, `ov_ptr` remains pinned in `UnsafeCell` until
-            // `GetOverlappedResult(..., bWait = 1)` returns, and `transferred` is a writable stack local.
-            if unsafe { GetOverlappedResult(file_handle, ov_ptr, &mut transferred, 1) } != 0 {
-                Ok(transferred as usize)
-            } else {
-                Err(last_win32_error())
-            }
-        } else {
-            Err(err)
-        }
+        Err(err)
     }
 }
 
@@ -428,7 +427,7 @@ fn read_non_excluded_subranges(
         if r.start >= blk_end {
             break;
         }
-        if ctx.shared.cancel.load(Ordering::Acquire) {
+        if ctx.shared.is_cancelled() {
             return Err("volume read cancelled during media-error split".into());
         }
         // NTFS cluster exclusions (including `$BadClus:$Bad`) are already sector-aligned; aligning
@@ -442,7 +441,7 @@ fn read_non_excluded_subranges(
         idx += 1;
     }
     if cur < blk_end {
-        if ctx.shared.cancel.load(Ordering::Acquire) {
+        if ctx.shared.is_cancelled() {
             return Err("volume read cancelled during media-error split".into());
         }
         read_piece(buf, cur, blk_end)?;
@@ -474,7 +473,7 @@ fn split_media_error_read(
     let file_handle = ctx.file.as_raw();
 
     for rel in 0..u64::from(run.block_count) {
-        if ctx.shared.cancel.load(Ordering::Acquire) {
+        if ctx.shared.is_cancelled() {
             return Err("volume read cancelled during media-error split".into());
         }
         let blk = run.start_block + rel;
@@ -492,9 +491,9 @@ fn split_media_error_read(
             return Err(format!("split read buffer overflow at byte offset {blk_off}"));
         }
 
-        // Single-block runs already failed on the whole block; read only complementary non-excluded
-        // sectors so sub-64 KiB `$BadClus:$Bad` extents stay zeroed without touching bad sectors.
-        if run.block_count <= 1 {
+        // Skip re-reading whole blocks overlapping exclusions (including `$BadClus:$Bad`) so
+        // known bad sectors stay zeroed without triggering a redundant 5-30s media-retry timeout.
+        if overlaps_exclusion(&ctx.exclusions, blk_off, blk_end) {
             read_non_excluded_subranges(ctx, no_iocp_event, blk, blk_off, blk_end, dst_off, buf)?;
             continue;
         }
@@ -505,9 +504,6 @@ fn split_media_error_read(
                 return Err(format!(
                     "short media read at byte offset {blk_off} (block {blk}: got {n} of {blk_logical} bytes)"
                 ));
-            }
-            Err(err) if is_media_error(err) && overlaps_exclusion(&ctx.exclusions, blk_off, blk_end) => {
-                read_non_excluded_subranges(ctx, no_iocp_event, blk, blk_off, blk_end, dst_off, buf)?;
             }
             Err(err) => {
                 return Err(format!(
@@ -628,13 +624,13 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
 
     let sector = ctx.geom.bytes_per_sector as usize;
 
-    while fatal_err.is_none() && !ctx.shared.cancel.load(Ordering::Acquire) {
+    while fatal_err.is_none() && !ctx.shared.is_cancelled() {
         if local_free_bufs.is_empty() && next_submit < runs.len() && !free_slot_ids.is_empty() {
             let mut st = ctx.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             local_free_bufs.append(&mut st.free_bufs);
         }
 
-        while next_submit < runs.len() && !free_slot_ids.is_empty() && !ctx.shared.cancel.load(Ordering::Acquire) {
+        while next_submit < runs.len() && !free_slot_ids.is_empty() && !ctx.shared.is_cancelled() {
             let Some(buf) = local_free_bufs.pop() else {
                 break;
             };
@@ -709,7 +705,7 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
             ctx.shared.cv.notify_all();
         }
 
-        if fatal_err.is_some() || ctx.shared.cancel.load(Ordering::Acquire) {
+        if fatal_err.is_some() || ctx.shared.is_cancelled() {
             break;
         }
         if next_submit == runs.len() && guard.in_flight == 0 {
@@ -752,7 +748,7 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
                     .insert(slot.run_idx, CompletedRun { run: slot.run, valid_bytes: slot.logical_len, buf: slot.buf });
             } else {
                 let err = last_win32_error();
-                if ctx.shared.cancel.load(Ordering::Acquire) && err == ERROR_OPERATION_ABORTED {
+                if ctx.shared.is_cancelled() && err == ERROR_OPERATION_ABORTED {
                     local_free_bufs.push(slot.buf);
                     break;
                 }
@@ -780,7 +776,7 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
             }
         } else {
             let mut st = ctx.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            while st.free_bufs.is_empty() && !ctx.shared.cancel.load(Ordering::Acquire) {
+            while st.free_bufs.is_empty() && !ctx.shared.is_cancelled() {
                 st = ctx.shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             local_free_bufs.append(&mut st.free_bufs);
@@ -791,7 +787,7 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
     drop(guard);
 
     let mut st = ctx.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-    if fatal_err.is_none() && !ctx.shared.cancel.load(Ordering::Acquire) {
+    if fatal_err.is_none() && !ctx.shared.is_cancelled() {
         while let Some(done) = reordered.remove(&next_deliver) {
             st.ready.push_back(done);
             next_deliver += 1;
@@ -825,6 +821,7 @@ impl IocpVolumeReader {
         layout: OpenedVolumeLayout,
         allocated_mask: BlockMask,
         exclusions: ExclusionSet,
+        cancel: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         let OpenedVolumeLayout { handle, event: split_event, geometry, block_size, .. } = layout;
         if block_size == 0 || !block_size.is_power_of_two() || u64::from(block_size) > DEFAULT_MAX_RUN_BYTES {
@@ -858,6 +855,7 @@ impl IocpVolumeReader {
                 mu: Mutex::new(QueueState { free_bufs: Vec::new(), ready: VecDeque::new(), eof: true, error: None }),
                 cv: Condvar::new(),
                 cancel: AtomicBool::new(false),
+                ext_cancel: cancel,
             });
             return Ok(Self {
                 geometry,
@@ -900,6 +898,7 @@ impl IocpVolumeReader {
             mu: Mutex::new(QueueState { free_bufs, ready: VecDeque::new(), eof: false, error: None }),
             cv: Condvar::new(),
             cancel: AtomicBool::new(false),
+            ext_cancel: cancel,
         });
 
         let ctx = ReaderCtx {
@@ -936,6 +935,32 @@ impl IocpVolumeReader {
         })
     }
 
+    fn cancel_worker(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        // Hold `shared.mu` across setting `cancel` and notifying `cv` so the worker cannot miss
+        // the wakeup between checking `cancel` and entering `cv.wait` when `free_bufs` is empty.
+        let first = {
+            let _st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let was_cancelled = self.shared.cancel.swap(true, Ordering::AcqRel);
+            if !was_cancelled {
+                self.shared.cv.notify_all();
+            }
+            !was_cancelled
+        };
+        if first {
+            // SAFETY: `self.file` and `iocp` are valid Win32 handles kept alive until `Drop`
+            // joins the worker thread and drains all in-flight I/O.
+            unsafe {
+                CancelIoEx(self.file.as_raw(), null());
+                if let Some(iocp) = &self.iocp {
+                    PostQueuedCompletionStatus(iocp.as_raw(), 0, WAKE_KEY, null());
+                }
+            }
+        }
+    }
+
     fn recycle_buf(&self, buf: PageAlignedBuf) {
         let should_wake = {
             let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -958,6 +983,11 @@ impl IocpVolumeReader {
     fn next_completed_run(&mut self) -> strata_blockio::Result<Option<CompletedRun>> {
         let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if self.shared.ext_cancel.load(Ordering::Acquire) {
+                drop(st);
+                self.cancel_worker();
+                return Err(strata_blockio::Error::Cancelled);
+            }
             if let Some(run) = st.ready.pop_front() {
                 return Ok(Some(run));
             }
@@ -967,13 +997,18 @@ impl IocpVolumeReader {
             if st.eof {
                 return Ok(None);
             }
-            st = self.shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self.shared.cv.wait_timeout(st, CANCEL_POLL_INTERVAL).unwrap_or_else(|e| e.into_inner());
+            st = guard;
         }
     }
 }
 
 impl ResyncSource for IocpVolumeReader {
     fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
+        if self.shared.ext_cancel.load(Ordering::Acquire) {
+            self.cancel_worker();
+            return Err(strata_blockio::Error::Cancelled);
+        }
         let req_end = offset
             .checked_add(len)
             .ok_or_else(|| strata_blockio::Error::InvalidGeometry("is_zero_range range overflow".into()))?;
@@ -1009,6 +1044,10 @@ impl ResyncSource for IocpVolumeReader {
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        if self.shared.ext_cancel.load(Ordering::Acquire) {
+            self.cancel_worker();
+            return Err(strata_blockio::Error::Cancelled);
+        }
         let req_end = offset
             .checked_add(buf.len() as u64)
             .ok_or_else(|| strata_blockio::Error::InvalidGeometry("read_at range overflow".into()))?;
@@ -1104,24 +1143,11 @@ impl Drop for IocpVolumeReader {
         if self.worker.is_none() {
             return;
         }
-        // Hold `shared.mu` across setting `cancel` and notifying `cv` so the worker cannot miss
-        // the wakeup between checking `cancel` and entering `cv.wait` when `free_bufs` is empty.
-        {
+        if let Some(cur) = self.current.take() {
             let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.cancel.store(true, Ordering::Release);
-            if let Some(cur) = self.current.take() {
-                st.free_bufs.push(cur.buf);
-            }
-            self.shared.cv.notify_all();
+            st.free_bufs.push(cur.buf);
         }
-        // SAFETY: `self.file` and `iocp` are valid Win32 handles kept alive until `worker.join()`
-        // confirms the worker thread has drained all in-flight I/O.
-        unsafe {
-            CancelIoEx(self.file.as_raw(), null());
-            if let Some(iocp) = &self.iocp {
-                PostQueuedCompletionStatus(iocp.as_raw(), 0, WAKE_KEY, null());
-            }
-        }
+        self.cancel_worker();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

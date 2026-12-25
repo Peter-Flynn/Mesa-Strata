@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::mem::{offset_of, size_of};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::ptr::{null, null_mut};
 
 use anyhow::{Context, bail};
@@ -319,19 +319,22 @@ fn check_bus_type(disk_number: u32, bus_type: STORAGE_BUS_TYPE, removable_media:
 }
 
 fn query_adapter_alignment(disk_handle: &OwnedHandle) -> usize {
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageAdapterProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
+    let mut query_slot = MaybeUninit::<STORAGE_PROPERTY_QUERY>::zeroed();
+    let qp = query_slot.as_mut_ptr();
+    // SAFETY: `query_slot` is zero-initialized in place (including tail padding) so no uninit
+    // bytes are exposed to `DeviceIoControl`.
+    unsafe {
+        (&raw mut (*qp).PropertyId).write(StorageAdapterProperty);
+        (&raw mut (*qp).QueryType).write(PropertyStandardQuery);
+    }
     let mut desc = STORAGE_ADAPTER_DESCRIPTOR::default();
-    // SAFETY: `query` is initialized and `desc` is valid writable storage for its size.
+    // SAFETY: `query_slot` is fully initialized (including padding) and `desc` is valid writable storage.
     let res = unsafe {
         device_io_control(
             disk_handle,
             None,
             IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
+            query_slot.as_ptr().cast(),
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
             (&raw mut desc).cast(),
             size_of::<STORAGE_ADAPTER_DESCRIPTOR>() as u32,
@@ -477,11 +480,14 @@ impl WmiBitLockerSession {
             if hr < 0 {
                 bail!("IEnumWbemClassObject::Next failed: {}", format_hresult(hr));
             }
-            if hr == WBEM_S_FALSE || returned == 0 {
+            // Wrap any returned COM object before checking `WBEM_S_FALSE` so a final-row
+            // `WBEM_S_FALSE` + `returned == 1` response never leaks `raw_obj` or skips verification.
+            // SAFETY: `Next` succeeded (`hr >= 0`) with `returned > 0`, transferring one `IWbemClassObject` reference.
+            let obj = if returned > 0 { unsafe { ComPtr::from_raw(raw_obj) } } else { None };
+            if returned == 0 {
                 break;
             }
-            // SAFETY: `Next` returned `returned == 1` and transferred one `IWbemClassObject` reference.
-            let obj = unsafe { ComPtr::from_raw(raw_obj) }.context("WMI enumerator returned null object")?;
+            let obj = obj.context("WMI enumerator returned null object")?;
 
             // SAFETY: `w!("__PATH")` is a static NUL-terminated UTF-16 literal.
             let path_var = unsafe { wmi_get(&obj, w!("__PATH"), "__PATH") }?;
@@ -521,6 +527,9 @@ impl WmiBitLockerSession {
                 );
             }
             matched_any_row = true;
+            if hr == WBEM_S_FALSE {
+                break;
+            }
         }
 
         if !matched_any_row {
@@ -636,30 +645,44 @@ fn send_ata_trusted_receive(
     use_dma: bool,
 ) -> anyhow::Result<PassthroughOutcome> {
     dma_buf.as_mut_slice().fill(0);
-    let mut aptd = ATA_PASS_THROUGH_DIRECT {
-        Length: size_of::<ATA_PASS_THROUGH_DIRECT>() as u16,
-        AtaFlags: if use_dma { (ATA_FLAGS_DATA_IN | ATA_FLAGS_USE_DMA) as u16 } else { ATA_FLAGS_DATA_IN as u16 },
-        DataTransferLength: OPAL_DISCOVERY_BYTES as u32,
-        TimeOutValue: 10,
-        DataBuffer: dma_buf.as_mut_ptr().cast(),
-        ..Default::default()
-    };
-    // ACS-4 TRUSTED RECEIVE: Features=0x01 (TCG), SectorCount=4 (2048 B), LbaMid=0x01, LbaHigh=0x00.
-    aptd.CurrentTaskFile[0] = TCG_SECURITY_PROTOCOL;
-    aptd.CurrentTaskFile[1] = (OPAL_DISCOVERY_BYTES / 512) as u8;
-    aptd.CurrentTaskFile[3] = 0x01;
-    aptd.CurrentTaskFile[4] = 0x00;
-    aptd.CurrentTaskFile[6] = if use_dma { ATA_CMD_TRUSTED_RECEIVE_DMA } else { ATA_CMD_TRUSTED_RECEIVE_PIO };
+    let mut aptd_slot = MaybeUninit::<ATA_PASS_THROUGH_DIRECT>::zeroed();
+    let p = aptd_slot.as_mut_ptr();
+    // SAFETY: `aptd_slot` is zero-initialized in place (including padding) so no uninit bytes are
+    // passed to `DeviceIoControl`; all fields written below are plain C integers/pointers/bytes.
+    unsafe {
+        (&raw mut (*p).Length).write(size_of::<ATA_PASS_THROUGH_DIRECT>() as u16);
+        (&raw mut (*p).AtaFlags).write(if use_dma {
+            (ATA_FLAGS_DATA_IN | ATA_FLAGS_USE_DMA) as u16
+        } else {
+            ATA_FLAGS_DATA_IN as u16
+        });
+        (&raw mut (*p).DataTransferLength).write(OPAL_DISCOVERY_BYTES as u32);
+        (&raw mut (*p).TimeOutValue).write(10);
+        (&raw mut (*p).DataBuffer).write(dma_buf.as_mut_ptr().cast());
+        // ACS-4 TRUSTED RECEIVE: Features=0x01 (TCG), SectorCount=4 (2048 B), LbaMid=0x01, LbaHigh=0x00.
+        (&raw mut (*p).CurrentTaskFile).write([
+            TCG_SECURITY_PROTOCOL,
+            (OPAL_DISCOVERY_BYTES / 512) as u8,
+            0,
+            0x01,
+            0x00,
+            0,
+            if use_dma { ATA_CMD_TRUSTED_RECEIVE_DMA } else { ATA_CMD_TRUSTED_RECEIVE_PIO },
+            0,
+        ]);
+    }
+    let ptr: *mut c_void = p.cast();
 
-    // SAFETY: `aptd` has valid size and points to `dma_buf` aligned for the adapter and sized for 2048 bytes.
+    // SAFETY: `ptr` points to zero-initialized `ATA_PASS_THROUGH_DIRECT` (both in/out derived from
+    // one `*mut c_void` to satisfy Stacked Borrows), and `DataBuffer` points to adapter-aligned `dma_buf`.
     if let Err((err, _)) = unsafe {
         device_io_control(
             handle,
             None,
             IOCTL_ATA_PASS_THROUGH_DIRECT,
-            (&raw const aptd).cast(),
+            ptr.cast_const(),
             size_of::<ATA_PASS_THROUGH_DIRECT>() as u32,
-            (&raw mut aptd).cast(),
+            ptr,
             size_of::<ATA_PASS_THROUGH_DIRECT>() as u32,
         )
     } {
@@ -669,6 +692,8 @@ fn send_ata_trusted_receive(
         return Err(win32_io_error(err)).context("IOCTL_ATA_PASS_THROUGH_DIRECT(TRUSTED RECEIVE)");
     }
 
+    // SAFETY: `aptd_slot` was zero-initialized before `DeviceIoControl` populated output fields.
+    let aptd = unsafe { aptd_slot.assume_init() };
     let status = aptd.CurrentTaskFile[6];
     let err_reg = aptd.CurrentTaskFile[0];
     if (status & ATA_STATUS_ERR) != 0 {
@@ -699,38 +724,43 @@ fn send_scsi_security_protocol_in(
 ) -> anyhow::Result<PassthroughOutcome> {
     for attempt in 0..2 {
         dma_buf.as_mut_slice().fill(0);
-        let mut req = SptdWithSense {
-            sptd: SCSI_PASS_THROUGH_DIRECT {
-                Length: size_of::<SCSI_PASS_THROUGH_DIRECT>() as u16,
-                CdbLength: 12,
-                SenseInfoLength: 64,
-                DataIn: SCSI_IOCTL_DATA_IN as u8,
-                DataTransferLength: OPAL_DISCOVERY_BYTES as u32,
-                TimeOutValue: 10,
-                DataBuffer: dma_buf.as_mut_ptr().cast(),
-                SenseInfoOffset: offset_of!(SptdWithSense, sense) as u32,
-                ..Default::default()
-            },
-            sense: [0u8; 64],
-        };
-        // SPC-4 SECURITY PROTOCOL IN (0xA2), protocol 0x01 (TCG), ComID 0x0001, INC_512=0, len=2048 BE.
-        req.sptd.Cdb[0] = SCSI_OP_SECURITY_PROTOCOL_IN;
-        req.sptd.Cdb[1] = TCG_SECURITY_PROTOCOL;
-        req.sptd.Cdb[2] = 0x00;
-        req.sptd.Cdb[3] = 0x01;
-        let alloc_be = (OPAL_DISCOVERY_BYTES as u32).to_be_bytes();
-        req.sptd.Cdb[6..10].copy_from_slice(&alloc_be);
+        let mut req_slot = MaybeUninit::<SptdWithSense>::zeroed();
+        let p = req_slot.as_mut_ptr();
+        // SAFETY: `req_slot` is zero-initialized in place (including padding) so no uninit bytes
+        // are passed to `DeviceIoControl`; all fields written below are plain C integers/pointers/bytes.
+        unsafe {
+            let sptd = &raw mut (*p).sptd;
+            (&raw mut (*sptd).Length).write(size_of::<SCSI_PASS_THROUGH_DIRECT>() as u16);
+            (&raw mut (*sptd).CdbLength).write(12);
+            (&raw mut (*sptd).SenseInfoLength).write(64);
+            (&raw mut (*sptd).DataIn).write(SCSI_IOCTL_DATA_IN as u8);
+            (&raw mut (*sptd).DataTransferLength).write(OPAL_DISCOVERY_BYTES as u32);
+            (&raw mut (*sptd).TimeOutValue).write(10);
+            (&raw mut (*sptd).DataBuffer).write(dma_buf.as_mut_ptr().cast());
+            (&raw mut (*sptd).SenseInfoOffset).write(offset_of!(SptdWithSense, sense) as u32);
+            // SPC-4 SECURITY PROTOCOL IN (0xA2), protocol 0x01 (TCG), ComID 0x0001, INC_512=0, len=2048 BE.
+            let alloc_be = (OPAL_DISCOVERY_BYTES as u32).to_be_bytes();
+            let mut cdb = [0u8; 16];
+            cdb[0] = SCSI_OP_SECURITY_PROTOCOL_IN;
+            cdb[1] = TCG_SECURITY_PROTOCOL;
+            cdb[2] = 0x00;
+            cdb[3] = 0x01;
+            cdb[6..10].copy_from_slice(&alloc_be);
+            (&raw mut (*sptd).Cdb).write(cdb);
+        }
+        let ptr: *mut c_void = p.cast();
 
-        // SAFETY: `req` contains `SCSI_PASS_THROUGH_DIRECT` followed by its 64-byte sense buffer at `SenseInfoOffset`,
-        // and `DataBuffer` points to `dma_buf` aligned to the adapter's `AlignmentMask` (>= 4 KiB).
+        // SAFETY: `ptr` points to zero-initialized `SptdWithSense` (both in/out derived from one
+        // `*mut c_void` to satisfy Stacked Borrows), followed by its 64-byte sense buffer at
+        // `SenseInfoOffset`, and `DataBuffer` points to adapter-aligned `dma_buf`.
         if let Err((err, _)) = unsafe {
             device_io_control(
                 handle,
                 None,
                 IOCTL_SCSI_PASS_THROUGH_DIRECT,
-                (&raw const req).cast(),
+                ptr.cast_const(),
                 size_of::<SptdWithSense>() as u32,
-                (&raw mut req).cast(),
+                ptr,
                 size_of::<SptdWithSense>() as u32,
             )
         } {
@@ -740,6 +770,8 @@ fn send_scsi_security_protocol_in(
             return Err(win32_io_error(err)).context("IOCTL_SCSI_PASS_THROUGH_DIRECT(SECURITY PROTOCOL IN)");
         }
 
+        // SAFETY: `req_slot` was zero-initialized before `DeviceIoControl` populated output fields.
+        let req = unsafe { req_slot.assume_init() };
         match req.sptd.ScsiStatus {
             SCSI_STATUS_GOOD => {
                 return Ok(PassthroughOutcome::Data((req.sptd.DataTransferLength as usize).min(OPAL_DISCOVERY_BYTES)));
@@ -809,6 +841,15 @@ fn check_tcg_opal(disk_number: u32, bus_type: STORAGE_BUS_TYPE, alignment: usize
     Ok(())
 }
 
+fn open_and_check_disk_bus(disk_number: u32) -> anyhow::Result<(OwnedHandle, STORAGE_BUS_TYPE)> {
+    let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
+    let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
+    let (bus_type, removable) =
+        query_storage_bus(&ro_handle).with_context(|| format!("querying storage bus for {drive_path}"))?;
+    check_bus_type(disk_number, bus_type, removable)?;
+    Ok((ro_handle, bus_type))
+}
+
 pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
     let (volume_guid, volume_device) = resolve_canonical_volume_guid(volume)?;
     let extents = query_volume_extents(&volume_device)?;
@@ -818,11 +859,7 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
     let mut is_dynamic = false;
 
     for &disk_number in &unique_disks {
-        let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
-        let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
-        let (bus_type, removable) =
-            query_storage_bus(&ro_handle).with_context(|| format!("querying storage bus for {drive_path}"))?;
-        check_bus_type(disk_number, bus_type, removable)?;
+        let (ro_handle, bus_type) = open_and_check_disk_bus(disk_number)?;
         let alignment = query_adapter_alignment(&ro_handle);
         if is_dynamic_disk(&ro_handle, disk_number)? {
             is_dynamic = true;
@@ -851,19 +888,13 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
 }
 
 pub fn check_disk_bus_non_removable(disk_number: u32) -> anyhow::Result<()> {
-    let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
-    let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
-    let (bus_type, removable) =
-        query_storage_bus(&ro_handle).with_context(|| format!("querying storage bus for {drive_path}"))?;
-    check_bus_type(disk_number, bus_type, removable)
+    let _ = open_and_check_disk_bus(disk_number)?;
+    Ok(())
 }
 
 pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -> anyhow::Result<()> {
     let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
-    let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
-    let (bus_type, removable) =
-        query_storage_bus(&ro_handle).with_context(|| format!("querying storage bus for {drive_path}"))?;
-    check_bus_type(disk_number, bus_type, removable)?;
+    let (ro_handle, bus_type) = open_and_check_disk_bus(disk_number)?;
     let alignment = query_adapter_alignment(&ro_handle);
 
     let is_dynamic = probed.info.is_dynamic;

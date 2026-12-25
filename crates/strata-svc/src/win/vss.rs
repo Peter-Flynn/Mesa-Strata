@@ -304,22 +304,30 @@ fn cancel_and_drain_async(async_obj: &ComPtr<IVssAsync>) -> bool {
     }
     let deadline = Instant::now() + VSS_CANCEL_DRAIN_TIMEOUT;
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let wait_ms = (deadline - now).as_millis().clamp(1, u128::from(VSS_CANCEL_DRAIN_POLL_MS)) as u32;
         // SAFETY: `async_obj` is a live `IVssAsync` COM pointer with compile-time asserted `wait` slot.
         let wait_hr = unsafe {
             let vtbl = (*async_obj.as_raw()).vtbl;
-            ((*vtbl).wait)(async_obj.as_raw(), VSS_CANCEL_DRAIN_POLL_MS)
+            ((*vtbl).wait)(async_obj.as_raw(), wait_ms)
         };
+        if wait_hr < 0 {
+            return false;
+        }
         let mut status_hr: HRESULT = 0;
         // SAFETY: `async_obj` is a live `IVssAsync` COM pointer and `status_hr` is a writable stack local.
         let query_hr = unsafe {
             let vtbl = (*async_obj.as_raw()).vtbl;
             ((*vtbl).query_status)(async_obj.as_raw(), &mut status_hr, null_mut())
         };
-        if wait_hr >= 0 && query_hr >= 0 && status_hr != VSS_S_ASYNC_PENDING {
-            return true;
-        }
-        if Instant::now() >= deadline {
+        if query_hr < 0 {
             return false;
+        }
+        if status_hr != VSS_S_ASYNC_PENDING {
+            return true;
         }
     }
 }

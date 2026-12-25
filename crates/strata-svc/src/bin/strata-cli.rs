@@ -861,6 +861,12 @@ mod win_cli {
                 RestoreTargetSpec::Disk(_) => unreachable!(),
             }
         }
+
+        fn finish_cbt_baseline(&mut self) {
+            if let Self::Volume(t) = self {
+                t.finish_cbt_baseline();
+            }
+        }
     }
 
     impl RestoreTarget for CliRestoreTarget {
@@ -1327,6 +1333,8 @@ mod win_cli {
                     let mut target = CliRestoreTarget::open(&target_spec, &cancel)?;
                     let stats =
                         run_block_restore(session, &source, &snap_name, &mut target, delta, verify, replace, &cancel)?;
+                    target.finish_cbt_baseline();
+                    drop(target);
                     let verified = if verify { ", verified=ok" } else { "" };
                     println!(
                         "Restored {source}@{snap_name} -> {to} (size={} B, written={}, discarded={}, unchanged={}{verified})",
@@ -1366,10 +1374,11 @@ mod win_cli {
                                 mode,
                                 verify,
                                 keep_guids,
-                                // In Delta mode, defer post-restore BCD/registry repair until AFTER
-                                // `finish_reset_baseline()` and `drop(backend)` unlock/remount volumes
-                                // so post-restore writes are tracked by CBT instead of suppressed.
-                                run_post_restore: !no_bcd && mode != DiskRestoreMode::Delta,
+                                // Always defer post-restore BCD/registry repair until AFTER CBT
+                                // suppression guards are finalized/released and `drop(backend)`
+                                // unlocks/remounts volumes so post-restore writes are tracked by
+                                // CBT instead of suppressed or blocked by held volume locks.
+                                run_post_restore: false,
                             };
                             let st = {
                                 let mut transport = SessionDiskRestoreTransport::new(session, &source, &snap_name);
@@ -1391,8 +1400,10 @@ mod win_cli {
                             }
                             drop(backend);
 
-                            if mode == DiskRestoreMode::Delta && !no_bcd {
-                                strata_disk::win::post_restore::run_post_restore(*disk_num, &layout, &cancel)?;
+                            if !no_bcd {
+                                let post_layout =
+                                    if mode == DiskRestoreMode::Full { &st.applied_layout } else { &layout };
+                                strata_disk::win::post_restore::run_post_restore(*disk_num, post_layout, &cancel)?;
                             }
 
                             if replace {
@@ -1421,6 +1432,8 @@ mod win_cli {
                                 verify,
                                 &cancel,
                             )?;
+                            target.finish_cbt_baseline();
+                            drop(target);
                             let verified = if verify { ", verified=ok" } else { "" };
                             println!(
                                 "Restored {source}/{part_name}@{snap_name} -> {to} (size={} B, written={}, discarded={}, unchanged={}{verified})",

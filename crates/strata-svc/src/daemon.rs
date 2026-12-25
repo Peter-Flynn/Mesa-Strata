@@ -10,10 +10,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use strata_proto::local::{sanitize_bounded, sanitize_text};
-use strata_proto::msg::SnapshotInfo;
+use strata_proto::msg::{SnapshotInfo, SourceInfo};
 use strata_proto::names::check_name;
 
-use crate::backup::{BlockBackupOutcome, SourceSummary};
+use crate::backup::BlockBackupOutcome;
 use crate::cbt_hub::VolumeCbtHub;
 use crate::config::{SourceConfig, SvcConfig, atomic_write_bytes};
 use crate::ipc::{
@@ -533,6 +533,9 @@ impl ServiceState {
                         prev.persisted.cbt = None;
                         prev.persisted.partition_cbt.clear();
                         prev.persisted.last_file_identity = None;
+                        prev.last_error = None;
+                        prev.busy_attempts = 0;
+                        prev.retry_at_unix = None;
                         prev.progress = None;
                         prev.identity = self.alloc_identity();
                         if source_changed {
@@ -582,7 +585,7 @@ pub trait StatusOps {
 
 pub trait DaemonOps: StatusOps {
     fn run_backup(&self, source: &str) -> anyhow::Result<BlockBackupOutcome>;
-    fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>>;
+    fn list_sources(&self) -> anyhow::Result<Vec<SourceInfo>>;
     fn list_snapshots(&self, source: &str) -> anyhow::Result<Vec<SnapshotInfo>>;
     fn reload_config(&self) -> anyhow::Result<()>;
 }
@@ -815,14 +818,14 @@ mod win_daemon {
 
     use anyhow::{Context, bail};
     use strata_proto::crypto::Ed25519Seed;
-    use strata_proto::msg::SnapshotInfo;
+    use strata_proto::msg::{SnapshotInfo, SourceInfo};
     use strata_proto::names::unix_now;
 
     use super::{
         BeginRunError, DaemonOps, PersistedScheduleState, ServiceState, StatusOps, SuccessRecord, dispatch_cli_request,
         dispatch_status_request, prepare_reload_persisted, summarize_driver_volumes,
     };
-    use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError, SourceSummary};
+    use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError};
     use crate::cbt_hub::VolumeCbtHub;
     use crate::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
     use crate::config::{SourceTarget, SvcConfig};
@@ -1063,7 +1066,7 @@ mod win_daemon {
                         }
                         let save = {
                             let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            rt.state.record_success(
+                            let applied = rt.state.record_success(
                                 source,
                                 run_identity,
                                 SuccessRecord {
@@ -1083,7 +1086,9 @@ mod win_daemon {
                                 summary,
                                 out.stats.bytes_sent,
                             );
-                            rt.state.config().map(|c| (c.state_dir.clone(), rt.state.persisted_state()))
+                            applied
+                                .then(|| rt.state.config().map(|c| (c.state_dir.clone(), rt.state.persisted_state())))
+                                .flatten()
                         };
                         if let Some((state_dir, persisted)) = save {
                             match persisted.save_atomic(&state_dir) {
@@ -1208,7 +1213,7 @@ mod win_daemon {
             self.run_backup_inner(source, false)?.context("backup skipped unexpectedly")
         }
 
-        fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>> {
+        fn list_sources(&self) -> anyhow::Result<Vec<SourceInfo>> {
             self.with_net_session(|s| s.list_sources())
         }
 
@@ -1767,18 +1772,32 @@ mod tests {
                 ..Default::default()
             },
         );
+        let (_, err_run_id) = st.try_begin_run("sys").unwrap();
+        st.record_error("sys", err_run_id, "transient failure".into(), 10_046);
+        assert!(st.source("sys").unwrap().last_error.is_some());
+        assert!(st.source("sys").unwrap().retry_at_unix.is_some());
         let mut bs_reloaded = excl_reloaded;
         bs_reloaded.sources.get_mut("sys").unwrap().block_size = Some(131_072);
         let bs_inv = st.reload_config(bs_reloaded.clone(), 10_047).unwrap();
         assert_eq!(bs_inv.invalidated_sources, vec!["sys".to_string()]);
-        assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
+        let sys_bs = st.source("sys").unwrap();
+        assert_eq!(sys_bs.persisted.cbt, None);
+        assert_eq!(sys_bs.last_error, None);
+        assert_eq!(sys_bs.busy_attempts, 0);
+        assert_eq!(sys_bs.retry_at_unix, None);
 
-        // Changing server or client name during an in-flight run also clears CBT and ignores stale error/busy updates.
+        // Changing server or client name during an in-flight run also clears CBT/backoff and ignores stale error/busy updates.
+        let (_, busy_data_id) = st.try_begin_run("data").unwrap();
+        st.record_busy("data", busy_data_id, 5_000, 10_048);
+        assert_eq!(st.source("data").unwrap().busy_attempts, 1);
+        assert!(st.source("data").unwrap().retry_at_unix.is_some());
         let (_, run_before_server_change) = st.try_begin_run("sys").unwrap();
         let mut srv_reloaded = bs_reloaded;
         srv_reloaded.server = "backup2.lan:7420".into();
         let srv_inv = st.reload_config(srv_reloaded.clone(), 10_050).unwrap();
         assert!(srv_inv.server_changed);
+        assert_eq!(st.source("data").unwrap().busy_attempts, 0);
+        assert_eq!(st.source("data").unwrap().retry_at_unix, None);
         assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
         assert!(st.source("sys").unwrap().running);
         st.record_error("sys", run_before_server_change, "old server error".into(), 10_060);
@@ -2084,8 +2103,8 @@ mod tests {
                     file_extents: None,
                 })
             }
-            fn list_sources(&self) -> anyhow::Result<Vec<SourceSummary>> {
-                Ok(vec![SourceSummary { name: "sys".into(), kind: SourceKind::Block, snapshots: 2, newest: None }])
+            fn list_sources(&self) -> anyhow::Result<Vec<SourceInfo>> {
+                Ok(vec![SourceInfo { name: "sys".into(), kind: SourceKind::Block, snapshots: 2, newest: None }])
             }
             fn list_snapshots(&self, _source: &str) -> anyhow::Result<Vec<SnapshotInfo>> {
                 Ok(vec![SnapshotInfo {

@@ -5,7 +5,7 @@ use strata_blockio::hash::block_count;
 
 use crate::cbt_ioctl::STRATA_CBT_BLOCK_SIZE;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockMask {
     words: Vec<u64>,
     block_count: u64,

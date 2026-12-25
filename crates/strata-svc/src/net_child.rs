@@ -318,13 +318,22 @@ where
                     break;
                 };
                 match WriteOp::read_from(d) {
-                    Ok(Some(WriteOp::Finish)) | Ok(None) => {
+                    Ok(Some(WriteOp::Finish)) => {
                         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                         if !st.failed
                             && let Err(e) = st.sess.writer.flush()
                         {
                             let err = write_err_wresp(st.sess, e);
                             st.set_fatal(err);
+                        }
+                        st.data_done = true;
+                        cv.notify_all();
+                        break;
+                    }
+                    Ok(None) => {
+                        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.failed {
+                            st.set_fatal(WResp::error(ErrorCode::Internal, "block write pipe closed before Finish"));
                         }
                         st.data_done = true;
                         cv.notify_all();

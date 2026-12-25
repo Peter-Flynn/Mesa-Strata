@@ -602,9 +602,10 @@ pub fn pipe_exists(name: &str) -> bool {
     last_win32_error() != ERROR_FILE_NOT_FOUND
 }
 
-pub fn connect_pipe_named(name: &str) -> anyhow::Result<PipeEnd> {
+pub fn connect_pipe_named_until(name: &str, deadline: Option<Instant>) -> anyhow::Result<PipeEnd> {
     let name_w = to_wide(name);
-    for attempt in 0..=ADMIN_CONNECT_RETRIES {
+    let mut attempt = 0usize;
+    loop {
         // SAFETY: `name_w` is NUL-terminated UTF-16; `SECURITY_ANONYMOUS` prevents server impersonation of client.
         let raw = unsafe {
             CreateFileW(
@@ -623,14 +624,31 @@ pub fn connect_pipe_named(name: &str) -> anyhow::Result<PipeEnd> {
             return PipeEnd::from_handle(handle).with_context(|| format!("initializing PipeEnd({name})"));
         }
         let err = last_win32_error();
-        if err == ERROR_PIPE_BUSY && attempt < ADMIN_CONNECT_RETRIES {
+        if err == ERROR_PIPE_BUSY {
+            let wait_ms = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(
+                            io::Error::new(ErrorKind::TimedOut, format!("timed out waiting for pipe {name}")).into()
+                        );
+                    }
+                    (dl - now).as_millis().clamp(1, u128::from(ADMIN_WAIT_MS)) as u32
+                }
+                None if attempt < ADMIN_CONNECT_RETRIES => ADMIN_WAIT_MS,
+                None => return Err(win32_io_error(err)).with_context(|| format!("CreateFileW({name})")),
+            };
+            attempt += 1;
             // SAFETY: `name_w` is NUL-terminated UTF-16.
-            let _ = unsafe { WaitNamedPipeW(name_w.as_ptr(), ADMIN_WAIT_MS) };
+            let _ = unsafe { WaitNamedPipeW(name_w.as_ptr(), wait_ms) };
             continue;
         }
         return Err(win32_io_error(err)).with_context(|| format!("CreateFileW({name})"));
     }
-    bail!("timed out waiting for pipe {name}")
+}
+
+pub fn connect_pipe_named(name: &str) -> anyhow::Result<PipeEnd> {
+    connect_pipe_named_until(name, None)
 }
 
 pub fn is_pipe_not_found(err: &anyhow::Error) -> bool {
@@ -648,9 +666,10 @@ fn call_pipe_list(pipe_name: &str, req: &CliReq) -> anyhow::Result<Vec<CliResp>>
 }
 
 fn call_pipe_list_timeout(pipe_name: &str, req: &CliReq, timeout: Duration) -> anyhow::Result<Vec<CliResp>> {
-    let mut p =
-        connect_pipe_named(pipe_name).context("connecting to strata-svc (is the MesaStrata service running?)")?;
-    let mut io = TimeoutPipe { inner: &mut p, deadline: Instant::now() + timeout, cancel: None };
+    let deadline = Instant::now() + timeout;
+    let mut p = connect_pipe_named_until(pipe_name, Some(deadline))
+        .context("connecting to strata-svc (is the MesaStrata service running?)")?;
+    let mut io = TimeoutPipe { inner: &mut p, deadline, cancel: None };
     cli_call_list(&mut io, req)
 }
 

@@ -371,23 +371,16 @@ impl KernelCbtDriver {
         }
     }
 
-    fn register_volume(&mut self, volume_guid: &str, label: &str) -> Option<String> {
-        let nt_name = match KernelCbtClient::resolve_nt_device_name(volume_guid) {
-            Ok(name) => name,
-            Err(e) => {
-                log::warn!("{label}: failed to resolve NT device name for {volume_guid} ({e:#}); using resync");
-                return None;
-            }
-        };
+    fn register_volume(&mut self, nt_name: String, hub_key: &str, label: &str) -> bool {
         let vol = match self.client.query_volume_optional(&nt_name) {
             Ok(Some(v)) => v,
             Ok(None) => {
                 log::info!("{label} ({nt_name}) is not tracked by strata-drv; using resync");
-                return None;
+                return false;
             }
             Err(e) => {
                 log::warn!("{label}: strata-drv query_volume({nt_name}) failed ({e:#}); using resync");
-                return None;
+                return false;
             }
         };
         if (vol.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
@@ -399,11 +392,25 @@ impl KernelCbtDriver {
                 format_volume_flags(vol.volume_flags),
                 vol.block_size
             );
-            return None;
+            return false;
         }
-        let canon = canonical_volume_key(&nt_name);
-        self.volumes.insert(canon.clone(), (nt_name, vol.instance_id));
-        Some(canon)
+        self.volumes.insert(hub_key.to_string(), (nt_name, vol.instance_id));
+        true
+    }
+}
+
+/// Resolves `(nt_device_name, canonical_hub_key)` once via `QueryDosDeviceW` so tracked and
+/// untracked/fallback `VolumeCbtHub` captures share the same per-volume serialization key.
+fn resolve_hub_volume_key(volume_guid: &str) -> (Option<String>, String) {
+    match KernelCbtClient::resolve_nt_device_name(volume_guid) {
+        Ok(nt_name) => {
+            let hub_key = canonical_volume_key(&nt_name);
+            (Some(nt_name), hub_key)
+        }
+        Err(e) => {
+            log::warn!("failed to resolve NT device name for {volume_guid} ({e:#}); falling back to volume GUID key");
+            (None, canonical_volume_key(volume_guid))
+        }
     }
 }
 
@@ -487,24 +494,14 @@ pub fn capture_volume_with_hub<Snap, F>(
 where
     F: FnOnce() -> anyhow::Result<Snap>,
 {
+    let (nt_name, hub_key) = resolve_hub_volume_key(volume_guid);
     let mut driver = KernelCbtDriver::open();
-    let tracked_key = driver.as_mut().and_then(|d| d.register_volume(volume_guid, label));
-    match tracked_key {
-        Some(canon_key) => {
-            hub.capture_single_volume(driver.as_ref(), &canon_key, subscriber, persisted, label, take_snapshot)
-        }
-        None => {
-            let fallback_key = canonical_volume_key(volume_guid);
-            hub.capture_single_volume(
-                None::<&KernelCbtDriver>,
-                &fallback_key,
-                subscriber,
-                persisted,
-                label,
-                take_snapshot,
-            )
-        }
-    }
+    let tracked = match (driver.as_mut(), nt_name) {
+        (Some(d), Some(nt)) => d.register_volume(nt, &hub_key, label),
+        _ => false,
+    };
+    let active_driver = tracked.then_some(()).and(driver.as_ref());
+    hub.capture_single_volume(active_driver, &hub_key, subscriber, persisted, label, take_snapshot)
 }
 
 pub type DiskCaptureResult<Snap> = (Snap, BTreeMap<String, CaptureLease>);
@@ -524,13 +521,13 @@ where
         .iter()
         .map(|&(part_name, vol_guid)| {
             let label = format!("partition {part_name}");
-            let volume_key = driver
-                .as_mut()
-                .and_then(|d| d.register_volume(vol_guid, &label))
-                .or_else(|| Some(canonical_volume_key(vol_guid)));
+            let (nt_name, hub_key) = resolve_hub_volume_key(vol_guid);
+            if let (Some(d), Some(nt)) = (driver.as_mut(), nt_name) {
+                d.register_volume(nt, &hub_key, &label);
+            }
             MultiCaptureTarget {
                 part_name,
-                volume_key,
+                volume_key: Some(hub_key),
                 subscriber: SubscriberId::partition(source_name, part_name),
                 persisted: persisted_partitions.get(part_name),
             }

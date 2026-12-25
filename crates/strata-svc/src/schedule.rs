@@ -73,12 +73,6 @@ pub struct NextRun {
     pub is_catchup: bool,
 }
 
-impl NextRun {
-    pub fn delay_until_secs(&self, now_unix: i64) -> u64 {
-        self.run_at_unix.saturating_sub(now_unix).max(0) as u64
-    }
-}
-
 /// Computes the next scheduled run time, coalescing arbitrarily many missed intervals across
 /// Sleep/Hibernate into a single immediate catch-up run and preventing backward clock jumps
 /// from stalling future backups.
@@ -153,7 +147,6 @@ mod tests {
         assert!(!normal.is_catchup);
         assert_eq!(normal.missed_runs, 0);
         assert!((10_900..=10_990).contains(&normal.run_at_unix));
-        assert_eq!(normal.delay_until_secs(10_100), (normal.run_at_unix - 10_100) as u64);
 
         let wake = compute_next_run("sys", 900, 90, Some(10_000), 46_000);
         assert_eq!(wake, NextRun { run_at_unix: 46_000, missed_runs: 40, is_catchup: true });

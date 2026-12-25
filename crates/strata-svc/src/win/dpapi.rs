@@ -70,9 +70,7 @@ impl Drop for DpapiBlob {
 }
 
 fn canonical_dos_cmp(s: &str) -> String {
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s).replace('/', "\\");
-    let trimmed = s.trim_end_matches('\\');
-    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' { format!(r"{trimmed}\") } else { trimmed.to_string() }
+    s.strip_prefix(r"\\?\").unwrap_or(s).replace('/', "\\").trim_end_matches('\\').to_string()
 }
 
 fn verify_and_harden_dir(dir: &Path, sd: &SecurityDescriptor) -> anyhow::Result<()> {
@@ -138,7 +136,6 @@ fn create_dir_all_with_sa(abs_dir: &Path, sd: &SecurityDescriptor) -> anyhow::Re
 
     if let Some(anc) = shallowest_created
         && anc != abs_dir
-        && anc.parent().is_some()
     {
         verify_and_harden_dir(anc, sd)?;
     }
@@ -152,7 +149,7 @@ fn create_dir_all_with_sa(abs_dir: &Path, sd: &SecurityDescriptor) -> anyhow::Re
                 return Err(win32_io_error(err)).with_context(|| format!("CreateDirectoryW({})", child.display()));
             }
         }
-        if child != abs_dir && child.parent().is_some() {
+        if child != abs_dir {
             verify_and_harden_dir(child, sd)?;
         }
     }
@@ -166,6 +163,7 @@ fn create_dir_all_with_sa(abs_dir: &Path, sd: &SecurityDescriptor) -> anyhow::Re
 /// retains implicit `WRITE_DAC` regardless of the DACL and could expose machine-scoped DPAPI keys.
 pub fn ensure_protected_dir(dir: &Path) -> anyhow::Result<()> {
     let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
+    ensure!(abs_dir.parent().is_some(), "refusing to apply protected DACL to drive root {}", abs_dir.display());
     let sd = SecurityDescriptor::from_sddl(PROTECTED_DIR_SDDL)?;
     create_dir_all_with_sa(&abs_dir, &sd)?;
     verify_and_harden_dir(&abs_dir, &sd)

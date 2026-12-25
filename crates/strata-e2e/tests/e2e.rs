@@ -3387,8 +3387,8 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         }
         let plan2 =
             intersect_extents_with_dirty_bitmap(size1, size1, bs, clus, &extents2, &extents1, size1, &vol_dirty2);
-        ensure!(plan2.candidate_dirty_blocks == vec![1, 2, 4, 8]);
-        ensure!(plan2.sparse_blocks.contains(&3) && plan2.sparse_blocks.contains(&16));
+        ensure!(plan2.candidate_dirty.iter_set().collect::<Vec<_>>() == vec![1, 2, 4, 8]);
+        ensure!(plan2.newly_sparse.iter_set().collect::<Vec<_>>() == vec![3]);
 
         let (out2, reads2) = run_file_gen(sess, &img, Some(plan2), Some(&cursor1))?;
         ensure!(
@@ -3396,7 +3396,8 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
                 && out2.server_gen == 2
                 && out2.stats.blocks_sent == 1
                 && out2.stats.blocks_discarded == 2
-                && out2.stats.groups_matched >= 1,
+                && out2.stats.groups_compared == 1
+                && out2.stats.groups_matched == 0,
             "unexpected gen 2 file CBT stats: {out2:?}"
         );
         ensure!(reads2 == vec![1, 2, 4, 8], "sparse holes must incur zero local disk reads; got {reads2:?}");
@@ -3429,7 +3430,8 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
             size3,
             &BlockMask::empty(64),
         );
-        ensure!(plan3.candidate_dirty_blocks == vec![36, 38, 40]);
+        ensure!(plan3.candidate_dirty.iter_set().collect::<Vec<_>>() == vec![36, 38, 40]);
+        ensure!(!plan3.newly_sparse.has_any_set());
 
         let (out3, reads3) = run_file_gen(sess, &img, Some(plan3), Some(&cursor2))?;
         ensure!(
@@ -3449,7 +3451,8 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         vol_dirty4.set(10);
         let plan4 =
             intersect_extents_with_dirty_bitmap(size4, size3, bs, clus, &extents3, &extents3, size4, &vol_dirty4);
-        ensure!(plan4.candidate_dirty_blocks == vec![0]);
+        ensure!(plan4.candidate_dirty.iter_set().collect::<Vec<_>>() == vec![0]);
+        ensure!(!plan4.newly_sparse.has_any_set());
 
         let (out4, reads4) = run_file_gen(sess, &img, Some(plan4), Some(&cursor3))?;
         ensure!(

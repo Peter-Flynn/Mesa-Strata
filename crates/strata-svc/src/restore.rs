@@ -260,6 +260,7 @@ where
     let snaps = session.list_snapshots(source)?;
     let want_snap = snapshot_arg.unwrap_or("latest");
     let snap_name = select_snapshot(&snaps, source, want_snap).map_err(anyhow::Error::msg)?.name.clone();
+    let use_delta = delta && vhdx_path.exists();
 
     match src_info.kind {
         SourceKind::Block => {
@@ -268,7 +269,7 @@ where
             }
             let logical_sector_size = sector_size.unwrap_or(512);
             let mut target = VolumeVhdxTarget::new(vhdx_path, logical_sector_size, Arc::clone(cancel));
-            let stats = run_block_restore(session, source, &snap_name, &mut target, delta, verify, false, cancel)?;
+            let stats = run_block_restore(session, source, &snap_name, &mut target, use_delta, verify, false, cancel)?;
             Ok(BrowseMaterializeResult {
                 source_kind: SourceKind::Block,
                 snapshot: snap_name,
@@ -311,8 +312,16 @@ where
                     );
                 }
                 let mut target = VolumeVhdxTarget::new(vhdx_path, layout.logical_sector_size, Arc::clone(cancel));
-                let stats =
-                    run_partition_restore(session, source, &snap_name, part_name, &mut target, delta, verify, cancel)?;
+                let stats = run_partition_restore(
+                    session,
+                    source,
+                    &snap_name,
+                    part_name,
+                    &mut target,
+                    use_delta,
+                    verify,
+                    cancel,
+                )?;
                 Ok(BrowseMaterializeResult {
                     source_kind: SourceKind::Disk,
                     snapshot: snap_name,
@@ -324,7 +333,7 @@ where
                     verified: verify,
                 })
             } else {
-                let (mut backend, mode) = if delta && vhdx_path.exists() {
+                let (mut backend, mode) = if use_delta {
                     (DiskVhdxBackend::open_existing(vhdx_path, Arc::clone(cancel))?, DiskRestoreMode::Delta)
                 } else {
                     (
@@ -404,6 +413,19 @@ mod win_volume {
             self.inner.set_cancel(cancel);
             self
         }
+
+        /// Resets the `strata-drv` CBT baseline after restore (and optional `--verify` / rebase)
+        /// completes and strictly BEFORE `Drop` unlocks and remounts the volume.
+        pub fn finish_cbt_baseline(&mut self) {
+            if let Some(guard) = self.suppression.take()
+                && let Err(e) = guard.finish_reset_baseline()
+            {
+                log::warn!(
+                    "strata-drv baseline reset after restore to {} failed ({e:#}); next backup will resync",
+                    self.inner.device_path()
+                );
+            }
+        }
     }
 
     impl RestoreTarget for VolumeRestoreTarget {
@@ -448,17 +470,7 @@ mod win_volume {
         }
 
         fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
-            self.inner.finish(size_bytes)?;
-            // Reset CBT baseline after flushing writes and BEFORE `Drop` unlocks/remounts the volume.
-            if let Some(guard) = self.suppression.take()
-                && let Err(e) = guard.finish_reset_baseline()
-            {
-                log::warn!(
-                    "strata-drv baseline reset after restore to {} failed ({e:#}); next backup will resync",
-                    self.inner.device_path()
-                );
-            }
-            Ok(())
+            self.inner.finish(size_bytes)
         }
     }
 

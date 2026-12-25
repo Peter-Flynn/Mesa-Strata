@@ -11,7 +11,8 @@ use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use strata_proto::crypto::{Role, TlsEkm};
 pub use strata_proto::local::{
-    ADDR_MAX, BLOCK_RANGES_MAX, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, NAME_MAX, SNAP_MAX, TEXT_MAX,
+    ADDR_MAX, BLOCK_RANGES_MAX, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, MAX_LIST_SNAPSHOTS, MAX_LIST_SOURCES, NAME_MAX,
+    SNAP_MAX, TEXT_MAX,
 };
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, sanitize_text};
 pub use strata_proto::msg::RestoreMode;
@@ -25,8 +26,6 @@ pub const VOLUME_MAX: usize = 512;
 pub const MODE_MAX: usize = 16;
 pub const SUMMARY_MAX: usize = 256;
 pub const STATE_MAX: usize = 32;
-pub(crate) const MAX_LIST_SOURCES: usize = 65_536;
-pub(crate) const MAX_LIST_SNAPSHOTS: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WReq {

@@ -227,8 +227,6 @@ impl ClientAuth {
     }
 }
 
-pub type SourceSummary = SourceInfo;
-
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BlockBackupOutcome {
     pub snapshot: String,
@@ -323,7 +321,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         Self::recv_from(&mut self.ctl)
     }
 
-    pub fn list_sources(&mut self) -> anyhow::Result<Vec<SourceSummary>> {
+    pub fn list_sources(&mut self) -> anyhow::Result<Vec<SourceInfo>> {
         let mut out = Vec::new();
         let mut resp = self.call(&WReq::ListSources)?;
         loop {
@@ -487,12 +485,13 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                         | std::io::ErrorKind::ConnectionAborted
                 )
         );
-        if broken
-            && let Ok(WResp::Error { code, message }) =
-                self.call(&WReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 0 })
-        {
+        if broken {
             self.in_block_write = false;
-            return strata_blockio::Error::Transport(format!("server: {code:?}: {message}"));
+            if let Ok(WResp::Error { code, message }) =
+                self.call(&WReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 0 })
+            {
+                return strata_blockio::Error::Transport(format!("server: {code:?}: {message}"));
+            }
         }
         err
     }
@@ -515,46 +514,52 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         label: &str,
         mut build_req: impl FnMut(u64, u32) -> WReq,
     ) -> anyhow::Result<Vec<[u8; 16]>> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::with_capacity(count as usize);
-        let mut cur = start_index;
-        let mut rem = count;
-        while rem > 0 {
-            let chunk = rem.min(MAX_CLIENT_HASH_RANGE);
-            let req = build_req(cur, chunk);
-            let mut got = 0u32;
-            let mut resp = self.call(&req)?;
-            loop {
-                match resp {
-                    WResp::ListEnd => break,
-                    WResp::HashChunk { hashes } => {
-                        let n = u32::try_from(hashes.len()).context("HashChunk length overflow")?;
-                        let next_got = got.checked_add(n).context("HashRange chunk count overflow")?;
-                        ensure!(
-                            next_got <= chunk,
-                            "network child returned {next_got} hashes for {label} chunk of {chunk}"
-                        );
-                        ensure!(
-                            out.len().saturating_add(hashes.len()) <= count as usize,
-                            "network child exceeded requested {count} hashes in {label}"
-                        );
-                        got = next_got;
-                        out.extend(hashes);
+        let res = (|| -> anyhow::Result<Vec<[u8; 16]>> {
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            let mut cur = start_index;
+            let mut rem = count;
+            while rem > 0 {
+                let chunk = rem.min(MAX_CLIENT_HASH_RANGE);
+                let req = build_req(cur, chunk);
+                let mut got = 0u32;
+                let mut resp = self.call(&req)?;
+                loop {
+                    match resp {
+                        WResp::ListEnd => break,
+                        WResp::HashChunk { hashes } => {
+                            let n = u32::try_from(hashes.len()).context("HashChunk length overflow")?;
+                            let next_got = got.checked_add(n).context("HashRange chunk count overflow")?;
+                            ensure!(
+                                next_got <= chunk,
+                                "network child returned {next_got} hashes for {label} chunk of {chunk}"
+                            );
+                            ensure!(
+                                out.len().saturating_add(hashes.len()) <= count as usize,
+                                "network child exceeded requested {count} hashes in {label}"
+                            );
+                            got = next_got;
+                            out.extend(hashes);
+                        }
+                        WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
+                        other => bail!("unexpected reply to {label}: {other:?}"),
                     }
-                    WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
-                    other => bail!("unexpected reply to {label}: {other:?}"),
+                    resp = Self::recv_from(&mut self.ctl)?;
                 }
-                resp = Self::recv_from(&mut self.ctl)?;
+                cur = cur.saturating_add(u64::from(got));
+                rem = rem.saturating_sub(got);
+                if got < chunk {
+                    break;
+                }
             }
-            cur = cur.saturating_add(u64::from(got));
-            rem = rem.saturating_sub(got);
-            if got < chunk {
-                break;
-            }
+            Ok(out)
+        })();
+        if res.is_err() {
+            self.in_block_write = false;
         }
-        Ok(out)
+        res
     }
 
     pub fn hash_range(
@@ -616,18 +621,24 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
     }
 
     pub fn checkpoint(&mut self, seq: u64) -> anyhow::Result<()> {
-        (WriteOp::Checkpoint { seq })
-            .write_to(&mut self.data)
-            .and_then(|()| self.data.flush().map_err(strata_blockio::Error::Io))
-            .map_err(|e| self.recover_pipe_err(e))?;
-        match self.call(&WReq::BlockCheckpoint { seq })? {
-            WResp::CheckpointAck { seq: ack } if ack == seq => Ok(()),
-            WResp::CheckpointAck { seq: ack } => {
-                bail!("checkpoint ack mismatch: expected {seq}, got {ack}")
+        let res = (|| -> anyhow::Result<()> {
+            (WriteOp::Checkpoint { seq })
+                .write_to(&mut self.data)
+                .and_then(|()| self.data.flush().map_err(strata_blockio::Error::Io))
+                .map_err(|e| self.recover_pipe_err(e))?;
+            match self.call(&WReq::BlockCheckpoint { seq })? {
+                WResp::CheckpointAck { seq: ack } if ack == seq => Ok(()),
+                WResp::CheckpointAck { seq: ack } => {
+                    bail!("checkpoint ack mismatch: expected {seq}, got {ack}")
+                }
+                WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
+                other => bail!("unexpected reply to BlockCheckpoint: {other:?}"),
             }
-            WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
-            other => bail!("unexpected reply to BlockCheckpoint: {other:?}"),
+        })();
+        if res.is_err() {
+            self.in_block_write = false;
         }
+        res
     }
 
     pub fn commit_block(&mut self, generation: u64, interval_secs: Option<u64>) -> anyhow::Result<String> {
@@ -1348,41 +1359,33 @@ where
     commit_block_outcome(session, &mut tracker, server_gen, interval_secs, disk_in_progress, total_stats, any_cbt)
 }
 
-fn normalize_sorted_indices(raw: &[u64], limit: u64) -> Vec<u64> {
-    let mut out: Vec<u64> = raw.iter().copied().filter(|&b| b < limit).collect();
-    if !out.windows(2).all(|w| w[0] < w[1]) {
-        out.sort_unstable();
-        out.dedup();
-    }
-    out
-}
-
-fn for_each_index_span(
-    sorted: &[u64],
+fn for_each_iter_span(
+    iter: impl Iterator<Item = u64>,
     max_gap: u64,
     max_span: u32,
     mut f: impl FnMut(u64, u32, &[u64]) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let max_span_u64 = u64::from(max_span.max(1));
-    let mut i = 0usize;
-    while i < sorted.len() {
-        let start = sorted[i];
-        let mut j = i + 1;
-        while j < sorted.len()
-            && sorted[j].saturating_sub(sorted[j - 1]) <= max_gap
-            && sorted[j].saturating_sub(start) < max_span_u64
-        {
-            j += 1;
+    let mut batch: Vec<u64> = Vec::new();
+    for idx in iter {
+        if let (Some(&start), Some(&prev)) = (batch.first(), batch.last()) {
+            if idx == prev {
+                continue;
+            }
+            debug_assert!(idx > prev);
+            if idx.saturating_sub(prev) > max_gap || idx.saturating_sub(start) >= max_span_u64 {
+                let count = (prev - start + 1) as u32;
+                f(start, count, &batch)?;
+                batch.clear();
+            }
         }
-        let count = (sorted[j - 1] - start + 1) as u32;
-        f(start, count, &sorted[i..j])?;
-        i = j;
+        batch.push(idx);
+    }
+    if let (Some(&start), Some(&last)) = (batch.first(), batch.last()) {
+        let count = (last - start + 1) as u32;
+        f(start, count, &batch)?;
     }
     Ok(())
-}
-
-fn candidate_work_bytes(candidates: &[u64], logical_size: u64, block_size: u32) -> u64 {
-    candidates.iter().fold(0u64, |acc, &blk| acc.saturating_add(block_len(logical_size, block_size, blk) as u64))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1414,34 +1417,25 @@ where
     let bs = u64::from(block_size);
     let gb = u64::from(GROUP_BLOCKS);
 
-    let candidates = normalize_sorted_indices(&plan.candidate_dirty_blocks, n_blocks);
-    let sparse: Vec<u64> = normalize_sorted_indices(&plan.sparse_blocks, n_blocks)
-        .into_iter()
-        .filter(|b| candidates.binary_search(b).is_err())
-        .collect();
-
-    tracker.bytes_total = candidate_work_bytes(&candidates, logical_size, block_size);
+    tracker.bytes_total = dirty_work_bytes(&plan.candidate_dirty, logical_size, block_size);
     tracker.transition(BackupPhase::Scanning, None);
 
     let mut sink = SessionResyncSink { session };
     let mut batcher = BlockWriteBatcher::new(&mut sink, block_size, n_blocks, checkpoint_bytes)?;
 
-    // Phase 1: check fully-sparse blocks against server L1 then L0 hashes with ZERO local disk
-    // reads so newly punched sparse holes become `Discard` while already-sparse holes are free.
-    if !sparse.is_empty() {
-        let mut sparse_groups = Vec::new();
-        for &blk in &sparse {
-            let g = blk / gb;
-            if sparse_groups.last().copied() != Some(g) {
-                sparse_groups.push(g);
-            }
-        }
+    // Phase 1: stream newly-sparse blocks against server L1 then L0 hashes with ZERO local disk
+    // reads so newly punched sparse holes become `Discard` while already-sparse holes incur 0 RPCs.
+    if plan.newly_sparse.has_any_set() {
         let mut non_zero_groups = Vec::new();
-        for_each_index_span(&sparse_groups, SPARSE_L1_MAX_GAP, MAX_CLIENT_HASH_RANGE, |start, count, group_slice| {
+        let mut sparse_checked = 0u64;
+        let sparse_groups =
+            plan.newly_sparse.iter_set_in_range(0, n_blocks).filter(|&b| !plan.candidate_dirty.get(b)).map(|b| b / gb);
+        for_each_iter_span(sparse_groups, SPARSE_L1_MAX_GAP, MAX_CLIENT_HASH_RANGE, |start, count, group_slice| {
             if batcher.sink_mut().session.is_cancelled() {
                 bail!("file backup cancelled");
             }
             let l1_hashes = batcher.sink_mut().hash_range(1, start, count)?;
+            non_zero_groups.clear();
             for &g in group_slice {
                 batcher.stats_mut().groups_compared += 1;
                 if l1_hashes[(g - start) as usize] == HASH_ZERO {
@@ -1450,114 +1444,120 @@ where
                     non_zero_groups.push(g);
                 }
             }
+            if !non_zero_groups.is_empty() {
+                let l0_iter = non_zero_groups.iter().flat_map(|&g| {
+                    let g_start = g.saturating_mul(gb);
+                    let g_end = g_start.saturating_add(gb).min(n_blocks);
+                    plan.newly_sparse.iter_set_in_range(g_start, g_end).filter(|&b| !plan.candidate_dirty.get(b))
+                });
+                for_each_iter_span(l0_iter, L0_MAX_GAP, MAX_CLIENT_HASH_RANGE, |l0_start, l0_count, blk_slice| {
+                    if batcher.sink_mut().session.is_cancelled() {
+                        bail!("file backup cancelled");
+                    }
+                    let l0_hashes = batcher.sink_mut().hash_range(0, l0_start, l0_count)?;
+                    batcher.stats_mut().l0_queries += 1;
+                    for &blk in blk_slice {
+                        if batcher.sink_mut().session.is_cancelled() {
+                            bail!("file backup cancelled");
+                        }
+                        if l0_hashes[(blk - l0_start) as usize] != HASH_ZERO {
+                            tracker.phase = BackupPhase::Uploading;
+                            let off = blk * bs;
+                            let len = block_len(logical_size, block_size, blk) as u64;
+                            batcher.push_discard(off, len)?;
+                        }
+                        sparse_checked += 1;
+                        if sparse_checked >= PROGRESS_BLOCK_STRIDE {
+                            sparse_checked = 0;
+                            let st = batcher.stats();
+                            tracker.blocks_sent = st.blocks_sent;
+                            tracker.blocks_discarded = st.blocks_discarded;
+                            tracker.emit_throttled();
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
             Ok(())
         })?;
+    }
 
-        if !non_zero_groups.is_empty() {
-            let l0_sparse: Vec<u64> =
-                sparse.iter().copied().filter(|&b| non_zero_groups.binary_search(&(b / gb)).is_ok()).collect();
-            let mut sparse_checked = 0u64;
-            for_each_index_span(&l0_sparse, L0_MAX_GAP, MAX_CLIENT_HASH_RANGE, |start, count, blk_slice| {
+    // Phase 2: coalesce contiguous candidate dirty blocks up to `MAX_EXTENT_BYTES` (512 KiB) per
+    // read, then compare against server L0 hashes to skip moved/defragged/ReFS-cloned runs.
+    if plan.candidate_dirty.has_any_set() {
+        let mut read_buf = vec![0u8; MAX_EXTENT_BYTES];
+        let mut done_bytes = 0u64;
+        let mut blocks_since_check = 0u64;
+        for_each_iter_span(
+            plan.candidate_dirty.iter_set_in_range(0, n_blocks),
+            L0_MAX_GAP,
+            MAX_CLIENT_HASH_RANGE,
+            |start, count, blk_slice| {
                 if batcher.sink_mut().session.is_cancelled() {
                     bail!("file backup cancelled");
                 }
                 let l0_hashes = batcher.sink_mut().hash_range(0, start, count)?;
                 batcher.stats_mut().l0_queries += 1;
-                for &blk in blk_slice {
+
+                let mut idx = 0usize;
+                while idx < blk_slice.len() {
                     if batcher.sink_mut().session.is_cancelled() {
                         bail!("file backup cancelled");
                     }
-                    if l0_hashes[(blk - start) as usize] != HASH_ZERO {
-                        tracker.phase = BackupPhase::Uploading;
+                    let run_start = blk_slice[idx];
+                    let mut run_end = idx + 1;
+                    let mut run_bytes = block_len(logical_size, block_size, run_start);
+                    while run_end < blk_slice.len() {
+                        let next_blk = blk_slice[run_end];
+                        if next_blk != blk_slice[run_end - 1] + 1 {
+                            break;
+                        }
+                        let next_len = block_len(logical_size, block_size, next_blk);
+                        if run_bytes + next_len > read_buf.len() {
+                            break;
+                        }
+                        run_bytes += next_len;
+                        run_end += 1;
+                    }
+
+                    source.read_at(run_start * bs, &mut read_buf[..run_bytes])?;
+
+                    let mut buf_off = 0usize;
+                    for &blk in &blk_slice[idx..run_end] {
+                        if batcher.sink_mut().session.is_cancelled() {
+                            bail!("file backup cancelled");
+                        }
                         let off = blk * bs;
-                        let len = block_len(logical_size, block_size, blk) as u64;
-                        batcher.push_discard(off, len)?;
-                    }
-                    sparse_checked += 1;
-                    if sparse_checked >= PROGRESS_BLOCK_STRIDE {
-                        sparse_checked = 0;
-                        let st = batcher.stats();
-                        tracker.blocks_sent = st.blocks_sent;
-                        tracker.blocks_discarded = st.blocks_discarded;
-                        tracker.emit_throttled();
-                    }
-                }
-                Ok(())
-            })?;
-        }
-    }
+                        let len = block_len(logical_size, block_size, blk);
+                        let slice = &read_buf[buf_off..buf_off + len];
+                        buf_off += len;
 
-    // Phase 2: coalesce contiguous candidate dirty blocks up to `MAX_EXTENT_BYTES` (512 KiB) per
-    // read, then compare against server L0 hashes to skip moved/defragged/ReFS-cloned runs.
-    if !candidates.is_empty() {
-        let mut read_buf = vec![0u8; MAX_EXTENT_BYTES];
-        let mut done_bytes = 0u64;
-        let mut blocks_since_check = 0u64;
-        for_each_index_span(&candidates, L0_MAX_GAP, MAX_CLIENT_HASH_RANGE, |start, count, blk_slice| {
-            if batcher.sink_mut().session.is_cancelled() {
-                bail!("file backup cancelled");
-            }
-            let l0_hashes = batcher.sink_mut().hash_range(0, start, count)?;
-            batcher.stats_mut().l0_queries += 1;
-
-            let mut idx = 0usize;
-            while idx < blk_slice.len() {
-                if batcher.sink_mut().session.is_cancelled() {
-                    bail!("file backup cancelled");
-                }
-                let run_start = blk_slice[idx];
-                let mut run_end = idx + 1;
-                let mut run_bytes = block_len(logical_size, block_size, run_start);
-                while run_end < blk_slice.len() {
-                    let next_blk = blk_slice[run_end];
-                    if next_blk != blk_slice[run_end - 1] + 1 {
-                        break;
-                    }
-                    let next_len = block_len(logical_size, block_size, next_blk);
-                    if run_bytes + next_len > read_buf.len() {
-                        break;
-                    }
-                    run_bytes += next_len;
-                    run_end += 1;
-                }
-
-                source.read_at(run_start * bs, &mut read_buf[..run_bytes])?;
-
-                let mut buf_off = 0usize;
-                for &blk in &blk_slice[idx..run_end] {
-                    if batcher.sink_mut().session.is_cancelled() {
-                        bail!("file backup cancelled");
-                    }
-                    let off = blk * bs;
-                    let len = block_len(logical_size, block_size, blk);
-                    let slice = &read_buf[buf_off..buf_off + len];
-                    buf_off += len;
-
-                    let local_hash = canonical_hash(slice);
-                    let remote_hash = l0_hashes[(blk - start) as usize];
-                    if local_hash != remote_hash {
-                        tracker.phase = BackupPhase::Uploading;
-                        if local_hash == HASH_ZERO {
-                            batcher.push_discard(off, len as u64)?;
-                        } else {
-                            batcher.push_block_with_hash(off, slice, local_hash)?;
+                        let local_hash = canonical_hash(slice);
+                        let remote_hash = l0_hashes[(blk - start) as usize];
+                        if local_hash != remote_hash {
+                            tracker.phase = BackupPhase::Uploading;
+                            if local_hash == HASH_ZERO {
+                                batcher.push_discard(off, len as u64)?;
+                            } else {
+                                batcher.push_block_with_hash(off, slice, local_hash)?;
+                            }
+                        }
+                        done_bytes = done_bytes.saturating_add(len as u64);
+                        blocks_since_check += 1;
+                        if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
+                            blocks_since_check = 0;
+                            let st = batcher.stats();
+                            tracker.bytes_done = done_bytes;
+                            tracker.blocks_sent = st.blocks_sent;
+                            tracker.blocks_discarded = st.blocks_discarded;
+                            tracker.emit_throttled();
                         }
                     }
-                    done_bytes = done_bytes.saturating_add(len as u64);
-                    blocks_since_check += 1;
-                    if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
-                        blocks_since_check = 0;
-                        let st = batcher.stats();
-                        tracker.bytes_done = done_bytes;
-                        tracker.blocks_sent = st.blocks_sent;
-                        tracker.blocks_discarded = st.blocks_discarded;
-                        tracker.emit_throttled();
-                    }
+                    idx = run_end;
                 }
-                idx = run_end;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         tracker.bytes_done = done_bytes;
     }
 
@@ -1647,7 +1647,6 @@ mod win_backup {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{Read, Write};
     use std::path::Path;
-    use std::ptr::null_mut;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1656,14 +1655,15 @@ mod win_backup {
     use strata_blockio::resync::{DEFAULT_CHECKPOINT_BYTES, ResyncSource};
     use strata_disk::layout::{DiskLayout, PartitionRole};
     use strata_disk::win::probe::{
-        enumerate_physical_disks, probe_disk_layout, query_volume_extents, system_os_volume_guid,
+        enumerate_physical_disks, probe_disk_layout, query_volume_extents, query_volume_filesystem,
+        system_os_volume_guid,
     };
     use strata_disk::win::raw_io::{lock_volume_with_retry, read_aligned};
     use strata_proto::crypto::Ed25519Seed;
     use strata_proto::msg::BlockGeometry;
     use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GENERIC_READ};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_COMPRESSED, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationW,
+        FILE_ATTRIBUTE_COMPRESSED, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     use windows_sys::Win32::System::Ioctl::{FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_UNLOCK_VOLUME};
 
@@ -1686,30 +1686,9 @@ mod win_backup {
     use crate::tracker::{ChangeMap, PersistedCbtState};
     use crate::win::cbt::{capture_disk_with_hub, capture_volume_with_hub};
     use crate::win::{
-        FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, enable_privileges, exclusions_win, file, from_wide, iocp_reader,
-        ioctl_no_data, open_device, query_disk_length, query_sector_size, refusals, to_wide, vss,
+        FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, enable_privileges, exclusions_win, file, iocp_reader,
+        ioctl_no_data, open_device, query_disk_length, query_sector_size, refusals, vss,
     };
-
-    struct OwnedCancellableSource<S> {
-        inner: S,
-        cancel: Arc<AtomicBool>,
-    }
-
-    impl<S: ResyncSource> ResyncSource for OwnedCancellableSource<S> {
-        fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(strata_blockio::Error::Io(std::io::Error::other("backup cancelled")));
-            }
-            self.inner.is_zero_range(offset, len)
-        }
-
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(strata_blockio::Error::Io(std::io::Error::other("backup cancelled")));
-            }
-            self.inner.read_at(offset, buf)
-        }
-    }
 
     fn with_configured_net_session<R>(
         cfg: &SvcConfig,
@@ -1757,30 +1736,6 @@ mod win_backup {
 
     fn is_vss_cbt_filesystem(fs: Option<&str>) -> bool {
         fs.is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
-    }
-
-    fn query_volume_filesystem(volume_root: &str) -> Option<String> {
-        let with_slash = if volume_root.ends_with('\\') { volume_root.to_string() } else { format!(r"{volume_root}\") };
-        let wide = to_wide(&with_slash);
-        let mut fs_name = [0u16; 64];
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `fs_name` is writable for `fs_name.len()` `u16` elements.
-        let ok = unsafe {
-            GetVolumeInformationW(
-                wide.as_ptr(),
-                null_mut(),
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                fs_name.as_mut_ptr(),
-                fs_name.len() as u32,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        let fs = from_wide(&fs_name);
-        if fs.is_empty() { None } else { Some(fs) }
     }
 
     struct DeviceSlice {
@@ -1959,7 +1914,7 @@ mod win_backup {
     }
 
     enum VolumeBackupReader {
-        Vss(OwnedCancellableSource<iocp_reader::IocpVolumeReader>),
+        Vss(iocp_reader::IocpVolumeReader),
         LockedVolume(LockedVolumeSliceReader),
     }
 
@@ -2020,9 +1975,13 @@ mod win_backup {
                 progress,
                 move |read_mask, reader_exclusions| match source {
                     PreparedVolumeSource::Vss(layout) => {
-                        let reader =
-                            iocp_reader::IocpVolumeReader::open_from_layout(layout, read_mask, reader_exclusions)?;
-                        Ok(VolumeBackupReader::Vss(OwnedCancellableSource { inner: reader, cancel }))
+                        let reader = iocp_reader::IocpVolumeReader::open_from_layout(
+                            layout,
+                            read_mask,
+                            reader_exclusions,
+                            cancel,
+                        )?;
+                        Ok(VolumeBackupReader::Vss(reader))
                     }
                     PreparedVolumeSource::LockedVolume { volume_guid, logical_size } => {
                         let reader = LockedVolumeSliceReader::open(&volume_guid, logical_size, cancel)
@@ -2333,7 +2292,8 @@ mod win_backup {
         } else if let Some(cs) = cluster_size {
             match exclusions_win::query_retrieval_extents_cancellable(&file_handle, info.file_size, cancel)? {
                 RetrievalExtents::Mapped(extents) => {
-                    let alloc = build_allocated_file_mask(info.file_size, block_size, cs, &extents);
+                    let alloc_limit = info.file_size.min(valid_data_length.unwrap_or(info.file_size));
+                    let alloc = build_allocated_file_mask(alloc_limit, block_size, cs, &extents);
                     let plan = match (
                         valid_data_length,
                         lease.as_ref().and_then(|l| l.dirty_bitmap_64k()),
@@ -2517,7 +2477,7 @@ mod win_backup {
     }
 
     enum DiskPartReader {
-        Vss(OwnedCancellableSource<iocp_reader::IocpVolumeReader>),
+        Vss(iocp_reader::IocpVolumeReader),
         LockedVolume(LockedVolumeSliceReader),
         RawDisk(RawDiskSliceReader),
     }
@@ -2581,12 +2541,13 @@ mod win_backup {
                         .with_context(|| format!("missing prepared reader for partition {part_name:?}"))?;
                     match src {
                         PreparedPartSource::Vss(layout) => {
-                            let reader =
-                                iocp_reader::IocpVolumeReader::open_from_layout(layout, read_mask, reader_exclusions)?;
-                            Ok(DiskPartReader::Vss(OwnedCancellableSource {
-                                inner: reader,
-                                cancel: Arc::clone(&cancel),
-                            }))
+                            let reader = iocp_reader::IocpVolumeReader::open_from_layout(
+                                layout,
+                                read_mask,
+                                reader_exclusions,
+                                Arc::clone(&cancel),
+                            )?;
+                            Ok(DiskPartReader::Vss(reader))
                         }
                         PreparedPartSource::VolumeLockOrRaw {
                             volume_guid,
@@ -3067,9 +3028,100 @@ mod tests {
             matches!(&err, strata_blockio::Error::Transport(m) if m.contains("Validation") && m.contains("async server hash mismatch")),
             "expected structured server error from count==0 probe, got {err:?}"
         );
+        assert!(!sess.in_block_write, "broken data pipe error must clear in_block_write");
 
         drop(sess);
         drop(unused_data);
+        net_child.join().unwrap().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn net_child_rejects_commit_on_premature_data_pipe_eof() {
+        use std::net::TcpListener;
+        use strata_proto::crypto::{client_auth_message, random32};
+        use strata_proto::hs::server_handshake;
+        use strata_proto::msg::{Msg, PROTOCOL_VERSION};
+
+        let srv_seed = Ed25519Seed::generate();
+        let srv_pk = srv_seed.public_key();
+        let cli_seed = Ed25519Seed::generate();
+        let cli_pk = cli_seed.public_key();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let nonce = random32();
+            let sign_seed = srv_seed.clone();
+            let mut authed = server_handshake(
+                tcp,
+                srv_pk,
+                move |payload| Ok(sign_seed.sign(payload)),
+                || Ok(nonce),
+                move |_ver, _client, ekm, pk, sig| {
+                    let msg = client_auth_message(&srv_pk, &ekm, &nonce);
+                    assert_eq!(pk, cli_pk.0);
+                    cli_pk.verify(msg.as_slice(), &sig).unwrap();
+                    Ok(Ok((PROTOCOL_VERSION, Role::ReadWrite)))
+                },
+                Compression::Off,
+                1,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+            assert!(matches!(authed.session.reader.recv().unwrap(), Msg::BeginBackup { .. }));
+            authed
+                .session
+                .writer
+                .send_now(&Msg::Ready { server_gen: 0, head: None, in_progress: false, resume: None })
+                .unwrap();
+            // Session must close without ever receiving `Msg::Commit`.
+            assert!(authed.session.reader.recv().is_err());
+        });
+
+        let (mut p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, mut c_data) = MemoryPipeEnd::pair(64 * 1024);
+        let net_child = std::thread::spawn(move || crate::net_child::run_net_child(&mut c_ctl, &mut c_data));
+
+        send_msg(
+            &mut p_ctl,
+            &WReq::Init {
+                server: addr,
+                server_pubkey: srv_pk.0,
+                client: "win11".into(),
+                compression: Compression::Off,
+            },
+        )
+        .unwrap();
+        let WResp::SignAuth { tls_ekm, nonce } = recv_msg::<_, WResp>(&mut p_ctl).unwrap().unwrap() else {
+            panic!("expected SignAuth");
+        };
+        let msg = client_auth_message(&srv_pk, &tls_ekm, &nonce);
+        let sig = cli_seed.sign(msg.as_slice());
+        send_msg(&mut p_ctl, &WReq::AuthSignature { pubkey: cli_pk.0, sig }).unwrap();
+        assert!(matches!(recv_msg::<_, WResp>(&mut p_ctl).unwrap(), Some(WResp::AuthOk { .. })));
+
+        let geom = BlockGeometry { size_bytes: 65_536, block_size: 65_536 };
+        send_msg(&mut p_ctl, &WReq::BeginBlockBackup { source: "data".into(), geometry: geom, base_gen: None })
+            .unwrap();
+        assert!(matches!(recv_msg::<_, WResp>(&mut p_ctl).unwrap(), Some(WResp::BlockReady { .. })));
+        send_msg(&mut p_ctl, &WReq::StartBlockWrite).unwrap();
+        assert_eq!(recv_msg::<_, WResp>(&mut p_ctl).unwrap(), Some(WResp::Ok));
+
+        // Close data pipe without `WriteOp::Finish`, then attempt commit.
+        drop(p_data);
+        send_msg(&mut p_ctl, &WReq::BlockCommit { generation: 1, interval_secs: None }).unwrap();
+        let resp = recv_msg::<_, WResp>(&mut p_ctl).unwrap().unwrap();
+        assert!(
+            matches!(&resp, WResp::Error { code: ErrorCode::Internal, message } if message.contains("before Finish")),
+            "expected premature EOF error, got {resp:?}"
+        );
+
+        drop(p_ctl);
         net_child.join().unwrap().unwrap();
         server.join().unwrap();
     }
@@ -3725,12 +3777,14 @@ mod tests {
         let read_calls = Arc::new(AtomicUsize::new(0));
         let read_calls_ref = Arc::clone(&read_calls);
         let file_cursor = cbt_cursor_for(file_base.server_gen, Some(&file_base.snapshot));
+        let mut candidate_dirty = BlockMask::empty(10);
+        candidate_dirty.set_range(1, 9);
         let file_cbt = run_planned_file_backup(
             &mut sess,
             "vmfile",
             file_geom,
             Some(900),
-            Some(FileDirtyPlan { candidate_dirty_blocks: (1..9).collect(), sparse_blocks: Vec::new() }),
+            Some(FileDirtyPlan { candidate_dirty, newly_sparse: BlockMask::empty(10) }),
             Some(&file_cursor),
             256 * 1024,
             None,
