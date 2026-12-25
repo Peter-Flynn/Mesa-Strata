@@ -64,6 +64,41 @@ pub fn validate_mount_dataset(pool: &str, dataset: &str) -> Result<MountTarget, 
     }
 }
 
+struct ParentOwnerGuard {
+    fd: OwnedFd,
+    dev: u64,
+    restore_uid: Uid,
+    restore_gid: Gid,
+    restore_mode: Mode,
+}
+
+impl ParentOwnerGuard {
+    fn lock(fd: OwnedFd, st: &rustix::fs::Stat, tmp_uid: Uid, tmp_gid: Gid) -> Result<Self, String> {
+        rustix::fs::fchown(&fd, Some(tmp_uid), Some(tmp_gid)).map_err(|e| format!("fchown parent: {e}"))?;
+        let guard = Self {
+            fd,
+            dev: st.st_dev,
+            restore_uid: Uid::from_raw(st.st_uid),
+            restore_gid: Gid::from_raw(st.st_gid),
+            restore_mode: Mode::from_raw_mode(st.st_mode & 0o7777),
+        };
+        rustix::fs::fchmod(&guard.fd, Mode::from_raw_mode(0o700)).map_err(|e| format!("fchmod parent: {e}"))?;
+        Ok(guard)
+    }
+}
+
+impl Drop for ParentOwnerGuard {
+    fn drop(&mut self) {
+        // Restore ownership before mode so Linux fchown never strips restored special mode bits.
+        if let Err(e) = rustix::fs::fchown(&self.fd, Some(self.restore_uid), Some(self.restore_gid)) {
+            log::warn!("strata-mountd failed to restore parent directory ownership: {e}");
+        }
+        if let Err(e) = rustix::fs::fchmod(&self.fd, self.restore_mode) {
+            log::warn!("strata-mountd failed to restore parent directory mode: {e}");
+        }
+    }
+}
+
 pub struct Mountd {
     pool: String,
     zfs_uid: u32,
@@ -138,20 +173,6 @@ impl Mountd {
     }
 
     fn mount_open(&self, dataset: &str, readonly: bool) -> (MountResp, Option<OwnedFd>) {
-        struct ParentOwnerGuard {
-            fd: OwnedFd,
-            restore_uid: Uid,
-            restore_gid: Gid,
-        }
-
-        impl Drop for ParentOwnerGuard {
-            fn drop(&mut self) {
-                if let Err(e) = rustix::fs::fchown(&self.fd, Some(self.restore_uid), Some(self.restore_gid)) {
-                    log::warn!("strata-mountd failed to restore parent directory ownership: {e}");
-                }
-            }
-        }
-
         let target = match validate_mount_dataset(&self.pool, dataset) {
             Ok(t) => t,
             Err(e) => return (MountResp::err(e), None),
@@ -160,7 +181,7 @@ impl Mountd {
             return (MountResp::err("clones under _clones/ may only be mounted read-only"), None);
         }
 
-        let mut _parent_guard: Option<ParentOwnerGuard> = None;
+        let mut parent_guard: Option<ParentOwnerGuard> = None;
         let expected_mp = match &target {
             MountTarget::Clone { clone_id } => {
                 let mp = format!("{CLONE_MOUNT_PREFIX}/{clone_id}");
@@ -228,17 +249,10 @@ impl Mountd {
                 }
                 // Temporarily take root:root 0700 ownership of the parent directory across the
                 // symlink check and `zfs mount` so `strata-zfs` cannot swap `<part>` to a symlink.
-                if let Err(e) = rustix::fs::fchown(&parent_fd, Some(Uid::ROOT), Some(Gid::ROOT)) {
-                    return (MountResp::err(format!("fchown parent {parent_mp} to root: {e}")), None);
-                }
-                let guard = ParentOwnerGuard {
-                    fd: parent_fd,
-                    restore_uid: Uid::from_raw(self.zfs_uid),
-                    restore_gid: Gid::from_raw(self.zfs_gid),
+                let guard = match ParentOwnerGuard::lock(parent_fd, &parent_st, Uid::ROOT, Gid::ROOT) {
+                    Ok(g) => g,
+                    Err(e) => return (MountResp::err(format!("{e} ({parent_mp})")), None),
                 };
-                if let Err(e) = rustix::fs::fchmod(&guard.fd, Mode::from_raw_mode(0o700)) {
-                    return (MountResp::err(format!("fchmod parent {parent_mp}: {e}")), None);
-                }
                 match rustix::fs::statat(&guard.fd, part, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => {}
                     Ok(st) => {
@@ -253,7 +267,7 @@ impl Mountd {
                     Err(Errno::NOENT) => {}
                     Err(e) => return (MountResp::err(format!("fstatat {parent_mp}/{part}: {e}")), None),
                 }
-                _parent_guard = Some(guard);
+                parent_guard = Some(guard);
                 format!("{BLK_MOUNT_PREFIX}/{client}/{member}/{part}")
             }
         };
@@ -295,16 +309,21 @@ impl Mountd {
             }
             // Verify dir_fd crosses a mount boundary so an unmounted directory on a ZFS root fs
             // cannot satisfy the ZFS_SUPER_MAGIC check above.
-            let parent = mp_path.parent().ok_or_else(|| format!("{mountpoint}: missing parent directory"))?;
-            let parent_fd = rustix::fs::open(
-                parent,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )
-            .map_err(|e| format!("opening parent {}: {e}", parent.display()))?;
             let dir_st = rustix::fs::fstat(&dir_fd).map_err(|e| format!("fstat {mountpoint}: {e}"))?;
-            let parent_st = rustix::fs::fstat(&parent_fd).map_err(|e| format!("fstat {}: {e}", parent.display()))?;
-            if dir_st.st_dev == parent_st.st_dev {
+            let parent_dev = match &parent_guard {
+                Some(g) => g.dev,
+                None => {
+                    let parent = mp_path.parent().ok_or_else(|| format!("{mountpoint}: missing parent directory"))?;
+                    let parent_fd = rustix::fs::open(
+                        parent,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| format!("opening parent {}: {e}", parent.display()))?;
+                    rustix::fs::fstat(&parent_fd).map_err(|e| format!("fstat {}: {e}", parent.display()))?.st_dev
+                }
+            };
+            if dir_st.st_dev == parent_dev {
                 return Err(format!("refusing unmounted directory {mountpoint} (same st_dev as parent)"));
             }
             if !readonly {
@@ -569,5 +588,33 @@ mod tests {
             let c2 = MountClient::Socket(sock_path2);
             assert!(c2.unmount(&fake, "tank/strata/_clones/c1").is_err());
         }
+    }
+
+    #[test]
+    fn parent_owner_guard_restores_actual_uid_gid_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("disk");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o751)).unwrap();
+
+        let fd = rustix::fs::open(
+            &target,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .unwrap();
+        let orig = rustix::fs::fstat(&fd).unwrap();
+        assert_eq!(orig.st_mode & 0o7777, 0o751);
+
+        {
+            let guard =
+                ParentOwnerGuard::lock(fd, &orig, Uid::from_raw(orig.st_uid), Gid::from_raw(orig.st_gid)).unwrap();
+            assert_eq!(guard.dev, orig.st_dev);
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o700);
+        }
+        let after = rustix::fs::stat(&target).unwrap();
+        assert_eq!(after.st_uid, orig.st_uid);
+        assert_eq!(after.st_gid, orig.st_gid);
+        assert_eq!(after.st_mode & 0o7777, 0o751);
     }
 }

@@ -656,25 +656,34 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                                 let mut pipe = File::from(fd);
                                 let mut chunk = Msg::ZfsChunk(vec![0u8; ZFS_CHUNK]);
                                 loop {
-                                    let n = {
+                                    let (filled, eof) = {
                                         let Msg::ZfsChunk(ref mut buf) = chunk else { unreachable!() };
-                                        buf.resize(ZFS_CHUNK, 0);
-                                        loop {
-                                            match pipe.read(buf) {
-                                                Ok(n) => break n,
+                                        let mut filled = 0;
+                                        let mut eof = false;
+                                        while filled < ZFS_CHUNK {
+                                            match pipe.read(&mut buf[filled..]) {
+                                                Ok(0) => {
+                                                    eof = true;
+                                                    break;
+                                                }
+                                                Ok(n) => filled += n,
                                                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                                                 Err(e) => return Err(e.into()),
                                             }
                                         }
+                                        if eof && filled > 0 {
+                                            buf.truncate(filled);
+                                        }
+                                        (filled, eof)
                                     };
-                                    if n == 0 {
+                                    if filled > 0 {
+                                        s.writer.send(&chunk)?;
+                                    }
+                                    if eof {
                                         break;
                                     }
-                                    if let Msg::ZfsChunk(ref mut buf) = chunk {
-                                        buf.truncate(n);
-                                    }
-                                    s.writer.send(&chunk)?;
                                 }
+                                drop(pipe);
                                 s.writer.flush()?;
                                 if raw {
                                     s.writer.set_compression(Compression::Fast);

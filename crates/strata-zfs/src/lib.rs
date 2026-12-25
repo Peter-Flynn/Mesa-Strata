@@ -271,6 +271,11 @@ pub trait Zfs: Send + Sync {
     fn exists(&self, ds: &str) -> Result<bool>;
     fn dataset_type(&self, ds: &str) -> Result<DsType>;
     fn children(&self, ds: &str) -> Result<Vec<String>>;
+    /// Direct filesystem/volume children of `ds` with requested property values in order
+    /// (`None` when unset/`-`).
+    fn children_props(&self, ds: &str, props: &[&str]) -> Result<Vec<(String, Vec<Option<String>>)>> {
+        self.children(ds)?.into_iter().map(|c| Ok((c.clone(), self.get_props(&c, props)?))).collect()
+    }
     /// Snapshots of `ds` (not of its children), oldest first, with the listed user
     /// properties filled in where set.
     fn snapshots(&self, ds: &str, user_props: &[&str]) -> Result<Vec<Snap>>;

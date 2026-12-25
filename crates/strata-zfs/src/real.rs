@@ -93,6 +93,21 @@ fn num(field: &str, v: &str) -> Result<u64> {
     v.parse().map_err(|_| ZfsError::Failed(format!("zfs printed a non-numeric {field}: {v:?}")))
 }
 
+fn parse_children_props(ds: &str, props_len: usize, out: &str) -> Result<Vec<(String, Vec<Option<String>>)>> {
+    let mut children = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 1 + props_len {
+            return Err(ZfsError::Failed(format!("unexpected zfs list output: {line:?}")));
+        }
+        if f[0] == ds {
+            continue;
+        }
+        children.push((f[0].to_string(), f[1..].iter().map(|v| opt(v)).collect()));
+    }
+    Ok(children)
+}
+
 impl Zfs for Real {
     fn exists(&self, ds: &str) -> Result<bool> {
         match self.run(&["list", "-H", "-o", "name", ds]) {
@@ -113,6 +128,15 @@ impl Zfs for Real {
     fn children(&self, ds: &str) -> Result<Vec<String>> {
         let out = self.run(&["list", "-Hp", "-d", "1", "-t", "filesystem,volume", "-o", "name", ds])?;
         Ok(out.lines().filter(|l| *l != ds).map(str::to_string).collect())
+    }
+
+    fn children_props(&self, ds: &str, props: &[&str]) -> Result<Vec<(String, Vec<Option<String>>)>> {
+        let mut cols = Vec::with_capacity(1 + props.len());
+        cols.push("name");
+        cols.extend_from_slice(props);
+        let cols = cols.join(",");
+        let out = self.run(&["list", "-Hp", "-d", "1", "-t", "filesystem,volume", "-o", &cols, ds])?;
+        parse_children_props(ds, props.len(), &out)
     }
 
     fn snapshots(&self, ds: &str, user_props: &[&str]) -> Result<Vec<Snap>> {
@@ -1039,5 +1063,19 @@ Local+Descendent permissions:
 
         let oversized = vec![b' '; MAX_ZPOOL_JSON_BYTES + 1];
         assert!(matches!(parse_zpool_status_json("tank", &oversized), Err(ZfsError::Failed(_))));
+    }
+
+    #[test]
+    fn parses_children_props_lines_and_rejects_short_rows() {
+        let out = "tank/blk\t-\t1024\ntank/blk/vm1\t-\t4096\ntank/blk/sys\tdisk\t8192\n";
+        let got = parse_children_props("tank/blk", 2, out).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("tank/blk/vm1".into(), vec![None, Some("4096".into())]),
+                ("tank/blk/sys".into(), vec![Some("disk".into()), Some("8192".into())]),
+            ]
+        );
+        assert!(parse_children_props("tank/blk", 2, "tank/blk/vm1\t4096\n").is_err());
     }
 }

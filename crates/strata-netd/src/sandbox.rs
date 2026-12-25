@@ -9,20 +9,15 @@
 //! and hybrid PQ key exchange, sets `PR_SET_NO_NEW_PRIVS`, and installs a seccomp-BPF filter
 //! denying socket/exec/io_uring/file-open syscalls with `EPERM`.
 
-use std::ffi::c_int;
 use std::io;
 use std::net::TcpStream;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 
 use strata_proto::local::LocalSock;
-use strata_proto::sandbox::{close_fds_from, dup_raw_cloexec, install_net_worker_seccomp};
+use strata_proto::sandbox::{close_fds_from, dup_raw_cloexec, dup2_cloexec, install_net_worker_seccomp};
 
 const WORKER_TCP_FD: RawFd = 3;
 const WORKER_ZFSD_FD: RawFd = 4;
-
-unsafe extern "C" {
-    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
-}
 
 /// Clears `FD_CLOEXEC` on each descriptor in `fds` without touching any other descriptor.
 ///
@@ -38,18 +33,6 @@ pub unsafe fn clear_cloexec(fds: &[RawFd]) -> io::Result<()> {
     Ok(())
 }
 
-fn relocate_to_slot(src: &OwnedFd, target: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: `src` is an open OwnedFd >= 5 distinct from `target` (3 or 4), and this runs
-    // single-threaded at worker startup before any other code accesses `target`.
-    if unsafe { dup2(src.as_raw_fd(), target) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `dup2` just installed a fresh open descriptor at `target` owned solely here.
-    let fd = unsafe { OwnedFd::from_raw_fd(target) };
-    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).map_err(io::Error::from)?;
-    Ok(fd)
-}
-
 pub fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Result<(TcpStream, LocalSock)> {
     if tcp_raw < 3 || zfsd_raw < 3 || tcp_raw == zfsd_raw {
         return Err(io::Error::new(
@@ -62,24 +45,17 @@ pub fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Resul
     let tcp_tmp = dup_raw_cloexec(tcp_raw, 5)?;
     let zfsd_tmp = dup_raw_cloexec(zfsd_raw, 5)?;
 
-    let tcp_fd = relocate_to_slot(&tcp_tmp, WORKER_TCP_FD)?;
-    let zfsd_fd = relocate_to_slot(&zfsd_tmp, WORKER_ZFSD_FD)?;
+    // SAFETY: Runs single-threaded at worker startup; `tcp_tmp` is a live `OwnedFd` >= 5 distinct
+    // from slot 3, and no live `OwnedFd` owns slot 3.
+    let tcp_fd = unsafe { dup2_cloexec(&tcp_tmp, WORKER_TCP_FD)? };
+    // SAFETY: Runs single-threaded at worker startup; `zfsd_tmp` is a live `OwnedFd` >= 5 distinct
+    // from slot 4, and no live `OwnedFd` owns slot 4.
+    let zfsd_fd = unsafe { dup2_cloexec(&zfsd_tmp, WORKER_ZFSD_FD)? };
     drop(tcp_tmp);
     drop(zfsd_tmp);
     // SAFETY: Runs single-threaded at worker startup after `tcp_tmp` and `zfsd_tmp` were dropped;
     // no live `OwnedFd` holds a descriptor >= 5 (`tcp_fd` is 3, `zfsd_fd` is 4).
     unsafe { close_fds_from(5)? };
-
-    // Exercise aws-lc-rs RNG and X25519MLKEM768 keygen before installing seccomp so lazy CPU
-    // feature detection or /dev/urandom / /proc initialization never triggers post-sandbox.
-    let provider = strata_proto::crypto::default_crypto_provider();
-    provider
-        .secure_random
-        .fill(&mut [0u8; 32])
-        .map_err(|e| io::Error::other(format!("crypto RNG warmup failed: {e:?}")))?;
-    for g in &provider.kx_groups {
-        let _ = g.start().map_err(|e| io::Error::other(format!("kx group warmup failed: {e}")))?;
-    }
 
     install_net_worker_seccomp(cfg!(feature = "fault-injection"))?;
     Ok((TcpStream::from(tcp_fd), LocalSock::from_fd(zfsd_fd)))

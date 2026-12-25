@@ -44,12 +44,11 @@ use crate::config::{ClientKeys, ServerConfig};
 use crate::mountd::MountClient;
 use crate::ops::{
     BlockOpenError, IN_PROGRESS_PROP, ListSourcesError, LocatedSource, PROP_GEN, PROP_INTERVAL, PROP_SOURCE, PROP_TIME,
-    RoClone, RoCloneGuard, SourceSet, SourceTree, blk_source_kind, check_block_head_of, check_part_ds_len,
-    destroy_ckpt_snapshots, finalize_block_rebase_of, finalize_head, finalize_rebase_of, full, is_ancestor,
-    kind_matches, kind_of, list_client_sources, locate_source, open_block_write_with_set, open_disk_part_write,
-    open_disk_write_with_set, parse_and_validate_layout, parse_ckpt_snapshot_name, prune, read_layout_at,
-    rollback_block_member, rollback_disk_member, set_block_rebase, set_layout_readonly, set_rebase, sibling,
-    snapshot_info, sweep_clones, take_ckpt_snapshot, write_layout_atomic,
+    RoClone, RoCloneGuard, SourceSet, SourceTree, check_block_head_of, check_part_ds_len, finalize_block_rebase_of,
+    finalize_head, finalize_rebase_of, full, is_ancestor, kind_matches, list_client_sources, load_member_children,
+    locate_source, open_block_write, open_disk_part_write, open_disk_write, parse_and_validate_layout,
+    parse_ckpt_snapshot_name, prune, read_layout_at, rollback_block_member, rollback_disk_member, set_block_rebase,
+    set_layout_readonly, set_rebase, sibling, snapshot_info, sweep_clones, take_ckpt_snapshot, write_layout_atomic,
 };
 
 const BUSY_RETRY_MS: u32 = 30_000;
@@ -1176,7 +1175,7 @@ struct DiskBackup {
     parent_dir_fd: OwnedFd,
     pending_layout: Vec<u8>,
     layout_parts: Option<BTreeSet<String>>,
-    finalized_parts: BTreeSet<String>,
+    finalized_parts: BTreeMap<String, String>,
     active_part: Option<ActivePartition>,
 }
 
@@ -1849,38 +1848,24 @@ impl Conn {
 
         let mut out: Reply = Vec::with_capacity(sources.len() + 1);
         for src in sources {
-            match src.tree {
-                SourceTree::Dataset => {
-                    let Ok(set) = SourceSet::load_from_members(zfs, &ds_parent, &src.name, src.members) else {
-                        continue;
-                    };
-                    let Ok(Some(t)) = set.kind(zfs) else { continue };
-                    out.push((
-                        ZResp::Source(SourceInfo {
-                            kind: kind_of(t),
-                            snapshots: set.snaps.len() as u32,
-                            newest: set.head().map(|(_, s)| snapshot_info(s)),
-                            name: src.name,
-                        }),
-                        None,
-                    ));
-                }
-                SourceTree::Block => {
-                    let Ok(set) = SourceSet::load_from_members(zfs, &blk_parent, &src.name, src.members) else {
-                        continue;
-                    };
-                    let Ok(kind) = blk_source_kind(zfs, &set) else { continue };
-                    out.push((
-                        ZResp::Source(SourceInfo {
-                            kind,
-                            snapshots: set.snaps.len() as u32,
-                            newest: set.head().map(|(_, s)| snapshot_info(s)),
-                            name: src.name,
-                        }),
-                        None,
-                    ));
-                }
-            }
+            let parent = match src.tree {
+                SourceTree::Dataset => &ds_parent,
+                SourceTree::Block => &blk_parent,
+            };
+            let set = match SourceSet::load_from_members(zfs, parent, &src.name, src.members) {
+                Ok(s) => s,
+                Err(ZfsError::NotFound(_)) => continue,
+                Err(e) => return err(ErrorCode::Internal, e.to_string()),
+            };
+            out.push((
+                ZResp::Source(SourceInfo {
+                    kind: src.kind,
+                    snapshots: set.snaps.len() as u32,
+                    newest: set.head().map(|(_, s)| snapshot_info(s)),
+                    name: src.name,
+                }),
+                None,
+            ));
         }
         out.push((ZResp::ListEnd, None));
         Ok(out)
@@ -1892,7 +1877,7 @@ impl Conn {
             self.clear_ro_clones();
         }
         let set = match self.locate(source)? {
-            LocatedSource::Dataset(s) | LocatedSource::Block(s) | LocatedSource::Disk(s) => s,
+            LocatedSource::Dataset(s, _) | LocatedSource::Block(s) | LocatedSource::Disk(s) => s,
             LocatedSource::None => return err(ErrorCode::NotFound, format!("no source {source}")),
             LocatedSource::Collision { .. } => unreachable!(),
         };
@@ -1905,7 +1890,7 @@ impl Conn {
         let client = self.authed()?.0.to_string();
         match self.locate(source)? {
             LocatedSource::None => one(ZResp::BlockHead { server_gen: 0, head: None, in_progress: false }),
-            LocatedSource::Dataset(_) => err(
+            LocatedSource::Dataset(_, _) => err(
                 ErrorCode::Conflict,
                 format!("source {source} already exists as a dataset source; names must be disjoint"),
             ),
@@ -1947,7 +1932,7 @@ impl Conn {
                 return err(ErrorCode::Internal, e.to_string());
             }
         };
-        if let Err(e) = finalize_head(zfs, &set) {
+        if let Err(e) = finalize_head(zfs, &set, false, None) {
             log::warn!("{client_ds}/{}: repairing holds: {e}", b.source);
         }
         let head = set.head();
@@ -2002,7 +1987,7 @@ impl Conn {
             let preloaded = match loc {
                 LocatedSource::Block(set) => Some(set),
                 LocatedSource::None => None,
-                LocatedSource::Dataset(_) => {
+                LocatedSource::Dataset(_, _) => {
                     return err(
                         ErrorCode::Conflict,
                         format!("source {source} already exists as a dataset source; names must be disjoint"),
@@ -2030,7 +2015,7 @@ impl Conn {
             let preloaded = match loc {
                 LocatedSource::Disk(set) => Some(set),
                 LocatedSource::None => None,
-                LocatedSource::Dataset(_) => {
+                LocatedSource::Dataset(_, _) => {
                     return err(
                         ErrorCode::Conflict,
                         format!("source {source} already exists as a dataset source; names must be disjoint"),
@@ -2060,16 +2045,9 @@ impl Conn {
         let zfs = &*self.srv.zfs;
         let client_ds = self.srv.cfg.client_ds(&client);
         let preloaded = match loc {
-            LocatedSource::Dataset(set) => {
-                match set.kind(zfs) {
-                    Ok(Some(t)) if !kind_matches(kind, t) => {
-                        return err(
-                            ErrorCode::Conflict,
-                            format!("source {source} is stored as a {t:?}, not a {kind:?}"),
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => return err(ErrorCode::Internal, e.to_string()),
+            LocatedSource::Dataset(set, t) => {
+                if !kind_matches(kind, t) {
+                    return err(ErrorCode::Conflict, format!("source {source} is stored as a {t:?}, not a {kind:?}"));
                 }
                 Some(set)
             }
@@ -2111,15 +2089,8 @@ impl Conn {
         slot: Slot,
         preloaded: Option<SourceSet>,
     ) -> HandleResult {
-        let opened = open_block_write_with_set(
-            &*self.srv.zfs,
-            &self.srv.mount,
-            &self.srv.cfg,
-            client,
-            &source,
-            geom,
-            preloaded,
-        )?;
+        let opened =
+            open_block_write(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, client, &source, geom, preloaded)?;
         let reply = ZResp::Ready {
             server_gen: opened.generation,
             head: opened.head,
@@ -2145,8 +2116,7 @@ impl Conn {
         slot: Slot,
         preloaded: Option<SourceSet>,
     ) -> HandleResult {
-        let opened =
-            open_disk_write_with_set(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, client, &source, preloaded)?;
+        let opened = open_disk_write(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, client, &source, preloaded)?;
         let reply = ZResp::Ready {
             server_gen: opened.generation,
             head: opened.head,
@@ -2163,7 +2133,7 @@ impl Conn {
             parent_dir_fd: opened.dir_fd,
             pending_layout: Vec::new(),
             layout_parts: None,
-            finalized_parts: BTreeSet::new(),
+            finalized_parts: BTreeMap::new(),
             active_part: None,
         }));
         one(reply)
@@ -2220,14 +2190,17 @@ impl Conn {
                 Ok(v) => v,
                 Err(be) => return self.abort_failed_block_writer(Some(be)),
             };
-            if let Err(e) = take_ckpt_snapshot(&*self.srv.zfs, &prev_ds) {
-                return self.abort_failed_block_writer(Some(BlockError {
-                    code: ErrorCode::Internal,
-                    message: format!("taking checkpoint snapshot on {prev_ds}: {e}"),
-                }));
-            }
+            let prev_ckpt = match take_ckpt_snapshot(&*self.srv.zfs, &prev_ds) {
+                Ok(s) => s,
+                Err(e) => {
+                    return self.abort_failed_block_writer(Some(BlockError {
+                        code: ErrorCode::Internal,
+                        message: format!("taking checkpoint snapshot on {prev_ds}: {e}"),
+                    }));
+                }
+            };
             let Some(Backup::Disk(db)) = self.backup.as_mut() else { unreachable!() };
-            db.finalized_parts.insert(prev_part);
+            db.finalized_parts.insert(prev_part, prev_ckpt);
         }
 
         if !valid_name(&part) {
@@ -2242,7 +2215,7 @@ impl Conn {
                 format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geometry.size_bytes),
             );
         }
-        let (source, target_ds, resumed_in_progress) = {
+        let (source, target_ds, resumed_in_progress, rebase_pending) = {
             let Some(Backup::Disk(db)) = self.backup.as_ref() else { unreachable!() };
             let Some(layout_parts) = db.layout_parts.as_ref() else {
                 return err(ErrorCode::BadRequest, "PutDiskLayout must precede SelectPartition");
@@ -2250,10 +2223,10 @@ impl Conn {
             if !layout_parts.contains(&part) {
                 return err(ErrorCode::BadRequest, format!("partition {part:?} is not in uploaded disk layout"));
             }
-            if db.finalized_parts.contains(&part) {
+            if db.finalized_parts.contains_key(&part) {
                 return err(ErrorCode::BadRequest, format!("partition {part:?} was already finalized in this session"));
             }
-            (db.source.clone(), db.target_ds.clone(), db.resumed_in_progress)
+            (db.source.clone(), db.target_ds.clone(), db.resumed_in_progress, db.rebase_pending)
         };
 
         let (dir_fd, store, in_progress) = match open_disk_part_write(
@@ -2266,6 +2239,7 @@ impl Conn {
             &part,
             geometry,
             resumed_in_progress,
+            rebase_pending,
         ) {
             Ok(v) => v,
             Err(BlockOpenError::Internal(e)) => {
@@ -2308,15 +2282,27 @@ impl Conn {
         target_snap: &str,
         snap_name: String,
         mount: Option<&MountClient>,
+        is_disk: bool,
     ) -> HandleResult {
         let zfs = &*self.srv.zfs;
-        if let Err(e) = finalize_head(zfs, set) {
+        let mut member_children = if is_disk {
+            match load_member_children(zfs, set) {
+                Ok(mc) => Some(mc),
+                Err(e) => {
+                    log::warn!("{}/{}: loading disk partition snapshots: {e}", set.client_ds, set.source);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(e) = finalize_head(zfs, set, is_disk, member_children.as_ref()) {
             log::warn!("{}/{}: holds: {e}", set.client_ds, set.source);
         }
         if mount.is_none() {
             fault::point("zfsd.commit.held");
         }
-        match prune(zfs, mount, set, self.srv.cfg.retention(client), now()) {
+        match prune(zfs, mount, set, is_disk, member_children.take(), self.srv.cfg.retention(client), now()) {
             Ok(gone) if !gone.is_empty() => {
                 log::info!("{}/{}: retention destroyed {}", set.client_ds, set.source, gone.join(" "))
             }
@@ -2610,7 +2596,7 @@ impl Conn {
             log::warn!("{client_ds}/{}: completing the rebase: {e}", b.source);
         }
         let snap = target.split_once('@').map(|x| x.1.to_string()).unwrap_or_default();
-        self.finalize_commit(client, &set, &target, snap, None)
+        self.finalize_commit(client, &set, &target, snap, None, false)
     }
 
     fn commit_block(&mut self, client: &str, bb: BlockBackup, generation: u64, interval: Option<u64>) -> HandleResult {
@@ -2627,9 +2613,15 @@ impl Conn {
         }
         // Ensure a tip `@ckpt-*` snapshot exists before clearing `strata:in_progress` so a crash
         // before `zfs.snapshot` always triggers rollback on the next `open_block_write`.
-        if let Err(e) = take_ckpt_snapshot(zfs, &bb.target_ds) {
-            return err(ErrorCode::Internal, format!("taking pre-commit checkpoint snapshot on {}: {e}", bb.target_ds));
-        }
+        let ckpt_snap = match take_ckpt_snapshot(zfs, &bb.target_ds) {
+            Ok(s) => s,
+            Err(e) => {
+                return err(
+                    ErrorCode::Internal,
+                    format!("taking pre-commit checkpoint snapshot on {}: {e}", bb.target_ds),
+                );
+            }
+        };
         if let Err(e) = zfs.inherit(&bb.target_ds, IN_PROGRESS_PROP) {
             return err(ErrorCode::Internal, format!("clearing {IN_PROGRESS_PROP} on {}: {e}", bb.target_ds));
         }
@@ -2642,9 +2634,14 @@ impl Conn {
             let _ = zfs.set_props(&bb.target_ds, &[(IN_PROGRESS_PROP, cprops.gen_s.as_str())]);
             return err(ErrorCode::Internal, format!("creating snapshot {target_snap}: {e}"));
         }
-        // Destroy ephemeral @ckpt-* snapshots only after the committed snapshot is durable.
-        if let Err(e) = destroy_ckpt_snapshots(zfs, &bb.target_ds, false) {
-            log::warn!("{}: destroying checkpoint snapshots after commit: {e}", bb.target_ds);
+        // Destroy the pre-commit @ckpt-* snapshot via lzc_destroy_snaps only after commit is durable.
+        match zfs.destroy_snapshots(std::slice::from_ref(&ckpt_snap)) {
+            Ok(failed) => {
+                for (snap, err) in failed {
+                    log::warn!("{}: destroying checkpoint snapshot {snap} after commit: {err}", bb.target_ds);
+                }
+            }
+            Err(e) => log::warn!("{}: destroying checkpoint snapshot {ckpt_snap} after commit: {e}", bb.target_ds),
         }
         let set =
             SourceSet::load(zfs, &client_blk, &bb.source).map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
@@ -2653,7 +2650,7 @@ impl Conn {
         {
             log::warn!("{client_blk}/{}: clearing block rebase marker: {e}", bb.source);
         }
-        self.finalize_commit(client, &set, &target_snap, snap_name, Some(&self.srv.mount))
+        self.finalize_commit(client, &set, &target_snap, snap_name, Some(&self.srv.mount), false)
     }
 
     fn commit_disk(
@@ -2663,12 +2660,9 @@ impl Conn {
         generation: u64,
         interval: Option<u64>,
     ) -> HandleResult {
-        let last_part_ds = if let Some(ap) = db.active_part.take() {
+        let last_part = if let Some(ap) = db.active_part.take() {
             match Self::finish_active_partition(ap) {
-                Ok((part, part_ds)) => {
-                    db.finalized_parts.insert(part);
-                    Some(part_ds)
-                }
+                Ok(v) => Some(v),
                 Err(be) => {
                     drop(db.parent_dir_fd);
                     self.cleanup_failed_disk_backup(&db.target_ds);
@@ -2683,8 +2677,12 @@ impl Conn {
             self.cleanup_failed_disk_backup(&db.target_ds);
             return err(ErrorCode::BadRequest, "Commit without PutDiskLayout");
         };
-        let missing: Vec<&str> =
-            layout_parts.iter().filter(|p| !db.finalized_parts.contains(p.as_str())).map(String::as_str).collect();
+        let last_part_name = last_part.as_ref().map(|(p, _)| p.as_str());
+        let missing: Vec<&str> = layout_parts
+            .iter()
+            .filter(|p| last_part_name != Some(p.as_str()) && !db.finalized_parts.contains_key(p.as_str()))
+            .map(String::as_str)
+            .collect();
         if !missing.is_empty() {
             drop(db.parent_dir_fd);
             self.cleanup_failed_disk_backup(&db.target_ds);
@@ -2706,15 +2704,29 @@ impl Conn {
         if generation != next_gen {
             log::warn!("{}: client committed generation {generation}, server assigned {next_gen}", db.target_ds);
         }
+        let mut ckpts: Vec<String> = Vec::with_capacity(db.finalized_parts.len() + 2);
+        ckpts.extend(db.finalized_parts.into_values());
         // Ensure tip `@ckpt-*` snapshots exist on the final partition and parent before clearing
         // `strata:in_progress` so a crash before atomic `zfs.snapshot` rolls back cleanly.
-        if let Some(ref part_ds) = last_part_ds
-            && let Err(e) = take_ckpt_snapshot(zfs, part_ds)
-        {
-            return err(ErrorCode::Internal, format!("taking pre-commit checkpoint snapshot on {part_ds}: {e}"));
+        if let Some((_, ref part_ds)) = last_part {
+            match take_ckpt_snapshot(zfs, part_ds) {
+                Ok(s) => ckpts.push(s),
+                Err(e) => {
+                    return err(
+                        ErrorCode::Internal,
+                        format!("taking pre-commit checkpoint snapshot on {part_ds}: {e}"),
+                    );
+                }
+            }
         }
-        if let Err(e) = take_ckpt_snapshot(zfs, &db.target_ds) {
-            return err(ErrorCode::Internal, format!("taking pre-commit checkpoint snapshot on {}: {e}", db.target_ds));
+        match take_ckpt_snapshot(zfs, &db.target_ds) {
+            Ok(s) => ckpts.push(s),
+            Err(e) => {
+                return err(
+                    ErrorCode::Internal,
+                    format!("taking pre-commit checkpoint snapshot on {}: {e}", db.target_ds),
+                );
+            }
         }
         if let Err(e) = zfs.inherit(&db.target_ds, IN_PROGRESS_PROP) {
             return err(ErrorCode::Internal, format!("clearing {IN_PROGRESS_PROP} on {}: {e}", db.target_ds));
@@ -2734,16 +2746,21 @@ impl Conn {
             let _ = zfs.set_props(&db.target_ds, &[(IN_PROGRESS_PROP, cprops.gen_s.as_str())]);
             return err(ErrorCode::Internal, format!("creating atomic disk snapshot {target_snap}: {e}"));
         }
-        if let Err(e) = destroy_ckpt_snapshots(zfs, &db.target_ds, false) {
-            log::warn!("{}: destroying parent checkpoint snapshots after commit: {e}", db.target_ds);
+        // Destroy all recorded parent + partition @ckpt-* snapshots in one lzc_destroy_snaps call.
+        match zfs.destroy_snapshots(&ckpts) {
+            Ok(failed) => {
+                for (snap, err) in failed {
+                    log::warn!("{}: destroying checkpoint snapshot {snap} after commit: {err}", db.target_ds);
+                }
+            }
+            Err(e) => log::warn!("{}: destroying checkpoint snapshots after commit: {e}", db.target_ds),
         }
-        if let Ok(children) = zfs.children(&db.target_ds) {
-            for child in children {
-                if child.rsplit('/').next().is_some_and(|leaf| layout_parts.contains(leaf)) {
-                    if let Err(e) = destroy_ckpt_snapshots(zfs, &child, false) {
-                        log::warn!("{child}: destroying checkpoint snapshots after commit: {e}");
+        match zfs.children(&db.target_ds) {
+            Ok(children) if children.len() > layout_parts.len() => {
+                for child in children {
+                    if child.rsplit('/').next().is_some_and(|leaf| layout_parts.contains(leaf)) {
+                        continue;
                     }
-                } else {
                     // An omitted partition carrying @ckpt-* holds uncommitted resumed writes (or an
                     // unused rebase copy); roll it back to its committed head and 0400, or destroy it.
                     match zfs.snapshots(&child, &[]) {
@@ -2759,6 +2776,8 @@ impl Conn {
                     }
                 }
             }
+            Ok(_) => {}
+            Err(e) => log::warn!("{}: listing children after commit: {e}", db.target_ds),
         }
         let set =
             SourceSet::load(zfs, &client_blk, &db.source).map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
@@ -2767,7 +2786,7 @@ impl Conn {
         {
             log::warn!("{client_blk}/{}: clearing disk rebase marker: {e}", db.source);
         }
-        self.finalize_commit(client, &set, &target_snap, snap_name, Some(&self.srv.mount))
+        self.finalize_commit(client, &set, &target_snap, snap_name, Some(&self.srv.mount), true)
     }
 
     fn rebase(&mut self, source: &str, snapshot: &str) -> HandleResult {
@@ -2779,7 +2798,7 @@ impl Conn {
         let (_slot, loc) = self.acquire_and_locate(source)?;
         match loc {
             LocatedSource::None => err(ErrorCode::NotFound, format!("no source {source}")),
-            LocatedSource::Dataset(set) => {
+            LocatedSource::Dataset(set, _) => {
                 if set.find(snapshot).is_none() {
                     return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
                 }
@@ -2791,11 +2810,16 @@ impl Conn {
                     Err(e) => err(ErrorCode::Internal, e.to_string()),
                 }
             }
-            LocatedSource::Block(set) | LocatedSource::Disk(set) => {
+            loc @ (LocatedSource::Block(_) | LocatedSource::Disk(_)) => {
+                let (set, is_disk) = match loc {
+                    LocatedSource::Block(s) => (s, false),
+                    LocatedSource::Disk(s) => (s, true),
+                    _ => unreachable!(),
+                };
                 if set.find(snapshot).is_none() {
                     return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
                 }
-                match set_block_rebase(&*self.srv.zfs, &self.srv.mount, &set, snapshot) {
+                match set_block_rebase(&*self.srv.zfs, &self.srv.mount, &set, snapshot, is_disk) {
                     Ok(()) => {
                         log::info!("{client}/{source}: next block/disk backup rebases onto {snapshot}");
                         one(ZResp::Ok)
@@ -2811,7 +2835,7 @@ impl Conn {
         match loc {
             LocatedSource::Disk(s) => Ok(s),
             LocatedSource::None => Err(reply_err(ErrorCode::NotFound, format!("no source {source}"))),
-            LocatedSource::Block(_) | LocatedSource::Dataset(_) => {
+            LocatedSource::Block(_) | LocatedSource::Dataset(_, _) => {
                 Err(reply_err(ErrorCode::BadRequest, format!("{source} is not a disk source")))
             }
             LocatedSource::Collision { .. } => unreachable!(),
@@ -2861,7 +2885,7 @@ impl Conn {
         Ok((slot, set, origin_to))
     }
 
-    fn get_disk_layout(&mut self, source: &str, snapshot: &str) -> HandleResult {
+    fn get_disk_layout(&self, source: &str, snapshot: &str) -> HandleResult {
         let _ = self.authed()?;
         if self.backup.is_some() || self.restore.is_some() {
             return Err(fatal("a session is already open"));
@@ -2872,13 +2896,18 @@ impl Conn {
             return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
         };
         let origin = full(member_ds, &snap.name);
-        let cached = self.ensure_ro_clone(&origin).map_err(|e| reply_err(ErrorCode::Internal, e))?;
-        let bytes = match read_layout_at(cached.clone.dir_fd.as_fd()) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return err(ErrorCode::NotFound, format!("layout.json missing in {source}@{snapshot}"));
+        let bytes = {
+            let ro = RoCloneGuard::create(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg.clones_root(), &origin)
+                .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
+            match read_layout_at(ro.dir_fd()) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return err(ErrorCode::NotFound, format!("layout.json missing in {source}@{snapshot}"));
+                }
+                Err(e) => {
+                    return err(ErrorCode::Internal, format!("reading layout.json from {source}@{snapshot}: {e}"));
+                }
             }
-            Err(e) => return err(ErrorCode::Internal, format!("reading layout.json from {source}@{snapshot}: {e}")),
         };
         let mut out: Reply = Vec::with_capacity(bytes.len().div_ceil(LAYOUT_IPC_CHUNK) + 1);
         for chunk in bytes.chunks(LAYOUT_IPC_CHUNK) {
@@ -2917,6 +2946,8 @@ impl Conn {
     }
 
     fn start_block_restore(&mut self, slot: Slot, origin_to: &str, origin_from: Option<&str>) -> HandleResult {
+        // Release any connection-cached HashRange/Ranges RO clones before opening full/delta clones.
+        self.clear_ro_clones();
         let zfs = &*self.srv.zfs;
         let mount = &self.srv.mount;
         let clones_root = self.srv.cfg.clones_root();
@@ -2993,7 +3024,7 @@ impl Conn {
         let (slot, loc) = self.acquire_and_locate(source)?;
         match loc {
             LocatedSource::None => err(ErrorCode::NotFound, format!("no source {source}")),
-            LocatedSource::Dataset(set) => {
+            LocatedSource::Dataset(set, _) => {
                 let zfs = &*self.srv.zfs;
                 let Some((to_ds, to)) = set.find(snapshot) else {
                     return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
@@ -3051,7 +3082,7 @@ impl Conn {
         let (slot, loc) = self.acquire_and_locate(source)?;
         let LocatedSource::Block(set) = loc else {
             return match loc {
-                LocatedSource::Dataset(_) => err(ErrorCode::BadRequest, format!("{source} is not a block source")),
+                LocatedSource::Dataset(_, _) => err(ErrorCode::BadRequest, format!("{source} is not a block source")),
                 LocatedSource::Disk(_) => {
                     err(ErrorCode::BadRequest, format!("source {source} is a disk source; use BeginPartitionRestore"))
                 }
@@ -3467,6 +3498,10 @@ mod tests {
             }
         }
         assert_eq!(got_layout, layout);
+        assert!(
+            srv.zfs.children("tank/strata/_clones").unwrap().is_empty(),
+            "GetDiskLayout must tear down its scoped RO clone immediately"
+        );
 
         let ZResp::HashChunk { hashes } = rpc(
             &ro,
@@ -3482,6 +3517,7 @@ mod tests {
             panic!("expected HashChunk");
         };
         assert_eq!(hashes, vec![h1]);
+        assert_eq!(srv.zfs.children("tank/strata/_clones").unwrap().len(), 1);
 
         ro.send(
             &ZReq::BeginPartitionRestore {
@@ -3506,6 +3542,10 @@ mod tests {
         assert_eq!(ReadOp::read_from(&mut pipe_r).unwrap(), Some(ReadOp::Done));
         drop(pipe_r);
         assert_eq!(rpc(&ro, &ZReq::RestoreStatus), ZResp::Ok);
+        assert!(
+            srv.zfs.children("tank/strata/_clones").unwrap().is_empty(),
+            "BeginPartitionRestore must clear cached RO clones from prior hash queries"
+        );
 
         // Two consecutive BeginPartitionRanges calls (plus an out-of-bounds rejection in between)
         // verify cached RoClone BlockStore take/return reuse without leaking fds on unmount.

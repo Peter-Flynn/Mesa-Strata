@@ -1,15 +1,16 @@
 //! strata-server: the admin CLI (keygen, pubkey, restore-token, status, check-stale, scrub-report, forget).
 
 use std::fmt::Write as _;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
 use strata_blockio::store::{BlockStore, MAX_VERIFY_MISMATCHES, VerifyMode};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
-use strata_proto::fs::atomic_write_file;
+use strata_proto::fs::{atomic_write_file, read_bounded_secret_from};
 use strata_proto::local::LocalSock;
+use strata_proto::msg::SourceKind;
 use strata_proto::names::{DurationError, parse_duration_secs, utc_readable, valid_name};
 use strata_proto::zipc::{ZReq, ZResp};
 use strata_zfs::{PoolScrubStatus, ScanFunction, ScanState, Zfs, ZfsError, unmount_idempotent};
@@ -20,7 +21,7 @@ use crate::config::ServerConfig;
 use crate::mountd::MountClient;
 use crate::ops::{
     BASE_HOLD, ClientSource, ListSourcesError, LocatedSource, PROP_INTERVAL, RoCloneGuard, SourceSet, SourceTree, full,
-    is_disk_source, list_client_sources, locate_source, parse_and_validate_layout, read_layout_at, rebase_prop,
+    list_client_sources, locate_source, parse_and_validate_layout, read_layout_at, rebase_prop,
 };
 
 pub struct SourceStatus {
@@ -75,16 +76,12 @@ pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceSt
             };
             let set = SourceSet::load_from_members(zfs, parent, &src.name, src.members)?;
             let newest = set.head().map(|(_, s)| s);
-            let mut used = 0;
-            for m in &set.members {
-                used += zfs.get_prop(m, "used")?.and_then(|u| u.parse::<u64>().ok()).unwrap_or(0);
-            }
             out.push(SourceStatus {
                 configured: cfg.clients.contains_key(&client),
                 interval: newest.and_then(|s| s.props.get(PROP_INTERVAL)).and_then(|v| v.parse().ok()),
                 newest: newest.map(|s| (s.name.clone(), s.creation)),
                 snapshots: set.snaps.len(),
-                used,
+                used: src.used_bytes,
                 client: client.clone(),
                 source: src.name,
             });
@@ -207,21 +204,8 @@ pub fn pubkey_from_path(path: Option<&Path>) -> anyhow::Result<Ed25519PublicKey>
         }
         _ => {
             const MAX_KEY_BYTES: usize = 4096;
-            let mut buf = Zeroizing::new(vec![0u8; MAX_KEY_BYTES + 1]);
-            let mut stdin = std::io::stdin().lock();
-            let mut len = 0usize;
-            while len < buf.len() {
-                match stdin.read(&mut buf[len..]) {
-                    Ok(0) => break,
-                    Ok(n) => len += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if len > MAX_KEY_BYTES {
-                bail!("private key on stdin exceeds maximum size of {MAX_KEY_BYTES} bytes");
-            }
-            let text = std::str::from_utf8(&buf[..len]).context("private key on stdin is not valid UTF-8")?;
+            let raw = read_bounded_secret_from(std::io::stdin().lock(), MAX_KEY_BYTES, "private key on stdin")?;
+            let text = std::str::from_utf8(&raw).context("private key on stdin is not valid UTF-8")?;
             Ed25519Seed::parse(text).map_err(anyhow::Error::msg)?
         }
     };
@@ -280,7 +264,7 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
     let client_ds = cfg.client_ds(client);
     let client_blk = cfg.client_blk(client);
     let (set, is_block, is_disk) = match locate_source(zfs, &client_ds, &client_blk, source)? {
-        LocatedSource::Dataset(s) => (s, false, false),
+        LocatedSource::Dataset(s, _) => (s, false, false),
         LocatedSource::Block(s) => (s, true, false),
         LocatedSource::Disk(s) => (s, true, true),
         LocatedSource::Collision { .. } => {
@@ -609,13 +593,7 @@ fn verify_blk_source(
     let snap_name = head_snap.name.clone();
     let clones_root = cfg.clones_root();
 
-    let is_disk = match is_disk_source(zfs, &set) {
-        Ok(d) => d,
-        Err(e) => {
-            issues.push(format!("{client}/{source}@{snap_name}: reading source kind: {e}"));
-            return Some(ManifestVerifyStatus::failed(client, source, "block", snap_name, e.to_string()));
-        }
-    };
+    let is_disk = src.kind == SourceKind::Disk;
 
     if !is_disk {
         let origin = full(head_ds, &snap_name);
@@ -1029,7 +1007,7 @@ mod tests {
         z.create("tank/strata", &[]).unwrap();
         z.create("tank/strata/retired", &[]).unwrap();
         z.create("tank/strata/retired/ds", &[]).unwrap();
-        z.create("tank/strata/retired/ds/home", &[]).unwrap();
+        z.create("tank/strata/retired/ds/home", &[("used", "4096")]).unwrap();
         z.snapshot(&["tank/strata/retired/ds/home@strata-20260101T000000Z-g1".into()], &[("strata:interval", "3600")])
             .unwrap();
 
@@ -1043,6 +1021,7 @@ mod tests {
         let st = collect(&cfg, &z).unwrap();
         assert_eq!(st.len(), 1);
         assert!(!st[0].configured);
+        assert_eq!(st[0].used, 4096);
         let now = strata_proto::names::unix_now();
         assert!(st[0].stale(now));
         let table = status_table(&st, now);
@@ -1272,7 +1251,7 @@ mod tests {
         let b0 = vec![0x33u8; bs as usize];
         let h0 = canonical_hash(&b0);
 
-        let mut bw = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
+        let mut bw = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom, None).ok().unwrap();
         bw.store.write_extent(0, &b0, &[h0]).unwrap();
         bw.store.checkpoint().unwrap();
         bw.store.set_writable(false).unwrap();
@@ -1285,11 +1264,11 @@ mod tests {
         // Include a Model 1B `strataCbtStore` entry with no ZFS child dataset to verify it is skipped.
         let layout =
             br#"{"partitions":[{"partName":"p1_esp"},{"partName":"p2_os"},{"partName":"p3_cbt","role":"strataCbtStore"}]}"#;
-        let dw = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
+        let dw = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk", None).ok().unwrap();
         write_layout_atomic(dw.dir_fd.as_fd(), layout).unwrap();
         for part in ["p1_esp", "p2_os"] {
             let (pfd, mut pstore, _) =
-                open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &dw.target_ds, part, geom, false)
+                open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &dw.target_ds, part, geom, false, false)
                     .ok()
                     .unwrap();
             pstore.write_extent(0, &b0, &[h0]).unwrap();

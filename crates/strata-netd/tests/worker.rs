@@ -6,9 +6,7 @@ use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 
-use strata_proto::crypto::{
-    Ed25519PublicKey, Ed25519Seed, Role, client_auth_message, is_valid_tls13_server_verify, random32,
-};
+use strata_proto::crypto::{Ed25519Seed, Role, client_auth_message, is_valid_tls13_server_verify, random32};
 use strata_proto::hs::client_handshake;
 use strata_proto::local::LocalSock;
 use strata_proto::msg::{Msg, PROTOCOL_VERSION, RejectReason};
@@ -85,7 +83,6 @@ fn sandboxed_netd_worker_completes_option_c_session() {
     let status = child.wait().unwrap();
     assert!(status.success(), "worker exited with {status}");
     zfsd_t.join().unwrap();
-    let _ = Ed25519PublicKey(srv_pk.0);
 
     // Nonexistent worker binary must fail spawn() cleanly (Rust's exec-error pipe intact).
     let (a, b) = LocalSock::pair().unwrap();

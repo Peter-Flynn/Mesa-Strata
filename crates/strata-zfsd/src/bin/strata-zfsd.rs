@@ -12,7 +12,7 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
-    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
+    strata_proto::sandbox::disable_core_dumps()?;
     // SAFETY: Single-threaded startup before spawning any threads.
     let sd_fds = unsafe { strata_proto::sd::listen_fds_named() };
     strata_zfsd::init_logging();

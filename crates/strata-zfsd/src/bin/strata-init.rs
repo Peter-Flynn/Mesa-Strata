@@ -12,6 +12,8 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    strata_proto::sandbox::disable_core_dumps()?;
     strata_zfsd::init_logging();
     let args = Args::parse();
     let cfg = strata_zfsd::config::ServerConfig::load(&args.config)?;

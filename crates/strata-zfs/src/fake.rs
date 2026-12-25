@@ -791,6 +791,25 @@ impl Zfs for Fake {
         })
     }
 
+    fn children_props(&self, ds: &str, props: &[&str]) -> Result<Vec<(String, Vec<Option<String>>)>> {
+        self.with(|st| {
+            st.ds(ds)?;
+            let prefix = format!("{ds}/");
+            let names: Vec<String> = st
+                .datasets
+                .keys()
+                .filter(|k| k.starts_with(&prefix) && !k[prefix.len()..].contains('/'))
+                .cloned()
+                .collect();
+            let mut out = Vec::with_capacity(names.len());
+            for name in names {
+                let vals = props.iter().map(|p| fake_prop_value(st, &name, p)).collect::<Result<Vec<_>>>()?;
+                out.push((name, vals));
+            }
+            Ok(out)
+        })
+    }
+
     fn snapshots(&self, ds: &str, user_props: &[&str]) -> Result<Vec<Snap>> {
         self.with(|st| {
             let d = st.ds(ds)?;
@@ -1464,5 +1483,25 @@ mod tests {
         custom.state = "DEGRADED".into();
         z.set_pool_scrub_status(custom.clone()).unwrap();
         assert_eq!(z.pool_scrub_status("other").unwrap(), custom);
+    }
+
+    #[test]
+    fn children_props_returns_direct_children_and_requested_props() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/blk", &[]).unwrap();
+        z.create("tank/blk/sys", &[("strata:kind", "disk"), ("used", "8192")]).unwrap();
+        z.create("tank/blk/sys/p1", &[]).unwrap();
+        z.create("tank/blk/vm1", &[("used", "4096")]).unwrap();
+
+        assert!(matches!(z.children_props("tank/missing", &["used"]), Err(ZfsError::NotFound(_))));
+        assert_eq!(
+            z.children_props("tank/blk", &["strata:kind", "used", "type"]).unwrap(),
+            vec![
+                ("tank/blk/sys".into(), vec![Some("disk".into()), Some("8192".into()), Some("filesystem".into())]),
+                ("tank/blk/vm1".into(), vec![None, Some("4096".into()), Some("filesystem".into())]),
+            ]
+        );
     }
 }
