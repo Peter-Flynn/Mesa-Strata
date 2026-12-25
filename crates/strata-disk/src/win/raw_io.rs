@@ -1,33 +1,39 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! Shared WinRE-safe Win32 RAII handles, page-aligned DMA buffers, synchronous/overlapped
-//! `DeviceIoControl` helpers, console Ctrl-C guard, and cancellable sleeps.
+//! `DeviceIoControl` helpers, aligned raw disk/volume I/O, volume lock/dismount helpers,
+//! System32 executable resolution, and console Ctrl-C guard.
 
 use std::cell::UnsafeCell;
 use std::ffi::{OsStr, c_void};
-use std::mem::size_of;
+use std::io;
+use std::mem::{MaybeUninit, size_of};
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
+use strata_blockio::hash::MAX_EXTENT_BYTES;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LUID,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED,
+    ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_PRIVILEGES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_BEGIN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING,
-    ReadFile, SetFilePointerEx, WriteFile,
+    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING, ReadFile,
+    WriteFile,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
-    DISK_GEOMETRY, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO,
+    DISK_GEOMETRY, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, GET_LENGTH_INFORMATION,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -36,14 +42,15 @@ use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, R
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent};
 use windows_sys::core::{GUID, PCWSTR};
 
-use crate::layout::guid_from_fields;
+pub use crate::layout::MAX_SECTOR_SIZE;
+use crate::layout::{guid_from_fields, valid_logical_sector_size};
 
 // Win32 `VirtualAlloc` always returns memory aligned to the 64 KiB allocation granularity.
 const VIRTUAL_ALLOC_GRANULARITY: usize = 65_536;
-const SLEEP_SLICE: Duration = Duration::from_millis(100);
+const LOCK_RETRIES: usize = 5;
+const LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
 
 pub const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-pub const MAX_SECTOR_SIZE: u32 = 65_536;
 
 pub struct OwnedHandle(HANDLE);
 
@@ -61,12 +68,6 @@ impl OwnedHandle {
 
     pub fn as_raw(&self) -> HANDLE {
         self.0
-    }
-
-    pub fn into_raw(self) -> HANDLE {
-        let h = self.0;
-        std::mem::forget(self);
-        h
     }
 }
 
@@ -145,20 +146,23 @@ unsafe impl Send for PageAlignedBuf {}
 unsafe impl Sync for PageAlignedBuf {}
 
 impl PageAlignedBuf {
-    pub fn new(len: usize) -> std::io::Result<Self> {
+    pub fn new(len: usize) -> io::Result<Self> {
         Self::new_aligned(len, 4096)
     }
 
-    pub fn new_aligned(len: usize, align: usize) -> std::io::Result<Self> {
+    pub fn new_aligned(len: usize, align: usize) -> io::Result<Self> {
         let eff_align = align
             .max(4096)
             .checked_next_power_of_two()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "alignment overflow"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "alignment overflow"))?;
         let extra = if eff_align > VIRTUAL_ALLOC_GRANULARITY { eff_align } else { 0 };
         let alloc_len = len
             .max(1)
             .checked_add(extra)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "buffer size overflow"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "buffer size overflow"))?;
+        if alloc_len > isize::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "buffer size exceeds isize::MAX"));
+        }
 
         // SAFETY: Passing `null()` lets the OS choose a committed, zero-filled, 64 KiB-aligned region.
         let raw = unsafe { VirtualAlloc(null(), alloc_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
@@ -170,7 +174,7 @@ impl PageAlignedBuf {
         let data_offset = if rem == 0 { 0 } else { eff_align - rem };
         let buf = Self { base, data_offset, len };
         if data_offset > extra {
-            return Err(std::io::Error::other(format!(
+            return Err(io::Error::other(format!(
                 "VirtualAlloc alignment offset {data_offset} exceeds reserved padding {extra}"
             )));
         }
@@ -186,22 +190,22 @@ impl PageAlignedBuf {
     }
 
     pub fn as_ptr(&self) -> *const u8 {
-        // SAFETY: `data_offset + len` lies within the `VirtualAlloc` allocation.
+        // SAFETY: `data_offset + len <= alloc_len <= isize::MAX` within the `VirtualAlloc` allocation.
         unsafe { self.base.as_ptr().add(self.data_offset) }
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        // SAFETY: `data_offset + len` lies within the uniquely owned `VirtualAlloc` allocation.
+        // SAFETY: `data_offset + len <= alloc_len <= isize::MAX` within the uniquely owned `VirtualAlloc` allocation.
         unsafe { self.base.as_ptr().add(self.data_offset) }
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `VirtualAlloc(MEM_COMMIT)` zero-initializes the entire region.
+        // SAFETY: `VirtualAlloc(MEM_COMMIT)` zero-initializes the region and `self.len <= isize::MAX`.
         unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self` uniquely owns the zero-initialized region of at least `self.len` bytes.
+        // SAFETY: `self` uniquely owns the zero-initialized region and `self.len <= isize::MAX`.
         unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
     }
 }
@@ -216,7 +220,7 @@ impl Drop for PageAlignedBuf {
     }
 }
 
-pub fn create_manual_reset_event() -> std::io::Result<OwnedHandle> {
+pub fn create_manual_reset_event() -> io::Result<OwnedHandle> {
     // SAFETY: Anonymous manual-reset unsignaled event with default security attributes.
     let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
     // SAFETY: `CreateEventW` returns null on failure or a newly owned event handle.
@@ -286,9 +290,10 @@ pub unsafe fn device_io_control_raw(
 
 /// # Safety
 ///
-/// `in_buf` must be null (when `in_len == 0`) or readable for `in_len` bytes, and `out_buf`
-/// must be null (when `out_len == 0`) or writable for `out_len` bytes, satisfying the layout
-/// and alignment expected by `ioctl`.
+/// `handle` must be compatible with `ioctl` (and opened with `FILE_FLAG_OVERLAPPED` when
+/// `overlapped_event` is `Some`). `in_buf` must be null (when `in_len == 0`) or readable for
+/// `in_len` bytes, and `out_buf` must be null (when `out_len == 0`) or writable for `out_len`
+/// bytes, satisfying the layout and alignment expected by `ioctl`.
 pub unsafe fn device_io_control(
     handle: &OwnedHandle,
     overlapped_event: Option<&OwnedHandle>,
@@ -298,15 +303,43 @@ pub unsafe fn device_io_control(
     out_buf: *mut c_void,
     out_len: u32,
 ) -> Result<u32, (u32, u32)> {
-    // SAFETY: `handle` is an open `OwnedHandle` and caller guarantees buffer/ioctl invariants.
+    // SAFETY: `handle` is an open `OwnedHandle` and caller guarantees overlapped/buffer/ioctl invariants.
     unsafe { device_io_control_raw(handle.as_raw(), overlapped_event, ioctl, in_buf, in_len, out_buf, out_len) }
 }
 
 pub fn ioctl_no_data(handle: &OwnedHandle, code: u32, overlapped_event: Option<&OwnedHandle>) -> Result<(), u32> {
-    // SAFETY: `code` takes no input or output buffers.
+    // SAFETY: `handle` is open and passing null buffers with 0 byte lengths performs no user-buffer
+    // memory access; the kernel validates buffer lengths before dereferencing and rejects ioctls
+    // requiring non-empty buffers.
     unsafe { device_io_control(handle, overlapped_event, code, null(), 0, null_mut(), 0) }
         .map(|_| ())
         .map_err(|(err, _)| err)
+}
+
+pub(crate) fn query_storage_property(
+    handle: &OwnedHandle,
+    property_id: STORAGE_PROPERTY_ID,
+    out: &mut [u8],
+) -> Result<usize, (u32, u32)> {
+    let mut query_raw = MaybeUninit::<STORAGE_PROPERTY_QUERY>::zeroed();
+    let q = query_raw.as_mut_ptr();
+    let out_len = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    // SAFETY: `query_raw` is zero-initialized in place (leaving no uninitialized tail padding)
+    // before setting `PropertyId`/`QueryType`, and `out` is writable for `out_len` bytes.
+    unsafe {
+        (*q).PropertyId = property_id;
+        (*q).QueryType = PropertyStandardQuery;
+        device_io_control(
+            handle,
+            None,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            q.cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            out.as_mut_ptr().cast(),
+            out_len,
+        )
+    }
+    .map(|n| (n as usize).min(out.len()))
 }
 
 pub fn query_disk_length(
@@ -351,25 +384,16 @@ pub fn query_sector_size(handle: &OwnedHandle, overlapped_event: Option<&OwnedHa
         )
     };
     match res {
-        Ok(_)
-            if geom.BytesPerSector >= 512
-                && geom.BytesPerSector <= MAX_SECTOR_SIZE
-                && geom.BytesPerSector.is_power_of_two() =>
-        {
-            geom.BytesPerSector
-        }
+        Ok(_) if valid_logical_sector_size(geom.BytesPerSector) => geom.BytesPerSector,
         _ => 512,
     }
 }
 
-pub fn seek_to(handle: &OwnedHandle, offset: u64) -> anyhow::Result<()> {
-    let pos = i64::try_from(offset).context("disk seek offset overflows i64")?;
-    let mut new_pos = 0i64;
-    // SAFETY: `handle` is an open file/device handle and `new_pos` is a valid stack local.
-    if unsafe { SetFilePointerEx(handle.as_raw(), pos, &mut new_pos, FILE_BEGIN) } == 0 {
-        return Err(last_os_error()).with_context(|| format!("SetFilePointerEx({offset})"));
-    }
-    Ok(())
+fn sync_overlapped(offset: u64) -> OVERLAPPED {
+    let mut ov = OVERLAPPED::default();
+    ov.Anonymous.Anonymous.Offset = offset as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    ov
 }
 
 pub fn read_aligned(
@@ -382,10 +406,11 @@ pub fn read_aligned(
     ensure!(aligned_len <= buf.len(), "aligned read length {aligned_len} exceeds buffer {} on {label}", buf.len());
     let aligned_len_u32 = u32::try_from(aligned_len)
         .with_context(|| format!("aligned read length {aligned_len} overflows u32 on {label}"))?;
-    seek_to(handle, offset)?;
+    let mut ov = sync_overlapped(offset);
     let mut got = 0u32;
-    // SAFETY: `handle` is open, `buf` is 64 KiB-aligned via `VirtualAlloc`, and `aligned_len <= buf.len()`.
-    if unsafe { ReadFile(handle.as_raw(), buf.as_mut_ptr(), aligned_len_u32, &mut got, null_mut()) } == 0 {
+    // SAFETY: `handle` is an open synchronous handle, `buf` is 64 KiB-aligned via `VirtualAlloc`
+    // with `aligned_len <= buf.len()`, and `ov` supplies the 64-bit byte offset in one syscall.
+    if unsafe { ReadFile(handle.as_raw(), buf.as_mut_ptr(), aligned_len_u32, &mut got, &mut ov) } == 0 {
         return Err(last_os_error()).with_context(|| format!("ReadFile({label}, offset={offset}, len={aligned_len})"));
     }
     Ok(got as usize)
@@ -401,10 +426,11 @@ pub fn write_aligned(
     ensure!(aligned_len <= buf.len(), "aligned write length {aligned_len} exceeds buffer {} on {label}", buf.len());
     let aligned_len_u32 = u32::try_from(aligned_len)
         .with_context(|| format!("aligned write length {aligned_len} overflows u32 on {label}"))?;
-    seek_to(handle, offset)?;
+    let mut ov = sync_overlapped(offset);
     let mut written = 0u32;
-    // SAFETY: `handle` is open, `buf` is 64 KiB-aligned via `VirtualAlloc`, and `aligned_len <= buf.len()`.
-    if unsafe { WriteFile(handle.as_raw(), buf.as_ptr(), aligned_len_u32, &mut written, null_mut()) } == 0 {
+    // SAFETY: `handle` is an open synchronous handle, `buf` is 64 KiB-aligned via `VirtualAlloc`
+    // with `aligned_len <= buf.len()`, and `ov` supplies the 64-bit byte offset in one syscall.
+    if unsafe { WriteFile(handle.as_raw(), buf.as_ptr(), aligned_len_u32, &mut written, &mut ov) } == 0 {
         return Err(last_os_error()).with_context(|| format!("WriteFile({label}, offset={offset}, len={aligned_len})"));
     }
     ensure!(
@@ -420,6 +446,224 @@ pub fn flush_file_buffers(handle: &OwnedHandle, label: &str) -> anyhow::Result<(
         return Err(last_os_error()).with_context(|| format!("FlushFileBuffers({label})"));
     }
     Ok(())
+}
+
+pub fn lock_volume_with_retry(handle: &OwnedHandle, label: &str, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
+    let mut last_err = 0u32;
+    for attempt in 0..=LOCK_RETRIES {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(strata_blockio::Error::Cancelled.into());
+        }
+        match ioctl_no_data(handle, FSCTL_LOCK_VOLUME, None) {
+            Ok(()) => return Ok(()),
+            Err(e @ (ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+                if attempt < LOCK_RETRIES =>
+            {
+                last_err = e;
+                sleep_cancellable(LOCK_RETRY_WAIT, cancel)?;
+            }
+            Err(e) => {
+                return Err(win32_io_error(e))
+                    .with_context(|| format!("FSCTL_LOCK_VOLUME({label}): volume may be in use"));
+            }
+        }
+    }
+    Err(win32_io_error(last_err)).with_context(|| format!("FSCTL_LOCK_VOLUME({label}) failed after retries"))
+}
+
+pub fn lock_and_dismount_handle(handle: &OwnedHandle, label: &str, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
+    lock_volume_with_retry(handle, label, cancel)?;
+    if let Err(err) = ioctl_no_data(handle, FSCTL_DISMOUNT_VOLUME, None) {
+        let _ = ioctl_no_data(handle, FSCTL_UNLOCK_VOLUME, None);
+        return Err(win32_io_error(err)).with_context(|| format!("FSCTL_DISMOUNT_VOLUME({label})"));
+    }
+    Ok(())
+}
+
+pub(crate) fn backend_io_err(e: anyhow::Error) -> strata_blockio::Error {
+    if e.chain()
+        .any(|cause| matches!(cause.downcast_ref::<strata_blockio::Error>(), Some(strata_blockio::Error::Cancelled)))
+    {
+        return strata_blockio::Error::Cancelled;
+    }
+    strata_blockio::Error::Io(io::Error::other(format!("{e:#}")))
+}
+
+/// Sector-aligned `FILE_FLAG_NO_BUFFERING` I/O core shared by `WinRawDiskBackend` and
+/// `WinVolumeRestoreTarget`.
+pub(crate) struct AlignedRawIo {
+    handle: OwnedHandle,
+    device_path: String,
+    size_bytes: u64,
+    bytes_per_sector: usize,
+    io_buf: PageAlignedBuf,
+    zero_buf: PageAlignedBuf,
+    cancel: Arc<AtomicBool>,
+}
+
+impl AlignedRawIo {
+    pub(crate) fn new(
+        handle: OwnedHandle,
+        device_path: String,
+        size_bytes: u64,
+        logical_sector_size: u32,
+        cancel: Arc<AtomicBool>,
+    ) -> anyhow::Result<Self> {
+        ensure!(valid_logical_sector_size(logical_sector_size), "invalid logical sector size {logical_sector_size}");
+        let io_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating aligned raw I/O buffer")?;
+        let zero_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating aligned raw zero buffer")?;
+        Ok(Self {
+            handle,
+            device_path,
+            size_bytes,
+            bytes_per_sector: logical_sector_size as usize,
+            io_buf,
+            zero_buf,
+            cancel,
+        })
+    }
+
+    pub(crate) fn handle(&self) -> &OwnedHandle {
+        &self.handle
+    }
+
+    pub(crate) fn device_path(&self) -> &str {
+        &self.device_path
+    }
+
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    pub(crate) fn logical_sector_size(&self) -> u32 {
+        self.bytes_per_sector as u32
+    }
+
+    pub(crate) fn cancel(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
+    pub(crate) fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn check_cancel(&self) -> anyhow::Result<()> {
+        if self.is_cancelled() {
+            return Err(strata_blockio::Error::Cancelled.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_exact(&mut self, mut offset: u64, mut dst: &mut [u8]) -> anyhow::Result<()> {
+        let sector = self.bytes_per_sector;
+        ensure!(offset.is_multiple_of(sector as u64), "unaligned read offset {offset}");
+        let max_chunk = (self.io_buf.len() / sector) * sector;
+
+        while !dst.is_empty() {
+            self.check_cancel()?;
+            let want = dst.len().min(max_chunk);
+            let aligned_len = want.next_multiple_of(sector);
+            ensure!(
+                offset.saturating_add(aligned_len as u64) <= self.size_bytes,
+                "aligned read {offset}..+{aligned_len} exceeds target size {}",
+                self.size_bytes
+            );
+            let got = read_aligned(&self.handle, &self.device_path, offset, &mut self.io_buf, aligned_len)?;
+            ensure!(got >= want, "short raw read on {} at offset {offset}: got {got} of {want}", self.device_path);
+            dst[..want].copy_from_slice(&self.io_buf.as_slice()[..want]);
+            offset += want as u64;
+            dst = &mut dst[want..];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_padded(&mut self, mut offset: u64, mut dst: &mut [u8]) -> anyhow::Result<()> {
+        self.check_cancel()?;
+        let sector = self.bytes_per_sector;
+        ensure!(offset.is_multiple_of(sector as u64), "unaligned read offset {offset}");
+        let max_chunk = (self.io_buf.len() / sector) * sector;
+
+        while !dst.is_empty() {
+            self.check_cancel()?;
+            if offset >= self.size_bytes {
+                dst.fill(0);
+                return Ok(());
+            }
+            let want = dst.len().min(max_chunk);
+            let avail = usize::try_from(self.size_bytes - offset).unwrap_or(want).min(want);
+            let aligned_len = avail.next_multiple_of(sector);
+            let got = read_aligned(&self.handle, &self.device_path, offset, &mut self.io_buf, aligned_len)?;
+            ensure!(
+                got >= avail,
+                "short raw read on {} at offset {offset}: got {got} of {avail} bytes",
+                self.device_path
+            );
+            dst[..avail].copy_from_slice(&self.io_buf.as_slice()[..avail]);
+            if avail < want {
+                dst[avail..want].fill(0);
+            }
+            offset += want as u64;
+            dst = &mut dst[want..];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_bytes(&mut self, mut offset: u64, mut src: &[u8]) -> anyhow::Result<()> {
+        self.check_cancel()?;
+        let sector = self.bytes_per_sector;
+        ensure!(offset.is_multiple_of(sector as u64), "unaligned write offset {offset}");
+        let max_chunk = (self.io_buf.len() / sector) * sector;
+
+        while !src.is_empty() {
+            self.check_cancel()?;
+            let chunk_len = src.len().min(max_chunk);
+            let aligned_len = chunk_len.next_multiple_of(sector);
+            ensure!(
+                offset.saturating_add(aligned_len as u64) <= self.size_bytes,
+                "aligned write {offset}..+{aligned_len} exceeds target size {}",
+                self.size_bytes
+            );
+            let buf = self.io_buf.as_mut_slice();
+            buf[..chunk_len].copy_from_slice(&src[..chunk_len]);
+            if aligned_len > chunk_len {
+                buf[chunk_len..aligned_len].fill(0);
+            }
+            write_aligned(&self.handle, &self.device_path, offset, &self.io_buf, aligned_len)?;
+            offset += chunk_len as u64;
+            src = &src[chunk_len..];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn zero_bytes(&mut self, mut offset: u64, mut len: u64) -> anyhow::Result<()> {
+        self.check_cancel()?;
+        let sector = self.bytes_per_sector;
+        ensure!(offset.is_multiple_of(sector as u64), "unaligned zero offset {offset}");
+        let max_chunk = (self.zero_buf.len() / sector) * sector;
+
+        while len > 0 {
+            self.check_cancel()?;
+            let chunk_len = usize::try_from(len.min(max_chunk as u64)).unwrap_or(max_chunk);
+            let aligned_len = chunk_len.next_multiple_of(sector);
+            ensure!(
+                offset.saturating_add(aligned_len as u64) <= self.size_bytes,
+                "aligned zero {offset}..+{aligned_len} exceeds target size {}",
+                self.size_bytes
+            );
+            write_aligned(&self.handle, &self.device_path, offset, &self.zero_buf, aligned_len)?;
+            offset += chunk_len as u64;
+            len -= chunk_len as u64;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&self) -> anyhow::Result<()> {
+        flush_file_buffers(&self.handle, &self.device_path)
+    }
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -441,23 +685,24 @@ pub fn from_wide(slice: &[u16]) -> String {
 
 /// # Safety
 ///
-/// `ptr` must be null or point to a valid, properly aligned, NUL-terminated UTF-16 string.
+/// `ptr` must be null or point to a valid, properly aligned, NUL-terminated UTF-16 string within a
+/// single allocated object whose byte length does not exceed `isize::MAX`.
 pub unsafe fn from_wide_ptr(ptr: *const u16) -> String {
     if ptr.is_null() {
         return String::new();
     }
     let mut len = 0usize;
-    // SAFETY: Caller guarantees `ptr` is valid through its terminating NUL code unit.
+    // SAFETY: Caller guarantees `ptr` is valid through its terminating NUL within one allocation <= `isize::MAX`.
     while unsafe { *ptr.add(len) } != 0 {
         len += 1;
     }
-    // SAFETY: `ptr` is valid for `len` contiguous `u16` elements.
+    // SAFETY: `ptr` is valid for `len` contiguous `u16` elements within `isize::MAX` bytes.
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     String::from_utf16_lossy(slice)
 }
 
-pub fn last_os_error() -> std::io::Error {
-    std::io::Error::last_os_error()
+pub fn last_os_error() -> io::Error {
+    io::Error::last_os_error()
 }
 
 pub fn last_win32_error() -> u32 {
@@ -465,8 +710,8 @@ pub fn last_win32_error() -> u32 {
     unsafe { GetLastError() }
 }
 
-pub fn win32_io_error(code: u32) -> std::io::Error {
-    std::io::Error::from_raw_os_error(code as i32)
+pub fn win32_io_error(code: u32) -> io::Error {
+    io::Error::from_raw_os_error(code as i32)
 }
 
 pub fn guid_to_bytes(g: GUID) -> [u8; 16] {
@@ -474,8 +719,11 @@ pub fn guid_to_bytes(g: GUID) -> [u8; 16] {
 }
 
 pub fn open_process_token(process: Option<&OwnedHandle>, access: u32) -> anyhow::Result<OwnedHandle> {
-    // SAFETY: `process` is a valid owned process handle or `GetCurrentProcess()` pseudo-handle.
-    let proc_h = process.map_or_else(|| unsafe { GetCurrentProcess() }, OwnedHandle::as_raw);
+    let proc_h = match process {
+        Some(h) => h.as_raw(),
+        // SAFETY: `GetCurrentProcess` has no preconditions and returns the current process pseudo-handle.
+        None => unsafe { GetCurrentProcess() },
+    };
     let mut raw_token: HANDLE = null_mut();
     // SAFETY: `proc_h` is a valid process handle and `raw_token` is a writable out-pointer.
     if unsafe { OpenProcessToken(proc_h, access, &mut raw_token) } == 0 {
@@ -532,17 +780,21 @@ pub fn system_windows_directory() -> anyhow::Result<String> {
     }
 }
 
+pub fn system32_exe(exe_name: &str) -> PathBuf {
+    let win_dir = system_windows_directory()
+        .ok()
+        .or_else(|| std::env::var_os("SystemRoot").filter(|s| !s.is_empty()).map(|v| v.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    PathBuf::from(win_dir).join("System32").join(exe_name)
+}
+
 pub fn sleep_cancellable(wait: Duration, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
-    let deadline = Instant::now() + wait;
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(strata_blockio::Error::Cancelled.into());
+    match cancel {
+        Some(flag) => Ok(strata_blockio::sleep_cancellable(wait, flag)?),
+        None => {
+            std::thread::sleep(wait);
+            Ok(())
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(());
-        }
-        std::thread::sleep((deadline - now).min(SLEEP_SLICE));
     }
 }
 

@@ -11,7 +11,7 @@ use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_ENTRY_ARRAY_BYTES, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE, GPT_MAX_NAME_UTF16_UNITS,
     MBR_BOOT_CODE_LEN, PartitionRecord, PartitionStyle, classify_gpt_role, classify_mbr_role, decode_mbr_boot_code,
     default_part_name, encode_mbr_boot_code, gpt_backup_reserved_sectors, gpt_entry_sectors, gpt_first_usable_lba,
-    new_guid_v4, valid_logical_sector_size,
+    new_guid_v4, read_u16_le, read_u32_le, read_u64_le, valid_logical_sector_size,
 };
 
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -307,23 +307,6 @@ struct ParsedGptHeader {
     entries_crc: u32,
 }
 
-fn read_u32_le(slice: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
-}
-
-fn read_u64_le(slice: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        slice[off],
-        slice[off + 1],
-        slice[off + 2],
-        slice[off + 3],
-        slice[off + 4],
-        slice[off + 5],
-        slice[off + 6],
-        slice[off + 7],
-    ])
-}
-
 fn parse_gpt_header_sector(sector_bytes: &[u8], label: &str) -> anyhow::Result<ParsedGptHeader> {
     ensure!(sector_bytes.len() >= GPT_HEADER_SIZE as usize, "{label}: sector shorter than {GPT_HEADER_SIZE} bytes");
     ensure!(&sector_bytes[0..8] == GPT_SIGNATURE, "{label}: missing EFI PART signature");
@@ -504,8 +487,7 @@ pub fn parse_gpt_from_sectors(
 
         let mut units = [0u16; GPT_MAX_NAME_UTF16_UNITS];
         for (idx, u) in units.iter_mut().enumerate() {
-            let off = 56 + idx * 2;
-            *u = u16::from_le_bytes([e[off], e[off + 1]]);
+            *u = read_u16_le(e, 56 + idx * 2);
         }
         let nul_pos = units.iter().position(|&c| c == 0).unwrap_or(units.len());
         let gpt_name = String::from_utf16_lossy(&units[..nul_pos]);
@@ -658,22 +640,61 @@ pub fn read_partition_layout<E: Into<anyhow::Error>>(
 ) -> anyhow::Result<DiskLayout> {
     ensure!(valid_logical_sector_size(logical_sector_size), "invalid logical sector size {logical_sector_size}");
     let sector = u64::from(logical_sector_size);
-    let pri_bytes = (gpt_first_usable_lba(logical_sector_size) * sector) as usize;
-    let bkp_bytes = (gpt_backup_reserved_sectors(logical_sector_size) * sector) as usize;
-    let pri_len = usize::try_from(disk_size_bytes).map_or(pri_bytes, |d| pri_bytes.min(d));
-    let mut pri = vec![0u8; pri_len];
-    read_exact_at(0, &mut pri).map_err(Into::into).context("reading primary partition table sectors")?;
+    let sector_u = logical_sector_size as usize;
+    ensure!(
+        disk_size_bytes > 0 && disk_size_bytes.is_multiple_of(sector),
+        "disk_size {disk_size_bytes} not aligned to {sector}"
+    );
+
+    let two_sectors = sector.checked_mul(2).ok_or_else(|| anyhow::anyhow!("sector size overflow"))?;
+    let head_len = if disk_size_bytes >= two_sectors { 2 * sector_u } else { sector_u };
+    let mut head = vec![0u8; head_len];
+    read_exact_at(0, &mut head).map_err(Into::into).context("reading primary partition table header")?;
 
     let has_protective =
-        pri.len() >= 512 && pri[510] == 0x55 && pri[511] == 0xaa && (0..4).any(|s| pri[446 + s * 16 + 4] == 0xee);
-    if has_protective && disk_size_bytes >= bkp_bytes as u64 {
-        let mut bkp = vec![0u8; bkp_bytes];
-        let bkp_off = disk_size_bytes - bkp_bytes as u64;
-        read_exact_at(bkp_off, &mut bkp).map_err(Into::into).context("reading backup GPT sectors")?;
-        parse_gpt_from_sectors(logical_sector_size, disk_size_bytes, &pri, &bkp)
-    } else {
-        parse_mbr_sector(logical_sector_size, disk_size_bytes, &pri)
+        head.len() >= 512 && head[510] == 0x55 && head[511] == 0xaa && (0..4).any(|s| head[446 + s * 16 + 4] == 0xee);
+    if !has_protective {
+        return parse_mbr_sector(logical_sector_size, disk_size_bytes, &head);
     }
+    ensure!(head.len() >= 2 * sector_u, "disk too small ({disk_size_bytes} bytes) for primary GPT header");
+
+    let pri_hdr = parse_gpt_header_sector(&head[sector_u..2 * sector_u], "primary GPT")?;
+    let max_array_bytes = u64::from(MAX_PARSED_GPT_ENTRIES) * u64::from(MAX_PARSED_GPT_ENTRY_SIZE);
+    let array_bytes = u64::from(pri_hdr.num_entries)
+        .checked_mul(u64::from(pri_hdr.entry_size))
+        .ok_or_else(|| anyhow::anyhow!("GPT entry array size overflow"))?;
+    ensure!(
+        array_bytes <= max_array_bytes,
+        "GPT entry array ({array_bytes} bytes) exceeds maximum ({max_array_bytes} bytes)"
+    );
+    let entry_area_bytes = array_bytes
+        .div_ceil(sector)
+        .checked_mul(sector)
+        .ok_or_else(|| anyhow::anyhow!("GPT entry area byte size overflow"))?;
+
+    let pri_total_u64 =
+        two_sectors.checked_add(entry_area_bytes).ok_or_else(|| anyhow::anyhow!("primary GPT region size overflow"))?;
+    let bkp_total_u64 =
+        entry_area_bytes.checked_add(sector).ok_or_else(|| anyhow::anyhow!("backup GPT region size overflow"))?;
+    ensure!(
+        pri_total_u64 <= disk_size_bytes && bkp_total_u64 <= disk_size_bytes,
+        "disk ({disk_size_bytes} bytes) too small for GPT metadata (primary={pri_total_u64}, backup={bkp_total_u64})"
+    );
+
+    let pri_total = usize::try_from(pri_total_u64).map_err(|_| anyhow::anyhow!("primary GPT region overflow"))?;
+    let bkp_total = usize::try_from(bkp_total_u64).map_err(|_| anyhow::anyhow!("backup GPT region overflow"))?;
+
+    let mut pri = vec![0u8; pri_total];
+    pri[..2 * sector_u].copy_from_slice(&head);
+    read_exact_at(two_sectors, &mut pri[2 * sector_u..])
+        .map_err(Into::into)
+        .context("reading primary GPT partition entry array")?;
+
+    let mut bkp = vec![0u8; bkp_total];
+    let bkp_off = disk_size_bytes - bkp_total_u64;
+    read_exact_at(bkp_off, &mut bkp).map_err(Into::into).context("reading backup GPT sectors")?;
+
+    parse_gpt_from_sectors(logical_sector_size, disk_size_bytes, &pri, &bkp)
 }
 
 #[cfg(test)]
@@ -929,5 +950,78 @@ mod tests {
         let mut overlap = layout.clone();
         overlap.partitions[1].start_offset = overlap.partitions[0].start_offset + ONE_MIB;
         assert!(overlap.validate().is_err());
+    }
+
+    #[test]
+    fn read_partition_layout_supports_over_128_gpt_entries() {
+        let sector_size = 512u32;
+        let sector = u64::from(sector_size);
+        let disk_size = 4 * ONE_MIB;
+        let total_sectors = disk_size / sector;
+        let num_entries = 256u32;
+        let entry_size = GPT_ENTRY_SIZE;
+        let entry_bytes = (num_entries * entry_size) as usize;
+        let entry_sectors = (entry_bytes as u64).div_ceil(sector);
+        let first_usable = 2 + entry_sectors;
+        let alternate_lba = total_sectors - 1;
+        let backup_entries_lba = alternate_lba - entry_sectors;
+        let last_usable = backup_entries_lba - 1;
+
+        let disk_guid = new_guid_v4().unwrap();
+        let part_guid = new_guid_v4().unwrap();
+        let start_lba = ONE_MIB / sector;
+        let end_lba = (2 * ONE_MIB) / sector - 1;
+
+        let mut entries = vec![0u8; entry_bytes];
+        entries[0..16].copy_from_slice(&GPT_TYPE_BASIC_DATA);
+        entries[16..32].copy_from_slice(&part_guid);
+        entries[32..40].copy_from_slice(&start_lba.to_le_bytes());
+        entries[40..48].copy_from_slice(&end_lba.to_le_bytes());
+        let entries_crc = crc32_ieee(&entries);
+
+        let make_hdr = |my_lba: u64, alt_lba: u64, entry_lba: u64| {
+            let mut hdr = vec![0u8; sector_size as usize];
+            hdr[0..8].copy_from_slice(GPT_SIGNATURE);
+            hdr[8..12].copy_from_slice(&GPT_REVISION_1_0.to_le_bytes());
+            hdr[12..16].copy_from_slice(&GPT_HEADER_SIZE.to_le_bytes());
+            hdr[24..32].copy_from_slice(&my_lba.to_le_bytes());
+            hdr[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+            hdr[40..48].copy_from_slice(&first_usable.to_le_bytes());
+            hdr[48..56].copy_from_slice(&last_usable.to_le_bytes());
+            hdr[56..72].copy_from_slice(&disk_guid);
+            hdr[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+            hdr[80..84].copy_from_slice(&num_entries.to_le_bytes());
+            hdr[84..88].copy_from_slice(&entry_size.to_le_bytes());
+            hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+            let crc = crc32_ieee(&hdr[..GPT_HEADER_SIZE as usize]);
+            hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+            hdr
+        };
+
+        let mut disk = vec![0u8; disk_size as usize];
+        let pmbr = build_protective_mbr(sector_size, total_sectors);
+        disk[0..sector_size as usize].copy_from_slice(&pmbr);
+        disk[sector_size as usize..2 * sector_size as usize].copy_from_slice(&make_hdr(1, alternate_lba, 2));
+        disk[2 * sector_size as usize..2 * sector_size as usize + entry_bytes].copy_from_slice(&entries);
+        let bkp_entries_off = (backup_entries_lba * sector) as usize;
+        disk[bkp_entries_off..bkp_entries_off + entry_bytes].copy_from_slice(&entries);
+        let bkp_hdr_off = (alternate_lba * sector) as usize;
+        disk[bkp_hdr_off..bkp_hdr_off + sector_size as usize].copy_from_slice(&make_hdr(
+            alternate_lba,
+            1,
+            backup_entries_lba,
+        ));
+
+        let parsed = read_partition_layout(sector_size, disk_size, |off, buf| -> std::io::Result<()> {
+            let start = off as usize;
+            buf.copy_from_slice(&disk[start..start + buf.len()]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(parsed.disk_guid, Some(disk_guid));
+        assert_eq!(parsed.partitions.len(), 1);
+        assert_eq!(parsed.partitions[0].gpt_part_guid, Some(part_guid));
+        assert_eq!(parsed.partitions[0].start_offset, ONE_MIB);
+        assert_eq!(parsed.partitions[0].length_bytes, ONE_MIB);
     }
 }

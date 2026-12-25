@@ -5,7 +5,6 @@
 //! the restored offline `SYSTEM` registry hive via `RegLoadKeyW`, and runs native `bcdboot.exe`
 //! using temporary unused drive letters so any untouched original disk is never modified.
 
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,8 +25,8 @@ use windows_sys::Win32::System::Registry::{
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
-    OwnedRegKey, enable_privilege, last_os_error, last_win32_error, open_process_token, sleep_cancellable,
-    system_windows_directory, to_wide, win32_io_error,
+    OwnedRegKey, enable_privilege, last_os_error, last_win32_error, open_process_token, system32_exe, to_wide,
+    win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -184,7 +183,7 @@ fn poll_restored_volumes(
                 seen.join(", ")
             );
         }
-        sleep_cancellable(VOLUME_POLL_INTERVAL, Some(cancel))?;
+        strata_blockio::sleep_cancellable(VOLUME_POLL_INTERVAL, cancel)?;
     }
 }
 
@@ -265,14 +264,6 @@ fn clear_offline_mounted_devices(os_letter: char) -> anyhow::Result<usize> {
     Ok(deleted)
 }
 
-fn bcdboot_exe_path() -> PathBuf {
-    let win_dir = system_windows_directory()
-        .ok()
-        .or_else(|| std::env::var_os("SystemRoot").map(|v| v.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| r"X:\Windows".to_string());
-    PathBuf::from(win_dir).join("System32").join("bcdboot.exe")
-}
-
 pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &AtomicBool) -> anyhow::Result<()> {
     let Some(os_part) = layout.partitions.iter().find(|p| p.role == PartitionRole::WindowsOs) else {
         log::info!("layout has no WindowsOs partition; skipping MountedDevices clear and bcdboot");
@@ -312,7 +303,7 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
         PartitionStyle::Gpt => "UEFI",
         PartitionStyle::Mbr => "BIOS",
     };
-    let bcdboot = bcdboot_exe_path();
+    let bcdboot = system32_exe("bcdboot.exe");
     let output = Command::new(&bcdboot)
         .args([
             format!("{os_letter}:\\Windows"),

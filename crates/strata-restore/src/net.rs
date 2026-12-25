@@ -16,10 +16,14 @@ use strata_disk::plan::DiskRestoreTransport;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, Role, client_auth_message};
 use strata_proto::hs;
 use strata_proto::msg::{Msg, RestoreMode, SnapshotInfo, SourceInfo};
-use strata_proto::session::{BusyBackoff, Compression, Session};
+use strata_proto::session::{BusyBackoff, Compression, DEFAULT_IDLE_TIMEOUT, Session};
 
-const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const SLEEP_SLICE: Duration = Duration::from_millis(100);
+
+const _: () = assert!(
+    strata_blockio::hash::MAX_HASH_RANGE <= strata_proto::local::MAX_CLIENT_HASH_RANGE,
+    "strata_blockio::hash::MAX_HASH_RANGE must not exceed strata_proto::local::MAX_CLIENT_HASH_RANGE"
+);
 
 #[cfg(windows)]
 pub struct CancelGuard {
@@ -37,19 +41,68 @@ impl CancelGuard {
 
 #[cfg(unix)]
 mod unix_cancel {
+    use std::mem::{size_of, zeroed};
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Arc, OnceLock};
 
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
-    const SIG_DFL: usize = 0;
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct SigSet([usize; 128 / size_of::<usize>()]);
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct SigAction {
+        sa_handler: Option<extern "C" fn(i32)>,
+        sa_mask: SigSet,
+        sa_flags: i32,
+        sa_restorer: Option<extern "C" fn()>,
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    const _: () = {
+        assert!(size_of::<SigSet>() == 128);
+        assert!(size_of::<SigAction>() == 152);
+        assert!(std::mem::offset_of!(SigAction, sa_handler) == 0);
+        assert!(std::mem::offset_of!(SigAction, sa_mask) == 8);
+        assert!(std::mem::offset_of!(SigAction, sa_flags) == 136);
+        assert!(std::mem::offset_of!(SigAction, sa_restorer) == 144);
+    };
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct SigSet(u32);
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct SigAction {
+        sa_handler: Option<extern "C" fn(i32)>,
+        sa_mask: SigSet,
+        sa_flags: i32,
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    #[repr(C)]
+    struct SigSet([u32; 4]);
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    #[repr(C)]
+    struct SigAction {
+        sa_handler: Option<extern "C" fn(i32)>,
+        sa_mask: SigSet,
+        sa_flags: i32,
+    }
 
     static GLOBAL_CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
     static CANCEL_PTR: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
 
+    // SAFETY: `sigaction` and `sigemptyset` are standard POSIX libc exports matching these exact
+    // C ABI signatures and platform `struct sigaction` / `sigset_t` layouts.
     unsafe extern "C" {
-        fn signal(sig: i32, handler: usize) -> usize;
-        fn siginterrupt(sig: i32, flag: i32) -> i32;
+        fn sigemptyset(set: *mut SigSet) -> i32;
+        fn sigaction(sig: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
     }
 
     extern "C" fn handle_signal(_sig: i32) {
@@ -62,6 +115,20 @@ mod unix_cancel {
         }
     }
 
+    fn set_signal_action(sig: i32, handler: Option<extern "C" fn(i32)>) {
+        // SAFETY: All-zero `SigAction` yields `sa_handler = SIG_DFL (NULL)`, empty `sa_mask`,
+        // `sa_flags = 0` (clearing `SA_RESTART` atomically so blocking reads wake with `EINTR`),
+        // and null `sa_restorer` on Linux.
+        let mut act: SigAction = unsafe { zeroed() };
+        act.sa_handler = handler;
+        // SAFETY: `act.sa_mask` is a valid `sigset_t` and `act` is a valid `struct sigaction`
+        // carrying either `SIG_DFL` (`None`) or our async-signal-safe `handle_signal`.
+        unsafe {
+            sigemptyset(&mut act.sa_mask);
+            sigaction(sig, &act, std::ptr::null_mut());
+        }
+    }
+
     pub struct CancelGuard;
 
     impl CancelGuard {
@@ -69,26 +136,16 @@ mod unix_cancel {
             let flag = GLOBAL_CANCEL.get_or_init(|| Arc::new(AtomicBool::new(false)));
             flag.store(false, Ordering::Release);
             CANCEL_PTR.store(Arc::as_ptr(flag).cast_mut(), Ordering::Release);
-            // SAFETY: `handle_signal` has C ABI and executes only async-signal-safe atomic ops on
-            // `CANCEL_PTR` / `GLOBAL_CANCEL`, which is initialized above before registration;
-            // `siginterrupt(..., 1)` clears `SA_RESTART` so blocking stdin reads wake with `EINTR`.
-            unsafe {
-                signal(SIGINT, handle_signal as *const () as usize);
-                siginterrupt(SIGINT, 1);
-                signal(SIGTERM, handle_signal as *const () as usize);
-                siginterrupt(SIGTERM, 1);
-            }
+            set_signal_action(SIGINT, Some(handle_signal));
+            set_signal_action(SIGTERM, Some(handle_signal));
             (Arc::clone(flag), Self)
         }
     }
 
     impl Drop for CancelGuard {
         fn drop(&mut self) {
-            // SAFETY: Restores default OS disposition (`SIG_DFL`) for `SIGINT` and `SIGTERM`.
-            unsafe {
-                signal(SIGINT, SIG_DFL);
-                signal(SIGTERM, SIG_DFL);
-            }
+            set_signal_action(SIGINT, None);
+            set_signal_action(SIGTERM, None);
         }
     }
 }
@@ -101,18 +158,6 @@ fn check_cancel(cancel: &AtomicBool) -> strata_blockio::Result<()> {
         return Err(strata_blockio::Error::Cancelled);
     }
     Ok(())
-}
-
-fn sleep_cancellable(wait: Duration, cancel: &AtomicBool) -> strata_blockio::Result<()> {
-    let deadline = Instant::now() + wait;
-    loop {
-        check_cancel(cancel)?;
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(());
-        }
-        std::thread::sleep((deadline - now).min(SLEEP_SLICE));
-    }
 }
 
 pub struct DirectClient {
@@ -142,7 +187,7 @@ impl DirectClient {
             client_name,
             compression,
             threads,
-            Some(SESSION_READ_TIMEOUT),
+            Some(DEFAULT_IDLE_TIMEOUT),
             |ekm, nonce| {
                 let auth_msg = client_auth_message(&server_pk, ekm, nonce);
                 Ok((pubkey, seed.sign(auth_msg.as_slice())))
@@ -158,14 +203,14 @@ impl DirectClient {
     }
 
     fn recv_cancellable(&mut self) -> strata_blockio::Result<Msg> {
-        let deadline = Instant::now() + SESSION_READ_TIMEOUT;
+        let deadline = Instant::now() + DEFAULT_IDLE_TIMEOUT;
         loop {
             check_cancel(&self.cancel)?;
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err(strata_blockio::Error::Transport(format!(
                     "timed out waiting for server reply after {}s",
-                    SESSION_READ_TIMEOUT.as_secs()
+                    DEFAULT_IDLE_TIMEOUT.as_secs()
                 )));
             }
             match self.session.reader.recv_timeout(rem.min(SLEEP_SLICE)) {
@@ -178,13 +223,14 @@ impl DirectClient {
 
     fn call_cancellable(&mut self, req: &Msg) -> strata_blockio::Result<Msg> {
         check_cancel(&self.cancel)?;
-        self.session.writer.send_now(req).map_err(|e| strata_blockio::Error::Transport(e.to_string()))?;
-        match self.recv_cancellable()? {
-            Msg::Error { code, message } => {
-                Err(strata_blockio::Error::Transport(format!("server error ({code:?}): {message}")))
+        let msg = self.session.call_or_recover(req).map_err(|e| match e {
+            strata_proto::Error::Remote { code, message } => {
+                strata_blockio::Error::Transport(format!("server error ({code:?}): {message}"))
             }
-            msg => Ok(msg),
-        }
+            other => strata_blockio::Error::Transport(other.to_string()),
+        })?;
+        check_cancel(&self.cancel)?;
+        Ok(msg)
     }
 
     pub fn list_sources(&mut self) -> anyhow::Result<Vec<SourceInfo>> {
@@ -234,12 +280,6 @@ pub struct DirectDiskTransport<'a> {
     client: &'a mut DirectClient,
     source: &'a str,
     snapshot: &'a str,
-}
-
-impl DirectDiskTransport<'_> {
-    pub fn get_layout(&mut self) -> anyhow::Result<DiskLayout> {
-        self.client.get_disk_layout(self.source, self.snapshot)
-    }
 }
 
 impl DiskRestoreTransport for DirectDiskTransport<'_> {
@@ -295,7 +335,7 @@ impl DirectBlockTransport<'_> {
                         return Err(strata_blockio::Error::Transport("server stayed busy during restore".into()));
                     };
                     log::info!("server busy; retrying restore in {:.1?} (attempt {})", wait, backoff.attempt());
-                    sleep_cancellable(wait, &self.client.cancel)?;
+                    strata_blockio::sleep_cancellable(wait, &self.client.cancel)?;
                 }
                 other => {
                     return Err(strata_blockio::Error::Transport(format!(

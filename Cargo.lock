@@ -893,8 +893,6 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
- "serde",
- "serde_json",
  "strata-blockio",
  "strata-disk",
  "strata-proto",

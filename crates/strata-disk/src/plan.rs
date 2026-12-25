@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! Portable multi-partition disk restore engine (`Full` and `Delta`), `RawDiskBackend` /
-//! `DiskRestoreTransport` traits, and a portable file-backed `FileDiskBackend`.
+//! `DiskRestoreTransport` traits, shared `PartitionSliceTarget`, positioned sparse file I/O
+//! helpers, and `FileDiskBackend` / `FileRestoreTarget`.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +21,7 @@ use crate::layout::{
     valid_logical_sector_size,
 };
 
-pub type RestoreStats = BlockRestoreStats;
+pub(crate) static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskRestoreMode {
@@ -39,7 +40,7 @@ pub struct DiskRestoreOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskRestoreStats {
     pub partitions_restored: usize,
-    pub total_restore: RestoreStats,
+    pub total_restore: BlockRestoreStats,
     pub total_verify: Option<BlockVerifyStats>,
     pub applied_layout: DiskLayout,
 }
@@ -71,6 +72,143 @@ pub trait DiskRestoreTransport {
     fn partition_transport(&mut self, part_name: &str) -> anyhow::Result<Self::PartTransport<'_>>;
 }
 
+pub(crate) trait RawDiskSliceIo {
+    fn is_cancelled(&self) -> bool;
+    fn read_disk_slice(&mut self, disk_offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()>;
+    fn write_disk_slice(&mut self, disk_offset: u64, data: &[u8]) -> strata_blockio::Result<()>;
+    fn zero_disk_slice(&mut self, disk_offset: u64, len: u64, delta: bool) -> strata_blockio::Result<()>;
+}
+
+/// Partition-scoped `RestoreTarget` forwarding bounded slice I/O into any raw-disk backend.
+pub struct PartitionSliceTarget<'a, B> {
+    backend: &'a mut B,
+    part_offset: u64,
+    part_len: u64,
+    delta: bool,
+}
+
+impl<'a, B> PartitionSliceTarget<'a, B> {
+    pub(crate) fn open(backend: &'a mut B, disk_size_bytes: u64, part: &PartitionRecord) -> anyhow::Result<Self> {
+        let end = part.end_offset()?;
+        ensure!(
+            end <= disk_size_bytes,
+            "partition {:?} ({}..{end}) exceeds target disk size {disk_size_bytes}",
+            part.part_name,
+            part.start_offset,
+        );
+        Ok(Self { backend, part_offset: part.start_offset, part_len: part.length_bytes, delta: true })
+    }
+}
+
+fn check_slice_cancel<B: RawDiskSliceIo>(backend: &B) -> strata_blockio::Result<()> {
+    if backend.is_cancelled() {
+        return Err(strata_blockio::Error::Cancelled);
+    }
+    Ok(())
+}
+
+impl<B: RawDiskSliceIo> RestoreTarget for PartitionSliceTarget<'_, B> {
+    fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
+        check_slice_cancel(self.backend)?;
+        if size_bytes != self.part_len {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "partition stream size {size_bytes} != layout partition length {}",
+                self.part_len
+            )));
+        }
+        self.delta = delta;
+        Ok(())
+    }
+
+    fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        check_slice_cancel(self.backend)?;
+        if offset >= self.part_len {
+            buf.fill(0);
+            return Ok(());
+        }
+        let avail = usize::try_from(self.part_len - offset).unwrap_or(buf.len()).min(buf.len());
+        let disk_off = self
+            .part_offset
+            .checked_add(offset)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition read offset overflow".into()))?;
+        self.backend.read_disk_slice(disk_off, &mut buf[..avail])?;
+        buf[avail..].fill(0);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+        check_slice_cancel(self.backend)?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition write overflow".into()))?;
+        if end > self.part_len {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "partition write {offset}..{end} exceeds partition length {}",
+                self.part_len
+            )));
+        }
+        let disk_off = self
+            .part_offset
+            .checked_add(offset)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition write disk offset overflow".into()))?;
+        self.backend.write_disk_slice(disk_off, data)
+    }
+
+    fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        check_slice_cancel(self.backend)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero overflow".into()))?;
+        if end > self.part_len {
+            return Err(strata_blockio::Error::InvalidGeometry(format!(
+                "partition zero {offset}..{end} exceeds partition length {}",
+                self.part_len
+            )));
+        }
+        let disk_off = self
+            .part_offset
+            .checked_add(offset)
+            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero disk offset overflow".into()))?;
+        self.backend.zero_disk_slice(disk_off, len, self.delta)
+    }
+
+    fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
+        check_slice_cancel(self.backend)
+    }
+}
+
+pub(crate) fn gpt_wipe_ranges(logical_sector_size: u32, disk_size_bytes: u64) -> [(u64, u64); 2] {
+    let sector = u64::from(logical_sector_size);
+    let pri_bytes = (gpt_first_usable_lba(logical_sector_size) * sector).min(disk_size_bytes);
+    let bkp_bytes = (gpt_backup_reserved_sectors(logical_sector_size) * sector).min(disk_size_bytes);
+    let bkp_off = disk_size_bytes - bkp_bytes;
+    [(0, pri_bytes), (bkp_off, bkp_bytes)]
+}
+
+pub(crate) fn write_layout_tables<E: Into<anyhow::Error>>(
+    layout: &DiskLayout,
+    disk_size_bytes: u64,
+    mut write_at: impl FnMut(u64, &[u8]) -> Result<(), E>,
+) -> anyhow::Result<()> {
+    match layout.style {
+        PartitionStyle::Gpt => {
+            let tables = build_gpt_tables(layout, disk_size_bytes)?;
+            write_at(0, &tables.primary_region()).map_err(Into::into).context("writing primary GPT region")?;
+            write_at(tables.backup_entries_offset, &tables.backup_region())
+                .map_err(Into::into)
+                .context("writing backup GPT region")?;
+        }
+        PartitionStyle::Mbr => {
+            let mbr = build_mbr_sector(layout)?;
+            write_at(0, &mbr).map_err(Into::into).context("writing MBR sector")?;
+        }
+    }
+    Ok(())
+}
+
 fn check_cancel(cancel: &AtomicBool) -> anyhow::Result<()> {
     if cancel.load(Ordering::Acquire) {
         bail!("disk restore cancelled");
@@ -78,7 +216,7 @@ fn check_cancel(cancel: &AtomicBool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn accumulate_restore(total: &mut RestoreStats, part: BlockRestoreStats) {
+fn accumulate_restore(total: &mut BlockRestoreStats, part: BlockRestoreStats) {
     total.size_bytes = total.size_bytes.saturating_add(part.size_bytes);
     if part.block_size != 0 {
         total.block_size = part.block_size;
@@ -93,6 +231,59 @@ fn accumulate_verify(total: &mut BlockVerifyStats, part: BlockVerifyStats) {
     total.blocks_checked = total.blocks_checked.saturating_add(part.blocks_checked);
     total.bytes_checked = total.bytes_checked.saturating_add(part.bytes_checked);
     total.l1_groups_checked = total.l1_groups_checked.saturating_add(part.l1_groups_checked);
+}
+
+fn zero_volatile_partition<B: RawDiskBackend>(backend: &mut B, part: &PartitionRecord) -> anyhow::Result<()> {
+    let mut target =
+        backend.partition_target(part).with_context(|| format!("opening partition target {:?}", part.part_name))?;
+    // Pass `delta = true` so backends always perform deterministic zero writes rather than TRIM,
+    // preventing stale Model 1B CBT Store headers from surviving on drives with flaky TRIM firmware.
+    target
+        .prepare(part.length_bytes, true)
+        .with_context(|| format!("preparing volatile partition {:?}", part.part_name))?;
+    target
+        .zero_range(0, part.length_bytes)
+        .with_context(|| format!("zeroing volatile partition {:?}", part.part_name))?;
+    target.finish(part.length_bytes).with_context(|| format!("finishing volatile partition {:?}", part.part_name))?;
+    Ok(())
+}
+
+fn restore_data_partitions<'a, B: RawDiskBackend, X: DiskRestoreTransport>(
+    backend: &mut B,
+    transport: &mut X,
+    partitions: &'a [PartitionRecord],
+    mode: DiskRestoreMode,
+    cancel: &AtomicBool,
+    total_restore: &mut BlockRestoreStats,
+    restored_geoms: &mut Vec<(&'a PartitionRecord, u64, u32)>,
+) -> anyhow::Result<()> {
+    for part in partitions.iter().filter(|p| p.role.has_backup_data()) {
+        check_cancel(cancel)?;
+        let st = {
+            let mut target = backend
+                .partition_target(part)
+                .with_context(|| format!("opening partition target {:?}", part.part_name))?;
+            let mut tx = transport
+                .partition_transport(&part.part_name)
+                .with_context(|| format!("opening restore transport for {:?}", part.part_name))?;
+            match mode {
+                DiskRestoreMode::Full => restore_full(&mut tx, &mut target)
+                    .with_context(|| format!("full restore of {:?}", part.part_name))?,
+                DiskRestoreMode::Delta => restore_delta(&mut tx, &mut target)
+                    .with_context(|| format!("delta restore of {:?}", part.part_name))?,
+            }
+        };
+        ensure!(
+            st.size_bytes == part.length_bytes,
+            "partition {:?} restored size {} does not match layout length {}",
+            part.part_name,
+            st.size_bytes,
+            part.length_bytes
+        );
+        accumulate_restore(total_restore, st);
+        restored_geoms.push((part, st.size_bytes, st.block_size));
+    }
+    Ok(())
 }
 
 pub struct DiskRestoreEngine;
@@ -112,7 +303,7 @@ impl DiskRestoreEngine {
         check_cancel(cancel)?;
         layout.check_target_compatibility(backend.disk_size_bytes(), backend.logical_sector_size())?;
 
-        let mut total_restore = RestoreStats::default();
+        let mut total_restore = BlockRestoreStats::default();
         let mut restored_geoms: Vec<(&PartitionRecord, u64, u32)> = Vec::with_capacity(layout.partitions.len());
 
         let verify_partitions = |backend: &mut B,
@@ -138,57 +329,26 @@ impl DiskRestoreEngine {
             Ok(Some(vtotal))
         };
 
-        let zero_volatile_partition = |backend: &mut B, part: &PartitionRecord, delta: bool| -> anyhow::Result<()> {
-            let mut target = backend
-                .partition_target(part)
-                .with_context(|| format!("opening partition target {:?}", part.part_name))?;
-            target
-                .prepare(part.length_bytes, delta)
-                .with_context(|| format!("preparing volatile partition {:?}", part.part_name))?;
-            target
-                .zero_range(0, part.length_bytes)
-                .with_context(|| format!("zeroing volatile partition {:?}", part.part_name))?;
-            target
-                .finish(part.length_bytes)
-                .with_context(|| format!("finishing volatile partition {:?}", part.part_name))?;
-            Ok(())
-        };
-
         let (applied_layout, total_verify) = match opts.mode {
             DiskRestoreMode::Full => {
                 // Wipe both primary and backup partition tables before writing any partition data
                 // so a crash or error mid-restore never leaves a half-written disk looking valid.
                 backend.wipe_partition_tables().context("wiping target disk partition tables")?;
 
-                for part in &layout.partitions {
+                for part in layout.partitions.iter().filter(|p| !p.role.has_backup_data()) {
                     check_cancel(cancel)?;
-                    if !part.role.has_backup_data() {
-                        // Volatile partitions (such as Model 1B CBT Store) have no server dataset:
-                        // zero the partition slice so restored media never carries stale slots,
-                        // then let `write_partition_tables` recreate the GPT entry with a fresh GUID.
-                        zero_volatile_partition(backend, part, false)?;
-                        continue;
-                    }
-                    let st = {
-                        let mut target = backend
-                            .partition_target(part)
-                            .with_context(|| format!("opening partition target {:?}", part.part_name))?;
-                        let mut tx = transport
-                            .partition_transport(&part.part_name)
-                            .with_context(|| format!("opening restore transport for {:?}", part.part_name))?;
-                        restore_full(&mut tx, &mut target)
-                            .with_context(|| format!("full restore of partition {:?}", part.part_name))?
-                    };
-                    ensure!(
-                        st.size_bytes == part.length_bytes,
-                        "partition {:?} restored size {} does not match layout length {}",
-                        part.part_name,
-                        st.size_bytes,
-                        part.length_bytes
-                    );
-                    accumulate_restore(&mut total_restore, st);
-                    restored_geoms.push((part, st.size_bytes, st.block_size));
+                    zero_volatile_partition(backend, part)?;
                 }
+
+                restore_data_partitions(
+                    backend,
+                    transport,
+                    &layout.partitions,
+                    DiskRestoreMode::Full,
+                    cancel,
+                    &mut total_restore,
+                    &mut restored_geoms,
+                )?;
 
                 // Flush and run optional read-back verification while partition tables remain wiped
                 // so the OS cannot auto-mount restored volumes during verify and a failed/cancelled
@@ -197,11 +357,12 @@ impl DiskRestoreEngine {
                 let total_verify = verify_partitions(backend, transport, &restored_geoms)?;
 
                 check_cancel(cancel)?;
-                let applied = if opts.keep_guids {
+                let mut applied = if opts.keep_guids {
                     layout.clone()
                 } else {
                     layout.with_fresh_guids().context("generating fresh disk/partition GUIDs")?
                 };
+                applied.disk_size_bytes = backend.disk_size_bytes();
                 backend.write_partition_tables(&applied).context("writing target disk partition tables")?;
                 backend.flush().context("flushing restored disk")?;
                 (applied, total_verify)
@@ -226,10 +387,13 @@ impl DiskRestoreEngine {
                         cur.role.has_backup_data()
                             && cur.start_offset == want.start_offset
                             && cur.length_bytes == want.length_bytes
+                            && cur.gpt_type_guid == want.gpt_type_guid
+                            && cur.mbr_type == want.mbr_type
                     });
                     ensure!(
                         matched,
-                        "delta restore refused: target disk lacks partition {:?} at exact range {}..+{}",
+                        "delta restore refused: target disk lacks matching partition {:?} at range {}..+{} \
+                         with expected partition type",
                         want.part_name,
                         want.start_offset,
                         want.length_bytes
@@ -242,35 +406,22 @@ impl DiskRestoreEngine {
                 let mut zeroed_volatile = false;
                 for part in existing.partitions.iter().filter(|p| !p.role.has_backup_data()) {
                     check_cancel(cancel)?;
-                    zero_volatile_partition(backend, part, true)?;
+                    zero_volatile_partition(backend, part)?;
                     zeroed_volatile = true;
                 }
                 if zeroed_volatile {
                     backend.flush().context("flushing zeroed volatile partitions before delta restore")?;
                 }
 
-                for part in layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
-                    check_cancel(cancel)?;
-                    let st = {
-                        let mut target = backend
-                            .partition_target(part)
-                            .with_context(|| format!("opening partition target {:?}", part.part_name))?;
-                        let mut tx = transport
-                            .partition_transport(&part.part_name)
-                            .with_context(|| format!("opening restore transport for {:?}", part.part_name))?;
-                        restore_delta(&mut tx, &mut target)
-                            .with_context(|| format!("delta restore of partition {:?}", part.part_name))?
-                    };
-                    ensure!(
-                        st.size_bytes == part.length_bytes,
-                        "partition {:?} restored size {} does not match layout length {}",
-                        part.part_name,
-                        st.size_bytes,
-                        part.length_bytes
-                    );
-                    accumulate_restore(&mut total_restore, st);
-                    restored_geoms.push((part, st.size_bytes, st.block_size));
-                }
+                restore_data_partitions(
+                    backend,
+                    transport,
+                    &layout.partitions,
+                    DiskRestoreMode::Delta,
+                    cancel,
+                    &mut total_restore,
+                    &mut restored_geoms,
+                )?;
 
                 backend.flush().context("flushing delta-restored disk")?;
                 let total_verify = verify_partitions(backend, transport, &restored_geoms)?;
@@ -287,203 +438,79 @@ impl DiskRestoreEngine {
     }
 }
 
-static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
-
-/// Portable regular-file raw-disk backend useful for tests and offline disk-image restores.
-pub struct FileDiskBackend {
-    file: File,
-    disk_size_bytes: u64,
-    logical_sector_size: u32,
-    cancel: Arc<AtomicBool>,
+#[cfg(unix)]
+pub(crate) fn file_read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
 }
 
-impl FileDiskBackend {
-    pub fn new(
-        file: File,
-        disk_size_bytes: u64,
-        logical_sector_size: u32,
-        cancel: Arc<AtomicBool>,
-    ) -> anyhow::Result<Self> {
-        ensure!(valid_logical_sector_size(logical_sector_size), "invalid logical_sector_size {logical_sector_size}");
-        ensure!(
-            disk_size_bytes > 0 && disk_size_bytes.is_multiple_of(u64::from(logical_sector_size)),
-            "disk_size_bytes {disk_size_bytes} not aligned to {logical_sector_size}"
-        );
-        file.set_len(disk_size_bytes).context("sizing target disk image file")?;
-        Ok(Self { file, disk_size_bytes, logical_sector_size, cancel })
-    }
-
-    pub fn file_mut(&mut self) -> &mut File {
-        &mut self.file
-    }
-
-    fn read_at_exact(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(buf)
-    }
-
-    fn write_at_exact(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(data)
-    }
-
-    fn zero_bytes(&mut self, offset: u64, mut len: u64) -> strata_blockio::Result<()> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        while len > 0 {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(strata_blockio::Error::Cancelled);
-            }
-            let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
-            self.file.write_all(&ZERO_CHUNK[..n])?;
-            len -= n as u64;
+#[cfg(windows)]
+pub(crate) fn file_read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF reading file"));
         }
-        Ok(())
+        offset += n as u64;
+        buf = &mut buf[n..];
     }
+    Ok(())
 }
 
-pub struct FilePartitionSliceTarget<'a> {
-    backend: &'a mut FileDiskBackend,
-    part_offset: u64,
-    part_len: u64,
+#[cfg(unix)]
+pub(crate) fn file_write_all_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
 }
 
-impl FilePartitionSliceTarget<'_> {
-    fn check_cancel(&self) -> strata_blockio::Result<()> {
-        if self.backend.cancel.load(Ordering::Acquire) {
+#[cfg(windows)]
+pub(crate) fn file_write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"));
+        }
+        offset += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+pub(crate) fn file_read_padded_at(
+    file: &File,
+    mut offset: u64,
+    mut buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> strata_blockio::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+
+    while !buf.is_empty() {
+        if cancel.load(Ordering::Acquire) {
             return Err(strata_blockio::Error::Cancelled);
         }
-        Ok(())
-    }
-}
-
-impl RestoreTarget for FilePartitionSliceTarget<'_> {
-    fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        if size_bytes != self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "partition stream size {size_bytes} != layout partition length {}",
-                self.part_len
-            )));
-        }
-        Ok(())
-    }
-
-    fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        if offset >= self.part_len {
-            buf.fill(0);
-            return Ok(());
-        }
-        let avail = usize::try_from(self.part_len - offset).unwrap_or(buf.len()).min(buf.len());
-        let disk_off = self
-            .part_offset
-            .checked_add(offset)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition read offset overflow".into()))?;
-        self.backend.read_at_exact(disk_off, &mut buf[..avail])?;
-        buf[avail..].fill(0);
-        Ok(())
-    }
-
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition write overflow".into()))?;
-        if end > self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "partition write {offset}..{end} exceeds partition length {}",
-                self.part_len
-            )));
-        }
-        let disk_off = self
-            .part_offset
-            .checked_add(offset)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition write disk offset overflow".into()))?;
-        self.backend.write_at_exact(disk_off, data)?;
-        Ok(())
-    }
-
-    fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero overflow".into()))?;
-        if end > self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "partition zero {offset}..{end} exceeds partition length {}",
-                self.part_len
-            )));
-        }
-        let disk_off = self
-            .part_offset
-            .checked_add(offset)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero disk offset overflow".into()))?;
-        self.backend.zero_bytes(disk_off, len)?;
-        Ok(())
-    }
-
-    fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
-        self.check_cancel()
-    }
-}
-
-impl RawDiskBackend for FileDiskBackend {
-    type PartitionTarget<'a> = FilePartitionSliceTarget<'a>;
-
-    fn disk_size_bytes(&self) -> u64 {
-        self.disk_size_bytes
-    }
-
-    fn logical_sector_size(&self) -> u32 {
-        self.logical_sector_size
-    }
-
-    fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
-        read_partition_layout(self.logical_sector_size, self.disk_size_bytes, |off, buf| self.read_at_exact(off, buf))
-    }
-
-    fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
-        let sector = u64::from(self.logical_sector_size);
-        let pri_bytes = (gpt_first_usable_lba(self.logical_sector_size) * sector).min(self.disk_size_bytes);
-        self.zero_bytes(0, pri_bytes).context("zeroing primary partition table region")?;
-
-        let bkp_bytes = (gpt_backup_reserved_sectors(self.logical_sector_size) * sector).min(self.disk_size_bytes);
-        let bkp_off = self.disk_size_bytes - bkp_bytes;
-        self.zero_bytes(bkp_off, bkp_bytes).context("zeroing backup GPT region")?;
-        self.flush()
-    }
-
-    fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
-        let end = part.end_offset()?;
-        ensure!(
-            end <= self.disk_size_bytes,
-            "partition {:?} ({}..{end}) exceeds target disk size {}",
-            part.part_name,
-            part.start_offset,
-            self.disk_size_bytes
-        );
-        Ok(FilePartitionSliceTarget { backend: self, part_offset: part.start_offset, part_len: part.length_bytes })
-    }
-
-    fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
-        match layout.style {
-            PartitionStyle::Gpt => {
-                let tables = build_gpt_tables(layout, self.disk_size_bytes)?;
-                self.write_at_exact(0, &tables.primary_region()).context("writing primary GPT region")?;
-                self.write_at_exact(tables.backup_entries_offset, &tables.backup_region())
-                    .context("writing backup GPT region")?;
+        #[cfg(unix)]
+        let res = file.read_at(buf, offset);
+        #[cfg(windows)]
+        let res = file.seek_read(buf, offset);
+        match res {
+            Ok(0) => {
+                buf.fill(0);
+                return Ok(());
             }
-            PartitionStyle::Mbr => {
-                let mbr = build_mbr_sector(layout)?;
-                self.write_at_exact(0, &mbr).context("writing MBR sector")?;
+            Ok(n) => {
+                offset += n as u64;
+                buf = &mut buf[n..];
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
         }
-        Ok(())
     }
-
-    fn flush(&mut self) -> anyhow::Result<()> {
-        self.file.sync_all().context("syncing disk image file")
-    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -544,24 +571,174 @@ fn set_file_zero_data(file: &File, offset: u64, len: u64) -> io::Result<bool> {
     }
 }
 
+pub(crate) fn enable_file_sparse(file: &File) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        set_file_sparse(file)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = file;
+        Ok(true)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
+pub(crate) fn sparse_zero_file(
+    file: &File,
+    sparse: &mut bool,
+    mut offset: u64,
+    mut len: u64,
+    cancel: &AtomicBool,
+) -> strata_blockio::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(strata_blockio::Error::Cancelled);
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if *sparse {
+        use rustix::fs::FallocateFlags;
+        use rustix::io::Errno;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(strata_blockio::Error::Cancelled);
+            }
+            match rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len) {
+                Ok(()) => return Ok(()),
+                Err(Errno::INTR) => continue,
+                Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {
+                    *sparse = false;
+                    break;
+                }
+                Err(e) => return Err(io::Error::from(e).into()),
+            }
+        }
+    }
+    #[cfg(windows)]
+    if *sparse {
+        if set_file_zero_data(file, offset, len)? {
+            return Ok(());
+        }
+        *sparse = false;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = sparse;
+
+    while len > 0 {
+        if cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
+        file_write_all_at(file, offset, &ZERO_CHUNK[..n])?;
+        offset += n as u64;
+        len -= n as u64;
+    }
+    Ok(())
+}
+
+/// Portable sparse-aware regular-file raw-disk backend useful for tests and offline disk-image restores.
+pub struct FileDiskBackend {
+    file: File,
+    disk_size_bytes: u64,
+    logical_sector_size: u32,
+    sparse: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl FileDiskBackend {
+    pub fn new(
+        file: File,
+        disk_size_bytes: u64,
+        logical_sector_size: u32,
+        cancel: Arc<AtomicBool>,
+    ) -> anyhow::Result<Self> {
+        ensure!(valid_logical_sector_size(logical_sector_size), "invalid logical_sector_size {logical_sector_size}");
+        ensure!(
+            disk_size_bytes > 0 && disk_size_bytes.is_multiple_of(u64::from(logical_sector_size)),
+            "disk_size_bytes {disk_size_bytes} not aligned to {logical_sector_size}"
+        );
+        let sparse = enable_file_sparse(&file).context("configuring sparse disk image file")?;
+        file.set_len(disk_size_bytes).context("sizing target disk image file")?;
+        Ok(Self { file, disk_size_bytes, logical_sector_size, sparse, cancel })
+    }
+}
+
+impl RawDiskSliceIo for FileDiskBackend {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn read_disk_slice(&mut self, disk_offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        file_read_exact_at(&self.file, disk_offset, buf)?;
+        Ok(())
+    }
+
+    fn write_disk_slice(&mut self, disk_offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+        file_write_all_at(&self.file, disk_offset, data)?;
+        Ok(())
+    }
+
+    fn zero_disk_slice(&mut self, disk_offset: u64, len: u64, _delta: bool) -> strata_blockio::Result<()> {
+        sparse_zero_file(&self.file, &mut self.sparse, disk_offset, len, &self.cancel)
+    }
+}
+
+impl RawDiskBackend for FileDiskBackend {
+    type PartitionTarget<'a> = PartitionSliceTarget<'a, Self>;
+
+    fn disk_size_bytes(&self) -> u64 {
+        self.disk_size_bytes
+    }
+
+    fn logical_sector_size(&self) -> u32 {
+        self.logical_sector_size
+    }
+
+    fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
+        read_partition_layout(self.logical_sector_size, self.disk_size_bytes, |off, buf| {
+            file_read_exact_at(&self.file, off, buf)
+        })
+    }
+
+    fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
+        for (off, len) in gpt_wipe_ranges(self.logical_sector_size, self.disk_size_bytes) {
+            sparse_zero_file(&self.file, &mut self.sparse, off, len, &self.cancel)
+                .context("zeroing partition table region")?;
+        }
+        self.flush()
+    }
+
+    fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
+        let size = self.disk_size_bytes;
+        PartitionSliceTarget::open(self, size, part)
+    }
+
+    fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
+        write_layout_tables(layout, self.disk_size_bytes, |off, data| file_write_all_at(&self.file, off, data))
+    }
+
+    fn flush(&mut self) -> anyhow::Result<()> {
+        self.file.sync_all().context("syncing disk image file")
+    }
+}
+
 /// Portable sparse-aware regular-file `RestoreTarget` for single-volume and single-partition restores.
 pub struct FileRestoreTarget {
     path: PathBuf,
     file: Option<File>,
-    #[cfg(any(target_os = "linux", windows))]
     sparse: bool,
     cancel: Arc<AtomicBool>,
 }
 
 impl FileRestoreTarget {
     pub fn new(path: impl Into<PathBuf>, cancel: Arc<AtomicBool>) -> Self {
-        Self {
-            path: path.into(),
-            file: None,
-            #[cfg(any(target_os = "linux", windows))]
-            sparse: true,
-            cancel,
-        }
+        Self { path: path.into(), file: None, sparse: false, cancel }
     }
 
     fn check_cancel(&self) -> strata_blockio::Result<()> {
@@ -571,8 +748,8 @@ impl FileRestoreTarget {
         Ok(())
     }
 
-    fn file_mut(&mut self) -> strata_blockio::Result<&mut File> {
-        self.file.as_mut().ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget not prepared")))
+    fn file_ref(&self) -> strata_blockio::Result<&File> {
+        self.file.as_ref().ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget not prepared")))
     }
 }
 
@@ -585,10 +762,7 @@ impl RestoreTarget for FileRestoreTarget {
             std::fs::create_dir_all(parent)?;
         }
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(!delta).open(&self.path)?;
-        #[cfg(windows)]
-        {
-            self.sparse = set_file_sparse(&f)?;
-        }
+        self.sparse = enable_file_sparse(&f)?;
         if !delta {
             f.set_len(size_bytes)?;
         }
@@ -596,79 +770,31 @@ impl RestoreTarget for FileRestoreTarget {
         Ok(())
     }
 
-    fn read_padded(&mut self, offset: u64, mut buf: &mut [u8]) -> strata_blockio::Result<()> {
+    fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
         self.check_cancel()?;
-        let cancel = Arc::clone(&self.cancel);
-        let f = self.file_mut()?;
-        f.seek(SeekFrom::Start(offset))?;
-        while !buf.is_empty() {
-            if cancel.load(Ordering::Acquire) {
-                return Err(strata_blockio::Error::Cancelled);
-            }
-            match f.read(buf) {
-                Ok(0) => {
-                    buf.fill(0);
-                    return Ok(());
-                }
-                Ok(n) => buf = &mut buf[n..],
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
+        let f = self.file_ref()?;
+        file_read_padded_at(f, offset, buf, &self.cancel)
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
         self.check_cancel()?;
-        let f = self.file_mut()?;
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(data)?;
+        let f = self.file_ref()?;
+        file_write_all_at(f, offset, data)?;
         Ok(())
     }
 
-    fn zero_range(&mut self, offset: u64, mut len: u64) -> strata_blockio::Result<()> {
+    fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
         self.check_cancel()?;
-        if len == 0 {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        if self.sparse {
-            use rustix::fs::FallocateFlags;
-            use rustix::io::Errno;
-            let f = self.file_mut()?;
-            match rustix::fs::fallocate(f, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len) {
-                Ok(()) => return Ok(()),
-                Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {
-                    self.sparse = false;
-                }
-                Err(e) => return Err(io::Error::from(e).into()),
-            }
-        }
-        #[cfg(windows)]
-        if self.sparse {
-            let f = self.file_mut()?;
-            if set_file_zero_data(f, offset, len)? {
-                return Ok(());
-            }
-            self.sparse = false;
-        }
-        let cancel = Arc::clone(&self.cancel);
-        let f = self.file_mut()?;
-        f.seek(SeekFrom::Start(offset))?;
-        while len > 0 {
-            if cancel.load(Ordering::Acquire) {
-                return Err(strata_blockio::Error::Cancelled);
-            }
-            let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
-            f.write_all(&ZERO_CHUNK[..n])?;
-            len -= n as u64;
-        }
-        Ok(())
+        let f = self
+            .file
+            .as_ref()
+            .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget not prepared")))?;
+        sparse_zero_file(f, &mut self.sparse, offset, len, &self.cancel)
     }
 
     fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
         self.check_cancel()?;
-        let f = self.file_mut()?;
+        let f = self.file_ref()?;
         f.set_len(size_bytes)?;
         f.sync_data()?;
         Ok(())
@@ -710,7 +836,7 @@ pub fn normalize_win_volume_device(spec: &str) -> Option<String> {
 
     let drive = bare.unwrap_or(trimmed);
     let b = drive.as_bytes();
-    if (b.len() == 2 || (b.len() == 3 && b[2] == b'\\')) && b[0].is_ascii_alphabetic() && b[1] == b':' {
+    if (b.len() == 2 || (b.len() == 3 && matches!(b[2], b'\\' | b'/'))) && b[0].is_ascii_alphabetic() && b[1] == b':' {
         let letter = (b[0] as char).to_ascii_uppercase();
         return Some(format!(r"\\.\{letter}:"));
     }
@@ -718,29 +844,27 @@ pub fn normalize_win_volume_device(spec: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_mock {
     use std::collections::BTreeMap;
 
     use strata_blockio::hash::{GROUP_BLOCKS, HASH_ZERO, block_count, block_len, canonical_hash, group_hash};
     use strata_blockio::pipe::ReadOp;
-    use strata_blockio::restore::RestoreEvent;
+    use strata_blockio::restore::{RestoreEvent, RestoreTransport};
 
-    use super::*;
-    use crate::layout::{DISK_LAYOUT_VERSION, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, ONE_MIB, PartitionRole, new_guid_v4};
+    use super::DiskRestoreTransport;
 
-    const TEST_BS: u32 = 65_536;
+    pub(crate) const TEST_BS: u32 = 65_536;
 
-    struct MemDiskTransport {
-        parts: BTreeMap<String, Vec<u8>>,
-        fail_part: Option<String>,
+    pub(crate) struct MemPartTransport<'a> {
+        pub(crate) data: &'a [u8],
+        pub(crate) fail_mid_stream: bool,
     }
 
-    struct MemPartTransport<'a> {
-        data: &'a [u8],
-        fail_mid_stream: bool,
-    }
+    impl<'a> MemPartTransport<'a> {
+        pub(crate) fn new(data: &'a [u8]) -> Self {
+            Self { data, fail_mid_stream: false }
+        }
 
-    impl MemPartTransport<'_> {
         fn l0(&self) -> Vec<[u8; 16]> {
             let bs = TEST_BS as usize;
             let n = block_count(self.data.len() as u64, TEST_BS) as usize;
@@ -756,11 +880,7 @@ mod tests {
             if level == 0 {
                 Ok(l0[s..(s + c).min(l0.len())].to_vec())
             } else {
-                let gb = GROUP_BLOCKS as usize;
-                let mut l1 = Vec::new();
-                for chunk in l0.chunks(gb) {
-                    l1.push(group_hash(chunk));
-                }
+                let l1: Vec<[u8; 16]> = l0.chunks(GROUP_BLOCKS as usize).map(group_hash).collect();
                 Ok(l1[s..(s + c).min(l1.len())].to_vec())
             }
         }
@@ -823,6 +943,17 @@ mod tests {
         }
     }
 
+    pub(crate) struct MemDiskTransport {
+        pub(crate) parts: BTreeMap<String, Vec<u8>>,
+        pub(crate) fail_part: Option<String>,
+    }
+
+    impl MemDiskTransport {
+        pub(crate) fn new(parts: BTreeMap<String, Vec<u8>>) -> Self {
+            Self { parts, fail_part: None }
+        }
+    }
+
     impl DiskRestoreTransport for MemDiskTransport {
         type PartTransport<'a> = MemPartTransport<'a>;
 
@@ -832,6 +963,17 @@ mod tests {
             Ok(MemPartTransport { data, fail_mid_stream: fail })
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::test_mock::{MemDiskTransport, TEST_BS};
+    use super::*;
+    use crate::layout::{
+        DISK_LAYOUT_VERSION, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_WINRE, ONE_MIB, PartitionRole, new_guid_v4,
+    };
 
     fn make_test_disk() -> (DiskLayout, MemDiskTransport) {
         let mut p1 = vec![0u8; ONE_MIB as usize];
@@ -889,7 +1031,7 @@ mod tests {
         let mut parts = BTreeMap::new();
         parts.insert("p1_esp".into(), p1);
         parts.insert("p2_os".into(), p2);
-        (layout, MemDiskTransport { parts, fail_part: None })
+        (layout, MemDiskTransport::new(parts))
     }
 
     #[test]
@@ -909,6 +1051,7 @@ mod tests {
         let stats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel).unwrap();
         assert_eq!(stats.partitions_restored, 2);
         assert_ne!(stats.applied_layout.disk_guid, layout.disk_guid);
+        assert_eq!(stats.applied_layout.disk_size_bytes, target_size);
         assert!(stats.total_verify.is_some());
         assert_eq!(stats.total_verify.unwrap().bytes_checked, 3 * ONE_MIB);
 
@@ -920,11 +1063,12 @@ mod tests {
 
         // Verify exact partition bytes on disk.
         let mut got_p2 = vec![0u8; (2 * ONE_MIB) as usize];
-        backend.read_at_exact(2 * ONE_MIB, &mut got_p2).unwrap();
+        file_read_exact_at(&backend.file, 2 * ONE_MIB, &mut got_p2).unwrap();
         assert_eq!(got_p2, transport.parts["p2_os"]);
 
         // Delta rollback: mutate one block in p2_os, run Delta restore with --verify, confirm only 1 block written.
-        backend.write_at_exact(2 * ONE_MIB + 5 * u64::from(TEST_BS), &vec![0x55u8; TEST_BS as usize]).unwrap();
+        file_write_all_at(&backend.file, 2 * ONE_MIB + 5 * u64::from(TEST_BS), &vec![0x55u8; TEST_BS as usize])
+            .unwrap();
         let delta_opts = DiskRestoreOptions {
             mode: DiskRestoreMode::Delta,
             verify: true,
@@ -939,7 +1083,7 @@ mod tests {
         assert_eq!(dstats.applied_layout.disk_guid, parsed.disk_guid);
 
         // Corrupt one non-zero block and confirm Delta fetches exactly 1 block.
-        backend.write_at_exact(2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
+        file_write_all_at(&backend.file, 2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
         let dstats2 = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
         assert_eq!(dstats2.total_restore.blocks_written, 1);
 
@@ -947,6 +1091,12 @@ mod tests {
         let mut shifted = layout.clone();
         shifted.partitions[1].start_offset += ONE_MIB;
         assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &shifted, &delta_opts, &cancel).is_err());
+
+        // Mismatched partition type GUID at identical offset/length must also fail in Delta mode.
+        let mut wrong_type = layout.clone();
+        wrong_type.partitions[1].gpt_type_guid = Some(GPT_TYPE_WINRE);
+        wrong_type.partitions[1].role = PartitionRole::WinRe;
+        assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &wrong_type, &delta_opts, &cancel).is_err());
     }
 
     #[test]
@@ -957,7 +1107,7 @@ mod tests {
         }
 
         impl RawDiskBackend for CorruptOnFlush {
-            type PartitionTarget<'a> = FilePartitionSliceTarget<'a>;
+            type PartitionTarget<'a> = PartitionSliceTarget<'a, FileDiskBackend>;
             fn disk_size_bytes(&self) -> u64 {
                 self.inner.disk_size_bytes()
             }
@@ -977,7 +1127,7 @@ mod tests {
                 self.inner.write_partition_tables(layout)
             }
             fn flush(&mut self) -> anyhow::Result<()> {
-                self.inner.write_at_exact(self.corrupt_offset, &[0xff])?;
+                file_write_all_at(&self.inner.file, self.corrupt_offset, &[0xff])?;
                 self.inner.flush()
             }
         }
@@ -1045,7 +1195,7 @@ mod tests {
         let mut backend =
             FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
         // Pre-fill the CBT store range with non-zero stale bytes to prove Full restore zeroes it.
-        backend.write_at_exact(4 * ONE_MIB, &vec![0xABu8; ONE_MIB as usize]).unwrap();
+        file_write_all_at(&backend.file, 4 * ONE_MIB, &vec![0xABu8; ONE_MIB as usize]).unwrap();
 
         let full_opts = DiskRestoreOptions {
             mode: DiskRestoreMode::Full,
@@ -1066,12 +1216,12 @@ mod tests {
         assert_eq!(store_part.length_bytes, ONE_MIB);
 
         let mut store_bytes = vec![0xffu8; ONE_MIB as usize];
-        backend.read_at_exact(4 * ONE_MIB, &mut store_bytes).unwrap();
+        file_read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
         assert!(store_bytes.iter().all(|&b| b == 0), "Full restore must zero recreated StrataCbtStore partition");
 
         // Delta restore must zero co-resident StrataCbtStore partitions (even if absent from the
         // older snapshot layout) without invoking transport so stale VALID_SHUTDOWN slots cannot survive.
-        backend.write_at_exact(4 * ONE_MIB, &vec![0x5Au8; ONE_MIB as usize]).unwrap();
+        file_write_all_at(&backend.file, 4 * ONE_MIB, &vec![0x5Au8; ONE_MIB as usize]).unwrap();
         let delta_opts = DiskRestoreOptions {
             mode: DiskRestoreMode::Delta,
             verify: true,
@@ -1080,28 +1230,28 @@ mod tests {
         };
         let dstats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
         assert_eq!(dstats.partitions_restored, 2);
-        backend.read_at_exact(4 * ONE_MIB, &mut store_bytes).unwrap();
+        file_read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
         assert!(store_bytes.iter().all(|&b| b == 0), "Delta restore must zero co-resident StrataCbtStore partition");
 
         // Also verify when the snapshot layout pre-dates the StrataCbtStore partition on disk.
         let mut older_layout = layout.clone();
         older_layout.partitions.retain(|p| p.role.has_backup_data());
-        backend.write_at_exact(4 * ONE_MIB, &[0xC3u8; 4096]).unwrap();
+        file_write_all_at(&backend.file, 4 * ONE_MIB, &[0xC3u8; 4096]).unwrap();
         let dstats2 =
             DiskRestoreEngine::restore(&mut backend, &mut transport, &older_layout, &delta_opts, &cancel).unwrap();
         assert_eq!(dstats2.partitions_restored, 2);
         let mut head = [0xffu8; 4096];
-        backend.read_at_exact(4 * ONE_MIB, &mut head).unwrap();
+        file_read_exact_at(&backend.file, 4 * ONE_MIB, &mut head).unwrap();
         assert!(head.iter().all(|&b| b == 0), "Delta restore must zero existing StrataCbtStore absent from snapshot");
 
         // Even when a subsequent partition delta restore fails mid-stream, StrataCbtStore must
         // ALREADY be zeroed and flushed before any delta extents are written.
-        backend.write_at_exact(4 * ONE_MIB, &vec![0xE5u8; ONE_MIB as usize]).unwrap();
-        backend.write_at_exact(2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
+        file_write_all_at(&backend.file, 4 * ONE_MIB, &vec![0xE5u8; ONE_MIB as usize]).unwrap();
+        file_write_all_at(&backend.file, 2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
         transport.fail_part = Some("p2_os".into());
         assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).is_err());
         transport.fail_part = None;
-        backend.read_at_exact(4 * ONE_MIB, &mut store_bytes).unwrap();
+        file_read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
         assert!(
             store_bytes.iter().all(|&b| b == 0),
             "StrataCbtStore must be zeroed BEFORE restore_delta so failed Delta restores cannot leave stale slots"

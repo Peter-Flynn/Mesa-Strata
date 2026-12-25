@@ -16,12 +16,11 @@ use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use strata_blockio::restore::RestoreTarget;
 
-use crate::gpt::{build_gpt_tables, build_mbr_sector, read_partition_layout};
-use crate::layout::{
-    DiskLayout, MAX_PHYSICAL_SECTOR_SIZE, PartitionRecord, PartitionStyle, gpt_backup_reserved_sectors,
-    gpt_first_usable_lba, valid_logical_sector_size,
+use crate::gpt::read_partition_layout;
+use crate::layout::{DiskLayout, MAX_PHYSICAL_SECTOR_SIZE, PartitionRecord, valid_logical_sector_size};
+use crate::plan::{
+    PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, ZERO_CHUNK, gpt_wipe_ranges, write_layout_tables,
 };
-use crate::plan::RawDiskBackend;
 
 // Verified against Linux `<linux/fs.h>`:
 // `BLKRRPART = _IO(0x12, 95)` (`0x125f`), `BLKFLSBUF = _IO(0x12, 97)` (`0x1261`),
@@ -30,10 +29,10 @@ use crate::plan::RawDiskBackend;
 const BLKRRPART_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 95);
 const BLKFLSBUF_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 97);
 const BLKSSZGET_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 104);
-const BLKGETSIZE64_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read::<u64>(0x12, 114);
+const BLKGETSIZE64_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read::<usize>(0x12, 114);
 const BLKZEROOUT_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 127);
 
-static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
+const BLKZEROOUT_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskInfo {
@@ -245,31 +244,39 @@ fn ioctl_blkflsbuf(fd: BorrowedFd<'_>) -> rustix::io::Result<()> {
     unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::NoArg::<BLKFLSBUF_OPCODE>::new()) }
 }
 
-fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8], cancel: &AtomicBool) -> strata_blockio::Result<()> {
     while !buf.is_empty() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
         match rustix::io::pread(file, &mut *buf, offset) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF reading block device")),
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF reading block device").into());
+            }
             Ok(n) => {
                 offset += n as u64;
                 buf = &mut buf[n..];
             }
             Err(Errno::INTR) => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(io::Error::from(e).into()),
         }
     }
     Ok(())
 }
 
-fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8], cancel: &AtomicBool) -> strata_blockio::Result<()> {
     while !buf.is_empty() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
         match rustix::io::pwrite(file, buf, offset) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "pwrite returned 0")),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "pwrite returned 0").into()),
             Ok(n) => {
                 offset += n as u64;
                 buf = &buf[n..];
             }
             Err(Errno::INTR) => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(io::Error::from(e).into()),
         }
     }
     Ok(())
@@ -347,14 +354,14 @@ impl LinuxRawDiskBackend {
                 return Err(strata_blockio::Error::Cancelled);
             }
             let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
-            pwrite_all(&self.file, offset, &ZERO_CHUNK[..n])?;
+            pwrite_all(&self.file, offset, &ZERO_CHUNK[..n], &self.cancel)?;
             offset += n as u64;
             len -= n as u64;
         }
         Ok(())
     }
 
-    fn discard_or_zero(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+    fn discard_or_zero(&mut self, mut offset: u64, mut len: u64) -> strata_blockio::Result<()> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(strata_blockio::Error::Cancelled);
         }
@@ -364,105 +371,53 @@ impl LinuxRawDiskBackend {
         // Only `BLKZEROOUT` guarantees deterministic zero reads; `BLKDISCARD` can leave stale data.
         let sector = u64::from(self.logical_sector_size);
         if self.zeroout_supported && offset.is_multiple_of(sector) && len.is_multiple_of(sector) {
-            match ioctl_blkzeroout(self.file.as_fd(), offset, len) {
-                Ok(()) => return Ok(()),
-                Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL | Errno::NOTTY) => {
-                    self.zeroout_supported = false;
+            let chunk_cap = (BLKZEROOUT_CHUNK_BYTES / sector).max(1) * sector;
+            while len > 0 {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err(strata_blockio::Error::Cancelled);
                 }
-                Err(e) => return Err(io::Error::from(e).into()),
+                let step = len.min(chunk_cap);
+                match ioctl_blkzeroout(self.file.as_fd(), offset, step) {
+                    Ok(()) => {
+                        offset += step;
+                        len -= step;
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL | Errno::NOTTY) => {
+                        self.zeroout_supported = false;
+                        break;
+                    }
+                    Err(e) => return Err(io::Error::from(e).into()),
+                }
+            }
+            if len == 0 {
+                return Ok(());
             }
         }
         self.write_zeros(offset, len)
     }
 }
 
-pub struct LinuxPartitionSliceTarget<'a> {
-    backend: &'a mut LinuxRawDiskBackend,
-    part_offset: u64,
-    part_len: u64,
-}
-
-impl LinuxPartitionSliceTarget<'_> {
-    fn check_cancel(&self) -> strata_blockio::Result<()> {
-        if self.backend.cancel.load(Ordering::Acquire) {
-            return Err(strata_blockio::Error::Cancelled);
-        }
-        Ok(())
-    }
-}
-
-impl RestoreTarget for LinuxPartitionSliceTarget<'_> {
-    fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        if size_bytes != self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "partition stream size {size_bytes} != layout partition length {}",
-                self.part_len
-            )));
-        }
-        Ok(())
+impl RawDiskSliceIo for LinuxRawDiskBackend {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
     }
 
-    fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        if offset >= self.part_len {
-            buf.fill(0);
-            return Ok(());
-        }
-        let avail = usize::try_from(self.part_len - offset).unwrap_or(buf.len()).min(buf.len());
-        let disk_off = self
-            .part_offset
-            .checked_add(offset)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition read offset overflow".into()))?;
-        pread_exact(&self.backend.file, disk_off, &mut buf[..avail])?;
-        buf[avail..].fill(0);
-        Ok(())
+    fn read_disk_slice(&mut self, disk_offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        pread_exact(&self.file, disk_offset, buf, &self.cancel)
     }
 
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition write overflow".into()))?;
-        if end > self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "partition write {offset}..{end} exceeds partition length {}",
-                self.part_len
-            )));
-        }
-        let disk_off = self
-            .part_offset
-            .checked_add(offset)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition write disk offset overflow".into()))?;
-        pwrite_all(&self.backend.file, disk_off, data)?;
-        Ok(())
+    fn write_disk_slice(&mut self, disk_offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+        pwrite_all(&self.file, disk_offset, data, &self.cancel)
     }
 
-    fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero overflow".into()))?;
-        if end > self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "partition zero {offset}..{end} exceeds partition length {}",
-                self.part_len
-            )));
-        }
-        let disk_off = self
-            .part_offset
-            .checked_add(offset)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("partition zero disk offset overflow".into()))?;
-        self.backend.discard_or_zero(disk_off, len)
-    }
-
-    fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
-        self.check_cancel()
+    fn zero_disk_slice(&mut self, disk_offset: u64, len: u64, _delta: bool) -> strata_blockio::Result<()> {
+        self.discard_or_zero(disk_offset, len)
     }
 }
 
 impl RawDiskBackend for LinuxRawDiskBackend {
-    type PartitionTarget<'a> = LinuxPartitionSliceTarget<'a>;
+    type PartitionTarget<'a> = PartitionSliceTarget<'a, Self>;
 
     fn disk_size_bytes(&self) -> u64 {
         self.disk_size_bytes
@@ -474,20 +429,15 @@ impl RawDiskBackend for LinuxRawDiskBackend {
 
     fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
         read_partition_layout(self.logical_sector_size, self.disk_size_bytes, |off, buf| {
-            pread_exact(&self.file, off, buf)
+            pread_exact(&self.file, off, buf, &self.cancel)
         })
     }
 
     fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
         self.check_cancel()?;
-        let sector = u64::from(self.logical_sector_size);
-        let pri_bytes = (gpt_first_usable_lba(self.logical_sector_size) * sector).min(self.disk_size_bytes);
-        self.write_zeros(0, pri_bytes).context("zeroing primary GPT/MBR region")?;
-
-        let bkp_bytes = (gpt_backup_reserved_sectors(self.logical_sector_size) * sector).min(self.disk_size_bytes);
-        let bkp_off = self.disk_size_bytes - bkp_bytes;
-        self.write_zeros(bkp_off, bkp_bytes).context("zeroing backup GPT region")?;
-
+        for (off, len) in gpt_wipe_ranges(self.logical_sector_size, self.disk_size_bytes) {
+            self.write_zeros(off, len).context("zeroing partition table region")?;
+        }
         self.flush()?;
         if let Err(e) = ioctl_blkrrpart(self.file.as_fd()) {
             log::debug!("BLKRRPART({}) after wipe returned {e}", self.device_path.display());
@@ -496,32 +446,13 @@ impl RawDiskBackend for LinuxRawDiskBackend {
     }
 
     fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
-        let end = part.end_offset()?;
-        ensure!(
-            end <= self.disk_size_bytes,
-            "partition {:?} ({}..{end}) exceeds target disk {} ({} bytes)",
-            part.part_name,
-            part.start_offset,
-            self.device_path.display(),
-            self.disk_size_bytes
-        );
-        Ok(LinuxPartitionSliceTarget { backend: self, part_offset: part.start_offset, part_len: part.length_bytes })
+        let size = self.disk_size_bytes;
+        PartitionSliceTarget::open(self, size, part)
     }
 
     fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
         self.check_cancel()?;
-        match layout.style {
-            PartitionStyle::Gpt => {
-                let tables = build_gpt_tables(layout, self.disk_size_bytes)?;
-                pwrite_all(&self.file, 0, &tables.primary_region()).context("writing primary GPT region")?;
-                pwrite_all(&self.file, tables.backup_entries_offset, &tables.backup_region())
-                    .context("writing backup GPT region")?;
-            }
-            PartitionStyle::Mbr => {
-                let mbr = build_mbr_sector(layout)?;
-                pwrite_all(&self.file, 0, &mbr).context("writing MBR sector")?;
-            }
-        }
+        write_layout_tables(layout, self.disk_size_bytes, |off, data| pwrite_all(&self.file, off, data, &self.cancel))?;
         self.flush()?;
         match ioctl_blkrrpart(self.file.as_fd()) {
             Ok(()) => {}
@@ -577,7 +508,7 @@ impl RestoreTarget for LinuxRawVolumeTarget {
             return Ok(());
         }
         let avail = usize::try_from(self.inner.disk_size_bytes - offset).unwrap_or(buf.len()).min(buf.len());
-        pread_exact(&self.inner.file, offset, &mut buf[..avail])?;
+        pread_exact(&self.inner.file, offset, &mut buf[..avail], &self.inner.cancel)?;
         buf[avail..].fill(0);
         Ok(())
     }
@@ -595,8 +526,7 @@ impl RestoreTarget for LinuxRawVolumeTarget {
                 self.inner.disk_size_bytes
             )));
         }
-        pwrite_all(&self.inner.file, offset, data)?;
-        Ok(())
+        pwrite_all(&self.inner.file, offset, data, &self.inner.cancel)
     }
 
     fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {

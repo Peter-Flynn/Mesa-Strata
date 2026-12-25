@@ -5,19 +5,18 @@
 mod net;
 mod wizard;
 
-use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, bail, ensure};
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize};
+use clap::{Args, Parser, Subcommand};
 use strata_blockio::restore::{RestoreTarget, restore_delta, restore_full, verify_target};
 #[cfg(any(windows, test))]
 use strata_disk::plan::parse_physical_drive_number;
 use strata_disk::plan::{DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, FileDiskBackend, FileRestoreTarget};
+use strata_disk::recovery::{RECOVERY_JSON_NAME, RecoveryConfig};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::msg::{SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
 use strata_proto::names::check_name;
@@ -30,82 +29,8 @@ use crate::wizard::{
     format_local_disks_table, run_wizard,
 };
 
-const MAX_RECOVERY_CONFIG_BYTES: usize = 64 * 1024;
-pub const MAX_KEY_FILE_BYTES: usize = 4096;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct RecoveryConfig {
-    pub server: String,
-    pub server_pubkey: String,
-    pub client: String,
-}
-
-impl RecoveryConfig {
-    pub fn parse_json(raw: &str) -> anyhow::Result<Self> {
-        let cfg: Self = serde_json::from_str(raw).context("parsing recovery.json")?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let file = File::open(path).with_context(|| format!("opening recovery config {}", path.display()))?;
-        let mut text = String::new();
-        file.take((MAX_RECOVERY_CONFIG_BYTES + 1) as u64)
-            .read_to_string(&mut text)
-            .with_context(|| format!("reading recovery config {}", path.display()))?;
-        ensure!(
-            text.len() <= MAX_RECOVERY_CONFIG_BYTES,
-            "recovery config {} exceeds {MAX_RECOVERY_CONFIG_BYTES} bytes",
-            path.display()
-        );
-        Self::parse_json(&text).with_context(|| format!("validating recovery config {}", path.display()))
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(!self.server.trim().is_empty(), "recovery.json field \"server\" must not be empty");
-        Ed25519PublicKey::parse(&self.server_pubkey)
-            .map_err(|e| anyhow::anyhow!("invalid recovery.json \"serverPubkey\": {e}"))?;
-        check_name("client", &self.client).map_err(|e| anyhow::anyhow!("invalid recovery.json \"client\": {e}"))?;
-        Ok(())
-    }
-}
-
 pub fn read_seed_from_key_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
-    let mut file = File::open(path).with_context(|| format!("opening key file {}", path.display()))?;
-    // Fixed stack buffer avoids `read_to_end` heap reallocations leaving unzeroized copies.
-    let mut buf = Zeroizing::new([0u8; MAX_KEY_FILE_BYTES + 1]);
-    let mut len = 0usize;
-    while len < buf.len() {
-        match file.read(&mut buf[len..]) {
-            Ok(0) => break,
-            Ok(n) => len += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading key file {}", path.display())),
-        }
-    }
-    ensure!(len <= MAX_KEY_FILE_BYTES, "key file {} exceeds {MAX_KEY_FILE_BYTES} bytes", path.display());
-    let text =
-        std::str::from_utf8(&buf[..len]).with_context(|| format!("key file {} is not valid UTF-8", path.display()))?;
-    Ed25519Seed::parse(text).map_err(|e| anyhow::anyhow!("parsing Ed25519 private key {}: {e}", path.display()))
-}
-
-#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CompressionArg {
-    Off,
-    #[default]
-    Fast,
-    Wan,
-}
-
-impl From<CompressionArg> for Compression {
-    fn from(c: CompressionArg) -> Self {
-        match c {
-            CompressionArg::Off => Compression::Off,
-            CompressionArg::Fast => Compression::Fast,
-            CompressionArg::Wan => Compression::Wan,
-        }
-    }
+    Ed25519Seed::read_file(path).with_context(|| format!("reading Ed25519 private key {}", path.display()))
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -128,9 +53,9 @@ struct GlobalConnArgs {
     /// Path to offline Ed25519 private key file (`ed25519-priv:...`).
     #[arg(long, global = true, conflicts_with = "restore_token")]
     key_file: Option<PathBuf>,
-    /// Wire compression profile.
-    #[arg(long, global = true, value_enum, default_value_t = CompressionArg::Fast)]
-    compression: CompressionArg,
+    /// Wire compression profile (`off`, `fast`, or `wan`).
+    #[arg(long, global = true, default_value_t = Compression::Fast)]
+    compression: Compression,
 }
 
 #[derive(Parser, Debug)]
@@ -184,9 +109,9 @@ enum Cmd {
         source: String,
         /// Snapshot name or "latest".
         snapshot: String,
-        /// Destination file path, Windows volume (`E:\`, `\\?\Volume{...}\`), or Linux block device (`/dev/...`).
-        #[arg(long, alias = "target")]
-        to: String,
+        /// Target file path, Windows volume (`E:\`, `\\?\Volume{...}\`), or Linux block device (`/dev/...`).
+        #[arg(long, alias = "to")]
+        target: String,
         /// Partition name to extract from a Disk source (e.g. `p3_os`).
         #[arg(long)]
         partition: Option<String>,
@@ -217,7 +142,7 @@ fn load_optional_recovery_config(explicit: Option<&Path>) -> anyhow::Result<Opti
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let beside = dir.join("recovery.json");
+        let beside = dir.join(RECOVERY_JSON_NAME);
         if beside.exists() {
             return Ok(Some(RecoveryConfig::load(&beside)?));
         }
@@ -253,22 +178,30 @@ fn resolve_non_interactive_conn(
     let (server, server_pubkey_s, client) = merge_connection_fields(cfg, args);
     let server = server
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("missing --server (or \"server\" in recovery.json)"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing --server (or \"server\" in {RECOVERY_JSON_NAME})"))?;
     let server_pubkey_s = server_pubkey_s
-        .ok_or_else(|| anyhow::anyhow!("missing --server-pubkey (or \"serverPubkey\" in recovery.json)"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing --server-pubkey (or \"serverPubkey\" in {RECOVERY_JSON_NAME})"))?;
     let server_pubkey =
         Ed25519PublicKey::parse(&server_pubkey_s).map_err(|e| anyhow::anyhow!("invalid --server-pubkey: {e}"))?;
-    let client = client.ok_or_else(|| anyhow::anyhow!("missing --client (or \"client\" in recovery.json)"))?;
+    let client = client.ok_or_else(|| anyhow::anyhow!("missing --client (or \"client\" in {RECOVERY_JSON_NAME})"))?;
     check_name("client", &client).map_err(|e| anyhow::anyhow!("invalid --client: {e}"))?;
     let seed = resolve_cli_seed(args)?.ok_or_else(|| {
         anyhow::anyhow!("missing credentials: specify --restore-token <token|-> or --key-file <path>")
     })?;
-    Ok(ResolvedConn { server, server_pubkey, client, seed, compression: args.compression.into() })
+    Ok(ResolvedConn { server, server_pubkey, client, seed, compression: args.compression })
 }
 
-fn validate_cli_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+fn validate_cli_cmd(cmd: &Cmd, conn: &GlobalConnArgs) -> anyhow::Result<()> {
     match cmd {
-        Cmd::Wizard | Cmd::Disks | Cmd::Sources => Ok(()),
+        Cmd::Wizard => {
+            ensure!(
+                conn.restore_token.as_deref() != Some("-"),
+                "`--restore-token -` cannot be used with the interactive wizard because both read stdin; \
+                 omit `--restore-token` so the wizard prompts interactively for the token"
+            );
+            Ok(())
+        }
+        Cmd::Disks | Cmd::Sources => Ok(()),
         Cmd::Snapshots { source } => check_name("source", source).map_err(anyhow::Error::msg),
         Cmd::Disk { source, target, yes, .. } => {
             ensure!(
@@ -277,10 +210,10 @@ fn validate_cli_cmd(cmd: &Cmd) -> anyhow::Result<()> {
             );
             check_name("source", source).map_err(anyhow::Error::msg)
         }
-        Cmd::Volume { source, to, partition, yes, .. } => {
+        Cmd::Volume { source, target, partition, yes, .. } => {
             ensure!(
                 *yes,
-                "refusing destructive volume restore to {to:?} without --yes (or run `strata-restore wizard` interactively)"
+                "refusing destructive volume restore to {target:?} without --yes (or run `strata-restore wizard` interactively)"
             );
             check_name("source", source).map_err(anyhow::Error::msg)?;
             if let Some(p) = partition {
@@ -300,7 +233,7 @@ fn is_linux_block_target(path: &Path) -> bool {
     path.starts_with("/dev")
 }
 
-pub(crate) fn open_volume_target(spec: &str, cancel: Arc<AtomicBool>) -> anyhow::Result<Box<dyn RestoreTarget>> {
+fn open_volume_target(spec: &str, cancel: Arc<AtomicBool>) -> anyhow::Result<Box<dyn RestoreTarget>> {
     #[cfg(windows)]
     {
         if parse_physical_drive_number(spec).is_some() {
@@ -352,13 +285,11 @@ fn open_file_disk_backend(
                 .open(path)
                 .with_context(|| format!("opening target image {}", path.display()))?;
             let existing_len = f.metadata().with_context(|| format!("stat {}", path.display()))?.len();
-            let size = if existing_len >= min_bytes {
-                existing_len
-            } else if existing_len == 0 {
-                layout.disk_size_bytes.max(min_bytes)
-            } else {
-                min_bytes
-            };
+            let sector = u64::from(layout.logical_sector_size);
+            let aligned_existing = existing_len.checked_next_multiple_of(sector).ok_or_else(|| {
+                anyhow::anyhow!("aligning target image size {existing_len} to {sector} overflows u64")
+            })?;
+            let size = aligned_existing.max(layout.disk_size_bytes.max(min_bytes));
             (f, size)
         }
         DiskRestoreMode::Delta => {
@@ -377,6 +308,131 @@ fn open_file_disk_backend(
         }
     };
     FileDiskBackend::new(file, target_size, layout.logical_sector_size, cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_raw_disk_restore(
+    client: &mut DirectClient,
+    source: &str,
+    snapshot: &str,
+    layout: &strata_disk::DiskLayout,
+    target_spec: &str,
+    mode: DiskRestoreMode,
+    verify: bool,
+    keep_guids: bool,
+    no_bcd: bool,
+    allow_file: bool,
+    cancel: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let mut transport = client.disk_transport(source, snapshot);
+    let opts = DiskRestoreOptions { mode, verify, keep_guids, run_post_restore: false };
+    #[cfg(target_os = "linux")]
+    let mut linux_raw_disk = false;
+
+    let stats = {
+        #[cfg(windows)]
+        {
+            if let Some(disk_num) = parse_physical_drive_number(target_spec) {
+                let win_opts = DiskRestoreOptions {
+                    mode,
+                    verify,
+                    keep_guids,
+                    run_post_restore: mode == DiskRestoreMode::Full && !no_bcd,
+                };
+                let mut backend = strata_disk::win::WinRawDiskBackend::open(disk_num, Arc::clone(&cancel))?;
+                DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &win_opts, &cancel)?
+            } else if allow_file {
+                let _ = no_bcd;
+                if target_spec.trim().starts_with(r"\\.\") || target_spec.trim().starts_with(r"\\?\") {
+                    bail!(
+                        "unrecognized Windows disk target {target_spec:?} (expected \\\\.\\PhysicalDriveN or a file path)"
+                    );
+                }
+                let mut backend = open_file_disk_backend(Path::new(target_spec), layout, mode, Arc::clone(&cancel))?;
+                DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &opts, &cancel)?
+            } else {
+                let _ = (no_bcd, opts);
+                bail!("invalid Windows physical disk target {target_spec:?}");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = no_bcd;
+            let path = Path::new(target_spec);
+            if is_linux_block_target(path) {
+                linux_raw_disk = true;
+                let mut backend = strata_disk::linux::LinuxRawDiskBackend::open(path, Arc::clone(&cancel))?;
+                DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &opts, &cancel)?
+            } else if allow_file {
+                let mut backend = open_file_disk_backend(path, layout, mode, Arc::clone(&cancel))?;
+                DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &opts, &cancel)?
+            } else {
+                bail!("target {target_spec:?} is not a Linux block device");
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = no_bcd;
+            if allow_file {
+                let mut backend = open_file_disk_backend(Path::new(target_spec), layout, mode, Arc::clone(&cancel))?;
+                DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &opts, &cancel)?
+            } else {
+                let _ = (&mut transport, &opts);
+                bail!("raw disk restore is only supported on Windows and Linux");
+            }
+        }
+    };
+
+    print!("{}", format_disk_restore_result(&stats));
+    #[cfg(target_os = "linux")]
+    if linux_raw_disk && mode == DiskRestoreMode::Full {
+        wizard::print_linux_post_restore_hint(layout, Path::new(target_spec));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_volume_restore(
+    client: &mut DirectClient,
+    source: &str,
+    snapshot: &str,
+    partition: Option<&str>,
+    target_spec: &str,
+    delta: bool,
+    verify: bool,
+    cancel: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let mut target = open_volume_target(target_spec, Arc::clone(&cancel))?;
+    let mut transport = client.block_transport(source, snapshot, partition);
+    let stats = if delta {
+        restore_delta(&mut transport, target.as_mut())?
+    } else {
+        restore_full(&mut transport, target.as_mut())?
+    };
+    let vstats = if verify {
+        Some(verify_target(&mut transport, target.as_mut(), stats.size_bytes, stats.block_size, &cancel)?)
+    } else {
+        None
+    };
+    drop(target);
+
+    println!(
+        "Restored {} ({} bytes) to {target_spec}: {} blocks written, {} discarded, {} unchanged",
+        format_bytes(stats.size_bytes),
+        stats.size_bytes,
+        stats.blocks_written,
+        stats.blocks_discarded,
+        stats.blocks_unchanged,
+    );
+    if let Some(v) = vstats {
+        println!(
+            "Verified: {} ({} blocks across {} L1 groups) matched manifest hashes.",
+            format_bytes(v.bytes_checked),
+            v.blocks_checked,
+            v.l1_groups_checked,
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,64 +462,22 @@ fn run_disk_cmd(
     let snap = select_snapshot(&snaps, source, snapshot_spec).map_err(anyhow::Error::msg)?;
     let mode = if delta { DiskRestoreMode::Delta } else { DiskRestoreMode::Full };
 
-    let mut transport = client.disk_transport(source, &snap.name);
-    let layout = transport.get_layout()?;
+    let layout = client.get_disk_layout(source, &snap.name)?;
     print!("{}", format_layout_summary(&layout));
 
-    let opts = DiskRestoreOptions { mode, verify, keep_guids, run_post_restore: false };
-    #[cfg(target_os = "linux")]
-    let mut linux_raw_disk = false;
-
-    let stats = {
-        #[cfg(windows)]
-        {
-            if let Some(disk_num) = parse_physical_drive_number(target_spec) {
-                let win_opts = DiskRestoreOptions {
-                    mode,
-                    verify,
-                    keep_guids,
-                    run_post_restore: mode == DiskRestoreMode::Full && !no_bcd,
-                };
-                let mut backend = strata_disk::win::WinRawDiskBackend::open(disk_num, Arc::clone(&cancel))?;
-                DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &win_opts, &cancel)?
-            } else {
-                let _ = no_bcd;
-                if target_spec.trim().starts_with(r"\\.\") || target_spec.trim().starts_with(r"\\?\") {
-                    bail!(
-                        "unrecognized Windows disk target {target_spec:?} (expected \\\\.\\PhysicalDriveN or a file path)"
-                    );
-                }
-                let mut backend = open_file_disk_backend(Path::new(target_spec), &layout, mode, Arc::clone(&cancel))?;
-                DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = no_bcd;
-            let path = Path::new(target_spec);
-            if is_linux_block_target(path) {
-                linux_raw_disk = true;
-                let mut backend = strata_disk::linux::LinuxRawDiskBackend::open(path, Arc::clone(&cancel))?;
-                DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
-            } else {
-                let mut backend = open_file_disk_backend(path, &layout, mode, Arc::clone(&cancel))?;
-                DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
-            }
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            let _ = no_bcd;
-            let mut backend = open_file_disk_backend(Path::new(target_spec), &layout, mode, Arc::clone(&cancel))?;
-            DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
-        }
-    };
-
-    print!("{}", format_disk_restore_result(&stats));
-    #[cfg(target_os = "linux")]
-    if linux_raw_disk && mode == DiskRestoreMode::Full {
-        wizard::print_linux_post_restore_hint(&layout, Path::new(target_spec));
-    }
-    Ok(())
+    execute_raw_disk_restore(
+        client,
+        source,
+        &snap.name,
+        &layout,
+        target_spec,
+        mode,
+        verify,
+        keep_guids,
+        no_bcd,
+        true,
+        cancel,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,7 +485,7 @@ fn run_volume_cmd(
     client: &mut DirectClient,
     source: &str,
     snapshot_spec: &str,
-    to: &str,
+    target_spec: &str,
     partition: Option<&str>,
     delta: bool,
     verify: bool,
@@ -499,37 +513,7 @@ fn run_volume_cmd(
     let snaps = client.list_snapshots(source)?;
     let snap = select_snapshot(&snaps, source, snapshot_spec).map_err(anyhow::Error::msg)?;
 
-    let mut target = open_volume_target(to, Arc::clone(&cancel))?;
-    let mut transport = client.block_transport(source, &snap.name, partition);
-    let stats = if delta {
-        restore_delta(&mut transport, target.as_mut())?
-    } else {
-        restore_full(&mut transport, target.as_mut())?
-    };
-    let vstats = if verify {
-        Some(verify_target(&mut transport, target.as_mut(), stats.size_bytes, stats.block_size, &cancel)?)
-    } else {
-        None
-    };
-    drop(target);
-
-    println!(
-        "Restored {} ({} bytes) to {to}: {} blocks written, {} discarded, {} unchanged",
-        format_bytes(stats.size_bytes),
-        stats.size_bytes,
-        stats.blocks_written,
-        stats.blocks_discarded,
-        stats.blocks_unchanged,
-    );
-    if let Some(v) = vstats {
-        println!(
-            "Verified: {} ({} blocks across {} L1 groups) matched manifest hashes.",
-            format_bytes(v.bytes_checked),
-            v.blocks_checked,
-            v.l1_groups_checked,
-        );
-    }
-    Ok(())
+    execute_volume_restore(client, source, &snap.name, partition, target_spec, delta, verify, cancel)
 }
 
 fn run() -> anyhow::Result<()> {
@@ -547,14 +531,14 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    validate_cli_cmd(&cmd)?;
+    validate_cli_cmd(&cmd, &cli.conn)?;
     let recovery_cfg = load_optional_recovery_config(cli.conn.config.as_deref())?;
 
     if cmd == Cmd::Wizard {
         let (server, server_pubkey, client) = merge_connection_fields(recovery_cfg.as_ref(), &cli.conn);
         let seed = resolve_cli_seed(&mut cli.conn)?;
         return run_wizard(
-            WizardDefaults { server, server_pubkey, client, seed, compression: cli.conn.compression.into() },
+            WizardDefaults { server, server_pubkey, client, seed, compression: cli.conn.compression },
             cancel,
         );
     }
@@ -593,11 +577,11 @@ fn run() -> anyhow::Result<()> {
             no_bcd,
             Arc::clone(&cancel),
         ),
-        Cmd::Volume { source, snapshot, to, partition, delta, verify, yes: _ } => run_volume_cmd(
+        Cmd::Volume { source, snapshot, target, partition, delta, verify, yes: _ } => run_volume_cmd(
             &mut client,
             &source,
             &snapshot,
-            &to,
+            &target,
             partition.as_deref(),
             delta,
             verify,
@@ -621,28 +605,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strata_disk::layout::{
+        DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, ONE_MIB, PartitionRecord, PartitionRole, PartitionStyle,
+        new_guid_v4,
+    };
+    use strata_disk::plan::RawDiskBackend;
 
     #[test]
-    fn recovery_json_validates_camel_case_and_rejects_secrets_or_unknown_fields() {
+    fn recovery_json_merges_with_cli_overrides() {
         let pk = Ed25519Seed::generate().public_key().encode();
         let json = format!(r#"{{"server":"backup.lan:7420","serverPubkey":"{pk}","client":"win11"}}"#);
         let cfg = RecoveryConfig::parse_json(&json).unwrap();
-        assert_eq!(cfg.server, "backup.lan:7420");
-        assert_eq!(cfg.server_pubkey, pk);
-        assert_eq!(cfg.client, "win11");
-
-        // Unknown / secret fields must be rejected by `deny_unknown_fields`.
-        let with_secret =
-            format!(r#"{{"server":"backup.lan:7420","serverPubkey":"{pk}","client":"win11","restoreToken":"abc"}}"#);
-        assert!(RecoveryConfig::parse_json(&with_secret).is_err());
-
-        // Bad pubkey and bad client name must fail validation.
-        let bad_pk = r#"{"server":"backup.lan:7420","serverPubkey":"not-a-key","client":"win11"}"#;
-        assert!(RecoveryConfig::parse_json(bad_pk).is_err());
-        let bad_client = format!(r#"{{"server":"backup.lan:7420","serverPubkey":"{pk}","client":"_bad"}}"#);
-        assert!(RecoveryConfig::parse_json(&bad_client).is_err());
-
-        // CLI overrides win over recovery.json.
         let args = GlobalConnArgs {
             server: Some("10.0.0.1:7420".into()),
             client: Some("override".into()),
@@ -664,7 +637,7 @@ mod tests {
         assert_eq!(loaded.public_key(), seed.public_key());
 
         let big_path = tmp.path().join("oversize.key");
-        std::fs::write(&big_path, vec![b'a'; MAX_KEY_FILE_BYTES + 1]).unwrap();
+        std::fs::write(&big_path, vec![b'a'; 4097]).unwrap();
         let err = read_seed_from_key_file(&big_path).unwrap_err();
         assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
     }
@@ -673,6 +646,11 @@ mod tests {
     fn cli_parses_default_wizard_subcommands_and_global_flags() {
         let default_cli = Cli::try_parse_from(["strata-restore"]).unwrap();
         assert_eq!(default_cli.cmd, None);
+        assert_eq!(default_cli.conn.compression, Compression::Fast);
+
+        let wan_cli = Cli::try_parse_from(["strata-restore", "--compression", "wan", "sources"]).unwrap();
+        assert_eq!(wan_cli.conn.compression, Compression::Wan);
+        assert!(Cli::try_parse_from(["strata-restore", "--compression", "bogus", "sources"]).is_err());
 
         let disks = Cli::try_parse_from(["strata-restore", "disks"]).unwrap();
         assert_eq!(disks.cmd, Some(Cmd::Disks));
@@ -709,6 +687,7 @@ mod tests {
             })
         );
 
+        // Both `--to` (alias) and `--target` are accepted for `volume`.
         let vol = Cli::try_parse_from([
             "strata-restore",
             "--key-file",
@@ -730,7 +709,7 @@ mod tests {
             Some(Cmd::Volume {
                 source: "sys".into(),
                 snapshot: "latest".into(),
-                to: "/tmp/os.img".into(),
+                target: "/tmp/os.img".into(),
                 partition: Some("p3_os".into()),
                 delta: false,
                 verify: true,
@@ -738,10 +717,76 @@ mod tests {
             })
         );
 
+        let vol_target =
+            Cli::try_parse_from(["strata-restore", "volume", "data", "latest", "--target", "/tmp/data.img", "--yes"])
+                .unwrap();
+        assert!(matches!(vol_target.cmd, Some(Cmd::Volume { ref target, .. }) if target == "/tmp/data.img"));
+
         // --restore-token and --key-file must be mutually exclusive.
         assert!(
             Cli::try_parse_from(["strata-restore", "--restore-token", "abc", "--key-file", "k", "sources"]).is_err()
         );
+    }
+
+    #[test]
+    fn wizard_rejects_stdin_restore_token() {
+        for argv in
+            [vec!["strata-restore", "--restore-token", "-"], vec!["strata-restore", "wizard", "--restore-token", "-"]]
+        {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let cmd = cli.cmd.unwrap_or(Cmd::Wizard);
+            let err = validate_cli_cmd(&cmd, &cli.conn).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("omit `--restore-token`"), "{msg}");
+        }
+
+        // Non-interactive subcommands still allow `--restore-token -`.
+        let src_cli = Cli::try_parse_from(["strata-restore", "sources", "--restore-token", "-"]).unwrap();
+        validate_cli_cmd(src_cli.cmd.as_ref().unwrap(), &src_cli.conn).unwrap();
+    }
+
+    #[test]
+    fn open_file_disk_backend_full_aligns_existing_and_preserves_layout_floor() {
+        let layout = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: 8 * ONE_MIB,
+            logical_sector_size: 4096,
+            physical_sector_size: 4096,
+            disk_guid: Some(new_guid_v4().unwrap()),
+            mbr_signature: None,
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_data".into(),
+                partition_number: 1,
+                role: PartitionRole::Data,
+                start_offset: ONE_MIB,
+                length_bytes: 2 * ONE_MIB,
+                filesystem: Some("NTFS".into()),
+                gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
+                gpt_part_guid: Some(new_guid_v4().unwrap()),
+                gpt_attributes: 0,
+                gpt_name: "Data".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            }],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Small non-zero existing file must be grown to layout.disk_size_bytes (8 MiB), not min_bytes (~3 MiB).
+        let small = tmp.path().join("small.img");
+        std::fs::write(&small, [0u8; 123]).unwrap();
+        let b1 = open_file_disk_backend(&small, &layout, DiskRestoreMode::Full, Arc::clone(&cancel)).unwrap();
+        assert_eq!(b1.disk_size_bytes(), 8 * ONE_MIB);
+
+        // Larger unaligned existing file must be aligned up to logical_sector_size (4096).
+        let unaligned = tmp.path().join("unaligned.img");
+        std::fs::File::create(&unaligned).unwrap().set_len(10 * ONE_MIB + 13).unwrap();
+        let b2 = open_file_disk_backend(&unaligned, &layout, DiskRestoreMode::Full, Arc::clone(&cancel)).unwrap();
+        assert_eq!(b2.disk_size_bytes(), 10 * ONE_MIB + 4096);
     }
 
     #[test]

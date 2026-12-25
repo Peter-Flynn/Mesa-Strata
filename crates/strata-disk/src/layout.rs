@@ -58,6 +58,27 @@ pub fn valid_logical_sector_size(sector_size: u32) -> bool {
     (MIN_SECTOR_SIZE..=MAX_SECTOR_SIZE).contains(&sector_size) && sector_size.is_power_of_two()
 }
 
+pub(crate) fn read_u16_le(slice: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([slice[off], slice[off + 1]])
+}
+
+pub(crate) fn read_u32_le(slice: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+}
+
+pub(crate) fn read_u64_le(slice: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        slice[off],
+        slice[off + 1],
+        slice[off + 2],
+        slice[off + 3],
+        slice[off + 4],
+        slice[off + 5],
+        slice[off + 6],
+        slice[off + 7],
+    ])
+}
+
 pub fn gpt_entry_sectors(logical_sector_size: u32) -> u64 {
     GPT_ENTRY_ARRAY_BYTES.div_ceil(u64::from(logical_sector_size))
 }
@@ -413,14 +434,13 @@ impl DiskLayout {
                         .gpt_type_guid
                         .ok_or_else(|| anyhow::anyhow!("GPT partition {:?} missing gptTypeGuid", p.part_name))?;
                     ensure!(ty != [0u8; 16], "GPT partition {:?} has all-zero gptTypeGuid", p.part_name);
-                    if p.role == PartitionRole::StrataCbtStore {
-                        ensure!(
-                            ty == STRATA_CBT_STORE_TYPE_GUID,
-                            "partition {:?} has role strataCbtStore but gptTypeGuid {} does not match STRATA_CBT_STORE_TYPE_GUID",
-                            p.part_name,
-                            format_guid(&ty)
-                        );
-                    }
+                    ensure!(
+                        (p.role == PartitionRole::StrataCbtStore) == (ty == STRATA_CBT_STORE_TYPE_GUID),
+                        "partition {:?} role {:?} disagrees with gptTypeGuid {} (strataCbtStore requires STRATA_CBT_STORE_TYPE_GUID and vice versa)",
+                        p.part_name,
+                        p.role,
+                        format_guid(&ty)
+                    );
                     let id = p
                         .gpt_part_guid
                         .ok_or_else(|| anyhow::anyhow!("GPT partition {:?} missing gptPartGuid", p.part_name))?;
@@ -804,5 +824,49 @@ mod tests {
         assert_eq!(os.length_bytes, 256 * ONE_MIB);
         assert_eq!(os.gpt_type_guid, Some(GPT_TYPE_BASIC_DATA));
         assert_eq!(os.start_offset % ONE_MIB, 0);
+    }
+
+    #[test]
+    fn cbt_store_role_and_type_guid_require_strict_bijection() {
+        let make = |role: PartitionRole, ty: [u8; 16]| DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: 64 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            disk_guid: Some(new_guid_v4().unwrap()),
+            mbr_signature: None,
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_store".into(),
+                partition_number: 1,
+                role,
+                start_offset: ONE_MIB,
+                length_bytes: 16 * ONE_MIB,
+                filesystem: None,
+                gpt_type_guid: Some(ty),
+                gpt_part_guid: Some(new_guid_v4().unwrap()),
+                gpt_attributes: 0,
+                gpt_name: "StrataCBT".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            }],
+        };
+
+        assert!(make(PartitionRole::StrataCbtStore, STRATA_CBT_STORE_TYPE_GUID).validate().is_ok());
+        // Forged non-store role carrying STRATA_CBT_STORE_TYPE_GUID must be rejected.
+        assert!(make(PartitionRole::RawOther, STRATA_CBT_STORE_TYPE_GUID).validate().is_err());
+        assert!(make(PartitionRole::Data, STRATA_CBT_STORE_TYPE_GUID).validate().is_err());
+        // Store role carrying any other type GUID must be rejected.
+        assert!(make(PartitionRole::StrataCbtStore, GPT_TYPE_BASIC_DATA).validate().is_err());
+
+        // Also reject forged JSON deserialized via `from_json_bytes`.
+        let valid_json =
+            String::from_utf8(make(PartitionRole::StrataCbtStore, STRATA_CBT_STORE_TYPE_GUID).to_json_bytes().unwrap())
+                .unwrap();
+        let forged_json = valid_json.replacen("\"strataCbtStore\"", "\"rawOther\"", 1);
+        assert!(DiskLayout::from_json_bytes(forged_json.as_bytes()).is_err());
     }
 }

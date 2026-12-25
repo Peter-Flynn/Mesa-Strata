@@ -6,17 +6,14 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-#[cfg(not(windows))]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail, ensure};
-use strata_blockio::restore::{restore_delta, restore_full, verify_target};
 #[cfg(any(target_os = "linux", test))]
 use strata_disk::layout::PartitionRole;
 use strata_disk::layout::{DiskLayout, PartitionStyle, format_guid};
-use strata_disk::plan::{DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats};
+use strata_disk::plan::{DiskRestoreMode, DiskRestoreStats};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::msg::SourceKind;
 use strata_proto::names::{check_name, utc_readable};
@@ -24,16 +21,12 @@ use strata_proto::session::Compression;
 use zeroize::Zeroizing;
 
 use crate::net::DirectClient;
-use crate::{open_volume_target, read_seed_from_key_file};
+use crate::{execute_raw_disk_restore, execute_volume_restore, read_seed_from_key_file};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDisk {
     pub device_display: String,
     pub confirm_token: String,
-    #[cfg(windows)]
-    pub disk_number: u32,
-    #[cfg(not(windows))]
-    pub device_path: PathBuf,
     pub model: String,
     pub serial: String,
     pub size_bytes: u64,
@@ -93,7 +86,6 @@ pub fn enumerate_local_disks() -> anyhow::Result<Vec<LocalDisk>> {
                 LocalDisk {
                     confirm_token: format!("RESTORE PhysicalDrive{}", d.disk_number),
                     device_display: d.device_path,
-                    disk_number: d.disk_number,
                     model,
                     serial: d.serial,
                     size_bytes: d.size_bytes,
@@ -115,7 +107,6 @@ pub fn enumerate_local_disks() -> anyhow::Result<Vec<LocalDisk>> {
                 LocalDisk {
                     confirm_token: format!("RESTORE {dev_str}"),
                     device_display: dev_str,
-                    device_path: d.device_path,
                     model: d.model,
                     serial: d.serial,
                     size_bytes: d.size_bytes,
@@ -598,31 +589,12 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
         drop(out);
         drop(input);
 
-        let mut target = open_volume_target(&target_spec, Arc::clone(&cancel))?;
-        let mut transport = client.block_transport(&source.name, &snap.name, None);
-        let st = if delta {
-            restore_delta(&mut transport, target.as_mut())?
-        } else {
-            restore_full(&mut transport, target.as_mut())?
-        };
-        let vst = if verify {
-            Some(verify_target(&mut transport, target.as_mut(), st.size_bytes, st.block_size, &cancel)?)
-        } else {
-            None
-        };
-        drop(target);
-        client.close();
-        println!(
-            "Restored {} ({} blocks written, {} discarded, {} unchanged).",
-            format_bytes(st.size_bytes),
-            st.blocks_written,
-            st.blocks_discarded,
-            st.blocks_unchanged,
-        );
-        if let Some(v) = vst {
-            println!("Verified {} ({} blocks).", format_bytes(v.bytes_checked), v.blocks_checked);
+        let res =
+            execute_volume_restore(&mut client, &source.name, &snap.name, None, &target_spec, delta, verify, cancel);
+        if res.is_ok() {
+            client.close();
         }
-        return Ok(());
+        return res;
     }
 
     let layout = client.get_disk_layout(&source.name, &snap.name)?;
@@ -698,40 +670,23 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
     drop(out);
     drop(input);
 
-    let opts = DiskRestoreOptions {
+    let res = execute_raw_disk_restore(
+        &mut client,
+        &source.name,
+        &snap.name,
+        &layout,
+        &chosen_disk.device_display,
         mode,
         verify,
-        keep_guids: false,
-        run_post_restore: cfg!(windows) && mode == DiskRestoreMode::Full,
-    };
-
-    let stats = {
-        let mut transport = client.disk_transport(&source.name, &snap.name);
-        #[cfg(windows)]
-        {
-            let mut backend = strata_disk::win::WinRawDiskBackend::open(chosen_disk.disk_number, Arc::clone(&cancel))?;
-            DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let mut backend =
-                strata_disk::linux::LinuxRawDiskBackend::open(&chosen_disk.device_path, Arc::clone(&cancel))?;
-            DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            let _ = (&mut transport, &opts);
-            bail!("raw disk restore is only supported on Windows and Linux")
-        }
-    };
-
-    client.close();
-    print!("{}", format_disk_restore_result(&stats));
-    #[cfg(target_os = "linux")]
-    if mode == DiskRestoreMode::Full {
-        print_linux_post_restore_hint(&layout, &chosen_disk.device_path);
+        false,
+        false,
+        false,
+        cancel,
+    );
+    if res.is_ok() {
+        client.close();
     }
-    Ok(())
+    res
 }
 
 #[cfg(test)]
@@ -774,10 +729,6 @@ mod tests {
         let make_disk = |size_bytes, sector, is_boot_medium| LocalDisk {
             device_display: "/dev/sdb".into(),
             confirm_token: "RESTORE /dev/sdb".into(),
-            #[cfg(windows)]
-            disk_number: 1,
-            #[cfg(not(windows))]
-            device_path: PathBuf::from("/dev/sdb"),
             model: "Test".into(),
             serial: "S1".into(),
             size_bytes,

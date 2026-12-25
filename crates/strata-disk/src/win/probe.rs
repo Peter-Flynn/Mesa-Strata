@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! WinRE-safe physical disk enumeration, boot-medium detection, volume-to-disk mapping,
-//! and full `DRIVE_LAYOUT_INFORMATION_EX` -> `DiskLayout` probing (including dynamic system
-//! disk plain-GPT synthesis).
+//! storage bus / dynamic-disk queries, and full `DRIVE_LAYOUT_INFORMATION_EX` -> `DiskLayout`
+//! probing (including dynamic system disk plain-GPT synthesis).
 
 use std::collections::BTreeSet;
 use std::mem::{offset_of, size_of};
@@ -22,24 +22,24 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{
     DISK_EXTENT, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_EX_0, DRIVE_LAYOUT_INFORMATION_GPT,
-    DRIVE_LAYOUT_INFORMATION_MBR, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_STORAGE_QUERY_PROPERTY,
-    PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
-    PARTITION_LDM, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PropertyStandardQuery,
-    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    StorageAccessAlignmentProperty, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
+    DRIVE_LAYOUT_INFORMATION_MBR, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0,
+    PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR, PARTITION_LDM, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR,
+    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, StorageAccessAlignmentProperty,
+    StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegQueryValueExW};
-use windows_sys::core::GUID;
 
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_MAX_NAME_UTF16_UNITS, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
     MAX_GPT_PARTITIONS, MAX_MBR_PRIMARY_PARTITIONS, MAX_PHYSICAL_SECTOR_SIZE, MBR_BOOT_CODE_LEN, PartitionRecord,
     PartitionRole, PartitionStyle, classify_gpt_role, classify_mbr_role, default_part_name, encode_mbr_boot_code,
-    synthesize_dynamic_system_layout, valid_logical_sector_size,
+    guid_from_fields, read_u16_le, read_u32_le, read_u64_le, synthesize_dynamic_system_layout,
+    valid_logical_sector_size,
 };
+use crate::plan::parse_physical_drive_number;
 use crate::win::raw_io::{
-    FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, PageAlignedBuf, device_io_control, from_wide, guid_to_bytes,
-    last_os_error, last_win32_error, open_device, open_existing_raw, query_disk_length, query_sector_size,
+    FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, PageAlignedBuf, device_io_control, from_wide, last_os_error,
+    last_win32_error, open_device, open_existing_raw, query_disk_length, query_sector_size, query_storage_property,
     read_aligned, system_windows_directory, to_wide, win32_io_error,
 };
 
@@ -113,6 +113,20 @@ impl Drop for VolumeFindHandle {
     }
 }
 
+fn words_as_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: `u64` has no uninitialized padding bytes or invalid bit patterns; any `[u64]` slice
+    // can be reinterpreted immutably as `[u8]` of length `words.len() * size_of::<u64>()`.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) }
+}
+
+fn read_guid_le(slice: &[u8], off: usize) -> [u8; 16] {
+    let d1 = read_u32_le(slice, off);
+    let d2 = read_u16_le(slice, off + 4);
+    let d3 = read_u16_le(slice, off + 6);
+    let d4: [u8; 8] = slice[off + 8..off + 16].try_into().expect("8 bytes");
+    guid_from_fields(d1, d2, d3, d4)
+}
+
 #[allow(non_upper_case_globals)]
 fn bus_type_name(bus: STORAGE_BUS_TYPE) -> &'static str {
     match bus {
@@ -148,105 +162,80 @@ fn extract_ascii_field(buf: &[u8], offset: u32) -> String {
     String::from_utf8_lossy(&tail[..end]).trim().to_string()
 }
 
-fn query_storage_device_descriptor(handle: &OwnedHandle) -> (String, String, String, String, bool) {
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
+fn query_storage_device_buf(handle: &OwnedHandle, fetch_strings: bool) -> Result<Vec<u8>, u32> {
     let mut buf = vec![0u8; 1024];
-    let min_len = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType) + size_of::<STORAGE_BUS_TYPE>();
-
-    let mut returned = 0usize;
-    for _ in 0..2 {
-        // SAFETY: `query` is initialized and `buf` is writable for `buf.len()` bytes.
-        let res = unsafe {
-            device_io_control(
-                handle,
-                None,
-                IOCTL_STORAGE_QUERY_PROPERTY,
-                (&raw const query).cast(),
-                size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-            )
-        };
-        let Ok(n) = res else {
-            return (String::new(), String::new(), String::new(), "Unknown".to_string(), false);
-        };
-        returned = n as usize;
-        if returned >= 8 {
-            let total_size = u32::from_ne_bytes(buf[4..8].try_into().expect("4 bytes")) as usize;
+    for attempt in 0..2 {
+        let returned = query_storage_property(handle, StorageDeviceProperty, &mut buf).map_err(|(err, _)| err)?;
+        if fetch_strings && attempt == 0 && returned >= 8 {
+            let total_size = read_u32_le(&buf, 4) as usize;
             if total_size > buf.len() && total_size <= 65_536 {
                 buf.resize(total_size, 0);
                 continue;
             }
         }
-        break;
+        buf.truncate(returned);
+        return Ok(buf);
     }
+    unreachable!()
+}
 
-    if returned < min_len {
+/// Queries `(STORAGE_BUS_TYPE, removable_media)` from `IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty)`.
+pub fn query_storage_bus(handle: &OwnedHandle) -> anyhow::Result<(STORAGE_BUS_TYPE, bool)> {
+    let buf = query_storage_device_buf(handle, false).map_err(|err| {
+        anyhow::Error::new(win32_io_error(err)).context("IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty)")
+    })?;
+    let min_len = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType) + size_of::<STORAGE_BUS_TYPE>();
+    ensure!(buf.len() >= min_len, "truncated STORAGE_DEVICE_DESCRIPTOR ({} bytes)", buf.len());
+    // Read raw byte rather than transmuting to Rust `bool` in case a driver sets non-0/1 bits.
+    let removable = buf[offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia)] != 0;
+    let bus_type = read_u32_le(&buf, offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType)) as STORAGE_BUS_TYPE;
+    Ok((bus_type, removable))
+}
+
+fn query_storage_device_descriptor(handle: &OwnedHandle) -> (String, String, String, String, bool) {
+    let Ok(valid) = query_storage_device_buf(handle, true) else {
+        return (String::new(), String::new(), String::new(), "Unknown".to_string(), false);
+    };
+    let min_len = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType) + size_of::<STORAGE_BUS_TYPE>();
+    if valid.len() < min_len {
         return (String::new(), String::new(), String::new(), "Unknown".to_string(), false);
     }
 
-    let valid = &buf[..returned.min(buf.len())];
     // Read raw byte rather than transmuting to Rust `bool` in case a driver sets non-0/1 bits.
     let removable = valid[offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia)] != 0;
-    let vendor_off = u32::from_ne_bytes(
-        valid[offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset)..][..4].try_into().expect("4 bytes"),
-    );
-    let product_off = u32::from_ne_bytes(
-        valid[offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset)..][..4].try_into().expect("4 bytes"),
-    );
-    let serial_off = u32::from_ne_bytes(
-        valid[offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset)..][..4].try_into().expect("4 bytes"),
-    );
-    let bus_off = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
-    let bus_raw = i32::from_ne_bytes(valid[bus_off..bus_off + 4].try_into().expect("4 bytes"));
+    let vendor_off = read_u32_le(&valid, offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset));
+    let product_off = read_u32_le(&valid, offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset));
+    let serial_off = read_u32_le(&valid, offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset));
+    let bus_raw = read_u32_le(&valid, offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType)) as STORAGE_BUS_TYPE;
 
     (
-        extract_ascii_field(valid, product_off),
-        extract_ascii_field(valid, vendor_off),
-        extract_ascii_field(valid, serial_off),
+        extract_ascii_field(&valid, product_off),
+        extract_ascii_field(&valid, vendor_off),
+        extract_ascii_field(&valid, serial_off),
         bus_type_name(bus_raw).to_string(),
         removable,
     )
 }
 
 pub fn query_sector_sizes(handle: &OwnedHandle) -> (u32, u32) {
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageAccessAlignmentProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    let mut desc = STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR::default();
-    // SAFETY: `query` is initialized and `desc` is writable storage for its exact size.
-    let res = unsafe {
-        device_io_control(
-            handle,
-            None,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            (&raw mut desc).cast(),
-            size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() as u32,
-        )
-    };
+    let mut buf = [0u8; size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>()];
     let min_len = offset_of!(STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, BytesPerPhysicalSector) + size_of::<u32>();
-    if let Ok(returned) = res
-        && (returned as usize) >= min_len
-        && valid_logical_sector_size(desc.BytesPerLogicalSector)
+    if let Ok(returned) = query_storage_property(handle, StorageAccessAlignmentProperty, &mut buf)
+        && returned >= min_len
     {
-        let logical = desc.BytesPerLogicalSector;
-        let physical = if desc.BytesPerPhysicalSector.is_power_of_two()
-            && desc.BytesPerPhysicalSector >= logical
-            && desc.BytesPerPhysicalSector <= MAX_PHYSICAL_SECTOR_SIZE
-        {
-            desc.BytesPerPhysicalSector
-        } else {
-            logical
-        };
-        return (logical, physical);
+        let logical = read_u32_le(&buf, offset_of!(STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, BytesPerLogicalSector));
+        let physical_raw = read_u32_le(&buf, offset_of!(STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, BytesPerPhysicalSector));
+        if valid_logical_sector_size(logical) {
+            let physical = if physical_raw.is_power_of_two()
+                && physical_raw >= logical
+                && physical_raw <= MAX_PHYSICAL_SECTOR_SIZE
+            {
+                physical_raw
+            } else {
+                logical
+            };
+            return (logical, physical);
+        }
     }
 
     let logical = query_sector_size(handle, None);
@@ -295,9 +284,9 @@ fn query_raw_drive_layout(handle: &OwnedHandle, disk_number: u32) -> anyhow::Res
                 buf_len as u32,
             )
         } {
-            Ok(n) => n as usize,
+            Ok(n) => (n as usize).min(buf_len),
             Err((ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA, _)) if cap_parts < 512 => {
-                cap_parts *= 2;
+                cap_parts = (cap_parts * 2).min(512);
                 continue;
             }
             Err((err, _)) => {
@@ -306,18 +295,24 @@ fn query_raw_drive_layout(handle: &OwnedHandle, disk_number: u32) -> anyhow::Res
             }
         };
 
-        let returned = returned.min(buf_len);
         ensure!(
             returned >= header_len,
             "IOCTL_DISK_GET_DRIVE_LAYOUT_EX(PhysicalDrive{disk_number}) returned truncated buffer ({returned} bytes)"
         );
-        let base = words.as_ptr().cast::<u8>();
-        // SAFETY: `returned >= header_len >= 8`, covering `PartitionStyle` and `PartitionCount`.
-        let style_raw = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) } as i32;
-        // SAFETY: Offset 4 holds `PartitionCount: u32`.
-        let count = unsafe { std::ptr::read_unaligned(base.add(4).cast::<u32>()) } as usize;
+        let bytes = &words_as_bytes(&words)[..returned];
+        let style_raw = read_u32_le(bytes, 0) as i32;
+        let count = read_u32_le(bytes, 4) as usize;
         let max_fit = (returned - header_len) / elem_len;
-        let n = count.min(max_fit);
+        if count > max_fit {
+            if count > cap_parts && count <= 512 {
+                cap_parts = count;
+                continue;
+            }
+            bail!(
+                "IOCTL_DISK_GET_DRIVE_LAYOUT_EX(PhysicalDrive{disk_number}) reported {count} partitions \
+                 but returned only {max_fit} ({returned} bytes)"
+            );
+        }
 
         let hdr_union_off = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, Anonymous);
         let (style, disk_guid, mbr_signature) = match style_raw {
@@ -325,17 +320,13 @@ fn query_raw_drive_layout(handle: &OwnedHandle, disk_number: u32) -> anyhow::Res
                 let guid_off = hdr_union_off
                     + offset_of!(DRIVE_LAYOUT_INFORMATION_EX_0, Gpt)
                     + offset_of!(DRIVE_LAYOUT_INFORMATION_GPT, DiskId);
-                // SAFETY: `guid_off + size_of::<GUID>() <= header_len <= returned`.
-                let g = unsafe { std::ptr::read_unaligned(base.add(guid_off).cast::<GUID>()) };
-                (Some(PartitionStyle::Gpt), Some(guid_to_bytes(g)), None)
+                (Some(PartitionStyle::Gpt), Some(read_guid_le(bytes, guid_off)), None)
             }
             PARTITION_STYLE_MBR => {
                 let sig_off = hdr_union_off
                     + offset_of!(DRIVE_LAYOUT_INFORMATION_EX_0, Mbr)
                     + offset_of!(DRIVE_LAYOUT_INFORMATION_MBR, Signature);
-                // SAFETY: `sig_off + size_of::<u32>() <= header_len <= returned`.
-                let sig = unsafe { std::ptr::read_unaligned(base.add(sig_off).cast::<u32>()) };
-                (Some(PartitionStyle::Mbr), None, Some(sig))
+                (Some(PartitionStyle::Mbr), None, Some(read_u32_le(bytes, sig_off)))
             }
             _ => (None, None, None),
         };
@@ -355,37 +346,29 @@ fn query_raw_drive_layout(handle: &OwnedHandle, disk_number: u32) -> anyhow::Res
         let mbr_boot_off = mbr_base + offset_of!(PARTITION_INFORMATION_MBR, BootIndicator);
 
         let mut is_dynamic = false;
-        let mut entries = Vec::with_capacity(n);
+        let mut entries = Vec::with_capacity(count);
 
-        for i in 0..n {
-            // SAFETY: `header_len + (i + 1) * elem_len <= returned <= buf_len`.
-            let entry = unsafe { base.add(header_len + i * elem_len) };
-            // SAFETY: All field offsets lie within `PARTITION_INFORMATION_EX` (`elem_len`).
-            let starting = unsafe { std::ptr::read_unaligned(entry.add(start_off_pos).cast::<i64>()) };
-            // SAFETY: Offset within `PARTITION_INFORMATION_EX`.
-            let length = unsafe { std::ptr::read_unaligned(entry.add(len_pos).cast::<i64>()) };
-            // SAFETY: Offset within `PARTITION_INFORMATION_EX`.
-            let part_num = unsafe { std::ptr::read_unaligned(entry.add(num_pos).cast::<u32>()) };
+        for i in 0..count {
+            let entry = &bytes[header_len + i * elem_len..header_len + (i + 1) * elem_len];
+            let starting = read_u64_le(entry, start_off_pos) as i64;
+            let length = read_u64_le(entry, len_pos) as i64;
+            let part_num = read_u32_le(entry, num_pos);
 
             match style {
                 Some(PartitionStyle::Gpt) => {
-                    // SAFETY: Offset within `PARTITION_INFORMATION_EX`.
-                    let ptype =
-                        guid_to_bytes(unsafe { std::ptr::read_unaligned(entry.add(gpt_type_off).cast::<GUID>()) });
+                    let ptype = read_guid_le(entry, gpt_type_off);
                     if ptype == GPT_TYPE_LDM_METADATA || ptype == GPT_TYPE_LDM_DATA {
                         is_dynamic = true;
                     }
                     if length <= 0 || starting < 0 || ptype == [0u8; 16] {
                         continue;
                     }
-                    // SAFETY: Offset within `PARTITION_INFORMATION_EX`.
-                    let pid = guid_to_bytes(unsafe { std::ptr::read_unaligned(entry.add(gpt_id_off).cast::<GUID>()) });
-                    // SAFETY: Offset within `PARTITION_INFORMATION_EX`.
-                    let attrs = unsafe { std::ptr::read_unaligned(entry.add(gpt_attr_off).cast::<u64>()) };
-                    // SAFETY: Offset within `PARTITION_INFORMATION_EX`; `[u16; 36]` has no invalid bit patterns.
-                    let name_u16 = unsafe {
-                        std::ptr::read_unaligned(entry.add(gpt_name_off).cast::<[u16; GPT_MAX_NAME_UTF16_UNITS]>())
-                    };
+                    let pid = read_guid_le(entry, gpt_id_off);
+                    let attrs = read_u64_le(entry, gpt_attr_off);
+                    let mut name_u16 = [0u16; GPT_MAX_NAME_UTF16_UNITS];
+                    for (j, slot) in name_u16.iter_mut().enumerate() {
+                        *slot = read_u16_le(entry, gpt_name_off + j * 2);
+                    }
                     entries.push(RawPartitionEntry {
                         start_offset: starting as u64,
                         length_bytes: length as u64,
@@ -399,16 +382,14 @@ fn query_raw_drive_layout(handle: &OwnedHandle, disk_number: u32) -> anyhow::Res
                     });
                 }
                 Some(PartitionStyle::Mbr) => {
-                    // SAFETY: `mbr_type_off` lies within `PARTITION_INFORMATION_EX` (`PartitionType: u8`).
-                    let mtype = unsafe { *entry.add(mbr_type_off) };
+                    let mtype = entry[mbr_type_off];
                     if mtype == PARTITION_LDM as u8 {
                         is_dynamic = true;
                     }
                     if length <= 0 || starting < 0 || mtype == 0 {
                         continue;
                     }
-                    // SAFETY: Reading raw byte for C `BOOLEAN BootIndicator`.
-                    let boot = unsafe { *entry.add(mbr_boot_off) } != 0;
+                    let boot = entry[mbr_boot_off] != 0;
                     entries.push(RawPartitionEntry {
                         start_offset: starting as u64,
                         length_bytes: length as u64,
@@ -429,10 +410,17 @@ fn query_raw_drive_layout(handle: &OwnedHandle, disk_number: u32) -> anyhow::Res
     }
 }
 
+pub fn is_dynamic_disk(handle: &OwnedHandle, disk_number: u32) -> anyhow::Result<bool> {
+    Ok(query_raw_drive_layout(handle, disk_number)?.is_dynamic)
+}
+
 pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExtent>> {
     let handle = open_device(volume_device, 0, FILE_SHARE_ALL, 0)?;
     let header_len = offset_of!(VOLUME_DISK_EXTENTS, Extents);
     let elem_len = size_of::<DISK_EXTENT>();
+    let disk_num_off = offset_of!(DISK_EXTENT, DiskNumber);
+    let start_off = offset_of!(DISK_EXTENT, StartingOffset);
+    let len_off = offset_of!(DISK_EXTENT, ExtentLength);
     let mut cap_extents = 8usize;
 
     loop {
@@ -450,12 +438,10 @@ pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExten
                 buf_len as u32,
             )
         };
-        let bytes = words.as_ptr().cast::<u8>();
         let returned = match res {
-            Ok(n) => n as usize,
+            Ok(n) => (n as usize).min(buf_len),
             Err((ERROR_MORE_DATA, n)) if (n as usize) >= size_of::<u32>() => {
-                // SAFETY: `words` has at least 4 bytes written with `NumberOfDiskExtents`.
-                let needed = unsafe { std::ptr::read_unaligned(bytes.cast::<u32>()) } as usize;
+                let needed = read_u32_le(words_as_bytes(&words), 0) as usize;
                 if needed > cap_extents && needed <= 1024 {
                     cap_extents = needed;
                     continue;
@@ -463,42 +449,56 @@ pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExten
                 return Err(win32_io_error(ERROR_MORE_DATA))
                     .with_context(|| format!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device})"));
             }
+            Err((ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA, _)) if cap_extents < 1024 => {
+                cap_extents = (cap_extents * 2).min(1024);
+                continue;
+            }
             Err((err, _)) => {
                 return Err(win32_io_error(err))
                     .with_context(|| format!("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device})"));
             }
         };
 
-        let returned = returned.min(buf_len);
         ensure!(
             returned >= header_len,
             "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device}) returned truncated header ({returned} bytes)"
         );
-        // SAFETY: `returned >= header_len >= 4`.
-        let count = unsafe { std::ptr::read_unaligned(bytes.cast::<u32>()) } as usize;
+        let bytes = &words_as_bytes(&words)[..returned];
+        let count = read_u32_le(bytes, 0) as usize;
         let max_fit = (returned - header_len) / elem_len;
-        let n = count.min(max_fit);
-        if n == 0 {
+        if count > max_fit {
+            if count > cap_extents && count <= 1024 {
+                cap_extents = count;
+                continue;
+            }
+            bail!(
+                "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS({volume_device}) reported {count} extents \
+                 but returned only {max_fit} ({returned} bytes)"
+            );
+        }
+        if count == 0 {
             bail!("volume {volume_device} reported zero physical disk extents");
         }
-        let mut extents = Vec::with_capacity(n);
-        for i in 0..n {
-            // SAFETY: `header_len + (i + 1) * elem_len <= returned <= buf_len`.
-            let ext = unsafe { std::ptr::read_unaligned(bytes.add(header_len + i * elem_len).cast::<DISK_EXTENT>()) };
-            if ext.StartingOffset < 0 || ext.ExtentLength < 0 {
-                bail!("volume {volume_device} reported negative extent on disk {}", ext.DiskNumber);
+        let mut extents = Vec::with_capacity(count);
+        for i in 0..count {
+            let ext = &bytes[header_len + i * elem_len..header_len + (i + 1) * elem_len];
+            let disk_number = read_u32_le(ext, disk_num_off);
+            let starting = read_u64_le(ext, start_off) as i64;
+            let extent_length = read_u64_le(ext, len_off) as i64;
+            if starting < 0 || extent_length < 0 {
+                bail!("volume {volume_device} reported negative extent on disk {disk_number}");
             }
             extents.push(DiskExtent {
-                disk_number: ext.DiskNumber,
-                starting_offset: ext.StartingOffset as u64,
-                extent_length: ext.ExtentLength as u64,
+                disk_number,
+                starting_offset: starting as u64,
+                extent_length: extent_length as u64,
             });
         }
         return Ok(extents);
     }
 }
 
-fn drive_letter_from_path(s: &str) -> Option<char> {
+pub fn drive_letter_from_path(s: &str) -> Option<char> {
     let trimmed = s.trim();
     let rest = trimmed.strip_prefix(r"\\?\").or_else(|| trimmed.strip_prefix(r"\\.\")).unwrap_or(trimmed);
     let b = rest.as_bytes();
@@ -509,15 +509,28 @@ fn drive_letter_from_path(s: &str) -> Option<char> {
     }
 }
 
+/// Resolves a volume mount point (such as `C:\` or `\\?\Volume{uuid}\`) to its canonical
+/// lowercase `\\?\Volume{uuid}\` GUID path via `GetVolumeNameForVolumeMountPointW`.
+pub fn volume_guid_for_mount_point(mount_point: &str) -> anyhow::Result<String> {
+    let wide_mount = to_wide(mount_point);
+    let mut out = [0u16; 128];
+    // SAFETY: `wide_mount` is NUL-terminated UTF-16 and `out` has capacity `out.len()` code units.
+    if unsafe { GetVolumeNameForVolumeMountPointW(wide_mount.as_ptr(), out.as_mut_ptr(), out.len() as u32) } == 0 {
+        return Err(last_os_error()).with_context(|| format!("GetVolumeNameForVolumeMountPointW({mount_point})"));
+    }
+    let resolved = from_wide(&out);
+    if !resolved.starts_with(r"\\?\Volume{") || !resolved.ends_with(r"}\") {
+        bail!("resolved volume path {resolved:?} for {mount_point:?} is not a canonical \\\\?\\Volume{{uuid}}\\ path");
+    }
+    Ok(resolved.to_ascii_lowercase())
+}
+
+pub fn resolve_drive_volume_guid(letter: char) -> Option<String> {
+    volume_guid_for_mount_point(&format!("{letter}:\\")).ok()
+}
+
 fn add_drive_letter_disks(letter: char, out: &mut BTreeSet<u32>) {
-    let mount_root = format!("{letter}:\\");
-    let wide_mount = to_wide(&mount_root);
-    let mut vol_guid = [0u16; 128];
-    // SAFETY: `wide_mount` is NUL-terminated UTF-16 and `vol_guid` has `vol_guid.len()` code units.
-    if unsafe { GetVolumeNameForVolumeMountPointW(wide_mount.as_ptr(), vol_guid.as_mut_ptr(), vol_guid.len() as u32) }
-        != 0
-    {
-        let guid = from_wide(&vol_guid);
+    if let Some(guid) = resolve_drive_volume_guid(letter) {
         let dev = guid.trim_end_matches('\\');
         if let Ok(exts) = query_volume_extents(dev) {
             for ext in exts {
@@ -559,18 +572,7 @@ fn query_reg_string(key: &OwnedRegKey, value_name: &str) -> Option<String> {
 pub fn system_os_volume_guid() -> Option<String> {
     let win_dir = system_windows_directory().ok()?;
     let letter = drive_letter_from_path(&win_dir)?;
-    let root_w = to_wide(&format!("{letter}:\\"));
-    let mut out = [0u16; 128];
-    // SAFETY: `root_w` is NUL-terminated UTF-16 and `out` has `out.len()` code units.
-    if unsafe { GetVolumeNameForVolumeMountPointW(root_w.as_ptr(), out.as_mut_ptr(), out.len() as u32) } == 0 {
-        return None;
-    }
-    let resolved = from_wide(&out);
-    if resolved.starts_with(r"\\?\Volume{") && resolved.ends_with(r"}\") {
-        Some(resolved.to_ascii_lowercase())
-    } else {
-        None
-    }
+    resolve_drive_volume_guid(letter)
 }
 
 pub(crate) fn pe_boot_ramdisk_drive_letter() -> Option<char> {
@@ -579,31 +581,39 @@ pub(crate) fn pe_boot_ramdisk_drive_letter() -> Option<char> {
     drive_letter_from_path(&pe_src)
 }
 
+/// Collects protected drive letters backing the running Windows OS, WinPE/WinRE RAM-disk source
+/// USB (`PEBootRamdiskSourceDrive`), or the running executable itself, paired with a human reason.
+pub fn boot_drive_letters() -> Vec<(char, &'static str)> {
+    let mut out = Vec::new();
+    if let Ok(win_dir) = system_windows_directory()
+        && let Some(letter) = drive_letter_from_path(&win_dir)
+    {
+        out.push((letter, "live Windows system volume"));
+    }
+    if let Some(sys_drive) = std::env::var_os("SystemDrive")
+        && let Some(letter) = drive_letter_from_path(&sys_drive.to_string_lossy())
+    {
+        out.push((letter, "SystemDrive"));
+    }
+    if let Some(letter) = pe_boot_ramdisk_drive_letter() {
+        out.push((letter, "WinRE boot medium (PEBootRamdiskSourceDrive)"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(letter) = drive_letter_from_path(&exe.to_string_lossy())
+    {
+        out.push((letter, "running recovery executable volume"));
+    }
+    out
+}
+
 /// Detects physical disk numbers backing the live Windows OS, WinPE/WinRE RAM-disk source USB
 /// (`PEBootRamdiskSourceDrive`), or the running recovery binary itself so restore targets refuse
 /// to overwrite the boot/recovery medium.
 pub fn detect_boot_disk_numbers() -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
-
-    if let Ok(win_dir) = system_windows_directory()
-        && let Some(letter) = drive_letter_from_path(&win_dir)
-    {
+    for (letter, _) in boot_drive_letters() {
         add_drive_letter_disks(letter, &mut out);
     }
-    if let Some(sys_drive) = std::env::var_os("SystemDrive")
-        && let Some(letter) = drive_letter_from_path(&sys_drive.to_string_lossy())
-    {
-        add_drive_letter_disks(letter, &mut out);
-    }
-    if let Some(letter) = pe_boot_ramdisk_drive_letter() {
-        add_drive_letter_disks(letter, &mut out);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(letter) = drive_letter_from_path(&exe.to_string_lossy())
-    {
-        add_drive_letter_disks(letter, &mut out);
-    }
-
     out
 }
 
@@ -631,11 +641,7 @@ fn enumerate_physical_drive_numbers() -> anyhow::Result<Vec<u32>> {
             break;
         }
         let name = String::from_utf16_lossy(part);
-        if name.len() > "PhysicalDrive".len()
-            && name.get(..13).is_some_and(|p| p.eq_ignore_ascii_case("PhysicalDrive"))
-            && name[13..].bytes().all(|b| b.is_ascii_digit())
-            && let Ok(num) = name[13..].parse::<u32>()
-        {
+        if let Some(num) = parse_physical_drive_number(&name) {
             nums.insert(num);
         }
     }

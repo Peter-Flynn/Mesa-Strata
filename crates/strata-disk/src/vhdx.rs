@@ -16,7 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,12 +25,15 @@ use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::is_all_zero;
 use strata_blockio::restore::RestoreTarget;
 
-use crate::gpt::{build_gpt_tables, build_mbr_sector, read_partition_layout};
+use crate::gpt::{build_gpt_tables, read_partition_layout};
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, ONE_MIB, PartitionRecord, PartitionRole, PartitionStyle,
-    gpt_backup_reserved_sectors, gpt_first_usable_lba, guid_from_fields, new_guid_v4,
+    guid_from_fields, new_guid_v4, read_u16_le, read_u32_le, read_u64_le,
 };
-use crate::plan::RawDiskBackend;
+use crate::plan::{
+    PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, ZERO_CHUNK, file_read_exact_at, file_write_all_at,
+    gpt_wipe_ranges, write_layout_tables,
+};
 
 pub const VHDX_DEFAULT_BLOCK_SIZE: u32 = 2 * 1024 * 1024;
 pub const VHDX_MIN_BLOCK_SIZE: u32 = 1024 * 1024;
@@ -86,8 +89,6 @@ const META_LOGICAL_SECTOR_SIZE_GUID: [u8; 16] =
     guid_from_fields(0x8141_BF1D, 0xA96F, 0x4709, [0xBA, 0x47, 0xF2, 0x33, 0xA8, 0xFA, 0xAB, 0x5F]);
 const META_PHYSICAL_SECTOR_SIZE_GUID: [u8; 16] =
     guid_from_fields(0xCDA3_48C7, 0x445D, 0x4471, [0x9C, 0xC9, 0xE9, 0x88, 0x52, 0x51, 0xC5, 0x56]);
-
-static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
 
 // Castagnoli reflected polynomial 0x82F63B78 (reverse of 0x1EDC6F41, RFC 3720 / MS-VHDX).
 const fn make_crc32c_table() -> [u32; 256] {
@@ -164,27 +165,6 @@ pub fn vhdx_total_bat_entries(
         .checked_add(data_blocks.saturating_sub(1) / chunk_ratio)
         .ok_or_else(|| anyhow::anyhow!("VHDX BAT entry count overflow"))?;
     Ok((chunk_ratio, data_blocks, total_entries))
-}
-
-fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-fn read_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,7 +542,7 @@ impl VhdxFile {
         {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -614,18 +594,12 @@ impl VhdxFile {
             .ok_or_else(|| anyhow::anyhow!("VHDX initial file size overflow"))?;
         file.set_len(next_alloc_offset).with_context(|| format!("sizing VHDX {}", path.display()))?;
 
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&file_id)?;
-        file.seek(SeekFrom::Start(HEADER1_OFFSET))?;
-        file.write_all(&header1.encode())?;
-        file.seek(SeekFrom::Start(HEADER2_OFFSET))?;
-        file.write_all(&header2.encode())?;
-        file.seek(SeekFrom::Start(REGION1_OFFSET))?;
-        file.write_all(&region_bytes)?;
-        file.seek(SeekFrom::Start(REGION2_OFFSET))?;
-        file.write_all(&region_bytes)?;
-        file.seek(SeekFrom::Start(METADATA_OFFSET))?;
-        file.write_all(&metadata_bytes)?;
+        file_write_all_at(&file, 0, &file_id)?;
+        file_write_all_at(&file, HEADER1_OFFSET, &header1.encode())?;
+        file_write_all_at(&file, HEADER2_OFFSET, &header2.encode())?;
+        file_write_all_at(&file, REGION1_OFFSET, &region_bytes)?;
+        file_write_all_at(&file, REGION2_OFFSET, &region_bytes)?;
+        file_write_all_at(&file, METADATA_OFFSET, &metadata_bytes)?;
 
         let total_entries_usize =
             usize::try_from(total_entries).map_err(|_| anyhow::anyhow!("VHDX BAT entry count exceeds usize"))?;
@@ -649,7 +623,7 @@ impl VhdxFile {
     }
 
     pub fn open_existing(path: &Path) -> anyhow::Result<Self> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
@@ -662,16 +636,13 @@ impl VhdxFile {
         );
 
         let mut sig = [0u8; 8];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut sig)?;
+        file_read_exact_at(&file, 0, &mut sig)?;
         ensure!(&sig == FILE_ID_SIGNATURE, "{} is not a VHDX file (bad file type signature)", path.display());
 
         let mut raw_h1 = [0u8; HEADER_LEN];
-        file.seek(SeekFrom::Start(HEADER1_OFFSET))?;
-        file.read_exact(&mut raw_h1)?;
+        file_read_exact_at(&file, HEADER1_OFFSET, &mut raw_h1)?;
         let mut raw_h2 = [0u8; HEADER_LEN];
-        file.seek(SeekFrom::Start(HEADER2_OFFSET))?;
-        file.read_exact(&mut raw_h2)?;
+        file_read_exact_at(&file, HEADER2_OFFSET, &mut raw_h2)?;
 
         // MS-VHDX §2.3.1: select the current header strictly by higher SequenceNumber across
         // signature/CRC-valid headers BEFORE semantic validation so a newer active-log header
@@ -693,11 +664,9 @@ impl VhdxFile {
         header.validate(file_len)?;
 
         let mut raw_r1 = vec![0u8; REGION_TABLE_LEN];
-        file.seek(SeekFrom::Start(REGION1_OFFSET))?;
-        file.read_exact(&mut raw_r1)?;
+        file_read_exact_at(&file, REGION1_OFFSET, &mut raw_r1)?;
         let mut raw_r2 = vec![0u8; REGION_TABLE_LEN];
-        file.seek(SeekFrom::Start(REGION2_OFFSET))?;
-        file.read_exact(&mut raw_r2)?;
+        file_read_exact_at(&file, REGION2_OFFSET, &mut raw_r2)?;
 
         // Enforce raw equality across CRC-valid region tables BEFORE semantic validation so an
         // unsupported required region or bad entry in one copy cannot silently fall back to the other.
@@ -729,8 +698,7 @@ impl VhdxFile {
             .ok_or_else(|| anyhow::anyhow!("VHDX region table missing BAT Region"))?;
 
         let mut meta_raw = vec![0u8; meta_region.length as usize];
-        file.seek(SeekFrom::Start(meta_region.file_offset))?;
-        file.read_exact(&mut meta_raw)?;
+        file_read_exact_at(&file, meta_region.file_offset, &mut meta_raw)?;
         let meta = parse_metadata_region(&meta_raw)?;
 
         let (chunk_ratio, _data_blocks, total_entries) =
@@ -745,30 +713,30 @@ impl VhdxFile {
         let total_entries_usize =
             usize::try_from(total_entries).map_err(|_| anyhow::anyhow!("VHDX BAT entry count exceeds usize"))?;
         let mut bat = vec![0u64; total_entries_usize];
-        file.seek(SeekFrom::Start(bat_region.file_offset))?;
         let mut chunk_buf = [0u8; 65_536];
         let mut idx = 0usize;
         while idx < total_entries_usize {
             let take = (total_entries_usize - idx).min(chunk_buf.len() / 8);
             let byte_len = take * 8;
-            file.read_exact(&mut chunk_buf[..byte_len])?;
+            let file_off = bat_region.file_offset + (idx as u64) * 8;
+            file_read_exact_at(&file, file_off, &mut chunk_buf[..byte_len])?;
             for j in 0..take {
                 bat[idx + j] = read_u64_le(&chunk_buf, j * 8);
             }
             idx += take;
         }
 
-        // Collect all fixed metadata/log/region intervals to verify allocated payload blocks never overlap them.
-        let mut reserved_ranges: Vec<(u64, u64)> = vec![(0, ONE_MIB)];
+        // Collect all fixed regions and allocated payload blocks, then verify pairwise non-overlap
+        // in one O(N log N) sorted sweep.
+        let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(regions.len() + 2);
+        intervals.push((0, ONE_MIB));
         if header.log_length > 0 {
-            reserved_ranges.push((header.log_offset, header.log_offset + u64::from(header.log_length)));
+            intervals.push((header.log_offset, header.log_offset + u64::from(header.log_length)));
         }
         for r in &regions {
-            reserved_ranges.push((r.file_offset, r.file_offset + u64::from(r.length)));
+            intervals.push((r.file_offset, r.file_offset + u64::from(r.length)));
         }
 
-        let mut max_end = file_len;
-        let mut seen_payload_offsets = BTreeSet::new();
         let stride = chunk_ratio + 1;
         let bs_u64 = u64::from(meta.block_size);
 
@@ -797,30 +765,21 @@ impl VhdxFile {
                         end <= file_len,
                         "VHDX BAT entry {i} payload ({off}..{end}) exceeds file length {file_len}"
                     );
-                    for &(rs, re) in &reserved_ranges {
-                        ensure!(
-                            end <= rs || off >= re,
-                            "VHDX BAT entry {i} payload ({off}..{end}) overlaps fixed region ({rs}..{re})"
-                        );
-                    }
-                    ensure!(
-                        seen_payload_offsets.insert(off),
-                        "duplicate VHDX payload file offset {off} at BAT index {i}"
-                    );
-                    max_end = max_end.max(end);
+                    intervals.push((off, end));
                 }
                 other => bail!("unsupported VHDX payload BAT state {other} at index {i}"),
             }
         }
 
-        // Verify distinct payload blocks do not overlap each other (blocks may be > 1 MiB).
-        let mut prev_end = 0u64;
-        for off in seen_payload_offsets {
-            ensure!(off >= prev_end, "VHDX payload blocks overlap around file offset {off}");
-            prev_end = off + bs_u64;
+        intervals.sort_unstable_by_key(|&(start, end)| (start, end));
+        for pair in intervals.windows(2) {
+            let (s0, e0) = pair[0];
+            let (s1, e1) = pair[1];
+            ensure!(e0 <= s1, "VHDX regions or payload blocks overlap ({s0}..{e0} and {s1}..{e1})");
         }
 
-        let next_alloc_offset = align_up(max_end, ONE_MIB)?;
+        // `file_len` is already verified 1 MiB-aligned and >= every region and payload block end.
+        let next_alloc_offset = file_len;
 
         Ok(Self {
             file,
@@ -913,8 +872,7 @@ impl VhdxFile {
             let (_, entry) = self.payload_entry(block_idx)?;
             if (entry & BAT_STATE_MASK) == PAYLOAD_BLOCK_FULLY_PRESENT {
                 let file_off = (entry & BAT_OFFSET_MASK) + in_block;
-                self.file.seek(SeekFrom::Start(file_off))?;
-                self.file.read_exact(&mut buf[..take])?;
+                file_read_exact_at(&self.file, file_off, &mut buf[..take])?;
             } else {
                 buf[..take].fill(0);
             }
@@ -946,8 +904,7 @@ impl VhdxFile {
 
             if state == PAYLOAD_BLOCK_FULLY_PRESENT {
                 let file_off = (entry & BAT_OFFSET_MASK) + in_block;
-                self.file.seek(SeekFrom::Start(file_off))?;
-                self.file.write_all(chunk)?;
+                file_write_all_at(&self.file, file_off, chunk)?;
                 self.data_dirty = true;
             } else if is_all_zero(chunk) {
                 if state != PAYLOAD_BLOCK_NOT_PRESENT {
@@ -957,8 +914,7 @@ impl VhdxFile {
                 }
             } else {
                 let block_off = self.allocate_block(bat_idx)?;
-                self.file.seek(SeekFrom::Start(block_off + in_block))?;
-                self.file.write_all(chunk)?;
+                file_write_all_at(&self.file, block_off + in_block, chunk)?;
             }
 
             offset += take as u64;
@@ -987,12 +943,12 @@ impl VhdxFile {
             let state = entry & BAT_STATE_MASK;
 
             if state == PAYLOAD_BLOCK_FULLY_PRESENT {
-                let file_off = (entry & BAT_OFFSET_MASK) + in_block;
+                let mut file_off = (entry & BAT_OFFSET_MASK) + in_block;
                 let mut rem = take;
-                self.file.seek(SeekFrom::Start(file_off))?;
                 while rem > 0 {
                     let n = usize::try_from(rem.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
-                    self.file.write_all(&ZERO_CHUNK[..n])?;
+                    file_write_all_at(&self.file, file_off, &ZERO_CHUNK[..n])?;
+                    file_off += n as u64;
                     rem -= n as u64;
                 }
                 self.data_dirty = true;
@@ -1009,14 +965,14 @@ impl VhdxFile {
     }
 
     fn write_bat_to_disk(&mut self) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(self.bat_offset))?;
         let mut buf = [0u8; 65_536];
         let per_chunk = buf.len() / 8;
-        for chunk in self.bat.chunks(per_chunk) {
+        for (chunk_idx, chunk) in self.bat.chunks(per_chunk).enumerate() {
             for (i, &val) in chunk.iter().enumerate() {
                 buf[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
             }
-            self.file.write_all(&buf[..chunk.len() * 8])?;
+            let file_off = self.bat_offset + (chunk_idx * per_chunk * 8) as u64;
+            file_write_all_at(&self.file, file_off, &buf[..chunk.len() * 8])?;
         }
         Ok(())
     }
@@ -1048,8 +1004,7 @@ impl VhdxFile {
                 let next_slot = 1 - self.active_header_slot;
                 let slot_off = if next_slot == 0 { HEADER1_OFFSET } else { HEADER2_OFFSET };
                 let encoded = self.header.encode();
-                self.file.seek(SeekFrom::Start(slot_off))?;
-                self.file.write_all(&encoded)?;
+                file_write_all_at(&self.file, slot_off, &encoded)?;
                 self.file.sync_all().context("syncing VHDX header update")?;
                 self.active_header_slot = next_slot;
             }
@@ -1310,102 +1265,34 @@ impl DiskVhdxBackend {
         Ok(Self { vhdx, cancel })
     }
 
-    pub fn vhdx(&self) -> &VhdxFile {
-        &self.vhdx
-    }
-
     pub fn vhdx_mut(&mut self) -> &mut VhdxFile {
         &mut self.vhdx
     }
 }
 
-pub struct VhdxPartitionSliceTarget<'a> {
-    backend: &'a mut DiskVhdxBackend,
-    part_offset: u64,
-    part_len: u64,
-}
-
-impl VhdxPartitionSliceTarget<'_> {
-    fn check_cancel(&self) -> strata_blockio::Result<()> {
-        if self.backend.cancel.load(Ordering::Acquire) {
-            return Err(strata_blockio::Error::Cancelled);
-        }
-        Ok(())
+impl RawDiskSliceIo for DiskVhdxBackend {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
     }
-}
 
-impl RestoreTarget for VhdxPartitionSliceTarget<'_> {
-    fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        if size_bytes != self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "partition stream size {size_bytes} != layout partition length {}",
-                self.part_len
-            )));
-        }
+    fn read_disk_slice(&mut self, disk_offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+        self.vhdx.read_at(disk_offset, buf)?;
         Ok(())
     }
 
-    fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        if offset >= self.part_len {
-            buf.fill(0);
-            return Ok(());
-        }
-        let avail = usize::try_from(self.part_len - offset).unwrap_or(buf.len()).min(buf.len());
-        let disk_off = self
-            .part_offset
-            .checked_add(offset)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("VHDX partition read offset overflow".into()))?;
-        self.backend.vhdx.read_at(disk_off, &mut buf[..avail])?;
-        buf[avail..].fill(0);
+    fn write_disk_slice(&mut self, disk_offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+        self.vhdx.write_at(disk_offset, data)?;
         Ok(())
     }
 
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("VHDX partition write overflow".into()))?;
-        if end > self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "VHDX partition write {offset}..{end} exceeds partition length {}",
-                self.part_len
-            )));
-        }
-        let disk_off = self.part_offset.checked_add(offset).ok_or_else(|| {
-            strata_blockio::Error::InvalidGeometry("VHDX partition write disk offset overflow".into())
-        })?;
-        self.backend.vhdx.write_at(disk_off, data)?;
+    fn zero_disk_slice(&mut self, disk_offset: u64, len: u64, _delta: bool) -> strata_blockio::Result<()> {
+        self.vhdx.zero_range(disk_offset, len)?;
         Ok(())
-    }
-
-    fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-        self.check_cancel()?;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("VHDX partition zero overflow".into()))?;
-        if end > self.part_len {
-            return Err(strata_blockio::Error::InvalidGeometry(format!(
-                "VHDX partition zero {offset}..{end} exceeds partition length {}",
-                self.part_len
-            )));
-        }
-        let disk_off = self
-            .part_offset
-            .checked_add(offset)
-            .ok_or_else(|| strata_blockio::Error::InvalidGeometry("VHDX partition zero disk offset overflow".into()))?;
-        self.backend.vhdx.zero_range(disk_off, len)?;
-        Ok(())
-    }
-
-    fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
-        self.check_cancel()
     }
 }
 
 impl RawDiskBackend for DiskVhdxBackend {
-    type PartitionTarget<'a> = VhdxPartitionSliceTarget<'a>;
+    type PartitionTarget<'a> = PartitionSliceTarget<'a, Self>;
 
     fn disk_size_bytes(&self) -> u64 {
         self.vhdx.virtual_disk_size()
@@ -1420,42 +1307,20 @@ impl RawDiskBackend for DiskVhdxBackend {
     }
 
     fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
-        let sector = u64::from(self.vhdx.logical_sector_size());
-        let disk_size = self.vhdx.virtual_disk_size();
-        let pri_bytes = (gpt_first_usable_lba(self.vhdx.logical_sector_size()) * sector).min(disk_size);
-        self.vhdx.zero_range(0, pri_bytes).context("zeroing VHDX primary partition table region")?;
-        let bkp_bytes = (gpt_backup_reserved_sectors(self.vhdx.logical_sector_size()) * sector).min(disk_size);
-        self.vhdx.zero_range(disk_size - bkp_bytes, bkp_bytes).context("zeroing VHDX backup GPT region")?;
+        for (off, len) in gpt_wipe_ranges(self.vhdx.logical_sector_size(), self.vhdx.virtual_disk_size()) {
+            self.vhdx.zero_range(off, len).context("zeroing VHDX partition table region")?;
+        }
         self.flush()
     }
 
     fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
-        let end = part.end_offset()?;
-        ensure!(
-            end <= self.vhdx.virtual_disk_size(),
-            "partition {:?} ({}..{end}) exceeds VHDX virtual disk size {}",
-            part.part_name,
-            part.start_offset,
-            self.vhdx.virtual_disk_size()
-        );
-        Ok(VhdxPartitionSliceTarget { backend: self, part_offset: part.start_offset, part_len: part.length_bytes })
+        let size = self.vhdx.virtual_disk_size();
+        PartitionSliceTarget::open(self, size, part)
     }
 
     fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
-        match layout.style {
-            PartitionStyle::Gpt => {
-                let tables = build_gpt_tables(layout, self.vhdx.virtual_disk_size())?;
-                self.vhdx.write_at(0, &tables.primary_region()).context("writing VHDX primary GPT region")?;
-                self.vhdx
-                    .write_at(tables.backup_entries_offset, &tables.backup_region())
-                    .context("writing VHDX backup GPT region")?;
-            }
-            PartitionStyle::Mbr => {
-                let mbr = build_mbr_sector(layout)?;
-                self.vhdx.write_at(0, &mbr).context("writing VHDX MBR sector")?;
-            }
-        }
-        Ok(())
+        let size = self.vhdx.virtual_disk_size();
+        write_layout_tables(layout, size, |off, data| self.vhdx.write_at(off, data))
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {
@@ -1466,102 +1331,14 @@ impl RawDiskBackend for DiskVhdxBackend {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::{Read, Seek, SeekFrom, Write};
 
-    use strata_blockio::hash::{GROUP_BLOCKS, HASH_ZERO, block_count, block_len, canonical_hash, group_hash};
-    use strata_blockio::pipe::ReadOp;
-    use strata_blockio::restore::{RestoreEvent, RestoreTransport, restore_delta, restore_full};
+    use strata_blockio::restore::{restore_delta, restore_full};
 
     use super::*;
     use crate::layout::{GPT_TYPE_ESP, format_guid};
-    use crate::plan::{DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, DiskRestoreTransport};
-
-    const TEST_BS: u32 = 65_536;
-
-    struct SliceTransport<'a>(&'a [u8]);
-
-    impl SliceTransport<'_> {
-        fn l0(&self) -> Vec<[u8; 16]> {
-            let bs = TEST_BS as usize;
-            let n = block_count(self.0.len() as u64, TEST_BS) as usize;
-            (0..n).map(|i| canonical_hash(&self.0[i * bs..((i + 1) * bs).min(self.0.len())])).collect()
-        }
-    }
-
-    impl RestoreTransport for SliceTransport<'_> {
-        fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
-            let l0 = self.l0();
-            let s = start_index as usize;
-            let c = count as usize;
-            if level == 0 {
-                Ok(l0[s..(s + c).min(l0.len())].to_vec())
-            } else {
-                let l1: Vec<[u8; 16]> = l0.chunks(GROUP_BLOCKS as usize).map(group_hash).collect();
-                Ok(l1[s..(s + c).min(l1.len())].to_vec())
-            }
-        }
-
-        fn stream_full(
-            &mut self,
-            on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
-        ) -> strata_blockio::Result<()> {
-            let sz = self.0.len() as u64;
-            on_event(RestoreEvent::Ready { size_bytes: sz, block_size: TEST_BS })?;
-            let l0 = self.l0();
-            let bs = TEST_BS as usize;
-            for (i, &h) in l0.iter().enumerate() {
-                let off = (i as u64) * u64::from(TEST_BS);
-                if h == HASH_ZERO {
-                    on_event(RestoreEvent::Op(ReadOp::Discard {
-                        offset: off,
-                        len: block_len(sz, TEST_BS, i as u64) as u64,
-                    }))?;
-                } else {
-                    let chunk = self.0[i * bs..((i + 1) * bs).min(self.0.len())].to_vec();
-                    on_event(RestoreEvent::Op(ReadOp::Extent { offset: off, hashes: vec![h], data: chunk }))?;
-                }
-            }
-            Ok(())
-        }
-
-        fn stream_ranges(
-            &mut self,
-            ranges: &[(u64, u32)],
-            on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
-        ) -> strata_blockio::Result<()> {
-            let sz = self.0.len() as u64;
-            on_event(RestoreEvent::Ready { size_bytes: sz, block_size: TEST_BS })?;
-            let l0 = self.l0();
-            let bs = TEST_BS as usize;
-            for &(start, count) in ranges {
-                for i in 0..count {
-                    let b = (start + u64::from(i)) as usize;
-                    let off = (b as u64) * u64::from(TEST_BS);
-                    let h = l0[b];
-                    if h == HASH_ZERO {
-                        on_event(RestoreEvent::Op(ReadOp::Discard {
-                            offset: off,
-                            len: block_len(sz, TEST_BS, b as u64) as u64,
-                        }))?;
-                    } else {
-                        let chunk = self.0[b * bs..((b + 1) * bs).min(self.0.len())].to_vec();
-                        on_event(RestoreEvent::Op(ReadOp::Extent { offset: off, hashes: vec![h], data: chunk }))?;
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-
-    struct MapDiskTransport(BTreeMap<String, Vec<u8>>);
-
-    impl DiskRestoreTransport for MapDiskTransport {
-        type PartTransport<'a> = SliceTransport<'a>;
-
-        fn partition_transport(&mut self, part_name: &str) -> anyhow::Result<Self::PartTransport<'_>> {
-            let data = self.0.get(part_name).ok_or_else(|| anyhow::anyhow!("missing partition {part_name}"))?;
-            Ok(SliceTransport(data.as_slice()))
-        }
-    }
+    use crate::plan::test_mock::{MemDiskTransport, MemPartTransport};
+    use crate::plan::{DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions};
 
     #[test]
     fn crc32c_matches_rfc3720_and_guids_match_spec() {
@@ -1694,11 +1471,11 @@ mod tests {
         vol_v1[vol_size - 512..].fill(0x99);
 
         let mut target = VolumeVhdxTarget::new(&path, 512, Arc::clone(&cancel));
-        let st1 = restore_full(&mut SliceTransport(&vol_v1), &mut target).unwrap();
+        let st1 = restore_full(&mut MemPartTransport::new(&vol_v1), &mut target).unwrap();
         assert_eq!(st1.size_bytes, vol_size as u64);
         assert_eq!(target.virtual_disk_size(), 5 * ONE_MIB);
         strata_blockio::restore::verify_target(
-            &mut SliceTransport(&vol_v1),
+            &mut MemPartTransport::new(&vol_v1),
             &mut target,
             st1.size_bytes,
             st1.block_size,
@@ -1727,12 +1504,12 @@ mod tests {
         vol_v2[2 * ONE_MIB as usize..2 * ONE_MIB as usize + 65_536].fill(0x55);
 
         let mut target2 = VolumeVhdxTarget::new(&path, 512, Arc::clone(&cancel));
-        let st2 = restore_delta(&mut SliceTransport(&vol_v2), &mut target2).unwrap();
+        let st2 = restore_delta(&mut MemPartTransport::new(&vol_v2), &mut target2).unwrap();
         assert_eq!(st2.blocks_written, 1);
         assert_eq!(st2.blocks_discarded, 1);
         assert_eq!(st2.blocks_unchanged, 46);
         strata_blockio::restore::verify_target(
-            &mut SliceTransport(&vol_v2),
+            &mut MemPartTransport::new(&vol_v2),
             &mut target2,
             st2.size_bytes,
             st2.block_size,
@@ -1825,6 +1602,23 @@ mod tests {
         f.write_all(&zero_p83_meta).unwrap();
         drop(f);
         assert!(VhdxFile::open_existing(&p_zero_p83).is_err());
+
+        // 6. BAT payload overlapping a fixed region (BAT at 3 MiB) rejected.
+        let p_bat_overlap = make_valid("bat_overlap_region.vhdx", 512);
+        let f = OpenOptions::new().read(true).write(true).open(&p_bat_overlap).unwrap();
+        f.set_len(6 * ONE_MIB).unwrap();
+        file_write_all_at(&f, BAT_OFFSET, &(PAYLOAD_BLOCK_FULLY_PRESENT | (3 * ONE_MIB)).to_le_bytes()).unwrap();
+        drop(f);
+        assert!(VhdxFile::open_existing(&p_bat_overlap).is_err());
+
+        // 7. Two BAT payload blocks partially overlapping each other (4..6 MiB vs 5..7 MiB) rejected.
+        let p_blk_overlap = make_valid("bat_overlap_blocks.vhdx", 512);
+        let f = OpenOptions::new().read(true).write(true).open(&p_blk_overlap).unwrap();
+        f.set_len(8 * ONE_MIB).unwrap();
+        file_write_all_at(&f, BAT_OFFSET, &(PAYLOAD_BLOCK_FULLY_PRESENT | (4 * ONE_MIB)).to_le_bytes()).unwrap();
+        file_write_all_at(&f, BAT_OFFSET + 8, &(PAYLOAD_BLOCK_FULLY_PRESENT | (5 * ONE_MIB)).to_le_bytes()).unwrap();
+        drop(f);
+        assert!(VhdxFile::open_existing(&p_blk_overlap).is_err());
     }
 
     #[test]
@@ -1900,7 +1694,7 @@ mod tests {
             run_post_restore: false,
         };
         let st_full =
-            DiskRestoreEngine::restore(&mut backend, &mut MapDiskTransport(parts), &layout, &full_opts, &cancel)
+            DiskRestoreEngine::restore(&mut backend, &mut MemDiskTransport::new(parts), &layout, &full_opts, &cancel)
                 .unwrap();
         assert_eq!(st_full.partitions_restored, 2);
         assert!(st_full.total_verify.is_some());
@@ -1920,9 +1714,14 @@ mod tests {
             keep_guids: false,
             run_post_restore: false,
         };
-        let st_delta =
-            DiskRestoreEngine::restore(&mut backend2, &mut MapDiskTransport(parts2), &layout, &delta_opts, &cancel)
-                .unwrap();
+        let st_delta = DiskRestoreEngine::restore(
+            &mut backend2,
+            &mut MemDiskTransport::new(parts2),
+            &layout,
+            &delta_opts,
+            &cancel,
+        )
+        .unwrap();
         assert_eq!(st_delta.total_restore.blocks_written, 1);
         assert!(st_delta.total_restore.blocks_unchanged > 0);
         assert!(st_delta.total_verify.is_some());
