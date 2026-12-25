@@ -24,8 +24,8 @@ fuzz_target!(|data: &[u8]| {
         && let Ok(hdr) = ManifestHeader::decode(raw)
     {
         assert_eq!(&hdr.encode(), raw);
-        let _ = hdr.validate(MAGIC_L0);
-        let _ = hdr.validate(MAGIC_L1);
-        let _ = hdr.expected_file_len();
+        if hdr.validate(MAGIC_L0).is_ok() || hdr.validate(MAGIC_L1).is_ok() {
+            assert!(hdr.expected_file_len().is_ok());
+        }
     }
 });

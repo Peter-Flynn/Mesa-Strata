@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: CC0-1.0
+
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use strata_svc::opal_parse::parse_level0_discovery;

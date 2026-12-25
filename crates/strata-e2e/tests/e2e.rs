@@ -3,11 +3,12 @@
 //! End-to-end tests: zfsd (data + admin sockets), isolated sandboxed netd workers over
 //! pre-connected zfsd sockets, and client ZFS + unprivileged network halves over two fake pools.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -172,6 +173,18 @@ fn quiet() -> String {
     std::env::var("E2E_SERVER_LOG").unwrap_or_else(|_| "error".into())
 }
 
+thread_local! {
+    static TEST_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn log_test_line(line: String) {
+    TEST_LOG.with(|buf| buf.borrow_mut().push(line));
+}
+
+fn take_test_log() -> Vec<String> {
+    TEST_LOG.with(|buf| std::mem::take(&mut *buf.borrow_mut()))
+}
+
 struct World {
     dir: tempfile::TempDir,
     port: u16,
@@ -182,7 +195,7 @@ struct World {
     acceptor: Option<std::thread::JoinHandle<()>>,
     netds: Arc<Mutex<Vec<Child>>>,
     stop: Arc<AtomicBool>,
-    env: Vec<(String, String)>,
+    env: Arc<Mutex<Vec<(String, String)>>>,
     server_cfg: serde_json::Value,
 }
 
@@ -234,7 +247,7 @@ impl World {
             acceptor: None,
             netds: Arc::new(Mutex::new(Vec::new())),
             stop: Arc::new(AtomicBool::new(false)),
-            env: Vec::new(),
+            env: Arc::new(Mutex::new(Vec::new())),
             server_cfg: cfg,
         };
         w.write_server_cfg()?;
@@ -284,16 +297,20 @@ impl World {
         let admin_sock = self.path("admin.sock");
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_file(&admin_sock);
+        let env = self.env.lock().unwrap().clone();
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.env(ROLE, "zfsd")
             .env("RUST_LOG", quiet())
             .env("STRATA_E2E_CFG", self.path("server.json"))
             .env("STRATA_E2E_ZFS", self.path("server-zfs"))
-            .envs(self.env.iter().map(|(a, b)| (a, b)))
+            .envs(env)
             .stdin(Stdio::null());
         self.zfsd = Some(cmd.spawn()?);
         let t = Instant::now();
         while !sock.exists() || !admin_sock.exists() {
+            if let Some(status) = self.zfsd.as_mut().unwrap().try_wait()? {
+                bail!("zfsd exited before creating sockets ({status})");
+            }
             ensure!(t.elapsed() < Duration::from_secs(10), "zfsd did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -304,7 +321,7 @@ impl World {
         let netds = self.netds.clone();
         let stop = self.stop.clone();
         let sock = self.path("zfsd.sock");
-        let env_file = self.path("netd.env");
+        let env_shared = self.env.clone();
         let exe = std::env::current_exe().unwrap();
         self.acceptor = Some(std::thread::spawn(move || {
             for conn in listener.incoming() {
@@ -313,11 +330,7 @@ impl World {
                 }
                 let Ok(tcp) = conn else { continue };
                 let Ok(zfsd_sock) = LocalSock::connect(&sock) else { continue };
-                let mut env: Vec<(String, String)> = std::fs::read_to_string(&env_file)
-                    .unwrap_or_default()
-                    .lines()
-                    .filter_map(|l| l.split_once('=').map(|(a, b)| (a.to_string(), b.to_string())))
-                    .collect();
+                let mut env = env_shared.lock().unwrap().clone();
                 env.push(("RUST_LOG".into(), quiet()));
                 if let Ok(c) = strata_netd::spawn_worker(&exe, &["netd-worker"], &tcp, &zfsd_sock, &env) {
                     netds.lock().unwrap().push(c);
@@ -326,19 +339,17 @@ impl World {
         }));
     }
 
-    fn set_env(&mut self, env: &[(&str, &str)]) -> anyhow::Result<()> {
-        self.env = env.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        let text: String = self.env.iter().map(|(a, b)| format!("{a}={b}\n")).collect();
-        std::fs::write(self.path("netd.env"), text)?;
-        Ok(())
+    fn set_env(&self, env: &[(&str, &str)]) {
+        *self.env.lock().unwrap() = env.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     }
 
     fn client_cmd(&self, cfg: &str, args: &[&str]) -> anyhow::Result<(ExitStatus, String, String)> {
+        let env = self.env.lock().unwrap().clone();
         let out = Command::new(std::env::current_exe()?)
             .env(ROLE, "client")
             .env("STRATA_E2E_CFG", self.path(cfg))
             .env("STRATA_E2E_ZFS", self.path("client-zfs"))
-            .envs(self.env.iter().map(|(a, b)| (a, b)))
+            .envs(env)
             .args(args)
             .stdin(Stdio::null())
             .output()?;
@@ -349,13 +360,55 @@ impl World {
         ))
     }
 
+    fn client_ok(&self, cfg: &str, args: &[&str]) -> anyhow::Result<(String, String)> {
+        let (st, out, err) = self.client_cmd(cfg, args)?;
+        ensure!(st.success(), "client {args:?} failed ({st}):\nstdout={out}\nstderr={err}");
+        Ok((out, err))
+    }
+
+    fn client_err(&self, cfg: &str, args: &[&str]) -> anyhow::Result<String> {
+        let (st, out, err) = self.client_cmd(cfg, args)?;
+        ensure!(!st.success(), "client {args:?} unexpectedly succeeded:\nstdout={out}\nstderr={err}");
+        Ok(err)
+    }
+
+    fn seed(&self, key_file: &str) -> anyhow::Result<Ed25519Seed> {
+        let text = std::fs::read_to_string(self.path(key_file))?;
+        Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)
+    }
+
+    fn issue_token(&self) -> anyhow::Result<String> {
+        Ok(admin::issue_restore_token(&self.path("admin.sock"), "nas", 300)?.as_str().to_string())
+    }
+
+    fn connect(
+        &self,
+        seed: &Ed25519Seed,
+    ) -> anyhow::Result<(strata_proto::session::Session, strata_proto::crypto::Role)> {
+        let tcp = TcpStream::connect(("127.0.0.1", self.port))?;
+        let server_pk = self.server_pubkey;
+        let (sess, role) = strata_proto::hs::client_handshake(
+            tcp,
+            server_pk,
+            "nas",
+            strata_proto::session::Compression::Fast,
+            2,
+            Some(Duration::from_secs(15)),
+            |ekm, nonce| {
+                let msg = strata_proto::crypto::client_auth_message(&server_pk, ekm, nonce);
+                let sig = seed.sign(&*msg);
+                Ok((seed.public_key().0, sig))
+            },
+        )?;
+        Ok((sess, role))
+    }
+
     fn backup(&self) -> anyhow::Result<String> {
         self.backup_as("nas.json", "home")
     }
 
     fn backup_as(&self, cfg: &str, source: &str) -> anyhow::Result<String> {
-        let (st, out, err) = self.client_cmd(cfg, &["backup", source])?;
-        ensure!(st.success(), "backup failed ({st}):\n{err}");
+        let (out, _) = self.client_ok(cfg, &["backup", source])?;
         Ok(out.trim().to_string())
     }
 
@@ -436,9 +489,7 @@ impl World {
     }
 
     fn replace_with(&self, snapshot: &str, target: &str) -> anyhow::Result<()> {
-        let (st, _, err) =
-            self.client_cmd("nas.json", &["restore", "home", snapshot, "--target", target, "--replace"])?;
-        ensure!(st.success(), "restore --replace {snapshot}: {err}");
+        self.client_ok("nas.json", &["restore", "home", snapshot, "--target", target, "--replace"])?;
         Ok(())
     }
 }
@@ -479,8 +530,8 @@ fn t_full_then_incremental() -> anyhow::Result<()> {
     ensure!(snaps[1].props.get("strata:gen").map(String::as_str) == Some("2"), "{:?}", snaps[1].props);
     ensure!(snaps[1].props.get("strata:interval").map(String::as_str) == Some("3600"));
     ensure!(w.server.get_prop(w.server_ds(), "readonly")?.as_deref() == Some("on"));
-    let (st, out, err) = w.client_cmd("nas.json", &["sources"])?;
-    ensure!(st.success() && out.contains("home") && out.contains("Dataset"), "sources: {out}{err}");
+    let (out, err) = w.client_ok("nas.json", &["sources"])?;
+    ensure!(out.contains("home") && out.contains("Dataset"), "sources: {out}{err}");
     Ok(())
 }
 
@@ -492,16 +543,16 @@ fn t_auth_rotation_and_no_lockout() -> anyhow::Result<()> {
     let bad_seed = Ed25519Seed::generate();
     admin::write_private_key(&w.path("bad.key"), &bad_seed)?;
     for _ in 0..3 {
-        let (st, _, err) = w.client_cmd("nas.json", &["--key-file", w.path("bad.key").to_str().unwrap(), "sources"])?;
-        ensure!(!st.success() && err.contains("AuthFailed"), "expected AuthFailed: {err}");
+        let err = w.client_err("nas.json", &["--key-file", w.path("bad.key").to_str().unwrap(), "sources"])?;
+        ensure!(err.contains("AuthFailed"), "expected AuthFailed: {err}");
     }
 
     // Wrong pinned server public key fails TLS 1.3 RPK verification.
     let wrong_server_pk = Ed25519Seed::generate().public_key();
     w.write_client_cfg("wrong-srv.json", "nas", wrong_server_pk, Some(w.path("nas.key")), serde_json::json!({}))?;
-    let (st, _, err) = w.client_cmd("wrong-srv.json", &["sources"])?;
+    let err = w.client_err("wrong-srv.json", &["sources"])?;
     ensure!(
-        !st.success() && (err.contains("UnknownIssuer") || err.contains("invalid peer certificate")),
+        err.contains("UnknownIssuer") || err.contains("invalid peer certificate"),
         "expected TLS pin failure: {err}"
     );
 
@@ -509,9 +560,9 @@ fn t_auth_rotation_and_no_lockout() -> anyhow::Result<()> {
     let g1 = w.backup()?;
     ensure!(g1.ends_with("-g1"), "{g1}");
     w.client.write_object("rpool/home", 1, b"rotated")?;
-    let (st, out, err) =
-        w.client_cmd("nas.json", &["--key-file", w.path("nas2.key").to_str().unwrap(), "backup", "home"])?;
-    ensure!(st.success() && out.trim().ends_with("-g2"), "rotated key failed: {out}{err}");
+    let (out, err) =
+        w.client_ok("nas.json", &["--key-file", w.path("nas2.key").to_str().unwrap(), "backup", "home"])?;
+    ensure!(out.trim().ends_with("-g2"), "rotated key failed: {out}{err}");
     w.check_converged()?;
     Ok(())
 }
@@ -523,30 +574,28 @@ fn t_restore_only_offline_and_ephemeral_token() -> anyhow::Result<()> {
     let expected = w.client.content("rpool/home")?;
 
     let rec_str = w.path("nas-recovery.key").to_string_lossy().into_owned();
-    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let token = w.issue_token()?;
     w.write_client_cfg("tok.json", "nas", w.server_pubkey, None, serde_json::json!({}))?;
 
     for (label, cfg, flag, val, target, rep_target) in [
         ("recovery", "nas.json", "--key-file", rec_str.as_str(), "rpool/rec-offline", "rpool/rec-rep"),
         ("token", "tok.json", "--restore-token", token.as_str(), "rpool/rec-tok", "rpool/tok-rep"),
     ] {
-        let (st, out, err) = w.client_cmd(cfg, &[flag, val, "sources"])?;
-        ensure!(st.success() && out.contains("home"), "{label} sources: {out}{err}");
-        let (st, _, err) = w.client_cmd(cfg, &[flag, val, "backup", "home"])?;
-        ensure!(!st.success() && err.contains("Forbidden"), "{label} backup must be Forbidden: {err}");
-        let (st, _, err) = w.client_cmd(cfg, &[flag, val, "restore", "home", &snap, "--target", target])?;
-        ensure!(st.success(), "{label} restore failed: {err}");
+        let (out, err) = w.client_ok(cfg, &[flag, val, "sources"])?;
+        ensure!(out.contains("home"), "{label} sources: {out}{err}");
+        let err = w.client_err(cfg, &[flag, val, "backup", "home"])?;
+        ensure!(err.contains("Forbidden"), "{label} backup must be Forbidden: {err}");
+        w.client_ok(cfg, &[flag, val, "restore", "home", &snap, "--target", target])?;
         ensure!(w.client.content(target)? == expected);
-        let (st, _, err) =
-            w.client_cmd(cfg, &[flag, val, "restore", "home", &snap, "--target", rep_target, "--replace"])?;
-        ensure!(!st.success() && err.contains("ReadWrite"), "{label} --replace must be refused: {err}");
+        let err = w.client_err(cfg, &[flag, val, "restore", "home", &snap, "--target", rep_target, "--replace"])?;
+        ensure!(err.contains("ReadWrite"), "{label} --replace must be refused: {err}");
         ensure!(!w.client.exists(rep_target)?, "{label} --replace must not create target");
     }
 
     // Revoking immediately invalidates the ephemeral token.
     admin::revoke_restore_tokens(&w.path("admin.sock"), "nas")?;
-    let (st, _, err) = w.client_cmd("tok.json", &["--restore-token", &token, "sources"])?;
-    ensure!(!st.success() && err.contains("AuthFailed"), "revoked token must fail: {err}");
+    let err = w.client_err("tok.json", &["--restore-token", &token, "sources"])?;
+    ensure!(err.contains("AuthFailed"), "revoked token must fail: {err}");
     Ok(())
 }
 
@@ -590,8 +639,7 @@ fn t_snapshot_pattern() -> anyhow::Result<()> {
     let head = w.server_snaps()?.last().unwrap().clone();
     ensure!(head.guid == snaps[2].guid, "server head is autosnap_2");
 
-    let (st, out, err) = w.client_cmd("pat.json", &["restore", "home", &head.name, "--target", "rpool/home-r"])?;
-    ensure!(st.success(), "restore: {err}");
+    let (out, err) = w.client_ok("pat.json", &["restore", "home", &head.name, "--target", "rpool/home-r"])?;
     ensure!(out.trim() == "rpool/home-r");
     let origin = w.client.get_prop("rpool/home-r", "origin")?;
     ensure!(
@@ -609,12 +657,11 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
     let before = w.client.content("rpool/home")?;
     w.client.write_object("rpool/home", 1, b"oops")?;
     w.backup()?;
-    let (st, _, err) = w.client_cmd("nas.json", &["restore", "home", "strata-20000101T000000Z-g9"])?;
-    ensure!(!st.success() && err.contains("no snapshot"), "{err}");
-    let (st, _, err) = w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home", "--replace"])?;
-    ensure!(!st.success() && err.contains("omit --target"), "{err}");
-    let (st, out, err) = w.client_cmd("nas.json", &["restore", "home", &first])?;
-    ensure!(st.success(), "restore: {err}");
+    let err = w.client_err("nas.json", &["restore", "home", "strata-20000101T000000Z-g9"])?;
+    ensure!(err.contains("no snapshot"), "{err}");
+    let err = w.client_err("nas.json", &["restore", "home", &first, "--target", "rpool/home", "--replace"])?;
+    ensure!(err.contains("omit --target"), "{err}");
+    let (out, _) = w.client_ok("nas.json", &["restore", "home", &first])?;
     ensure!(out.trim() == "rpool/home-restore-g1", "{out}");
     ensure!(w.client.content("rpool/home-restore-g1")? == before);
 
@@ -625,24 +672,20 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
         &[("mountpoint", "/srv/home"), ("com.example:tag", "kept"), ("keylocation", "prompt")],
     )?;
     w.client.create("rpool/home/child", &[])?;
-    let (st, _, err) =
-        w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home2", "--replace"])?;
-    ensure!(!st.success() && err.contains("child datasets"), "children must refuse: {err}");
+    let err = w.client_err("nas.json", &["restore", "home", &first, "--target", "rpool/home2", "--replace"])?;
+    ensure!(err.contains("child datasets"), "children must refuse: {err}");
     ensure!(!w.client.exists("rpool/home2")?, "nothing restored when refused");
     w.client.destroy_recursive("rpool/home/child")?;
 
     w.client.set_props("rpool/home", &[("fake:busy", "on")])?;
-    let (st, _, err) =
-        w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home3", "--replace"])?;
-    ensure!(!st.success() && err.contains("nothing was changed"), "busy must refuse: {err}");
+    let err = w.client_err("nas.json", &["restore", "home", &first, "--target", "rpool/home3", "--replace"])?;
+    ensure!(err.contains("nothing was changed"), "busy must refuse: {err}");
     ensure!(w.client.content("rpool/home")?[&1] == b"oops", "original untouched");
     ensure!(w.client.get_prop("rpool/home", "canmount")?.is_none(), "canmount untouched");
     ensure!(w.client.exists("rpool/home3")?, "restored copy left for the user");
     w.client.set_props("rpool/home", &[("fake:busy", "off")])?;
 
-    let (st, _, err) =
-        w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home2", "--replace"])?;
-    ensure!(st.success(), "replace: {err}");
+    w.replace_with(&first, "rpool/home2")?;
     ensure!(w.client.content("rpool/home")? == before);
     ensure!(w.client.get_prop("rpool/home", "mounted")?.as_deref() == Some("yes"), "mounted dataset remounted");
     ensure!(w.client.get_prop("rpool/home", "mountpoint")?.as_deref() == Some("/srv/home"), "mountpoint carried over");
@@ -661,9 +704,7 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
     // Replacing an already-unmounted dataset must skip `zfs unmount`, stay unmounted, and preserve delegations.
     w.client.unmount("rpool/home")?;
     ensure!(w.client.get_prop("rpool/home", "mounted")?.as_deref() == Some("no"));
-    let (st, _, err) =
-        w.client_cmd("nas.json", &["restore", "home", &first, "--target", "rpool/home-unmounted", "--replace"])?;
-    ensure!(st.success(), "replace on unmounted dataset failed: {err}");
+    w.replace_with(&first, "rpool/home-unmounted")?;
     ensure!(w.client.get_prop("rpool/home", "mounted")?.as_deref() == Some("no"), "unmounted dataset stays unmounted");
     ensure!(w.client.local_allows("rpool/home")? == expected_allows, "delegations preserved on unmounted replace");
     Ok(())
@@ -691,9 +732,7 @@ fn t_replace_incremental_clone_promotes_and_preserves_allows() -> anyhow::Result
     w.client.write_object("rpool/home", 9, b"corrupted")?;
 
     // Restoring g2 finds local @autosnap_1_hourly and receives incrementally as a clone.
-    let (st, _, err) =
-        w.client_cmd("pat.json", &["restore", "home", &g2, "--target", "rpool/home-inc", "--replace"])?;
-    ensure!(st.success(), "incremental clone replace failed: {err}");
+    w.client_ok("pat.json", &["restore", "home", &g2, "--target", "rpool/home-inc", "--replace"])?;
     ensure!(w.client.content("rpool/home")? == expected_data);
     ensure!(w.client.get_prop("rpool/home", "origin")?.is_none(), "replaced clone must be promoted");
     ensure!(w.client.local_allows("rpool/home")? == expected_allows, "delegations preserved across clone replace");
@@ -709,15 +748,12 @@ fn t_replace_incremental_clone_promotes_and_preserves_allows() -> anyhow::Result
     w.client.write_object("rpool/home", 10, b"v3")?;
     w.client.snapshot(&["rpool/home@autosnap_3_hourly".into()], &[])?;
     w.backup_as("pat.json", "home")?;
-    let (st, _, err) =
-        w.client_cmd("pat.json", &["restore", "home", &g2, "--target", "rpool/home-rb2", "--replace"])?;
-    ensure!(st.success(), "rebase replace to g2 failed: {err}");
+    w.client_ok("pat.json", &["restore", "home", &g2, "--target", "rpool/home-rb2", "--replace"])?;
     w.client.write_object("rpool/home", 11, b"v4-branch")?;
     w.client.snapshot(&["rpool/home@autosnap_4_hourly".into()], &[])?;
     let g4 = w.backup_as("pat.json", "home")?;
     ensure!(g4.ends_with("-g4") && w.server.exists("tank/strata/nas/ds/home.g4")?, "expected sibling home.g4: {g4}");
-    let (st, out, err) = w.client_cmd("pat.json", &["restore", "home", &g4, "--target", "rpool/home-not-ancestor"])?;
-    ensure!(st.success(), "NotAncestor full-restore fallback failed: {err}");
+    let (out, err) = w.client_ok("pat.json", &["restore", "home", &g4, "--target", "rpool/home-not-ancestor"])?;
     ensure!(out.trim() == "rpool/home-not-ancestor", "{out}");
     ensure!(err.contains("is not an ancestor of"), "expected NotAncestor fallback log: {err}");
     ensure!(w.client.get_prop("rpool/home-not-ancestor", "origin")?.is_none(), "fallback must be a full restore");
@@ -726,13 +762,12 @@ fn t_replace_incremental_clone_promotes_and_preserves_allows() -> anyhow::Result
 }
 
 fn t_resume_after_interrupted_stream() -> anyhow::Result<()> {
-    let mut w = World::new()?;
+    let w = World::new()?;
     fill(&w.client, "rpool/home", 7, 30, 200_000)?;
-    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")])?;
-    let (st, _, _) = w.client_cmd("nas.json", &["backup", "home"])?;
-    ensure!(!st.success(), "backup should have been cut off");
+    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")]);
+    w.client_err("nas.json", &["backup", "home"])?;
     w.reap_netds();
-    w.set_env(&[])?;
+    w.set_env(&[]);
     w.wait_for_partial(w.server_ds())?;
     let tok = w.server.get_prop(w.server_ds(), "receive_resume_token")?.unwrap();
     let tok = strata_zstream::token::ResumeToken::decode(&tok)?;
@@ -772,11 +807,11 @@ fn fault_points(w: &mut World, prepare: &dyn Fn(&World, usize) -> anyhow::Result
     let _ = std::fs::remove_file(&trace);
     prepare(w, 1000)?;
     w.power_cut();
-    w.set_env(&[("STRATA_FAULT_TRACE", trace.to_str().unwrap())])?;
+    w.set_env(&[("STRATA_FAULT_TRACE", trace.to_str().unwrap())]);
     w.start_zfsd()?;
     w.client.write_object("rpool/home", 50, b"trace run")?;
     w.backup()?;
-    w.set_env(&[])?;
+    w.set_env(&[]);
     let text = std::fs::read_to_string(&trace)?;
     let mut seen = BTreeSet::new();
     Ok(text.lines().filter(|l| seen.insert(l.to_string())).map(str::to_string).collect())
@@ -789,17 +824,17 @@ fn crash_loop(w: &mut World, prepare: &dyn Fn(&World, usize) -> anyhow::Result<(
     // Restart once to clear STRATA_FAULT_TRACE from zfsd; thereafter each iteration's post-crash
     // recovery leaves a clean env=[] zfsd running for the next iteration's prepare().
     w.power_cut();
-    w.set_env(&[])?;
+    w.set_env(&[]);
     w.start_zfsd()?;
     for (i, p) in points.iter().enumerate() {
         prepare(w, i)?;
         w.power_cut();
-        w.set_env(&[("STRATA_FAULT", p)])?;
+        w.set_env(&[("STRATA_FAULT", p)]);
         w.start_zfsd()?;
         w.client.write_object("rpool/home", 1, format!("change {i} before crash at {p}").as_bytes())?;
         let (st, _, _) = w.client_cmd("nas.json", &["backup", "home"])?;
         w.power_cut();
-        w.set_env(&[])?;
+        w.set_env(&[]);
         w.start_zfsd()?;
         w.client.write_object("rpool/home", 2, format!("change {i} after crash at {p}").as_bytes())?;
         let r = w.backup().and_then(|_| w.check_converged());
@@ -807,7 +842,7 @@ fn crash_loop(w: &mut World, prepare: &dyn Fn(&World, usize) -> anyhow::Result<(
         r.with_context(|| format!("did not converge after a crash at {p}"))?;
     }
     for (p, ok) in &results {
-        eprintln!("    crash at {p:<28} first run {}", if *ok { "completed" } else { "died" });
+        log_test_line(format!("    crash at {p:<28} first run {}", if *ok { "completed" } else { "died" }));
     }
     Ok(())
 }
@@ -841,12 +876,10 @@ fn t_crash_inside_replace() -> anyhow::Result<()> {
         let first = w.backup()?;
         w.client.write_object("rpool/home", 1, b"newer")?;
         w.backup()?;
-        w.set_env(&[("STRATA_FAULT", point)])?;
-        let (st, _, _) =
-            w.client_cmd("nas.json", &["restore", "home", &first, "--target", &format!("rpool/rb{i}"), "--replace"])?;
-        ensure!(!st.success(), "restore should have died at {point}");
+        w.set_env(&[("STRATA_FAULT", point)]);
+        w.client_err("nas.json", &["restore", "home", &first, "--target", &format!("rpool/rb{i}"), "--replace"])?;
         w.power_cut();
-        w.set_env(&[])?;
+        w.set_env(&[]);
         w.start_zfsd()?;
         w.client.write_object("rpool/home", 2, b"after")?;
         w.backup().with_context(|| format!("backup after a crash at {point}"))?;
@@ -857,7 +890,7 @@ fn t_crash_inside_replace() -> anyhow::Result<()> {
 }
 
 fn t_rebase_after_replace() -> anyhow::Result<()> {
-    let mut w = World::with(|c| {
+    let w = World::with(|c| {
         c["defaults"]["keep"] = serde_json::json!(3);
         c["defaults"]["dailies"] = serde_json::json!(0);
     })?;
@@ -869,11 +902,10 @@ fn t_rebase_after_replace() -> anyhow::Result<()> {
 
     // Leave a stale partial receive token on `home` before rebasing; `set_rebase` must clear it.
     fill(&w.client, "rpool/home", 9, 20, 150_000)?;
-    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")])?;
-    let (st, _, _) = w.client_cmd("nas.json", &["backup", "home"])?;
-    ensure!(!st.success(), "pre-rebase backup should have been cut off");
+    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")]);
+    w.client_err("nas.json", &["backup", "home"])?;
     w.reap_netds();
-    w.set_env(&[])?;
+    w.set_env(&[]);
     w.wait_for_partial("tank/strata/nas/ds/home")?;
 
     w.replace_with(&names[1], "rpool/rb")?;
@@ -885,11 +917,10 @@ fn t_rebase_after_replace() -> anyhow::Result<()> {
 
     // Interrupt the full rebase stream mid-way into `home.g5`: marker must remain set until commit.
     fill(&w.client, "rpool/home", 12, 20, 150_000)?;
-    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")])?;
-    let (st, _, _) = w.client_cmd("nas.json", &["backup", "home"])?;
-    ensure!(!st.success(), "rebase full send should have been cut off");
+    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")]);
+    w.client_err("nas.json", &["backup", "home"])?;
     w.reap_netds();
-    w.set_env(&[])?;
+    w.set_env(&[]);
     w.wait_for_partial("tank/strata/nas/ds/home.g5")?;
     ensure!(
         w.server.get_prop("tank/strata/nas/ds", "strata:rebase:home")?.is_some(),
@@ -911,11 +942,10 @@ fn t_rebase_after_replace() -> anyhow::Result<()> {
     w.backup()?;
     w.check_converged()?;
     ensure!(!w.server.exists("tank/strata/nas/ds/home")?, "abandoned sibling destroyed once its snapshots were pruned");
-    let (st, out, err) = w.client_cmd("nas.json", &["sources"])?;
-    ensure!(st.success() && out.matches("home").count() == 1, "sources: {out}{err}");
+    let (out, err) = w.client_ok("nas.json", &["sources"])?;
+    ensure!(out.matches("home").count() == 1, "sources: {out}{err}");
     let latest = w.server_snaps()?.last().unwrap().name.clone();
-    let (st, _, err) = w.client_cmd("nas.json", &["restore", "home", &latest, "--target", "rpool/check"])?;
-    ensure!(st.success(), "{err}");
+    w.client_ok("nas.json", &["restore", "home", &latest, "--target", "rpool/check"])?;
     ensure!(w.client.content("rpool/check")? == w.client.content("rpool/home")?);
 
     w.replace_with(&latest, "rpool/rb-head")?;
@@ -976,7 +1006,7 @@ fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
         Ok(sw.end()?)
     };
 
-    let mut w = World::new()?;
+    let w = World::new()?;
     let cfg = ClientConfig::load(&w.path("nas.json"))?;
     let seed = cfg.read_seed(None, None, None)?;
 
@@ -992,11 +1022,10 @@ fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
     ensure!(!w.server.exists(w.server_ds())?, "fresh rejected receive left a dataset behind");
 
     fill(&w.client, "rpool/home", 12, 30, 200_000)?;
-    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")])?;
-    let (st, _, _) = w.client_cmd("nas.json", &["backup", "home"])?;
-    ensure!(!st.success(), "backup should have been cut off");
+    w.set_env(&[("STRATA_FAULT", "netd.receive.midstream")]);
+    w.client_err("nas.json", &["backup", "home"])?;
     w.reap_netds();
-    w.set_env(&[])?;
+    w.set_env(&[]);
     w.wait_for_partial(w.server_ds())?;
     let tok_before = w.server.get_prop(w.server_ds(), "receive_resume_token")?.unwrap();
     let r = send_stream(&cfg, &seed, "home", false, bad_spill_stream(0x9999)?)?;
@@ -1072,34 +1101,6 @@ impl strata_blockio::resync::ResyncSink for WireSink<'_> {
             other => Err(strata_blockio::Error::Io(std::io::Error::other(format!("HashRange failed: {other:?}")))),
         }
     }
-}
-
-fn connect_block_session(
-    w: &World,
-    client_name: &str,
-    seed: &Ed25519Seed,
-) -> anyhow::Result<(strata_proto::session::Session, strata_proto::crypto::Role)> {
-    let tcp = TcpStream::connect(("127.0.0.1", w.port))?;
-    let server_pk = w.server_pubkey;
-    let (sess, role) = strata_proto::hs::client_handshake(
-        tcp,
-        server_pk,
-        client_name,
-        strata_proto::session::Compression::Fast,
-        2,
-        Some(Duration::from_secs(15)),
-        |ekm, nonce| {
-            let msg = strata_proto::crypto::client_auth_message(&server_pk, ekm, nonce);
-            let sig = seed.sign(&*msg);
-            Ok((seed.public_key().0, sig))
-        },
-    )?;
-    Ok((sess, role))
-}
-
-fn load_seed(path: &Path) -> anyhow::Result<Ed25519Seed> {
-    let text = std::fs::read_to_string(path)?;
-    Ed25519Seed::parse(&text).map_err(anyhow::Error::msg)
 }
 
 fn make_block_image(size: usize, bs: usize, seed_byte: u8) -> Vec<u8> {
@@ -1239,11 +1240,11 @@ fn check_block_files_mode(w: &World, ds: &str, want_mode: u32) -> anyhow::Result
 fn t_block_backup_hashrange_incremental_resize_and_restore() -> anyhow::Result<()> {
     use strata_proto::msg::{ErrorCode, Msg, RestoreMode, SourceKind};
     let w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let bs = 4096u32;
 
     let img1 = make_block_image(200_000, bs as usize, 0x11);
-    let (mut sess, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut sess, _) = w.connect(&rw_seed)?;
     let (s1, in_prog1, stats1) = block_backup_image(&mut sess, "disk0", &img1, bs, 64 * 1024)?;
     ensure!(!in_prog1, "initial backup should not report in_progress");
     ensure!(stats1.blocks_sent > 0 && stats1.checkpoints > 0, "expected blocks + checkpoints: {stats1:?}");
@@ -1362,23 +1363,23 @@ fn t_block_restore_only_enforcement() -> anyhow::Result<()> {
     use strata_proto::crypto::{RestoreToken, Role};
     use strata_proto::msg::{ErrorCode, Msg, RestoreMode};
     let w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
-    let rec_seed = load_seed(&w.path("nas-recovery.key"))?;
+    let rw_seed = w.seed("nas.key")?;
+    let rec_seed = w.seed("nas-recovery.key")?;
     let bs = 4096u32;
 
     let img1 = make_block_image(64 * 1024, bs as usize, 0x21);
     let mut img2 = img1.clone();
     img2[4096..8192].fill(0x99);
-    let (mut rw, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut rw, _) = w.connect(&rw_seed)?;
     let (s1, _, _) = block_backup_image(&mut rw, "disk0", &img1, bs, 256 * 1024)?;
     let (s2, _, _) = block_backup_image(&mut rw, "disk0", &img2, bs, 256 * 1024)?;
     drop(rw);
 
-    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let token = w.issue_token()?;
     let tok_seed = RestoreToken::parse(&token).map_err(anyhow::Error::msg)?.derive_seed();
 
     for (label, seed) in [("offline recovery key", rec_seed), ("ephemeral restore token", tok_seed)] {
-        let (mut s, role) = connect_block_session(&w, "nas", &seed)?;
+        let (mut s, role) = w.connect(&seed)?;
         ensure!(role == Role::RestoreOnly, "{label}: expected RestoreOnly, got {role:?}");
 
         match s.call_raw(&Msg::HashRange {
@@ -1421,11 +1422,11 @@ fn t_block_restore_only_enforcement() -> anyhow::Result<()> {
 fn t_block_hash_mismatch_aborts_without_commit() -> anyhow::Result<()> {
     use strata_proto::msg::{ErrorCode, Msg, RestoreMode};
     let w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let bs = 4096u32;
 
     {
-        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let (mut s, _) = w.connect(&rw_seed)?;
         ensure!(matches!(
             begin_block_backup(&mut s, "badblk", 16 * 1024, bs)?,
             Msg::Ready { head: None, in_progress: false, .. }
@@ -1440,7 +1441,7 @@ fn t_block_hash_mismatch_aborts_without_commit() -> anyhow::Result<()> {
     ensure!(!w.server.exists("tank/strata/nas/blk/badblk")?, "fresh failed block backup left dataset behind");
 
     let img1 = make_block_image(32 * 1024, bs as usize, 0x33);
-    let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut s, _) = w.connect(&rw_seed)?;
     let (s1, _, _) = block_backup_image(&mut s, "disk0", &img1, bs, 256 * 1024)?;
     ensure!(matches!(
         begin_block_backup(&mut s, "disk0", img1.len() as u64, bs)?,
@@ -1463,7 +1464,7 @@ fn t_block_hash_mismatch_aborts_without_commit() -> anyhow::Result<()> {
         "strata:in_progress not cleared after Validation failure"
     );
     check_block_files_mode(&w, "tank/strata/nas/blk/disk0", 0o400)?;
-    let (mut s2, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut s2, _) = w.connect(&rw_seed)?;
     let (restored, _, _, _) = block_restore_into(&mut s2, "disk0", &s1, RestoreMode::Full, Vec::new())?;
     ensure!(restored == img1, "S1 corrupted after failed second backup");
     Ok(())
@@ -1472,11 +1473,11 @@ fn t_block_hash_mismatch_aborts_without_commit() -> anyhow::Result<()> {
 fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()> {
     use strata_proto::msg::{Msg, RestoreMode};
     let mut w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let bs = 4096u32;
 
     let img1 = make_block_image(40 * 4096, bs as usize, 0x41);
-    let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut s, _) = w.connect(&rw_seed)?;
     let (s1, _, _) = block_backup_image(&mut s, "disk0", &img1, bs, 256 * 1024)?;
 
     let ds_dir = w.server.dataset_dir("tank/strata/nas/blk/disk0").context("missing disk0 dir")?;
@@ -1519,7 +1520,7 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
 
     let mut img2 = img1.clone();
     img2[20 * 4096..21 * 4096].fill(0xDD);
-    let (mut s2, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut s2, _) = w.connect(&rw_seed)?;
     let (server_gen, head, was_in_progress) = match begin_block_backup(&mut s2, "disk0", img2.len() as u64, bs)? {
         Msg::Ready { server_gen, head, in_progress, .. } => (server_gen, head, in_progress),
         other => bail!("expected Ready for resumed block backup, got {other:?}"),
@@ -1540,7 +1541,7 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
     ensure!(restored == img2, "resumed backup image corrupted (rollback or L1 rebuild failed)");
     drop(s2);
 
-    let (mut s3, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut s3, _) = w.connect(&rw_seed)?;
     ensure!(matches!(
         begin_block_backup(&mut s3, "disk0", img2.len() as u64, bs)?,
         Msg::Ready { in_progress: false, .. }
@@ -1553,7 +1554,7 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
     drop(s3);
     w.start_zfsd()?;
 
-    let (mut s4, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut s4, _) = w.connect(&rw_seed)?;
     ensure!(matches!(
         begin_block_backup(&mut s4, "disk0", img2.len() as u64, bs)?,
         Msg::Ready { in_progress: true, .. }
@@ -1572,7 +1573,7 @@ fn t_block_independent_sibling_rebase() -> anyhow::Result<()> {
     let w = World::with(|cfg| {
         cfg["defaults"] = serde_json::json!({"keep": 3, "dailies": 0});
     })?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let bs = 4096u32;
 
     let img1 = make_block_image(48 * 4096, bs as usize, 0x51);
@@ -1581,7 +1582,7 @@ fn t_block_independent_sibling_rebase() -> anyhow::Result<()> {
     let mut img3 = img2.clone();
     img3[10 * 4096..12 * 4096].fill(0x73);
 
-    let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+    let (mut s, _) = w.connect(&rw_seed)?;
     let (s1, _, _) = block_backup_image(&mut s, "disk0", &img1, bs, 256 * 1024)?;
     let (_s2, _, _) = block_backup_image(&mut s, "disk0", &img2, bs, 256 * 1024)?;
     let (s3, _, _) = block_backup_image(&mut s, "disk0", &img3, bs, 256 * 1024)?;
@@ -1686,6 +1687,50 @@ fn write_file_client_cfg(w: &World, cfg_name: &str, vm_path: &Path, open_sock: O
     Ok(())
 }
 
+struct OpenServerGuard {
+    sock_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OpenServerGuard {
+    fn start(sock_path: PathBuf, cfg_path: PathBuf) -> anyhow::Result<Self> {
+        let listener = LocalListener::bind(&sock_path)?;
+        let srv = strata_client::open_helper::OpenServer::new(cfg_path, rustix::process::geteuid().as_raw());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok(sock) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let _ = srv.serve_conn(&sock);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        Ok(Self { sock_path, stop, handle: Some(handle) })
+    }
+}
+
+impl Drop for OpenServerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = LocalSock::connect(&self.sock_path);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     let w = World::new()?;
     let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
@@ -1698,8 +1743,7 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     backdate_mtime(&vm_path, 10)?;
 
     // 1. Initial full backup.
-    let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
-    ensure!(st.success(), "initial file backup failed: {err}");
+    let (out, err) = w.client_ok("blk.json", &["backup", "vm1"])?;
     let s1 = out.trim().to_string();
     ensure!(s1.ends_with("-g1"), "expected -g1 snapshot, got {s1:?}");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "false");
@@ -1707,8 +1751,7 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
 
     // 2. Unchanged file older than 1 mtime+ctime tick skips cleanly (zero snapshot, zero blocks).
     wait_past_stat_tick(&vm_path)?;
-    let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
-    ensure!(st.success(), "stat-skip backup failed: {err}");
+    let (out, err) = w.client_ok("blk.json", &["backup", "vm1"])?;
     ensure!(out.trim().is_empty(), "expected stat skip with no snapshot, got {out:?}");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
     ensure!(parse_stat_field(&err, "BSTATS", "sent")? == "0");
@@ -1723,8 +1766,7 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     img2[19 * bs..20 * bs].fill(0xBB);
     img2[49 * bs..].fill(0x77);
     std::fs::write(&vm_path, &img2)?;
-    let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
-    ensure!(st.success(), "incremental file backup failed: {err}");
+    let (out, err) = w.client_ok("blk.json", &["backup", "vm1"])?;
     let s2 = out.trim().to_string();
     ensure!(s2.ends_with("-g2"), "expected -g2 snapshot, got {s2:?}");
     ensure!(
@@ -1737,16 +1779,14 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     let mut img3 = img2[..32 * bs + 5_000].to_vec();
     img3[32 * bs..].fill(0xCC);
     std::fs::write(&vm_path, &img3)?;
-    let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
-    ensure!(st.success(), "shrink file backup failed: {err}");
+    let (out, _) = w.client_ok("blk.json", &["backup", "vm1"])?;
     let s3 = out.trim().to_string();
     ensure!(s3.ends_with("-g3"), "expected -g3 snapshot, got {s3:?}");
 
     // 5. Full restores of s1, s2, s3 via --to match byte-for-byte.
     for (snap, expected) in [(&s1, &img1), (&s2, &img2), (&s3, &img3)] {
         let dst = w.path(&format!("full-{snap}.img"));
-        let (st, _, err) = w.client_cmd("blk.json", &["restore", "vm1", snap, "--to", dst.to_str().unwrap()])?;
-        ensure!(st.success(), "full restore {snap} failed: {err}");
+        w.client_ok("blk.json", &["restore", "vm1", snap, "--to", dst.to_str().unwrap()])?;
         ensure!(std::fs::read(&dst)? == *expected, "full restore {snap} content mismatch");
     }
 
@@ -1757,9 +1797,7 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     drifted[18 * bs..19 * bs].fill(0xE2); // non-zero locally, HASH_ZERO in s3 (punched locally, not fetched)
     drifted[26 * bs..27 * bs].fill(0xE3); // 1 modified non-zero block (must be fetched)
     std::fs::write(&delta_dst, &drifted)?;
-    let (st, _, err) =
-        w.client_cmd("blk.json", &["restore", "vm1", &s3, "--to", delta_dst.to_str().unwrap(), "--delta"])?;
-    ensure!(st.success(), "delta restore failed: {err}");
+    let (_, err) = w.client_ok("blk.json", &["restore", "vm1", &s3, "--to", delta_dst.to_str().unwrap(), "--delta"])?;
     ensure!(std::fs::read(&delta_dst)? == img3, "delta restore content mismatch");
     ensure!(parse_stat_field(&err, "RSTATS", "written")? == "2", "delta should fetch exactly 2 changed blocks: {err}");
     ensure!(parse_stat_field(&err, "RSTATS", "discarded")? == "1", "delta should punch 1 zero block locally: {err}");
@@ -1768,10 +1806,10 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     // 7. Role::RestoreOnly (offline recovery key & ephemeral restore token) delta restore works
     //    even without the source listed in client.json; backup is Forbidden.
     let rec_str = w.path("nas-recovery.key").to_string_lossy().into_owned();
-    let (st, _, err) = w.client_cmd("blk.json", &["--key-file", &rec_str, "backup", "vm1"])?;
-    ensure!(!st.success() && err.contains("Forbidden"), "RestoreOnly backup must fail: {err}");
+    let err = w.client_err("blk.json", &["--key-file", &rec_str, "backup", "vm1"])?;
+    ensure!(err.contains("Forbidden"), "RestoreOnly backup must fail: {err}");
 
-    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let token = w.issue_token()?;
     w.write_client_cfg("tok-blk.json", "nas", w.server_pubkey, None, serde_json::json!({}))?;
     for (label, cfg_name, auth_args) in [
         ("offline recovery key", "blk.json", vec!["--key-file", rec_str.as_str()]),
@@ -1782,8 +1820,7 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
         std::fs::write(&delta_dst, &local)?;
         let mut cmd_args = auth_args;
         cmd_args.extend(["restore", "vm1", &s3, "--to", delta_dst.to_str().unwrap(), "--delta"]);
-        let (st, _, err) = w.client_cmd(cfg_name, &cmd_args)?;
-        ensure!(st.success(), "{label} delta restore failed: {err}");
+        let (_, err) = w.client_ok(cfg_name, &cmd_args)?;
         ensure!(std::fs::read(&delta_dst)? == img3, "{label} delta restore mismatch");
         ensure!(parse_stat_field(&err, "RSTATS", "written")? == "1", "{label} fetched too many blocks: {err}");
     }
@@ -1798,12 +1835,7 @@ fn t_client_block_replace_and_rebase() -> anyhow::Result<()> {
     write_file_client_cfg(&w, "rep.json", &vm_path, Some(&open_sock))?;
 
     // Exercise real strata-open socket path alongside client+server --replace + rebase.
-    let listener = LocalListener::bind(&open_sock)?;
-    let open_srv =
-        Arc::new(strata_client::open_helper::OpenServer::new(w.path("rep.json"), rustix::process::geteuid().as_raw()));
-    std::thread::spawn(move || {
-        let _ = open_srv.serve_listener(listener);
-    });
+    let _open_srv = OpenServerGuard::start(open_sock, w.path("rep.json"))?;
 
     let img1 = make_block_image(20 * bs + 4_096, bs, 0x31);
     let mut img2 = img1.clone();
@@ -1820,13 +1852,12 @@ fn t_client_block_replace_and_rebase() -> anyhow::Result<()> {
 
     // Role::RestoreOnly --replace must fail BEFORE mutating the local file.
     let rec_str = w.path("nas-recovery.key").to_string_lossy().into_owned();
-    let (st, _, err) = w.client_cmd("rep.json", &["--key-file", &rec_str, "restore", "vm1", &s1, "--replace"])?;
-    ensure!(!st.success() && err.contains("--replace requires a ReadWrite key"), "expected RestoreOnly refusal: {err}");
+    let err = w.client_err("rep.json", &["--key-file", &rec_str, "restore", "vm1", &s1, "--replace"])?;
+    ensure!(err.contains("--replace requires a ReadWrite key"), "expected RestoreOnly refusal: {err}");
     ensure!(std::fs::read(&vm_path)? == img3, "RestoreOnly --replace mutated local file!");
 
     // ReadWrite --replace restores s1 into vm_path via delta and records server rebase.
-    let (st, _, err) = w.client_cmd("rep.json", &["restore", "vm1", &s1, "--replace"])?;
-    ensure!(st.success(), "ReadWrite --replace failed: {err}");
+    w.client_ok("rep.json", &["restore", "vm1", &s1, "--replace"])?;
     ensure!(std::fs::read(&vm_path)? == img1, "--replace did not restore s1 content");
     ensure!(w.server.get_prop("tank/strata/nas/blk", "strata:rebase:vm1")?.is_some());
     ensure!(!w.path("client-state/vm1.stat.json").exists(), "--replace should invalidate stat cache");
@@ -1835,8 +1866,7 @@ fn t_client_block_replace_and_rebase() -> anyhow::Result<()> {
     let mut img4 = img1.clone();
     img4[8 * bs..9 * bs].fill(0x64);
     std::fs::write(&vm_path, &img4)?;
-    let (st, out, err) = w.client_cmd("rep.json", &["backup", "vm1"])?;
-    ensure!(st.success(), "post-rebase backup failed: {err}");
+    let (out, err) = w.client_ok("rep.json", &["backup", "vm1"])?;
     let s4 = out.trim().to_string();
     ensure!(s4.ends_with("-g4"), "expected -g4 after rebase, got {s4:?}");
     ensure!(parse_stat_field(&err, "BSTATS", "sent")? == "1", "expected 1 changed block on rebase: {err}");
@@ -1847,8 +1877,7 @@ fn t_client_block_replace_and_rebase() -> anyhow::Result<()> {
 
     // Removing the local file and running --replace restores via atomic sibling + rename cleanly.
     std::fs::remove_file(&vm_path)?;
-    let (st, _, err) = w.client_cmd("rep.json", &["restore", "vm1", &s4, "--replace"])?;
-    ensure!(st.success(), "missing-target --replace failed: {err}");
+    w.client_ok("rep.json", &["restore", "vm1", &s4, "--replace"])?;
     ensure!(std::fs::read(&vm_path)? == img4, "missing-target --replace mismatch");
     Ok(())
 }
@@ -1882,14 +1911,14 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
 
     // Before rebase, unchanged file older than 1 mtime+ctime tick skips cleanly.
     wait_past_stat_tick(&vm_path)?;
-    let (st, out, err) = w.client_cmd("rb-skip.json", &["backup", "vm1"])?;
-    ensure!(st.success() && out.trim().is_empty(), "expected clean skip before rebase: {out}{err}");
+    let (out, err) = w.client_ok("rb-skip.json", &["backup", "vm1"])?;
+    ensure!(out.trim().is_empty(), "expected clean skip before rebase: {out}{err}");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
 
     // Trigger server Rebase onto s1 out-of-band while s2 still exists and vm1.stat.json + vm_path
     // remain untouched.
-    let rw_seed = load_seed(&w.path("nas.key"))?;
-    let (mut rw_s, rw_role) = connect_block_session(&w, "nas", &rw_seed)?;
+    let rw_seed = w.seed("nas.key")?;
+    let (mut rw_s, rw_role) = w.connect(&rw_seed)?;
     ensure!(rw_role == Role::ReadWrite);
     ensure!(matches!(rw_s.call_raw(&Msg::Rebase { source: "vm1".into(), snapshot: s1.clone() })?, Msg::Rebased));
     // Read-only CheckBlockHead reports the pending rebase target for both ReadWrite and RestoreOnly.
@@ -1899,8 +1928,8 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
     );
     drop(rw_s);
 
-    let ro_seed = load_seed(&w.path("nas-recovery.key"))?;
-    let (mut ro_s, ro_role) = connect_block_session(&w, "nas", &ro_seed)?;
+    let ro_seed = w.seed("nas-recovery.key")?;
+    let (mut ro_s, ro_role) = w.connect(&ro_seed)?;
     ensure!(ro_role == Role::RestoreOnly);
     ensure!(
         ro_s.call_raw(&Msg::CheckBlockHead { source: "vm1".into() })?
@@ -1910,8 +1939,7 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
     w.reap_netds();
 
     // Next backup must NOT falsely skip: it executes the rebase into sibling vm1.g3 and commits g3.
-    let (st, out, err) = w.client_cmd("rb-skip.json", &["backup", "vm1"])?;
-    ensure!(st.success(), "post-rebase backup failed: {err}");
+    let (out, err) = w.client_ok("rb-skip.json", &["backup", "vm1"])?;
     let s3 = out.trim().to_string();
     ensure!(s3.ends_with("-g3"), "expected -g3 after rebase, got {s3:?} (err={err})");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "false");
@@ -1921,19 +1949,18 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
     ensure!(w.server.get_prop("tank/strata/nas/blk", "strata:rebase:vm1")?.is_none(), "rebase marker left behind");
 
     let restored = w.path("vm-rebase-skip-g3.img");
-    let (st, _, err) = w.client_cmd("rb-skip.json", &["restore", "vm1", &s3, "--to", restored.to_str().unwrap()])?;
-    ensure!(st.success(), "restore of rebased g3 failed: {err}");
+    w.client_ok("rb-skip.json", &["restore", "vm1", &s3, "--to", restored.to_str().unwrap()])?;
     ensure!(std::fs::read(&restored)? == img2, "restored g3 content mismatch");
 
     // Once stat cache records g3 + s3, a subsequent run skips cleanly again.
-    let (st, out, err) = w.client_cmd("rb-skip.json", &["backup", "vm1"])?;
-    ensure!(st.success() && out.trim().is_empty(), "expected clean skip after g3: {out}{err}");
+    let (out, err) = w.client_ok("rb-skip.json", &["backup", "vm1"])?;
+    ensure!(out.trim().is_empty(), "expected clean skip after g3: {out}{err}");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
     Ok(())
 }
 
 fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
-    let mut w = World::new()?;
+    let w = World::new()?;
     let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
     let vm_path = w.path("vm-crash.img");
     write_file_client_cfg(&w, "crash.json", &vm_path, None)?;
@@ -1942,9 +1969,8 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
     let img: Vec<u8> = (0..24 * bs).map(|i| ((i / bs) as u8).wrapping_add((i % 251) as u8).wrapping_add(1)).collect();
     std::fs::write(&vm_path, &img)?;
 
-    w.set_env(&[("STRATA_FAULT", "client.block.checkpoint"), ("STRATA_E2E_CHECKPOINT_BYTES", "262144")])?;
-    let (st, _, _) = w.client_cmd("crash.json", &["backup", "vm1"])?;
-    ensure!(!st.success(), "backup should have crashed at client.block.checkpoint");
+    w.set_env(&[("STRATA_FAULT", "client.block.checkpoint"), ("STRATA_E2E_CHECKPOINT_BYTES", "262144")]);
+    w.client_err("crash.json", &["backup", "vm1"])?;
     w.reap_netds();
     ensure!(
         w.server.get_prop("tank/strata/nas/blk/vm1", "strata:in_progress")?.is_some(),
@@ -1954,9 +1980,8 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
     ensure!(mid_snaps == vec!["ckpt-1"], "expected only ephemeral @ckpt-1 after checkpoint crash, got {mid_snaps:?}");
 
     // Reconnect and resume cleanly: checkpointed blocks are skipped and final snapshot is byte-exact.
-    w.set_env(&[("STRATA_E2E_CHECKPOINT_BYTES", "262144")])?;
-    let (st, out, err) = w.client_cmd("crash.json", &["backup", "vm1"])?;
-    ensure!(st.success(), "resumed block backup failed: {err}");
+    w.set_env(&[("STRATA_E2E_CHECKPOINT_BYTES", "262144")]);
+    let (out, err) = w.client_ok("crash.json", &["backup", "vm1"])?;
     let s1 = out.trim().to_string();
     ensure!(s1.ends_with("-g1"), "expected -g1 after resume, got {s1:?}");
     let unchanged = parse_stat_field(&err, "BSTATS", "unchanged")?.parse::<u64>()?;
@@ -1973,8 +1998,7 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
     ensure!(final_snaps == vec![s1.clone()], "expected @ckpt-* cleaned up on commit, got {final_snaps:?}");
 
     let restored = w.path("vm-crash-restored.img");
-    let (st, _, err) = w.client_cmd("crash.json", &["restore", "vm1", &s1, "--to", restored.to_str().unwrap()])?;
-    ensure!(st.success(), "restore after crash-resume failed: {err}");
+    w.client_ok("crash.json", &["restore", "vm1", &s1, "--to", restored.to_str().unwrap()])?;
     ensure!(std::fs::read(&restored)? == img, "restored image after crash-resume differs from original");
     Ok(())
 }
@@ -2091,18 +2115,14 @@ fn ext(vcn_blk: u64, n_blks: u64, lcn_blk: Option<u64>, clus_per_blk: u64) -> st
     }
 }
 
-fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
+fn t_svc_net_child_block_and_corrupt() -> anyhow::Result<()> {
     use std::io::{Read, Write};
-    use strata_blockio::hash::block_count;
     use strata_proto::crypto::{RestoreToken, Role};
     use strata_proto::msg::{BlockGeometry, SourceKind};
     use strata_proto::session::Compression;
-    use strata_svc::backup::{ClientAuth, NetSession, run_block_backup, run_planned_block_backup};
-    use strata_svc::bitmap::BlockMask;
-    use strata_svc::exclusions::ExclusionSet;
+    use strata_svc::backup::{ClientAuth, NetSession, run_block_backup};
     use strata_svc::net_child::run_net_child;
     use strata_svc::restore::{FileRestoreTarget, run_block_restore};
-    use strata_svc::tracker::ChangeMap;
 
     // Flips one payload byte in the first ReadOp::Extent frame on the data pipe to prove
     // client-side XXH3-128 verification rejects server-side corruption before mutating targets.
@@ -2152,7 +2172,7 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
     }
 
     let w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let bs = 4096u32;
     let bs_u = bs as usize;
     let no_cancel = Arc::new(AtomicBool::new(false));
@@ -2199,7 +2219,7 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
     })?;
 
     // 2. Role::RestoreOnly via ephemeral RestoreToken: reject --replace, succeed on --delta restore.
-    let tok_str = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let tok_str = w.issue_token()?;
     let token = RestoreToken::parse(&tok_str).map_err(anyhow::Error::msg)?;
     with_svc_session(&w, &ClientAuth::RestoreToken(token.clone()), |ro_sess| {
         ensure!(ro_sess.role() == Role::RestoreOnly);
@@ -2253,7 +2273,7 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
     }
 
     // 4. ReadWrite --delta --replace restores S1 and records server rebase marker.
-    with_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()), |rw_sess| {
+    with_svc_session(&w, &ClientAuth::Seed(rw_seed), |rw_sess| {
         let replace_path = w.path("svc-rw-replace.img");
         std::fs::write(&replace_path, &img2)?;
         let mut target = FileRestoreTarget::new(&replace_path, Arc::clone(&no_cancel));
@@ -2266,8 +2286,23 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
         Ok(())
     })?;
 
-    // 5. Real-server CBT incremental path: 0-dirty Idle commit, non-contiguous sparse/exclusions,
-    //    unaligned tail Extent & Discard, and grow/post-grow-CBT/shrink resize.
+    w.reap_netds();
+    Ok(())
+}
+
+fn t_svc_net_child_cbt_and_resize() -> anyhow::Result<()> {
+    use strata_blockio::hash::block_count;
+    use strata_proto::msg::BlockGeometry;
+    use strata_svc::backup::{ClientAuth, NetSession, run_planned_block_backup};
+    use strata_svc::bitmap::BlockMask;
+    use strata_svc::exclusions::ExclusionSet;
+    use strata_svc::tracker::ChangeMap;
+
+    let w = World::new()?;
+    let rw_seed = w.seed("nas.key")?;
+
+    // Real-server CBT incremental path: 0-dirty Idle commit, non-contiguous sparse/exclusions,
+    // unaligned tail Extent & Discard, and grow/post-grow-CBT/shrink resize.
     with_svc_session(&w, &ClientAuth::Seed(rw_seed), |sess| {
         let (cbt_bs, cbt_bs_u) = (65_536u32, 65_536usize);
         let dirty_of = |total: u64, blocks: &[u64]| {
@@ -2463,7 +2498,7 @@ fn t_svc_net_child_disk_backup_and_restore() -> anyhow::Result<()> {
     use strata_svc::tracker::ChangeMap;
 
     let w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let (dbs, dbs_u) = (65_536u32, 65_536usize);
     let (esp_len, os_len, disk_size) = (2 * u64::from(dbs), 4 * u64::from(dbs), 8 * ONE_MIB);
     let layout = gpt_layout(
@@ -2546,7 +2581,7 @@ fn t_svc_net_child_disk_backup_and_restore() -> anyhow::Result<()> {
     let disk_file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&disk_img_path)?;
     let mut backend = FileDiskBackend::new(disk_file, disk_size, 512, Arc::clone(&cancel))?;
 
-    let tok_str = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let tok_str = w.issue_token()?;
     let token = RestoreToken::parse(&tok_str).map_err(anyhow::Error::msg)?;
     let full_opts =
         DiskRestoreOptions { mode: DiskRestoreMode::Full, verify: true, keep_guids: false, run_post_restore: false };
@@ -2588,11 +2623,23 @@ fn t_svc_net_child_disk_backup_and_restore() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Locate sibling binaries in `target/<profile>` across both legacy `.../deps/<exe>`
+// and Cargo 1.98+ `.../build/<pkg>/<hash>/out/<exe>` layouts without walking above `<profile>`.
 fn find_target_bin(stem: &str) -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe().context("current_exe")?;
     let name = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
-    for anc in exe.ancestors().skip(1).take(6) {
-        let cand = anc.join(&name);
+    let profile_dir = exe.parent().and_then(|dir| {
+        if dir.file_name().is_some_and(|f| f == "deps") {
+            dir.parent()
+        } else if dir.file_name().is_some_and(|f| f == "out") {
+            let build = dir.parent()?.parent()?.parent()?;
+            build.file_name().is_some_and(|f| f == "build").then(|| build.parent()).flatten()
+        } else {
+            None
+        }
+    });
+    for dir in exe.parent().into_iter().chain(profile_dir) {
+        let cand = dir.join(&name);
         if cand.is_file() {
             return Ok(cand);
         }
@@ -2789,7 +2836,7 @@ fn push_disk_gen(
     parts: &[(&str, &[u8])],
     bs: u32,
 ) -> anyhow::Result<String> {
-    let (mut s, _) = connect_block_session(w, "nas", seed)?;
+    let (mut s, _) = w.connect(seed)?;
     let snap = push_disk_generation(&mut s, source, layout, parts, bs)?;
     let _ = s.close();
     Ok(snap)
@@ -2803,7 +2850,7 @@ fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
 
     let bin = find_target_bin("strata-restore")?;
     let w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let bs = 65_536u32;
 
     let (layout, p1_esp, p2_msr, p3_os, p4_winre) = make_four_part_disk_fixture(bs);
@@ -2826,7 +2873,7 @@ fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
         }))?,
     )?;
     let cfg_s = rec_cfg.to_str().unwrap();
-    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let token = w.issue_token()?;
     let rec_key = w.path("nas-recovery.key");
     let rec_s = rec_key.to_str().unwrap();
 
@@ -2949,7 +2996,7 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
         c["clients"]["nas"]["keep"] = serde_json::json!(2);
         c["clients"]["nas"]["dailies"] = serde_json::json!(0);
     })?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let bs = 65_536u32;
     let bs_u = bs as usize;
 
@@ -3009,7 +3056,7 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
     p3_os[bs_u..2 * bs_u].fill(0xD3);
 
     {
-        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let (mut s, _) = w.connect(&rw_seed)?;
         begin_disk(&mut s, false)?;
         ensure!(!push_partition_full(&mut s, "p1_esp", &p1_esp, bs)?);
         select_part(&mut s, "p2_msr", p2_msr.len(), false)?;
@@ -3043,7 +3090,7 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
     w.start_zfsd()?;
 
     let g3 = {
-        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let (mut s, _) = w.connect(&rw_seed)?;
         begin_disk(&mut s, true)?;
         select_part(&mut s, "p1_esp", p1_esp.len(), true)?;
         match s.call(&Msg::HashRange { source: None, snapshot: None, level: 1, start_index: 0, count: 1 })? {
@@ -3089,7 +3136,7 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
     }
     ensure!(!w.server.exists("tank/strata/nas/blk/sysdisk/p4_winre")?);
 
-    let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let token = w.issue_token()?;
     let restored_g3 = w.path("resumed-g3.img");
     let (srv_addr, srv_pk) = (format!("127.0.0.1:{}", w.port), w.server_pubkey.encode());
     run_bin_ok(
@@ -3145,7 +3192,7 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
     };
 
     let w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let bs = 65_536u32;
     let bs_u = bs as usize;
 
@@ -3186,7 +3233,7 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
         bs,
     )?;
 
-    let token_str = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let token_str = w.issue_token()?;
     let ro_auth = ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(&token_str).map_err(anyhow::Error::msg)?);
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -3327,7 +3374,7 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
     }
 
     let w = World::new()?;
-    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let rw_seed = w.seed("nas.key")?;
     let (bs, clus) = (65_536u32, 4_096u64);
     let (bs_u, cpb) = (bs as usize, u64::from(bs) / clus);
 
@@ -3487,12 +3534,36 @@ struct TestArgs {
     list: bool,
     exact: bool,
     ignored_only: bool,
+    test_threads: Option<usize>,
     filters: Vec<String>,
     skips: Vec<String>,
 }
 
+fn parse_positive_threads(val: &str, label: &str) -> anyhow::Result<usize> {
+    let n: usize = val.parse().with_context(|| format!("invalid {label} value {val:?}"))?;
+    ensure!(n > 0, "{label} must be >= 1");
+    Ok(n)
+}
+
+fn resolve_test_threads(flag: Option<usize>) -> anyhow::Result<usize> {
+    if let Some(n) = flag {
+        return Ok(n);
+    }
+    if let Ok(val) = std::env::var("RUST_TEST_THREADS") {
+        return parse_positive_threads(&val, "RUST_TEST_THREADS");
+    }
+    Ok(std::thread::available_parallelism().map(usize::from).unwrap_or(1).min(4))
+}
+
 fn parse_test_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<TestArgs> {
-    let mut out = TestArgs { list: false, exact: false, ignored_only: false, filters: Vec::new(), skips: Vec::new() };
+    let mut out = TestArgs {
+        list: false,
+        exact: false,
+        ignored_only: false,
+        test_threads: None,
+        filters: Vec::new(),
+        skips: Vec::new(),
+    };
     let mut it = args.into_iter();
     let mut positional_only = false;
     while let Some(arg) = it.next() {
@@ -3508,8 +3579,12 @@ fn parse_test_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Tes
             out.skips.push(val.to_string());
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--test-threads=") {
+            out.test_threads = Some(parse_positive_threads(val, "--test-threads")?);
+            continue;
+        }
         if let Some((flag, _)) = arg.split_once('=')
-            && matches!(flag, "--test-threads" | "--format" | "--color" | "--logfile")
+            && matches!(flag, "--format" | "--color" | "--logfile")
         {
             continue;
         }
@@ -3517,9 +3592,13 @@ fn parse_test_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Tes
             "--list" => out.list = true,
             "--exact" => out.exact = true,
             "--ignored" => out.ignored_only = true,
-            "--include-ignored" | "--nocapture" | "--quiet" | "-q" | "--show-output" => {}
+            "--include-ignored" | "--nocapture" | "--no-capture" | "--quiet" | "-q" | "--show-output" => {}
             "--skip" => out.skips.push(it.next().context("missing value for --skip")?),
-            "--test-threads" | "--format" | "--color" | "--logfile" => {
+            "--test-threads" => {
+                let val = it.next().context("missing value for --test-threads")?;
+                out.test_threads = Some(parse_positive_threads(&val, "--test-threads")?);
+            }
+            "--format" | "--color" | "--logfile" => {
                 it.next().with_context(|| format!("missing value for {arg}"))?;
             }
             s if s.starts_with('-') => bail!("unrecognized test option {s:?}"),
@@ -3586,7 +3665,8 @@ fn main() {
         ("client_block_replace_and_rebase", t_client_block_replace_and_rebase),
         ("client_block_file_does_not_skip_after_server_rebase", t_client_block_file_does_not_skip_after_server_rebase),
         ("client_block_crash_after_checkpoint_resumes", t_client_block_crash_after_checkpoint_resumes),
-        ("svc_net_child_block_and_cbt", t_svc_net_child_block_and_cbt),
+        ("svc_net_child_block_and_corrupt", t_svc_net_child_block_and_corrupt),
+        ("svc_net_child_cbt_and_resize", t_svc_net_child_cbt_and_resize),
         ("svc_net_child_disk_backup_and_restore", t_svc_net_child_disk_backup_and_restore),
         ("strata_restore_binary_e2e", t_strata_restore_binary_e2e),
         (
@@ -3603,17 +3683,13 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut matched_positive = 0usize;
     let mut selected: Vec<(&str, TestFn)> = Vec::new();
     for &(name, f) in tests {
         if args.ignored_only {
             continue;
         }
-        if !args.filters.is_empty() {
-            if !args.filters.iter().any(|x| name_matches(name, x, args.exact)) {
-                continue;
-            }
-            matched_positive += 1;
+        if !args.filters.is_empty() && !args.filters.iter().any(|x| name_matches(name, x, args.exact)) {
+            continue;
         }
         if args.skips.iter().any(|x| name_matches(name, x, args.exact)) {
             continue;
@@ -3626,23 +3702,84 @@ fn main() {
         }
         return;
     }
-    if !args.filters.is_empty() && matched_positive == 0 {
-        eprintln!("error: no e2e tests matched filter(s): {:?}", args.filters);
-        std::process::exit(1);
+    let filtered_out = tests.len() - selected.len();
+    if selected.is_empty() {
+        eprintln!(
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; {filtered_out} filtered out; finished in 0.00s"
+        );
+        return;
     }
-    let mut failed = 0;
-    for (name, f) in selected {
-        let t = Instant::now();
-        match f() {
-            Ok(()) => eprintln!("test {name} ... ok ({:.1?})", t.elapsed()),
-            Err(e) => {
-                failed += 1;
-                eprintln!("test {name} ... FAILED\n{e:#}");
-            }
+    let threads = match resolve_test_threads(args.test_threads) {
+        Ok(n) => n.min(selected.len()),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let suite_start = Instant::now();
+    let next_idx = AtomicUsize::new(0);
+    let passed = AtomicUsize::new(0);
+    let failures: Mutex<Vec<(usize, &str)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                use std::fmt::Write as _;
+                use std::io::Write as _;
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(name, f)) = selected.get(idx) else {
+                        return;
+                    };
+                    let _ = take_test_log();
+                    let t = Instant::now();
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+                    let elapsed = t.elapsed();
+                    let mut buf = String::new();
+                    for line in take_test_log() {
+                        buf.push_str(&line);
+                        buf.push('\n');
+                    }
+                    match outcome {
+                        Ok(Ok(())) => {
+                            passed.fetch_add(1, Ordering::Relaxed);
+                            let _ = writeln!(buf, "test {name} ... ok ({elapsed:.1?})");
+                        }
+                        Ok(Err(e)) => {
+                            failures.lock().unwrap().push((idx, name));
+                            let _ = writeln!(buf, "test {name} ... FAILED ({elapsed:.1?})\n{e:#}");
+                        }
+                        Err(payload) => {
+                            failures.lock().unwrap().push((idx, name));
+                            let msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("non-string panic");
+                            let _ = writeln!(buf, "test {name} ... FAILED ({elapsed:.1?})\npanicked: {msg}");
+                        }
+                    }
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = stderr.write_all(buf.as_bytes());
+                }
+            });
+        }
+    });
+    let mut failed = failures.into_inner().unwrap();
+    failed.sort_by_key(|&(idx, _)| idx);
+    let passed = passed.load(Ordering::Relaxed);
+    let failed_count = failed.len();
+    if !failed.is_empty() {
+        eprintln!("\nfailures:");
+        for &(_, name) in &failed {
+            eprintln!("    {name}");
         }
     }
-    if failed > 0 {
-        eprintln!("{failed} e2e test(s) failed");
+    eprintln!(
+        "test result: {}. {passed} passed; {failed_count} failed; 0 ignored; 0 measured; {filtered_out} filtered out; finished in {:.2}s",
+        if failed_count == 0 { "ok" } else { "FAILED" },
+        suite_start.elapsed().as_secs_f64()
+    );
+    if failed_count > 0 {
         std::process::exit(1);
     }
 }
