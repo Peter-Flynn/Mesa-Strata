@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: CC0-1.0
+
 //! End-to-end tests: zfsd (data + admin sockets), isolated sandboxed netd workers over
 //! pre-connected zfsd sockets, and client ZFS + unprivileged network halves over two fake pools.
 
@@ -76,9 +78,6 @@ fn client_role() -> anyhow::Result<()> {
                     busy_retry_scale: 0.01,
                     ..Default::default()
                 };
-                if let Ok(bs) = std::env::var("STRATA_E2E_BLOCK_SIZE") {
-                    opts.block_size = bs.parse()?;
-                }
                 if let Ok(cp) = std::env::var("STRATA_E2E_CHECKPOINT_BYTES") {
                     opts.checkpoint_bytes = cp.parse()?;
                 }
@@ -180,6 +179,7 @@ struct World {
     client: Fake,
     server_pubkey: Ed25519PublicKey,
     zfsd: Option<Child>,
+    acceptor: Option<std::thread::JoinHandle<()>>,
     netds: Arc<Mutex<Vec<Child>>>,
     stop: Arc<AtomicBool>,
     env: Vec<(String, String)>,
@@ -231,6 +231,7 @@ impl World {
             client,
             server_pubkey: Ed25519PublicKey([0; 32]),
             zfsd: None,
+            acceptor: None,
             netds: Arc::new(Mutex::new(Vec::new())),
             stop: Arc::new(AtomicBool::new(false)),
             env: Vec::new(),
@@ -299,15 +300,15 @@ impl World {
         Ok(())
     }
 
-    fn start_acceptor(&self, listener: TcpListener) {
+    fn start_acceptor(&mut self, listener: TcpListener) {
         let netds = self.netds.clone();
         let stop = self.stop.clone();
         let sock = self.path("zfsd.sock");
         let env_file = self.path("netd.env");
         let exe = std::env::current_exe().unwrap();
-        std::thread::spawn(move || {
+        self.acceptor = Some(std::thread::spawn(move || {
             for conn in listener.incoming() {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     return;
                 }
                 let Ok(tcp) = conn else { continue };
@@ -322,7 +323,7 @@ impl World {
                     netds.lock().unwrap().push(c);
                 }
             }
-        });
+        }));
     }
 
     fn set_env(&mut self, env: &[(&str, &str)]) -> anyhow::Result<()> {
@@ -382,12 +383,25 @@ impl World {
         }
     }
 
+    fn wait_for_partial(&self, ds: &str) -> anyhow::Result<()> {
+        let t = Instant::now();
+        while !self.server.has_partial(ds)? {
+            ensure!(t.elapsed() < Duration::from_secs(10), "no partial receive state on {ds}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
     fn server_ds(&self) -> &'static str {
         "tank/strata/nas/ds/home"
     }
 
     fn server_snaps(&self) -> anyhow::Result<Vec<strata_zfs::Snap>> {
         Ok(self.server_set()?.snaps.into_iter().map(|(_, s)| s).collect())
+    }
+
+    fn snap_names(&self, ds: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.server.snapshots(ds, &[])?.into_iter().map(|s| s.name).collect())
     }
 
     fn server_set(&self) -> anyhow::Result<strata_zfsd::ops::SourceSet> {
@@ -431,8 +445,11 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.acceptor.take() {
+            let _ = h.join();
+        }
         self.power_cut();
     }
 }
@@ -505,41 +522,26 @@ fn t_restore_only_offline_and_ephemeral_token() -> anyhow::Result<()> {
     let snap = w.backup()?;
     let expected = w.client.content("rpool/home")?;
 
-    // Offline recoveryPublicKeys: read-only restore succeeds, backup is Forbidden.
-    let rec_key = w.path("nas-recovery.key");
-    let rec_str = rec_key.to_str().unwrap();
-    let (st, out, err) = w.client_cmd("nas.json", &["--key-file", rec_str, "sources"])?;
-    ensure!(st.success() && out.contains("home"), "recovery sources: {out}{err}");
-    let (st, _, err) = w.client_cmd("nas.json", &["--key-file", rec_str, "backup", "home"])?;
-    ensure!(!st.success() && err.contains("Forbidden"), "recovery backup must be Forbidden: {err}");
-    let (st, _, err) =
-        w.client_cmd("nas.json", &["--key-file", rec_str, "restore", "home", &snap, "--target", "rpool/rec-offline"])?;
-    ensure!(st.success(), "recovery restore failed: {err}");
-    ensure!(w.client.content("rpool/rec-offline")? == expected);
-    let (st, _, err) = w.client_cmd(
-        "nas.json",
-        &["--key-file", rec_str, "restore", "home", &snap, "--target", "rpool/rec-rep", "--replace"],
-    )?;
-    ensure!(!st.success() && err.contains("ReadWrite"), "recovery --replace must be refused: {err}");
-    ensure!(!w.client.exists("rpool/rec-rep")?, "recovery --replace must not create target");
-
-    // Ephemeral restore-token issued over admin.sock: succeeds on restore, Forbidden on backup.
+    let rec_str = w.path("nas-recovery.key").to_string_lossy().into_owned();
     let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
     w.write_client_cfg("tok.json", "nas", w.server_pubkey, None, serde_json::json!({}))?;
-    let (st, out, err) = w.client_cmd("tok.json", &["--restore-token", &token, "sources"])?;
-    ensure!(st.success() && out.contains("home"), "token sources: {out}{err}");
-    let (st, _, err) = w.client_cmd("tok.json", &["--restore-token", &token, "backup", "home"])?;
-    ensure!(!st.success() && err.contains("Forbidden"), "token backup must be Forbidden: {err}");
-    let (st, _, err) =
-        w.client_cmd("tok.json", &["--restore-token", &token, "restore", "home", &snap, "--target", "rpool/rec-tok"])?;
-    ensure!(st.success(), "token restore failed: {err}");
-    ensure!(w.client.content("rpool/rec-tok")? == expected);
-    let (st, _, err) = w.client_cmd(
-        "tok.json",
-        &["--restore-token", &token, "restore", "home", &snap, "--target", "rpool/tok-rep", "--replace"],
-    )?;
-    ensure!(!st.success() && err.contains("ReadWrite"), "token --replace must be refused: {err}");
-    ensure!(!w.client.exists("rpool/tok-rep")?, "token --replace must not create target");
+
+    for (label, cfg, flag, val, target, rep_target) in [
+        ("recovery", "nas.json", "--key-file", rec_str.as_str(), "rpool/rec-offline", "rpool/rec-rep"),
+        ("token", "tok.json", "--restore-token", token.as_str(), "rpool/rec-tok", "rpool/tok-rep"),
+    ] {
+        let (st, out, err) = w.client_cmd(cfg, &[flag, val, "sources"])?;
+        ensure!(st.success() && out.contains("home"), "{label} sources: {out}{err}");
+        let (st, _, err) = w.client_cmd(cfg, &[flag, val, "backup", "home"])?;
+        ensure!(!st.success() && err.contains("Forbidden"), "{label} backup must be Forbidden: {err}");
+        let (st, _, err) = w.client_cmd(cfg, &[flag, val, "restore", "home", &snap, "--target", target])?;
+        ensure!(st.success(), "{label} restore failed: {err}");
+        ensure!(w.client.content(target)? == expected);
+        let (st, _, err) =
+            w.client_cmd(cfg, &[flag, val, "restore", "home", &snap, "--target", rep_target, "--replace"])?;
+        ensure!(!st.success() && err.contains("ReadWrite"), "{label} --replace must be refused: {err}");
+        ensure!(!w.client.exists(rep_target)?, "{label} --replace must not create target");
+    }
 
     // Revoking immediately invalidates the ephemeral token.
     admin::revoke_restore_tokens(&w.path("admin.sock"), "nas")?;
@@ -731,11 +733,7 @@ fn t_resume_after_interrupted_stream() -> anyhow::Result<()> {
     ensure!(!st.success(), "backup should have been cut off");
     w.reap_netds();
     w.set_env(&[])?;
-    let t = Instant::now();
-    while !w.server.has_partial(w.server_ds())? {
-        ensure!(t.elapsed() < Duration::from_secs(10), "no partial receive state on the server");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    w.wait_for_partial(w.server_ds())?;
     let tok = w.server.get_prop(w.server_ds(), "receive_resume_token")?.unwrap();
     let tok = strata_zstream::token::ResumeToken::decode(&tok)?;
     ensure!(tok.object > 0, "partial state has progress");
@@ -770,9 +768,8 @@ fn t_busy_and_one_session_per_source() -> anyhow::Result<()> {
 }
 
 fn fault_points(w: &mut World, prepare: &dyn Fn(&World, usize) -> anyhow::Result<()>) -> anyhow::Result<Vec<String>> {
-    let trace = std::env::temp_dir().join(format!("strata-e2e-trace-{}", std::process::id()));
-    std::fs::write(&trace, "")?;
-    std::fs::set_permissions(&trace, std::os::unix::fs::PermissionsExt::from_mode(0o666))?;
+    let trace = w.path("fault.trace");
+    let _ = std::fs::remove_file(&trace);
     prepare(w, 1000)?;
     w.power_cut();
     w.set_env(&[("STRATA_FAULT_TRACE", trace.to_str().unwrap())])?;
@@ -781,7 +778,6 @@ fn fault_points(w: &mut World, prepare: &dyn Fn(&World, usize) -> anyhow::Result
     w.backup()?;
     w.set_env(&[])?;
     let text = std::fs::read_to_string(&trace)?;
-    let _ = std::fs::remove_file(&trace);
     let mut seen = BTreeSet::new();
     Ok(text.lines().filter(|l| seen.insert(l.to_string())).map(str::to_string).collect())
 }
@@ -790,10 +786,12 @@ fn crash_loop(w: &mut World, prepare: &dyn Fn(&World, usize) -> anyhow::Result<(
     let points = fault_points(w, prepare)?;
     ensure!(points.len() >= 8, "too few fault points traced: {points:?}");
     let mut results = BTreeMap::new();
+    // Restart once to clear STRATA_FAULT_TRACE from zfsd; thereafter each iteration's post-crash
+    // recovery leaves a clean env=[] zfsd running for the next iteration's prepare().
+    w.power_cut();
+    w.set_env(&[])?;
+    w.start_zfsd()?;
     for (i, p) in points.iter().enumerate() {
-        w.power_cut();
-        w.set_env(&[])?;
-        w.start_zfsd()?;
         prepare(w, i)?;
         w.power_cut();
         w.set_env(&[("STRATA_FAULT", p)])?;
@@ -876,11 +874,7 @@ fn t_rebase_after_replace() -> anyhow::Result<()> {
     ensure!(!st.success(), "pre-rebase backup should have been cut off");
     w.reap_netds();
     w.set_env(&[])?;
-    let t = Instant::now();
-    while !w.server.has_partial("tank/strata/nas/ds/home")? {
-        ensure!(t.elapsed() < Duration::from_secs(10), "expected partial state on home");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    w.wait_for_partial("tank/strata/nas/ds/home")?;
 
     w.replace_with(&names[1], "rpool/rb")?;
     ensure!(w.client.content("rpool/home")?[&1] == vec![2u8; 1000], "replaced with g2's data");
@@ -896,11 +890,7 @@ fn t_rebase_after_replace() -> anyhow::Result<()> {
     ensure!(!st.success(), "rebase full send should have been cut off");
     w.reap_netds();
     w.set_env(&[])?;
-    let t = Instant::now();
-    while !w.server.has_partial("tank/strata/nas/ds/home.g5")? {
-        ensure!(t.elapsed() < Duration::from_secs(10), "expected partial state on home.g5");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    w.wait_for_partial("tank/strata/nas/ds/home.g5")?;
     ensure!(
         w.server.get_prop("tank/strata/nas/ds", "strata:rebase:home")?.is_some(),
         "rebase marker must stay set across interrupted full receive"
@@ -1007,11 +997,7 @@ fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
     ensure!(!st.success(), "backup should have been cut off");
     w.reap_netds();
     w.set_env(&[])?;
-    let t = Instant::now();
-    while !w.server.has_partial(w.server_ds())? {
-        ensure!(t.elapsed() < Duration::from_secs(10), "no partial receive state on the server");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    w.wait_for_partial(w.server_ds())?;
     let tok_before = w.server.get_prop(w.server_ds(), "receive_resume_token")?.unwrap();
     let r = send_stream(&cfg, &seed, "home", false, bad_spill_stream(0x9999)?)?;
     ensure!(matches!(r, CResp::Error { code: ErrorCode::Validation, .. }), "expected Validation on bad resume: {r:?}");
@@ -1027,9 +1013,9 @@ fn t_zvalidate_rejection_and_allow_raw() -> anyhow::Result<()> {
 
 // --- Model B block pipeline end-to-end tests ---
 
-struct MemImage(Vec<u8>);
+struct SliceSource<'a>(&'a [u8]);
 
-impl strata_blockio::resync::ResyncSource for MemImage {
+impl strata_blockio::resync::ResyncSource for SliceSource<'_> {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
         let start = offset as usize;
         let end = start + buf.len();
@@ -1164,7 +1150,7 @@ fn block_backup_after_ready(
     cfg.window_bytes = (bs as usize) * 32;
     cfg.checkpoint_bytes = checkpoint_bytes;
     cfg.server_has_data = has_head || in_progress;
-    let mut src = MemImage(image.to_vec());
+    let mut src = SliceSource(image);
     let mut sink = WireSink { session: sess };
     let stats = strata_blockio::resync::resync(&mut src, &mut sink, &cfg)?;
     let generation = server_gen + 1;
@@ -1539,8 +1525,7 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
         other => bail!("expected Ready for resumed block backup, got {other:?}"),
     };
     ensure!(was_in_progress, "resumed backup should report in_progress=true");
-    let resume_snaps: Vec<String> =
-        w.server.snapshots("tank/strata/nas/blk/disk0", &[])?.into_iter().map(|s| s.name).collect();
+    let resume_snaps = w.snap_names("tank/strata/nas/blk/disk0")?;
     ensure!(
         resume_snaps == vec![s1.clone(), "ckpt-2".to_string()],
         "resume should prune @ckpt-1 while keeping @ckpt-2, got {resume_snaps:?}"
@@ -1548,8 +1533,7 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
     let (s2_snap, stats) =
         block_backup_after_ready(&mut s2, server_gen, head.is_some(), was_in_progress, &img2, bs, 256 * 1024)?;
     ensure!(stats.blocks_sent == 2, "expected block 1 (repaired via rebuilt L1) + block 20, got {stats:?}");
-    let post_snaps: Vec<String> =
-        w.server.snapshots("tank/strata/nas/blk/disk0", &[])?.into_iter().map(|s| s.name).collect();
+    let post_snaps = w.snap_names("tank/strata/nas/blk/disk0")?;
     ensure!(post_snaps == vec![s1, s2_snap.clone()], "commit should remove @ckpt-2, got {post_snaps:?}");
 
     let (restored, _, _, _) = block_restore_into(&mut s2, "disk0", &s2_snap, RestoreMode::Full, Vec::new())?;
@@ -1656,6 +1640,21 @@ fn backdate_mtime(path: &Path, secs_ago: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
+// `older_than_one_tick` requires both `mtime` and `ctime` to be > 1s behind wall-clock `now`;
+// `utimensat` updates POSIX `ctime` to `now`, so wait until `max(mtime, ctime) + 1.05s`.
+fn wait_past_stat_tick(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(path)?;
+    let (sec, nsec) = (md.mtime(), md.mtime_nsec()).max((md.ctime(), md.ctime_nsec()));
+    let target = std::time::UNIX_EPOCH
+        + Duration::new(u64::try_from(sec).unwrap_or(0) + 1, u32::try_from(nsec).unwrap_or(0))
+        + Duration::from_millis(50);
+    if let Ok(rem) = target.duration_since(std::time::SystemTime::now()) {
+        std::thread::sleep(rem);
+    }
+    Ok(())
+}
+
 fn parse_stat_field(stderr: &str, prefix: &str, key: &str) -> anyhow::Result<String> {
     let line = stderr
         .lines()
@@ -1706,7 +1705,8 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "false");
     ensure!(parse_stat_field(&err, "BSTATS", "sent")?.parse::<u64>()? > 0);
 
-    // 2. Unchanged file with mtime older than 1 tick skips cleanly (zero snapshot, zero blocks).
+    // 2. Unchanged file older than 1 mtime+ctime tick skips cleanly (zero snapshot, zero blocks).
+    wait_past_stat_tick(&vm_path)?;
     let (st, out, err) = w.client_cmd("blk.json", &["backup", "vm1"])?;
     ensure!(st.success(), "stat-skip backup failed: {err}");
     ensure!(out.trim().is_empty(), "expected stat skip with no snapshot, got {out:?}");
@@ -1880,7 +1880,8 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
         .context("missing vm1.stat.json after g2")?;
     ensure!(cache.server_gen == 2 && cache.head_snapshot == s2);
 
-    // Before rebase, unchanged file + matching stat cache skips cleanly.
+    // Before rebase, unchanged file older than 1 mtime+ctime tick skips cleanly.
+    wait_past_stat_tick(&vm_path)?;
     let (st, out, err) = w.client_cmd("rb-skip.json", &["backup", "vm1"])?;
     ensure!(st.success() && out.trim().is_empty(), "expected clean skip before rebase: {out}{err}");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
@@ -1949,8 +1950,7 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
         w.server.get_prop("tank/strata/nas/blk/vm1", "strata:in_progress")?.is_some(),
         "mid-backup client crash should leave strata:in_progress set"
     );
-    let mid_snaps: Vec<String> =
-        w.server.snapshots("tank/strata/nas/blk/vm1", &[])?.into_iter().map(|s| s.name).collect();
+    let mid_snaps = w.snap_names("tank/strata/nas/blk/vm1")?;
     ensure!(mid_snaps == vec!["ckpt-1"], "expected only ephemeral @ckpt-1 after checkpoint crash, got {mid_snaps:?}");
 
     // Reconnect and resume cleanly: checkpointed blocks are skipped and final snapshot is byte-exact.
@@ -1969,8 +1969,7 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
         w.server.get_prop("tank/strata/nas/blk/vm1", "strata:in_progress")?.is_none(),
         "strata:in_progress not cleared after resumed commit"
     );
-    let final_snaps: Vec<String> =
-        w.server.snapshots("tank/strata/nas/blk/vm1", &[])?.into_iter().map(|s| s.name).collect();
+    let final_snaps = w.snap_names("tank/strata/nas/blk/vm1")?;
     ensure!(final_snaps == vec![s1.clone()], "expected @ckpt-* cleaned up on commit, got {final_snaps:?}");
 
     let restored = w.path("vm-crash-restored.img");
@@ -1980,56 +1979,139 @@ fn t_client_block_crash_after_checkpoint_resumes() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
-    use std::fs::File;
+struct DuplexPipe {
+    r: std::fs::File,
+    w: std::fs::File,
+}
+
+impl DuplexPipe {
+    fn pair() -> anyhow::Result<(Self, Self)> {
+        let (a_r, b_w) = strata_zfs::pipe()?;
+        let (b_r, a_w) = strata_zfs::pipe()?;
+        Ok((
+            Self { r: std::fs::File::from(a_r), w: std::fs::File::from(a_w) },
+            Self { r: std::fs::File::from(b_r), w: std::fs::File::from(b_w) },
+        ))
+    }
+}
+
+impl std::io::Read for DuplexPipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.r.read(buf)
+    }
+}
+
+impl std::io::Write for DuplexPipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.w.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.flush()
+    }
+}
+
+fn with_svc_session<T>(
+    w: &World,
+    auth: &strata_svc::backup::ClientAuth,
+    f: impl FnOnce(&mut strata_svc::backup::NetSession<DuplexPipe, DuplexPipe>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let (p_ctl, mut c_ctl) = DuplexPipe::pair()?;
+    let (p_data, mut c_data) = DuplexPipe::pair()?;
+    // Zero keys or restore tokens cross into the sandboxed network worker thread.
+    let worker = std::thread::spawn(move || strata_svc::net_child::run_net_child(&mut c_ctl, &mut c_data));
+    let res = (|| {
+        let mut sess = strata_svc::backup::NetSession::connect(
+            p_ctl,
+            p_data,
+            &format!("127.0.0.1:{}", w.port),
+            w.server_pubkey,
+            "nas",
+            strata_proto::session::Compression::Fast,
+            auth,
+        )?;
+        sess.set_busy_retry_scale(0.01);
+        f(&mut sess)
+    })();
+    let join = worker.join();
+    let val = res?;
+    match join {
+        Ok(Ok(())) => Ok(val),
+        Ok(Err(e)) => bail!("net_child exited with error: {e:#}"),
+        Err(_) => bail!("net_child panicked"),
+    }
+}
+
+fn make_cbt_cursor(
+    boot_byte: u8,
+    cont_byte: u8,
+    server_gen: u64,
+    snap: &str,
+) -> strata_svc::tracker::PersistedCbtState {
+    strata_svc::tracker::PersistedCbtState {
+        boot_id: [boot_byte; 16],
+        continuity_id: [cont_byte; 16],
+        server_gen,
+        head_snapshot: Some(snap.to_string()),
+        next_epoch_id: server_gen + 1,
+    }
+}
+
+fn verify_file_restore(
+    w: &World,
+    sess: &mut strata_svc::backup::NetSession<DuplexPipe, DuplexPipe>,
+    source: &str,
+    snap: &str,
+    expected: &[u8],
+    label: &str,
+    verify: bool,
+) -> anyhow::Result<strata_svc::restore::BlockRestoreStats> {
+    let no_cancel = Arc::new(AtomicBool::new(false));
+    let dst = w.path(&format!("restore-{source}-{label}.img"));
+    let mut target = strata_svc::restore::FileRestoreTarget::new(&dst, Arc::clone(&no_cancel));
+    let st = strata_svc::restore::run_block_restore(sess, source, snap, &mut target, false, verify, false, &no_cancel)?;
+    ensure!(std::fs::read(&dst)? == expected, "restore mismatch for {source}/{label}");
+    Ok(st)
+}
+
+fn planned_part(
+    part_name: &str,
+    size_bytes: u64,
+    block_size: u32,
+    change_map: strata_svc::tracker::ChangeMap,
+    expected_cbt: Option<strata_svc::tracker::PersistedCbtState>,
+) -> strata_svc::backup::PlannedPartitionBackup {
+    strata_svc::backup::PlannedPartitionBackup {
+        part_name: part_name.into(),
+        geometry: strata_proto::msg::BlockGeometry { size_bytes, block_size },
+        change_map,
+        exclusions: strata_svc::exclusions::ExclusionSet::empty(),
+        expected_cbt,
+    }
+}
+
+fn ext(vcn_blk: u64, n_blks: u64, lcn_blk: Option<u64>, clus_per_blk: u64) -> strata_svc::file_cbt::RetrievalExtent {
+    strata_svc::file_cbt::RetrievalExtent {
+        vcn_start: vcn_blk * clus_per_blk,
+        cluster_count: n_blks * clus_per_blk,
+        lcn: lcn_blk.map(|l| l * clus_per_blk),
+    }
+}
+
+fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
     use std::io::{Read, Write};
-    use strata_blockio::resync::ResyncSource;
+    use strata_blockio::hash::block_count;
     use strata_proto::crypto::{RestoreToken, Role};
     use strata_proto::msg::{BlockGeometry, SourceKind};
     use strata_proto::session::Compression;
-    use strata_svc::backup::{ClientAuth, NetSession, run_block_backup};
+    use strata_svc::backup::{ClientAuth, NetSession, run_block_backup, run_planned_block_backup};
+    use strata_svc::bitmap::BlockMask;
+    use strata_svc::exclusions::ExclusionSet;
     use strata_svc::net_child::run_net_child;
     use strata_svc::restore::{FileRestoreTarget, run_block_restore};
+    use strata_svc::tracker::ChangeMap;
 
-    struct DuplexPipe {
-        r: File,
-        w: File,
-    }
-
-    impl DuplexPipe {
-        fn pair() -> anyhow::Result<(Self, Self)> {
-            let (a_r, b_w) = strata_zfs::pipe()?;
-            let (b_r, a_w) = strata_zfs::pipe()?;
-            Ok((Self { r: File::from(a_r), w: File::from(a_w) }, Self { r: File::from(b_r), w: File::from(b_w) }))
-        }
-    }
-
-    impl Read for DuplexPipe {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.r.read(buf)
-        }
-    }
-
-    impl Write for DuplexPipe {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.w.write(buf)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.w.flush()
-        }
-    }
-
-    struct SliceSrc<'a>(&'a [u8]);
-    impl ResyncSource for SliceSrc<'_> {
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.0[off..off + buf.len()]);
-            Ok(())
-        }
-    }
-
-    // Flips one byte inside the payload of the first ReadOp::Extent frame on the data pipe
-    // to prove client-side XXH3-128 verification catches server-side data corruption.
+    // Flips one payload byte in the first ReadOp::Extent frame on the data pipe to prove
+    // client-side XXH3-128 verification rejects server-side corruption before mutating targets.
     struct CorruptFirstExtent<D> {
         inner: D,
         buf: Vec<u8>,
@@ -2045,7 +2127,7 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
                 let len = u32::from_le_bytes(hdr) as usize;
                 let mut body = vec![0u8; len];
                 self.inner.read_exact(&mut body)?;
-                // Tag 1 = ReadOp::Extent; flip the last byte (payload byte) so hash verification fails.
+                // Tag 1 = ReadOp::Extent; flip the final payload byte so hash verification fails.
                 if body.first() == Some(&1) && body.len() > 16 {
                     let last = body.len() - 1;
                     body[last] ^= 0xFF;
@@ -2075,115 +2157,78 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         }
     }
 
-    type SvcPipeSession = (NetSession<DuplexPipe, DuplexPipe>, std::thread::JoinHandle<anyhow::Result<()>>);
-
-    fn spawn_svc_session(w: &World, auth: &ClientAuth) -> anyhow::Result<SvcPipeSession> {
-        let (p_ctl, mut c_ctl) = DuplexPipe::pair()?;
-        let (p_data, mut c_data) = DuplexPipe::pair()?;
-        // Zero keys or restore tokens are moved into the sandboxed network worker thread.
-        let child = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
-        let mut sess = NetSession::connect(
-            p_ctl,
-            p_data,
-            &format!("127.0.0.1:{}", w.port),
-            w.server_pubkey,
-            "nas",
-            Compression::Fast,
-            auth,
-        )?;
-        sess.set_busy_retry_scale(0.01);
-        Ok((sess, child))
-    }
-
     let w = World::new()?;
     let rw_seed = load_seed(&w.path("nas.key"))?;
     let bs = 4096u32;
+    let bs_u = bs as usize;
+    let no_cancel = Arc::new(AtomicBool::new(false));
 
-    // 1. ReadWrite session over OS pipes: full backup + checkpoint + incremental resync + discard.
-    let img1 = make_block_image(48 * bs as usize + 1234, bs as usize, 0x31);
+    // 1. ReadWrite over OS pipes: full backup + checkpoint + incremental resync + discard + Full restore.
+    let img1 = make_block_image(48 * bs_u + 1234, bs_u, 0x31);
     let mut img2 = img1.clone();
-    img2.resize(64 * bs as usize + 500, 0);
-    img2[2 * bs as usize..3 * bs as usize].fill(0xAA);
-    img2[3 * bs as usize..4 * bs as usize].fill(0);
-    img2[52 * bs as usize..54 * bs as usize].fill(0x55);
-    img2[64 * bs as usize..].fill(0x77);
+    img2.resize(64 * bs_u + 500, 0);
+    img2[2 * bs_u..3 * bs_u].fill(0xAA);
+    img2[3 * bs_u..4 * bs_u].fill(0);
+    img2[52 * bs_u..54 * bs_u].fill(0x55);
+    img2[64 * bs_u..].fill(0x77);
 
-    let (s1, s2) = {
-        let (mut sess, child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
+    let (s1, s2) = with_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()), |sess| {
         ensure!(sess.role() == Role::ReadWrite);
-
         let out1 = run_block_backup(
-            &mut sess,
+            sess,
             "winvol",
             BlockGeometry { size_bytes: img1.len() as u64, block_size: bs },
             Some(900),
-            &mut SliceSrc(&img1),
+            &mut SliceSource(&img1),
             64 * 1024,
         )?;
         ensure!(out1.stats.blocks_sent > 0 && out1.stats.checkpoints > 0, "expected blocks+checkpoints: {out1:?}");
 
         let out2 = run_block_backup(
-            &mut sess,
+            sess,
             "winvol",
             BlockGeometry { size_bytes: img2.len() as u64, block_size: bs },
             Some(900),
-            &mut SliceSrc(&img2),
+            &mut SliceSource(&img2),
             256 * 1024,
         )?;
-        ensure!(out2.stats.groups_matched >= 1, "expected unchanged L1 groups skipped: {out2:?}");
-        ensure!(out2.stats.blocks_discarded >= 1, "expected Discard on zeroed block: {out2:?}");
+        ensure!(out2.stats.groups_matched >= 1 && out2.stats.blocks_discarded >= 1, "{out2:?}");
 
         let sources = sess.list_sources()?;
         ensure!(sources.iter().any(|s| s.name == "winvol" && s.kind == SourceKind::Block && s.snapshots == 2));
         let snaps = sess.list_snapshots("winvol")?;
         ensure!(snaps.len() == 2 && snaps[0].name == out1.snapshot && snaps[1].name == out2.snapshot);
 
-        // Full restore via FileRestoreTarget must match img2 byte for byte (with --verify).
-        let no_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let full_path = w.path("svc-full.img");
-        let mut full_target = FileRestoreTarget::new(&full_path, Arc::clone(&no_cancel));
-        let full_st =
-            run_block_restore(&mut sess, "winvol", &out2.snapshot, &mut full_target, false, true, false, &no_cancel)?;
+        let full_st = verify_file_restore(&w, sess, "winvol", &out2.snapshot, &img2, "full", true)?;
         ensure!(full_st.size_bytes == img2.len() as u64 && full_st.blocks_written > 0);
-        ensure!(std::fs::read(&full_path)? == img2, "Full restore mismatch");
+        Ok((out1.snapshot, out2.snapshot))
+    })?;
 
-        drop(sess);
-        child.join().expect("net_child thread panicked")?;
-        (out1.snapshot, out2.snapshot)
-    };
-
-    let no_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    // 2. Role::RestoreOnly via ephemeral RestoreToken: reject --replace before mutating target,
-    //    succeed on --delta restore, and verify corrupted-block XXH3-128 rejection.
+    // 2. Role::RestoreOnly via ephemeral RestoreToken: reject --replace, succeed on --delta restore.
     let tok_str = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
     let token = RestoreToken::parse(&tok_str).map_err(anyhow::Error::msg)?;
-    {
-        let (mut ro_sess, ro_child) = spawn_svc_session(&w, &ClientAuth::RestoreToken(token.clone()))?;
+    with_svc_session(&w, &ClientAuth::RestoreToken(token.clone()), |ro_sess| {
         ensure!(ro_sess.role() == Role::RestoreOnly);
 
         let sentinel = b"untouched-target-sentinel";
         let replace_path = w.path("svc-ro-replace.img");
         std::fs::write(&replace_path, sentinel)?;
         let mut replace_target = FileRestoreTarget::new(&replace_path, Arc::clone(&no_cancel));
-        let err = run_block_restore(&mut ro_sess, "winvol", &s1, &mut replace_target, false, false, true, &no_cancel)
+        let err = run_block_restore(ro_sess, "winvol", &s1, &mut replace_target, false, false, true, &no_cancel)
             .expect_err("RestoreOnly --replace must be rejected");
         ensure!(err.to_string().contains("--replace requires a ReadWrite key"), "{err}");
         ensure!(std::fs::read(&replace_path)? == sentinel, "RestoreOnly --replace mutated target");
 
-        // Delta restore starting from img1 with extra corruption must restore exact img2.
         let delta_path = w.path("svc-ro-delta.img");
         let mut local = img1.clone();
-        local[16 * bs as usize..17 * bs as usize].fill(0xEE);
+        local[16 * bs_u..17 * bs_u].fill(0xEE);
         std::fs::write(&delta_path, &local)?;
         let mut delta_target = FileRestoreTarget::new(&delta_path, Arc::clone(&no_cancel));
-        let d_st = run_block_restore(&mut ro_sess, "winvol", &s2, &mut delta_target, true, true, false, &no_cancel)?;
+        let d_st = run_block_restore(ro_sess, "winvol", &s2, &mut delta_target, true, true, false, &no_cancel)?;
         ensure!(d_st.blocks_unchanged > 0 && d_st.blocks_discarded >= 1, "expected delta savings: {d_st:?}");
         ensure!(std::fs::read(&delta_path)? == img2, "RestoreOnly --delta mismatch");
-
-        drop(ro_sess);
-        ro_child.join().expect("ro net_child thread panicked")?;
-    }
+        Ok(())
+    })?;
 
     // 3. Corrupted block over data pipe rejected via XXH3-128 before mutating target.
     {
@@ -2198,12 +2243,11 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             w.server_pubkey,
             "nas",
             Compression::Fast,
-            &ClientAuth::RestoreToken(token.clone()),
+            &ClientAuth::RestoreToken(token),
         )?;
         let corrupt_path = w.path("svc-corrupt.img");
         let mut sentinel = img2.clone();
-        // Block 2 is non-zero (0xAA) in img2; mutating it forces a Ranges Extent fetch for block 2.
-        sentinel[2 * bs as usize..3 * bs as usize].fill(0x99);
+        sentinel[2 * bs_u..3 * bs_u].fill(0x99);
         std::fs::write(&corrupt_path, &sentinel)?;
         let mut target = FileRestoreTarget::new(&corrupt_path, Arc::clone(&no_cancel));
         let err = run_block_restore(&mut bad_sess, "winvol", &s2, &mut target, true, false, false, &no_cancel)
@@ -2215,95 +2259,80 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
     }
 
     // 4. ReadWrite --delta --replace restores S1 and records server rebase marker.
-    {
-        let (mut rw_sess, rw_child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
+    with_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()), |rw_sess| {
         let replace_path = w.path("svc-rw-replace.img");
         std::fs::write(&replace_path, &img2)?;
         let mut target = FileRestoreTarget::new(&replace_path, Arc::clone(&no_cancel));
-        run_block_restore(&mut rw_sess, "winvol", &s1, &mut target, true, true, true, &no_cancel)?;
+        run_block_restore(rw_sess, "winvol", &s1, &mut target, true, true, true, &no_cancel)?;
         ensure!(std::fs::read(&replace_path)? == img1, "ReadWrite --replace mismatch");
         ensure!(
             w.server.get_prop("tank/strata/nas/blk", "strata:rebase:winvol")?.is_some(),
             "ReadWrite --replace did not record server rebase"
         );
-        drop(rw_sess);
-        rw_child.join().expect("rw net_child thread panicked")?;
-    }
+        Ok(())
+    })?;
 
-    // 5. Real-server CBT incremental path via `run_planned_block_backup` / `upload_incremental_blocks`:
-    //    (a) 0-dirty commit (`BlockWriteState::Idle`), (b) non-contiguous sparse Extent/Discard,
-    //    (c) unaligned final tail Extent & Discard, and (d) grow + shrink resize with full restore.
-    {
-        use strata_blockio::hash::block_count;
-        use strata_svc::backup::run_planned_block_backup;
-        use strata_svc::bitmap::BlockMask;
-        use strata_svc::exclusions::ExclusionSet;
-        use strata_svc::tracker::{ChangeMap, PersistedCbtState};
+    // 5. Real-server CBT incremental path: 0-dirty Idle commit, non-contiguous sparse/exclusions,
+    //    unaligned tail Extent & Discard, and grow/post-grow-CBT/shrink resize.
+    with_svc_session(&w, &ClientAuth::Seed(rw_seed), |sess| {
+        let (cbt_bs, cbt_bs_u) = (65_536u32, 65_536usize);
+        let dirty_of = |total: u64, blocks: &[u64]| {
+            let mut m = BlockMask::empty(total);
+            for &b in blocks {
+                m.set(b);
+            }
+            m
+        };
+        let cbt_step = |sess: &mut NetSession<DuplexPipe, DuplexPipe>,
+                        img: &[u8],
+                        change_map: ChangeMap,
+                        exclusions: ExclusionSet,
+                        cursor: Option<&strata_svc::tracker::PersistedCbtState>,
+                        ckpt_bytes: u64,
+                        expect_reads: Option<&[u64]>| {
+            let geom = BlockGeometry { size_bytes: img.len() as u64, block_size: cbt_bs };
+            run_planned_block_backup(
+                sess,
+                "wincbt",
+                geom,
+                Some(900),
+                change_map,
+                exclusions,
+                cursor,
+                ckpt_bytes,
+                None,
+                |mask, excl| {
+                    if let Some(want) = expect_reads {
+                        ensure!(excl.is_empty());
+                        ensure!(mask.iter_set().collect::<Vec<_>>() == want);
+                    }
+                    Ok(SliceSource(img))
+                },
+            )
+        };
 
-        let cbt_bs = 65_536u32;
-        let cbt_bs_u = cbt_bs as usize;
         let size1 = 16 * u64::from(cbt_bs) + 1_234;
         let n1 = block_count(size1, cbt_bs);
-        let geom1 = BlockGeometry { size_bytes: size1, block_size: cbt_bs };
-
         let mut img = make_block_image(size1 as usize, cbt_bs_u, 0x41);
         let mut allocated = BlockMask::all_allocated(size1, cbt_bs);
-        let make_cursor = |server_gen: u64, snap: &str| PersistedCbtState {
-            boot_id: [0x22; 16],
-            continuity_id: [0xA1; 16],
-            server_gen,
-            head_snapshot: Some(snap.to_string()),
-            next_epoch_id: server_gen + 1,
-        };
-        let verify_restore = |sess: &mut NetSession<DuplexPipe, DuplexPipe>,
-                              snap: &str,
-                              expected: &[u8],
-                              label: &str|
-         -> anyhow::Result<()> {
-            let p = w.path(&format!("svc-cbt-{label}.img"));
-            let mut target = FileRestoreTarget::new(&p, Arc::clone(&no_cancel));
-            run_block_restore(sess, "wincbt", snap, &mut target, false, false, false, &no_cancel)?;
-            ensure!(std::fs::read(&p)? == expected, "CBT restore mismatch for {label}");
-            Ok(())
-        };
 
-        let (mut sess, child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
+        let full_cm = |m: BlockMask| ChangeMap { dirty_blocks: m, allocated_blocks: None, full_resync: true };
+        let cbt_cm =
+            |d: BlockMask, a: BlockMask| ChangeMap { dirty_blocks: d, allocated_blocks: Some(a), full_resync: false };
 
-        // Baseline resync (gen 1).
-        let out1 = run_planned_block_backup(
-            &mut sess,
-            "wincbt",
-            geom1,
-            Some(900),
-            ChangeMap { dirty_blocks: allocated.clone(), allocated_blocks: None, full_resync: true },
-            ExclusionSet::empty(),
-            None,
-            256 * 1024,
-            None,
-            |_mask, _excl| Ok(SliceSrc(&img)),
-        )?;
+        let out1 = cbt_step(sess, &img, full_cm(allocated.clone()), ExclusionSet::empty(), None, 256 * 1024, None)?;
         ensure!(!out1.used_cbt && out1.server_gen == 1);
-        let mut cursor = make_cursor(out1.server_gen, &out1.snapshot);
+        let mut cursor = make_cbt_cursor(0x22, 0xA1, out1.server_gen, &out1.snapshot);
 
-        // (a) 0-dirty-blocks incremental CBT commit (commits on server from `BlockWriteState::Idle`).
-        let out_idle = run_planned_block_backup(
-            &mut sess,
-            "wincbt",
-            geom1,
-            Some(900),
-            ChangeMap {
-                dirty_blocks: BlockMask::empty(n1),
-                allocated_blocks: Some(allocated.clone()),
-                full_resync: false,
-            },
+        // (a) 0-dirty CBT commit from BlockWriteState::Idle.
+        let out_idle = cbt_step(
+            sess,
+            &img,
+            cbt_cm(BlockMask::empty(n1), allocated.clone()),
             ExclusionSet::empty(),
             Some(&cursor),
             256 * 1024,
-            None,
-            |mask, _excl| {
-                ensure!(mask.count_set() == 0);
-                Ok(SliceSrc(&img))
-            },
+            Some(&[]),
         )?;
         ensure!(
             out_idle.used_cbt
@@ -2313,10 +2342,10 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
                 && out_idle.stats.blocks_unchanged == n1,
             "unexpected 0-dirty CBT outcome: {out_idle:?}"
         );
-        verify_restore(&mut sess, &out_idle.snapshot, &img, "idle")?;
-        cursor = make_cursor(out_idle.server_gen, &out_idle.snapshot);
+        verify_file_restore(&w, sess, "wincbt", &out_idle.snapshot, &img, "idle", false)?;
+        cursor = make_cbt_cursor(0x22, 0xA1, out_idle.server_gen, &out_idle.snapshot);
 
-        // (b) Non-contiguous sparse Extent/Discard offsets + (c) unaligned final tail Extent.
+        // (b) Non-contiguous sparse Extent/Discard + full/sub-block exclusions + unaligned tail Extent.
         img[cbt_bs_u..2 * cbt_bs_u].fill(0xA1);
         img[4 * cbt_bs_u..5 * cbt_bs_u].fill(0);
         allocated.clear(7);
@@ -2331,25 +2360,14 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
             ],
             size1,
         );
-        let mut dirty_sparse = BlockMask::empty(n1);
-        for b in [1, 4, 7, 11, 12, 14, 16] {
-            dirty_sparse.set(b);
-        }
-        let out_sparse = run_planned_block_backup(
-            &mut sess,
-            "wincbt",
-            geom1,
-            Some(900),
-            ChangeMap { dirty_blocks: dirty_sparse, allocated_blocks: Some(allocated.clone()), full_resync: false },
+        let out_sparse = cbt_step(
+            sess,
+            &img,
+            cbt_cm(dirty_of(n1, &[1, 4, 7, 11, 12, 14, 16]), allocated.clone()),
             excl_sparse,
             Some(&cursor),
             128 * 1024,
-            None,
-            |mask, excl| {
-                ensure!(excl.is_empty());
-                ensure!(mask.iter_set().collect::<Vec<_>>() == vec![1, 4, 11, 12, 16]);
-                Ok(SliceSrc(&img))
-            },
+            Some(&[1, 4, 11, 12, 16]),
         )?;
         ensure!(
             out_sparse.used_cbt
@@ -2362,348 +2380,223 @@ fn t_svc_net_child_block_backup_and_restore() -> anyhow::Result<()> {
         expected_sparse[7 * cbt_bs_u..8 * cbt_bs_u].fill(0);
         expected_sparse[14 * cbt_bs_u..15 * cbt_bs_u].fill(0);
         expected_sparse[11 * cbt_bs_u + 4_096..11 * cbt_bs_u + 8_192].fill(0);
-        verify_restore(&mut sess, &out_sparse.snapshot, &expected_sparse, "sparse-tail-extent")?;
-        cursor = make_cursor(out_sparse.server_gen, &out_sparse.snapshot);
+        verify_file_restore(&w, sess, "wincbt", &out_sparse.snapshot, &expected_sparse, "sparse-tail", false)?;
+        cursor = make_cbt_cursor(0x22, 0xA1, out_sparse.server_gen, &out_sparse.snapshot);
 
         // (c) Unaligned final tail Discard (block 16 zeroed).
         img = expected_sparse;
         img[16 * cbt_bs_u..].fill(0);
-        let mut dirty_tail_discard = BlockMask::empty(n1);
-        dirty_tail_discard.set(16);
-        let out_tail_disc = run_planned_block_backup(
-            &mut sess,
-            "wincbt",
-            geom1,
-            Some(900),
-            ChangeMap {
-                dirty_blocks: dirty_tail_discard,
-                allocated_blocks: Some(allocated.clone()),
-                full_resync: false,
-            },
+        let out_tail = cbt_step(
+            sess,
+            &img,
+            cbt_cm(dirty_of(n1, &[16]), allocated),
             ExclusionSet::empty(),
             Some(&cursor),
             256 * 1024,
             None,
-            |_mask, _excl| Ok(SliceSrc(&img)),
         )?;
         ensure!(
-            out_tail_disc.used_cbt
-                && out_tail_disc.server_gen == 4
-                && out_tail_disc.stats.blocks_sent == 0
-                && out_tail_disc.stats.blocks_discarded == 1,
-            "unexpected tail-discard CBT outcome: {out_tail_disc:?}"
+            out_tail.used_cbt
+                && out_tail.server_gen == 4
+                && out_tail.stats.blocks_sent == 0
+                && out_tail.stats.blocks_discarded == 1,
+            "unexpected tail-discard CBT outcome: {out_tail:?}"
         );
-        verify_restore(&mut sess, &out_tail_disc.snapshot, &img, "tail-discard")?;
-        cursor = make_cursor(out_tail_disc.server_gen, &out_tail_disc.snapshot);
+        verify_file_restore(&w, sess, "wincbt", &out_tail.snapshot, &img, "tail-discard", false)?;
+        cursor = make_cbt_cursor(0x22, 0xA1, out_tail.server_gen, &out_tail.snapshot);
 
-        // (d) Grow volume resize (16*64K+1234 -> 20*64K+777), post-grow CBT, then shrink (10*64K+333).
+        // (d) Grow resync -> post-grow CBT -> shrink resync (older snapshot stays intact).
         let size_grow = 20 * u64::from(cbt_bs) + 777;
         img.resize(size_grow as usize, 0);
         img[16 * cbt_bs_u..17 * cbt_bs_u].fill(0xC1);
         img[18 * cbt_bs_u..19 * cbt_bs_u].fill(0xC2);
         img[20 * cbt_bs_u..].fill(0xC3);
         let alloc_grow = BlockMask::all_allocated(size_grow, cbt_bs);
-        let out_grow = run_planned_block_backup(
-            &mut sess,
-            "wincbt",
-            BlockGeometry { size_bytes: size_grow, block_size: cbt_bs },
-            Some(900),
-            ChangeMap { dirty_blocks: alloc_grow.clone(), allocated_blocks: None, full_resync: true },
-            ExclusionSet::empty(),
-            Some(&cursor),
-            256 * 1024,
-            None,
-            |_mask, _excl| Ok(SliceSrc(&img)),
-        )?;
+        let out_grow =
+            cbt_step(sess, &img, full_cm(alloc_grow.clone()), ExclusionSet::empty(), Some(&cursor), 256 * 1024, None)?;
         ensure!(!out_grow.used_cbt && out_grow.server_gen == 5);
-        verify_restore(&mut sess, &out_grow.snapshot, &img, "grow")?;
+        verify_file_restore(&w, sess, "wincbt", &out_grow.snapshot, &img, "grow", false)?;
         let grown_img = img.clone();
-        cursor = make_cursor(out_grow.server_gen, &out_grow.snapshot);
+        cursor = make_cbt_cursor(0x22, 0xA1, out_grow.server_gen, &out_grow.snapshot);
 
         img[19 * cbt_bs_u..20 * cbt_bs_u].fill(0xD1);
         img[20 * cbt_bs_u..].fill(0xD2);
-        let mut dirty_post_grow = BlockMask::empty(block_count(size_grow, cbt_bs));
-        dirty_post_grow.set(19);
-        dirty_post_grow.set(20);
-        let out_post_grow = run_planned_block_backup(
-            &mut sess,
-            "wincbt",
-            BlockGeometry { size_bytes: size_grow, block_size: cbt_bs },
-            Some(900),
-            ChangeMap { dirty_blocks: dirty_post_grow, allocated_blocks: Some(alloc_grow), full_resync: false },
+        let out_post_grow = cbt_step(
+            sess,
+            &img,
+            cbt_cm(dirty_of(block_count(size_grow, cbt_bs), &[19, 20]), alloc_grow),
             ExclusionSet::empty(),
             Some(&cursor),
             256 * 1024,
             None,
-            |_mask, _excl| Ok(SliceSrc(&img)),
         )?;
         ensure!(out_post_grow.used_cbt && out_post_grow.server_gen == 6 && out_post_grow.stats.blocks_sent == 2);
-        verify_restore(&mut sess, &out_post_grow.snapshot, &img, "post-grow-cbt")?;
+        verify_file_restore(&w, sess, "wincbt", &out_post_grow.snapshot, &img, "post-grow-cbt", false)?;
 
         let size_shrink = 10 * u64::from(cbt_bs) + 333;
         img.truncate(size_shrink as usize);
         img[10 * cbt_bs_u..].fill(0xE4);
-        let alloc_shrink = BlockMask::all_allocated(size_shrink, cbt_bs);
-        let out_shrink = run_planned_block_backup(
-            &mut sess,
-            "wincbt",
-            BlockGeometry { size_bytes: size_shrink, block_size: cbt_bs },
-            Some(900),
-            ChangeMap { dirty_blocks: alloc_shrink, allocated_blocks: None, full_resync: true },
+        let out_shrink = cbt_step(
+            sess,
+            &img,
+            full_cm(BlockMask::all_allocated(size_shrink, cbt_bs)),
             ExclusionSet::empty(),
             None,
             256 * 1024,
             None,
-            |_mask, _excl| Ok(SliceSrc(&img)),
         )?;
         ensure!(!out_shrink.used_cbt && out_shrink.server_gen == 7);
-        verify_restore(&mut sess, &out_shrink.snapshot, &img, "shrink")?;
-        verify_restore(&mut sess, &out_grow.snapshot, &grown_img, "grow-after-shrink")?;
-
-        drop(sess);
-        child.join().expect("cbt net_child thread panicked")?;
-    }
-
-    // 6. Real-server Disk source through strata-svc `net_child`: multi-partition backup (gen 1
-    //    resync + gen 2 CBT on p2_os), RestoreOnly full+delta+verify disk restore & single-partition
-    //    extraction, and ReadWrite `--replace` rebase.
-    {
-        use std::fs::OpenOptions;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        use strata_blockio::hash::block_count;
-        use strata_disk::layout::{
-            DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, PartitionRecord, PartitionRole,
-            PartitionStyle,
-        };
-        use strata_disk::plan::{DiskRestoreMode, DiskRestoreOptions, FileDiskBackend};
-        use strata_svc::backup::{PlannedPartitionBackup, run_planned_disk_backup};
-        use strata_svc::bitmap::BlockMask;
-        use strata_svc::exclusions::ExclusionSet;
-        use strata_svc::restore::{run_disk_restore, run_partition_restore};
-        use strata_svc::tracker::{ChangeMap, PersistedCbtState};
-
-        let dbs = 65_536u32;
-        let dbs_u = dbs as usize;
-        let esp_len = 2 * u64::from(dbs);
-        let os_len = 4 * u64::from(dbs);
-        let disk_size = 8 * 1024 * 1024u64;
-        let layout = DiskLayout {
-            version: DISK_LAYOUT_VERSION,
-            style: PartitionStyle::Gpt,
-            disk_size_bytes: disk_size,
-            logical_sector_size: 512,
-            physical_sector_size: 4096,
-            disk_guid: Some([0x31; 16]),
-            mbr_signature: None,
-            mbr_boot_code_hex: None,
-            was_dynamic_system_disk: false,
-            partitions: vec![
-                PartitionRecord {
-                    part_name: "p1_esp".into(),
-                    partition_number: 1,
-                    role: PartitionRole::Esp,
-                    start_offset: 1024 * 1024,
-                    length_bytes: esp_len,
-                    filesystem: Some("FAT32".into()),
-                    gpt_type_guid: Some(GPT_TYPE_ESP),
-                    gpt_part_guid: Some([0x41; 16]),
-                    gpt_attributes: 0,
-                    gpt_name: "EFI".into(),
-                    mbr_type: None,
-                    mbr_bootable: false,
-                    backup_volume_guid: None,
-                },
-                PartitionRecord {
-                    part_name: "p2_os".into(),
-                    partition_number: 2,
-                    role: PartitionRole::WindowsOs,
-                    start_offset: 2 * 1024 * 1024,
-                    length_bytes: os_len,
-                    filesystem: Some("NTFS".into()),
-                    gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
-                    gpt_part_guid: Some([0x42; 16]),
-                    gpt_attributes: 0,
-                    gpt_name: "Windows".into(),
-                    mbr_type: None,
-                    mbr_bootable: false,
-                    backup_volume_guid: None,
-                },
-            ],
-        };
-
-        let mut esp_img = vec![0xE1u8; esp_len as usize];
-        let mut os_img = make_block_image(os_len as usize, dbs_u, 0x51);
-        let os_alloc = BlockMask::all_allocated(os_len, dbs);
-
-        let (ds1, ds2) = {
-            let (mut sess, child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()))?;
-            let out1 = run_planned_disk_backup(
-                &mut sess,
-                "windisk",
-                &layout,
-                Some(900),
-                vec![
-                    PlannedPartitionBackup {
-                        part_name: "p1_esp".into(),
-                        geometry: BlockGeometry { size_bytes: esp_len, block_size: dbs },
-                        change_map: ChangeMap {
-                            dirty_blocks: BlockMask::all_set(block_count(esp_len, dbs)),
-                            allocated_blocks: None,
-                            full_resync: true,
-                        },
-                        exclusions: ExclusionSet::empty(),
-                        expected_cbt: None,
-                    },
-                    PlannedPartitionBackup {
-                        part_name: "p2_os".into(),
-                        geometry: BlockGeometry { size_bytes: os_len, block_size: dbs },
-                        change_map: ChangeMap {
-                            dirty_blocks: os_alloc.clone(),
-                            allocated_blocks: None,
-                            full_resync: true,
-                        },
-                        exclusions: ExclusionSet::empty(),
-                        expected_cbt: None,
-                    },
-                ],
-                128 * 1024,
-                None,
-                |part, _mask, _excl| match part {
-                    "p1_esp" => Ok(SliceSrc(&esp_img)),
-                    "p2_os" => Ok(SliceSrc(&os_img)),
-                    _ => unreachable!(),
-                },
-            )?;
-            ensure!(!out1.used_cbt && out1.server_gen == 1);
-
-            esp_img[0..dbs_u].fill(0xE9);
-            os_img[2 * dbs_u..3 * dbs_u].fill(0x99);
-            let mut dirty_os = BlockMask::empty(block_count(os_len, dbs));
-            dirty_os.set(2);
-            let cursor1 = PersistedCbtState {
-                boot_id: [0x33; 16],
-                continuity_id: [0xA2; 16],
-                server_gen: out1.server_gen,
-                head_snapshot: Some(out1.snapshot.clone()),
-                next_epoch_id: 2,
-            };
-            let out2 = run_planned_disk_backup(
-                &mut sess,
-                "windisk",
-                &layout,
-                Some(900),
-                vec![
-                    PlannedPartitionBackup {
-                        part_name: "p1_esp".into(),
-                        geometry: BlockGeometry { size_bytes: esp_len, block_size: dbs },
-                        change_map: ChangeMap {
-                            dirty_blocks: BlockMask::all_set(block_count(esp_len, dbs)),
-                            allocated_blocks: None,
-                            full_resync: true,
-                        },
-                        exclusions: ExclusionSet::empty(),
-                        expected_cbt: None,
-                    },
-                    PlannedPartitionBackup {
-                        part_name: "p2_os".into(),
-                        geometry: BlockGeometry { size_bytes: os_len, block_size: dbs },
-                        change_map: ChangeMap {
-                            dirty_blocks: dirty_os,
-                            allocated_blocks: Some(os_alloc),
-                            full_resync: false,
-                        },
-                        exclusions: ExclusionSet::empty(),
-                        expected_cbt: Some(cursor1),
-                    },
-                ],
-                128 * 1024,
-                None,
-                |part, _mask, _excl| match part {
-                    "p1_esp" => Ok(SliceSrc(&esp_img)),
-                    "p2_os" => Ok(SliceSrc(&os_img)),
-                    _ => unreachable!(),
-                },
-            )?;
-            ensure!(out2.used_cbt && out2.server_gen == 2);
-            let sources = sess.list_sources()?;
-            ensure!(sources.iter().any(|s| s.name == "windisk" && s.kind == SourceKind::Disk && s.snapshots == 2));
-
-            drop(sess);
-            child.join().expect("disk net_child thread panicked")?;
-            (out1.snapshot, out2.snapshot)
-        };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let disk_img_path = w.path("svc-disk-restore.img");
-        let disk_file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&disk_img_path)?;
-        let mut backend = FileDiskBackend::new(disk_file, disk_size, 512, Arc::clone(&cancel))?;
-
-        // Role::RestoreOnly refuses --replace, succeeds on Full+verify, Delta+verify, and partition extract.
-        {
-            let (mut ro_sess, ro_child) = spawn_svc_session(&w, &ClientAuth::RestoreToken(token))?;
-            let opts = DiskRestoreOptions {
-                mode: DiskRestoreMode::Full,
-                verify: true,
-                keep_guids: false,
-                run_post_restore: false,
-            };
-            let err = run_disk_restore(&mut ro_sess, "windisk", &ds2, &mut backend, &opts, true, &cancel)
-                .expect_err("RestoreOnly disk --replace must fail");
-            ensure!(err.to_string().contains("--replace requires a ReadWrite key"), "{err}");
-
-            let full_st = run_disk_restore(&mut ro_sess, "windisk", &ds2, &mut backend, &opts, false, &cancel)?;
-            ensure!(full_st.partitions_restored == 2 && full_st.total_verify.is_some());
-            let disk_bytes = std::fs::read(&disk_img_path)?;
-            ensure!(&disk_bytes[1024 * 1024..1024 * 1024 + esp_len as usize] == esp_img.as_slice());
-            ensure!(&disk_bytes[2 * 1024 * 1024..2 * 1024 * 1024 + os_len as usize] == os_img.as_slice());
-
-            let delta_opts = DiskRestoreOptions {
-                mode: DiskRestoreMode::Delta,
-                verify: true,
-                keep_guids: true,
-                run_post_restore: false,
-            };
-            let delta_st = run_disk_restore(&mut ro_sess, "windisk", &ds2, &mut backend, &delta_opts, false, &cancel)?;
-            ensure!(delta_st.total_restore.blocks_written == 0 && delta_st.total_verify.is_some());
-
-            let part_path = w.path("svc-disk-p2.img");
-            let mut part_target = FileRestoreTarget::new(&part_path, Arc::clone(&cancel));
-            run_partition_restore(&mut ro_sess, "windisk", &ds2, "p2_os", &mut part_target, false, true, &cancel)?;
-            ensure!(std::fs::read(&part_path)? == os_img);
-
-            drop(ro_sess);
-            ro_child.join().expect("ro disk net_child thread panicked")?;
-        }
-
-        // ReadWrite delta --replace back to ds1 rebases server history.
-        {
-            let (mut rw_sess, rw_child) = spawn_svc_session(&w, &ClientAuth::Seed(rw_seed))?;
-            let delta_opts = DiskRestoreOptions {
-                mode: DiskRestoreMode::Delta,
-                verify: true,
-                keep_guids: true,
-                run_post_restore: false,
-            };
-            let st = run_disk_restore(&mut rw_sess, "windisk", &ds1, &mut backend, &delta_opts, true, &cancel)?;
-            ensure!(st.total_restore.blocks_written == 2 && st.total_verify.is_some());
-            ensure!(
-                w.server.get_prop("tank/strata/nas/blk", "strata:rebase:windisk")?.is_some(),
-                "ReadWrite disk --replace did not record strata:rebase:windisk"
-            );
-            drop(rw_sess);
-            rw_child.join().expect("rw disk net_child thread panicked")?;
-        }
-    }
+        verify_file_restore(&w, sess, "wincbt", &out_shrink.snapshot, &img, "shrink", false)?;
+        verify_file_restore(&w, sess, "wincbt", &out_grow.snapshot, &grown_img, "grow-after-shrink", false)?;
+        Ok(())
+    })?;
 
     w.reap_netds();
     Ok(())
 }
 
-fn strata_restore_bin() -> anyhow::Result<PathBuf> {
+fn t_svc_net_child_disk_backup_and_restore() -> anyhow::Result<()> {
+    use std::fs::OpenOptions;
+
+    use strata_blockio::hash::block_count;
+    use strata_disk::layout::{ONE_MIB, PartitionRole};
+    use strata_disk::plan::{DiskRestoreMode, DiskRestoreOptions, FileDiskBackend};
+    use strata_proto::crypto::RestoreToken;
+    use strata_proto::msg::SourceKind;
+    use strata_svc::backup::{ClientAuth, NetSession, PlannedPartitionBackup, run_planned_disk_backup};
+    use strata_svc::bitmap::BlockMask;
+    use strata_svc::restore::{FileRestoreTarget, run_disk_restore, run_partition_restore};
+    use strata_svc::tracker::ChangeMap;
+
+    let w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let (dbs, dbs_u) = (65_536u32, 65_536usize);
+    let (esp_len, os_len, disk_size) = (2 * u64::from(dbs), 4 * u64::from(dbs), 8 * ONE_MIB);
+    let layout = gpt_layout(
+        disk_size,
+        0x31,
+        vec![
+            part_record("p1_esp", 1, PartitionRole::Esp, ONE_MIB, esp_len, 0x41, 0),
+            part_record("p2_os", 2, PartitionRole::WindowsOs, 2 * ONE_MIB, os_len, 0x42, 0),
+        ],
+    );
+
+    let mut esp_img = vec![0xE1u8; esp_len as usize];
+    let mut os_img = make_block_image(os_len as usize, dbs_u, 0x51);
+    let os_alloc = BlockMask::all_allocated(os_len, dbs);
+
+    let (ds1, ds2) = with_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()), |sess| {
+        let full_map = |len| ChangeMap {
+            dirty_blocks: BlockMask::all_set(block_count(len, dbs)),
+            allocated_blocks: None,
+            full_resync: true,
+        };
+        let push_disk = |sess: &mut NetSession<DuplexPipe, DuplexPipe>,
+                         parts: Vec<PlannedPartitionBackup>,
+                         esp: &[u8],
+                         os: &[u8]| {
+            run_planned_disk_backup(sess, "windisk", &layout, Some(900), parts, 128 * 1024, None, |part, _, _| {
+                match part {
+                    "p1_esp" => Ok(SliceSource(esp)),
+                    "p2_os" => Ok(SliceSource(os)),
+                    _ => unreachable!(),
+                }
+            })
+        };
+
+        let out1 = push_disk(
+            sess,
+            vec![
+                planned_part("p1_esp", esp_len, dbs, full_map(esp_len), None),
+                planned_part(
+                    "p2_os",
+                    os_len,
+                    dbs,
+                    ChangeMap { dirty_blocks: os_alloc.clone(), allocated_blocks: None, full_resync: true },
+                    None,
+                ),
+            ],
+            &esp_img,
+            &os_img,
+        )?;
+        ensure!(!out1.used_cbt && out1.server_gen == 1);
+
+        esp_img[0..dbs_u].fill(0xE9);
+        os_img[2 * dbs_u..3 * dbs_u].fill(0x99);
+        let mut dirty_os = BlockMask::empty(block_count(os_len, dbs));
+        dirty_os.set(2);
+        let cursor1 = make_cbt_cursor(0x33, 0xA2, out1.server_gen, &out1.snapshot);
+        let out2 = push_disk(
+            sess,
+            vec![
+                planned_part("p1_esp", esp_len, dbs, full_map(esp_len), None),
+                planned_part(
+                    "p2_os",
+                    os_len,
+                    dbs,
+                    ChangeMap { dirty_blocks: dirty_os, allocated_blocks: Some(os_alloc), full_resync: false },
+                    Some(cursor1),
+                ),
+            ],
+            &esp_img,
+            &os_img,
+        )?;
+        ensure!(out2.used_cbt && out2.server_gen == 2);
+        let sources = sess.list_sources()?;
+        ensure!(sources.iter().any(|s| s.name == "windisk" && s.kind == SourceKind::Disk && s.snapshots == 2));
+        Ok((out1.snapshot, out2.snapshot))
+    })?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let disk_img_path = w.path("svc-disk-restore.img");
+    let disk_file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&disk_img_path)?;
+    let mut backend = FileDiskBackend::new(disk_file, disk_size, 512, Arc::clone(&cancel))?;
+
+    let tok_str = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let token = RestoreToken::parse(&tok_str).map_err(anyhow::Error::msg)?;
+    let full_opts =
+        DiskRestoreOptions { mode: DiskRestoreMode::Full, verify: true, keep_guids: false, run_post_restore: false };
+    let delta_opts =
+        DiskRestoreOptions { mode: DiskRestoreMode::Delta, verify: true, keep_guids: true, run_post_restore: false };
+
+    with_svc_session(&w, &ClientAuth::RestoreToken(token), |ro_sess| {
+        let err = run_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &full_opts, true, &cancel)
+            .expect_err("RestoreOnly disk --replace must fail");
+        ensure!(err.to_string().contains("--replace requires a ReadWrite key"), "{err}");
+
+        let full_st = run_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &full_opts, false, &cancel)?;
+        ensure!(full_st.partitions_restored == 2 && full_st.total_verify.is_some());
+        let disk_bytes = std::fs::read(&disk_img_path)?;
+        ensure!(&disk_bytes[ONE_MIB as usize..ONE_MIB as usize + esp_len as usize] == esp_img.as_slice());
+        ensure!(&disk_bytes[2 * ONE_MIB as usize..2 * ONE_MIB as usize + os_len as usize] == os_img.as_slice());
+
+        let delta_st = run_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &delta_opts, false, &cancel)?;
+        ensure!(delta_st.total_restore.blocks_written == 0 && delta_st.total_verify.is_some());
+
+        let part_path = w.path("svc-disk-p2.img");
+        let mut part_target = FileRestoreTarget::new(&part_path, Arc::clone(&cancel));
+        run_partition_restore(ro_sess, "windisk", &ds2, "p2_os", &mut part_target, false, true, &cancel)?;
+        ensure!(std::fs::read(&part_path)? == os_img);
+        Ok(())
+    })?;
+
+    with_svc_session(&w, &ClientAuth::Seed(rw_seed), |rw_sess| {
+        let st = run_disk_restore(rw_sess, "windisk", &ds1, &mut backend, &delta_opts, true, &cancel)?;
+        ensure!(st.total_restore.blocks_written == 2 && st.total_verify.is_some());
+        ensure!(
+            w.server.get_prop("tank/strata/nas/blk", "strata:rebase:windisk")?.is_some(),
+            "ReadWrite disk --replace did not record strata:rebase:windisk"
+        );
+        Ok(())
+    })?;
+
+    w.reap_netds();
+    Ok(())
+}
+
+fn find_target_bin(stem: &str) -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe().context("current_exe")?;
-    let name = format!("strata-restore{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
     for anc in exe.ancestors().skip(1).take(6) {
         let cand = anc.join(&name);
         if cand.is_file() {
@@ -2716,117 +2609,130 @@ fn strata_restore_bin() -> anyhow::Result<PathBuf> {
     )
 }
 
-fn make_four_part_disk_fixture(bs: u32) -> (strata_disk::DiskLayout, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-    use strata_disk::layout::{
-        DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_MSR, GPT_TYPE_WINRE, ONE_MIB,
-        PartitionRecord, PartitionRole, PartitionStyle,
+fn run_bin(bin: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> anyhow::Result<(ExitStatus, String, String)> {
+    use std::io::Write as _;
+    let mut cmd = Command::new(bin);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = if let Some(input) = stdin_bytes {
+        let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+        child.stdin.take().unwrap().write_all(input)?;
+        child.wait_with_output()?
+    } else {
+        cmd.stdin(Stdio::null()).output()?
     };
+    Ok((
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn run_bin_ok(bin: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> anyhow::Result<(String, String)> {
+    let (st, stdout, stderr) = run_bin(bin, args, stdin_bytes)?;
+    ensure!(st.success(), "{} {:?} failed ({st}):\nstdout={stdout}\nstderr={stderr}", bin.display(), args);
+    Ok((stdout, stderr))
+}
+
+fn gpt_layout(
+    disk_size_bytes: u64,
+    disk_guid_byte: u8,
+    partitions: Vec<strata_disk::layout::PartitionRecord>,
+) -> strata_disk::DiskLayout {
+    strata_disk::DiskLayout {
+        version: strata_disk::layout::DISK_LAYOUT_VERSION,
+        style: strata_disk::layout::PartitionStyle::Gpt,
+        disk_size_bytes,
+        logical_sector_size: 512,
+        physical_sector_size: 4096,
+        disk_guid: Some([disk_guid_byte; 16]),
+        mbr_signature: None,
+        mbr_boot_code_hex: None,
+        was_dynamic_system_disk: false,
+        partitions,
+    }
+}
+
+fn part_record(
+    part_name: &str,
+    partition_number: u32,
+    role: strata_disk::layout::PartitionRole,
+    start_offset: u64,
+    length_bytes: u64,
+    guid_byte: u8,
+    gpt_attributes: u64,
+) -> strata_disk::layout::PartitionRecord {
+    use strata_disk::layout::{GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_MSR, GPT_TYPE_WINRE, PartitionRole};
+    let (filesystem, gpt_type_guid, gpt_name) = match role {
+        PartitionRole::Esp => (Some("FAT32"), GPT_TYPE_ESP, "EFI system partition"),
+        PartitionRole::Msr => (None, GPT_TYPE_MSR, "Microsoft reserved partition"),
+        PartitionRole::WinRe => (Some("NTFS"), GPT_TYPE_WINRE, "WinRE"),
+        _ => (Some("NTFS"), GPT_TYPE_BASIC_DATA, "Basic data partition"),
+    };
+    strata_disk::layout::PartitionRecord {
+        part_name: part_name.into(),
+        partition_number,
+        role,
+        start_offset,
+        length_bytes,
+        filesystem: filesystem.map(str::to_string),
+        gpt_type_guid: Some(gpt_type_guid),
+        gpt_part_guid: Some([guid_byte; 16]),
+        gpt_attributes,
+        gpt_name: gpt_name.into(),
+        mbr_type: None,
+        mbr_bootable: false,
+        backup_volume_guid: None,
+    }
+}
+
+fn make_four_part_disk_fixture(bs: u32) -> (strata_disk::DiskLayout, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    use strata_disk::layout::{ONE_MIB, PartitionRole};
 
     let bs_u = bs as usize;
     let mut p1_esp = make_block_image(ONE_MIB as usize, bs_u, 0x11);
     p1_esp[3 * bs_u..4 * bs_u].fill(0);
-
-    // 2 MiB (2 L1 groups of 16 * 64 KiB blocks) so checkpoint/resume tests can span group 0 & group 1.
+    // 2 MiB (2 L1 groups of 16 * 64 KiB blocks) so checkpoint/resume tests span group 0 and group 1.
     let mut p2_msr = make_block_image((2 * ONE_MIB) as usize, bs_u, 0x22);
     p2_msr[5 * bs_u..6 * bs_u].fill(0);
-
     let mut p3_os = make_block_image((2 * ONE_MIB) as usize, bs_u, 0x33);
     p3_os[2 * bs_u..4 * bs_u].fill(0);
-
     let mut p4_winre = make_block_image(ONE_MIB as usize, bs_u, 0x44);
     p4_winre[bs_u..2 * bs_u].fill(0);
 
-    let layout = DiskLayout {
-        version: DISK_LAYOUT_VERSION,
-        style: PartitionStyle::Gpt,
-        disk_size_bytes: 16 * ONE_MIB,
-        logical_sector_size: 512,
-        physical_sector_size: 4096,
-        disk_guid: Some([0x71; 16]),
-        mbr_signature: None,
-        mbr_boot_code_hex: None,
-        was_dynamic_system_disk: false,
-        partitions: vec![
-            PartitionRecord {
-                part_name: "p1_esp".into(),
-                partition_number: 1,
-                role: PartitionRole::Esp,
-                start_offset: ONE_MIB,
-                length_bytes: p1_esp.len() as u64,
-                filesystem: Some("FAT32".into()),
-                gpt_type_guid: Some(GPT_TYPE_ESP),
-                gpt_part_guid: Some([0x81; 16]),
-                gpt_attributes: 0,
-                gpt_name: "EFI system partition".into(),
-                mbr_type: None,
-                mbr_bootable: false,
-                backup_volume_guid: None,
-            },
-            PartitionRecord {
-                part_name: "p2_msr".into(),
-                partition_number: 2,
-                role: PartitionRole::Msr,
-                start_offset: 2 * ONE_MIB,
-                length_bytes: p2_msr.len() as u64,
-                filesystem: None,
-                gpt_type_guid: Some(GPT_TYPE_MSR),
-                gpt_part_guid: Some([0x82; 16]),
-                gpt_attributes: 0x8000_0000_0000_0000,
-                gpt_name: "Microsoft reserved partition".into(),
-                mbr_type: None,
-                mbr_bootable: false,
-                backup_volume_guid: None,
-            },
-            PartitionRecord {
-                part_name: "p3_os".into(),
-                partition_number: 3,
-                role: PartitionRole::WindowsOs,
-                start_offset: 4 * ONE_MIB,
-                length_bytes: p3_os.len() as u64,
-                filesystem: Some("NTFS".into()),
-                gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
-                gpt_part_guid: Some([0x83; 16]),
-                gpt_attributes: 0,
-                gpt_name: "Basic data partition".into(),
-                mbr_type: None,
-                mbr_bootable: false,
-                backup_volume_guid: None,
-            },
-            PartitionRecord {
-                part_name: "p4_winre".into(),
-                partition_number: 4,
-                role: PartitionRole::WinRe,
-                start_offset: 6 * ONE_MIB,
-                length_bytes: p4_winre.len() as u64,
-                filesystem: Some("NTFS".into()),
-                gpt_type_guid: Some(GPT_TYPE_WINRE),
-                gpt_part_guid: Some([0x84; 16]),
-                gpt_attributes: 0x8000_0000_0000_0001,
-                gpt_name: "WinRE".into(),
-                mbr_type: None,
-                mbr_bootable: false,
-                backup_volume_guid: None,
-            },
+    let layout = gpt_layout(
+        16 * ONE_MIB,
+        0x71,
+        vec![
+            part_record("p1_esp", 1, PartitionRole::Esp, ONE_MIB, p1_esp.len() as u64, 0x81, 0),
+            part_record("p2_msr", 2, PartitionRole::Msr, 2 * ONE_MIB, p2_msr.len() as u64, 0x82, 0x8000_0000_0000_0000),
+            part_record("p3_os", 3, PartitionRole::WindowsOs, 4 * ONE_MIB, p3_os.len() as u64, 0x83, 0),
+            part_record(
+                "p4_winre",
+                4,
+                PartitionRole::WinRe,
+                6 * ONE_MIB,
+                p4_winre.len() as u64,
+                0x84,
+                0x8000_0000_0000_0001,
+            ),
         ],
-    };
+    );
     (layout, p1_esp, p2_msr, p3_os, p4_winre)
 }
 
-fn push_partition_full(s: &mut strata_proto::Session, part_name: &str, data: &[u8], bs: u32) -> anyhow::Result<bool> {
-    use strata_blockio::hash::{HASH_ZERO, block_count, canonical_hash};
-    use strata_proto::msg::{BlockGeometry, Msg};
+fn push_blocks(
+    s: &mut strata_proto::Session,
+    data: &[u8],
+    bs: u32,
+    range: std::ops::Range<usize>,
+) -> anyhow::Result<()> {
+    use strata_blockio::hash::{HASH_ZERO, canonical_hash};
+    use strata_proto::msg::Msg;
 
-    let geom = BlockGeometry { size_bytes: data.len() as u64, block_size: bs };
-    let in_progress = match s.call(&Msg::SelectPartition { part: part_name.into(), geometry: geom })? {
-        Msg::PartitionReady { in_progress } => in_progress,
-        other => bail!("expected PartitionReady for {part_name}, got {other:?}"),
-    };
     let bs_u = bs as usize;
-    let n = block_count(data.len() as u64, bs) as usize;
-    for i in 0..n {
+    for i in range {
         let start = i * bs_u;
-        let end = (start + bs_u).min(data.len());
-        let slice = &data[start..end];
+        let slice = &data[start..(start + bs_u).min(data.len())];
         let h = canonical_hash(slice);
         if h == HASH_ZERO {
             s.writer.send(&Msg::Discard { offset: start as u64, len: slice.len() as u64 })?;
@@ -2834,6 +2740,20 @@ fn push_partition_full(s: &mut strata_proto::Session, part_name: &str, data: &[u
             s.writer.send(&Msg::Extent { offset: start as u64, data: slice.to_vec(), hashes: vec![h] })?;
         }
     }
+    Ok(())
+}
+
+fn push_partition_full(s: &mut strata_proto::Session, part_name: &str, data: &[u8], bs: u32) -> anyhow::Result<bool> {
+    use strata_blockio::hash::block_count;
+    use strata_proto::msg::{BlockGeometry, Msg};
+
+    let geom = BlockGeometry { size_bytes: data.len() as u64, block_size: bs };
+    let in_progress = match s.call(&Msg::SelectPartition { part: part_name.into(), geometry: geom })? {
+        Msg::PartitionReady { in_progress } => in_progress,
+        other => bail!("expected PartitionReady for {part_name}, got {other:?}"),
+    };
+    let n = block_count(data.len() as u64, bs) as usize;
+    push_blocks(s, data, bs, 0..n)?;
     s.writer.flush()?;
     Ok(in_progress)
 }
@@ -2867,30 +2787,40 @@ fn push_disk_generation(
     }
 }
 
+fn push_disk_gen(
+    w: &World,
+    seed: &Ed25519Seed,
+    source: &str,
+    layout: &strata_disk::DiskLayout,
+    parts: &[(&str, &[u8])],
+    bs: u32,
+) -> anyhow::Result<String> {
+    let (mut s, _) = connect_block_session(w, "nas", seed)?;
+    let snap = push_disk_generation(&mut s, source, layout, parts, bs)?;
+    let _ = s.close();
+    Ok(snap)
+}
+
 fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
-    use std::io::Write as _;
+    use std::io::{Seek, SeekFrom, Write as _};
 
     use strata_disk::gpt::parse_gpt_from_sectors;
     use strata_disk::layout::{ONE_MIB, gpt_backup_reserved_sectors, gpt_first_usable_lba};
 
-    let bin = strata_restore_bin()?;
+    let bin = find_target_bin("strata-restore")?;
     let w = World::new()?;
     let rw_seed = load_seed(&w.path("nas.key"))?;
     let bs = 65_536u32;
 
     let (layout, p1_esp, p2_msr, p3_os, p4_winre) = make_four_part_disk_fixture(bs);
-    let snap = {
-        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
-        let snap = push_disk_generation(
-            &mut s,
-            "sysdisk",
-            &layout,
-            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
-            bs,
-        )?;
-        let _ = s.close();
-        snap
-    };
+    let snap = push_disk_gen(
+        &w,
+        &rw_seed,
+        "sysdisk",
+        &layout,
+        &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
+        bs,
+    )?;
 
     let rec_cfg = w.path("recovery.json");
     std::fs::write(
@@ -2901,139 +2831,80 @@ fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
             "client": "nas"
         }))?,
     )?;
+    let cfg_s = rec_cfg.to_str().unwrap();
     let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
     let rec_key = w.path("nas-recovery.key");
+    let rec_s = rec_key.to_str().unwrap();
 
-    // 1. Both auth modes work: ephemeral RestoreToken and offline recoveryPublicKeys.
-    let out = Command::new(&bin)
-        .args(["--config", rec_cfg.to_str().unwrap(), "--restore-token", &token, "sources"])
-        .output()?;
-    ensure!(out.status.success(), "strata-restore sources failed: {}", String::from_utf8_lossy(&out.stderr));
-    let src_stdout = String::from_utf8_lossy(&out.stdout);
+    let run_cfg = |extra: &[&str], stdin: Option<&[u8]>| {
+        let mut args = vec!["--config", cfg_s];
+        args.extend_from_slice(extra);
+        run_bin(&bin, &args, stdin)
+    };
+    let run_cfg_ok = |extra: &[&str], stdin: Option<&[u8]>| {
+        let mut args = vec!["--config", cfg_s];
+        args.extend_from_slice(extra);
+        run_bin_ok(&bin, &args, stdin)
+    };
+
+    let (src_stdout, _) = run_cfg_ok(&["--restore-token", &token, "sources"], None)?;
     ensure!(src_stdout.contains("sysdisk") && src_stdout.contains("Disk"), "sources: {src_stdout}");
+    let (snap_stdout, _) = run_cfg_ok(&["--key-file", rec_s, "snapshots", "sysdisk"], None)?;
+    ensure!(snap_stdout.contains(&snap), "missing snapshot {snap}");
 
-    let out = Command::new(&bin)
-        .args(["--config", rec_cfg.to_str().unwrap(), "--key-file", rec_key.to_str().unwrap(), "snapshots", "sysdisk"])
-        .output()?;
-    ensure!(out.status.success(), "strata-restore snapshots failed: {}", String::from_utf8_lossy(&out.stderr));
-    ensure!(String::from_utf8_lossy(&out.stdout).contains(&snap), "missing snapshot {snap}");
-
-    // Missing --yes must refuse destructive disk restore cleanly.
     let larger_img = w.path("larger-restored.img");
+    let larger_s = larger_img.to_str().unwrap();
     let larger_size = 24 * ONE_MIB;
-    {
-        let f = std::fs::File::create(&larger_img)?;
-        f.set_len(larger_size)?;
-    }
-    let no_yes = Command::new(&bin)
-        .args([
-            "--config",
-            rec_cfg.to_str().unwrap(),
-            "--restore-token",
-            &token,
-            "disk",
-            "sysdisk",
-            "latest",
-            "--target",
-            larger_img.to_str().unwrap(),
-        ])
-        .output()?;
-    ensure!(!no_yes.status.success(), "disk restore without --yes must fail");
-
-    // 2. Full restore onto larger 24 MiB image via `--restore-token -` (stdin) + `--verify --yes`.
-    let mut child = Command::new(&bin)
-        .args([
-            "--config",
-            rec_cfg.to_str().unwrap(),
-            "disk",
-            "sysdisk",
-            "latest",
-            "--target",
-            larger_img.to_str().unwrap(),
-            "--restore-token",
-            "-",
-            "--verify",
-            "--yes",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child.stdin.take().unwrap().write_all(format!("{}\n", token.as_str()).as_bytes())?;
-    let out = child.wait_with_output()?;
+    std::fs::File::create(&larger_img)?.set_len(larger_size)?;
     ensure!(
-        out.status.success(),
-        "strata-restore disk full failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        !run_cfg(&["--restore-token", &token, "disk", "sysdisk", "latest", "--target", larger_s], None)?.0.success()
     );
-    ensure!(String::from_utf8_lossy(&out.stdout).contains("Verified:"), "missing verify summary");
 
-    // Validate primary + backup GPT CRC32s at the larger 24 MiB size, fresh GUIDs, and exact partition bytes.
+    let (full_out, _) = run_cfg_ok(
+        &["disk", "sysdisk", "latest", "--target", larger_s, "--restore-token", "-", "--verify", "--yes"],
+        Some(format!("{}\n", token.as_str()).as_bytes()),
+    )?;
+    ensure!(full_out.contains("Verified:"), "missing verify summary");
+
     let disk_bytes = std::fs::read(&larger_img)?;
     ensure!(disk_bytes.len() as u64 == larger_size);
     let pri_len = (gpt_first_usable_lba(512) * 512) as usize;
     let bkp_len = (gpt_backup_reserved_sectors(512) * 512) as usize;
     let parsed =
         parse_gpt_from_sectors(512, larger_size, &disk_bytes[..pri_len], &disk_bytes[disk_bytes.len() - bkp_len..])?;
-    ensure!(parsed.disk_size_bytes == larger_size);
-    ensure!(parsed.disk_guid != layout.disk_guid, "Full restore must assign a fresh Disk GUID");
-    ensure!(parsed.partitions.len() == 4);
+    ensure!(
+        parsed.disk_size_bytes == larger_size && parsed.disk_guid != layout.disk_guid && parsed.partitions.len() == 4
+    );
     for (got, orig) in parsed.partitions.iter().zip(&layout.partitions) {
         ensure!(got.gpt_part_guid != orig.gpt_part_guid, "partition {} kept old GUID", orig.part_name);
         ensure!(got.start_offset == orig.start_offset && got.length_bytes == orig.length_bytes);
     }
     let check_part_bytes = |bytes: &[u8]| -> anyhow::Result<()> {
-        ensure!(&bytes[ONE_MIB as usize..ONE_MIB as usize + p1_esp.len()] == p1_esp.as_slice(), "p1_esp mismatch");
-        ensure!(
-            &bytes[(2 * ONE_MIB) as usize..(2 * ONE_MIB) as usize + p2_msr.len()] == p2_msr.as_slice(),
-            "p2_msr mismatch"
-        );
-        ensure!(
-            &bytes[(4 * ONE_MIB) as usize..(4 * ONE_MIB) as usize + p3_os.len()] == p3_os.as_slice(),
-            "p3_os mismatch"
-        );
-        ensure!(
-            &bytes[(6 * ONE_MIB) as usize..(6 * ONE_MIB) as usize + p4_winre.len()] == p4_winre.as_slice(),
-            "p4_winre mismatch"
-        );
+        for (name, off, want) in [
+            ("p1_esp", ONE_MIB, &p1_esp),
+            ("p2_msr", 2 * ONE_MIB, &p2_msr),
+            ("p3_os", 4 * ONE_MIB, &p3_os),
+            ("p4_winre", 6 * ONE_MIB, &p4_winre),
+        ] {
+            ensure!(&bytes[off as usize..off as usize + want.len()] == want.as_slice(), "{name} mismatch");
+        }
         Ok(())
     };
     check_part_bytes(&disk_bytes)?;
 
-    // 3. Mutate both non-zero and hole blocks in restored image, then run Delta rollback with offline recovery key.
     {
-        use std::io::{Seek, SeekFrom};
         let mut f = std::fs::OpenOptions::new().write(true).open(&larger_img)?;
-        f.seek(SeekFrom::Start(4 * ONE_MIB))?;
-        f.write_all(&vec![0xEE; bs as usize])?;
-        f.seek(SeekFrom::Start(4 * ONE_MIB + 2 * u64::from(bs)))?;
-        f.write_all(&vec![0xDD; bs as usize])?;
-        f.seek(SeekFrom::Start(ONE_MIB + u64::from(bs)))?;
-        f.write_all(&vec![0xCC; bs as usize])?;
+        for (off, byte) in
+            [(4 * ONE_MIB, 0xEE), (4 * ONE_MIB + 2 * u64::from(bs), 0xDD), (ONE_MIB + u64::from(bs), 0xCC)]
+        {
+            f.seek(SeekFrom::Start(off))?;
+            f.write_all(&vec![byte; bs as usize])?;
+        }
     }
-    let delta_out = Command::new(&bin)
-        .args([
-            "--config",
-            rec_cfg.to_str().unwrap(),
-            "--key-file",
-            rec_key.to_str().unwrap(),
-            "disk",
-            "sysdisk",
-            &snap,
-            "--target",
-            larger_img.to_str().unwrap(),
-            "--delta",
-            "--verify",
-            "--yes",
-        ])
-        .output()?;
-    let delta_stdout = String::from_utf8_lossy(&delta_out.stdout);
-    ensure!(
-        delta_out.status.success(),
-        "strata-restore disk delta failed:\nstdout={delta_stdout}\nstderr={}",
-        String::from_utf8_lossy(&delta_out.stderr)
-    );
+    let (delta_stdout, _) = run_cfg_ok(
+        &["--key-file", rec_s, "disk", "sysdisk", &snap, "--target", larger_s, "--delta", "--verify", "--yes"],
+        None,
+    )?;
     ensure!(
         delta_stdout.contains("1 blocks written, 2 discarded, 93 unchanged"),
         "expected delta block-transfer savings in stdout:\n{delta_stdout}"
@@ -3044,28 +2915,15 @@ fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
         parse_gpt_from_sectors(512, larger_size, &after_delta[..pri_len], &after_delta[after_delta.len() - bkp_len..])?;
     ensure!(parsed_delta.disk_guid == parsed.disk_guid, "Delta rollback must preserve existing Disk GUID");
 
-    // 4. Single-partition extraction (`volume --partition p3_os`) and refusal without `--partition`.
     let part_out = w.path("extracted-p3-os.img");
-    let no_part = Command::new(&bin)
-        .args([
-            "--config",
-            rec_cfg.to_str().unwrap(),
-            "--restore-token",
-            &token,
-            "volume",
-            "sysdisk",
-            "latest",
-            "--to",
-            part_out.to_str().unwrap(),
-            "--yes",
-        ])
-        .output()?;
-    ensure!(!no_part.status.success(), "volume restore of Disk source without --partition must fail");
-
-    let vol_out = Command::new(&bin)
-        .args([
-            "--config",
-            rec_cfg.to_str().unwrap(),
+    let part_s = part_out.to_str().unwrap();
+    ensure!(
+        !run_cfg(&["--restore-token", &token, "volume", "sysdisk", "latest", "--to", part_s, "--yes"], None)?
+            .0
+            .success()
+    );
+    run_cfg_ok(
+        &[
             "--restore-token",
             &token,
             "volume",
@@ -3074,17 +2932,12 @@ fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
             "--partition",
             "p3_os",
             "--to",
-            part_out.to_str().unwrap(),
+            part_s,
             "--verify",
             "--yes",
-        ])
-        .output()?;
-    ensure!(
-        vol_out.status.success(),
-        "strata-restore volume --partition failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&vol_out.stdout),
-        String::from_utf8_lossy(&vol_out.stderr)
-    );
+        ],
+        None,
+    )?;
     ensure!(std::fs::read(&part_out)? == p3_os, "extracted p3_os bytes mismatch");
 
     w.reap_netds();
@@ -3094,10 +2947,10 @@ fn t_strata_restore_binary_e2e() -> anyhow::Result<()> {
 fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Result<()> {
     use std::io::{Seek, SeekFrom, Write as _};
 
-    use strata_blockio::hash::{GROUP_BLOCKS, HASH_ZERO, block_count, canonical_hash, group_hash};
+    use strata_blockio::hash::{GROUP_BLOCKS, block_count, canonical_hash, group_hash};
     use strata_proto::msg::{BlockGeometry, CommitMeta, Msg, SourceKind};
 
-    let bin = strata_restore_bin()?;
+    let bin = find_target_bin("strata-restore")?;
     let mut w = World::with(|c| {
         c["clients"]["nas"]["keep"] = serde_json::json!(2);
         c["clients"]["nas"]["dailies"] = serde_json::json!(0);
@@ -3108,43 +2961,52 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
 
     let (layout_g1, mut p1_esp, mut p2_msr, mut p3_os, p4_winre) = make_four_part_disk_fixture(bs);
 
-    // Gen 1: 4 partitions (p1..p4).
-    let g1 = {
-        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
-        let snap = push_disk_generation(
-            &mut s,
-            "sysdisk",
-            &layout_g1,
-            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
-            bs,
-        )?;
-        let _ = s.close();
-        snap
-    };
+    let g1 = push_disk_gen(
+        &w,
+        &rw_seed,
+        "sysdisk",
+        &layout_g1,
+        &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
+        bs,
+    )?;
     ensure!(g1.ends_with("-g1"), "{g1}");
 
-    // Gen 2: mutate p3_os and remove p4_winre from layout.
     let mut layout_g2 = layout_g1.clone();
     layout_g2.partitions.retain(|p| p.part_name != "p4_winre");
     p3_os[0..bs_u].fill(0xA5);
-    let g2 = {
-        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
-        let snap = push_disk_generation(
-            &mut s,
-            "sysdisk",
-            &layout_g2,
-            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os)],
-            bs,
-        )?;
-        let _ = s.close();
-        snap
-    };
+    let g2 = push_disk_gen(
+        &w,
+        &rw_seed,
+        "sysdisk",
+        &layout_g2,
+        &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os)],
+        bs,
+    )?;
     ensure!(g2.ends_with("-g2"), "{g2}");
-    // With keep=2, g1 still exists so removed partition p4_winre must remain intact with only g1.
     ensure!(w.server.exists("tank/strata/nas/blk/sysdisk/p4_winre")?);
-    let p4_snaps: Vec<String> =
-        w.server.snapshots("tank/strata/nas/blk/sysdisk/p4_winre", &[])?.into_iter().map(|s| s.name).collect();
-    ensure!(p4_snaps == vec![g1.clone()], "p4_winre should still hold g1: {p4_snaps:?}");
+    let p4_snaps = w.snap_names("tank/strata/nas/blk/sysdisk/p4_winre")?;
+    ensure!(p4_snaps == vec![g1], "p4_winre should still hold g1: {p4_snaps:?}");
+
+    let begin_disk = |s: &mut strata_proto::Session, expect_in_prog: bool| -> anyhow::Result<()> {
+        let r = s.call(&Msg::BeginBackup {
+            source: "sysdisk".into(),
+            kind: SourceKind::Disk,
+            raw: false,
+            geometry: None,
+            base_gen: None,
+        })?;
+        ensure!(matches!(r, Msg::Ready { server_gen: 2, in_progress, .. } if in_progress == expect_in_prog), "{r:?}");
+        ensure!(matches!(s.call(&Msg::PutDiskLayout { layout: layout_g2.to_json_bytes()? })?, Msg::DiskLayoutAck));
+        Ok(())
+    };
+    let select_part =
+        |s: &mut strata_proto::Session, part: &str, len: usize, expect_in_prog: bool| -> anyhow::Result<()> {
+            let geometry = BlockGeometry { size_bytes: len as u64, block_size: bs };
+            let r = s.call(&Msg::SelectPartition { part: part.into(), geometry })?;
+            ensure!(matches!(r, Msg::PartitionReady { in_progress } if in_progress == expect_in_prog), "{part}: {r:?}");
+            Ok(())
+        };
+    let l1_of = |slice: &[u8]| group_hash(&slice.chunks(bs_u).map(canonical_hash).collect::<Vec<_>>());
 
     // Gen 3 crash mid-upload: finish p1_esp, checkpoint group 0 of p2_msr, then hard-crash server.
     p1_esp[0..bs_u].fill(0xB1);
@@ -3154,47 +3016,15 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
 
     {
         let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
-        ensure!(matches!(
-            s.call(&Msg::BeginBackup {
-                source: "sysdisk".into(),
-                kind: SourceKind::Disk,
-                raw: false,
-                geometry: None,
-                base_gen: None,
-            })?,
-            Msg::Ready { server_gen: 2, in_progress: false, .. }
-        ));
-        ensure!(matches!(s.call(&Msg::PutDiskLayout { layout: layout_g2.to_json_bytes()? })?, Msg::DiskLayoutAck));
-
-        // Finish p1_esp completely (Selecting p2_msr finalizes p1_esp and takes @ckpt-1 on p1_esp).
+        begin_disk(&mut s, false)?;
         ensure!(!push_partition_full(&mut s, "p1_esp", &p1_esp, bs)?);
-
-        // Select p2_msr, upload group 0 only, and checkpoint.
-        let p2_geom = BlockGeometry { size_bytes: p2_msr.len() as u64, block_size: bs };
-        ensure!(matches!(
-            s.call(&Msg::SelectPartition { part: "p2_msr".into(), geometry: p2_geom })?,
-            Msg::PartitionReady { in_progress: false }
-        ));
-        for i in 0..(GROUP_BLOCKS as usize) {
-            let start = i * bs_u;
-            let slice = &p2_msr[start..start + bs_u];
-            let h = canonical_hash(slice);
-            if h == HASH_ZERO {
-                s.writer.send(&Msg::Discard { offset: start as u64, len: bs as u64 })?;
-            } else {
-                s.writer.send(&Msg::Extent { offset: start as u64, data: slice.to_vec(), hashes: vec![h] })?;
-            }
-        }
+        select_part(&mut s, "p2_msr", p2_msr.len(), false)?;
+        push_blocks(&mut s, &p2_msr, bs, 0..(GROUP_BLOCKS as usize))?;
         ensure!(matches!(s.call_raw(&Msg::Checkpoint { seq: 1 })?, Msg::CheckpointAck { seq: 1 }));
-
         w.power_cut();
         drop(s);
     }
-
-    ensure!(
-        w.server.get_prop("tank/strata/nas/blk/sysdisk", "strata:in_progress")?.is_some(),
-        "crash mid-disk-backup must leave strata:in_progress set"
-    );
+    ensure!(w.server.get_prop("tank/strata/nas/blk/sysdisk", "strata:in_progress")?.is_some());
 
     // Inject BOTH stale hashes.l1 (snapshotted as @ckpt-2 so it survives rollback and proves
     // rebuild_l1_from_l0() runs) AND uncheckpointed block-0 data corruption after @ckpt-2 (proving
@@ -3218,68 +3048,29 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
     w.write_server_cfg()?;
     w.start_zfsd()?;
 
-    // Reconnect and resume Gen 3: verify rollback, L1 rebuild, checkpoint reuse, and atomic commit.
     let g3 = {
         let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
-        let (server_gen, in_progress) = match s.call(&Msg::BeginBackup {
-            source: "sysdisk".into(),
-            kind: SourceKind::Disk,
-            raw: false,
-            geometry: None,
-            base_gen: None,
-        })? {
-            Msg::Ready { server_gen, in_progress, .. } => (server_gen, in_progress),
-            other => bail!("expected Ready on disk crash-resume, got {other:?}"),
-        };
-        ensure!(server_gen == 2 && in_progress, "expected server_gen=2, in_progress=true");
-        ensure!(matches!(s.call(&Msg::PutDiskLayout { layout: layout_g2.to_json_bytes()? })?, Msg::DiskLayoutAck));
-
-        // p1_esp was already finalized before crash: PartitionReady must report in_progress=true and L1 must match.
-        let p1_geom = BlockGeometry { size_bytes: p1_esp.len() as u64, block_size: bs };
-        ensure!(matches!(
-            s.call(&Msg::SelectPartition { part: "p1_esp".into(), geometry: p1_geom })?,
-            Msg::PartitionReady { in_progress: true }
-        ));
-        let p1_l0: Vec<[u8; 16]> = p1_esp.chunks(bs_u).map(canonical_hash).collect();
-        let p1_want_l1 = group_hash(&p1_l0);
+        begin_disk(&mut s, true)?;
+        select_part(&mut s, "p1_esp", p1_esp.len(), true)?;
         match s.call(&Msg::HashRange { source: None, snapshot: None, level: 1, start_index: 0, count: 1 })? {
-            Msg::HashRangeReply { hashes } => ensure!(hashes == vec![p1_want_l1], "p1_esp checkpointed L1 mismatch"),
+            Msg::HashRangeReply { hashes } => ensure!(hashes == vec![l1_of(&p1_esp)], "p1_esp L1 mismatch"),
             other => bail!("unexpected HashRange reply for p1_esp: {other:?}"),
         }
 
-        // p2_msr: PartitionReady must report in_progress=true, rebuilt group-0 L1 must match (so we skip
-        // group 0 — proving rollback repaired corrupted block 0!), and we upload only group 1.
-        let p2_geom = BlockGeometry { size_bytes: p2_msr.len() as u64, block_size: bs };
-        ensure!(matches!(
-            s.call(&Msg::SelectPartition { part: "p2_msr".into(), geometry: p2_geom })?,
-            Msg::PartitionReady { in_progress: true }
-        ));
-        let p2_g0_l0: Vec<[u8; 16]> = p2_msr[..GROUP_BLOCKS as usize * bs_u].chunks(bs_u).map(canonical_hash).collect();
-        let p2_g0_l1 = group_hash(&p2_g0_l0);
-        let p2_g1_l0: Vec<[u8; 16]> = p2_msr[GROUP_BLOCKS as usize * bs_u..].chunks(bs_u).map(canonical_hash).collect();
-        let p2_g1_l1 = group_hash(&p2_g1_l0);
+        select_part(&mut s, "p2_msr", p2_msr.len(), true)?;
+        let split = GROUP_BLOCKS as usize * bs_u;
         match s.call(&Msg::HashRange { source: None, snapshot: None, level: 1, start_index: 0, count: 2 })? {
             Msg::HashRangeReply { hashes } => {
-                ensure!(hashes.len() == 2, "expected 2 L1 hashes for p2_msr, got {}", hashes.len());
-                ensure!(hashes[0] == p2_g0_l1, "p2_msr group 0 L1 was not rebuilt from L0 after crash");
-                ensure!(hashes[1] != p2_g1_l1, "p2_msr group 1 should differ from pre-mutation baseline");
+                ensure!(
+                    hashes.len() == 2 && hashes[0] == l1_of(&p2_msr[..split]) && hashes[1] != l1_of(&p2_msr[split..])
+                );
             }
             other => bail!("unexpected HashRange reply for p2_msr: {other:?}"),
         }
         let n_p2 = block_count(p2_msr.len() as u64, bs) as usize;
-        for i in (GROUP_BLOCKS as usize)..n_p2 {
-            let start = i * bs_u;
-            let slice = &p2_msr[start..start + bs_u];
-            let h = canonical_hash(slice);
-            if h == HASH_ZERO {
-                s.writer.send(&Msg::Discard { offset: start as u64, len: bs as u64 })?;
-            } else {
-                s.writer.send(&Msg::Extent { offset: start as u64, data: slice.to_vec(), hashes: vec![h] })?;
-            }
-        }
+        push_blocks(&mut s, &p2_msr, bs, (GROUP_BLOCKS as usize)..n_p2)?;
         s.writer.flush()?;
 
-        // p3_os was untouched during crashed run: upload updated p3_os and commit Gen 3.
         ensure!(!push_partition_full(&mut s, "p3_os", &p3_os, bs)?);
         let snap = match s.call(&Msg::Commit { generation: 3, meta: CommitMeta { interval_secs: Some(900) } })? {
             Msg::Committed { snapshot } => snapshot,
@@ -3290,32 +3081,30 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
     };
     ensure!(g3.ends_with("-g3"), "{g3}");
 
-    // Verify atomic multi-dataset retention prune (keep=1, dailies=0) and 0-snapshot removed-partition cleanup.
     ensure!(w.server.get_prop("tank/strata/nas/blk/sysdisk", "strata:in_progress")?.is_none());
-    for ds in [
+    let disk_datasets = [
         "tank/strata/nas/blk/sysdisk",
         "tank/strata/nas/blk/sysdisk/p1_esp",
         "tank/strata/nas/blk/sysdisk/p2_msr",
         "tank/strata/nas/blk/sysdisk/p3_os",
-    ] {
-        let snaps: Vec<String> = w.server.snapshots(ds, &[])?.into_iter().map(|s| s.name).collect();
+    ];
+    for ds in disk_datasets {
+        let snaps = w.snap_names(ds)?;
         ensure!(snaps == vec![g3.clone()], "{ds} expected only [{g3}], got {snaps:?}");
         ensure!(w.server.holds(&format!("{ds}@{g3}"))? == vec!["strata-base".to_string()], "missing base hold on {ds}");
     }
-    ensure!(
-        !w.server.exists("tank/strata/nas/blk/sysdisk/p4_winre")?,
-        "0-snapshot removed partition p4_winre was not cleaned up during retention prune"
-    );
+    ensure!(!w.server.exists("tank/strata/nas/blk/sysdisk/p4_winre")?);
 
-    // Restore g3 via real strata-restore binary with --verify to confirm p2_msr rollback + rebuild integrity.
     let token = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
     let restored_g3 = w.path("resumed-g3.img");
-    let out = Command::new(&bin)
-        .args([
+    let (srv_addr, srv_pk) = (format!("127.0.0.1:{}", w.port), w.server_pubkey.encode());
+    run_bin_ok(
+        &bin,
+        &[
             "--server",
-            &format!("127.0.0.1:{}", w.port),
+            &srv_addr,
             "--server-pubkey",
-            &w.server_pubkey.encode(),
+            &srv_pk,
             "--client",
             "nas",
             "--restore-token",
@@ -3327,29 +3116,18 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
             restored_g3.to_str().unwrap(),
             "--verify",
             "--yes",
-        ])
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "strata-restore g3 failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+        ],
+        None,
+    )?;
     let g3_bytes = std::fs::read(&restored_g3)?;
     let one_mib = strata_disk::layout::ONE_MIB as usize;
     ensure!(&g3_bytes[one_mib..one_mib + p1_esp.len()] == p1_esp.as_slice(), "g3 p1_esp mismatch");
     ensure!(&g3_bytes[2 * one_mib..2 * one_mib + p2_msr.len()] == p2_msr.as_slice(), "g3 p2_msr rollback mismatch");
     ensure!(&g3_bytes[4 * one_mib..4 * one_mib + p3_os.len()] == p3_os.as_slice(), "g3 p3_os mismatch");
 
-    // `strata-server forget` cleanly destroys parent + all child partition datasets.
     let scfg = ServerConfig::load(&w.path("server.json"))?;
     admin::forget(&scfg, &w.server, "nas/sysdisk", true)?;
-    for ds in [
-        "tank/strata/nas/blk/sysdisk",
-        "tank/strata/nas/blk/sysdisk/p1_esp",
-        "tank/strata/nas/blk/sysdisk/p2_msr",
-        "tank/strata/nas/blk/sysdisk/p3_os",
-    ] {
+    for ds in disk_datasets {
         ensure!(!w.server.exists(ds)?, "forget left dataset {ds} behind");
     }
 
@@ -3357,134 +3135,77 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
     Ok(())
 }
 
-fn strata_cli_bin() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let name = format!("strata-cli{}", std::env::consts::EXE_SUFFIX);
-    exe.ancestors().skip(1).take(6).map(|a| a.join(&name)).find(|cand| cand.is_file())
-}
-
 fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
-    use strata_blockio::resync::ResyncSource;
     use strata_disk::layout::{ONE_MIB, PartitionStyle};
     use strata_disk::vhdx::VhdxFile;
     use strata_proto::crypto::{RestoreToken, Role};
     use strata_proto::msg::BlockGeometry;
-    use strata_proto::session::Compression;
-    use strata_svc::backup::{ClientAuth, NetSession, run_block_backup};
-    use strata_svc::daemon::MemoryPipeEnd;
-    use strata_svc::net_child::run_net_child;
+    use strata_svc::backup::{ClientAuth, run_block_backup};
     use strata_svc::restore::materialize_browse_vhdx;
 
-    struct SliceSrc<'a>(&'a [u8]);
-    impl ResyncSource for SliceSrc<'_> {
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-            let off = offset as usize;
-            buf.copy_from_slice(&self.0[off..off + buf.len()]);
-            Ok(())
-        }
-    }
-
-    fn with_svc_session<T>(
-        w: &World,
-        auth: &ClientAuth,
-        f: impl FnOnce(&mut NetSession<MemoryPipeEnd, MemoryPipeEnd>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-        let (p_data, mut c_data) = MemoryPipeEnd::pair(1024 * 1024);
-        let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
-        let res = (|| {
-            let mut sess = NetSession::connect(
-                p_ctl,
-                p_data,
-                &format!("127.0.0.1:{}", w.port),
-                w.server_pubkey,
-                "nas",
-                Compression::Fast,
-                auth,
-            )?;
-            sess.set_busy_retry_scale(0.01);
-            f(&mut sess)
-        })();
-        match worker.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => bail!("net_child exited with error: {e:#}"),
-            Err(_) => bail!("net_child panicked"),
-        }
-        res
-    }
+    let read_vhdx = |path: &Path, off: u64, len: usize| -> anyhow::Result<Vec<u8>> {
+        let mut vf = VhdxFile::open_existing(path)?;
+        let mut buf = vec![0u8; len];
+        vf.read_at(off, &mut buf)?;
+        Ok(buf)
+    };
 
     let w = World::new()?;
     let rw_seed = load_seed(&w.path("nas.key"))?;
     let bs = 65_536u32;
     let bs_u = bs as usize;
 
-    // 1. Seed a Block volume source with two generations (gen 1 + gen 2 with 1 write + 1 zeroed block).
     let vol_size = 3 * ONE_MIB as usize;
     let mut vol_g1 = vec![0u8; vol_size];
     vol_g1[0..bs_u].fill(0x11);
     vol_g1[ONE_MIB as usize..ONE_MIB as usize + bs_u].fill(0x22);
     vol_g1[ONE_MIB as usize + bs_u..ONE_MIB as usize + 2 * bs_u].fill(0x33);
     vol_g1[vol_size - 512..].fill(0x99);
-
     let mut vol_g2 = vol_g1.clone();
     vol_g2[ONE_MIB as usize..ONE_MIB as usize + bs_u].fill(0);
     vol_g2[2 * ONE_MIB as usize..2 * ONE_MIB as usize + bs_u].fill(0x55);
 
     let (vol_s1, vol_s2) = with_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()), |sess| {
         let geom = BlockGeometry { size_bytes: vol_size as u64, block_size: bs };
-        let o1 = run_block_backup(sess, "winvol", geom, Some(900), &mut SliceSrc(&vol_g1), 1024 * 1024)?;
-        let o2 = run_block_backup(sess, "winvol", geom, Some(900), &mut SliceSrc(&vol_g2), 1024 * 1024)?;
+        let o1 = run_block_backup(sess, "winvol", geom, Some(900), &mut SliceSource(&vol_g1), 1024 * 1024)?;
+        let o2 = run_block_backup(sess, "winvol", geom, Some(900), &mut SliceSource(&vol_g2), 1024 * 1024)?;
         Ok((o1.snapshot, o2.snapshot))
     })?;
 
-    // 2. Seed a whole-disk source with two generations (gen 2 mutates one block of p3_os).
     let (layout, p1_esp, p2_msr, mut p3_os, p4_winre) = make_four_part_disk_fixture(bs);
     let p3_os_g1 = p3_os.clone();
-    let disk_s1 = {
-        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
-        let snap = push_disk_generation(
-            &mut s,
-            "sysdisk",
-            &layout,
-            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os_g1), ("p4_winre", &p4_winre)],
-            bs,
-        )?;
-        let _ = s.close();
-        snap
-    };
+    let disk_s1 = push_disk_gen(
+        &w,
+        &rw_seed,
+        "sysdisk",
+        &layout,
+        &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os_g1), ("p4_winre", &p4_winre)],
+        bs,
+    )?;
     p3_os[bs_u..2 * bs_u].fill(0xC7);
-    let disk_s2 = {
-        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
-        let snap = push_disk_generation(
-            &mut s,
-            "sysdisk",
-            &layout,
-            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
-            bs,
-        )?;
-        let _ = s.close();
-        snap
-    };
+    let disk_s2 = push_disk_gen(
+        &w,
+        &rw_seed,
+        "sysdisk",
+        &layout,
+        &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
+        bs,
+    )?;
 
-    // Use a Role::RestoreOnly ephemeral token for all VHDX browse operations.
     let token_str = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
     let ro_auth = ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(&token_str).map_err(anyhow::Error::msg)?);
     let cancel = Arc::new(AtomicBool::new(false));
 
-    // 3. Block source full (g1) -> --delta --verify with omitted snapshot (resolves g2), plus 4Kn override.
     let vol_vhdx = w.path("browse-vol.vhdx");
     let (g1_disk_guid, g1_seq, g1_data_guid) = with_svc_session(&w, &ro_auth, |sess| {
         ensure!(sess.role() == Role::RestoreOnly);
         let r1 = materialize_browse_vhdx(sess, "winvol", Some(&vol_s1), None, None, &vol_vhdx, false, true, &cancel)?;
         ensure!(r1.snapshot == vol_s1 && r1.verified);
-
         let mut vf = VhdxFile::open_existing(&vol_vhdx)?;
         let gpt = vf.read_partition_layout()?;
         ensure!(gpt.style == PartitionStyle::Gpt && gpt.partitions.len() == 1);
         ensure!(gpt.partitions[0].start_offset == ONE_MIB && gpt.partitions[0].length_bytes == vol_size as u64);
-        let mut got = vec![0u8; vol_size];
-        vf.read_at(ONE_MIB, &mut got)?;
-        ensure!(got == vol_g1, "block VHDX g1 payload mismatch");
+        ensure!(read_vhdx(&vol_vhdx, ONE_MIB, vol_size)? == vol_g1, "block VHDX g1 payload mismatch");
         Ok((gpt.disk_guid, vf.sequence_number(), vf.data_write_guid()))
     })?;
 
@@ -3493,23 +3214,17 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
         ensure!(r2.snapshot == vol_s2 && r2.verified);
         ensure!(r2.restore_stats.blocks_written == 1 && r2.restore_stats.blocks_discarded == 1);
         ensure!(r2.restore_stats.blocks_unchanged > 0);
-
         let mut vf = VhdxFile::open_existing(&vol_vhdx)?;
         ensure!(vf.sequence_number() > g1_seq && vf.data_write_guid() != g1_data_guid);
-        let gpt = vf.read_partition_layout()?;
-        ensure!(gpt.disk_guid != g1_disk_guid, "delta refresh must rotate synthetic Disk GUID");
-        let mut got = vec![0u8; vol_size];
-        vf.read_at(ONE_MIB, &mut got)?;
-        ensure!(got == vol_g2, "block VHDX g2 delta payload mismatch");
+        ensure!(vf.read_partition_layout()?.disk_guid != g1_disk_guid, "delta refresh must rotate synthetic Disk GUID");
+        ensure!(read_vhdx(&vol_vhdx, ONE_MIB, vol_size)? == vol_g2, "block VHDX g2 delta payload mismatch");
 
         let vol_4k = w.path("browse-vol-4k.vhdx");
         materialize_browse_vhdx(sess, "winvol", Some(&vol_s2), None, Some(4096), &vol_4k, false, false, &cancel)?;
-        let vf4 = VhdxFile::open_existing(&vol_4k)?;
-        ensure!(vf4.logical_sector_size() == 4096);
+        ensure!(VhdxFile::open_existing(&vol_4k)?.logical_sector_size() == 4096);
         Ok(())
     })?;
 
-    // 4. Whole-disk source full (g1) -> --delta --verify (latest = g2) + --partition extraction.
     let disk_vhdx = w.path("browse-disk.vhdx");
     with_svc_session(&w, &ro_auth, |sess| {
         ensure!(
@@ -3530,14 +3245,9 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
         let r1 =
             materialize_browse_vhdx(sess, "sysdisk", Some(&disk_s1), None, None, &disk_vhdx, false, true, &cancel)?;
         ensure!(r1.snapshot == disk_s1 && r1.verified);
-
-        let mut vf = VhdxFile::open_existing(&disk_vhdx)?;
-        let gpt = vf.read_partition_layout()?;
-        ensure!(gpt.disk_guid != layout.disk_guid, "whole-disk browse VHDX must use fresh Disk GUID");
-        ensure!(gpt.partitions.len() == 4);
-        let mut got_p3 = vec![0u8; p3_os_g1.len()];
-        vf.read_at(4 * ONE_MIB, &mut got_p3)?;
-        ensure!(got_p3 == p3_os_g1, "whole-disk VHDX g1 p3_os mismatch");
+        let gpt = VhdxFile::open_existing(&disk_vhdx)?.read_partition_layout()?;
+        ensure!(gpt.disk_guid != layout.disk_guid && gpt.partitions.len() == 4);
+        ensure!(read_vhdx(&disk_vhdx, 4 * ONE_MIB, p3_os_g1.len())? == p3_os_g1, "whole-disk VHDX g1 p3_os mismatch");
         Ok(())
     })?;
 
@@ -3545,14 +3255,8 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
         let r2 = materialize_browse_vhdx(sess, "sysdisk", Some("latest"), None, None, &disk_vhdx, true, true, &cancel)?;
         ensure!(r2.snapshot == disk_s2 && r2.verified);
         ensure!(r2.restore_stats.blocks_written == 1 && r2.restore_stats.blocks_unchanged > 0);
-
-        let mut vf = VhdxFile::open_existing(&disk_vhdx)?;
-        let mut got_p1 = vec![0u8; p1_esp.len()];
-        let mut got_p3 = vec![0u8; p3_os.len()];
-        vf.read_at(ONE_MIB, &mut got_p1)?;
-        vf.read_at(4 * ONE_MIB, &mut got_p3)?;
-        ensure!(got_p1 == p1_esp, "whole-disk VHDX g2 p1_esp mismatch");
-        ensure!(got_p3 == p3_os, "whole-disk VHDX g2 delta p3_os mismatch");
+        ensure!(read_vhdx(&disk_vhdx, ONE_MIB, p1_esp.len())? == p1_esp);
+        ensure!(read_vhdx(&disk_vhdx, 4 * ONE_MIB, p3_os.len())? == p3_os);
 
         let part_vhdx = w.path("browse-part.vhdx");
         let rp = materialize_browse_vhdx(
@@ -3567,65 +3271,47 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
             &cancel,
         )?;
         ensure!(rp.snapshot == disk_s2 && rp.partition.as_deref() == Some("p3_os") && rp.verified);
-        let mut pvf = VhdxFile::open_existing(&part_vhdx)?;
-        let pgpt = pvf.read_partition_layout()?;
+        let pgpt = VhdxFile::open_existing(&part_vhdx)?.read_partition_layout()?;
         ensure!(pgpt.partitions.len() == 1 && pgpt.partitions[0].start_offset == ONE_MIB);
-        let mut got_part = vec![0u8; p3_os.len()];
-        pvf.read_at(ONE_MIB, &mut got_part)?;
-        ensure!(got_part == p3_os, "partition browse VHDX payload mismatch");
+        ensure!(read_vhdx(&part_vhdx, ONE_MIB, p3_os.len())? == p3_os, "partition browse VHDX payload mismatch");
         Ok(())
     })?;
 
-    // 5. Exercise the real `strata-cli browse --no-mount --out ...` binary when built in target dir.
-    if let Some(cli_bin) = strata_cli_bin() {
-        let cli_vhdx = w.path("cli-browse.vhdx");
-        let out = Command::new(&cli_bin)
-            .args([
-                "browse",
-                "winvol",
-                "--out",
-                cli_vhdx.to_str().unwrap(),
-                "--no-mount",
-                "--verify",
-                "--server",
-                &format!("127.0.0.1:{}", w.port),
-                "--server-pubkey",
-                &w.server_pubkey.encode(),
-                "--client",
-                "nas",
-                "--restore-token",
-                &token_str,
-            ])
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "strata-cli browse --no-mount failed:\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let mut vf = VhdxFile::open_existing(&cli_vhdx)?;
-        let mut got = vec![0u8; vol_size];
-        vf.read_at(ONE_MIB, &mut got)?;
-        ensure!(got == vol_g2, "strata-cli browse VHDX payload mismatch");
-    }
+    let cli_bin = find_target_bin("strata-cli")?;
+    let cli_vhdx = w.path("cli-browse.vhdx");
+    let (srv_addr, srv_pk) = (format!("127.0.0.1:{}", w.port), w.server_pubkey.encode());
+    run_bin_ok(
+        &cli_bin,
+        &[
+            "browse",
+            "winvol",
+            "--out",
+            cli_vhdx.to_str().unwrap(),
+            "--no-mount",
+            "--verify",
+            "--server",
+            &srv_addr,
+            "--server-pubkey",
+            &srv_pk,
+            "--client",
+            "nas",
+            "--restore-token",
+            &token_str,
+        ],
+        None,
+    )?;
+    ensure!(read_vhdx(&cli_vhdx, ONE_MIB, vol_size)? == vol_g2, "strata-cli browse VHDX payload mismatch");
 
     w.reap_netds();
     Ok(())
 }
 
 fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
-
     use strata_blockio::resync::ResyncSource;
     use strata_proto::msg::BlockGeometry;
-    use strata_proto::session::Compression;
-    use strata_svc::backup::{ClientAuth, NetSession, run_planned_file_backup};
+    use strata_svc::backup::{BlockBackupOutcome, ClientAuth, NetSession, run_planned_file_backup};
     use strata_svc::bitmap::BlockMask;
-    use strata_svc::daemon::MemoryPipeEnd;
-    use strata_svc::file_cbt::{RetrievalExtent, intersect_extents_with_dirty_bitmap};
-    use strata_svc::net_child::run_net_child;
-    use strata_svc::restore::{FileRestoreTarget, run_block_restore};
+    use strata_svc::file_cbt::{FileDirtyPlan, RetrievalExtent, intersect_extents_with_dirty_bitmap};
     use strata_svc::tracker::PersistedCbtState;
 
     struct CountingFileSrc<'a> {
@@ -3637,12 +3323,8 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
     impl ResyncSource for CountingFileSrc<'_> {
         fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
             let bs = u64::from(self.block_size);
-            let first = offset / bs;
-            let last = (offset + buf.len() as u64 - 1) / bs;
             let mut log = self.reads.lock().unwrap();
-            for b in first..=last {
-                log.push(b);
-            }
+            log.extend((offset / bs)..=((offset + buf.len() as u64 - 1) / bs));
             drop(log);
             let off = offset as usize;
             buf.copy_from_slice(&self.image[off..off + buf.len()]);
@@ -3652,51 +3334,25 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
 
     let w = World::new()?;
     let rw_seed = load_seed(&w.path("nas.key"))?;
-    let bs = 65_536u32;
-    let bs_u = bs as usize;
-    let clus = 4_096u64;
-    let clus_per_blk = u64::from(bs) / clus; // 16
+    let (bs, clus) = (65_536u32, 4_096u64);
+    let (bs_u, cpb) = (bs as usize, u64::from(bs) / clus);
 
-    let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-    let (p_data, mut c_data) = MemoryPipeEnd::pair(1024 * 1024);
-    let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+    let run_file_gen = |sess: &mut NetSession<DuplexPipe, DuplexPipe>,
+                        img: &[u8],
+                        plan: Option<FileDirtyPlan>,
+                        cursor: Option<&PersistedCbtState>|
+     -> anyhow::Result<(BlockBackupOutcome, Vec<u64>)> {
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let geom = BlockGeometry { size_bytes: img.len() as u64, block_size: bs };
+        let out = run_planned_file_backup(sess, "vmfile", geom, Some(900), plan, cursor, 256 * 1024, None, || {
+            Ok(CountingFileSrc { image: img, block_size: bs, reads: Arc::clone(&reads) })
+        })?;
+        let log = std::mem::take(&mut *reads.lock().unwrap());
+        Ok((out, log))
+    };
 
-    let res = (|| -> anyhow::Result<()> {
-        let mut sess = NetSession::connect(
-            p_ctl,
-            p_data,
-            &format!("127.0.0.1:{}", w.port),
-            w.server_pubkey,
-            "nas",
-            Compression::Fast,
-            &ClientAuth::Seed(rw_seed),
-        )?;
-        sess.set_busy_retry_scale(0.01);
-
-        let make_cursor = |server_gen: u64, snap: &str| PersistedCbtState {
-            boot_id: [0x77; 16],
-            continuity_id: [0xA3; 16],
-            server_gen,
-            head_snapshot: Some(snap.to_string()),
-            next_epoch_id: server_gen + 1,
-        };
-        let no_cancel = Arc::new(AtomicBool::new(false));
-        let verify_restore = |sess: &mut NetSession<MemoryPipeEnd, MemoryPipeEnd>,
-                              snap: &str,
-                              expected: &[u8],
-                              label: &str|
-         -> anyhow::Result<strata_svc::restore::BlockRestoreStats> {
-            let dst = w.path(&format!("file-cbt-{label}.img"));
-            let mut target = FileRestoreTarget::new(&dst, Arc::clone(&no_cancel));
-            let st = run_block_restore(sess, "vmfile", snap, &mut target, false, true, false, &no_cancel)?;
-            ensure!(std::fs::read(&dst)? == expected, "file restore mismatch for {label}");
-            Ok(st)
-        };
-
-        // Gen 1 baseline resync: 36 * 64 KiB + 1234 B (37 blocks, 3 L1 groups).
-        // Group 0 (blocks 0..16): blocks 0, 1, 2, 3, 4, 8 non-zero; rest sparse zero.
-        // Group 1 (blocks 16..32): completely sparse zero (exercises L1 == HASH_ZERO fast skip).
-        // Group 2 (blocks 32..37): block 33 + tail block 36 non-zero; rest sparse zero.
+    with_svc_session(&w, &ClientAuth::Seed(rw_seed), |sess| {
+        // 36 * 64 KiB + 1234 B (37 blocks, 3 L1 groups); group 1 (blocks 16..32) is all-sparse.
         let size1 = 36 * u64::from(bs) + 1_234;
         let mut img = vec![0u8; size1 as usize];
         for (b, fill) in [(0, 0x10), (1, 0x11), (2, 0x12), (3, 0x13), (4, 0x14), (8, 0x18), (33, 0x33)] {
@@ -3704,58 +3360,33 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         }
         img[36 * bs_u..].fill(0x36);
 
-        let reads1 = Arc::new(Mutex::new(Vec::new()));
-        let out1 = run_planned_file_backup(
-            &mut sess,
-            "vmfile",
-            BlockGeometry { size_bytes: size1, block_size: bs },
-            Some(900),
-            None,
-            None,
-            256 * 1024,
-            None,
-            || Ok(CountingFileSrc { image: &img, block_size: bs, reads: Arc::clone(&reads1) }),
-        )?;
+        let (out1, _) = run_file_gen(sess, &img, None, None)?;
         ensure!(!out1.used_cbt && out1.server_gen == 1);
-        let cursor1 = make_cursor(out1.server_gen, &out1.snapshot);
+        let cursor1 = make_cbt_cursor(0x77, 0xA3, out1.server_gen, &out1.snapshot);
 
-        // Gen 2 CBT fast path:
-        //   - block 1: mutated non-zero (uploaded)
-        //   - block 2: moved to new dirty LCN with identical content (deduped -> 0 uploaded)
-        //   - block 8: moved to a CLEAN LCN (ReFS block-clone / moved-run diff -> deduped, 0 uploaded)
-        //   - block 3: newly punched sparse hole (lcn: None, clean volume block -> Discard with 0 reads)
-        //   - block 4: allocated, overwritten with zeros (Discard after read)
-        //   - blocks 16..32: already-sparse group (L1 == HASH_ZERO -> 0 L0 queries, 0 reads, 0 discards)
+        // Gen 2 CBT: block 1 mutated, block 2 moved dirty (dedup), block 8 moved clean (ReFS clone dedup),
+        // block 3 newly punched sparse hole (0 reads), block 4 zeroed in place, blocks 16..32 L1-zero skip.
         img[bs_u..2 * bs_u].fill(0xA1);
-        img[3 * bs_u..4 * bs_u].fill(0x00);
-        img[4 * bs_u..5 * bs_u].fill(0x00);
+        img[3 * bs_u..5 * bs_u].fill(0);
 
         let extents1 = vec![
-            RetrievalExtent { vcn_start: 0, cluster_count: clus_per_blk, lcn: Some(10 * clus_per_blk) },
-            RetrievalExtent { vcn_start: clus_per_blk, cluster_count: clus_per_blk, lcn: Some(11 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 2 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(12 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 3 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(13 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 4 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(14 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 5 * clus_per_blk, cluster_count: 3 * clus_per_blk, lcn: None },
-            RetrievalExtent { vcn_start: 8 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(18 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 9 * clus_per_blk, cluster_count: 24 * clus_per_blk, lcn: None },
-            RetrievalExtent { vcn_start: 33 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(33 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 34 * clus_per_blk, cluster_count: 2 * clus_per_blk, lcn: None },
-            RetrievalExtent { vcn_start: 36 * clus_per_blk, cluster_count: 1, lcn: Some(36 * clus_per_blk) },
+            ext(0, 1, Some(10), cpb),
+            ext(1, 1, Some(11), cpb),
+            ext(2, 1, Some(12), cpb),
+            ext(3, 1, Some(13), cpb),
+            ext(4, 1, Some(14), cpb),
+            ext(5, 3, None, cpb),
+            ext(8, 1, Some(18), cpb),
+            ext(9, 24, None, cpb),
+            ext(33, 1, Some(33), cpb),
+            ext(34, 2, None, cpb),
+            RetrievalExtent { vcn_start: 36 * cpb, cluster_count: 1, lcn: Some(36 * cpb) },
         ];
-        let extents2 = vec![
-            RetrievalExtent { vcn_start: 0, cluster_count: clus_per_blk, lcn: Some(10 * clus_per_blk) },
-            RetrievalExtent { vcn_start: clus_per_blk, cluster_count: clus_per_blk, lcn: Some(11 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 2 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(50 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 3 * clus_per_blk, cluster_count: clus_per_blk, lcn: None },
-            RetrievalExtent { vcn_start: 4 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(14 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 5 * clus_per_blk, cluster_count: 3 * clus_per_blk, lcn: None },
-            RetrievalExtent { vcn_start: 8 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(51 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 9 * clus_per_blk, cluster_count: 24 * clus_per_blk, lcn: None },
-            RetrievalExtent { vcn_start: 33 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(33 * clus_per_blk) },
-            RetrievalExtent { vcn_start: 34 * clus_per_blk, cluster_count: 2 * clus_per_blk, lcn: None },
-            RetrievalExtent { vcn_start: 36 * clus_per_blk, cluster_count: 1, lcn: Some(36 * clus_per_blk) },
-        ];
+        let mut extents2 = extents1.clone();
+        extents2[2] = ext(2, 1, Some(50), cpb);
+        extents2[3] = ext(3, 1, None, cpb);
+        extents2[6] = ext(8, 1, Some(51), cpb);
+
         let mut vol_dirty2 = BlockMask::empty(64);
         for vb in [11, 14, 50] {
             vol_dirty2.set(vb);
@@ -3765,18 +3396,7 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         ensure!(plan2.candidate_dirty_blocks == vec![1, 2, 4, 8]);
         ensure!(plan2.sparse_blocks.contains(&3) && plan2.sparse_blocks.contains(&16));
 
-        let reads2 = Arc::new(Mutex::new(Vec::new()));
-        let out2 = run_planned_file_backup(
-            &mut sess,
-            "vmfile",
-            BlockGeometry { size_bytes: size1, block_size: bs },
-            Some(900),
-            Some(plan2),
-            Some(&cursor1),
-            256 * 1024,
-            None,
-            || Ok(CountingFileSrc { image: &img, block_size: bs, reads: Arc::clone(&reads2) }),
-        )?;
+        let (out2, reads2) = run_file_gen(sess, &img, Some(plan2), Some(&cursor1))?;
         ensure!(
             out2.used_cbt
                 && out2.server_gen == 2
@@ -3785,103 +3405,69 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
                 && out2.stats.groups_matched >= 1,
             "unexpected gen 2 file CBT stats: {out2:?}"
         );
-        ensure!(
-            *reads2.lock().unwrap() == vec![1, 2, 4, 8],
-            "sparse holes must incur zero local disk reads; got {:?}",
-            *reads2.lock().unwrap()
-        );
-        let img2 = img.clone();
-        let r2 = verify_restore(&mut sess, &out2.snapshot, &img2, "g2")?;
+        ensure!(reads2 == vec![1, 2, 4, 8], "sparse holes must incur zero local disk reads; got {reads2:?}");
+        let r2 = verify_file_restore(&w, sess, "vmfile", &out2.snapshot, &img, "g2", true)?;
         ensure!(r2.blocks_discarded >= 20, "expected sparse discards on restore: {r2:?}");
-        let cursor2 = make_cursor(out2.server_gen, &out2.snapshot);
+        let cursor2 = make_cbt_cursor(0x77, 0xA3, out2.server_gen, &out2.snapshot);
 
-        // Gen 3 file growth across partial tail block 36 (36*64K+1234 -> 40*64K+500) on a clean
-        // volume bitmap: old partial tail block 36 + newly grown allocated blocks 38 & 40 upload.
+        // Gen 3 growth across partial tail block 36 on a clean volume bitmap.
         let size3 = 40 * u64::from(bs) + 500;
         img.resize(size3 as usize, 0);
         img[36 * bs_u + 1_234..37 * bs_u].fill(0xB6);
         img[38 * bs_u..39 * bs_u].fill(0xB8);
         img[40 * bs_u..].fill(0xBA);
         let mut extents3 = extents2.clone();
-        extents3.pop(); // replace old 1-cluster tail at VCN 36*16 with full block + grown extents
-        extents3.push(RetrievalExtent {
-            vcn_start: 36 * clus_per_blk,
-            cluster_count: clus_per_blk,
-            lcn: Some(36 * clus_per_blk),
-        });
-        extents3.push(RetrievalExtent { vcn_start: 37 * clus_per_blk, cluster_count: clus_per_blk, lcn: None });
-        extents3.push(RetrievalExtent {
-            vcn_start: 38 * clus_per_blk,
-            cluster_count: clus_per_blk,
-            lcn: Some(38 * clus_per_blk),
-        });
-        extents3.push(RetrievalExtent { vcn_start: 39 * clus_per_blk, cluster_count: clus_per_blk, lcn: None });
-        extents3.push(RetrievalExtent { vcn_start: 40 * clus_per_blk, cluster_count: 1, lcn: Some(40 * clus_per_blk) });
-        let clean_vol = BlockMask::empty(64);
-        let plan3 =
-            intersect_extents_with_dirty_bitmap(size3, size1, bs, clus, &extents3, &extents2, size3, &clean_vol);
+        extents3.pop();
+        extents3.extend([
+            ext(36, 1, Some(36), cpb),
+            ext(37, 1, None, cpb),
+            ext(38, 1, Some(38), cpb),
+            ext(39, 1, None, cpb),
+            RetrievalExtent { vcn_start: 40 * cpb, cluster_count: 1, lcn: Some(40 * cpb) },
+        ]);
+        let plan3 = intersect_extents_with_dirty_bitmap(
+            size3,
+            size1,
+            bs,
+            clus,
+            &extents3,
+            &extents2,
+            size3,
+            &BlockMask::empty(64),
+        );
         ensure!(plan3.candidate_dirty_blocks == vec![36, 38, 40]);
 
-        let reads3 = Arc::new(Mutex::new(Vec::new()));
-        let out3 = run_planned_file_backup(
-            &mut sess,
-            "vmfile",
-            BlockGeometry { size_bytes: size3, block_size: bs },
-            Some(900),
-            Some(plan3),
-            Some(&cursor2),
-            256 * 1024,
-            None,
-            || Ok(CountingFileSrc { image: &img, block_size: bs, reads: Arc::clone(&reads3) }),
-        )?;
+        let (out3, reads3) = run_file_gen(sess, &img, Some(plan3), Some(&cursor2))?;
         ensure!(
             out3.used_cbt && out3.server_gen == 3 && out3.stats.blocks_sent == 3 && out3.stats.blocks_discarded == 0,
             "unexpected gen 3 growth CBT stats: {out3:?}"
         );
-        ensure!(*reads3.lock().unwrap() == vec![36, 38, 40]);
+        ensure!(reads3 == vec![36, 38, 40]);
         let img3 = img.clone();
-        verify_restore(&mut sess, &out3.snapshot, &img3, "g3-grow")?;
-        let cursor3 = make_cursor(out3.server_gen, &out3.snapshot);
+        verify_file_restore(&w, sess, "vmfile", &out3.snapshot, &img3, "g3-grow", true)?;
+        let cursor3 = make_cbt_cursor(0x77, 0xA3, out3.server_gen, &out3.snapshot);
 
-        // Gen 4 file shrink (40*64K+500 -> 12*64K+777) mutating only block 0 via CBT fast path.
+        // Gen 4 shrink mutating only block 0 via CBT fast path; older snapshot stays intact.
         let size4 = 12 * u64::from(bs) + 777;
         img.truncate(size4 as usize);
         img[0..bs_u].fill(0xD0);
         let mut vol_dirty4 = BlockMask::empty(64);
-        vol_dirty4.set(10); // block 0 lives at LCN 10 * 16
+        vol_dirty4.set(10);
         let plan4 =
             intersect_extents_with_dirty_bitmap(size4, size3, bs, clus, &extents3, &extents3, size4, &vol_dirty4);
         ensure!(plan4.candidate_dirty_blocks == vec![0]);
 
-        let reads4 = Arc::new(Mutex::new(Vec::new()));
-        let out4 = run_planned_file_backup(
-            &mut sess,
-            "vmfile",
-            BlockGeometry { size_bytes: size4, block_size: bs },
-            Some(900),
-            Some(plan4),
-            Some(&cursor3),
-            256 * 1024,
-            None,
-            || Ok(CountingFileSrc { image: &img, block_size: bs, reads: Arc::clone(&reads4) }),
-        )?;
+        let (out4, reads4) = run_file_gen(sess, &img, Some(plan4), Some(&cursor3))?;
         ensure!(
             out4.used_cbt && out4.server_gen == 4 && out4.stats.blocks_sent == 1 && out4.stats.blocks_discarded == 0,
             "unexpected gen 4 shrink CBT stats: {out4:?}"
         );
-        ensure!(*reads4.lock().unwrap() == vec![0]);
-        verify_restore(&mut sess, &out4.snapshot, &img, "g4-shrink")?;
-        // Older snapshots remain intact and restorable after subsequent grow + shrink.
-        verify_restore(&mut sess, &out3.snapshot, &img3, "g3-after-shrink")?;
+        ensure!(reads4 == vec![0]);
+        verify_file_restore(&w, sess, "vmfile", &out4.snapshot, &img, "g4-shrink", true)?;
+        verify_file_restore(&w, sess, "vmfile", &out3.snapshot, &img3, "g3-after-shrink", true)?;
         Ok(())
-    })();
+    })?;
 
-    match worker.join() {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => bail!("net_child exited with error: {e:#}"),
-        Err(_) => bail!("net_child panicked"),
-    }
-    res?;
     w.reap_netds();
     Ok(())
 }
@@ -3898,6 +3484,56 @@ fn parse_worker_fds() -> anyhow::Result<(std::os::fd::RawFd, std::os::fd::RawFd)
         }
     }
     Ok((tcp.context("missing --tcp-fd")?, zfsd.context("missing --zfsd-fd")?))
+}
+
+struct TestArgs {
+    list: bool,
+    exact: bool,
+    ignored_only: bool,
+    filters: Vec<String>,
+    skips: Vec<String>,
+}
+
+fn parse_test_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<TestArgs> {
+    let mut out = TestArgs { list: false, exact: false, ignored_only: false, filters: Vec::new(), skips: Vec::new() };
+    let mut it = args.into_iter();
+    let mut positional_only = false;
+    while let Some(arg) = it.next() {
+        if positional_only {
+            out.filters.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--skip=") {
+            out.skips.push(val.to_string());
+            continue;
+        }
+        if let Some((flag, _)) = arg.split_once('=')
+            && matches!(flag, "--test-threads" | "--format" | "--color" | "--logfile")
+        {
+            continue;
+        }
+        match arg.as_str() {
+            "--list" => out.list = true,
+            "--exact" => out.exact = true,
+            "--ignored" => out.ignored_only = true,
+            "--include-ignored" | "--nocapture" | "--quiet" | "-q" | "--show-output" => {}
+            "--skip" => out.skips.push(it.next().context("missing value for --skip")?),
+            "--test-threads" | "--format" | "--color" | "--logfile" => {
+                it.next().with_context(|| format!("missing value for {arg}"))?;
+            }
+            s if s.starts_with('-') => bail!("unrecognized test option {s:?}"),
+            _ => out.filters.push(arg),
+        }
+    }
+    Ok(out)
+}
+
+fn name_matches(name: &str, pat: &str, exact: bool) -> bool {
+    if exact { name == pat } else { name.contains(pat) }
 }
 
 type TestFn = fn() -> anyhow::Result<()>;
@@ -3953,7 +3589,8 @@ fn main() {
         ("client_block_replace_and_rebase", t_client_block_replace_and_rebase),
         ("client_block_file_does_not_skip_after_server_rebase", t_client_block_file_does_not_skip_after_server_rebase),
         ("client_block_crash_after_checkpoint_resumes", t_client_block_crash_after_checkpoint_resumes),
-        ("svc_net_child_block_backup_and_restore", t_svc_net_child_block_backup_and_restore),
+        ("svc_net_child_block_and_cbt", t_svc_net_child_block_and_cbt),
+        ("svc_net_child_disk_backup_and_restore", t_svc_net_child_disk_backup_and_restore),
         ("strata_restore_binary_e2e", t_strata_restore_binary_e2e),
         (
             "disk_crash_resume_partition_removal_retention_and_forget",
@@ -3962,12 +3599,42 @@ fn main() {
         ("vhdx_browse_block_and_disk_full_and_delta", t_vhdx_browse_block_and_disk_full_and_delta),
         ("svc_file_source_cbt_delta_and_sparse_restore", t_svc_file_source_cbt_delta_and_sparse_restore),
     ];
-    let filter: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let mut failed = 0;
-    for (name, f) in tests {
-        if !filter.is_empty() && !filter.iter().any(|x| name.contains(x.as_str())) {
+    let args = match parse_test_args(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut matched_positive = 0usize;
+    let mut selected: Vec<(&str, TestFn)> = Vec::new();
+    for &(name, f) in tests {
+        if args.ignored_only {
             continue;
         }
+        if !args.filters.is_empty() {
+            if !args.filters.iter().any(|x| name_matches(name, x, args.exact)) {
+                continue;
+            }
+            matched_positive += 1;
+        }
+        if args.skips.iter().any(|x| name_matches(name, x, args.exact)) {
+            continue;
+        }
+        selected.push((name, f));
+    }
+    if args.list {
+        for (name, _) in selected {
+            println!("{name}: test");
+        }
+        return;
+    }
+    if !args.filters.is_empty() && matched_positive == 0 {
+        eprintln!("error: no e2e tests matched filter(s): {:?}", args.filters);
+        std::process::exit(1);
+    }
+    let mut failed = 0;
+    for (name, f) in selected {
         let t = Instant::now();
         match f() {
             Ok(()) => eprintln!("test {name} ... ok ({:.1?})", t.elapsed()),

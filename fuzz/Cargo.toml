@@ -12,11 +12,19 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 strata-blockio = { path = "../crates/strata-blockio" }
+strata-client = { path = "../crates/strata-client" }
 strata-disk = { path = "../crates/strata-disk" }
 strata-proto = { path = "../crates/strata-proto" }
 strata-svc = { path = "../crates/strata-svc" }
+strata-zfs = { path = "../crates/strata-zfs" }
+strata-zfsd = { path = "../crates/strata-zfsd" }
 strata-zstream = { path = "../crates/strata-zstream" }
-strata-client = { path = "../crates/strata-client" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
 
 [workspace]
 
@@ -79,6 +87,27 @@ bench = false
 [[bin]]
 name = "gpt_layout"
 path = "fuzz_targets/gpt_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "extent_map"
+path = "fuzz_targets/extent_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zpool_status"
+path = "fuzz_targets/zpool_status.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disk_layout_server"
+path = "fuzz_targets/disk_layout_server.rs"
 test = false
 doc = false
 bench = false

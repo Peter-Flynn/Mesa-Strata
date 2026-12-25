@@ -60,7 +60,7 @@ Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a r
 4. **VSS, exclusions, `$BadClus`, and partition-end backup boot sector:** `strata.exe backup data` creates a `VSS_BT_COPY` (`bBackupBootableSystemState=true`, auto-recovery) shadow copy, skips/zeroes `pagefile.sys` (tolerating `ERROR_FILE_NOT_FOUND`), `swapfile.sys`, `hiberfil.sys`, VSS diff-area, volume-handle `$BadClus:$Bad`, `DumpStack.log.tmp`, `Memory.dmp`, `Windows\Memory.dmp`, `FilesNotToSnapshot`, and sub-64 KiB shared-block slices without corrupting adjacent user clusters, reads the partition-end NTFS backup boot sector via `FSCTL_ALLOW_EXTENDED_DASD_IO` at QD=32 `IoPriorityLow`, and leaves zero leaked shadow copies (`vssadmin list shadows`) on both success and mid-run `Stop-Service`.
 5. **Incremental resync & `Discard` propagation:** Deleting and modifying files on the test NTFS volume followed by a second `strata.exe backup data` sends only changed 64 KiB blocks and emits `Discard` for newly unallocated/zeroed clusters.
 6. **Full & `--delta` restore (including `Role::RestoreOnly`):** Restoring a snapshot both to a raw target VHDX volume (`--to E:\ --yes`, exercising `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` and rejecting missing `--yes`, unrecognized device paths like `\\.\PhysicalDrive0`, or `--replace` under `--restore-token`) and incrementally with `--delta --yes` passes `chkdsk E: /scan` with zero errors and matches source file SHA-256 hashes (plus raw partition-end backup boot sector bytes), and file-target restores preserve NTFS sparse holes (`FSCTL_SET_SPARSE` / `FSCTL_SET_ZERO_DATA`).
-7. **ReFS fallback:** Adding and backing up a ReFS-formatted test VHDX volume falls back cleanly to full-allocated capture if `FSCTL_GET_VOLUME_BITMAP` returns unsupported and restores cleanly.
+7. **ReFS & standalone FAT32/exFAT fallbacks:** Adding and backing up a ReFS-formatted test VHDX volume falls back cleanly to full-allocated capture if `FSCTL_GET_VOLUME_BITMAP` returns unsupported and restores cleanly. Adding and backing up a standalone FAT32/exFAT test VHDX volume (unsupported by VSS) falls back cleanly to `FSCTL_LOCK_VOLUME` + `resync()` (with busy retry) and restores cleanly.
 
 The Linux dev sandbox has no Windows kernel, SCM, Session-0 AppContainer, WMI/BitLocker, VSS service, or Hyper-V Gen 2 VM.
 
@@ -111,7 +111,7 @@ Write-Host "Enroll client pubkey for 'win11-hv' on the NixOS server: $pub"
 # then mint an ephemeral restore token: `strata-server restore-token win11-hv --ttl 30m`
 # Set $RestoreToken = "<token>" on the Hyper-V host before running Step 2.
 
-# Step 2: install/start service, verify refusals, NTFS + ReFS backups, negative restore guards, full/--delta restores, and clean stop/uninstall:
+# Step 2: install/start service, verify refusals, NTFS + ReFS + FAT32/exFAT backups, negative restore guards, full/--delta restores, and clean stop/uninstall:
 Invoke-VM -ArgumentList @($RestoreToken) -Body {
     param($RestoreToken)
 
@@ -177,6 +177,10 @@ Invoke-VM -ArgumentList @($RestoreToken) -Body {
     Invoke-Native { & "$bin\strata.exe" backup refs_data } | Out-Host
     Assert-NoVssShadows
 
+    # Standalone FAT32/exFAT test VHDX F:\ fallback via FSCTL_LOCK_VOLUME (uncomment when F:\ is attached):
+    # Invoke-Native { & "$bin\strata.exe" add fat_data --volume F:\ --interval 1h } | Out-Host
+    # Invoke-Native { & "$bin\strata.exe" backup fat_data } | Out-Host
+
     Stop-Service MesaStrata
     if (Get-Process strata-svc -ErrorAction SilentlyContinue) { throw "Orphan strata-svc process remained after stop" }
     Invoke-Native { & "$bin\strata.exe" service uninstall } | Out-Host
@@ -184,7 +188,7 @@ Invoke-VM -ArgumentList @($RestoreToken) -Body {
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m3" -Confirm:$false
 ```
 
-Expected: zero `user32`/`gdi32`/`shell32` imports on `strata-svc.exe` and `strata.exe`; `C:\ProgramData\Strata` non-reparse directory owned by `SYSTEM`/`BUILTIN\Administrators` with protected ACL restricted to `SYSTEM` + `BUILTIN\Administrators`; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS fallback (zero LCN exclusion corruption, `FSCTL_ALLOW_EXTENDED_DASD_IO` tolerated) succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, `\\.\PhysicalDrive0`, and `Role::RestoreOnly --replace`; full and `--delta` restores pass `chkdsk E: /scan` and match file SHA-256 + backup boot sector bytes.
+Expected: zero `user32`/`gdi32`/`shell32` imports on `strata-svc.exe` and `strata.exe`; `C:\ProgramData\Strata` non-reparse directory owned by `SYSTEM`/`BUILTIN\Administrators` with protected ACL restricted to `SYSTEM` + `BUILTIN\Administrators`; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS and standalone FAT32/exFAT (`FSCTL_LOCK_VOLUME`) fallbacks (zero LCN exclusion corruption, `FSCTL_ALLOW_EXTENDED_DASD_IO` tolerated) succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, `\\.\PhysicalDrive0`, and `Role::RestoreOnly --replace`; full and `--delta` restores pass `chkdsk E: /scan` and match file SHA-256 + backup boot sector bytes.
 
 Latest result: not run yet.
 
@@ -192,7 +196,7 @@ Latest result: not run yet.
 
 Verifies the hardened C KMDF 1.33+ Volume `UpperFilter` (`drivers/strata-drv`, `strata_drv.sys`) and its end-to-end integration with `strata-svc` (`KernelCbtTracker`, sparse incremental CBT upload, restore suppression/baseline reset, `strata.exe driver status`) on Windows 11 Enterprise x64 with WDK `10.0.26100+` and a checkpointed Hyper-V Gen 2 VM:
 
-1. **WDK build & static analysis gates:** Release|x64 build with `/W4 /WX /KERNEL /guard:cf /Qspectre /CETCOMPAT /INTEGRITYCHECK`, MSVC `/analyze` (PREfast, 0 warnings), Static Driver Verifier (`msbuild /t:sdv /p:Inputs="/check:*"`), CodeQL Windows Driver recommended query suite (`windows_driver_recommended.qls`), and Desktop primitive INF validation (`infverif /v /d strata_drv.inf`).
+1. **WDK build & static analysis gates:** Release|x64 build with `/W4 /WX /KERNEL /guard:cf /Qspectre /CETCOMPAT /INTEGRITYCHECK`, MSVC `/analyze` (PREfast, 0 warnings), Static Driver Verifier (`msbuild /t:sdv /p:Inputs="/check:*"`), CodeQL Windows Driver recommended query suite (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`), and Desktop primitive INF validation (`infverif /v /d strata_drv.inf`).
 2. **External signing (owner-managed):** `strata_drv.vcxproj` leaves `<SignMode>Off</SignMode>`. Before installing in a test-signing Hyper-V Gen 2 VM (Secure Boot off, `bcdedit /set testsigning on`) or production WHQL/Attestation deployment, sign `strata_drv.sys` and `strata_drv.cat` externally with an owner-managed certificate (`signtool sign /fd sha256 ...`).
 3. **Checkpoint, `kdnet` WinDbg, Driver Verifier & safe install order:** Snapshot the VM (`Checkpoint-VM`) before loading the boot-start storage filter, attach `kdnet` WinDbg, install via `pnputil /add-driver ... /install`, enable WDF Verifier (`Wdf\VerifierOn`) and Driver Verifier Code Integrity (`verifier /flags 0x02000000 /driver strata_drv.sys`), verify `Volume\UpperFilters` lists `volsnap` strictly **before** `strata_drv` before rebooting, reboot, and confirm `strata.exe driver status` reports `state: tracking`, `BootStrikeCount: 0` (after `MesaStrata` check-in), and `fsutil bypassio state C:` shows read BypassIO remains enabled.
 4. **Functional E2E kernel CBT tests (Hyper-V Gen 2):**
@@ -212,7 +216,7 @@ msbuild strata_drv.vcxproj /p:Configuration=Release /p:Platform=x64 /p:RunCodeAn
 infverif /v /d strata_drv.inf
 msbuild strata_drv.vcxproj /t:sdv /p:Inputs="/check:*" /p:Configuration=Release /p:Platform=x64
 codeql database create strata_drv_db --language=cpp --command="msbuild strata_drv.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=false"
-codeql database analyze strata_drv_db windows_driver_recommended.qls --format=sarif-latest --output=strata_drv.sarif
+codeql database analyze strata_drv_db microsoft/windows-drivers:windows-driver-suites/recommended.qls --format=sarif-latest --output=strata_drv.sarif
 # External signing (owner-managed test/WHQL cert):
 # signtool sign /fd sha256 /f <cert.pfx> /p <password> x64\Release\strata_drv\strata_drv.sys
 # signtool sign /fd sha256 /f <cert.pfx> /p <password> x64\Release\strata_drv\strata_drv.cat
@@ -442,7 +446,7 @@ Verifies end-to-end Milestone 5 behavior that the Linux dev sandbox cannot execu
    - Offline `strata restore` guards (`SourceKind` enforcement), `--delta --verify`, and single-partition extraction (`strata restore sys latest --partition p3_os --to E:\ --verify --yes`).
 4. **Bare-metal restore onto a larger blank replacement VHDX (`+10 GiB`) while the original untouched OS VHDX remains attached:**
    - Record the original OS VHDX's primary + backup GPT SHA-256 and Disk GUID before booting WinRE.
-   - Boot the unmodified Windows 11 Setup ISO -> `Shift+F10` -> `wpeutil InitializeNetwork` (and `drvload` from the exported driver bundle if a NIC/storage driver is not inbox) -> `strata-restore.exe disks` (verify the WinRE boot medium is flagged `[BOOT MEDIUM - REFUSED]` and refused if targeted) -> `strata-restore.exe disk sys latest --target \\.\PhysicalDriveN --restore-token <token> --verify --yes` (and optionally test the interactive wizard and `--delta --verify`; note `--verify` runs strictly before writing GPT/MBR tables, Full mode only issues `DeviceDsmAction_Trim` on RZAT-verified granularity-aligned ranges while Delta mode always writes deterministic zeros, and `DriveSlot::acquire` handles WinRE MountMgr races while loading `SYSTEM` via drive letter).
+   - Boot the unmodified Windows 11 Setup ISO -> `Shift+F10` -> `wpeutil InitializeNetwork` (and `drvload` from the exported driver bundle if a NIC/storage driver is not inbox) -> `strata-restore.exe disks` (verify the WinRE boot medium is flagged `[BOOT MEDIUM - REFUSED]` and refused if targeted) -> `strata-restore.exe disk sys latest --target \\.\PhysicalDriveN --restore-token <token> --verify --yes` (and optionally test the interactive wizard, `--delta --verify`, and an initially `DISK_ATTRIBUTE_OFFLINE` replacement disk verified online strictly after fresh-GUID GPT rewrite so post-restore volume polling/`bcdboot` succeed without colliding with the untouched original disk; note `--verify` runs strictly before writing GPT/MBR tables, Full mode only issues `DeviceDsmAction_Trim` on RZAT-verified granularity-aligned ranges while Delta mode always writes deterministic zeros, and `DriveSlot::acquire` handles WinRE MountMgr races while loading `SYSTEM` via drive letter).
    - Verify the co-attached original untouched OS VHDX has the **exact same** primary + backup GPT SHA-256 and Disk GUID (proving zero mutation from fresh-GUID GPT synthesis, offset-matched volume polling, offline `MountedDevices` registry clearing via `RegLoadKeyW`/`RegUnLoadKeyW`, and native `bcdboot.exe`).
    - Detach the old OS VHDX and Setup ISO, boot the restored VHDX standalone in Hyper-V Gen 2, and verify `C:` mounts cleanly (`MountedDevices` cleared), marker test files and `chkdsk C: /scan` pass with zero errors, the extra `+10 GiB` appears as clean unallocated space after the restored partitions, and the next `strata backup sys` performs a Model 1A `resync` followed by `cbt` on the subsequent backup.
 5. **Dynamic system disk capture -> plain GPT restore, BIOS/MBR bootstrap preservation & NixOS live ISO secondary fallback:**
@@ -626,36 +630,20 @@ Expected: static MSVC `strata-restore.exe` has zero forbidden CRT/COM/GUI DLL im
 
 Latest result: not run yet.
 
-## Milestone 6 Component 1 — Standby Service Mode, Read-Only Status Pipe, Live Progress & Recovery Export (Hyper-V Gen 2)
-
-Verifies the Windows-only service observability, security boundaries, and recovery bundle export paths on a Windows 11 Enterprise Hyper-V Gen 2 VM:
-
-1. **Standby startup + `strata init` auto-activation:** Start `MesaStrata` on a fresh VM with no `C:\ProgramData\Strata\config.json`. Verify `MesaStrata` reaches `Running`, checks in with `strata-drv` (`BootStrikeCount: 0`), opens both `\\.\pipe\strata-svc` and `\\.\pipe\strata-svc-status`, and `strata.exe status --json` reports `"configured": false`. Run `strata.exe init ...`; verify stdout emits only the Ed25519 public key, stderr logs automatic reload, and `strata.exe status --json` immediately reports `"configured": true` without restarting the service. Also verify that if `config.json` *does* exist with invalid JSON or a missing/corrupt `client.key.dpapi`, `Start-Service MesaStrata` fails loudly.
-2. **Read-only status pipe ACL & privilege isolation:** From a non-admin interactive desktop user (`IU`), verify:
-   - Connecting to `\\.\pipe\strata-svc` fails with `ERROR_ACCESS_DENIED`.
-   - Connecting to `\\.\pipe\strata-svc-status` succeeds with read/write client rights (`0x0012019B`), and `Status`, `DriverStatus`, and `RecentEvents` return valid frames.
-   - Attempting `CreateNamedPipeW(L"\\\\.\\pipe\\strata-svc-status", ...)` as a non-admin user fails with `ERROR_ACCESS_DENIED` (`0x0004` `FILE_CREATE_PIPE_INSTANCE` omitted).
-   - Sending `RunBackup`, `ReloadConfig`, `ListSources`, or `ListSnapshots` over `\\.\pipe\strata-svc-status` returns `CliResp::Err` without triggering side effects.
-   - Opening a connection to `\\.\pipe\strata-svc-status` without writing a frame is dropped cleanly after the 2-second timeout without leaking connection slots.
-3. **Live progress & JSON CLI output:** During an active multi-GiB volume or disk backup, verify `strata.exe status` and `strata.exe status --json` report live `progress` phases (`preparing`, `snapshotting`, `scanning`, `uploading`, `committing`, plus `active_partition` for disk backups) and clear `progress` to `null` upon completion/error. Verify `strata.exe driver status --json` matches `strata.exe driver status` text output.
-4. **Recovery bundle export (`strata export-recovery`):** Verify `strata.exe export-recovery --to C:\ProgramData\Strata\out` is refused (non-zero exit), and `strata.exe export-recovery --to E:\StrataRecovery` copies sibling `strata-restore.exe`, writes non-secret `recovery.json` (`server`, `serverPubkey`, `client` only — zero `client.key.dpapi` or secrets), and invokes `%SystemRoot%\System32\pnputil.exe /export-driver * E:\StrataRecovery\drivers` cleanly (tolerating exit code `259` when no third-party OEM drivers are present). Verify `E:\StrataRecovery\strata-restore.exe` auto-loads `E:\StrataRecovery\recovery.json` cleanly.
-5. **Static import hygiene:** `dumpbin /imports strata-svc.exe` and `dumpbin /imports strata-cli.exe` continue to report zero `user32.dll`, `gdi32.dll`, or `shell32.dll`.
-
-The Linux dev sandbox has no Windows SCM, named-pipe kernel DACLs, DPAPI, `strata_drv.sys`, or `pnputil.exe`.
-
-Latest result: not run yet.
-
 ## Milestone 6 — Windows Desktop UI (`strata-ui`), MSI Packaging & Decoupled Driver Lifecycle (Hyper-V Gen 2)
 
-Verifies the complete Windows desktop UX, userspace-only WiX v5/v6 MSI packaging, zero-reboot live userspace upgrades with an active kernel CBT filter, and decoupled boot-safe driver install/uninstall scripts on a Windows 11 Enterprise Hyper-V Gen 2 VM:
+Verifies the complete Windows desktop UX, Standby service mode, read-only status pipe security, live progress, recovery bundle export, userspace-only WiX v5/v6 MSI packaging, zero-reboot live userspace upgrades with an active kernel CBT filter, and decoupled boot-safe driver install/uninstall scripts on a Windows 11 Enterprise Hyper-V Gen 2 VM:
 
 1. **Reproducible MSVC + WiX MSI build & import checks:** `packaging\windows\Build-WindowsRelease.ps1` builds `strata-svc.exe`, `strata-cli.exe` (staged as `strata.exe`), `strata-ui.exe`, and static-CRT `strata-restore.exe`, discovers `dumpbin.exe` via `PATH` or `vswhere.exe` to assert DLL imports (zero `user32`/`gdi32`/`shell32` on `strata-svc.exe`/`strata-cli.exe`; zero CRT/COM/WMI/AppContainer/GUI DLLs on `strata-restore.exe`), and drives `dotnet build packaging\windows\MesaStrata.wixproj` (auto-restoring `WixToolset.Sdk` and `WixToolset.Util.wixext` via NuGet) to emit `MesaStrata-0.1.0-x64.msi` and `MesaStrata-0.1.1-x64.msi` (`-SkipBuild`) with zero ICE errors.
-2. **Fresh silent userspace-only MSI install:** `msiexec /i MesaStrata-0.1.0-x64.msi /qn /l*v ...` exits `0` (zero reboot), starts `MesaStrata` in unconfigured Standby mode (`strata.exe status --json` reports `service.configured == false`), registers Application Event Log source `MesaStrata` (`TypesSupported=7`, `EventMessageFile`), appends `C:\Program Files\Strata\` to Machine `PATH`, preserves `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) RX on `strata-svc.exe`, installs Start Menu shortcut `MesaStrata.lnk` (`--open`) and `HKLM\...\Run\MesaStrataTray` (`--tray`), and makes **zero** changes to `Volume\UpperFilters` or `strata_drv`.
+2. **Fresh silent userspace-only MSI install, Standby mode & fail-closed corrupt config:** `msiexec /i MesaStrata-0.1.0-x64.msi /qn /l*v ...` exits `0` (zero reboot), starts `MesaStrata` in unconfigured Standby mode (checking in with `strata-drv` for `BootStrikeCount: 0`, opening both `\\.\pipe\strata-svc` and `\\.\pipe\strata-svc-status`, and reporting `"configured": false` via `strata.exe status --json`), registers Application Event Log source `MesaStrata` (`TypesSupported=7`, `EventMessageFile`), appends `C:\Program Files\Strata\` to Machine `PATH`, preserves `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) RX on `strata-svc.exe`, stages `StrataDriverCommon.ps1` alongside `Install-StrataDriver.ps1` and `Uninstall-StrataDriver.ps1` under `C:\Program Files\Strata\scripts\`, installs Start Menu shortcut `MesaStrata.lnk` (`--open`) and `HKLM\...\Run\MesaStrataTray` (`--tray`), and makes **zero** changes to `Volume\UpperFilters` or `strata_drv`. Running `strata.exe init ...` emits only the Ed25519 public key on stdout, auto-reloads `MesaStrata` (`"configured": true` without restarting the service), whereas starting `MesaStrata` with an existing invalid `config.json` or missing/corrupt `client.key.dpapi` fails loudly.
 3. **Live userspace upgrade with active `strata_drv` and running `strata-ui.exe`:** After installing signed `strata_drv` via `Install-StrataDriver.ps1`, rebooting once, enrolling/adding volume `D:` (`data`), running baseline `mode=resync`, and launching `strata-ui.exe --tray`, upgrading silently to `MesaStrata-0.1.1-x64.msi` exits `0` (zero reboot), closes and replaces `strata-ui.exe` via `util:CloseApplication` (graceful `WM_CLOSE`/`WM_ENDSESSION` on same-session interactive upgrades; deferred `TerminateProcess="0"` fallback / Restart Manager on Session 0 silent upgrades), leaves `BootId` unchanged and `strata_drv` in `tracking`, preserves `C:\ProgramData\Strata`, and runs the next `strata backup data` in `mode=cbt`.
-4. **Desktop UI (`strata-ui.exe`) privilege isolation, loopback security & UAC elevation:** As a standard interactive desktop user (`IU`), launching `strata-ui.exe --open` triggers zero UAC prompt and loads live status over `\\.\pipe\strata-svc-status` (while `\\.\pipe\strata-svc` stays denied); probing `strata-ui`'s bound `127.0.0.1:<port>` confirms wrong `Host` (`403`) and unauthenticated `GET /api/state` / `POST /api/backup` (`401`) rejections (authenticated `X-Strata-Csrf`, `Origin`, and `Sec-Fetch-Site` `403` enforcement is covered in `strata-ui` automated tests and can also be probed against an authenticated `/auth` session); clicking `Open Admin Mode` / `Back Up Now` elevates via UAC and executes a live backup over `\\.\pipe\strata-svc`.
-5. **Recovery export, strict 2-phase driver uninstall & clean MSI uninstall:** `strata export-recovery --to E:\StrataRecovery` stages `strata-restore.exe`, non-secret `recovery.json`, and `drivers\`. `Uninstall-StrataDriver.ps1` Phase 1 strips only `strata_drv` from `Volume\UpperFilters`, verifies `volsnap` remains, disables boot-start loading (`sc.exe config strata_drv start= disabled`) so `winload.efi` skips `strata_drv.sys` after reboot, exits `3010`, and refuses pre-reboot service stop/deletion (verified by asserting pre-reboot `-Finalize` exits `1`); post-reboot `-Finalize` exits `0` and deletes `strata_drv` service (`sc.exe query` -> `1060`) and all `strata_drv.inf` `oem*.inf` driver store entries. Finally, `msiexec /x` exits `0`, cleanly removes `C:\Program Files\Strata`, `MesaStrata` service, Start Menu shortcut, `MesaStrataTray`, Event Log source `MesaStrata`, and Machine `PATH` entry, while preserving `C:\ProgramData\Strata` and leaving `Volume\UpperFilters` and `strata_drv` untouched.
+4. **Read-only status pipe ACL, live progress, Desktop UI (`strata-ui.exe`) isolation & UAC elevation:** As a standard interactive desktop user (`IU`):
+   - `\\.\pipe\strata-svc` fails with `ERROR_ACCESS_DENIED`, while `\\.\pipe\strata-svc-status` allows client read/write (`0x0012019B`) for `Status`/`DriverStatus`/`RecentEvents`, rejects `RunBackup`/`ReloadConfig`/`ListSources`/`ListSnapshots` with `CliResp::Err`, denies non-admin `CreateNamedPipeW(L"\\\\.\\pipe\\strata-svc-status", ...)` with `ERROR_ACCESS_DENIED` (`0x0004` `FILE_CREATE_PIPE_INSTANCE` omitted), and drops silent idle connections cleanly after the 2-second deadline without leaking slots.
+   - Launching `strata-ui.exe --open` triggers zero UAC prompt and loads live status over `\\.\pipe\strata-svc-status`; probing its bound `127.0.0.1:<port>` confirms wrong `Host` (`403`) and unauthenticated `GET /api/state` / `POST /api/backup` (`401`) rejections (authenticated `X-Strata-Csrf`, `Origin`, and `Sec-Fetch-Site` `403` enforcement is covered in `strata-ui` automated tests and can also be probed against an authenticated `/auth` session).
+   - Clicking `Open Admin Mode` / `Back Up Now` while the standard-user `strata-ui.exe` tray/dashboard is already running elevates via UAC and runs both Standard and Admin Mode sessions concurrently without clobbering the standard instance's single-instance mutex or loopback session state. During an active multi-GiB volume or disk backup, `strata.exe status [--json]` and the dashboard report live `progress` phases (`preparing`, `snapshotting`, `scanning`, `uploading`, `committing`, plus `active_partition` for disk backups) and clear `progress` to `null` upon completion/error; `strata.exe driver status --json` matches `strata.exe driver status` text output.
+5. **Recovery export, strict 2-phase driver uninstall & clean MSI uninstall:** `strata.exe export-recovery --to C:\ProgramData\Strata\out` is refused (non-zero exit), while `strata export-recovery --to E:\StrataRecovery` stages sibling `strata-restore.exe`, non-secret `recovery.json` (zero `client.key.dpapi`, auto-loaded by `E:\StrataRecovery\strata-restore.exe`), and `%SystemRoot%\System32\pnputil.exe /export-driver * E:\StrataRecovery\drivers` (tolerating exit code `259` when no OEM drivers exist). `Uninstall-StrataDriver.ps1` Phase 1 strips only `strata_drv` from `Volume\UpperFilters`, verifies `volsnap` remains, disables boot-start loading (`sc.exe config strata_drv start= disabled`) so `winload.efi` skips `strata_drv.sys` after reboot, exits `3010`, and refuses pre-reboot service stop/deletion (verified by asserting pre-reboot `-Finalize` exits `1`); post-reboot `-Finalize` exits `0` and deletes `strata_drv` service (`sc.exe query` -> `1060`) and all `strata_drv.inf` `oem*.inf` driver store entries. Finally, `msiexec /x` exits `0`, cleanly removes `C:\Program Files\Strata` (including `scripts\StrataDriverCommon.ps1`), `MesaStrata` service, Start Menu shortcut, `MesaStrataTray`, Event Log source `MesaStrata`, and Machine `PATH` entry, while preserving `C:\ProgramData\Strata` and leaving `Volume\UpperFilters` and `strata_drv` untouched.
 
-The Linux dev sandbox has no Windows MSVC/WiX toolchain, `msiexec.exe`, Win32 desktop session/tray/UAC, `pnputil.exe`, or Hyper-V Gen 2 VM.
+The Linux dev sandbox has no Windows MSVC/WiX toolchain, `msiexec.exe`, named-pipe kernel DACLs, DPAPI, Win32 desktop session/tray/UAC, `pnputil.exe`, or Hyper-V Gen 2 VM.
 
 ```powershell
 # Part A — On Windows 11 x64 build host (MSVC C++ x64 build tools + .NET SDK;
@@ -685,6 +673,9 @@ Invoke-VM {
     if ($machinePath -notlike '*C:\Program Files\Strata*') { throw "Machine PATH missing C:\Program Files\Strata" }
     $acl = Invoke-Native { icacls "$bin\strata-svc.exe" }
     if ($acl -notmatch 'ALL APPLICATION PACKAGES|S-1-15-2-1') { throw "Missing S-1-15-2-1 RX ACE on strata-svc.exe" }
+    foreach ($script in @('StrataDriverCommon.ps1', 'Install-StrataDriver.ps1', 'Uninstall-StrataDriver.ps1')) {
+        if (-not (Test-Path "$bin\scripts\$script")) { throw "Missing packaged script: $script" }
+    }
     if (-not (Test-Path 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\MesaStrata\MesaStrata.lnk')) { throw "Missing Start Menu shortcut" }
     $runVal = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run').MesaStrataTray
     if ($runVal -notlike '*strata-ui.exe*--tray*') { throw "Unexpected MesaStrataTray Run value: $runVal" }
@@ -706,6 +697,8 @@ $pub = Invoke-VM -ArgumentList @($Server, $ServerPubKey) -Body {
 Write-Host "Enroll client pubkey for 'win11-hv' on the NixOS server before continuing: $pub"
 
 Invoke-VM {
+    $st = (Invoke-Native { & "$bin\strata.exe" status --json }) | ConvertFrom-Json
+    if ($st.service.configured -ne $true) { throw "Expected automatic Standby reload after strata init" }
     Invoke-Native { & "$bin\strata.exe" add data --volume D:\ --interval 15m } | Out-Host
     $b1 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b1
     if ($b1 -notmatch 'mode=resync') { throw "Expected baseline resync: $b1" }
@@ -739,15 +732,23 @@ if ($bootIdAfter -ne $bootIdBefore) { throw "BootId changed across userspace-onl
 
 # B4. Interactive desktop UI checks (sign in to the VM console as a standard non-admin user):
 # - Run `"C:\Program Files\Strata\strata-ui.exe" --open` -> verify zero UAC prompt and live dashboard over `\\.\pipe\strata-svc-status`.
+# - Verify non-admin `CreateNamedPipeW(L"\\\\.\\pipe\\strata-svc-status", ...)` fails with ERROR_ACCESS_DENIED and an idle pipe connection drops after 2s.
 # - Probe the bound loopback port from PowerShell (`$port = (Get-NetTCPConnection -OwningProcess @(Get-Process strata-ui)[0].Id -State Listen).LocalPort`):
 #     1) `curl.exe -s -o NUL -w "%{http_code}" -H "Host: evil.example:$port" "http://127.0.0.1:$port/"` -> expect 403.
 #     2) `curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:$port/api/state"` -> expect 401.
 #     3) `curl.exe -s -o NUL -w "%{http_code}" -X POST -H "Origin: http://evil.example" "http://127.0.0.1:$port/api/backup"` -> expect 401
 #        (unauthenticated; authenticated X-Strata-Csrf / Origin / Sec-Fetch-Site 403 checks are verified in `strata-ui` automated tests, or probe after `/auth`).
-# - Click "Open Admin Mode" / "Back Up Now", approve UAC, and verify live progress + completed backup over `\\.\pipe\strata-svc`.
+# - Click "Open Admin Mode" / "Back Up Now", approve UAC, confirm the standard-user tray/dashboard remains responsive alongside the elevated Admin Mode session without clobbering, and verify live `progress` phases + completed backup over `\\.\pipe\strata-svc`.
 
 # B5. Recovery export, strict 2-phase driver uninstall, and clean userspace MSI uninstall:
 Invoke-VM {
+    try {
+        $ErrorActionPreference = "Continue"
+        & "$bin\strata.exe" export-recovery --to C:\ProgramData\Strata\out 2>$null
+        if ($LASTEXITCODE -eq 0) { throw "export-recovery into ProgramData\Strata unexpectedly succeeded" }
+    } finally {
+        $ErrorActionPreference = "Stop"
+    }
     Invoke-Native { & "$bin\strata.exe" export-recovery --to E:\StrataRecovery } | Out-Host
     foreach ($f in @('E:\StrataRecovery\strata-restore.exe', 'E:\StrataRecovery\recovery.json')) {
         if (-not (Test-Path $f)) { throw "Missing exported recovery file: $f" }
@@ -768,12 +769,13 @@ Invoke-VM {
     $enum = Invoke-Native { pnputil.exe /enum-drivers }
     if ($enum -imatch '(?m)^\s*[^:]+:\s*(?:.+[\\/])?strata_drv\.inf\s*$') { throw "strata_drv.inf remained in driver store after -Finalize" }
 
-    # Userspace MSI uninstall removes binaries/service/Run/EventLog/PATH/shortcut while preserving ProgramData, volsnap, and strata_drv state:
+    # Userspace MSI uninstall removes binaries/scripts/service/Run/EventLog/PATH/shortcut while preserving ProgramData, volsnap, and strata_drv state:
     $volClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}'
     $filtersBeforeUninstall = @((Get-ItemProperty $volClass).UpperFilters)
     $p = Start-Process msiexec.exe -ArgumentList '/x','C:\StrataMsi\MesaStrata-0.1.1-x64.msi','/qn','/l*v','C:\Windows\Temp\strata-m6-uninstall.log' -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "MSI uninstall failed or requested reboot (exit=$($p.ExitCode))" }
     if (Test-Path 'C:\Program Files\Strata\strata-svc.exe') { throw "strata-svc.exe remained after uninstall" }
+    if (Test-Path 'C:\Program Files\Strata\scripts\StrataDriverCommon.ps1') { throw "StrataDriverCommon.ps1 remained after uninstall" }
     if (Get-Service MesaStrata -ErrorAction SilentlyContinue) { throw "MesaStrata service remained after uninstall" }
     if (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\MesaStrata\MesaStrata.lnk") { throw "Start Menu shortcut remained after uninstall" }
     $runProps = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
@@ -790,7 +792,7 @@ Invoke-VM {
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m6" -Confirm:$false
 ```
 
-Expected: `Build-WindowsRelease.ps1` emits clean `0.1.0` and `0.1.1` MSIs via `dotnet build MesaStrata.wixproj` with all `dumpbin /imports` assertions passing; fresh silent install exits `0` with Standby `MesaStrata`, Event Log, Machine `PATH`, `S-1-15-2-1` RX, Start Menu shortcut, `MesaStrataTray`, and zero driver/filter modifications; live upgrade over active `strata_drv` + running `strata-ui.exe` exits `0` (zero reboot), closes/replaces `strata-ui.exe` (`WM_CLOSE`/`WM_ENDSESSION` same-session or deferred `TerminateProcess="0"` in Session 0), preserves `BootId` and `C:\ProgramData\Strata`, and keeps next backup in `mode=cbt`; unprivileged `strata-ui.exe` serves live read-only status with zero UAC prompt, rejects forged `Host` (`403`) and unauthenticated API calls (`401`), and elevates cleanly for admin actions; `strata export-recovery` writes non-secret WinRE media; 2-phase `Uninstall-StrataDriver.ps1` disables boot-start loading after stripping `UpperFilters` and enforces reboot before service/package deletion; and `msiexec /x` cleanly removes userspace, Start Menu shortcut, `MesaStrataTray`, Event Log source, and Machine `PATH` while preserving `C:\ProgramData\Strata`, `volsnap`, and `strata_drv` state.
+Expected: `Build-WindowsRelease.ps1` emits clean `0.1.0` and `0.1.1` MSIs via `dotnet build MesaStrata.wixproj` with all `dumpbin /imports` assertions passing; fresh silent install exits `0` with Standby `MesaStrata` (failing loudly if `config.json`/`client.key.dpapi` are corrupt), Event Log, Machine `PATH`, `S-1-15-2-1` RX, `scripts\StrataDriverCommon.ps1`, Start Menu shortcut, `MesaStrataTray`, and zero driver/filter modifications; `strata init` reloads Standby automatically; live upgrade over active `strata_drv` + running `strata-ui.exe` exits `0` (zero reboot), closes/replaces `strata-ui.exe` (`WM_CLOSE`/`WM_ENDSESSION` same-session or deferred `TerminateProcess="0"` in Session 0), preserves `BootId` and `C:\ProgramData\Strata`, and keeps next backup in `mode=cbt`; `\\.\pipe\strata-svc-status` enforces read-only RPCs, denies non-admin `CreateNamedPipeW` (`0x0004` omitted), and drops idle clients at 2s; unprivileged `strata-ui.exe` serves live read-only status with zero UAC prompt, rejects forged `Host` (`403`) and unauthenticated API calls (`401`), runs concurrently alongside elevated Admin Mode without clobbering, and surfaces live `progress` phases; `strata export-recovery` rejects `ProgramData\Strata` and writes non-secret WinRE media; 2-phase `Uninstall-StrataDriver.ps1` disables boot-start loading after stripping `UpperFilters` and enforces reboot before service/package deletion; and `msiexec /x` cleanly removes userspace, scripts, Start Menu shortcut, `MesaStrataTray`, Event Log source, and Machine `PATH` while preserving `C:\ProgramData\Strata`, `volsnap`, and `strata_drv` state.
 
 Latest result: not run yet.
 
@@ -808,29 +810,40 @@ Verifies Windows native read-only MS-VHDX v1.0 attachment (`virtdisk.dll` / `vhd
 
 ```powershell
 # On Windows 11 Gen 2 VM (assumes configured 'data' volume source and 'sys' disk source):
+$ErrorActionPreference = "Stop"
 $bin = "C:\Program Files\Strata"
+function Invoke-Native([scriptblock]$Cmd, [int[]]$OkCodes = @(0), [switch]$ExpectFail) {
+    try { $ErrorActionPreference = "Continue"; $global:LASTEXITCODE = 0; $out = & $Cmd }
+    finally { $ErrorActionPreference = "Stop" }
+    if ($ExpectFail) { if ($LASTEXITCODE -eq 0) { throw "Command unexpectedly succeeded: $Cmd`n$out" } }
+    elseif ($OkCodes -notcontains $LASTEXITCODE) { throw "Command failed ($LASTEXITCODE): $Cmd`n$out" }
+    ($out | Out-String)
+}
 New-Item -ItemType Directory -Force C:\Temp\mnt | Out-Null
 
 # 1. Offline VHDX export + native Windows VHDX attach check:
 #    (Get-VHD / Test-VHD require the Hyper-V-PowerShell feature on the host; inside a guest VM
 #     without Hyper-V tools, inbox Mount-DiskImage -Access ReadOnly exercises vhdmp.sys directly.)
-& "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --no-mount --verify
+Invoke-Native { & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --no-mount --verify } | Out-Host
 if (Get-Command Get-VHD -ErrorAction SilentlyContinue) {
     Get-VHD C:\Temp\data.vhdx | Select-Object VhdFormat, VhdType, BlockSize, Size, FileSize
-    Test-VHD C:\Temp\data.vhdx
+    if (-not (Test-VHD C:\Temp\data.vhdx)) { throw "Test-VHD failed on data.vhdx" }
 } else {
     Mount-DiskImage -ImagePath C:\Temp\data.vhdx -Access ReadOnly | Out-Null
-    Get-DiskImage -ImagePath C:\Temp\data.vhdx | Get-Disk | Get-Partition | Get-Volume
-    Dismount-DiskImage -ImagePath C:\Temp\data.vhdx
+    try { Get-DiskImage -ImagePath C:\Temp\data.vhdx | Get-Disk | Get-Partition | Get-Volume }
+    finally { Dismount-DiskImage -ImagePath C:\Temp\data.vhdx }
 }
 
 # 2. Negative --mount-dir guards (non-empty dir and NTFS junction/reparse point must fail):
 Set-Content C:\Temp\mnt\block.txt "x"
-& "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt; if ($LASTEXITCODE -eq 0) { throw "non-empty --mount-dir unexpectedly accepted" }
+Invoke-Native -ExpectFail { & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt 2>$null } | Out-Null
 Remove-Item C:\Temp\mnt\block.txt -Force
-cmd /c mklink /J C:\Temp\mnt-junc C:\Temp\mnt | Out-Null
-& "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt-junc; if ($LASTEXITCODE -eq 0) { throw "junction --mount-dir unexpectedly accepted" }
-cmd /c rmdir C:\Temp\mnt-junc
+Invoke-Native { cmd /c mklink /J C:\Temp\mnt-junc C:\Temp\mnt } | Out-Null
+try {
+    Invoke-Native -ExpectFail { & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt-junc 2>$null } | Out-Null
+} finally {
+    Invoke-Native { cmd /c rmdir C:\Temp\mnt-junc } | Out-Null
+}
 
 # 3. Interactive read-only mount at --mount-dir (or auto drive letter), write-protect check, and clean detach:
 # In terminal 1:  & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt
@@ -838,9 +851,9 @@ cmd /c rmdir C:\Temp\mnt-junc
 # Press Enter (or Ctrl+C / close console) in terminal 1 -> confirm C:\Temp\mnt is empty/unbound and Get-Disk shows VHDX detached.
 
 # 4. Incremental --delta refresh + whole-disk / --partition browse:
-& "$bin\strata.exe" browse data latest --out C:\Temp\data.vhdx --delta --verify --no-mount
-& "$bin\strata.exe" browse sys latest --out C:\Temp\sys.vhdx --no-mount --verify
-& "$bin\strata.exe" browse sys latest --partition p3_os --out C:\Temp\p3.vhdx --no-mount --verify
+Invoke-Native { & "$bin\strata.exe" browse data latest --out C:\Temp\data.vhdx --delta --verify --no-mount } | Out-Host
+Invoke-Native { & "$bin\strata.exe" browse sys latest --out C:\Temp\sys.vhdx --no-mount --verify } | Out-Host
+Invoke-Native { & "$bin\strata.exe" browse sys latest --partition p3_os --out C:\Temp\p3.vhdx --no-mount --verify } | Out-Host
 if (Get-Command Get-VHD -ErrorAction SilentlyContinue) {
     Get-VHD C:\Temp\sys.vhdx, C:\Temp\p3.vhdx | Select-Object Path, VhdFormat, VhdType, Size, FileSize
 }
@@ -872,7 +885,15 @@ Verifies Windows File sources backed by `FSCTL_GET_RETRIEVAL_POINTERS` + `FSCTL_
 
 ```powershell
 # On Windows 11 Gen 2 VM with strata_drv tracking D:\ and configured volume source 'data' (D:\):
+$ErrorActionPreference = "Stop"
 $bin = "C:\Program Files\Strata"
+function Invoke-Native([scriptblock]$Cmd, [int[]]$OkCodes = @(0), [switch]$ExpectFail) {
+    try { $ErrorActionPreference = "Continue"; $global:LASTEXITCODE = 0; $out = & $Cmd }
+    finally { $ErrorActionPreference = "Stop" }
+    if ($ExpectFail) { if ($LASTEXITCODE -eq 0) { throw "Command unexpectedly succeeded: $Cmd`n$out" } }
+    elseif ($OkCodes -notcontains $LASTEXITCODE) { throw "Command failed ($LASTEXITCODE): $Cmd`n$out" }
+    ($out | Out-String)
+}
 New-Item -ItemType Directory -Force D:\VMs | Out-Null
 
 function Fill-Bytes([byte[]]$Buf, [byte]$Val) {
@@ -883,45 +904,45 @@ function Fill-Bytes([byte[]]$Buf, [byte]$Val) {
 }
 
 # Create a 4 MiB sparse test file with non-zero pattern + sparse hole:
-fsutil file createnew D:\VMs\dev.img 4194304
-fsutil sparse setflag D:\VMs\dev.img
+Invoke-Native { fsutil file createnew D:\VMs\dev.img 4194304 } | Out-Null
+Invoke-Native { fsutil sparse setflag D:\VMs\dev.img } | Out-Null
 $fs = [IO.File]::OpenWrite('D:\VMs\dev.img')
 $buf = New-Object byte[] 65536
 for ($i = 0; $i -lt 16; $i++) { Fill-Bytes $buf ([byte](0x20 + $i)); $fs.Position = $i * 65536; $fs.Write($buf, 0, $buf.Length) }
 $fs.Dispose()
-fsutil sparse setrange D:\VMs\dev.img 131072 131072
+Invoke-Native { fsutil sparse setrange D:\VMs\dev.img 131072 131072 } | Out-Null
 
 # 1. Admission checks + co-location with Volume source 'data':
-& "$bin\strata.exe" add bad1 --file \\server\share\x.img --interval 15m; if ($LASTEXITCODE -eq 0) { throw "UNC accepted" }
-& "$bin\strata.exe" add bad2 --file D:\VMs --interval 15m; if ($LASTEXITCODE -eq 0) { throw "Directory accepted" }
-& "$bin\strata.exe" add bad3 --file D:\VMs\dev.img --exclude '*.tmp' --interval 15m; if ($LASTEXITCODE -eq 0) { throw "--exclude accepted on file" }
-& "$bin\strata.exe" add bad4 --file D:\VMs\dev.img:ads --interval 15m; if ($LASTEXITCODE -eq 0) { throw "ADS accepted" }
-& "$bin\strata.exe" add vmfile --file D:\VMs\dev.img --interval 15m
-& "$bin\strata.exe" driver status   # Both 'data' and 'vmfile' show STATE=tracking on D:\
+Invoke-Native -ExpectFail { & "$bin\strata.exe" add bad1 --file \\server\share\x.img --interval 15m 2>$null } | Out-Null
+Invoke-Native -ExpectFail { & "$bin\strata.exe" add bad2 --file D:\VMs --interval 15m 2>$null } | Out-Null
+Invoke-Native -ExpectFail { & "$bin\strata.exe" add bad3 --file D:\VMs\dev.img --exclude '*.tmp' --interval 15m 2>$null } | Out-Null
+Invoke-Native -ExpectFail { & "$bin\strata.exe" add bad4 --file D:\VMs\dev.img:ads --interval 15m 2>$null } | Out-Null
+Invoke-Native { & "$bin\strata.exe" add vmfile --file D:\VMs\dev.img --interval 15m } | Out-Host
+Invoke-Native { & "$bin\strata.exe" driver status } | Out-Host   # Both 'data' and 'vmfile' show STATE=tracking on D:\
 
 # 2. Alternating Volume + File CBT backups (no ping-pong resyncs):
-& "$bin\strata.exe" backup data     # Baseline or CBT
-& "$bin\strata.exe" backup vmfile   # Gen 1: mode=resync
+Invoke-Native { & "$bin\strata.exe" backup data } | Out-Host     # Baseline or CBT
+Invoke-Native { & "$bin\strata.exe" backup vmfile } | Out-Host   # Gen 1: mode=resync
 Set-Content D:\other.txt "vol-change-1"
-$bVol = & "$bin\strata.exe" backup data; if ($bVol -notmatch 'mode=cbt') { throw "Expected mode=cbt on data: $bVol" }
+$bVol = Invoke-Native { & "$bin\strata.exe" backup data }; if ($bVol -notmatch 'mode=cbt') { throw "Expected mode=cbt on data: $bVol" }
 $fs = [IO.File]::OpenWrite('D:\VMs\dev.img'); Fill-Bytes $buf 0xAA; $fs.Position = 65536; $fs.Write($buf, 0, $buf.Length); $fs.Dispose()
-$bFile = & "$bin\strata.exe" backup vmfile; if ($bFile -notmatch 'mode=cbt') { throw "Expected mode=cbt on vmfile: $bFile" }
+$bFile = Invoke-Native { & "$bin\strata.exe" backup vmfile }; if ($bFile -notmatch 'mode=cbt') { throw "Expected mode=cbt on vmfile: $bFile" }
 
 # 3. Sparse-hole punch (CBT discard) + atomic replace (fail-closed resync):
-fsutil sparse setrange D:\VMs\dev.img 262144 131072
-$bHole = & "$bin\strata.exe" backup vmfile; Write-Host $bHole
+Invoke-Native { fsutil sparse setrange D:\VMs\dev.img 262144 131072 } | Out-Null
+$bHole = Invoke-Native { & "$bin\strata.exe" backup vmfile }; Write-Host $bHole
 if ($bHole -notmatch 'mode=cbt' -or $bHole -notmatch 'blocks_discarded=2') { throw "Expected CBT sparse discard: $bHole" }
 Copy-Item D:\VMs\dev.img D:\VMs\dev.tmp; Move-Item -Force D:\VMs\dev.tmp D:\VMs\dev.img
-$bRep = & "$bin\strata.exe" backup vmfile; Write-Host $bRep
+$bRep = Invoke-Native { & "$bin\strata.exe" backup vmfile }; Write-Host $bRep
 if ($bRep -notmatch 'mode=resync') { throw "Expected fail-closed resync after FileIdentity change: $bRep" }
 
 # 4. File restore: beside original (no --yes), overwrite guard (--yes), sparse check, --replace omitting --to:
-& "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img --verify
-fsutil file queryallocatedranges D:\VMs\restored.img
-& "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img; if ($LASTEXITCODE -eq 0) { throw "Overwrite without --yes succeeded" }
-& "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img --yes --verify
-$snaps = & "$bin\strata.exe" snapshots vmfile
-# & "$bin\strata.exe" restore vmfile <gen1-snap> --replace --yes
+Invoke-Native { & "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img --verify } | Out-Host
+Invoke-Native { fsutil file queryallocatedranges D:\VMs\restored.img } | Out-Host
+Invoke-Native -ExpectFail { & "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img 2>$null } | Out-Null
+Invoke-Native { & "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img --yes --verify } | Out-Host
+$snaps = Invoke-Native { & "$bin\strata.exe" snapshots vmfile }
+# Invoke-Native { & "$bin\strata.exe" restore vmfile <gen1-snap> --replace --yes } | Out-Host
 ```
 
 Expected: admission rejects UNC/device/ADS/reparse/directory/EFS/`--exclude`/duplicates across mount points while permitting Volume + File co-location; alternating Volume and File backups stay in `mode=cbt` with zero ping-pong resyncs and zero missed dirty bits; moved runs deduplicate to `blocks_sent=0`, ReFS block clones and `ValidDataLength < FileSize` ranges reconcile cleanly via `extents-<source>.bin` diff + `FSCTL_QUERY_FILE_REGIONS`; newly punched sparse holes emit `Discard` in `mode=cbt`; compressed, MFT-resident, missing-extent-map, and atomically replaced files fail closed to `mode=resync`; and file restores preserve sparse ranges, accept `\\?\` file paths, allow beside-original without `--yes`, enforce `--yes` on overwrite, and default `--to` to the configured file path under `--replace`.
@@ -933,7 +954,7 @@ Latest result: not run yet.
 Verifies optional cross-reboot Model 1B CBT persistence via a dedicated raw 16–64 MiB GPT partition (`STRATA_CBT_STORE_TYPE_GUID = {9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`) and `WdfDeviceShutdownLastChance` on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because KMDF `LastChanceShutdown`, `IoRegisterPlugPlayNotification`, raw kernel partition I/O, Driver Verifier, and real cold reboot / hard power-off transitions require Windows kernel hardware/VM execution):
 
 1. **WDK static analysis, Driver Verifier & `kdnet` gate:**
-   - Build `drivers/strata-drv/strata_drv.vcxproj` (`Release|x64`) with WDK `/analyze`, Static Driver Verifier (SDV), and CodeQL (`microsoft/windows-drivers-suites:recommended.qls`): require zero errors/defects across `cbt_core.c`, `cbt_store.c`, `driver.c`, `volume.c`, `control.c`, and `store.c`.
+   - Build `drivers/strata-drv/strata_drv.vcxproj` (`Release|x64`) with WDK `/analyze`, Static Driver Verifier (SDV), and CodeQL (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`): require zero errors/defects across `cbt_core.c`, `cbt_store.c`, `driver.c`, `volume.c`, `control.c`, and `store.c`.
    - Enable Driver Verifier with WDF + standard + IRQL + pool checks (`verifier /flags 0x02000000 /driver strata_drv.sys`) and attach `kdnet` over Hyper-V Gen 2 VM debugging. Confirm zero bugchecks, zero pageable-code/pool accesses, zero heap allocations, and zero file I/O during `StrataEvtControlShutdown` (`LastChanceShutdown`) and clean PnP target removal / driver unload.
 2. **Create 32 MiB GPT partition & bind Model 1B store:**
    - Shrink or attach a fixed (non-removable) GPT disk and create a 32 MiB raw partition (no drive letter, unformatted) with GPT Type GUID `{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`.
@@ -961,7 +982,15 @@ Verifies optional cross-reboot Model 1B CBT persistence via a dedicated raw 16�
 
 ```powershell
 # On Windows 11 Gen 2 VM (elevated Administrator PowerShell):
+$ErrorActionPreference = "Stop"
 $bin = "C:\Program Files\Strata"
+function Invoke-Native([scriptblock]$Cmd, [int[]]$OkCodes = @(0), [switch]$ExpectFail) {
+    try { $ErrorActionPreference = "Continue"; $global:LASTEXITCODE = 0; $out = & $Cmd }
+    finally { $ErrorActionPreference = "Stop" }
+    if ($ExpectFail) { if ($LASTEXITCODE -eq 0) { throw "Command unexpectedly succeeded: $Cmd`n$out" } }
+    elseif ($OkCodes -notcontains $LASTEXITCODE) { throw "Command failed ($LASTEXITCODE): $Cmd`n$out" }
+    ($out | Out-String)
+}
 $storeTypeGuid = "{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}"
 
 # 1. Create a 32 MiB raw GPT partition with STRATA_CBT_STORE_TYPE_GUID on Disk 1 (adjust DiskNumber):
@@ -970,28 +999,28 @@ $partGuid = $p.Guid
 Write-Host "Created Model 1B store partition: $partGuid"
 
 # 2. Bind and verify status:
-& "$bin\strata.exe" cbt-store bind --partition-guid $partGuid
-& "$bin\strata.exe" cbt-store status --json
-& "$bin\strata.exe" driver status --json
+Invoke-Native { & "$bin\strata.exe" cbt-store bind --partition-guid $partGuid } | Out-Host
+Invoke-Native { & "$bin\strata.exe" cbt-store status --json } | Out-Host
+Invoke-Native { & "$bin\strata.exe" driver status --json } | Out-Host
 
 # 3. Establish CBT baseline, write pre-reboot file, then clean cold reboot:
-& "$bin\strata.exe" backup data
+Invoke-Native { & "$bin\strata.exe" backup data } | Out-Host
 Set-Content D:\pre-reboot.txt "before-clean-reboot-$(Get-Date -Format o)"
 Restart-Computer -Force
 
 # --- After clean cold reboot ---
-$st = (& "$bin\strata.exe" cbt-store status --json | ConvertFrom-Json)
+$st = (Invoke-Native { & "$bin\strata.exe" cbt-store status --json }) | ConvertFrom-Json
 if (-not ($st.configured -and $st.bound -and $st.loadedOnBoot -and $st.slotSeq -ge 1 -and $st.persistedVolumes -ge 1)) {
     throw "Expected Model 1B loadedOnBoot=true after clean reboot: $($st | ConvertTo-Json -Compress)"
 }
 Set-Content D:\post-reboot.txt "after-clean-reboot-$(Get-Date -Format o)"
-$bAfter = & "$bin\strata.exe" backup data; Write-Host $bAfter
+$bAfter = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $bAfter
 if ($bAfter -notmatch 'mode=cbt') { throw "Expected mode=cbt after clean Model 1B reboot: $bAfter" }
 
 # --- After Hyper-V host `Stop-VM -Name <VM> -TurnOff; Start-VM -Name <VM>` ---
-$stHard = (& "$bin\strata.exe" cbt-store status --json | ConvertFrom-Json)
+$stHard = (Invoke-Native { & "$bin\strata.exe" cbt-store status --json }) | ConvertFrom-Json
 if ($stHard.loadedOnBoot) { throw "Hard power-off MUST fail closed (loadedOnBoot=false)" }
-$bHard = & "$bin\strata.exe" backup data; Write-Host $bHard
+$bHard = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $bHard
 if ($bHard -notmatch 'mode=resync') { throw "Expected mode=resync after hard power-off: $bHard" }
 
 # --- Passthrough round-trip guard ---
@@ -1005,14 +1034,11 @@ Restart-Computer -Force
 # After re-enable boot: confirm loadedOnBoot=false and `strata backup data` runs in `mode=resync`.
 
 # --- Escape hatch & clean revert to Model 1A ---
-& "$bin\strata.exe" cbt-store invalidate
-& "$bin\strata.exe" cbt-store clear
-& "$bin\strata.exe" cbt-store status
+Invoke-Native { & "$bin\strata.exe" cbt-store invalidate } | Out-Host
+Invoke-Native { & "$bin\strata.exe" cbt-store clear } | Out-Host
+Invoke-Native { & "$bin\strata.exe" cbt-store status } | Out-Host
 ```
 
 Expected: WDK `/analyze`, SDV, CodeQL, and Driver Verifier `0x02000000` pass with zero errors/bugchecks across shutdown and boot load; clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload, recreating it zeroed with a fresh Partition GUID on Full restore and zeroing co-resident `strataCbtStore` partitions on Delta restore; and `invalidate`/`clear` leave Model 1A working cleanly.
 
 Latest result: not run yet.
-
-
-
