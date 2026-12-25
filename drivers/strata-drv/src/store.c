@@ -986,8 +986,9 @@ StrataStoreIsVpbUnmountedOrRaw(_In_ PFILE_OBJECT FileObj)
     KIRQL vpbIrql = PASSIVE_LEVEL;
 
     IoAcquireVpbSpinLock(&vpbIrql);
-    PVPB vpbs[2] = {FileObj->Vpb,
-                    (FileObj->DeviceObject != NULL) ? FileObj->DeviceObject->Vpb : NULL};
+    PVPB vpbs[2];
+    vpbs[0] = FileObj->Vpb;
+    vpbs[1] = (FileObj->DeviceObject != NULL) ? FileObj->DeviceObject->Vpb : NULL;
     for (ULONG i = 0u; i < 2u; i++) {
         PVPB vpb = vpbs[i];
         if (vpb == NULL || (i == 1u && vpb == vpbs[0])) {
