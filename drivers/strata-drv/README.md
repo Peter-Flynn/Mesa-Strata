@@ -2,7 +2,7 @@
 
 # `strata-drv` — Windows Volume CBT UpperFilter Driver
 
-Minimal, hardened C WDK KMDF 1.33+ `Volume` class `UpperFilter` (`strata_drv.sys`, service `strata_drv`, control device `\\.\MesaStrataCbt`) placed strictly above `volsnap.sys` to track 64 KiB block writes and destructive DSM/TRIM ranges in preallocated `NonPagedNx` RAM (4 MiB/TiB, Model 1A).
+Minimal, hardened C WDK KMDF 1.33+ `Volume` class `UpperFilter` (`strata_drv.sys`, service `strata_drv`, control device `\\.\MesaStrataCbt`) placed strictly above `volsnap.sys` to track 64 KiB block writes and destructive DSM/TRIM ranges in preallocated `NonPagedNx` RAM (4 MiB/TiB, Model 1A default, with optional Model 1B `LastChanceShutdown` persistence to a dedicated 16–64 MiB raw GPT partition).
 
 ## Host Verification (Linux Devbox)
 

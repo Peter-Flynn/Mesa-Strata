@@ -21,7 +21,8 @@ static const STRATA_U32 kSha256K[64] = {
     0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u, 0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u,
     0xC67178F2u};
 
-STRATA_INLINE void StrataMemZero(_Out_writes_bytes_all_(Len) void *Dst, _In_ STRATA_U64 Len)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
+StrataMemZero(_Out_writes_bytes_all_(Len) void *Dst, _In_ STRATA_U64 Len)
 {
 #if defined(_KERNEL_MODE)
     RtlZeroMemory(Dst, (SIZE_T)Len);
@@ -32,8 +33,9 @@ STRATA_INLINE void StrataMemZero(_Out_writes_bytes_all_(Len) void *Dst, _In_ STR
 #endif
 }
 
-STRATA_INLINE void StrataMemCopy(_Out_writes_bytes_all_(Len) void *Dst,
-                                 _In_reads_bytes_(Len) const void *Src, _In_ STRATA_U64 Len)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
+StrataMemCopy(_Out_writes_bytes_all_(Len) void *Dst, _In_reads_bytes_(Len) const void *Src,
+              _In_ STRATA_U64 Len)
 {
 #if defined(_KERNEL_MODE)
     RtlCopyMemory(Dst, Src, (SIZE_T)Len);
@@ -44,18 +46,34 @@ STRATA_INLINE void StrataMemCopy(_Out_writes_bytes_all_(Len) void *Dst,
 #endif
 }
 
-STRATA_INLINE STRATA_U32 StrataRotr32(_In_ STRATA_U32 X, _In_ STRATA_U32 N)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_BOOL StrataBytesEqual(_In_reads_bytes_(Len)
+                                                                               const STRATA_U8 *A,
+                                                                               _In_reads_bytes_(Len)
+                                                                               const STRATA_U8 *B,
+                                                                               _In_ STRATA_U32 Len)
+{
+    STRATA_U8 diff = 0u;
+    for (STRATA_U32 i = 0u; i < Len; i++) {
+        diff |= (STRATA_U8)(A[i] ^ B[i]);
+    }
+    return (diff == 0u) ? STRATA_TRUE : STRATA_FALSE;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_U32 StrataRotr32(_In_ STRATA_U32 X,
+                                                                          _In_ STRATA_U32 N)
 {
     return (X >> N) | (X << (32u - N));
 }
 
-STRATA_INLINE STRATA_U32 StrataLoadBe32(_In_reads_bytes_(4) const STRATA_U8 *P)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_U32 StrataLoadBe32(_In_reads_bytes_(4)
+                                                                            const STRATA_U8 *P)
 {
     return ((STRATA_U32)P[0] << 24u) | ((STRATA_U32)P[1] << 16u) | ((STRATA_U32)P[2] << 8u) |
            (STRATA_U32)P[3];
 }
 
-STRATA_INLINE void StrataStoreBe32(_Out_writes_bytes_all_(4) STRATA_U8 *P, _In_ STRATA_U32 V)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
+StrataStoreBe32(_Out_writes_bytes_all_(4) STRATA_U8 *P, _In_ STRATA_U32 V)
 {
     P[0] = (STRATA_U8)((V >> 24u) & 0xFFu);
     P[1] = (STRATA_U8)((V >> 16u) & 0xFFu);
@@ -212,21 +230,13 @@ _Use_decl_annotations_ STRATA_BOOL StrataStoreGuidIsZero(const STRATA_U8 Guid[16
 _Use_decl_annotations_ STRATA_BOOL StrataStoreGuidEquals(const STRATA_U8 A[16],
                                                          const STRATA_U8 B[16])
 {
-    STRATA_U8 diff = 0u;
-    for (STRATA_U32 i = 0u; i < 16u; i++) {
-        diff |= (STRATA_U8)(A[i] ^ B[i]);
-    }
-    return (diff == 0u) ? STRATA_TRUE : STRATA_FALSE;
+    return StrataBytesEqual(A, B, 16u);
 }
 
 _Use_decl_annotations_ STRATA_BOOL StrataStoreDigestEquals(
     const STRATA_U8 A[STRATA_STORE_SHA256_LEN], const STRATA_U8 B[STRATA_STORE_SHA256_LEN])
 {
-    STRATA_U8 diff = 0u;
-    for (STRATA_U32 i = 0u; i < STRATA_STORE_SHA256_LEN; i++) {
-        diff |= (STRATA_U8)(A[i] ^ B[i]);
-    }
-    return (diff == 0u) ? STRATA_TRUE : STRATA_FALSE;
+    return StrataBytesEqual(A, B, STRATA_STORE_SHA256_LEN);
 }
 
 _Use_decl_annotations_ STRATA_BOOL StrataStoreComputeGeometry(STRATA_U64 PartitionBytes,
@@ -352,10 +362,8 @@ _Use_decl_annotations_ STRATA_BOOL StrataStoreValidateHeader(const STRATA_STORE_
         return STRATA_FALSE;
     }
 
-    for (STRATA_U32 i = 0u; i < STRATA_STORE_MAGIC_LEN; i++) {
-        if (Header->Magic[i] != kStoreMagic[i]) {
-            return STRATA_FALSE;
-        }
+    if (!StrataBytesEqual(Header->Magic, kStoreMagic, STRATA_STORE_MAGIC_LEN)) {
+        return STRATA_FALSE;
     }
     if (Header->Version != STRATA_STORE_VERSION || Header->HeaderSize != STRATA_STORE_PAGE_SIZE) {
         return STRATA_FALSE;
@@ -422,44 +430,31 @@ _Use_decl_annotations_ void StrataStoreSelectSlot(const STRATA_STORE_SLOT_HEADER
 
     STRATA_BOOL okA = StrataStoreValidateHeader(SlotA, ExpectedStoreGuid, SlotBytes);
     STRATA_BOOL okB = StrataStoreValidateHeader(SlotB, ExpectedStoreGuid, SlotBytes);
-
     if (!okA && !okB) {
         return;
     }
-    if (okA && !okB) {
-        *OutMaxSeq = SlotA->SlotSeq;
-        *OutLastSlot = 0;
-        if (SlotA->SlotState == STRATA_STORE_STATE_VALID_SHUTDOWN && SlotA->SlotSeq > 0ULL) {
-            *OutLoadSlot = 0;
-        }
-        return;
-    }
-    if (!okA && okB) {
-        *OutMaxSeq = SlotB->SlotSeq;
-        *OutLastSlot = 1;
-        if (SlotB->SlotState == STRATA_STORE_STATE_VALID_SHUTDOWN && SlotB->SlotSeq > 0ULL) {
-            *OutLoadSlot = 1;
-        }
-        return;
-    }
 
-    if (SlotA->SlotSeq > SlotB->SlotSeq) {
-        *OutMaxSeq = SlotA->SlotSeq;
-        *OutLastSlot = 0;
-        if (SlotA->SlotState == STRATA_STORE_STATE_VALID_SHUTDOWN && SlotA->SlotSeq > 0ULL) {
-            *OutLoadSlot = 0;
-        }
+    STRATA_I32 winnerIdx = -1;
+    if (okA && !okB) {
+        winnerIdx = 0;
+    } else if (!okA && okB) {
+        winnerIdx = 1;
+    } else if (SlotA->SlotSeq > SlotB->SlotSeq) {
+        winnerIdx = 0;
     } else if (SlotB->SlotSeq > SlotA->SlotSeq) {
-        *OutMaxSeq = SlotB->SlotSeq;
-        *OutLastSlot = 1;
-        if (SlotB->SlotState == STRATA_STORE_STATE_VALID_SHUTDOWN && SlotB->SlotSeq > 0ULL) {
-            *OutLoadSlot = 1;
-        }
+        winnerIdx = 1;
     } else {
         /* Equal sequence numbers across both slots: fail closed (never guess a winner). */
         *OutMaxSeq = SlotA->SlotSeq;
         *OutLastSlot = (SlotA->SlotSeq == 0ULL) ? -1 : 1;
-        *OutLoadSlot = -1;
+        return;
+    }
+
+    const STRATA_STORE_SLOT_HEADER *winner = (winnerIdx == 0) ? SlotA : SlotB;
+    *OutMaxSeq = winner->SlotSeq;
+    *OutLastSlot = winnerIdx;
+    if (winner->SlotState == STRATA_STORE_STATE_VALID_SHUTDOWN && winner->SlotSeq > 0ULL) {
+        *OutLoadSlot = winnerIdx;
     }
 }
 
@@ -493,7 +488,8 @@ _Use_decl_annotations_ STRATA_BOOL StrataStoreValidateDirectory(const STRATA_U8 
 
         if (StrataStoreGuidIsZero(entry.GptPartitionGuid) ||
             StrataStoreGuidIsZero(entry.ContinuityId) || entry.CurrentEpochId == 0ULL ||
-            entry.Reserved0 != 0u || (entry.Flags & ~STRATA_STORE_VOL_ALL_ZERO) != 0u) {
+            entry.CurrentEpochId == STRATA_U64_MAX || entry.Reserved0 != 0u ||
+            (entry.Flags & ~STRATA_STORE_VOL_ALL_ZERO) != 0u) {
             return STRATA_FALSE;
         }
 

@@ -35,7 +35,8 @@ CPPCHECK_WDK_DEFS := -D_KERNEL_MODE \
                      -D'_In_=' -D'_In_opt_=' -D'_Out_=' -D'_Out_opt_=' -D'_Inout_=' \
                      -D'_Outptr_=' -D'_Post_invalid_=' -D'_In_reads_(x)=' \
                      -D'_In_reads_bytes_(x)=' -D'_In_reads_bytes_opt_(x)=' \
-                     -D'_Out_writes_all_(x)=' -D'_Out_writes_all_opt_(x)=' -D'_Inout_updates_(x)=' \
+                     -D'_Out_writes_all_(x)=' -D'_Out_writes_all_opt_(x)='                         \
+                     -D'_Out_writes_to_(x,y)=' -D'_Inout_updates_(x)='                             \
                      -D'_Inout_updates_bytes_(x)=' \
                      -D'_Out_writes_bytes_all_(x)=' -D'_Out_writes_bytes_to_opt_(x,y)=' \
                      -D'DECLARE_CONST_UNICODE_STRING(n,s)=static const UNICODE_STRING n = {0}' \

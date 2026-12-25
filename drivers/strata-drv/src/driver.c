@@ -83,32 +83,30 @@ _IRQL_requires_(PASSIVE_LEVEL) static VOID StrataReadBootParams(_In_ WDFDRIVER D
 }
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
-StrataWriteBootStrikeCount(_In_ ULONG NewCount)
+StrataWriteParamUlong(_In_ PCUNICODE_STRING ValueName, _In_ ULONG Value)
 {
-    DECLARE_CONST_UNICODE_STRING(valStrikes, L"BootStrikeCount");
     WDFKEY key = NULL;
     NTSTATUS status = WdfDriverOpenParametersRegistryKey(g_Global.Driver, KEY_SET_VALUE,
                                                          WDF_NO_OBJECT_ATTRIBUTES, &key);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = WdfRegistryAssignULong(key, &valStrikes, NewCount);
+    status = WdfRegistryAssignULong(key, ValueName, Value);
     WdfRegistryClose(key);
     return status;
+}
+
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
+StrataWriteBootStrikeCount(_In_ ULONG NewCount)
+{
+    DECLARE_CONST_UNICODE_STRING(valStrikes, L"BootStrikeCount");
+    return StrataWriteParamUlong(&valStrikes, NewCount);
 }
 
 _Use_decl_annotations_ NTSTATUS StrataWriteStoreInvalidatedFlag(ULONG Value)
 {
     DECLARE_CONST_UNICODE_STRING(valStoreInv, L"StoreInvalidatedByPassthrough");
-    WDFKEY key = NULL;
-    NTSTATUS status = WdfDriverOpenParametersRegistryKey(g_Global.Driver, KEY_SET_VALUE,
-                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    status = WdfRegistryAssignULong(key, &valStoreInv, Value);
-    WdfRegistryClose(key);
-    return status;
+    return StrataWriteParamUlong(&valStoreInv, Value);
 }
 
 _Use_decl_annotations_ NTSTATUS StrataWriteStorePartitionGuid(const UCHAR Guid[16],
@@ -258,6 +256,8 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
 
     /* Fail open to Model 1A if store initialization cannot allocate resources at boot. */
     (VOID) StrataStoreInit(DriverObject, g_Global.ControlDevice);
+    /* Expose the control device only after g_Store is initialized. */
+    WdfControlFinishInitializing(g_Global.ControlDevice);
 
     /*
      * Register boot reinit once writable hives mount: tracking boots increment BootStrikeCount,

@@ -17,10 +17,11 @@
  *     (StoreConfigured, StorePartitionGuid, StoreInvalidatedByPassthrough and its registry sync
  *     via StrataStoreSyncInvalidatedRegistry), binding publication/retirement transitions, raw
  *     slot I/O, pending boot-merge entries, and LastChanceShutdown persistence. PnP enumeration,
- *     registration/unregistration, ZwOpenFile/IOCTL probes, and ObDereferenceObject are NEVER
- *     invoked while holding StoreLock. StoreLock may briefly acquire VolumeListLock (to snapshot
- *     WDFDEVICE references) or vol->StateLock (for boot-time merge or shutdown bitmap reads), and
- *     is NEVER acquired while holding BootGuardLock, VolumeListLock, ReconcileLock, or StateLock.
+ *     registration/unregistration, ZwOpenFile/ZwClose/IOCTL probes, and ObDereferenceObject are
+ *     NEVER invoked while holding StoreLock. StoreLock may briefly acquire VolumeListLock (to
+ *     snapshot WDFDEVICE references) or vol->StateLock (for boot-time merge or shutdown bitmap
+ *     reads), and is NEVER acquired while holding BootGuardLock, VolumeListLock, ReconcileLock,
+ *     or StateLock.
  *   - g_Global.VolumeListLock is a leaf lock protecting VolumeList (sorted by ascending
  *     InstanceId) and AttachedVolumeCount. VolumeListLock is NEVER held while acquiring
  *     StoreLock, vol->ReconcileLock, vol->StateLock, or calling StrataDrainWritePath(); callers
@@ -110,6 +111,7 @@ typedef struct _STRATA_VOLUME_CTX {
     WDFWORKITEM ResizeWorkItem;
     volatile LONG ResizePending;
     volatile LONG TrackingEligible;
+    volatile LONG UntrackedWriteObserved;
     volatile LONG64 VolsnapFlushSeq;
     WDFFILEOBJECT OwnerFile;
     UCHAR ContinuityId[16];
@@ -212,6 +214,11 @@ NTSTATUS
 StrataStoreControl(_In_ const STRATA_STORE_CONTROL_IN *In);
 
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreHandleShutdown(VOID);
+
+_IRQL_requires_(PASSIVE_LEVEL) ULONG StrataSnapshotVolumeBatch(_Inout_ PULONG64 LastInstanceId,
+                                                               _Out_writes_to_(MaxCount, return)
+                                                               WDFDEVICE *OutDevices,
+                                                               _In_ ULONG MaxCount);
 
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(Vol->StateLock) VOID
 StrataDrainWritePath(_Inout_ PSTRATA_VOLUME_CTX Vol);

@@ -7,6 +7,8 @@
 /* 1 ms fallback sleep after short busy-wait during write-path slot drain. */
 #define STRATA_DRAIN_SPIN_ITERS 64u
 #define STRATA_DRAIN_SLEEP_100NS (-10000LL)
+/* Per-IRP DSM word-marking cap (65536 * 64 * 64 KiB = 256 GiB) to stay clear of DPC watchdogs. */
+#define STRATA_DSM_MAX_WORDS 65536ULL
 
 _Use_decl_annotations_ NTSTATUS StrataAllocBitmapState(STRATA_U64 VolumeSizeBytes,
                                                        STRATA_U32 InitialFlags,
@@ -47,6 +49,28 @@ _Use_decl_annotations_ NTSTATUS StrataAllocBitmapState(STRATA_U64 VolumeSizeByte
 _Use_decl_annotations_ VOID StrataFreeBitmapState(STRATA_BITMAP_STATE *State)
 {
     ExFreePoolWithTag(State, STRATA_POOL_TAG);
+}
+
+_Use_decl_annotations_ ULONG StrataSnapshotVolumeBatch(PULONG64 LastInstanceId,
+                                                       WDFDEVICE *OutDevices, ULONG MaxCount)
+{
+    ULONG count = 0u;
+    ULONG64 lastId = *LastInstanceId;
+
+    WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
+    for (PLIST_ENTRY e = g_Global.VolumeList.Flink; e != &g_Global.VolumeList && count < MaxCount;
+         e = e->Flink) {
+        PSTRATA_VOLUME_CTX v = CONTAINING_RECORD(e, STRATA_VOLUME_CTX, ListEntry);
+        if (v->InstanceId > lastId) {
+            WdfObjectReference(v->Device);
+            OutDevices[count++] = v->Device;
+            lastId = v->InstanceId;
+        }
+    }
+    WdfWaitLockRelease(g_Global.VolumeListLock);
+
+    *LastInstanceId = lastId;
+    return count;
 }
 
 _Use_decl_annotations_ VOID StrataDrainWritePath(PSTRATA_VOLUME_CTX Vol)
@@ -115,7 +139,8 @@ StrataReleaseWriteRundown(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ const STRATA_WRIT
 
 _IRQL_requires_max_(DISPATCH_LEVEL) static VOID StrataEnqueueResize(_Inout_ PSTRATA_VOLUME_CTX Vol)
 {
-    if (Vol->ResizeWorkItem != NULL && ReadAcquire(&Vol->TrackingEligible) != 0 &&
+    if (ReadAcquire(&g_Global.ShuttingDown) == 0 && Vol->ResizeWorkItem != NULL &&
+        ReadAcquire(&Vol->TrackingEligible) != 0 &&
         InterlockedExchange(&Vol->ResizePending, 1) == 0) {
         WdfWorkItemEnqueue(Vol->ResizeWorkItem);
     }
@@ -257,7 +282,8 @@ StrataQueryPartitionInfoEx(_In_ WDFDEVICE Device, _Out_writes_bytes_all_(16) PUC
 
 _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
 {
-    if (g_Global.PassthroughMode || ReadAcquire(&Vol->TrackingEligible) == 0) {
+    if (g_Global.PassthroughMode || ReadAcquire(&g_Global.ShuttingDown) != 0 ||
+        ReadAcquire(&Vol->TrackingEligible) == 0) {
         return;
     }
 
@@ -272,8 +298,8 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
 
     /* Hold TeardownRundown across lower-stack IOCTLs so WDFIOTARGET cannot tear down. */
     PEX_RUNDOWN_REF_CACHE_AWARE rundown = Vol->TeardownRundown;
-    if (ReadAcquire(&Vol->TrackingEligible) == 0 || rundown == NULL ||
-        !ExAcquireRundownProtectionCacheAware(rundown)) {
+    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) == 0 ||
+        rundown == NULL || !ExAcquireRundownProtectionCacheAware(rundown)) {
         StrataUnlockReconcile(Vol);
         return;
     }
@@ -285,13 +311,18 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     }
     /* Release rundown before StateLock; SelfManagedIoCleanup waits on rundown under StateLock. */
     ExReleaseRundownProtectionCacheAware(rundown);
-    if (!NT_SUCCESS(lenStatus) || isCbtStore) {
+    if (isCbtStore) {
+        WriteRelease(&Vol->TrackingEligible, 0);
+        StrataUnlockReconcile(Vol);
+        return;
+    }
+    if (!NT_SUCCESS(lenStatus)) {
         StrataUnlockReconcile(Vol);
         return;
     }
 
     StrataLockVolumeState(Vol);
-    if (ReadAcquire(&Vol->TrackingEligible) == 0) {
+    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) == 0) {
         StrataUnlockVolumeState(Vol);
         StrataUnlockReconcile(Vol);
         return;
@@ -325,7 +356,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     StrataGenerateRandomId(freshCid);
 
     StrataLockVolumeState(Vol);
-    if (ReadAcquire(&Vol->TrackingEligible) == 0) {
+    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) == 0) {
         unusedNew = newState;
     } else {
         STRATA_BITMAP_STATE *existing =
@@ -334,6 +365,9 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
             RtlCopyMemory(Vol->ContinuityId, freshCid, sizeof(Vol->ContinuityId));
             Vol->PersistedOnBoot = FALSE;
             WritePointerRelease(&Vol->ActiveState, newState);
+            /* Drain pre-activation writers so any racing untracked write publishes
+             * UntrackedWriteObserved. */
+            StrataDrainWritePath(Vol);
             activated = TRUE;
         } else if (existing->VolumeSizeBytes != curSize) {
             /* Publish newState and drain old writers BEFORE CopyForResize reads existing. */
@@ -584,28 +618,67 @@ _Use_decl_annotations_ VOID StrataResizeWorkItem(WDFWORKITEM WorkItem)
     StrataReconcileVolumeSize(vol);
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE VOID
+StrataMarkWriteInState(_Inout_ PSTRATA_VOLUME_CTX Vol, _Inout_ STRATA_BITMAP_STATE *State,
+                       _In_ LONGLONG Offset, _In_ ULONG Length)
+{
+    if (ReadAcquire(&g_Global.ShuttingDown) != 0) {
+        /* Fail closed to CONSUMED if any write races with LastChanceShutdown. */
+        StrataCbtMarkResyncRequired(State);
+    }
+    if (Offset < 0) {
+        StrataCbtMarkResyncRequired(State);
+        return;
+    }
+    if (StrataCbtMarkRange(State, (STRATA_U64)Offset, (STRATA_U64)Length)) {
+        StrataEnqueueResize(Vol);
+    }
+}
+
 _Use_decl_annotations_ NTSTATUS StrataPreprocessWrite(WDFDEVICE Device, PIRP Irp)
 {
     PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(Device);
-    if (!g_Global.PassthroughMode && ReadPointerAcquire(&vol->ActiveState) != NULL &&
-        ReadAcquire(&vol->Suppressed) == 0) {
-        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-        ULONG len = irpSp->Parameters.Write.Length;
-        LONGLONG offset = irpSp->Parameters.Write.ByteOffset.QuadPart;
-        STRATA_WRITE_GUARD guard = {0};
-        if (len > 0u && offset >= 0 && StrataAcquireWriteRundown(vol, &guard)) {
-            STRATA_BITMAP_STATE *state =
-                (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-            if (state != NULL && ReadAcquire(&vol->Suppressed) == 0) {
-                if (ReadAcquire(&g_Global.ShuttingDown) != 0) {
-                    /* Fail closed to CONSUMED if any write races with LastChanceShutdown. */
-                    StrataCbtMarkResyncRequired(state);
-                }
-                if (StrataCbtMarkRange(state, (STRATA_U64)offset, (STRATA_U64)len)) {
-                    StrataEnqueueResize(vol);
+    if (!g_Global.PassthroughMode) {
+        if (ReadPointerAcquire(&vol->ActiveState) != NULL) {
+            if (ReadAcquire(&vol->Suppressed) == 0) {
+                PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+                ULONG len = irpSp->Parameters.Write.Length;
+                LONGLONG offset = irpSp->Parameters.Write.ByteOffset.QuadPart;
+                STRATA_WRITE_GUARD guard = {0};
+                if (len > 0u && offset >= 0 && StrataAcquireWriteRundown(vol, &guard)) {
+                    STRATA_BITMAP_STATE *state =
+                        (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
+                    if (state != NULL && ReadAcquire(&vol->Suppressed) == 0) {
+                        StrataMarkWriteInState(vol, state, offset, len);
+                    }
+                    StrataReleaseWriteRundown(vol, &guard);
                 }
             }
-            StrataReleaseWriteRundown(vol, &guard);
+        } else if (ReadAcquire(&vol->Suppressed) == 0) {
+            PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+            ULONG len = irpSp->Parameters.Write.Length;
+            LONGLONG offset = irpSp->Parameters.Write.ByteOffset.QuadPart;
+            if (len > 0u) {
+                if (ReadAcquire(&vol->TrackingEligible) != 0) {
+                    STRATA_WRITE_GUARD guard = {0};
+                    if (StrataAcquireWriteRundown(vol, &guard)) {
+                        STRATA_BITMAP_STATE *state =
+                            (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
+                        if (ReadAcquire(&vol->Suppressed) == 0) {
+                            if (state == NULL) {
+                                if (ReadAcquire(&vol->UntrackedWriteObserved) == 0) {
+                                    WriteRelease(&vol->UntrackedWriteObserved, 1);
+                                }
+                            } else {
+                                StrataMarkWriteInState(vol, state, offset, len);
+                            }
+                        }
+                        StrataReleaseWriteRundown(vol, &guard);
+                    }
+                } else if (ReadAcquire(&vol->UntrackedWriteObserved) == 0) {
+                    WriteRelease(&vol->UntrackedWriteObserved, 1);
+                }
+            }
         }
     }
     IoSkipCurrentIrpStackLocation(Irp);
@@ -616,7 +689,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static VOID
 StrataHandleDsmAttributes(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ PIRP Irp,
                           _In_ PIO_STACK_LOCATION IrpSp)
 {
-    if (ReadPointerAcquire(&Vol->ActiveState) == NULL || ReadAcquire(&Vol->Suppressed) != 0) {
+    if (ReadAcquire(&Vol->Suppressed) != 0) {
         return;
     }
 
@@ -629,39 +702,113 @@ StrataHandleDsmAttributes(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ PIRP Irp,
         return;
     }
 
+    BOOLEAN entireRange =
+        ((dsm->Flags & DEVICE_DSM_FLAG_ENTIRE_DATA_SET_RANGE) != 0u) ? TRUE : FALSE;
+    if (!entireRange && dsm->DataSetRangesLength == 0u && dsm->Action == DeviceDsmAction_Trim) {
+        return;
+    }
+
+    if (ReadPointerAcquire(&Vol->ActiveState) == NULL && ReadAcquire(&Vol->TrackingEligible) == 0) {
+        if (ReadAcquire(&Vol->UntrackedWriteObserved) == 0) {
+            WriteRelease(&Vol->UntrackedWriteObserved, 1);
+        }
+        return;
+    }
+
     STRATA_WRITE_GUARD guard = {0};
     if (!StrataAcquireWriteRundown(Vol, &guard)) {
         return;
     }
     STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
-    if (state != NULL && ReadAcquire(&Vol->Suppressed) == 0) {
-        if (ReadAcquire(&g_Global.ShuttingDown) != 0) {
-            /* Fail closed to CONSUMED if any destructive DSM/TRIM races with LastChanceShutdown. */
-            StrataCbtMarkResyncRequired(state);
-        }
-        BOOLEAN overflow = FALSE;
-        if ((dsm->Flags & DEVICE_DSM_FLAG_ENTIRE_DATA_SET_RANGE) != 0u) {
-            /* Avoid O(N) whole-volume bitmap marking at DISPATCH_LEVEL (DPC watchdog risk). */
-            StrataCbtMarkResyncRequired(state);
-        } else if (dsm->DataSetRangesOffset >= sizeof(DEVICE_DSM_INPUT) &&
-                   dsm->DataSetRangesLength >= sizeof(DEVICE_DSM_RANGE) &&
-                   dsm->DataSetRangesOffset <= inLen &&
-                   dsm->DataSetRangesLength <= inLen - dsm->DataSetRangesOffset) {
-            const UCHAR *base =
-                (const UCHAR *)Irp->AssociatedIrp.SystemBuffer + dsm->DataSetRangesOffset;
-            ULONG count = dsm->DataSetRangesLength / (ULONG)sizeof(DEVICE_DSM_RANGE);
-            for (ULONG i = 0; i < count; i++) {
-                DEVICE_DSM_RANGE range;
-                RtlCopyMemory(&range, base + ((SIZE_T)i * sizeof(DEVICE_DSM_RANGE)), sizeof(range));
-                if (range.StartingOffset >= 0 && range.LengthInBytes > 0ULL &&
-                    StrataCbtMarkRange(state, (STRATA_U64)range.StartingOffset,
-                                       range.LengthInBytes)) {
-                    overflow = TRUE;
+    if (ReadAcquire(&Vol->Suppressed) == 0) {
+        if (state == NULL) {
+            if (ReadAcquire(&Vol->UntrackedWriteObserved) == 0) {
+                WriteRelease(&Vol->UntrackedWriteObserved, 1);
+            }
+        } else {
+            if (ReadAcquire(&g_Global.ShuttingDown) != 0) {
+                /* Fail closed to CONSUMED if any destructive DSM/TRIM races with
+                 * LastChanceShutdown. */
+                StrataCbtMarkResyncRequired(state);
+            }
+            BOOLEAN overflow = FALSE;
+            if (entireRange) {
+                /* Avoid O(N) whole-volume bitmap marking at DISPATCH_LEVEL (DPC watchdog risk). */
+                StrataCbtMarkResyncRequired(state);
+            } else if (dsm->DataSetRangesLength == 0u ||
+                       dsm->DataSetRangesOffset < sizeof(DEVICE_DSM_INPUT) ||
+                       dsm->DataSetRangesLength < sizeof(DEVICE_DSM_RANGE) ||
+                       (dsm->DataSetRangesLength % sizeof(DEVICE_DSM_RANGE)) != 0u ||
+                       dsm->DataSetRangesOffset > inLen ||
+                       dsm->DataSetRangesLength > inLen - dsm->DataSetRangesOffset) {
+                StrataCbtMarkResyncRequired(state);
+            } else {
+                const UCHAR *base =
+                    (const UCHAR *)Irp->AssociatedIrp.SystemBuffer + dsm->DataSetRangesOffset;
+                ULONG count = dsm->DataSetRangesLength / (ULONG)sizeof(DEVICE_DSM_RANGE);
+                ULONG64 wordsMarked = 0ULL;
+                BOOLEAN hadValidRange = FALSE;
+                BOOLEAN failedClosed = FALSE;
+
+                for (ULONG i = 0u; i < count; i++) {
+                    DEVICE_DSM_RANGE range;
+                    RtlCopyMemory(&range, base + ((SIZE_T)i * sizeof(DEVICE_DSM_RANGE)),
+                                  sizeof(range));
+                    if (range.StartingOffset < 0) {
+                        StrataCbtMarkResyncRequired(state);
+                        failedClosed = TRUE;
+                        break;
+                    }
+                    if (range.LengthInBytes == 0ULL) {
+                        if (wordsMarked >= STRATA_DSM_MAX_WORDS) {
+                            StrataCbtMarkResyncRequired(state);
+                            failedClosed = TRUE;
+                            break;
+                        }
+                        wordsMarked++;
+                        continue;
+                    }
+                    hadValidRange = TRUE;
+
+                    STRATA_U64 startByte = (STRATA_U64)range.StartingOffset;
+                    STRATA_U64 volSize = state->VolumeSizeBytes;
+                    STRATA_U64 rangeWords = 1ULL;
+                    if (startByte < volSize && state->BlockCount > 0ULL) {
+                        STRATA_U64 endByte = (range.LengthInBytes <= volSize - startByte)
+                                                 ? (startByte + range.LengthInBytes)
+                                                 : volSize;
+                        STRATA_U64 firstWord = startByte >> (STRATA_CBT_BLOCK_SHIFT + 6u);
+                        STRATA_U64 lastBlock = (endByte - 1ULL) >> STRATA_CBT_BLOCK_SHIFT;
+                        if (lastBlock >= state->BlockCount) {
+                            lastBlock = state->BlockCount - 1ULL;
+                        }
+                        STRATA_U64 lastWord = lastBlock >> 6u;
+                        if (lastWord >= firstWord) {
+                            rangeWords = (lastWord - firstWord) + 1ULL;
+                        }
+                    }
+                    if (rangeWords > STRATA_DSM_MAX_WORDS - wordsMarked) {
+                        StrataCbtMarkResyncRequired(state);
+                        if (startByte >= volSize || range.LengthInBytes > volSize - startByte) {
+                            overflow = TRUE;
+                        }
+                        failedClosed = TRUE;
+                        break;
+                    }
+                    wordsMarked += rangeWords;
+
+                    if (StrataCbtMarkRange(state, startByte, range.LengthInBytes)) {
+                        overflow = TRUE;
+                    }
+                }
+
+                if (!failedClosed && !hadValidRange && dsm->Action != DeviceDsmAction_Trim) {
+                    StrataCbtMarkResyncRequired(state);
                 }
             }
-        }
-        if (overflow) {
-            StrataEnqueueResize(Vol);
+            if (overflow) {
+                StrataEnqueueResize(Vol);
+            }
         }
     }
     StrataReleaseWriteRundown(Vol, &guard);
@@ -697,6 +844,15 @@ StrataTryVetoBypassIo(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION IrpSp, _Out_ NTS
         opVal == (ULONG)FS_BPIO_OP_STREAM_RESUME || opVal == (ULONG)FS_BPIO_OP_GET_INFO ||
         ((op == BPIO_OP_ENABLE || op == BPIO_OP_QUERY) && inFlags == BPIO_INFL_NONE)) {
         return FALSE;
+    }
+
+    /* Unknown future BPIO_OPERATIONS may use a different output layout; fail closed untouched. */
+    if (op != BPIO_OP_ENABLE && op != BPIO_OP_QUERY) {
+        Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        Irp->IoStatus.Information = 0u;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        *OutStatus = STATUS_NOT_SUPPORTED;
+        return TRUE;
     }
 
     if (outLen < sizeof(BPIO_OUTPUT)) {

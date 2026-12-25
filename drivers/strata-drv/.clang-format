@@ -30,6 +30,7 @@ AttributeMacros:
   - _Out_
   - _Out_opt_
   - _Out_writes_
+  - _Out_writes_to_
   - _Out_writes_all_
   - _Out_writes_all_opt_
   - _Out_writes_bytes_

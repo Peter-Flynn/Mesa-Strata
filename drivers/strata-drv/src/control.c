@@ -13,6 +13,15 @@ StrataAbortLocked(_Inout_ PSTRATA_VOLUME_CTX Vol, _Inout_ STRATA_BITMAP_STATE *S
     }
 }
 
+_IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(Vol->StateLock) static STRATA_U32
+StrataComposeVolumeFlagsLocked(_In_ const STRATA_VOLUME_CTX *Vol, _In_ STRATA_U32 BaseFlags)
+{
+    return BaseFlags | STRATA_VOL_FLAG_TRACKING |
+           ((ReadAcquire(&Vol->Suppressed) != 0) ? STRATA_VOL_FLAG_SUPPRESSED : 0u) |
+           (Vol->PersistedOnBoot ? STRATA_VOL_FLAG_PERSISTED_BOOT : 0u) |
+           (Vol->HasGptPartitionGuid ? STRATA_VOL_FLAG_HAS_GPT_GUID : 0u);
+}
+
 _Use_decl_annotations_ NTSTATUS StrataCreateControlDevice(WDFDRIVER Driver)
 {
     DECLARE_CONST_UNICODE_STRING(ntName, STRATA_CBT_DEVICE_NAME);
@@ -65,7 +74,6 @@ _Use_decl_annotations_ NTSTATUS StrataCreateControlDevice(WDFDRIVER Driver)
         goto Cleanup;
     }
 
-    WdfControlFinishInitializing(controlDevice);
     g_Global.ControlDevice = controlDevice;
     return STATUS_SUCCESS;
 
@@ -154,21 +162,7 @@ _Use_decl_annotations_ VOID StrataEvtControlFileCleanup(WDFFILEOBJECT FileObject
     ULONG64 lastId = 0ULL;
     for (;;) {
         WDFDEVICE batch[32];
-        ULONG count = 0u;
-
-        WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
-        for (PLIST_ENTRY e = g_Global.VolumeList.Flink; e != &g_Global.VolumeList; e = e->Flink) {
-            PSTRATA_VOLUME_CTX v = CONTAINING_RECORD(e, STRATA_VOLUME_CTX, ListEntry);
-            if (v->InstanceId > lastId) {
-                WdfObjectReference(v->Device);
-                batch[count++] = v->Device;
-                lastId = v->InstanceId;
-                if (count == RTL_NUMBER_OF(batch)) {
-                    break;
-                }
-            }
-        }
-        WdfWaitLockRelease(g_Global.VolumeListLock);
+        ULONG count = StrataSnapshotVolumeBatch(&lastId, batch, RTL_NUMBER_OF(batch));
         if (count == 0u) {
             break;
         }
@@ -322,7 +316,7 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
 
     if ((IoControlCode == IOCTL_STRATA_QUERY_VOLUME ||
          IoControlCode == IOCTL_STRATA_ARM_SNAPSHOT) &&
-        ReadPointerAcquire(&vol->ActiveState) != NULL) {
+        ReadAcquire(&g_Global.ShuttingDown) == 0 && ReadPointerAcquire(&vol->ActiveState) != NULL) {
         StrataReconcileVolumeSize(vol);
     }
 
@@ -352,10 +346,7 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
         case IOCTL_STRATA_QUERY_VOLUME:
             reply.VolumeInfo.AbiVersion = STRATA_CBT_ABI_VERSION;
             reply.VolumeInfo.VolumeFlags =
-                StrataCbtQueryFlags(state) | STRATA_VOL_FLAG_TRACKING |
-                ((ReadAcquire(&vol->Suppressed) != 0) ? STRATA_VOL_FLAG_SUPPRESSED : 0u) |
-                (vol->PersistedOnBoot ? STRATA_VOL_FLAG_PERSISTED_BOOT : 0u) |
-                (vol->HasGptPartitionGuid ? STRATA_VOL_FLAG_HAS_GPT_GUID : 0u);
+                StrataComposeVolumeFlagsLocked(vol, StrataCbtQueryFlags(state));
             reply.VolumeInfo.BlockSize = STRATA_CBT_BLOCK_SIZE;
             reply.VolumeInfo.InstanceId = vol->InstanceId;
             reply.VolumeInfo.VolumeSizeBytes = state->VolumeSizeBytes;
@@ -392,7 +383,8 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
                     vol->OwnerFile = reqFile;
 
                     reply.Arm.AbiVersion = STRATA_CBT_ABI_VERSION;
-                    reply.Arm.VolumeFlags = StrataCbtQueryFlags(state) | STRATA_VOL_FLAG_TRACKING;
+                    reply.Arm.VolumeFlags =
+                        StrataComposeVolumeFlagsLocked(vol, StrataCbtQueryFlags(state));
                     reply.Arm.ArmToken = outArmToken;
                     reply.Arm.ActiveEpochId = activeEpochId;
                     reply.Arm.VolumeSizeBytes = state->VolumeSizeBytes;
@@ -413,10 +405,7 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
                 /* Drain dual-mark writers so the frozen epoch is immutable before reads start. */
                 StrataDrainWritePath(vol);
                 reply.Freeze.AbiVersion = STRATA_CBT_ABI_VERSION;
-                reply.Freeze.EpochFlags =
-                    epochFlags | STRATA_VOL_FLAG_TRACKING |
-                    (vol->PersistedOnBoot ? STRATA_VOL_FLAG_PERSISTED_BOOT : 0u) |
-                    (vol->HasGptPartitionGuid ? STRATA_VOL_FLAG_HAS_GPT_GUID : 0u);
+                reply.Freeze.EpochFlags = StrataComposeVolumeFlagsLocked(vol, epochFlags);
                 reply.Freeze.EpochId = outEpochId;
                 reply.Freeze.VolumeSizeBytes = state->VolumeSizeBytes;
                 reply.Freeze.BlockCount = state->BlockCount;

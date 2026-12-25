@@ -264,6 +264,12 @@ static void test_directory_all_zero_and_capacity_omission(void)
     memcpy(dir_buf + sizeof(e0), &bad_e1, sizeof(bad_e1));
     TEST_ASSERT(!StrataStoreValidateDirectory(dir_buf, 4096u, 2u, 4096u, parsed));
 
+    /* Reject CurrentEpochId == STRATA_U64_MAX (would wrap to 0 on next freeze/reset). */
+    bad_e1 = e1;
+    bad_e1.CurrentEpochId = STRATA_U64_MAX;
+    memcpy(dir_buf + sizeof(e0), &bad_e1, sizeof(bad_e1));
+    TEST_ASSERT(!StrataStoreValidateDirectory(dir_buf, 4096u, 2u, 4096u, parsed));
+
     /* Reject non-zero trailing directory padding. */
     memcpy(dir_buf + sizeof(e0), &e1, sizeof(e1));
     dir_buf[4095] = 0xFFu;
@@ -371,10 +377,13 @@ static void test_merge_persisted_and_concurrency(void)
     TEST_ASSERT((StrataCbtQueryFlags(&state) & STRATA_VOL_FLAG_RESYNC_REQUIRED) != 0u);
     free(backing);
 
-    /* Wrong BlockCount or non-NORMAL mode rejects merge. */
+    /* Wrong BlockCount, STRATA_U64_MAX epoch, or non-NORMAL mode rejects merge. */
     backing = init_state(&state, vol_size, STRATA_VOL_FLAG_RESYNC_REQUIRED);
     TEST_ASSERT(!StrataCbtMergePersisted(&state, state.BlockCount + 1ULL, 8ULL, persisted,
                                          sizeof(persisted), STRATA_FALSE));
+    TEST_ASSERT(!StrataCbtMergePersisted(&state, state.BlockCount, STRATA_U64_MAX, persisted,
+                                         sizeof(persisted), STRATA_FALSE));
+    TEST_ASSERT(state.CurrentEpochId == 1ULL);
     uint64_t tok = 0;
     uint64_t ep = 0;
     uint32_t fl = 0;

@@ -11,8 +11,8 @@
 #define STRATA_FLAG_SEQ_STEP (1ULL << STRATA_FLAG_SEQ_SHIFT)
 #define STRATA_CBT_PERSISTENT_FLAG_MASK (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)
 
-STRATA_INLINE STRATA_I32 StrataEpochCtrlPack(_In_ STRATA_CBT_MODE Mode, _In_ STRATA_U32 ActiveIdx,
-                                             _In_ STRATA_BOOL NoFlushBarrier)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_I32 StrataEpochCtrlPack(
+    _In_ STRATA_CBT_MODE Mode, _In_ STRATA_U32 ActiveIdx, _In_ STRATA_BOOL NoFlushBarrier)
 {
     STRATA_U32 packed =
         (((STRATA_U32)Mode & STRATA_EPOCH_CTRL_MODE_MASK) << STRATA_EPOCH_CTRL_MODE_SHIFT) |
@@ -21,23 +21,27 @@ STRATA_INLINE STRATA_I32 StrataEpochCtrlPack(_In_ STRATA_CBT_MODE Mode, _In_ STR
     return (STRATA_I32)packed;
 }
 
-STRATA_INLINE STRATA_U32 StrataEpochCtrlActiveIdx(_In_ STRATA_I32 Ctrl)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_U32
+StrataEpochCtrlActiveIdx(_In_ STRATA_I32 Ctrl)
 {
     return (STRATA_U32)Ctrl & STRATA_EPOCH_CTRL_ACTIVE_MASK;
 }
 
-STRATA_INLINE STRATA_CBT_MODE StrataEpochCtrlMode(_In_ STRATA_I32 Ctrl)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_CBT_MODE
+StrataEpochCtrlMode(_In_ STRATA_I32 Ctrl)
 {
     return (STRATA_CBT_MODE)(((STRATA_U32)Ctrl >> STRATA_EPOCH_CTRL_MODE_SHIFT) &
                              STRATA_EPOCH_CTRL_MODE_MASK);
 }
 
-STRATA_INLINE STRATA_BOOL StrataEpochCtrlNoFlush(_In_ STRATA_I32 Ctrl)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_BOOL
+StrataEpochCtrlNoFlush(_In_ STRATA_I32 Ctrl)
 {
     return (((STRATA_U32)Ctrl & STRATA_EPOCH_CTRL_NO_FLUSH_BIT) != 0u) ? STRATA_TRUE : STRATA_FALSE;
 }
 
-STRATA_INLINE void StrataCbtSetWordBits(_Inout_ STRATA_ATOMIC_U64 *Word, _In_ STRATA_U64 Mask)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
+StrataCbtSetWordBits(_Inout_ STRATA_ATOMIC_U64 *Word, _In_ STRATA_U64 Mask)
 {
     /* Avoid cache-line write-invalidate traffic when all target bits are already dirty. */
     STRATA_U64 cur = StrataAtomicLoadU64Relaxed(Word);
@@ -46,12 +50,17 @@ STRATA_INLINE void StrataCbtSetWordBits(_Inout_ STRATA_ATOMIC_U64 *Word, _In_ ST
     }
 }
 
-_IRQL_requires_max_(DISPATCH_LEVEL) static void
-StrataCbtMarkBitsInEpoch(_Inout_ STRATA_ATOMIC_U64 *Words, _In_ STRATA_U64 FirstBlock,
-                         _In_ STRATA_U64 LastBlock)
+_IRQL_requires_max_(DISPATCH_LEVEL) static void StrataCbtMarkBitsInEpoch(_Inout_updates_(WordCount)
+                                                                         STRATA_ATOMIC_U64 *Words,
+                                                                         _In_ STRATA_U64 WordCount,
+                                                                         _In_ STRATA_U64 FirstBlock,
+                                                                         _In_ STRATA_U64 LastBlock)
 {
     STRATA_U64 firstWord = FirstBlock >> 6;
     STRATA_U64 lastWord = LastBlock >> 6;
+    if (WordCount == 0ULL || firstWord > lastWord || lastWord >= WordCount) {
+        return;
+    }
     STRATA_U32 startBit = (STRATA_U32)(FirstBlock & 63ULL);
     STRATA_U32 endBit = (STRATA_U32)(LastBlock & 63ULL);
 
@@ -216,9 +225,10 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtMarkRange(STRATA_BITMAP_STATE *State
     STRATA_U32 activeIdx = StrataEpochCtrlActiveIdx(ctrl);
     STRATA_CBT_MODE mode = StrataEpochCtrlMode(ctrl);
 
-    StrataCbtMarkBitsInEpoch(State->Epochs[activeIdx], firstBlock, lastBlock);
+    StrataCbtMarkBitsInEpoch(State->Epochs[activeIdx], State->WordCount, firstBlock, lastBlock);
     if (mode == STRATA_MODE_DUAL_MARK) {
-        StrataCbtMarkBitsInEpoch(State->Epochs[activeIdx ^ 1u], firstBlock, lastBlock);
+        StrataCbtMarkBitsInEpoch(State->Epochs[activeIdx ^ 1u], State->WordCount, firstBlock,
+                                 lastBlock);
     }
 
     return overflow;
@@ -316,13 +326,18 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtFreezeEpoch(STRATA_BITMAP_STATE *Sta
     return STRATA_TRUE;
 }
 
-_Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) static STRATA_BOOL StrataCbtCopyEpochBytes(
-    _In_ const STRATA_ATOMIC_U64 *Words, _In_ STRATA_U64 BitmapBytes, _In_ STRATA_U64 ByteOffset,
-    _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied) STRATA_U8 *OutBuffer,
-    _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied)
+_Success_(return != STRATA_FALSE) _Must_inspect_result_
+_IRQL_requires_max_(PASSIVE_LEVEL) static STRATA_BOOL
+StrataCbtCopyEpochBytes(_In_reads_(WordCount) const STRATA_ATOMIC_U64 *Words,
+                        _In_ STRATA_U64 WordCount, _In_ STRATA_U64 BitmapBytes,
+                        _In_ STRATA_U64 ByteOffset,
+                        _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied)
+                        STRATA_U8 *OutBuffer,
+                        _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied)
 {
     *OutBytesCopied = 0ULL;
-    if (ByteOffset > BitmapBytes) {
+    if (WordCount > (STRATA_U64_MAX >> 3) || BitmapBytes > (WordCount << 3) ||
+        ByteOffset > BitmapBytes) {
         return STRATA_FALSE;
     }
 
@@ -339,6 +354,9 @@ _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) static STRATA_BOOL Stra
     while (copied < toCopy) {
         STRATA_U64 pos = ByteOffset + copied;
         STRATA_U64 wordIdx = pos >> 3;
+        if (wordIdx >= WordCount) {
+            return STRATA_FALSE;
+        }
         STRATA_U32 lane = (STRATA_U32)(pos & 7ULL);
         STRATA_U64 word = StrataAtomicLoadU64Relaxed(&Words[wordIdx]);
 
@@ -381,8 +399,8 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtReadFrozenChunk(
     }
 
     const STRATA_ATOMIC_U64 *words = State->Epochs[StrataEpochCtrlActiveIdx(ctrl) ^ 1u];
-    return StrataCbtCopyEpochBytes(words, State->BitmapBytes, ByteOffset, OutBuffer, OutCapacity,
-                                   OutBytesCopied);
+    return StrataCbtCopyEpochBytes(words, State->WordCount, State->BitmapBytes, ByteOffset,
+                                   OutBuffer, OutCapacity, OutBytesCopied);
 }
 
 _Use_decl_annotations_ STRATA_BOOL StrataCbtAckCommit(STRATA_BITMAP_STATE *State,
@@ -560,15 +578,15 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtReadActiveChunk(const STRATA_BITMAP_
         return STRATA_FALSE;
     }
     const STRATA_ATOMIC_U64 *words = State->Epochs[StrataEpochCtrlActiveIdx(ctrl)];
-    return StrataCbtCopyEpochBytes(words, State->BitmapBytes, ByteOffset, OutBuffer, OutCapacity,
-                                   OutBytesCopied);
+    return StrataCbtCopyEpochBytes(words, State->WordCount, State->BitmapBytes, ByteOffset,
+                                   OutBuffer, OutCapacity, OutBytesCopied);
 }
 
 _Use_decl_annotations_ STRATA_BOOL StrataCbtMergePersisted(
     STRATA_BITMAP_STATE *State, STRATA_U64 ExpectedBlockCount, STRATA_U64 SavedEpochId,
     const STRATA_U8 *BitmapData, STRATA_U64 BitmapBytes, STRATA_BOOL AllZero)
 {
-    if (SavedEpochId == 0ULL || State->BlockCount == 0ULL ||
+    if (SavedEpochId == 0ULL || SavedEpochId == STRATA_U64_MAX || State->BlockCount == 0ULL ||
         State->BlockCount != ExpectedBlockCount || State->CurrentEpochId != 1ULL) {
         return STRATA_FALSE;
     }

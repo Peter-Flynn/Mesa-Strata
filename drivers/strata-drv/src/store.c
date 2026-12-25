@@ -6,23 +6,31 @@
  *
  * Strict Microsoft Learn IoRegisterLastChanceShutdownNotification invariants:
  * - Zero PAGE/ALLOC_PRAGMA sections (all code and pool buffers are NonPagedNx).
- * - All shutdown staging/I/O resources (64 KiB 4 KiB-aligned BounceBuffer, 4 KiB
+ * - All binding staging/I/O resources (64 KiB 4 KiB-aligned BounceBuffer, 4 KiB
  *   HeaderStage, 8 KiB DirStage, ShutdownVols array, reusable PIRP, and
  *   preallocated non-paged source/partial PMDLs) are preallocated at bind time;
- *   LastChanceShutdown performs ZERO heap allocations and ZERO file I/O (only
- *   reused direct synchronous IRP_MJ_WRITE + IRP_MJ_FLUSH_BUFFERS to the
- *   referenced raw partition DEVICE_OBJECT).
+ *   all raw slot reads/writes/flushes reuse this bounce/IRP/MDL engine so
+ *   LastChanceShutdown performs ZERO heap allocations and ZERO file I/O.
  * - Lock order: g_Store.Lock (StoreLock) -> g_Global.VolumeListLock (briefly to
  *   snapshot WDFDEVICE references) or vol->StateLock. StoreLock is NEVER nested
  *   with BootGuardLock or vol->ReconcileLock, and PnP enumeration, registration,
- *   unregistration, ZwOpenFile/IOCTL probes, and ObDereferenceObject are ALWAYS
- *   performed strictly outside StoreLock.
+ *   unregistration, ZwOpenFile/ZwClose/IOCTL probes, and ObDereferenceObject are
+ *   ALWAYS performed strictly outside StoreLock.
  */
 
 #include "driver.h"
 
 #define STRATA_STORE_IO_CHUNK (64u * 1024u)
 #define STRATA_STORE_VOL_BATCH 32u
+
+#define STRATA_STORE_SLOT_MASK_A (1u << 0)
+#define STRATA_STORE_SLOT_MASK_B (1u << 1)
+#define STRATA_STORE_SLOT_MASK_BOTH (STRATA_STORE_SLOT_MASK_A | STRATA_STORE_SLOT_MASK_B)
+
+C_ASSERT(STRATA_STORE_MAX_DIR_BYTES >= (2u * STRATA_STORE_PAGE_SIZE));
+C_ASSERT(STRATA_STORE_MAX_DIR_BYTES <= STRATA_STORE_IO_CHUNK);
+C_ASSERT((STRATA_STORE_PAGE_SIZE + (STRATA_STORE_MAX_VOLUMES * sizeof(STRATA_STORE_VOL_ENTRY))) <=
+         STRATA_STORE_IO_CHUNK);
 
 /*
  * Standard WDK PnP/storage interface GUIDs defined locally to avoid <initguid.h>
@@ -62,6 +70,8 @@ typedef struct _STRATA_STORE_BINDING {
     ULONG64 BindGen;
     STRATA_BINDING_STATE State;
     PVOID NotifyEntry;
+    /* OBJ_KERNEL_HANDLE kept open across binding lifetime so IRP_MJ_CLEANUP cannot precede I/O. */
+    HANDLE FileHandle;
     PFILE_OBJECT FileObject;
     PDEVICE_OBJECT DeviceObject;
     ULONG64 PartitionBytes;
@@ -141,6 +151,23 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static VOID StrataStoreScheduleProbe(VOID)
     }
 }
 
+/* Strictly called outside g_Store.Lock; closes FileHandle right before
+ * ObDereferenceObject(FileObj). */
+_IRQL_requires_(PASSIVE_LEVEL) static VOID
+StrataStoreReleaseRawHandles(_In_opt_ PDEVICE_OBJECT DevObj, _In_opt_ HANDLE FileHandle,
+                             _In_opt_ PFILE_OBJECT FileObj)
+{
+    if (DevObj != NULL) {
+        ObDereferenceObject(DevObj);
+    }
+    if (FileHandle != NULL) {
+        (VOID) ZwClose(FileHandle);
+    }
+    if (FileObj != NULL) {
+        ObDereferenceObject(FileObj);
+    }
+}
+
 _Use_decl_annotations_ static NTSTATUS StrataStoreSyncIrpCompletion(PDEVICE_OBJECT DeviceObject,
                                                                     PIRP Irp, PVOID Context)
 {
@@ -184,80 +211,24 @@ StrataStoreSendIoctlRaw(_In_ PDEVICE_OBJECT DevObj, _In_ PFILE_OBJECT FileObj, _
     return status;
 }
 
-_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
-StrataStoreReadWriteRaw(_In_ PDEVICE_OBJECT DevObj, _In_ PFILE_OBJECT FileObj,
-                        _In_ ULONG MajorFunction, _Inout_updates_bytes_(Length) PVOID Buffer,
-                        _In_ ULONG Length, _In_ ULONG64 ByteOffset)
-{
-    if (Length == 0u || (Length & (STRATA_STORE_PAGE_SIZE - 1u)) != 0u ||
-        (ByteOffset & ((ULONG64)STRATA_STORE_PAGE_SIZE - 1ULL)) != 0ULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    KEVENT event;
-    KeInitializeEvent(&event, NotificationEvent, FALSE);
-    IO_STATUS_BLOCK iosb = {0};
-    LARGE_INTEGER offset;
-    offset.QuadPart = (LONGLONG)ByteOffset;
-
-    PIRP irp =
-        IoBuildSynchronousFsdRequest(MajorFunction, DevObj, Buffer, Length, &offset, &event, &iosb);
-    if (irp == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    PIO_STACK_LOCATION irpSp = IoGetNextIrpStackLocation(irp);
-    irpSp->FileObject = FileObj;
-
-    NTSTATUS status = IoCallDriver(DevObj, irp);
-    if (status == STATUS_PENDING) {
-        (VOID) KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
-    }
-    if (NT_SUCCESS(status) && iosb.Information < (ULONG_PTR)Length) {
-        return STATUS_DATA_ERROR;
-    }
-    return status;
-}
-
-_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
-StrataStoreFlushRaw(_In_ PDEVICE_OBJECT DevObj, _In_ PFILE_OBJECT FileObj)
-{
-    KEVENT event;
-    KeInitializeEvent(&event, NotificationEvent, FALSE);
-    IO_STATUS_BLOCK iosb = {0};
-
-    PIRP irp =
-        IoBuildSynchronousFsdRequest(IRP_MJ_FLUSH_BUFFERS, DevObj, NULL, 0u, NULL, &event, &iosb);
-    if (irp == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    PIO_STACK_LOCATION irpSp = IoGetNextIrpStackLocation(irp);
-    irpSp->FileObject = FileObj;
-
-    NTSTATUS status = IoCallDriver(DevObj, irp);
-    if (status == STATUS_PENDING) {
-        (VOID) KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
-    }
-    return status;
-}
-
 /*
- * Zero-allocation LastChanceShutdown write of Binding->BounceBuffer[0..Length)
+ * Zero-allocation synchronous raw partition read or write of Binding->BounceBuffer[0..Length)
  * reusing Binding->ShutdownIrp + Binding->ShutdownMdl/ShutdownPartialMdl.
  */
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreShutdownWriteLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ ULONG Length,
-                               _In_ ULONG64 ByteOffset)
+StrataStoreTransferBounceLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ UCHAR MajorFunction,
+                                _In_ ULONG Length, _In_ ULONG64 ByteOffset)
 {
-    if (Binding->DeviceObject == NULL || Binding->FileObject == NULL ||
-        Binding->BounceBuffer == NULL || Binding->ShutdownIrp == NULL ||
-        Binding->ShutdownMdl == NULL || Binding->ShutdownPartialMdl == NULL || Length == 0u ||
+    if (Binding == NULL || Binding->DeviceObject == NULL || Binding->FileHandle == NULL ||
+        Binding->FileObject == NULL || Binding->BounceBuffer == NULL ||
+        Binding->ShutdownIrp == NULL || Binding->ShutdownMdl == NULL ||
+        Binding->ShutdownPartialMdl == NULL ||
+        (MajorFunction != IRP_MJ_READ && MajorFunction != IRP_MJ_WRITE) || Length == 0u ||
         Length > STRATA_STORE_IO_CHUNK || (Length & (STRATA_STORE_PAGE_SIZE - 1u)) != 0u ||
-        (ByteOffset & ((ULONG64)STRATA_STORE_PAGE_SIZE - 1ULL)) != 0ULL) {
+        (ByteOffset & ((ULONG64)STRATA_STORE_PAGE_SIZE - 1ULL)) != 0ULL ||
+        ByteOffset > Binding->PartitionBytes ||
+        (ULONG64)Length > (Binding->PartitionBytes - ByteOffset)) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -275,13 +246,19 @@ StrataStoreShutdownWriteLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ ULONG Le
     irp->MdlAddress = Binding->ShutdownPartialMdl;
 
     PIO_STACK_LOCATION irpSp = IoGetNextIrpStackLocation(irp);
-    irpSp->MajorFunction = IRP_MJ_WRITE;
+    irpSp->MajorFunction = MajorFunction;
     irpSp->MinorFunction = 0u;
     irpSp->Flags = 0u;
     irpSp->FileObject = Binding->FileObject;
-    irpSp->Parameters.Write.Length = Length;
-    irpSp->Parameters.Write.Key = 0u;
-    irpSp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)ByteOffset;
+    if (MajorFunction == IRP_MJ_READ) {
+        irpSp->Parameters.Read.Length = Length;
+        irpSp->Parameters.Read.Key = 0u;
+        irpSp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)ByteOffset;
+    } else {
+        irpSp->Parameters.Write.Length = Length;
+        irpSp->Parameters.Write.Key = 0u;
+        irpSp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)ByteOffset;
+    }
 
     IoSetCompletionRoutine(irp, StrataStoreSyncIrpCompletion, &event, TRUE, TRUE, TRUE);
 
@@ -292,24 +269,24 @@ StrataStoreShutdownWriteLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ ULONG Le
     } else if (NT_SUCCESS(status)) {
         status = irp->IoStatus.Status;
     }
-    ULONG_PTR written = irp->IoStatus.Information;
+    ULONG_PTR transferred = irp->IoStatus.Information;
 
     irp->MdlAddress = NULL;
     MmPrepareMdlForReuse(Binding->ShutdownPartialMdl);
 
-    if (NT_SUCCESS(status) && written < (ULONG_PTR)Length) {
+    if (NT_SUCCESS(status) && transferred < (ULONG_PTR)Length) {
         return STATUS_DATA_ERROR;
     }
     return status;
 }
 
-/* Zero-allocation LastChanceShutdown flush reusing Binding->ShutdownIrp. */
+/* Zero-allocation synchronous media flush reusing Binding->ShutdownIrp. */
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreShutdownFlushLocked(_In_ PSTRATA_STORE_BINDING Binding)
+StrataStoreFlushLocked(_In_ PSTRATA_STORE_BINDING Binding)
 {
-    if (Binding->DeviceObject == NULL || Binding->FileObject == NULL ||
-        Binding->ShutdownIrp == NULL) {
+    if (Binding == NULL || Binding->DeviceObject == NULL || Binding->FileHandle == NULL ||
+        Binding->FileObject == NULL || Binding->ShutdownIrp == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -356,20 +333,20 @@ StrataStoreFreePendingLocked(VOID)
 
 /*
  * Finalizes and frees a RETIRING binding strictly outside g_Store.Lock:
- * drops FileObject/DeviceObject references first, then waits for target PnP
+ * releases DeviceObject/FileHandle/FileObject first, then waits for target PnP
  * notification unregistration to finish before releasing pool/IRP/MDL memory.
  */
 _IRQL_requires_(PASSIVE_LEVEL) static VOID
 StrataStoreRetireBinding(_In_ _Post_invalid_ PSTRATA_STORE_BINDING Binding)
 {
-    if (Binding->DeviceObject != NULL) {
-        ObDereferenceObject(Binding->DeviceObject);
-        Binding->DeviceObject = NULL;
-    }
-    if (Binding->FileObject != NULL) {
-        ObDereferenceObject(Binding->FileObject);
-        Binding->FileObject = NULL;
-    }
+    PDEVICE_OBJECT dev = Binding->DeviceObject;
+    HANDLE handle = Binding->FileHandle;
+    PFILE_OBJECT file = Binding->FileObject;
+    Binding->DeviceObject = NULL;
+    Binding->FileHandle = NULL;
+    Binding->FileObject = NULL;
+    StrataStoreReleaseRawHandles(dev, handle, file);
+
     if (Binding->NotifyEntry != NULL) {
         (VOID) IoUnregisterPlugPlayNotificationEx(Binding->NotifyEntry);
         Binding->NotifyEntry = NULL;
@@ -467,98 +444,34 @@ StrataStoreDetachPendingRemoveListLocked(_Inout_ PLIST_ENTRY OutLocalList)
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreInvalidateSlotOnBindingLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ LONG SlotIndex,
-                                         _In_ ULONG64 SlotSeq,
-                                         _In_reads_bytes_(16) const UCHAR StoreGuid[16])
+StrataStoreWriteConsumedSlotsLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ ULONG SlotMask,
+                                    _In_ ULONG64 SlotSeq,
+                                    _In_reads_bytes_(16) const UCHAR StoreGuid[16])
 {
-    if (Binding == NULL || Binding->DeviceObject == NULL || Binding->FileObject == NULL ||
-        Binding->HeaderStage == NULL || (SlotIndex != 0 && SlotIndex != 1)) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    ULONG64 safeSeq = (SlotSeq == STRATA_U64_MAX) ? 0ULL : SlotSeq;
-    StrataStoreBuildConsumedHeader(Binding->HeaderStage, safeSeq, StoreGuid);
-    ULONG64 off = (SlotIndex == 0) ? 0ULL : Binding->SlotBytes;
-    NTSTATUS status =
-        StrataStoreReadWriteRaw(Binding->DeviceObject, Binding->FileObject, IRP_MJ_WRITE,
-                                Binding->HeaderStage, STRATA_STORE_PAGE_SIZE, off);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    return StrataStoreFlushRaw(Binding->DeviceObject, Binding->FileObject);
-}
-
-_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
-_Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreInvalidateBothSlotsOnBindingLocked(_In_ PSTRATA_STORE_BINDING Binding,
-                                              _In_ ULONG64 SlotSeq,
-                                              _In_reads_bytes_(16) const UCHAR StoreGuid[16])
-{
-    if (Binding == NULL || Binding->DeviceObject == NULL || Binding->FileObject == NULL ||
-        Binding->HeaderStage == NULL) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    ULONG64 safeSeq = (SlotSeq == STRATA_U64_MAX) ? 0ULL : SlotSeq;
-    StrataStoreBuildConsumedHeader(Binding->HeaderStage, safeSeq, StoreGuid);
-    NTSTATUS status =
-        StrataStoreReadWriteRaw(Binding->DeviceObject, Binding->FileObject, IRP_MJ_WRITE,
-                                Binding->HeaderStage, STRATA_STORE_PAGE_SIZE, 0ULL);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    status =
-        StrataStoreReadWriteRaw(Binding->DeviceObject, Binding->FileObject, IRP_MJ_WRITE,
-                                Binding->HeaderStage, STRATA_STORE_PAGE_SIZE, Binding->SlotBytes);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    return StrataStoreFlushRaw(Binding->DeviceObject, Binding->FileObject);
-}
-
-_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
-_Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreShutdownWriteConsumedSlotLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ LONG SlotIndex,
-                                           _In_ ULONG64 SlotSeq,
-                                           _In_reads_bytes_(16) const UCHAR StoreGuid[16])
-{
-    if (Binding == NULL || Binding->BounceBuffer == NULL || Binding->HeaderStage == NULL ||
-        (SlotIndex != 0 && SlotIndex != 1)) {
+    if (Binding == NULL || Binding->DeviceObject == NULL || Binding->FileHandle == NULL ||
+        Binding->FileObject == NULL || Binding->BounceBuffer == NULL ||
+        Binding->HeaderStage == NULL || SlotMask == 0u ||
+        (SlotMask & ~STRATA_STORE_SLOT_MASK_BOTH) != 0u) {
         return STATUS_DEVICE_NOT_READY;
     }
 
     ULONG64 safeSeq = (SlotSeq == STRATA_U64_MAX) ? 0ULL : SlotSeq;
     StrataStoreBuildConsumedHeader(Binding->HeaderStage, safeSeq, StoreGuid);
     RtlCopyMemory(Binding->BounceBuffer, Binding->HeaderStage, STRATA_STORE_PAGE_SIZE);
-    ULONG64 off = (SlotIndex == 0) ? 0ULL : Binding->SlotBytes;
-    NTSTATUS status = StrataStoreShutdownWriteLocked(Binding, STRATA_STORE_PAGE_SIZE, off);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    return StrataStoreShutdownFlushLocked(Binding);
-}
 
-_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
-_Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreShutdownInvalidateBothLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ ULONG64 SlotSeq,
-                                        _In_reads_bytes_(16) const UCHAR StoreGuid[16])
-{
-    if (Binding == NULL || Binding->BounceBuffer == NULL || Binding->HeaderStage == NULL) {
-        return STATUS_DEVICE_NOT_READY;
+    NTSTATUS status = STATUS_SUCCESS;
+    if ((SlotMask & STRATA_STORE_SLOT_MASK_A) != 0u) {
+        status =
+            StrataStoreTransferBounceLocked(Binding, IRP_MJ_WRITE, STRATA_STORE_PAGE_SIZE, 0ULL);
     }
-
-    ULONG64 safeSeq = (SlotSeq == STRATA_U64_MAX) ? 0ULL : SlotSeq;
-    StrataStoreBuildConsumedHeader(Binding->HeaderStage, safeSeq, StoreGuid);
-    RtlCopyMemory(Binding->BounceBuffer, Binding->HeaderStage, STRATA_STORE_PAGE_SIZE);
-    NTSTATUS status = StrataStoreShutdownWriteLocked(Binding, STRATA_STORE_PAGE_SIZE, 0ULL);
+    if (NT_SUCCESS(status) && (SlotMask & STRATA_STORE_SLOT_MASK_B) != 0u) {
+        status = StrataStoreTransferBounceLocked(Binding, IRP_MJ_WRITE, STRATA_STORE_PAGE_SIZE,
+                                                 Binding->SlotBytes);
+    }
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = StrataStoreShutdownWriteLocked(Binding, STRATA_STORE_PAGE_SIZE, Binding->SlotBytes);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    return StrataStoreShutdownFlushLocked(Binding);
+    return StrataStoreFlushLocked(Binding);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(g_Store.Lock) static BOOLEAN
@@ -575,55 +488,61 @@ StrataStoreAllPendingConsumedLocked(VOID)
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(g_Store.Lock) static VOID
 StrataStoreTryMergeVolumeLocked(_Inout_ PSTRATA_VOLUME_CTX Vol)
 {
-    if (g_Store.PendingCount == 0u || !Vol->HasGptPartitionGuid) {
+    if (g_Store.PendingCount == 0u) {
         return;
-    }
-
-    ULONG matchIdx = g_Store.PendingCount;
-    for (ULONG i = 0u; i < g_Store.PendingCount; i++) {
-        if (!g_Store.PendingConsumed[i] &&
-            StrataStoreGuidEquals(g_Store.PendingEntries[i].GptPartitionGuid,
-                                  Vol->GptPartitionGuid)) {
-            matchIdx = i;
-            break;
-        }
-    }
-    if (matchIdx == g_Store.PendingCount) {
-        return;
-    }
-
-    const STRATA_STORE_VOL_ENTRY *entry = &g_Store.PendingEntries[matchIdx];
-    BOOLEAN allZero = ((entry->Flags & STRATA_STORE_VOL_ALL_ZERO) != 0u) ? TRUE : FALSE;
-    const STRATA_U8 *bitmapPtr = NULL;
-    if (!allZero) {
-        if (g_Store.PendingPayload == NULL || entry->BitmapOffset > g_Store.PendingPayloadBytes ||
-            entry->BitmapBytes > (g_Store.PendingPayloadBytes - entry->BitmapOffset)) {
-            g_Store.PendingConsumed[matchIdx] = TRUE;
-            return;
-        }
-        bitmapPtr = g_Store.PendingPayload + entry->BitmapOffset;
     }
 
     BOOLEAN merged = FALSE;
+    ULONG matchIdx = g_Store.PendingCount;
+
     StrataLockVolumeState(Vol);
-    STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
-    if (state != NULL && ReadAcquire(&Vol->Suppressed) == 0 &&
-        state->VolumeSizeBytes == entry->VolumeSizeBytes &&
-        StrataCbtMergePersisted(state, entry->BlockCount, entry->CurrentEpochId, bitmapPtr,
-                                entry->BitmapBytes, allZero ? STRATA_TRUE : STRATA_FALSE)) {
-        RtlCopyMemory(Vol->ContinuityId, entry->ContinuityId, sizeof(Vol->ContinuityId));
-        Vol->PersistedOnBoot = TRUE;
-        merged = TRUE;
+    if (Vol->HasGptPartitionGuid) {
+        for (ULONG i = 0u; i < g_Store.PendingCount; i++) {
+            if (!g_Store.PendingConsumed[i] &&
+                StrataStoreGuidEquals(g_Store.PendingEntries[i].GptPartitionGuid,
+                                      Vol->GptPartitionGuid)) {
+                matchIdx = i;
+                break;
+            }
+        }
+        if (matchIdx < g_Store.PendingCount) {
+            const STRATA_STORE_VOL_ENTRY *entry = &g_Store.PendingEntries[matchIdx];
+            BOOLEAN allZero = ((entry->Flags & STRATA_STORE_VOL_ALL_ZERO) != 0u) ? TRUE : FALSE;
+            const STRATA_U8 *bitmapPtr = NULL;
+            BOOLEAN payloadOk = TRUE;
+            if (!allZero) {
+                if (g_Store.PendingPayload == NULL ||
+                    entry->BitmapOffset > g_Store.PendingPayloadBytes ||
+                    entry->BitmapBytes > (g_Store.PendingPayloadBytes - entry->BitmapOffset)) {
+                    payloadOk = FALSE;
+                } else {
+                    bitmapPtr = g_Store.PendingPayload + entry->BitmapOffset;
+                }
+            }
+            STRATA_BITMAP_STATE *state =
+                (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
+            if (payloadOk && state != NULL && ReadAcquire(&Vol->Suppressed) == 0 &&
+                ReadAcquire(&Vol->UntrackedWriteObserved) == 0 &&
+                state->VolumeSizeBytes == entry->VolumeSizeBytes &&
+                StrataCbtMergePersisted(state, entry->BlockCount, entry->CurrentEpochId, bitmapPtr,
+                                        entry->BitmapBytes, allZero ? STRATA_TRUE : STRATA_FALSE)) {
+                RtlCopyMemory(Vol->ContinuityId, entry->ContinuityId, sizeof(Vol->ContinuityId));
+                Vol->PersistedOnBoot = TRUE;
+                merged = TRUE;
+            }
+        }
     }
     StrataUnlockVolumeState(Vol);
 
-    g_Store.PendingConsumed[matchIdx] = TRUE;
-    if (merged) {
-        g_Store.PersistedVolumes++;
-        g_Store.LoadedOnBoot = TRUE;
-    }
-    if (StrataStoreAllPendingConsumedLocked()) {
-        StrataStoreFreePendingLocked();
+    if (matchIdx < g_Store.PendingCount) {
+        g_Store.PendingConsumed[matchIdx] = TRUE;
+        if (merged) {
+            g_Store.PersistedVolumes++;
+            g_Store.LoadedOnBoot = TRUE;
+        }
+        if (StrataStoreAllPendingConsumedLocked()) {
+            StrataStoreFreePendingLocked();
+        }
     }
 }
 
@@ -633,21 +552,7 @@ StrataStoreMergeAttachedVolumesLocked(VOID)
     ULONG64 lastId = 0ULL;
     for (;;) {
         WDFDEVICE batch[STRATA_STORE_VOL_BATCH];
-        ULONG count = 0u;
-
-        WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
-        for (PLIST_ENTRY e = g_Global.VolumeList.Flink; e != &g_Global.VolumeList; e = e->Flink) {
-            PSTRATA_VOLUME_CTX v = CONTAINING_RECORD(e, STRATA_VOLUME_CTX, ListEntry);
-            if (v->InstanceId > lastId) {
-                WdfObjectReference(v->Device);
-                batch[count++] = v->Device;
-                lastId = v->InstanceId;
-                if (count == RTL_NUMBER_OF(batch)) {
-                    break;
-                }
-            }
-        }
-        WdfWaitLockRelease(g_Global.VolumeListLock);
+        ULONG count = StrataSnapshotVolumeBatch(&lastId, batch, RTL_NUMBER_OF(batch));
         if (count == 0u) {
             break;
         }
@@ -660,37 +565,33 @@ StrataStoreMergeAttachedVolumesLocked(VOID)
 }
 
 /*
- * Reads both A/B slot headers into non-paged heap buffers (avoiding large kernel
- * stack frames) and fails closed if EITHER slot header read fails.
+ * Reads both A/B slot headers into preallocated Binding->DirStage (+0 / +4096)
+ * via BounceBuffer and fails closed if EITHER slot header read fails.
  */
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreReadBothHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding,
-                                 _Out_ STRATA_STORE_SLOT_HEADER *OutHdrA,
-                                 _Out_ STRATA_STORE_SLOT_HEADER *OutHdrB)
+StrataStoreReadBothHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding)
 {
-    RtlZeroMemory(OutHdrA, sizeof(*OutHdrA));
-    RtlZeroMemory(OutHdrB, sizeof(*OutHdrB));
-
-    if (Binding == NULL || Binding->DeviceObject == NULL || Binding->FileObject == NULL ||
-        Binding->HeaderStage == NULL) {
+    if (Binding == NULL || Binding->DirStage == NULL || Binding->BounceBuffer == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
 
-    NTSTATUS stA = StrataStoreReadWriteRaw(Binding->DeviceObject, Binding->FileObject, IRP_MJ_READ,
-                                           Binding->HeaderStage, STRATA_STORE_PAGE_SIZE, 0ULL);
-    if (NT_SUCCESS(stA)) {
-        RtlCopyMemory(OutHdrA, Binding->HeaderStage, sizeof(*OutHdrA));
+    RtlZeroMemory(Binding->DirStage, 2u * STRATA_STORE_PAGE_SIZE);
+
+    NTSTATUS status =
+        StrataStoreTransferBounceLocked(Binding, IRP_MJ_READ, STRATA_STORE_PAGE_SIZE, 0ULL);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
-    NTSTATUS stB =
-        StrataStoreReadWriteRaw(Binding->DeviceObject, Binding->FileObject, IRP_MJ_READ,
-                                Binding->HeaderStage, STRATA_STORE_PAGE_SIZE, Binding->SlotBytes);
-    if (NT_SUCCESS(stB)) {
-        RtlCopyMemory(OutHdrB, Binding->HeaderStage, sizeof(*OutHdrB));
+    RtlCopyMemory(Binding->DirStage, Binding->BounceBuffer, STRATA_STORE_PAGE_SIZE);
+
+    status = StrataStoreTransferBounceLocked(Binding, IRP_MJ_READ, STRATA_STORE_PAGE_SIZE,
+                                             Binding->SlotBytes);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
-    if (!NT_SUCCESS(stA) || !NT_SUCCESS(stB)) {
-        return !NT_SUCCESS(stA) ? stA : stB;
-    }
+    RtlCopyMemory(Binding->DirStage + STRATA_STORE_PAGE_SIZE, Binding->BounceBuffer,
+                  STRATA_STORE_PAGE_SIZE);
     return STATUS_SUCCESS;
 }
 
@@ -705,22 +606,12 @@ StrataStoreInspectBindingHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding,
     *OutMaxSeq = 0ULL;
     *OutLastSlot = -1;
 
-    STRATA_STORE_SLOT_HEADER *hdrA = (STRATA_STORE_SLOT_HEADER *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(STRATA_STORE_SLOT_HEADER), STRATA_POOL_TAG);
-    STRATA_STORE_SLOT_HEADER *hdrB = (STRATA_STORE_SLOT_HEADER *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(STRATA_STORE_SLOT_HEADER), STRATA_POOL_TAG);
-    if (hdrA == NULL || hdrB == NULL) {
-        if (hdrA != NULL) {
-            ExFreePoolWithTag(hdrA, STRATA_POOL_TAG);
-        }
-        if (hdrB != NULL) {
-            ExFreePoolWithTag(hdrB, STRATA_POOL_TAG);
-        }
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    NTSTATUS status = StrataStoreReadBothHeadersLocked(Binding, hdrA, hdrB);
+    NTSTATUS status = StrataStoreReadBothHeadersLocked(Binding);
     if (NT_SUCCESS(status)) {
+        const STRATA_STORE_SLOT_HEADER *hdrA =
+            (const STRATA_STORE_SLOT_HEADER *)(PVOID)Binding->DirStage;
+        const STRATA_STORE_SLOT_HEADER *hdrB =
+            (const STRATA_STORE_SLOT_HEADER *)(PVOID)(Binding->DirStage + STRATA_STORE_PAGE_SIZE);
         STRATA_I32 loadSlot = -1;
         STRATA_I32 lastSlot = -1;
         STRATA_U64 maxSeq = 0ULL;
@@ -730,71 +621,37 @@ StrataStoreInspectBindingHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding,
         *OutMaxSeq = maxSeq;
         *OutLastSlot = lastSlot;
     }
-
-    ExFreePoolWithTag(hdrB, STRATA_POOL_TAG);
-    ExFreePoolWithTag(hdrA, STRATA_POOL_TAG);
     return status;
 }
 
 /*
  * Reads and reconciles A/B slot headers on g_Store.ActiveBinding. Returns a detached
  * binding to retire strictly outside g_Store.Lock if headers could not be read and
- * zero-buffer fallback invalidation also failed.
+ * both-slot invalidation also failed.
  */
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(g_Store.Lock) static PSTRATA_STORE_BINDING
 StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
 {
-    PSTRATA_STORE_BINDING detached = NULL;
     PSTRATA_STORE_BINDING binding = g_Store.ActiveBinding;
-    if (binding == NULL || binding->DeviceObject == NULL || binding->FileObject == NULL ||
-        binding->BounceBuffer == NULL || binding->HeaderStage == NULL ||
-        binding->DirStage == NULL) {
+    if (binding == NULL || binding->DeviceObject == NULL || binding->FileHandle == NULL ||
+        binding->FileObject == NULL || binding->BounceBuffer == NULL ||
+        binding->HeaderStage == NULL || binding->DirStage == NULL) {
         return NULL;
     }
 
-    STRATA_STORE_SLOT_HEADER *hdrA = (STRATA_STORE_SLOT_HEADER *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(STRATA_STORE_SLOT_HEADER), STRATA_POOL_TAG);
-    STRATA_STORE_SLOT_HEADER *hdrB = (STRATA_STORE_SLOT_HEADER *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(STRATA_STORE_SLOT_HEADER), STRATA_POOL_TAG);
-    STRATA_STORE_VOL_ENTRY *parsed = (STRATA_STORE_VOL_ENTRY *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, STRATA_STORE_MAX_VOLUMES * sizeof(STRATA_STORE_VOL_ENTRY),
-        STRATA_POOL_TAG);
-    PUCHAR payloadBuf = NULL;
-
-    if (hdrA == NULL || hdrB == NULL || parsed == NULL) {
+    NTSTATUS readStatus = StrataStoreReadBothHeadersLocked(binding);
+    if (!NT_SUCCESS(readStatus)) {
+        PSTRATA_STORE_BINDING detached = NULL;
         if (AllowBootLoad) {
             g_Store.BootLoadAttempted = TRUE;
         }
         /*
          * Unknown on-disk slots cannot stay bound with SlotSeq=0 because LastChanceShutdown would
-         * write SlotSeq=1 below a higher on-disk seq. Attempt zero-buffer invalidation using
-         * preallocated HeaderStage; if that fails, detach ActiveBinding so shutdown stays safe.
+         * write SlotSeq=1 below a higher on-disk seq. Invalidate both slots; if that fails, detach
+         * ActiveBinding so shutdown stays safe.
          */
-        NTSTATUS invSt = StrataStoreInvalidateBothSlotsOnBindingLocked(binding, 0ULL,
-                                                                       g_Global.StorePartitionGuid);
-        g_Store.SlotSeq = 0ULL;
-        g_Store.LastSlot = -1;
-        if (NT_SUCCESS(invSt)) {
-            if (g_Global.StoreInvalidatedByPassthrough) {
-                g_Global.StoreInvalidatedByPassthrough = FALSE;
-                if (!NT_SUCCESS(StrataWriteStoreInvalidatedFlag(0u))) {
-                    WriteRelease(&g_Global.StoreClearInvalidatedRegPending, 1);
-                }
-            }
-        } else {
-            detached = StrataStoreDetachActiveLocked();
-        }
-        g_Store.LastStatus = STATUS_INSUFFICIENT_RESOURCES;
-        goto Cleanup;
-    }
-
-    NTSTATUS readStatus = StrataStoreReadBothHeadersLocked(binding, hdrA, hdrB);
-    if (!NT_SUCCESS(readStatus)) {
-        if (AllowBootLoad) {
-            g_Store.BootLoadAttempted = TRUE;
-        }
-        NTSTATUS invSt = StrataStoreInvalidateBothSlotsOnBindingLocked(binding, 0ULL,
-                                                                       g_Global.StorePartitionGuid);
+        NTSTATUS invSt = StrataStoreWriteConsumedSlotsLocked(binding, STRATA_STORE_SLOT_MASK_BOTH,
+                                                             0ULL, g_Global.StorePartitionGuid);
         g_Store.SlotSeq = 0ULL;
         g_Store.LastSlot = -1;
         if (NT_SUCCESS(invSt)) {
@@ -808,8 +665,13 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
             detached = StrataStoreDetachActiveLocked();
         }
         g_Store.LastStatus = readStatus;
-        goto Cleanup;
+        return detached;
     }
+
+    const STRATA_STORE_SLOT_HEADER *hdrA =
+        (const STRATA_STORE_SLOT_HEADER *)(PVOID)binding->DirStage;
+    const STRATA_STORE_SLOT_HEADER *hdrB =
+        (const STRATA_STORE_SLOT_HEADER *)(PVOID)(binding->DirStage + STRATA_STORE_PAGE_SIZE);
 
     STRATA_I32 loadSlot = -1;
     STRATA_I32 lastSlot = -1;
@@ -828,8 +690,8 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
         if (AllowBootLoad) {
             g_Store.BootLoadAttempted = TRUE;
         }
-        NTSTATUS invStatus = StrataStoreInvalidateBothSlotsOnBindingLocked(
-            binding, maxSeq, g_Global.StorePartitionGuid);
+        NTSTATUS invStatus = StrataStoreWriteConsumedSlotsLocked(
+            binding, STRATA_STORE_SLOT_MASK_BOTH, maxSeq, g_Global.StorePartitionGuid);
         g_Store.LastStatus = invStatus;
         if (NT_SUCCESS(invStatus)) {
             g_Global.StoreInvalidatedByPassthrough = FALSE;
@@ -837,99 +699,97 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
                 WriteRelease(&g_Global.StoreClearInvalidatedRegPending, 1);
             }
         }
-        goto Cleanup;
+        return NULL;
     }
 
     if (!AllowBootLoad || g_Store.BootLoadAttempted) {
         if (loadSlot >= 0) {
             const STRATA_STORE_SLOT_HEADER *staleHdr = (loadSlot == 0) ? hdrA : hdrB;
-            g_Store.LastStatus = StrataStoreInvalidateSlotOnBindingLocked(
-                binding, loadSlot, staleHdr->SlotSeq, g_Global.StorePartitionGuid);
+            ULONG staleMask = (loadSlot == 0) ? STRATA_STORE_SLOT_MASK_A : STRATA_STORE_SLOT_MASK_B;
+            g_Store.LastStatus = StrataStoreWriteConsumedSlotsLocked(
+                binding, staleMask, staleHdr->SlotSeq, g_Global.StorePartitionGuid);
         } else {
             g_Store.LastStatus = STATUS_SUCCESS;
         }
-        goto Cleanup;
+        return NULL;
     }
     g_Store.BootLoadAttempted = TRUE;
 
     if (loadSlot < 0) {
         g_Store.LastStatus = STATUS_SUCCESS;
-        goto Cleanup;
+        return NULL;
     }
 
+    /* Snapshot winning header fields before DirStage is reused for the Directory read. */
     const STRATA_STORE_SLOT_HEADER *winHdr = (loadSlot == 0) ? hdrA : hdrB;
+    ULONG loadSlotMask = (loadSlot == 0) ? STRATA_STORE_SLOT_MASK_A : STRATA_STORE_SLOT_MASK_B;
     ULONG64 slotBase = (loadSlot == 0) ? 0ULL : binding->SlotBytes;
+    ULONG64 winSlotSeq = winHdr->SlotSeq;
+    ULONG winVolumeCount = winHdr->VolumeCount;
+    ULONG64 winDirBytes = winHdr->DirectoryBytes;
+    ULONG64 winPayloadBytes = winHdr->PayloadBytes;
+    UCHAR winPayloadSha256[STRATA_STORE_SHA256_LEN];
+    RtlCopyMemory(winPayloadSha256, winHdr->PayloadSha256, sizeof(winPayloadSha256));
 
-    if (winHdr->VolumeCount == 0u) {
-        g_Store.LastStatus = StrataStoreInvalidateSlotOnBindingLocked(
-            binding, loadSlot, winHdr->SlotSeq, g_Global.StorePartitionGuid);
-        goto Cleanup;
+    if (winVolumeCount == 0u) {
+        g_Store.LastStatus = StrataStoreWriteConsumedSlotsLocked(binding, loadSlotMask, winSlotSeq,
+                                                                 g_Global.StorePartitionGuid);
+        return NULL;
     }
 
-    if (winHdr->VolumeCount > STRATA_STORE_MAX_VOLUMES || winHdr->DirectoryBytes == 0ULL ||
-        winHdr->DirectoryBytes > STRATA_STORE_MAX_DIR_BYTES) {
-        (VOID) StrataStoreInvalidateSlotOnBindingLocked(binding, loadSlot, winHdr->SlotSeq,
-                                                        g_Global.StorePartitionGuid);
-        g_Store.LastStatus = STATUS_DATA_ERROR;
-        goto Cleanup;
+    NTSTATUS status = STATUS_DATA_ERROR;
+    PUCHAR payloadBuf = NULL;
+
+    if (winVolumeCount > STRATA_STORE_MAX_VOLUMES || winDirBytes == 0ULL ||
+        winDirBytes > STRATA_STORE_MAX_DIR_BYTES) {
+        goto FailInvalidate;
     }
 
-    /* Read and hash Directory[0..DirectoryBytes] and Payload[0..PayloadBytes]. */
-    ULONG dirReadLen = (ULONG)winHdr->DirectoryBytes;
-    NTSTATUS status =
-        StrataStoreReadWriteRaw(binding->DeviceObject, binding->FileObject, IRP_MJ_READ,
-                                binding->DirStage, dirReadLen, slotBase + STRATA_STORE_PAGE_SIZE);
+    ULONG dirReadLen = (ULONG)winDirBytes;
+    status = StrataStoreTransferBounceLocked(binding, IRP_MJ_READ, dirReadLen,
+                                             slotBase + STRATA_STORE_PAGE_SIZE);
     if (!NT_SUCCESS(status)) {
-        (VOID) StrataStoreInvalidateSlotOnBindingLocked(binding, loadSlot, winHdr->SlotSeq,
-                                                        g_Global.StorePartitionGuid);
-        g_Store.LastStatus = status;
-        goto Cleanup;
+        goto FailInvalidate;
     }
+    RtlCopyMemory(binding->DirStage, binding->BounceBuffer, dirReadLen);
 
-    if (winHdr->PayloadBytes > 0ULL) {
-        payloadBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)winHdr->PayloadBytes,
-                                             STRATA_POOL_TAG);
+    if (winPayloadBytes > 0ULL) {
+        payloadBuf =
+            (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)winPayloadBytes, STRATA_POOL_TAG);
         if (payloadBuf == NULL) {
-            (VOID) StrataStoreInvalidateSlotOnBindingLocked(binding, loadSlot, winHdr->SlotSeq,
-                                                            g_Global.StorePartitionGuid);
-            g_Store.LastStatus = STATUS_INSUFFICIENT_RESOURCES;
-            goto Cleanup;
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto FailInvalidate;
         }
 
-        ULONG64 payloadBase = slotBase + STRATA_STORE_PAGE_SIZE + winHdr->DirectoryBytes;
+        ULONG64 payloadBase = slotBase + STRATA_STORE_PAGE_SIZE + winDirBytes;
         ULONG64 off = 0ULL;
-        while (off < winHdr->PayloadBytes) {
-            ULONG64 rem = winHdr->PayloadBytes - off;
+        while (off < winPayloadBytes) {
+            ULONG64 rem = winPayloadBytes - off;
             ULONG chunk =
                 (rem < (ULONG64)STRATA_STORE_IO_CHUNK) ? (ULONG)rem : STRATA_STORE_IO_CHUNK;
             status =
-                StrataStoreReadWriteRaw(binding->DeviceObject, binding->FileObject, IRP_MJ_READ,
-                                        binding->BounceBuffer, chunk, payloadBase + off);
+                StrataStoreTransferBounceLocked(binding, IRP_MJ_READ, chunk, payloadBase + off);
             if (!NT_SUCCESS(status)) {
-                (VOID) StrataStoreInvalidateSlotOnBindingLocked(binding, loadSlot, winHdr->SlotSeq,
-                                                                g_Global.StorePartitionGuid);
-                g_Store.LastStatus = status;
-                goto Cleanup;
+                goto FailInvalidate;
             }
             RtlCopyMemory(payloadBuf + off, binding->BounceBuffer, chunk);
             off += chunk;
         }
     }
 
-    if (!StrataStoreVerifyBodySha256(binding->DirStage, winHdr->DirectoryBytes, payloadBuf,
-                                     winHdr->PayloadBytes, winHdr->PayloadSha256)) {
-        (VOID) StrataStoreInvalidateSlotOnBindingLocked(binding, loadSlot, winHdr->SlotSeq,
-                                                        g_Global.StorePartitionGuid);
-        g_Store.LastStatus = STATUS_DATA_ERROR;
-        goto Cleanup;
+    if (!StrataStoreVerifyBodySha256(binding->DirStage, winDirBytes, payloadBuf, winPayloadBytes,
+                                     winPayloadSha256)) {
+        status = STATUS_DATA_ERROR;
+        goto FailInvalidate;
     }
 
-    if (!StrataStoreValidateDirectory(binding->DirStage, winHdr->DirectoryBytes,
-                                      winHdr->VolumeCount, winHdr->PayloadBytes, parsed)) {
-        (VOID) StrataStoreInvalidateSlotOnBindingLocked(binding, loadSlot, winHdr->SlotSeq,
-                                                        g_Global.StorePartitionGuid);
-        g_Store.LastStatus = STATUS_DATA_ERROR;
-        goto Cleanup;
+    /* Stage parsed past page 0 so WriteConsumedSlotsLocked can reuse BounceBuffer[0..4096). */
+    STRATA_STORE_VOL_ENTRY *parsed =
+        (STRATA_STORE_VOL_ENTRY *)(PVOID)(binding->BounceBuffer + STRATA_STORE_PAGE_SIZE);
+    if (!StrataStoreValidateDirectory(binding->DirStage, winDirBytes, winVolumeCount,
+                                      winPayloadBytes, parsed)) {
+        status = STATUS_DATA_ERROR;
+        goto FailInvalidate;
     }
 
     /*
@@ -937,38 +797,35 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
      * and flush media BEFORE clearing RESYNC_REQUIRED on any volume. If invalidation fails, abort
      * load completely so every volume stays on Model 1A resync.
      */
-    status = StrataStoreInvalidateSlotOnBindingLocked(binding, loadSlot, winHdr->SlotSeq,
-                                                      g_Global.StorePartitionGuid);
+    status = StrataStoreWriteConsumedSlotsLocked(binding, loadSlotMask, winSlotSeq,
+                                                 g_Global.StorePartitionGuid);
     if (!NT_SUCCESS(status)) {
+        if (payloadBuf != NULL) {
+            ExFreePoolWithTag(payloadBuf, STRATA_POOL_TAG);
+        }
         g_Store.LastStatus = status;
-        goto Cleanup;
+        return NULL;
     }
 
     StrataStoreFreePendingLocked();
     RtlCopyMemory(g_Store.PendingEntries, parsed,
-                  (SIZE_T)winHdr->VolumeCount * sizeof(STRATA_STORE_VOL_ENTRY));
-    g_Store.PendingCount = winHdr->VolumeCount;
+                  (SIZE_T)winVolumeCount * sizeof(STRATA_STORE_VOL_ENTRY));
+    g_Store.PendingCount = winVolumeCount;
     g_Store.PendingPayload = payloadBuf;
-    g_Store.PendingPayloadBytes = winHdr->PayloadBytes;
-    payloadBuf = NULL;
+    g_Store.PendingPayloadBytes = winPayloadBytes;
     g_Store.LastStatus = STATUS_SUCCESS;
 
     StrataStoreMergeAttachedVolumesLocked();
+    return NULL;
 
-Cleanup:
+FailInvalidate:
     if (payloadBuf != NULL) {
         ExFreePoolWithTag(payloadBuf, STRATA_POOL_TAG);
     }
-    if (parsed != NULL) {
-        ExFreePoolWithTag(parsed, STRATA_POOL_TAG);
-    }
-    if (hdrB != NULL) {
-        ExFreePoolWithTag(hdrB, STRATA_POOL_TAG);
-    }
-    if (hdrA != NULL) {
-        ExFreePoolWithTag(hdrA, STRATA_POOL_TAG);
-    }
-    return detached;
+    (VOID) StrataStoreWriteConsumedSlotsLocked(binding, loadSlotMask, winSlotSeq,
+                                               g_Global.StorePartitionGuid);
+    g_Store.LastStatus = status;
+    return NULL;
 }
 
 /*
@@ -1020,101 +877,107 @@ StrataStoreIsVpbUnmountedOrRaw(_In_ PFILE_OBJECT FileObj)
     return ok;
 }
 
-/*
- * Two-stage partition open outside g_Store.Lock:
- * 1. Probe with FILE_READ_ATTRIBUTES | SYNCHRONIZE (avoids IopMountVolume side effects on
- *    unrelated partitions) to verify disk type, GPT PartitionId/TypeGuid, DO_DIRECT_IO,
- *    16..64 MiB geometry, and fixed non-removable bus.
- * 2. Re-open ONLY the matching store partition with FILE_READ_DATA | FILE_WRITE_DATA |
- *    SYNCHRONIZE, verify both VPB pointers are unmounted or \FileSystem\RAW under the VPB
- *    spinlock, and re-verify identity/geometry on the R/W handle before returning it.
- */
-_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS StrataStoreOpenAndVerify(
-    _In_ PCUNICODE_STRING SymLink, _In_reads_bytes_(16) const UCHAR ExpectedGuid[16],
-    _Outptr_ PFILE_OBJECT *OutFileObject, _Outptr_ PDEVICE_OBJECT *OutDeviceObject,
-    _Out_ PULONG64 OutPartitionBytes, _Out_ PULONG64 OutSlotBytes, _Out_ PBOOLEAN OutGuidMatched)
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
+StrataStoreOpenRawDevice(_In_ PCUNICODE_STRING SymLink, _In_ ACCESS_MASK DesiredAccess,
+                         _In_ ULONG OpenOptions, _In_ BOOLEAN CheckVpb, _Out_ PHANDLE OutFileHandle,
+                         _Outptr_ PFILE_OBJECT *OutFileObject,
+                         _Outptr_ PDEVICE_OBJECT *OutDeviceObject)
 {
-    static const UCHAR kStoreTypeGuid[16] = STRATA_CBT_STORE_TYPE_GUID_BYTES;
-
+    *OutFileHandle = NULL;
     *OutFileObject = NULL;
     *OutDeviceObject = NULL;
-    *OutPartitionBytes = 0ULL;
-    *OutSlotBytes = 0ULL;
-    *OutGuidMatched = FALSE;
 
     OBJECT_ATTRIBUTES objAttr;
     InitializeObjectAttributes(&objAttr, (PUNICODE_STRING)SymLink,
                                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 
-    HANDLE hProbe = NULL;
+    HANDLE hFile = NULL;
     IO_STATUS_BLOCK iosb = {0};
-    NTSTATUS status = ZwOpenFile(&hProbe, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &objAttr, &iosb,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                 FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT);
+    NTSTATUS status =
+        ZwOpenFile(&hFile, DesiredAccess, &objAttr, &iosb,
+                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OpenOptions);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    PFILE_OBJECT probeFile = NULL;
-    status = ObReferenceObjectByHandle(hProbe, FILE_READ_ATTRIBUTES, *IoFileObjectType, KernelMode,
-                                       (PVOID *)&probeFile, NULL);
-    (VOID) ZwClose(hProbe);
+    PFILE_OBJECT fileObj = NULL;
+    status = ObReferenceObjectByHandle(hFile, DesiredAccess & ~SYNCHRONIZE, *IoFileObjectType,
+                                       KernelMode, (PVOID *)&fileObj, NULL);
     if (!NT_SUCCESS(status)) {
+        (VOID) ZwClose(hFile);
         return status;
     }
 
-    if (probeFile->DeviceObject == NULL) {
-        ObDereferenceObject(probeFile);
+    if (fileObj->DeviceObject == NULL) {
+        StrataStoreReleaseRawHandles(NULL, hFile, fileObj);
         return STATUS_NO_SUCH_DEVICE;
     }
 
-    PDEVICE_OBJECT probeDev = IoGetAttachedDeviceReference(probeFile->DeviceObject);
-    if (probeDev == NULL) {
-        ObDereferenceObject(probeFile);
+    if (CheckVpb && !StrataStoreIsVpbUnmountedOrRaw(fileObj)) {
+        StrataStoreReleaseRawHandles(NULL, hFile, fileObj);
+        return STATUS_ACCESS_DENIED;
+    }
+
+    PDEVICE_OBJECT devObj = IoGetAttachedDeviceReference(fileObj->DeviceObject);
+    if (devObj == NULL) {
+        StrataStoreReleaseRawHandles(NULL, hFile, fileObj);
         return STATUS_NO_SUCH_DEVICE;
     }
 
-    if (probeDev->DeviceType != FILE_DEVICE_DISK) {
-        ObDereferenceObject(probeDev);
-        ObDereferenceObject(probeFile);
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+    *OutFileHandle = hFile;
+    *OutFileObject = fileObj;
+    *OutDeviceObject = devObj;
+    return STATUS_SUCCESS;
+}
+
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
+StrataStoreVerifyPartitionDevice(_In_ PDEVICE_OBJECT DevObj, _In_ PFILE_OBJECT FileObj,
+                                 _In_reads_bytes_(16) const UCHAR ExpectedGuid[16],
+                                 _In_ BOOLEAN IsStage2, _Out_ PULONG64 OutPartitionBytes,
+                                 _Out_ PULONG64 OutSlotBytes, _Out_opt_ PBOOLEAN OutGuidMatched)
+{
+    static const UCHAR kStoreTypeGuid[16] = STRATA_CBT_STORE_TYPE_GUID_BYTES;
+
+    *OutPartitionBytes = 0ULL;
+    *OutSlotBytes = 0ULL;
+    if (OutGuidMatched != NULL) {
+        *OutGuidMatched = FALSE;
+    }
+
+    if (DevObj->DeviceType != FILE_DEVICE_DISK) {
+        return IsStage2 ? STATUS_NOT_SUPPORTED : STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
     PARTITION_INFORMATION_EX partInfo = {0};
     ULONG_PTR bytes = 0u;
-    status = StrataStoreSendIoctlRaw(probeDev, probeFile, IOCTL_DISK_GET_PARTITION_INFO_EX, NULL,
-                                     0u, &partInfo, sizeof(partInfo), &bytes);
+    NTSTATUS status = StrataStoreSendIoctlRaw(DevObj, FileObj, IOCTL_DISK_GET_PARTITION_INFO_EX,
+                                              NULL, 0u, &partInfo, sizeof(partInfo), &bytes);
     if (!NT_SUCCESS(status) || bytes < sizeof(partInfo) ||
         partInfo.PartitionStyle != PARTITION_STYLE_GPT ||
         RtlCompareMemory(&partInfo.Gpt.PartitionId, ExpectedGuid, 16u) != 16u) {
-        ObDereferenceObject(probeDev);
-        ObDereferenceObject(probeFile);
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        return IsStage2 ? STATUS_DEVICE_REMOVED : STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
-    *OutGuidMatched = TRUE;
+    if (OutGuidMatched != NULL) {
+        *OutGuidMatched = TRUE;
+    }
 
     if (RtlCompareMemory(&partInfo.Gpt.PartitionType, kStoreTypeGuid, sizeof(kStoreTypeGuid)) !=
         sizeof(kStoreTypeGuid)) {
-        ObDereferenceObject(probeDev);
-        ObDereferenceObject(probeFile);
-        return STATUS_INVALID_PARAMETER;
+        return IsStage2 ? STATUS_DEVICE_REMOVED : STATUS_INVALID_PARAMETER;
     }
 
-    if ((probeDev->Flags & DO_DIRECT_IO) == 0u || probeDev->StackSize <= 0) {
-        ObDereferenceObject(probeDev);
-        ObDereferenceObject(probeFile);
+    if ((DevObj->Flags & DO_DIRECT_IO) == 0u || DevObj->StackSize <= 0 ||
+        (DevObj->SectorSize != 0u && (STRATA_STORE_PAGE_SIZE % DevObj->SectorSize) != 0u)) {
         return STATUS_NOT_SUPPORTED;
     }
 
     GET_LENGTH_INFORMATION lenInfo = {0};
-    status = StrataStoreSendIoctlRaw(probeDev, probeFile, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0u,
+    status = StrataStoreSendIoctlRaw(DevObj, FileObj, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0u,
                                      &lenInfo, sizeof(lenInfo), &bytes);
     ULONG64 slotBytes = 0ULL;
     if (!NT_SUCCESS(status) || bytes < sizeof(lenInfo) || lenInfo.Length.QuadPart <= 0 ||
         !StrataStoreComputeGeometry((ULONG64)lenInfo.Length.QuadPart, &slotBytes)) {
-        ObDereferenceObject(probeDev);
-        ObDereferenceObject(probeFile);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1122,90 +985,86 @@ _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS StrataStore
     propQuery.PropertyId = StorageDeviceProperty;
     propQuery.QueryType = PropertyStandardQuery;
     STORAGE_DEVICE_DESCRIPTOR devDesc = {0};
-    status = StrataStoreSendIoctlRaw(probeDev, probeFile, IOCTL_STORAGE_QUERY_PROPERTY, &propQuery,
+    status = StrataStoreSendIoctlRaw(DevObj, FileObj, IOCTL_STORAGE_QUERY_PROPERTY, &propQuery,
                                      sizeof(propQuery), &devDesc, sizeof(devDesc), &bytes);
     if ((!NT_SUCCESS(status) && status != STATUS_BUFFER_OVERFLOW) ||
         bytes < RTL_SIZEOF_THROUGH_FIELD(STORAGE_DEVICE_DESCRIPTOR, BusType) ||
         devDesc.BusType == BusTypeUsb || devDesc.BusType == BusTypeSd ||
         devDesc.BusType == BusType1394 || devDesc.BusType == BusTypeAtapi ||
         (devDesc.BusType == BusTypeMmc && devDesc.RemovableMedia != FALSE)) {
-        ObDereferenceObject(probeDev);
-        ObDereferenceObject(probeFile);
         return STATUS_ACCESS_DENIED;
     }
 
-    ObDereferenceObject(probeDev);
-    ObDereferenceObject(probeFile);
+    *OutPartitionBytes = (ULONG64)lenInfo.Length.QuadPart;
+    *OutSlotBytes = slotBytes;
+    return STATUS_SUCCESS;
+}
 
-    /* Stage 2: target partition matched; re-open for raw R/W I/O and verify VPB safety. */
+/*
+ * Two-stage partition open outside g_Store.Lock:
+ * 1. Probe with FILE_READ_ATTRIBUTES | SYNCHRONIZE (avoids IopMountVolume side effects on
+ *    unrelated partitions), keeping hProbe open across all Stage 1 IOCTLs.
+ * 2. Re-open ONLY the matching store partition with FILE_READ_DATA | FILE_WRITE_DATA |
+ *    SYNCHRONIZE, verify both VPB pointers are unmounted or \FileSystem\RAW under the VPB
+ *    spinlock, re-verify identity/geometry/sector-size/bus on the R/W handle, and return the
+ *    open OBJ_KERNEL_HANDLE alongside FileObject/DeviceObject.
+ */
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
+StrataStoreOpenAndVerify(_In_ PCUNICODE_STRING SymLink,
+                         _In_reads_bytes_(16) const UCHAR ExpectedGuid[16],
+                         _Out_ PHANDLE OutFileHandle, _Outptr_ PFILE_OBJECT *OutFileObject,
+                         _Outptr_ PDEVICE_OBJECT *OutDeviceObject, _Out_ PULONG64 OutPartitionBytes,
+                         _Out_ PULONG64 OutSlotBytes, _Out_ PBOOLEAN OutGuidMatched)
+{
+    *OutFileHandle = NULL;
+    *OutFileObject = NULL;
+    *OutDeviceObject = NULL;
+    *OutPartitionBytes = 0ULL;
+    *OutSlotBytes = 0ULL;
+    *OutGuidMatched = FALSE;
+
+    HANDLE hProbe = NULL;
+    PFILE_OBJECT probeFile = NULL;
+    PDEVICE_OBJECT probeDev = NULL;
+    NTSTATUS status =
+        StrataStoreOpenRawDevice(SymLink, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, FALSE,
+                                 &hProbe, &probeFile, &probeDev);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    ULONG64 partBytes = 0ULL;
+    ULONG64 slotBytes = 0ULL;
+    status = StrataStoreVerifyPartitionDevice(probeDev, probeFile, ExpectedGuid, FALSE, &partBytes,
+                                              &slotBytes, OutGuidMatched);
+    StrataStoreReleaseRawHandles(probeDev, hProbe, probeFile);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     HANDLE hFile = NULL;
-    IO_STATUS_BLOCK rwIosb = {0};
-    status = ZwOpenFile(&hFile, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, &objAttr, &rwIosb,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
-                            FILE_NO_INTERMEDIATE_BUFFERING);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
     PFILE_OBJECT fileObj = NULL;
-    status = ObReferenceObjectByHandle(hFile, FILE_READ_DATA | FILE_WRITE_DATA, *IoFileObjectType,
-                                       KernelMode, (PVOID *)&fileObj, NULL);
-    (VOID) ZwClose(hFile);
+    PDEVICE_OBJECT devObj = NULL;
+    status = StrataStoreOpenRawDevice(SymLink, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                                      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
+                                          FILE_NO_INTERMEDIATE_BUFFERING,
+                                      TRUE, &hFile, &fileObj, &devObj);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    if (fileObj->DeviceObject == NULL) {
-        ObDereferenceObject(fileObj);
-        return STATUS_NO_SUCH_DEVICE;
+    status = StrataStoreVerifyPartitionDevice(devObj, fileObj, ExpectedGuid, TRUE, &partBytes,
+                                              &slotBytes, NULL);
+    if (!NT_SUCCESS(status)) {
+        StrataStoreReleaseRawHandles(devObj, hFile, fileObj);
+        return status;
     }
 
-    if (!StrataStoreIsVpbUnmountedOrRaw(fileObj)) {
-        ObDereferenceObject(fileObj);
-        return STATUS_ACCESS_DENIED;
-    }
-
-    PDEVICE_OBJECT devObj = IoGetAttachedDeviceReference(fileObj->DeviceObject);
-    if (devObj == NULL) {
-        ObDereferenceObject(fileObj);
-        return STATUS_NO_SUCH_DEVICE;
-    }
-
-    if (devObj->DeviceType != FILE_DEVICE_DISK || (devObj->Flags & DO_DIRECT_IO) == 0u ||
-        devObj->StackSize <= 0) {
-        ObDereferenceObject(devObj);
-        ObDereferenceObject(fileObj);
-        return STATUS_NOT_SUPPORTED;
-    }
-
-    /* Re-verify identity and geometry on the R/W handle to eliminate Stage 1 -> Stage 2 TOCTOU. */
-    PARTITION_INFORMATION_EX rwPartInfo = {0};
-    status = StrataStoreSendIoctlRaw(devObj, fileObj, IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0u,
-                                     &rwPartInfo, sizeof(rwPartInfo), &bytes);
-    if (!NT_SUCCESS(status) || bytes < sizeof(rwPartInfo) ||
-        rwPartInfo.PartitionStyle != PARTITION_STYLE_GPT ||
-        RtlCompareMemory(&rwPartInfo.Gpt.PartitionId, ExpectedGuid, 16u) != 16u ||
-        RtlCompareMemory(&rwPartInfo.Gpt.PartitionType, kStoreTypeGuid, sizeof(kStoreTypeGuid)) !=
-            sizeof(kStoreTypeGuid)) {
-        ObDereferenceObject(devObj);
-        ObDereferenceObject(fileObj);
-        return STATUS_DEVICE_REMOVED;
-    }
-
-    GET_LENGTH_INFORMATION rwLenInfo = {0};
-    status = StrataStoreSendIoctlRaw(devObj, fileObj, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0u,
-                                     &rwLenInfo, sizeof(rwLenInfo), &bytes);
-    if (!NT_SUCCESS(status) || bytes < sizeof(rwLenInfo) || rwLenInfo.Length.QuadPart <= 0 ||
-        !StrataStoreComputeGeometry((ULONG64)rwLenInfo.Length.QuadPart, &slotBytes)) {
-        ObDereferenceObject(devObj);
-        ObDereferenceObject(fileObj);
-        return STATUS_INVALID_PARAMETER;
-    }
-
+    *OutFileHandle = hFile;
     *OutFileObject = fileObj;
     *OutDeviceObject = devObj;
-    *OutPartitionBytes = (ULONG64)rwLenInfo.Length.QuadPart;
+    *OutPartitionBytes = partBytes;
     *OutSlotBytes = slotBytes;
     return STATUS_SUCCESS;
 }
@@ -1234,6 +1093,7 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
         return NT_SUCCESS(status) ? STATUS_OBJECT_NAME_NOT_FOUND : status;
     }
 
+    HANDLE matchedHandle = NULL;
     PFILE_OBJECT matchedFile = NULL;
     PDEVICE_OBJECT matchedDev = NULL;
     ULONG64 partBytes = 0ULL;
@@ -1244,33 +1104,30 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
     for (PWSTR cur = symList; *cur != L'\0'; cur += wcslen(cur) + 1u) {
         UNICODE_STRING sym;
         RtlInitUnicodeString(&sym, cur);
+        HANDLE candHandle = NULL;
         PFILE_OBJECT candFile = NULL;
         PDEVICE_OBJECT candDev = NULL;
         ULONG64 candPartBytes = 0ULL;
         ULONG64 candSlotBytes = 0ULL;
         BOOLEAN guidMatched = FALSE;
 
-        NTSTATUS st = StrataStoreOpenAndVerify(&sym, TargetGuid, &candFile, &candDev,
+        NTSTATUS st = StrataStoreOpenAndVerify(&sym, TargetGuid, &candHandle, &candFile, &candDev,
                                                &candPartBytes, &candSlotBytes, &guidMatched);
         if (guidMatched) {
             guidMatches++;
             if (guidMatches > 1u) {
                 if (NT_SUCCESS(st)) {
-                    ObDereferenceObject(candDev);
-                    ObDereferenceObject(candFile);
+                    StrataStoreReleaseRawHandles(candDev, candHandle, candFile);
                 }
-                if (matchedDev != NULL) {
-                    ObDereferenceObject(matchedDev);
-                    matchedDev = NULL;
-                }
-                if (matchedFile != NULL) {
-                    ObDereferenceObject(matchedFile);
-                    matchedFile = NULL;
-                }
+                StrataStoreReleaseRawHandles(matchedDev, matchedHandle, matchedFile);
+                matchedDev = NULL;
+                matchedHandle = NULL;
+                matchedFile = NULL;
                 findStatus = STATUS_OBJECT_NAME_COLLISION;
                 break;
             }
             if (NT_SUCCESS(st)) {
+                matchedHandle = candHandle;
                 matchedFile = candFile;
                 matchedDev = candDev;
                 partBytes = candPartBytes;
@@ -1280,33 +1137,28 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
                 findStatus = st;
             }
         } else if (NT_SUCCESS(st)) {
-            ObDereferenceObject(candDev);
-            ObDereferenceObject(candFile);
+            StrataStoreReleaseRawHandles(candDev, candHandle, candFile);
         }
     }
     ExFreePoolWithTag(symList, 0u);
 
-    if (!NT_SUCCESS(findStatus) || matchedFile == NULL || matchedDev == NULL) {
-        if (matchedDev != NULL) {
-            ObDereferenceObject(matchedDev);
-        }
-        if (matchedFile != NULL) {
-            ObDereferenceObject(matchedFile);
-        }
+    if (!NT_SUCCESS(findStatus) || matchedHandle == NULL || matchedFile == NULL ||
+        matchedDev == NULL) {
+        StrataStoreReleaseRawHandles(matchedDev, matchedHandle, matchedFile);
         return NT_SUCCESS(findStatus) ? STATUS_OBJECT_NAME_NOT_FOUND : findStatus;
     }
 
     PSTRATA_STORE_BINDING binding = (PSTRATA_STORE_BINDING)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(STRATA_STORE_BINDING), STRATA_POOL_TAG);
     if (binding == NULL) {
-        ObDereferenceObject(matchedDev);
-        ObDereferenceObject(matchedFile);
+        StrataStoreReleaseRawHandles(matchedDev, matchedHandle, matchedFile);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     InitializeListHead(&binding->ListEntry);
     binding->BindGen = (ULONG64)InterlockedIncrement64(&g_Store.NextBindGen);
     binding->State = STRATA_BINDING_CREATING;
+    binding->FileHandle = matchedHandle;
     binding->FileObject = matchedFile;
     binding->DeviceObject = matchedDev;
     binding->PartitionBytes = partBytes;
@@ -1373,8 +1225,8 @@ StrataStoreScanAndBind(_In_reads_bytes_(16) const UCHAR TargetGuid[16], _In_ BOO
         newBinding->State = STRATA_BINDING_RETIRING;
         retireBinding = newBinding;
         status = STATUS_DEVICE_NOT_READY;
-    } else if (newBinding->Removed || newBinding->FileObject == NULL ||
-               newBinding->DeviceObject == NULL) {
+    } else if (newBinding->Removed || newBinding->FileHandle == NULL ||
+               newBinding->FileObject == NULL || newBinding->DeviceObject == NULL) {
         newBinding->State = STRATA_BINDING_RETIRING;
         retireBinding = newBinding;
         status = STATUS_DEVICE_REMOVED;
@@ -1404,11 +1256,8 @@ StrataStoreScanAndBind(_In_reads_bytes_(16) const UCHAR TargetGuid[16], _In_ BOO
     return status;
 }
 
-_Use_decl_annotations_ static VOID StrataStoreProbeWorkItem(WDFWORKITEM WorkItem)
+_IRQL_requires_(PASSIVE_LEVEL) static VOID StrataStoreTryAutoBind(VOID)
 {
-    UNREFERENCED_PARAMETER(WorkItem);
-    InterlockedExchange(&g_Store.ProbePending, 0);
-
     if (g_Global.PassthroughMode || ReadAcquire(&g_Store.Unloading) != 0 ||
         ReadAcquire(&g_Global.ShuttingDown) != 0) {
         return;
@@ -1432,6 +1281,13 @@ _Use_decl_annotations_ static VOID StrataStoreProbeWorkItem(WDFWORKITEM WorkItem
             StrataUnlockStore();
         }
     }
+}
+
+_Use_decl_annotations_ static VOID StrataStoreProbeWorkItem(WDFWORKITEM WorkItem)
+{
+    UNREFERENCED_PARAMETER(WorkItem);
+    InterlockedExchange(&g_Store.ProbePending, 0);
+    StrataStoreTryAutoBind();
 }
 
 _Use_decl_annotations_ static NTSTATUS StrataStoreInterfaceCallback(PVOID NotificationStructure,
@@ -1469,6 +1325,7 @@ _Use_decl_annotations_ static NTSTATUS StrataStoreTargetChangeCallback(PVOID Not
         return STATUS_SUCCESS;
     }
 
+    HANDLE handleToClose = NULL;
     PFILE_OBJECT fileToDeref = NULL;
     PDEVICE_OBJECT devToDeref = NULL;
     BOOLEAN enqueueUnreg = FALSE;
@@ -1478,13 +1335,15 @@ _Use_decl_annotations_ static NTSTATUS StrataStoreTargetChangeCallback(PVOID Not
     if (binding->State != STRATA_BINDING_RETIRING) {
         if (isQueryRemove) {
             /*
-             * Release DeviceObject/FileObject synchronously outside g_Store.Lock before returning
-             * from QUERY_REMOVE, but keep NotifyEntry registered on PendingRemoveList until
-             * REMOVE_COMPLETE or REMOVE_CANCELLED arrives.
+             * Release DeviceObject/FileHandle/FileObject synchronously outside g_Store.Lock before
+             * returning from QUERY_REMOVE, keeping NotifyEntry registered on PendingRemoveList
+             * until REMOVE_COMPLETE or REMOVE_CANCELLED arrives.
              */
             binding->Removed = TRUE;
             devToDeref = binding->DeviceObject;
             binding->DeviceObject = NULL;
+            handleToClose = binding->FileHandle;
+            binding->FileHandle = NULL;
             fileToDeref = binding->FileObject;
             binding->FileObject = NULL;
 
@@ -1501,6 +1360,8 @@ _Use_decl_annotations_ static NTSTATUS StrataStoreTargetChangeCallback(PVOID Not
             binding->Removed = TRUE;
             devToDeref = binding->DeviceObject;
             binding->DeviceObject = NULL;
+            handleToClose = binding->FileHandle;
+            binding->FileHandle = NULL;
             fileToDeref = binding->FileObject;
             binding->FileObject = NULL;
 
@@ -1539,13 +1400,9 @@ _Use_decl_annotations_ static NTSTATUS StrataStoreTargetChangeCallback(PVOID Not
     }
     StrataUnlockStore();
 
-    if (devToDeref != NULL) {
-        ObDereferenceObject(devToDeref);
-    }
-    if (fileToDeref != NULL) {
-        ObDereferenceObject(fileToDeref);
-    }
-    if (enqueueUnreg && g_Store.UnregisterTargetWorkItem != NULL) {
+    StrataStoreReleaseRawHandles(devToDeref, handleToClose, fileToDeref);
+    if (enqueueUnreg && ReadAcquire(&g_Store.Unloading) == 0 &&
+        g_Store.UnregisterTargetWorkItem != NULL) {
         WdfWorkItemEnqueue(g_Store.UnregisterTargetWorkItem);
     }
     if (scheduleProbe) {
@@ -1677,11 +1534,11 @@ _Use_decl_annotations_ VOID StrataStoreUnload(VOID)
     StrataUnlockStore();
 
     StrataStoreRetireList(&toRetire);
-
+    /* Drain UnregisterList before flushing work items so all target callbacks finish first. */
+    StrataStoreDrainUnregisterList();
     if (g_Store.UnregisterTargetWorkItem != NULL) {
         WdfWorkItemFlush(g_Store.UnregisterTargetWorkItem);
     }
-    StrataStoreDrainUnregisterList();
     if (g_Store.ProbeWorkItem != NULL) {
         WdfWorkItemFlush(g_Store.ProbeWorkItem);
     }
@@ -1718,7 +1575,7 @@ _Use_decl_annotations_ VOID StrataStoreFillInfo(STRATA_DRIVER_INFO_OUT *Out)
 
 _Use_decl_annotations_ VOID StrataStoreTryMergeVolume(PSTRATA_VOLUME_CTX Vol)
 {
-    if (!g_Store.Initialized || g_Global.PassthroughMode || !Vol->HasGptPartitionGuid) {
+    if (!g_Store.Initialized || g_Global.PassthroughMode) {
         return;
     }
 
@@ -1733,24 +1590,7 @@ _Use_decl_annotations_ VOID StrataStoreOnCheckin(VOID)
         return;
     }
 
-    UCHAR targetGuid[16] = {0};
-    BOOLEAN shouldScan = FALSE;
-    StrataLockStore();
-    if (g_Global.StoreConfigured && g_Store.ActiveBinding == NULL &&
-        ReadAcquire(&g_Store.Unloading) == 0 && ReadAcquire(&g_Global.ShuttingDown) == 0) {
-        RtlCopyMemory(targetGuid, g_Global.StorePartitionGuid, sizeof(targetGuid));
-        shouldScan = TRUE;
-    }
-    StrataUnlockStore();
-
-    if (shouldScan) {
-        NTSTATUS st = StrataStoreScanAndBind(targetGuid, TRUE);
-        if (!NT_SUCCESS(st) && st != STATUS_OBJECT_NAME_NOT_FOUND) {
-            StrataLockStore();
-            g_Store.LastStatus = st;
-            StrataUnlockStore();
-        }
-    }
+    StrataStoreTryAutoBind();
 
     StrataLockStore();
     /* Close the boot-load window on checkin so a later hot-plug cannot load stale slots. */
@@ -1844,8 +1684,8 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
 
         if (ReadAcquire(&g_Store.Unloading) != 0 || ReadAcquire(&g_Global.ShuttingDown) != 0) {
             status = STATUS_SHUTDOWN_IN_PROGRESS;
-        } else if (newBinding->Removed || newBinding->FileObject == NULL ||
-                   newBinding->DeviceObject == NULL) {
+        } else if (newBinding->Removed || newBinding->FileHandle == NULL ||
+                   newBinding->FileObject == NULL || newBinding->DeviceObject == NULL) {
             status = STATUS_DEVICE_REMOVED;
         } else {
             LONG newLoadSlot = -1;
@@ -1856,8 +1696,8 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
             if (NT_SUCCESS(status) &&
                 (newLoadSlot >= 0 || g_Global.StoreInvalidatedByPassthrough)) {
                 /* Clear stale VALID_SHUTDOWN or passthrough-invalidated slots on the new store. */
-                status = StrataStoreInvalidateBothSlotsOnBindingLocked(newBinding, newSlotSeq,
-                                                                       In->StorePartitionGuid);
+                status = StrataStoreWriteConsumedSlotsLocked(
+                    newBinding, STRATA_STORE_SLOT_MASK_BOTH, newSlotSeq, In->StorePartitionGuid);
             }
             if (NT_SUCCESS(status)) {
                 status = StrataWriteStorePartitionGuid(In->StorePartitionGuid, 0u);
@@ -1867,8 +1707,9 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
                     if (g_Global.StoreInvalidatedByPassthrough &&
                         !StrataStoreGuidEquals(g_Global.StorePartitionGuid,
                                                In->StorePartitionGuid)) {
-                        (VOID) StrataStoreInvalidateBothSlotsOnBindingLocked(
-                            g_Store.ActiveBinding, g_Store.SlotSeq, g_Global.StorePartitionGuid);
+                        (VOID) StrataStoreWriteConsumedSlotsLocked(
+                            g_Store.ActiveBinding, STRATA_STORE_SLOT_MASK_BOTH, g_Store.SlotSeq,
+                            g_Global.StorePartitionGuid);
                     }
                     retireBinding = StrataStoreDetachActiveLocked();
                 }
@@ -1915,8 +1756,9 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
             status = STATUS_SHUTDOWN_IN_PROGRESS;
         } else {
             if (g_Store.ActiveBinding != NULL && !g_Global.PassthroughMode) {
-                (VOID) StrataStoreInvalidateBothSlotsOnBindingLocked(
-                    g_Store.ActiveBinding, g_Store.SlotSeq, g_Global.StorePartitionGuid);
+                (VOID) StrataStoreWriteConsumedSlotsLocked(
+                    g_Store.ActiveBinding, STRATA_STORE_SLOT_MASK_BOTH, g_Store.SlotSeq,
+                    g_Global.StorePartitionGuid);
             }
             retireBinding = StrataStoreDetachActiveLocked();
             StrataStoreDetachPendingRemoveListLocked(&pendingToRetire);
@@ -1988,8 +1830,9 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
             } else if (g_Store.ActiveBinding == NULL) {
                 status = STATUS_DEVICE_NOT_READY;
             } else {
-                status = StrataStoreInvalidateBothSlotsOnBindingLocked(
-                    g_Store.ActiveBinding, g_Store.SlotSeq, g_Global.StorePartitionGuid);
+                status = StrataStoreWriteConsumedSlotsLocked(
+                    g_Store.ActiveBinding, STRATA_STORE_SLOT_MASK_BOTH, g_Store.SlotSeq,
+                    g_Global.StorePartitionGuid);
                 StrataStoreFreePendingLocked();
             }
         }
@@ -2003,6 +1846,20 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
     }
 }
 
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+_Requires_lock_held_(Vol->StateLock) static BOOLEAN
+StrataStoreIsVolumeCleanLocked(_In_ const STRATA_VOLUME_CTX *Vol,
+                               _In_opt_ const STRATA_BITMAP_STATE *State)
+{
+    return (State != NULL && ReadAcquire(&Vol->Suppressed) == 0 &&
+            StrataCbtGetMode(State) == STRATA_MODE_NORMAL &&
+            (StrataCbtQueryFlags(State) &
+             (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) == 0u &&
+            State->CurrentEpochId >= 1ULL && State->CurrentEpochId < STRATA_U64_MAX)
+               ? TRUE
+               : FALSE;
+}
+
 _Success_(return != FALSE) _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static BOOLEAN
 StrataStoreCopyVolumeSlice(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ ULONG64 ExpectedBitmapBytes,
                            _In_ ULONG64 ExpectedEpochId,
@@ -2014,11 +1871,8 @@ StrataStoreCopyVolumeSlice(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ ULONG64 Expected
     StrataLockVolumeState(Vol);
     const STRATA_BITMAP_STATE *state =
         (const STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
-    if (state != NULL && ReadAcquire(&Vol->Suppressed) == 0 &&
-        StrataCbtGetMode(state) == STRATA_MODE_NORMAL &&
-        (StrataCbtQueryFlags(state) &
-         (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) == 0u &&
-        state->BitmapBytes == ExpectedBitmapBytes && state->CurrentEpochId == ExpectedEpochId &&
+    if (StrataStoreIsVolumeCleanLocked(Vol, state) && state->BitmapBytes == ExpectedBitmapBytes &&
+        state->CurrentEpochId == ExpectedEpochId &&
         StrataStoreGuidEquals(Vol->ContinuityId, ExpectedContinuityId)) {
         STRATA_U64 copied = 0ULL;
         if (StrataCbtReadActiveChunk(state, VolOffset, OutBuf, (STRATA_U64)WantBytes, &copied) &&
@@ -2046,10 +1900,7 @@ StrataStoreVerifyShutdownVolumesLocked(_In_ PSTRATA_STORE_BINDING Binding,
         StrataDrainWritePath(vol);
         const STRATA_BITMAP_STATE *state =
             (const STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-        if (state != NULL && ReadAcquire(&vol->Suppressed) == 0 &&
-            StrataCbtGetMode(state) == STRATA_MODE_NORMAL &&
-            (StrataCbtQueryFlags(state) &
-             (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) == 0u &&
+        if (StrataStoreIsVolumeCleanLocked(vol, state) &&
             state->VolumeSizeBytes == DirEntries[i].VolumeSizeBytes &&
             state->BlockCount == DirEntries[i].BlockCount &&
             state->BitmapBytes == Binding->ShutdownVols[i].BitmapBytes &&
@@ -2084,19 +1935,19 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
 
     StrataLockStore();
     PSTRATA_STORE_BINDING binding = g_Store.ActiveBinding;
-    if (binding == NULL || binding->DeviceObject == NULL || binding->FileObject == NULL ||
-        binding->BounceBuffer == NULL || binding->HeaderStage == NULL ||
-        binding->DirStage == NULL || binding->ShutdownVols == NULL ||
-        binding->ShutdownIrp == NULL || binding->ShutdownMdl == NULL ||
-        binding->ShutdownPartialMdl == NULL) {
+    if (binding == NULL || binding->DeviceObject == NULL || binding->FileHandle == NULL ||
+        binding->FileObject == NULL || binding->BounceBuffer == NULL ||
+        binding->HeaderStage == NULL || binding->DirStage == NULL ||
+        binding->ShutdownVols == NULL || binding->ShutdownIrp == NULL ||
+        binding->ShutdownMdl == NULL || binding->ShutdownPartialMdl == NULL) {
         StrataUnlockStore();
         return;
     }
 
     /* Guard against SlotSeq wrap or producing rejected SlotSeq == UINT64_MAX. */
     if (g_Store.SlotSeq >= STRATA_U64_MAX - 1ULL) {
-        NTSTATUS invSt =
-            StrataStoreShutdownInvalidateBothLocked(binding, 0ULL, g_Global.StorePartitionGuid);
+        NTSTATUS invSt = StrataStoreWriteConsumedSlotsLocked(binding, STRATA_STORE_SLOT_MASK_BOTH,
+                                                             0ULL, g_Global.StorePartitionGuid);
         if (NT_SUCCESS(invSt)) {
             g_Store.SlotSeq = 0ULL;
             g_Store.LastSlot = -1;
@@ -2107,96 +1958,98 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
     }
 
     LONG targetSlot = (g_Store.LastSlot == 0) ? 1 : 0;
+    ULONG targetSlotMask = (targetSlot == 0) ? STRATA_STORE_SLOT_MASK_A : STRATA_STORE_SLOT_MASK_B;
     ULONG64 nextSeq = g_Store.SlotSeq + 1ULL;
     ULONG64 slotBase = (targetSlot == 0) ? 0ULL : binding->SlotBytes;
-
-    /* Snapshot up to STRATA_STORE_MAX_VOLUMES referenced WDFDEVICEs under VolumeListLock. */
-    ULONG candCount = 0u;
-    WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
-    for (PLIST_ENTRY e = g_Global.VolumeList.Flink;
-         e != &g_Global.VolumeList && candCount < STRATA_STORE_MAX_VOLUMES; e = e->Flink) {
-        PSTRATA_VOLUME_CTX v = CONTAINING_RECORD(e, STRATA_VOLUME_CTX, ListEntry);
-        WdfObjectReference(v->Device);
-        binding->ShutdownVols[candCount].Device = v->Device;
-        binding->ShutdownVols[candCount].BitmapBytes = 0ULL;
-        binding->ShutdownVols[candCount].AllZero = FALSE;
-        candCount++;
-    }
-    WdfWaitLockRelease(g_Global.VolumeListLock);
 
     RtlZeroMemory(binding->DirStage, STRATA_STORE_MAX_DIR_BYTES);
     STRATA_STORE_VOL_ENTRY *dirEntries = (STRATA_STORE_VOL_ENTRY *)(PVOID)binding->DirStage;
 
     ULONG acceptedCount = 0u;
     ULONG64 rawPayloadUsed = 0ULL;
+    ULONG64 lastId = 0ULL;
 
     /* Pass 1: filter eligible GPT volumes, detect ALL_ZERO clean volumes, and enforce SlotBytes. */
-    for (ULONG i = 0u; i < candCount; i++) {
-        WDFDEVICE dev = binding->ShutdownVols[i].Device;
-        PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(dev);
-        BOOLEAN accepted = FALSE;
-        ULONG64 entryBitmapBytes = 0ULL;
-        BOOLEAN allZero = FALSE;
+    for (;;) {
+        WDFDEVICE batch[STRATA_STORE_VOL_BATCH];
+        ULONG count = StrataSnapshotVolumeBatch(&lastId, batch, RTL_NUMBER_OF(batch));
+        if (count == 0u) {
+            break;
+        }
 
-        StrataLockVolumeState(vol);
-        /* Drain writers that entered before ShuttingDown=1 so Pass 2 sees their dirty bits. */
-        StrataDrainWritePath(vol);
-        STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-        if (state != NULL && vol->HasGptPartitionGuid &&
-            !StrataStoreGuidIsZero(vol->GptPartitionGuid) &&
-            !StrataStoreGuidIsZero(vol->ContinuityId) && ReadAcquire(&vol->Suppressed) == 0 &&
-            StrataCbtGetMode(state) == STRATA_MODE_NORMAL &&
-            (StrataCbtQueryFlags(state) &
-             (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) == 0u &&
-            state->CurrentEpochId >= 1ULL) {
-            BOOLEAN dup = FALSE;
-            for (ULONG j = 0u; j < acceptedCount; j++) {
-                if (StrataStoreGuidEquals(dirEntries[j].GptPartitionGuid, vol->GptPartitionGuid)) {
-                    dup = TRUE;
-                    break;
+        for (ULONG i = 0u; i < count; i++) {
+            WDFDEVICE dev = batch[i];
+            if (acceptedCount >= STRATA_STORE_MAX_VOLUMES) {
+                WdfObjectDereference(dev);
+                continue;
+            }
+
+            PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(dev);
+            BOOLEAN accepted = FALSE;
+            ULONG64 entryBitmapBytes = 0ULL;
+            BOOLEAN allZero = FALSE;
+
+            StrataLockVolumeState(vol);
+            /* Drain writers that entered before ShuttingDown=1 so Pass 2 sees their dirty bits. */
+            StrataDrainWritePath(vol);
+            STRATA_BITMAP_STATE *state =
+                (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
+            if (StrataStoreIsVolumeCleanLocked(vol, state) && vol->HasGptPartitionGuid &&
+                !StrataStoreGuidIsZero(vol->GptPartitionGuid) &&
+                !StrataStoreGuidIsZero(vol->ContinuityId)) {
+                BOOLEAN dup = FALSE;
+                for (ULONG j = 0u; j < acceptedCount; j++) {
+                    if (StrataStoreGuidEquals(dirEntries[j].GptPartitionGuid,
+                                              vol->GptPartitionGuid)) {
+                        dup = TRUE;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    allZero = StrataCbtIsActiveEpochAllZero(state) ? TRUE : FALSE;
+                    if (StrataStoreCanFitEntry(binding->SlotBytes, acceptedCount, rawPayloadUsed,
+                                               state->BitmapBytes,
+                                               allZero ? STRATA_TRUE : STRATA_FALSE)) {
+                        STRATA_STORE_VOL_ENTRY *ent = &dirEntries[acceptedCount];
+                        RtlZeroMemory(ent, sizeof(*ent));
+                        RtlCopyMemory(ent->GptPartitionGuid, vol->GptPartitionGuid, 16u);
+                        RtlCopyMemory(ent->ContinuityId, vol->ContinuityId, 16u);
+                        ent->VolumeSizeBytes = state->VolumeSizeBytes;
+                        ent->BlockCount = state->BlockCount;
+                        ent->CurrentEpochId = state->CurrentEpochId;
+                        ent->Flags = allZero ? STRATA_STORE_VOL_ALL_ZERO : 0u;
+                        ent->Reserved0 = 0u;
+                        ent->BitmapOffset = allZero ? 0ULL : rawPayloadUsed;
+                        ent->BitmapBytes = allZero ? 0ULL : state->BitmapBytes;
+
+                        entryBitmapBytes = state->BitmapBytes;
+                        if (!allZero) {
+                            rawPayloadUsed += state->BitmapBytes;
+                        }
+                        accepted = TRUE;
+                    }
                 }
             }
-            if (!dup) {
-                allZero = StrataCbtIsActiveEpochAllZero(state) ? TRUE : FALSE;
-                if (StrataStoreCanFitEntry(binding->SlotBytes, acceptedCount, rawPayloadUsed,
-                                           state->BitmapBytes,
-                                           allZero ? STRATA_TRUE : STRATA_FALSE)) {
-                    STRATA_STORE_VOL_ENTRY *ent = &dirEntries[acceptedCount];
-                    RtlZeroMemory(ent, sizeof(*ent));
-                    RtlCopyMemory(ent->GptPartitionGuid, vol->GptPartitionGuid, 16u);
-                    RtlCopyMemory(ent->ContinuityId, vol->ContinuityId, 16u);
-                    ent->VolumeSizeBytes = state->VolumeSizeBytes;
-                    ent->BlockCount = state->BlockCount;
-                    ent->CurrentEpochId = state->CurrentEpochId;
-                    ent->Flags = allZero ? STRATA_STORE_VOL_ALL_ZERO : 0u;
-                    ent->Reserved0 = 0u;
-                    ent->BitmapOffset = allZero ? 0ULL : rawPayloadUsed;
-                    ent->BitmapBytes = allZero ? 0ULL : state->BitmapBytes;
+            StrataUnlockVolumeState(vol);
 
-                    entryBitmapBytes = state->BitmapBytes;
-                    if (!allZero) {
-                        rawPayloadUsed += state->BitmapBytes;
-                    }
-                    accepted = TRUE;
-                }
+            if (accepted) {
+                binding->ShutdownVols[acceptedCount].Device = dev;
+                binding->ShutdownVols[acceptedCount].BitmapBytes = entryBitmapBytes;
+                binding->ShutdownVols[acceptedCount].AllZero = allZero;
+                acceptedCount++;
+            } else {
+                WdfObjectDereference(dev);
             }
         }
-        StrataUnlockVolumeState(vol);
-
-        if (accepted) {
-            binding->ShutdownVols[acceptedCount].Device = dev;
-            binding->ShutdownVols[acceptedCount].BitmapBytes = entryBitmapBytes;
-            binding->ShutdownVols[acceptedCount].AllZero = allZero;
-            acceptedCount++;
-        } else {
-            WdfObjectDereference(dev);
+        if (acceptedCount >= STRATA_STORE_MAX_VOLUMES) {
+            break;
         }
     }
 
     /* Even with zero eligible volumes, supersede any prior VALID_SHUTDOWN slot with CONSUMED. */
     if (acceptedCount == 0u) {
-        NTSTATUS cStatus = StrataStoreShutdownWriteConsumedSlotLocked(binding, targetSlot, nextSeq,
-                                                                      g_Global.StorePartitionGuid);
+        NTSTATUS cStatus = StrataStoreWriteConsumedSlotsLocked(binding, targetSlotMask, nextSeq,
+                                                               g_Global.StorePartitionGuid);
         if (NT_SUCCESS(cStatus)) {
             g_Store.SlotSeq = nextSeq;
             g_Store.LastSlot = targetSlot;
@@ -2221,8 +2074,8 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         ULONG dirWriteLen = (ULONG)dirBytes;
         StrataSha256Update(&payloadSha, binding->DirStage, dirWriteLen);
         RtlCopyMemory(binding->BounceBuffer, binding->DirStage, (SIZE_T)dirWriteLen);
-        status =
-            StrataStoreShutdownWriteLocked(binding, dirWriteLen, slotBase + STRATA_STORE_PAGE_SIZE);
+        status = StrataStoreTransferBounceLocked(binding, IRP_MJ_WRITE, dirWriteLen,
+                                                 slotBase + STRATA_STORE_PAGE_SIZE);
     }
 
     ULONG bounceUsed = 0u;
@@ -2251,8 +2104,8 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
 
             if (bounceUsed == STRATA_STORE_IO_CHUNK) {
                 StrataSha256Update(&payloadSha, binding->BounceBuffer, STRATA_STORE_IO_CHUNK);
-                status =
-                    StrataStoreShutdownWriteLocked(binding, STRATA_STORE_IO_CHUNK, diskWriteOff);
+                status = StrataStoreTransferBounceLocked(binding, IRP_MJ_WRITE,
+                                                         STRATA_STORE_IO_CHUNK, diskWriteOff);
                 if (!NT_SUCCESS(status)) {
                     break;
                 }
@@ -2272,13 +2125,13 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
                 RtlZeroMemory(binding->BounceBuffer + bounceUsed, (SIZE_T)(flushLen - bounceUsed));
             }
             StrataSha256Update(&payloadSha, binding->BounceBuffer, flushLen);
-            status = StrataStoreShutdownWriteLocked(binding, flushLen, diskWriteOff);
+            status = StrataStoreTransferBounceLocked(binding, IRP_MJ_WRITE, flushLen, diskWriteOff);
         }
     }
 
     /* Flush directory + payload to media BEFORE writing the VALID_SHUTDOWN header. */
     if (NT_SUCCESS(status)) {
-        status = StrataStoreShutdownFlushLocked(binding);
+        status = StrataStoreFlushLocked(binding);
     }
 
     /* Re-verify AllZero and clean flags/epoch/continuity right before committing VALID_SHUTDOWN. */
@@ -2294,9 +2147,10 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
                                g_Global.StorePartitionGuid, acceptedCount, dirBytes, payloadBytes,
                                payloadDigest);
         RtlCopyMemory(binding->BounceBuffer, binding->HeaderStage, STRATA_STORE_PAGE_SIZE);
-        status = StrataStoreShutdownWriteLocked(binding, STRATA_STORE_PAGE_SIZE, slotBase);
+        status = StrataStoreTransferBounceLocked(binding, IRP_MJ_WRITE, STRATA_STORE_PAGE_SIZE,
+                                                 slotBase);
         if (NT_SUCCESS(status)) {
-            status = StrataStoreShutdownFlushLocked(binding);
+            status = StrataStoreFlushLocked(binding);
         }
     }
 
@@ -2305,8 +2159,8 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         g_Store.LastSlot = targetSlot;
     } else {
         /* Fail closed: supersede any earlier boot's VALID_SHUTDOWN slot with CONSUMED + flush. */
-        NTSTATUS cStatus = StrataStoreShutdownWriteConsumedSlotLocked(binding, targetSlot, nextSeq,
-                                                                      g_Global.StorePartitionGuid);
+        NTSTATUS cStatus = StrataStoreWriteConsumedSlotsLocked(binding, targetSlotMask, nextSeq,
+                                                               g_Global.StorePartitionGuid);
         if (NT_SUCCESS(cStatus)) {
             g_Store.SlotSeq = nextSeq;
             g_Store.LastSlot = targetSlot;

@@ -122,7 +122,8 @@ STRATA_STATIC_ASSERT(sizeof(STRATA_ATOMIC_U64) == 8, "STRATA_ATOMIC_U64 must be 
 extern "C" {
 #endif
 
-STRATA_INLINE STRATA_U64 StrataAtomicLoadU64Relaxed(_In_ const STRATA_ATOMIC_U64 *Target)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_U64
+StrataAtomicLoadU64Relaxed(_In_ const STRATA_ATOMIC_U64 *Target)
 {
 #if defined(_KERNEL_MODE)
     return (STRATA_U64)ReadNoFence64(Target);
@@ -131,7 +132,8 @@ STRATA_INLINE STRATA_U64 StrataAtomicLoadU64Relaxed(_In_ const STRATA_ATOMIC_U64
 #endif
 }
 
-STRATA_INLINE STRATA_U64 StrataAtomicLoadU64Acquire(_In_ const STRATA_ATOMIC_U64 *Target)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_U64
+StrataAtomicLoadU64Acquire(_In_ const STRATA_ATOMIC_U64 *Target)
 {
 #if defined(_KERNEL_MODE)
     return (STRATA_U64)ReadAcquire64(Target);
@@ -140,8 +142,8 @@ STRATA_INLINE STRATA_U64 StrataAtomicLoadU64Acquire(_In_ const STRATA_ATOMIC_U64
 #endif
 }
 
-STRATA_INLINE void StrataAtomicStoreU64Relaxed(_Out_ STRATA_ATOMIC_U64 *Target,
-                                               _In_ STRATA_U64 Value)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
+StrataAtomicStoreU64Relaxed(_Out_ STRATA_ATOMIC_U64 *Target, _In_ STRATA_U64 Value)
 {
 #if defined(_KERNEL_MODE)
     WriteNoFence64(Target, (LONG64)Value);
@@ -150,8 +152,8 @@ STRATA_INLINE void StrataAtomicStoreU64Relaxed(_Out_ STRATA_ATOMIC_U64 *Target,
 #endif
 }
 
-STRATA_INLINE void StrataAtomicStoreU64Release(_Out_ STRATA_ATOMIC_U64 *Target,
-                                               _In_ STRATA_U64 Value)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
+StrataAtomicStoreU64Release(_Out_ STRATA_ATOMIC_U64 *Target, _In_ STRATA_U64 Value)
 {
 #if defined(_KERNEL_MODE)
     WriteRelease64(Target, (LONG64)Value);
@@ -160,8 +162,8 @@ STRATA_INLINE void StrataAtomicStoreU64Release(_Out_ STRATA_ATOMIC_U64 *Target,
 #endif
 }
 
-STRATA_INLINE STRATA_U64 StrataAtomicFetchOrU64AcqRel(_Inout_ STRATA_ATOMIC_U64 *Target,
-                                                      _In_ STRATA_U64 Mask)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_U64
+StrataAtomicFetchOrU64AcqRel(_Inout_ STRATA_ATOMIC_U64 *Target, _In_ STRATA_U64 Mask)
 {
 #if defined(_KERNEL_MODE)
     return (STRATA_U64)InterlockedOr64(Target, (LONG64)Mask);
@@ -170,9 +172,8 @@ STRATA_INLINE STRATA_U64 StrataAtomicFetchOrU64AcqRel(_Inout_ STRATA_ATOMIC_U64 
 #endif
 }
 
-STRATA_INLINE STRATA_BOOL StrataAtomicCompareExchangeU64AcqRel(_Inout_ STRATA_ATOMIC_U64 *Target,
-                                                               _Inout_ STRATA_U64 *Expected,
-                                                               _In_ STRATA_U64 Desired)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_BOOL StrataAtomicCompareExchangeU64AcqRel(
+    _Inout_ STRATA_ATOMIC_U64 *Target, _Inout_ STRATA_U64 *Expected, _In_ STRATA_U64 Desired)
 {
 #if defined(_KERNEL_MODE)
     LONG64 prev = InterlockedCompareExchange64(Target, (LONG64)Desired, (LONG64)(*Expected));
@@ -187,7 +188,8 @@ STRATA_INLINE STRATA_BOOL StrataAtomicCompareExchangeU64AcqRel(_Inout_ STRATA_AT
 #endif
 }
 
-STRATA_INLINE STRATA_I32 StrataAtomicLoadI32Acquire(_In_ const STRATA_ATOMIC_I32 *Target)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_I32
+StrataAtomicLoadI32Acquire(_In_ const STRATA_ATOMIC_I32 *Target)
 {
 #if defined(_KERNEL_MODE)
     return ReadAcquire(Target);
@@ -196,8 +198,8 @@ STRATA_INLINE STRATA_I32 StrataAtomicLoadI32Acquire(_In_ const STRATA_ATOMIC_I32
 #endif
 }
 
-STRATA_INLINE void StrataAtomicStoreI32Relaxed(_Out_ STRATA_ATOMIC_I32 *Target,
-                                               _In_ STRATA_I32 Value)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
+StrataAtomicStoreI32Relaxed(_Out_ STRATA_ATOMIC_I32 *Target, _In_ STRATA_I32 Value)
 {
 #if defined(_KERNEL_MODE)
     WriteNoFence(Target, Value);
@@ -206,8 +208,8 @@ STRATA_INLINE void StrataAtomicStoreI32Relaxed(_Out_ STRATA_ATOMIC_I32 *Target,
 #endif
 }
 
-STRATA_INLINE void StrataAtomicStoreI32Release(_Out_ STRATA_ATOMIC_I32 *Target,
-                                               _In_ STRATA_I32 Value)
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
+StrataAtomicStoreI32Release(_Out_ STRATA_ATOMIC_I32 *Target, _In_ STRATA_I32 Value)
 {
 #if defined(_KERNEL_MODE)
     WriteRelease(Target, Value);
@@ -287,10 +289,13 @@ _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL
 StrataCbtFreezeEpoch(_Inout_ STRATA_BITMAP_STATE *State, _In_ STRATA_U64 ArmToken,
                      _Out_ STRATA_U64 *OutEpochId, _Out_ STRATA_U32 *OutEpochFlags);
 
-_Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL StrataCbtReadFrozenChunk(
-    _In_ const STRATA_BITMAP_STATE *State, _In_ STRATA_U64 EpochId, _In_ STRATA_U64 ByteOffset,
-    _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied) STRATA_U8 *OutBuffer,
-    _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied);
+_Success_(return != STRATA_FALSE) _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL)
+STRATA_BOOL
+StrataCbtReadFrozenChunk(_In_ const STRATA_BITMAP_STATE *State, _In_ STRATA_U64 EpochId,
+                         _In_ STRATA_U64 ByteOffset,
+                         _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied)
+                         STRATA_U8 *OutBuffer,
+                         _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied);
 
 _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL
 StrataCbtAckCommit(_Inout_ STRATA_BITMAP_STATE *State, _In_ STRATA_U64 EpochId);
@@ -317,10 +322,12 @@ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL
 StrataCbtIsActiveEpochAllZero(_In_ const STRATA_BITMAP_STATE *State);
 
 /* Requires StateLock and Mode == NORMAL; reads live active epoch bytes in little-endian order. */
-_Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL) STRATA_BOOL StrataCbtReadActiveChunk(
-    _In_ const STRATA_BITMAP_STATE *State, _In_ STRATA_U64 ByteOffset,
-    _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied) STRATA_U8 *OutBuffer,
-    _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied);
+_Success_(return != STRATA_FALSE) _Must_inspect_result_ _IRQL_requires_max_(PASSIVE_LEVEL)
+STRATA_BOOL
+StrataCbtReadActiveChunk(_In_ const STRATA_BITMAP_STATE *State, _In_ STRATA_U64 ByteOffset,
+                         _Out_writes_bytes_to_opt_(OutCapacity, *OutBytesCopied)
+                         STRATA_U8 *OutBuffer,
+                         _In_ STRATA_U64 OutCapacity, _Out_ STRATA_U64 *OutBytesCopied);
 
 /*
  * Boot-time Model 1B merge under StateLock while live writers may already mark Epochs[activeIdx]:
