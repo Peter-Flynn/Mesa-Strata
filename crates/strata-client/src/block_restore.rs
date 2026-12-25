@@ -1,14 +1,13 @@
 //! Client-side Unix block restore target (`fallocate`/`BLKZEROOUT`/atomic sibling for `--replace`),
 //! `NetClient` transport adapter, and CLI orchestration over `strata_blockio::restore`.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
-use rustix::fs::{FallocateFlags, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FallocateFlags, FileType, Mode, OFlags};
 use rustix::process::{Gid, Uid};
 use strata_blockio::hash::valid_block_size;
 use strata_blockio::pipe::ReadOp;
@@ -22,7 +21,7 @@ use crate::config::{SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp, RestoreMode};
 use crate::net::{NetClient, retry_busy};
 use crate::open_helper::{
-    block_device_size, find_mounts_for_device, flush_bdev_cache, pwrite_all, random_hex, read_mountinfo,
+    block_device_size, clear_nonblock, find_mounts_for_device, flush_bdev_cache, pwrite_all, random_hex, read_mountinfo,
 };
 use crate::restore::{confirm, list_snapshots, select_snapshot};
 
@@ -103,22 +102,40 @@ fn punch_or_zero(file: &File, is_device: bool, offset: u64, len: u64) -> io::Res
     Ok(())
 }
 
-fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
-    let fd = rustix::fs::open(path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
-        .map_err(io::Error::from)
-        .with_context(|| format!("opening block device {}", path.display()))?;
-    let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
-    ensure!(FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice, "{} is not a block device", path.display());
-    let maj = rustix::fs::major(st.st_rdev);
-    let min = rustix::fs::minor(st.st_rdev);
+fn mounted_at(path: &Path, rdev: u64) -> Option<PathBuf> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mounts = read_mountinfo();
-    let dev_mounts = find_mounts_for_device(&mounts, maj, min, &canon);
-    if let Some(m) = dev_mounts.first() {
+    find_mounts_for_device(&mounts, rustix::fs::major(rdev), rustix::fs::minor(rdev), &canon)
+        .first()
+        .map(|m| m.mount_point.clone())
+}
+
+fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
+    let fd =
+        match rustix::fs::open(path, OFlags::RDWR | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::BUSY) => {
+                if let Some(mp) = rustix::fs::stat(path).ok().and_then(|st| mounted_at(path, st.st_rdev)) {
+                    bail!(
+                        "refusing to overwrite mounted block device {} (mounted at {}); unmount it first",
+                        path.display(),
+                        mp.display()
+                    );
+                }
+                bail!("refusing to overwrite busy block device {} (mounted or held exclusively)", path.display());
+            }
+            Err(e) => {
+                return Err(io::Error::from(e)).with_context(|| format!("opening block device {}", path.display()));
+            }
+        };
+    let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    ensure!(FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice, "{} is not a block device", path.display());
+    clear_nonblock(fd.as_fd())?;
+    if let Some(mp) = mounted_at(path, st.st_rdev) {
         bail!(
             "refusing to overwrite mounted block device {} (mounted at {}); unmount it first",
             path.display(),
-            m.mount_point.display()
+            mp.display()
         );
     }
     let dev_size = block_device_size(fd.as_fd())?;
@@ -128,6 +145,26 @@ fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
         path.display()
     );
     flush_bdev_cache(fd.as_fd(), path);
+    Ok(File::from(fd))
+}
+
+fn open_regular_rw(path: &Path, reset_to_size: Option<u64>) -> io::Result<File> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::from_raw_mode(0o666),
+    )
+    .map_err(io::Error::from)?;
+    let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
+    }
+    clear_nonblock(fd.as_fd())?;
+    if let Some(size_bytes) = reset_to_size {
+        // Truncate to 0 after verifying RegularFile so sparse/unwritten regions start zeroed.
+        rustix::fs::ftruncate(&fd, 0).map_err(io::Error::from)?;
+        rustix::fs::ftruncate(&fd, size_bytes).map_err(io::Error::from)?;
+    }
     Ok(File::from(fd))
 }
 
@@ -184,14 +221,30 @@ impl RestoreTarget for UnixRestoreTarget {
             open_device_rw(&self.target_path, size_bytes)
                 .map_err(|e| strata_blockio::Error::Io(io::Error::other(format!("{e:#}"))))?
         } else if delta {
-            OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.target_path)?
+            open_regular_rw(&self.target_path, None)?
         } else if self.atomic_sibling {
             let tmp = temp_sibling_path(&self.target_path);
-            let existing = rustix::fs::stat(&self.target_path).ok();
+            let existing = rustix::fs::statat(rustix::fs::CWD, &self.target_path, AtFlags::SYMLINK_NOFOLLOW)
+                .ok()
+                .filter(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile);
             let mode = existing.as_ref().map_or(0o600, |st| st.st_mode & 0o777);
-            let f = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&tmp)?;
+            let fd = rustix::fs::open(
+                &tmp,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(io::Error::from)?;
             self.cleanup = TempCleanup(Some(tmp.clone()));
             self.final_rename = Some(tmp);
+            let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(strata_blockio::Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a regular file", self.target_path.display()),
+                )));
+            }
+            clear_nonblock(fd.as_fd())?;
+            let f = File::from(fd);
             if rustix::process::geteuid().is_root()
                 && let Some(st) = existing
             {
@@ -203,9 +256,7 @@ impl RestoreTarget for UnixRestoreTarget {
             rustix::fs::ftruncate(&f, size_bytes).map_err(io::Error::from)?;
             f
         } else {
-            let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&self.target_path)?;
-            rustix::fs::ftruncate(&f, size_bytes).map_err(io::Error::from)?;
-            f
+            open_regular_rw(&self.target_path, Some(size_bytes))?
         };
         self.file = Some(file);
         Ok(())
@@ -557,5 +608,39 @@ mod tests {
         let long = PathBuf::from(format!("/tmp/{}", "a".repeat(250)));
         let sib = temp_sibling_path(&long);
         assert!(sib.file_name().unwrap().len() <= LINUX_NAME_MAX);
+    }
+
+    #[test]
+    fn prepare_rejects_symlinks_and_fifos_and_atomic_sibling_ignores_symlink_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.img");
+        std::fs::write(&real, b"hello").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let link = dir.path().join("link.img");
+        symlink(&real, &link).unwrap();
+
+        let fifo = dir.path().join("pipe.fifo");
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+
+        // Full and delta non-sibling restores must reject symlinks and FIFOs without blocking.
+        for (target_path, delta) in [(&link, false), (&link, true), (&fifo, false), (&fifo, true)] {
+            let mut t = UnixRestoreTarget::new(target_path.clone(), false, false);
+            assert!(t.prepare(4096, delta).is_err(), "target={} delta={delta} must fail", target_path.display());
+        }
+        assert!(open_device_rw(&fifo, 4096).is_err(), "open_device_rw must reject FIFO without blocking");
+
+        // atomic_sibling uses SYMLINK_NOFOLLOW: replacing a symlink must not inherit 0644 from target.
+        let mut t = UnixRestoreTarget::new(link.clone(), false, true);
+        t.prepare(4096, false).unwrap();
+        let tmp = t.final_rename.clone().unwrap();
+        let mode = std::fs::symlink_metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        t.finish(4096).unwrap();
+        let replaced_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(replaced_meta.file_type().is_file());
+        assert_eq!(replaced_meta.permissions().mode() & 0o777, 0o600);
     }
 }

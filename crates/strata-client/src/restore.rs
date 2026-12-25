@@ -242,7 +242,7 @@ fn receive(
     match zstatus {
         strata_zfs::ZValidateStatus::Ok => {}
         strata_zfs::ZValidateStatus::Invalid(msg) => {
-            if msg.starts_with("stdout:")
+            if msg.strip_prefix("strata-zvalidate: ").unwrap_or(&msg).starts_with("stdout:")
                 && let Err(e) = recv
             {
                 return Err(anyhow::Error::from(e).context("zfs receive"));
@@ -311,13 +311,14 @@ const NOT_CARRIED: &[&str] = &[
 ];
 
 fn mount_if_mountable(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<()> {
-    if zfs.get_prop(ds, "mounted")?.as_deref() == Some("yes") {
-        return Ok(());
-    }
-    if matches!(zfs.get_prop(ds, "mountpoint")?.as_deref(), Some("legacy" | "none")) {
-        return Ok(());
-    }
-    if zfs.get_prop(ds, "canmount")?.as_deref() == Some("off") {
+    let props = zfs.get_props(ds, &["mounted", "mountpoint", "canmount"])?;
+    let [mounted, mountpoint, canmount] = props.as_slice() else {
+        bail!("zfs get_props returned {} values for {ds}, expected 3", props.len());
+    };
+    if mounted.as_deref() == Some("yes")
+        || matches!(mountpoint.as_deref(), Some("legacy" | "none"))
+        || canmount.as_deref() == Some("off")
+    {
         return Ok(());
     }
     zfs.mount(ds).with_context(|| format!("mounting {ds} after replace"))
@@ -333,10 +334,11 @@ struct ReplaceReport {
 /// here before any mutation), mark `ds` `canmount=noauto`, rename `ds` aside to `old`, rename
 /// `target` into `ds`, promote `ds` if `target` was an incremental clone of `ds` (so `ds`
 /// owns shared history and `zfs destroy -r <old>` succeeds), re-apply `zfs allow` delegations
-/// onto `ds` (rolling back cleanly on failure), carry local properties over (holding
-/// `canmount=noauto` temporarily when `!was_mounted || raw` so `zfs set mountpoint=...` never
-/// auto-mounts), then mount `ds` only if it was previously mounted (deferring any mount error
-/// so `rebase()` always runs first).
+/// onto `ds` (rolling back cleanly on failure), hold `canmount=noauto` on filesystems across
+/// the entire property-carry loop so `zfs set mountpoint=...` never auto-mounts before
+/// `exec=off`/`setuid=off`/etc. are applied, restore `canmount`, then mount `ds` once via
+/// `mount_if_mountable` when `was_mounted && !raw` (deferring any mount error so `rebase()`
+/// always runs first).
 fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyhow::Result<ReplaceReport> {
     if !zfs.exists(ds)? {
         zfs.rename(target, ds)?;
@@ -410,17 +412,13 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyho
     }
     let mut failed = Vec::new();
     let orig_canmount = props.iter().find(|(k, _)| k == "canmount").map(|(_, v)| v.as_str());
-    let temp_noauto = is_fs && (!was_mounted || raw);
+    let temp_noauto = is_fs;
     if temp_noauto {
-        // Suppress OpenZFS auto-mount on `zfs set mountpoint=...` while keeping the dataset
-        // unmounted (`!was_mounted`) or avoiding key-unloaded mount failures (`raw`).
+        // Hold `canmount=noauto` across the entire property-carry loop so `zfs set mountpoint=...`
+        // cannot auto-mount before security properties (`exec=off`, `setuid=off`, etc.) are applied.
         if let Err(e) = zfs.set_props(ds, &[("canmount", "noauto")]) {
             failed.push(format!("canmount=noauto ({e})"));
         }
-    } else if let Some(v) = orig_canmount
-        && let Err(e) = zfs.set_props(ds, &[("canmount", v)])
-    {
-        failed.push(format!("canmount={v} ({e})"));
     }
     for (k, v) in props.iter().filter(|(k, _)| k != "canmount" && !NOT_CARRIED.contains(&k.as_str())) {
         if let Err(e) = zfs.set_props(ds, &[(k, v)]) {
@@ -467,6 +465,19 @@ mod tests {
         assert_eq!(z.get_prop("rpool/home", "mounted").unwrap().as_deref(), Some("no"));
         assert!(!z.local_props("rpool/home").unwrap().iter().any(|(k, _)| k == "canmount"));
         assert_eq!(z.get_prop("rpool/home", "mountpoint").unwrap().as_deref(), Some("/mnt/home"));
+
+        // Mounted filesystem with explicit `canmount=on` and `exec=off` carries all props
+        // and mounts once via `mount_if_mountable`.
+        z.create("rpool/app", &[("canmount", "on"), ("mountpoint", "/mnt/app"), ("exec", "off")]).unwrap();
+        z.mount("rpool/app").unwrap();
+        z.create("rpool/app-restore-g1", &[]).unwrap();
+        z.unmount("rpool/app-restore-g1").unwrap();
+        let rep = replace(&z, "rpool/app", "rpool/app-restore-g1", true, false).unwrap();
+        assert!(rep.not_carried.is_empty(), "{:?}", rep.not_carried);
+        assert!(rep.mount_err.is_none());
+        assert_eq!(z.get_prop("rpool/app", "mounted").unwrap().as_deref(), Some("yes"));
+        assert_eq!(z.get_prop("rpool/app", "canmount").unwrap().as_deref(), Some("on"));
+        assert_eq!(z.get_prop("rpool/app", "exec").unwrap().as_deref(), Some("off"));
 
         let (a, _b) = LocalSock::pair().unwrap();
         let net = NetClient::new(a);

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -10,6 +10,7 @@ use strata_client::net::{NetClient, Settings, serve};
 use strata_client::{backup, interval, restore, spawn};
 use strata_proto::local::LocalSock;
 use strata_proto::msg::{SourceKind, format_snapshots_table};
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(name = "strata", about = "Strata backup client")]
@@ -89,6 +90,17 @@ fn with_net_child<T>(
     res
 }
 
+fn read_seed(
+    cfg: &ClientConfig,
+    creds: Option<&Path>,
+    key_file: Option<&Path>,
+    restore_token: Option<Zeroizing<String>>,
+) -> anyhow::Result<strata_proto::crypto::Ed25519Seed> {
+    let res = cfg.read_seed(creds, key_file, restore_token.as_deref().map(String::as_str));
+    drop(restore_token);
+    res
+}
+
 fn run_backup(
     cfg: &ClientConfig,
     net: &NetClient,
@@ -109,16 +121,21 @@ fn run_backup(
 }
 
 fn main() -> anyhow::Result<()> {
-    // SAFETY: First call in main() during single-threaded startup before spawning any threads.
-    let fds = unsafe { strata_proto::sd::listen_fds() };
-    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
-        .context("disabling core dumps")?;
+    strata_proto::sandbox::disable_core_dumps().context("disabling core dumps")?;
     strata_client::init_logging();
-    let args = Args::parse();
-    match args.cmd {
-        Cmd::NetChild => serve(spawn::net_child_socket()?, None),
+    let Args { config, key_file, restore_token, cmd } = Args::parse();
+    let restore_token = restore_token.map(Zeroizing::new);
+    match cmd {
+        Cmd::NetChild => {
+            drop(restore_token);
+            serve(spawn::net_child_socket()?, None)
+        }
         Cmd::Net => {
-            let cfg = ClientConfig::load(&args.config)?;
+            drop(restore_token);
+            // SAFETY: Single-threaded startup inside `Cmd::Net` before spawning any threads;
+            // kept out of `Cmd::NetChild` so `listen_fds()` never wraps fd 3 before `dup2_cloexec`.
+            let fds = unsafe { strata_proto::sd::listen_fds() };
+            let cfg = ClientConfig::load(&config)?;
             let fd = fds.into_iter().next().context("no connection passed by systemd (Accept=yes)")?;
             let settings = Settings {
                 server: cfg.server.clone(),
@@ -129,10 +146,10 @@ fn main() -> anyhow::Result<()> {
             serve(LocalSock::from_fd(fd), Some(settings))
         }
         Cmd::Backup { source, spawn_net } => {
-            let cfg = ClientConfig::load(&args.config)?;
+            let cfg = ClientConfig::load(&config)?;
             let src = cfg.source(&source)?.clone();
             let creds = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-            let seed = cfg.read_seed(creds.as_deref(), args.key_file.as_deref(), args.restore_token.as_deref())?;
+            let seed = read_seed(&cfg, creds.as_deref(), key_file.as_deref(), restore_token)?;
             let interval = interval::effective_interval_secs(
                 src.interval.as_deref(),
                 src.randomized_delay_sec.as_ref().and_then(|d| d.secs()),
@@ -154,22 +171,22 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Sources => {
-            let cfg = ClientConfig::load(&args.config)?;
-            let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
+            let cfg = ClientConfig::load(&config)?;
+            let seed = read_seed(&cfg, None, key_file.as_deref(), restore_token)?;
             let table = with_net_child(&cfg, seed, restore::sources_table)?;
             print!("{table}");
             Ok(())
         }
         Cmd::Snapshots { source } => {
-            let cfg = ClientConfig::load(&args.config)?;
-            let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
+            let cfg = ClientConfig::load(&config)?;
+            let seed = read_seed(&cfg, None, key_file.as_deref(), restore_token)?;
             let snaps = with_net_child(&cfg, seed, |net| restore::list_snapshots(net, &source))?;
             print!("{}", format_snapshots_table(&snaps));
             Ok(())
         }
         Cmd::Restore { source, snapshot, target, delta, replace, yes, full } => {
-            let cfg = ClientConfig::load(&args.config)?;
-            let seed = cfg.read_seed(None, args.key_file.as_deref(), args.restore_token.as_deref())?;
+            let cfg = ClientConfig::load(&config)?;
+            let seed = read_seed(&cfg, None, key_file.as_deref(), restore_token)?;
             let out = with_net_child(&cfg, seed, |net| {
                 let kind = restore::source_kind(net, &source)?;
                 let is_block = match kind {

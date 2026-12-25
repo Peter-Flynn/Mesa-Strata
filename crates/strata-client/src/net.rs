@@ -14,7 +14,7 @@ use strata_proto::BusyBackoff;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, Role, client_auth_message};
 use strata_proto::fault;
 use strata_proto::hs::{client_handshake, connect_tcp};
-use strata_proto::local::{HASH_CHUNK_MAX, LocalSock, MAX_CLIENT_HASH_RANGE};
+use strata_proto::local::{HASH_CHUNK_MAX, LocalSock, MAX_CLIENT_HASH_RANGE, MAX_LIST_SNAPSHOTS, MAX_LIST_SOURCES};
 use strata_proto::msg::{CommitMeta, ErrorCode, Msg, RestoreMode, SourceKind, ZFS_CHUNK};
 use strata_proto::session::{
     ABORT_WAIT_TIMEOUT, Compression, DEFAULT_IDLE_TIMEOUT, RestoreChunk, RestoreStreamOutcome, Session,
@@ -50,17 +50,8 @@ pub struct Settings {
 
 fn connect_and_auth(st: &Settings, local: &LocalSock) -> strata_proto::Result<(Session, Role)> {
     let tcp = connect_tcp(&st.server)?;
-    // Query parallelism and warm up aws-lc-rs RNG + X25519MLKEM768 KX while still single-threaded
-    // and before seccomp denies open/openat/socket so cgroup/urandom probes never fail post-sandbox.
+    // Query parallelism before seccomp denies open/openat so cgroup/sysfs probes never fail post-sandbox.
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let provider = strata_proto::crypto::default_crypto_provider();
-    provider
-        .secure_random
-        .fill(&mut [0u8; 32])
-        .map_err(|e| std::io::Error::other(format!("crypto RNG warmup failed: {e:?}")))?;
-    for g in &provider.kx_groups {
-        let _ = g.start().map_err(|e| std::io::Error::other(format!("kx group warmup failed: {e}")))?;
-    }
     strata_proto::sandbox::install_net_worker_seccomp(cfg!(feature = "fault-injection"))?;
 
     client_handshake(
@@ -110,6 +101,92 @@ fn err_to_resp(e: &strata_proto::Error) -> CResp {
     }
 }
 
+fn call_rpc(
+    local: &LocalSock,
+    sess: &mut Option<Session>,
+    msg: &Msg,
+    on_ok: impl FnOnce(Msg) -> anyhow::Result<Result<bool, Msg>>,
+) -> anyhow::Result<()> {
+    let s = sess.as_mut().context("Authenticate must succeed first")?;
+    match s.call_or_recover(msg) {
+        Ok(r) => match on_ok(r)? {
+            Ok(true) => {}
+            Ok(false) => *sess = None,
+            Err(unexpected) => {
+                *sess = None;
+                reply(local, msg_to_resp(unexpected))?;
+            }
+        },
+        Err(e) => {
+            if !matches!(e, strata_proto::Error::Remote { .. }) {
+                *sess = None;
+            }
+            reply(local, err_to_resp(&e))?;
+        }
+    }
+    Ok(())
+}
+
+fn reply_list<T>(
+    local: &LocalSock,
+    items: Vec<T>,
+    max: usize,
+    what: &str,
+    map: impl Fn(T) -> CResp,
+) -> anyhow::Result<bool> {
+    if items.len() > max {
+        reply(
+            local,
+            CResp::error(ErrorCode::Validation, format!("server returned too many {what} ({} > {max})", items.len())),
+        )?;
+        return Ok(false);
+    }
+    for i in items {
+        reply(local, map(i))?;
+    }
+    reply(local, CResp::ListEnd)?;
+    Ok(true)
+}
+
+fn reply_ready(local: &LocalSock, server_gen: &mut u64, r: Msg) -> anyhow::Result<Result<bool, Msg>> {
+    match r {
+        r @ (Msg::Ready { .. } | Msg::Busy { .. }) => {
+            if let Msg::Ready { server_gen: g, .. } = &r {
+                *server_gen = *g;
+            }
+            reply(local, ready(r))?;
+            Ok(Ok(true))
+        }
+        other => Ok(Err(other)),
+    }
+}
+
+fn send_hash_range_reply(local: &LocalSock, count: u32, r: Msg) -> anyhow::Result<bool> {
+    match r {
+        Msg::HashRangeReply { hashes } => {
+            if hashes.len() > count as usize {
+                reply(
+                    local,
+                    CResp::error(
+                        ErrorCode::Validation,
+                        format!("server returned {} hashes for requested count {count}", hashes.len()),
+                    ),
+                )?;
+                return Ok(false);
+            }
+            for chunk in hashes.chunks(HASH_CHUNK_MAX) {
+                reply(local, CResp::HashChunk { hashes: chunk.to_vec() })?;
+            }
+            reply(local, CResp::ListEnd)?;
+            Ok(true)
+        }
+        other => {
+            reply(local, msg_to_resp(other))?;
+            Ok(false)
+        }
+    }
+}
+
 fn handle_hash_range(
     local: &LocalSock,
     s: &mut Session,
@@ -119,18 +196,18 @@ fn handle_hash_range(
     start_index: u64,
     count: u32,
 ) -> anyhow::Result<bool> {
+    if count > MAX_CLIENT_HASH_RANGE {
+        reply(
+            local,
+            CResp::error(
+                ErrorCode::BadRequest,
+                format!("HashRange count {count} exceeds maximum {MAX_CLIENT_HASH_RANGE}"),
+            ),
+        )?;
+        return Ok(false);
+    }
     match s.call_or_recover(&Msg::HashRange { source, snapshot, level, start_index, count }) {
-        Ok(Msg::HashRangeReply { hashes }) => {
-            for chunk in hashes.chunks(HASH_CHUNK_MAX) {
-                reply(local, CResp::HashChunk { hashes: chunk.to_vec() })?;
-            }
-            reply(local, CResp::ListEnd)?;
-            Ok(true)
-        }
-        Ok(other) => {
-            reply(local, msg_to_resp(other))?;
-            Ok(false)
-        }
+        Ok(r) => send_hash_range_reply(local, count, r),
         Err(e) => {
             reply(local, err_to_resp(&e))?;
             Ok(false)
@@ -150,11 +227,22 @@ fn abort_resp(res: strata_proto::Result<()>) -> CResp {
     }
 }
 
+fn recv_stream_done(local: &LocalSock) -> anyhow::Result<(bool, Option<u64>)> {
+    let done = local.recv()?.context("ZFS half went away mid-backup")?;
+    if !done.fds.is_empty() {
+        bail!("unexpected descriptor with StreamDone");
+    }
+    match CReq::decode(&done.msg)? {
+        CReq::StreamDone { ok, interval_secs } => Ok((ok, interval_secs)),
+        other => bail!("expected StreamDone, got {other:?}"),
+    }
+}
+
 fn process_write_op(
     op: WriteOp,
     s: &mut Session,
     pipe: &mut Option<File>,
-    pending_cp: &mut Option<(u64, CResp)>,
+    pending_cp: &mut Option<(u64, u64)>,
     fatal_err: &mut Option<CResp>,
 ) {
     match op {
@@ -171,7 +259,7 @@ fn process_write_op(
             }
         }
         WriteOp::Checkpoint { seq } => match s.call_or_recover(&Msg::Checkpoint { seq }) {
-            Ok(Msg::CheckpointAck { seq: ack }) => *pending_cp = Some((seq, CResp::CheckpointAck { seq: ack })),
+            Ok(Msg::CheckpointAck { seq: ack }) => *pending_cp = Some((seq, ack)),
             Ok(other) => {
                 *fatal_err = Some(msg_to_resp(other));
                 *pipe = None;
@@ -193,7 +281,7 @@ fn process_write_op(
 fn drain_one_pipe_op(
     s: &mut Session,
     pipe: &mut Option<File>,
-    pending_cp: &mut Option<(u64, CResp)>,
+    pending_cp: &mut Option<(u64, u64)>,
     fatal_err: &mut Option<CResp>,
 ) {
     let read_res = {
@@ -221,7 +309,7 @@ fn drain_one_pipe_op(
 // or `BlockCheckpoint` on a full 1 MiB pipe. Returns `true` only while the TLS session stays usable.
 fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> anyhow::Result<bool> {
     let mut pipe = Some(pipe_file);
-    let mut pending_cp: Option<(u64, CResp)> = None;
+    let mut pending_cp: Option<(u64, u64)> = None;
     let mut fatal_err: Option<CResp> = None;
 
     loop {
@@ -266,10 +354,9 @@ fn serve_block_write(local: &LocalSock, s: &mut Session, pipe_file: File) -> any
                     return Ok(false);
                 }
                 match pending_cp.take() {
-                    Some((got_seq, resp)) if got_seq == seq => {
-                        let ok = matches!(resp, CResp::CheckpointAck { .. });
-                        reply(local, resp)?;
-                        if !ok {
+                    Some((got_seq, ack)) if got_seq == seq => {
+                        reply(local, CResp::CheckpointAck { seq: ack })?;
+                        if ack != seq {
                             return Ok(false);
                         }
                     }
@@ -369,265 +456,223 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
             CReq::AuthSignature { .. } => bail!("unexpected AuthSignature outside Authenticate"),
             other => {
                 let st = settings.as_ref().context("Init must come first")?;
-                let s = sess.as_mut().context("Authenticate must succeed first")?;
+                if sess.is_none() {
+                    bail!("Authenticate must succeed first");
+                }
                 match other {
                     CReq::Init { .. } | CReq::Authenticate | CReq::AuthSignature { .. } => unreachable!(),
-                    CReq::ListSources => match s.call_or_recover(&Msg::ListSources) {
-                        Ok(Msg::Sources(v)) => {
-                            for i in v {
-                                reply(&local, CResp::Source(i))?;
+                    CReq::ListSources => call_rpc(&local, &mut sess, &Msg::ListSources, |r| match r {
+                        Msg::Sources(v) => Ok(Ok(reply_list(&local, v, MAX_LIST_SOURCES, "sources", CResp::Source)?)),
+                        other => Ok(Err(other)),
+                    })?,
+                    CReq::ListSnapshots { source } => {
+                        call_rpc(&local, &mut sess, &Msg::ListSnapshots { source }, |r| match r {
+                            Msg::Snapshots(v) => {
+                                Ok(Ok(reply_list(&local, v, MAX_LIST_SNAPSHOTS, "snapshots", CResp::Snapshot)?))
                             }
-                            reply(&local, CResp::ListEnd)?;
-                        }
-                        Ok(other) => {
-                            sess = None;
-                            reply(&local, msg_to_resp(other))?;
-                        }
-                        Err(e) => {
-                            if !matches!(e, strata_proto::Error::Remote { .. }) {
-                                sess = None;
-                            }
-                            reply(&local, err_to_resp(&e))?;
-                        }
-                    },
-                    CReq::ListSnapshots { source } => match s.call_or_recover(&Msg::ListSnapshots { source }) {
-                        Ok(Msg::Snapshots(v)) => {
-                            for i in v {
-                                reply(&local, CResp::Snapshot(i))?;
-                            }
-                            reply(&local, CResp::ListEnd)?;
-                        }
-                        Ok(other) => {
-                            sess = None;
-                            reply(&local, msg_to_resp(other))?;
-                        }
-                        Err(e) => {
-                            if !matches!(e, strata_proto::Error::Remote { .. }) {
-                                sess = None;
-                            }
-                            reply(&local, err_to_resp(&e))?;
-                        }
-                    },
+                            other => Ok(Err(other)),
+                        })?
+                    }
                     CReq::Backup { source, kind, raw } => {
                         // Unconditionally disable wire compression for raw encrypted ZFS streams.
-                        s.writer.set_compression(if raw { Compression::Off } else { st.compression });
-                        match s.call_or_recover(&Msg::BeginBackup { source, kind, raw, geometry: None, base_gen: None })
-                        {
-                            Ok(r) => {
-                                if let Msg::Ready { server_gen: g, .. } = &r {
-                                    server_gen = *g;
-                                }
-                                let ok_reply = matches!(r, Msg::Ready { .. } | Msg::Busy { .. });
-                                if !ok_reply {
-                                    sess = None;
-                                }
-                                reply(&local, ready(r))?;
-                            }
-                            Err(e) => {
-                                if !matches!(e, strata_proto::Error::Remote { .. }) {
-                                    sess = None;
-                                }
-                                reply(&local, err_to_resp(&e))?;
-                            }
-                        }
+                        sess.as_mut().unwrap().writer.set_compression(if raw {
+                            Compression::Off
+                        } else {
+                            st.compression
+                        });
+                        call_rpc(
+                            &local,
+                            &mut sess,
+                            &Msg::BeginBackup { source, kind, raw, geometry: None, base_gen: None },
+                            |r| reply_ready(&local, &mut server_gen, r),
+                        )?;
                     }
-                    CReq::CheckBlockHead { source } => match s.call_or_recover(&Msg::CheckBlockHead { source }) {
-                        Ok(Msg::BlockHead { server_gen: g, head, in_progress }) => {
-                            reply(&local, CResp::BlockReady { server_gen: g, head_snapshot: head, in_progress })?;
-                        }
-                        Ok(other) => {
-                            sess = None;
-                            reply(&local, msg_to_resp(other))?;
-                        }
-                        Err(e) => {
-                            if !matches!(e, strata_proto::Error::Remote { .. }) {
-                                sess = None;
+                    CReq::CheckBlockHead { source } => {
+                        call_rpc(&local, &mut sess, &Msg::CheckBlockHead { source }, |r| match r {
+                            Msg::BlockHead { server_gen: g, head, in_progress } => {
+                                reply(&local, CResp::BlockReady { server_gen: g, head_snapshot: head, in_progress })?;
+                                Ok(Ok(true))
                             }
-                            reply(&local, err_to_resp(&e))?;
-                        }
-                    },
+                            other => Ok(Err(other)),
+                        })?
+                    }
                     CReq::BeginBlockBackup { source, geometry, base_gen } => {
-                        s.writer.set_compression(st.compression);
-                        match s.call_or_recover(&Msg::BeginBackup {
-                            source,
-                            kind: SourceKind::Block,
-                            raw: false,
-                            geometry: Some(geometry),
-                            base_gen,
-                        }) {
-                            Ok(Msg::Ready { server_gen: g, head, in_progress, .. }) => {
-                                server_gen = g;
-                                reply(
-                                    &local,
-                                    CResp::BlockReady {
-                                        server_gen: g,
-                                        head_snapshot: head.map(|h| h.name),
-                                        in_progress,
-                                    },
-                                )?;
-                            }
-                            Ok(m @ Msg::Busy { .. }) => reply(&local, msg_to_resp(m))?,
-                            Ok(other) => {
-                                sess = None;
-                                reply(&local, msg_to_resp(other))?;
-                            }
-                            Err(e) => {
-                                if !matches!(e, strata_proto::Error::Remote { .. }) {
-                                    sess = None;
+                        sess.as_mut().unwrap().writer.set_compression(st.compression);
+                        call_rpc(
+                            &local,
+                            &mut sess,
+                            &Msg::BeginBackup {
+                                source,
+                                kind: SourceKind::Block,
+                                raw: false,
+                                geometry: Some(geometry),
+                                base_gen,
+                            },
+                            |r| match r {
+                                Msg::Ready { server_gen: g, head, in_progress, .. } => {
+                                    server_gen = g;
+                                    reply(
+                                        &local,
+                                        CResp::BlockReady {
+                                            server_gen: g,
+                                            head_snapshot: head.map(|h| h.name),
+                                            in_progress,
+                                        },
+                                    )?;
+                                    Ok(Ok(true))
                                 }
-                                reply(&local, err_to_resp(&e))?;
-                            }
-                        }
+                                m @ Msg::Busy { .. } => {
+                                    reply(&local, msg_to_resp(m))?;
+                                    Ok(Ok(true))
+                                }
+                                other => Ok(Err(other)),
+                            },
+                        )?;
                     }
                     CReq::HashRange { source, snapshot, level, start_index, count } => {
-                        if !handle_hash_range(&local, s, source, snapshot, level, start_index, count)? {
-                            sess = None;
+                        if count > MAX_CLIENT_HASH_RANGE {
+                            reply(
+                                &local,
+                                CResp::error(
+                                    ErrorCode::BadRequest,
+                                    format!("HashRange count {count} exceeds maximum {MAX_CLIENT_HASH_RANGE}"),
+                                ),
+                            )?;
+                        } else {
+                            call_rpc(
+                                &local,
+                                &mut sess,
+                                &Msg::HashRange { source, snapshot, level, start_index, count },
+                                |r| Ok(Ok(send_hash_range_reply(&local, count, r)?)),
+                            )?;
                         }
                     }
                     CReq::StartBlockWrite => {
                         let fd = fds.pop().unwrap();
                         reply(&local, CResp::Ok)?;
-                        let alive = serve_block_write(&local, s, File::from(fd))?;
+                        let alive = serve_block_write(&local, sess.as_mut().unwrap(), File::from(fd))?;
                         if !alive {
                             sess = None;
                         }
                     }
                     CReq::BlockCheckpoint { .. } => bail!("BlockCheckpoint without StartBlockWrite"),
                     CReq::BlockCommit { .. } => bail!("BlockCommit without StartBlockWrite"),
-                    CReq::DiscardResume => match s.call_or_recover(&Msg::DiscardResume) {
-                        Ok(r) => {
-                            if let Msg::Ready { server_gen: g, .. } = &r {
-                                server_gen = *g;
-                            }
-                            let ok_reply = matches!(r, Msg::Ready { .. } | Msg::Busy { .. });
-                            if !ok_reply {
-                                sess = None;
-                            }
-                            reply(&local, ready(r))?;
-                        }
-                        Err(e) => {
-                            if !matches!(e, strata_proto::Error::Remote { .. }) {
-                                sess = None;
-                            }
-                            reply(&local, err_to_resp(&e))?;
-                        }
-                    },
+                    CReq::DiscardResume => {
+                        call_rpc(&local, &mut sess, &Msg::DiscardResume, |r| reply_ready(&local, &mut server_gen, r))?
+                    }
                     CReq::Stream => {
                         let fd = fds.pop().unwrap();
                         let mut pipe = File::from(fd);
                         let mut chunk = Msg::ZfsChunk(vec![0u8; ZFS_CHUNK]);
-                        let mut send_err = None;
-                        loop {
-                            let filled = {
-                                let Msg::ZfsChunk(ref mut buf) = chunk else { unreachable!() };
-                                let mut filled = 0;
-                                while filled < ZFS_CHUNK {
-                                    match pipe.read(&mut buf[filled..]) {
-                                        Ok(0) => break,
-                                        Ok(n) => filled += n,
-                                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                        Err(e) => {
-                                            send_err = Some(strata_proto::Error::Io(e));
-                                            break;
+                        let mut pipe_err: Option<std::io::Error> = None;
+                        let mut send_err: Option<strata_proto::Error> = None;
+                        {
+                            let s = sess.as_mut().unwrap();
+                            loop {
+                                let filled = {
+                                    let Msg::ZfsChunk(ref mut buf) = chunk else { unreachable!() };
+                                    let mut filled = 0;
+                                    while filled < ZFS_CHUNK {
+                                        match pipe.read(&mut buf[filled..]) {
+                                            Ok(0) => break,
+                                            Ok(n) => filled += n,
+                                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                            Err(e) => {
+                                                pipe_err = Some(e);
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                if send_err.is_some() || filled == 0 {
+                                    if pipe_err.is_some() || filled == 0 {
+                                        break;
+                                    }
+                                    if filled < ZFS_CHUNK {
+                                        buf.truncate(filled);
+                                    }
+                                    filled
+                                };
+                                if let Err(e) = s.writer.send(&chunk) {
+                                    send_err = Some(e);
                                     break;
                                 }
                                 if filled < ZFS_CHUNK {
-                                    buf.truncate(filled);
+                                    break;
                                 }
-                                filled
-                            };
-                            if let Err(e) = s.writer.send(&chunk) {
+                            }
+                            if pipe_err.is_none()
+                                && send_err.is_none()
+                                && let Err(e) = s.writer.flush()
+                            {
                                 send_err = Some(e);
-                                break;
                             }
-                            if filled < ZFS_CHUNK {
-                                break;
-                            }
-                        }
-                        if send_err.is_none()
-                            && let Err(e) = s.writer.flush()
-                        {
-                            send_err = Some(e);
                         }
                         // Close pipe immediately so `zfs send` sees EPIPE and exits before we wait on StreamDone.
                         drop(pipe);
+                        if let Some(e) = pipe_err {
+                            let _ = recv_stream_done(&local)?;
+                            let _ = sess.as_mut().unwrap().abort_and_wait(ABORT_WAIT_TIMEOUT);
+                            sess = None;
+                            reply(&local, CResp::error(ErrorCode::Internal, format!("reading zfs send pipe: {e}")))?;
+                            continue;
+                        }
                         if let Some(e) = send_err {
-                            let err_resp = recover_write_err(s, e);
-                            let done = local.recv()?.context("ZFS half went away mid-backup")?;
-                            match CReq::decode(&done.msg)? {
-                                CReq::StreamDone { .. } => {}
-                                other => bail!("expected StreamDone, got {other:?}"),
-                            }
+                            let err_resp = recover_write_err(sess.as_mut().unwrap(), e);
+                            let _ = recv_stream_done(&local)?;
                             sess = None;
                             reply(&local, err_resp)?;
                             continue;
                         }
                         fault::point("client.net.streamed");
-                        let done = local.recv()?.context("ZFS half went away mid-backup")?;
-                        match CReq::decode(&done.msg)? {
-                            CReq::StreamDone { ok: true, interval_secs } => {
+                        match recv_stream_done(&local)? {
+                            (true, interval_secs) => {
                                 let commit =
                                     Msg::Commit { generation: server_gen + 1, meta: CommitMeta { interval_secs } };
-                                let r = s.call_or_recover(&commit);
-                                s.writer.set_compression(st.compression);
-                                match r {
-                                    Ok(Msg::Committed { snapshot }) => reply(&local, CResp::Committed { snapshot })?,
-                                    Ok(other) => {
-                                        sess = None;
-                                        reply(&local, msg_to_resp(other))?;
+                                call_rpc(&local, &mut sess, &commit, |r| match r {
+                                    Msg::Committed { snapshot } => {
+                                        reply(&local, CResp::Committed { snapshot })?;
+                                        Ok(Ok(true))
                                     }
-                                    Err(e) => {
-                                        if !matches!(e, strata_proto::Error::Remote { .. }) {
-                                            sess = None;
-                                        }
-                                        reply(&local, err_to_resp(&e))?;
-                                    }
+                                    other => Ok(Err(other)),
+                                })?;
+                                if let Some(s) = sess.as_mut() {
+                                    s.writer.set_compression(st.compression);
                                 }
                             }
-                            CReq::StreamDone { ok: false, .. } => {
-                                let resp = match s.abort_and_wait(ABORT_WAIT_TIMEOUT) {
+                            (false, _) => {
+                                let resp = match sess.as_mut().unwrap().abort_and_wait(ABORT_WAIT_TIMEOUT) {
                                     Ok(()) => CResp::error(ErrorCode::Internal, "zfs send failed; backup aborted"),
                                     Err(e) => err_to_resp(&e),
                                 };
                                 sess = None;
                                 reply(&local, resp)?;
                             }
-                            other => bail!("expected StreamDone, got {other:?}"),
                         }
                     }
                     CReq::StreamDone { .. } => bail!("StreamDone without Stream"),
-                    CReq::Rebase { source, snapshot } => match s.call_or_recover(&Msg::Rebase { source, snapshot }) {
-                        Ok(Msg::Rebased) => reply(&local, CResp::Ok)?,
-                        Ok(other) => {
-                            sess = None;
-                            reply(&local, msg_to_resp(other))?;
-                        }
-                        Err(e) => {
-                            if !matches!(e, strata_proto::Error::Remote { .. }) {
-                                sess = None;
+                    CReq::Rebase { source, snapshot } => {
+                        call_rpc(&local, &mut sess, &Msg::Rebase { source, snapshot }, |r| match r {
+                            Msg::Rebased => {
+                                reply(&local, CResp::Ok)?;
+                                Ok(Ok(true))
                             }
-                            reply(&local, err_to_resp(&e))?;
-                        }
-                    },
+                            other => Ok(Err(other)),
+                        })?
+                    }
                     CReq::Abort => {
-                        let resp = abort_resp(s.abort_and_wait(ABORT_WAIT_TIMEOUT));
+                        let resp = abort_resp(sess.as_mut().unwrap().abort_and_wait(ABORT_WAIT_TIMEOUT));
                         sess = None;
                         reply(&local, resp)?;
                     }
                     CReq::Restore { source, snapshot, from } => {
                         let fd = fds.pop().unwrap();
-                        let (r, alive) = restore(s, fd, source, snapshot, from);
+                        let (r, alive) = restore(sess.as_mut().unwrap(), fd, source, snapshot, from);
                         if !alive {
                             sess = None;
                         }
                         reply(&local, r)?;
                     }
                     CReq::StartBlockRestore { source, snapshot, mode } => {
-                        let ok = block_restore(&local, s, source, snapshot, mode)?;
+                        let ok = block_restore(&local, sess.as_mut().unwrap(), source, snapshot, mode)?;
                         if !ok {
                             sess = None;
                         }
@@ -822,17 +867,32 @@ impl NetClient {
         }
     }
 
-    pub fn list(&self, req: &CReq) -> anyhow::Result<Vec<CResp>> {
+    fn list_bounded(&self, req: &CReq, max_items: usize) -> anyhow::Result<Vec<CResp>> {
         let mut out = Vec::new();
         let mut r = self.call(req)?;
         loop {
             match r {
                 CResp::ListEnd => return Ok(out),
                 CResp::Error { code, message } => bail!("{code:?}: {message}"),
-                other => out.push(other),
+                other => {
+                    if out.len() >= max_items {
+                        bail!("list reply exceeded maximum of {max_items} items");
+                    }
+                    out.push(other);
+                }
             }
             r = self.recv()?;
         }
+    }
+
+    pub fn list(&self, req: &CReq) -> anyhow::Result<Vec<CResp>> {
+        let max_items = match req {
+            CReq::ListSources => MAX_LIST_SOURCES,
+            CReq::ListSnapshots { .. } => MAX_LIST_SNAPSHOTS,
+            CReq::HashRange { count, .. } => (*count as usize).min(MAX_CLIENT_HASH_RANGE as usize),
+            _ => bail!("unexpected non-list request {req:?}"),
+        };
+        self.list_bounded(req, max_items)
     }
 
     pub fn hash_range(
@@ -846,7 +906,7 @@ impl NetClient {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity(count as usize);
+        let mut out = Vec::with_capacity((count as usize).min(MAX_CLIENT_HASH_RANGE as usize));
         let mut cur = start_index;
         let mut rem = count;
         while rem > 0 {
@@ -859,21 +919,89 @@ impl NetClient {
                 count: chunk,
             };
             let mut got = 0u32;
-            for item in self.list(&req)? {
-                match item {
+            let mut r = self.call(&req)?;
+            loop {
+                match r {
+                    CResp::ListEnd => break,
+                    CResp::Error { code, message } => bail!("{code:?}: {message}"),
                     CResp::HashChunk { hashes } => {
-                        got += hashes.len() as u32;
+                        if hashes.is_empty() {
+                            bail!("empty HashChunk in HashRange");
+                        }
+                        let n =
+                            u32::try_from(hashes.len()).map_err(|_| anyhow::anyhow!("HashChunk length overflow"))?;
+                        let next_got = got
+                            .checked_add(n)
+                            .filter(|&g| g <= chunk)
+                            .ok_or_else(|| anyhow::anyhow!("HashRange chunk exceeded requested count {chunk}"))?;
+                        if out.len().checked_add(hashes.len()).is_none_or(|t| t > count as usize) {
+                            bail!("HashRange total exceeded requested count {count}");
+                        }
+                        got = next_got;
                         out.extend(hashes);
                     }
                     other => bail!("unexpected reply in HashRange: {other:?}"),
                 }
+                r = self.recv()?;
             }
-            cur = cur.saturating_add(got as u64);
-            rem = rem.saturating_sub(got);
+            cur = cur.checked_add(u64::from(got)).ok_or_else(|| anyhow::anyhow!("HashRange index overflow"))?;
+            rem -= got;
             if got < chunk {
                 break;
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_proto::msg::SourceInfo;
+
+    #[test]
+    fn hash_range_and_list_enforce_response_bounds() {
+        // 1. Over-long HashRange chunk from untrusted net-child is rejected.
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let _ = peer_sock.recv().unwrap().unwrap();
+            peer_sock.send(&CResp::HashChunk { hashes: vec![[1; 16]; 5] }.encode().unwrap(), &[]).unwrap();
+        });
+        let net = NetClient::new(client_sock);
+        let err = net.hash_range(None, None, 0, 0, 4).unwrap_err();
+        assert!(err.to_string().contains("exceeded requested count"), "{err}");
+        peer.join().unwrap();
+
+        // 2. Empty HashChunk is rejected (prevents infinite empty-chunk DoS).
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let _ = peer_sock.recv().unwrap().unwrap();
+            peer_sock.send(&CResp::HashChunk { hashes: Vec::new() }.encode().unwrap(), &[]).unwrap();
+        });
+        let net = NetClient::new(client_sock);
+        let err = net.hash_range(None, None, 0, 0, 4).unwrap_err();
+        assert!(err.to_string().contains("empty HashChunk"), "{err}");
+        peer.join().unwrap();
+
+        // 3. send_hash_range_reply rejects server replies longer than requested count.
+        let (local, peer) = LocalSock::pair().unwrap();
+        let ok = send_hash_range_reply(&local, 2, Msg::HashRangeReply { hashes: vec![[7; 16]; 3] }).unwrap();
+        assert!(!ok);
+        let resp = CResp::decode(&peer.recv().unwrap().unwrap().msg).unwrap();
+        assert!(matches!(resp, CResp::Error { code: ErrorCode::Validation, .. }), "{resp:?}");
+
+        // 4. list_bounded rejects replies exceeding max_items.
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let _ = peer_sock.recv().unwrap().unwrap();
+            let src = SourceInfo { name: "a".into(), kind: SourceKind::Dataset, snapshots: 0, newest: None };
+            for _ in 0..3 {
+                let _ = peer_sock.send(&CResp::Source(src.clone()).encode().unwrap(), &[]);
+            }
+        });
+        let net = NetClient::new(client_sock);
+        let err = net.list_bounded(&CReq::ListSources, 2).unwrap_err();
+        assert!(err.to_string().contains("exceeded maximum of 2"), "{err}");
+        peer.join().unwrap();
     }
 }

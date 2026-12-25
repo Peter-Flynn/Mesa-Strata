@@ -198,6 +198,40 @@ pub(crate) fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Re
     Ok(())
 }
 
+pub(crate) fn clear_nonblock(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let fl = rustix::fs::fcntl_getfl(fd).map_err(io::Error::from)?;
+    if fl.contains(OFlags::NONBLOCK) {
+        rustix::fs::fcntl_setfl(fd, fl - OFlags::NONBLOCK).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
+fn pwrite_sparse_blocks(out: &File, base_offset: u64, data: &[u8]) -> io::Result<()> {
+    let chunk_size = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
+    let mut off = 0usize;
+    while off < data.len() {
+        while off < data.len() {
+            let end = (off + chunk_size).min(data.len());
+            if !strata_blockio::hash::is_all_zero(&data[off..end]) {
+                break;
+            }
+            off = end;
+        }
+        let run_start = off;
+        while off < data.len() {
+            let end = (off + chunk_size).min(data.len());
+            if strata_blockio::hash::is_all_zero(&data[off..end]) {
+                break;
+            }
+            off = end;
+        }
+        if off > run_start {
+            pwrite_all(out, base_offset + run_start as u64, &data[run_start..off])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn block_device_size(fd: BorrowedFd<'_>) -> io::Result<u64> {
     // SAFETY: `BLKGETSIZE64` writes a single `u64` byte size into the out pointer; `Getter`
     // passes a properly aligned `&mut MaybeUninit<u64>` and only reads it on kernel success.
@@ -368,11 +402,53 @@ impl Drop for MountGuard {
     }
 }
 
+fn open_trusted_root_dir(path: &Path) -> anyhow::Result<OwnedFd> {
+    let dir_fd =
+        rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+            .map_err(io::Error::from)
+            .with_context(|| format!("opening directory {}", path.display()))?;
+    let st = rustix::fs::fstat(&dir_fd).map_err(io::Error::from)?;
+    if st.st_uid != 0 || (st.st_mode & 0o022) != 0 {
+        bail!("refusing untrusted directory {} (uid={}, mode={:04o})", path.display(), st.st_uid, st.st_mode & 0o7777);
+    }
+    Ok(dir_fd)
+}
+
+fn open_trusted_btrfs_parent(subvol_mp: &Path) -> anyhow::Result<OwnedFd> {
+    let dir_fd = open_trusted_root_dir(subvol_mp)?;
+    let fs = rustix::fs::fstatfs(&dir_fd).map_err(io::Error::from)?;
+    if fs.f_type as u64 != BTRFS_SUPER_MAGIC {
+        bail!("{} is not a btrfs filesystem", subvol_mp.display());
+    }
+    Ok(dir_fd)
+}
+
+fn verify_btrfs_snap_dir(parent_fd: BorrowedFd<'_>, name: &str) -> anyhow::Result<()> {
+    if !is_hex_suffix(name, ".strata-file-snap-") {
+        bail!("refusing btrfs snapshot name {name:?}");
+    }
+    let st = rustix::fs::statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(io::Error::from)
+        .with_context(|| format!("statat {name:?}"))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        bail!("btrfs snapshot entry {name:?} is not a directory");
+    }
+    Ok(())
+}
+
+fn delete_btrfs_snap_checked(parent: &Path, name: &str) -> anyhow::Result<()> {
+    let parent_fd = open_trusted_btrfs_parent(parent)?;
+    verify_btrfs_snap_dir(parent_fd.as_fd(), name)?;
+    let snap_path = parent.join(name);
+    let s = snap_path.to_string_lossy();
+    run_tool_retry_busy("btrfs", &["subvolume", "delete", s.as_ref()]).map_err(|e| anyhow::anyhow!(e))
+}
+
 enum CaptureGuard {
     None,
     LvmSnap { snap_lv: String, mount_dir: Option<MountGuard> },
     ZfsSnap { snap: String, mount_dir: Option<MountGuard> },
-    BtrfsSnap { snap_path: PathBuf },
+    BtrfsSnap { parent: PathBuf, name: String },
 }
 
 impl Drop for CaptureGuard {
@@ -392,10 +468,9 @@ impl Drop for CaptureGuard {
                     log::warn!("cleaning up ZFS snapshot {snap}: {e}");
                 }
             }
-            CaptureGuard::BtrfsSnap { snap_path } => {
-                let s = snap_path.to_string_lossy();
-                if let Err(e) = run_tool_retry_busy("btrfs", &["subvolume", "delete", s.as_ref()]) {
-                    log::warn!("cleaning up btrfs snapshot {}: {e}", snap_path.display());
+            CaptureGuard::BtrfsSnap { parent, name } => {
+                if let Err(e) = delete_btrfs_snap_checked(parent, name) {
+                    log::warn!("cleaning up btrfs snapshot {}: {e:#}", parent.join(name).display());
                 }
             }
         }
@@ -704,21 +779,25 @@ fn copy_frozen_device(
     // Open dev (O_DIRECT to bypass stale bdev page cache), verify it still points to `rdev`,
     // size the anonymous buffer (verifying it is not backed by `rdev`), and allocate the read
     // buffer before FIFREEZE so nothing blocks on a frozen filesystem.
-    let (dev, mut direct_io) =
-        match rustix::fs::open(dev_path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECT, Mode::empty()) {
-            Ok(fd) => (File::from(fd), true),
-            Err(Errno::INVAL) => {
-                let fd = rustix::fs::open(dev_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
-                    .map_err(io::Error::from)
-                    .with_context(|| format!("opening {}", dev_path.display()))?;
-                (File::from(fd), false)
-            }
-            Err(e) => return Err(io::Error::from(e)).with_context(|| format!("opening {}", dev_path.display())),
-        };
+    let (dev, mut direct_io) = match rustix::fs::open(
+        dev_path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::DIRECT,
+        Mode::empty(),
+    ) {
+        Ok(fd) => (File::from(fd), true),
+        Err(Errno::INVAL) => {
+            let fd = rustix::fs::open(dev_path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())
+                .map_err(io::Error::from)
+                .with_context(|| format!("opening {}", dev_path.display()))?;
+            (File::from(fd), false)
+        }
+        Err(e) => return Err(io::Error::from(e)).with_context(|| format!("opening {}", dev_path.display())),
+    };
     let dev_st = rustix::fs::fstat(&dev).map_err(io::Error::from)?;
     if FileType::from_raw_mode(dev_st.st_mode) != FileType::BlockDevice || dev_st.st_rdev != rdev {
         bail!("device {} changed while opening for frozen copy", dev_path.display());
     }
+    clear_nonblock(dev.as_fd())?;
     let out = create_anon_buffer().context("allocating anonymous snapshot buffer")?;
     let out_st = rustix::fs::fstat(&out).map_err(io::Error::from)?;
     if out_st.st_dev == rdev {
@@ -746,9 +825,7 @@ fn copy_frozen_device(
             match rustix::io::pread(&dev, &mut buf[..want], copied) {
                 Ok(0) => bail!("unexpected EOF reading {} at offset {copied}/{size_bytes}", dev_path.display()),
                 Ok(n) => {
-                    if !strata_blockio::hash::is_all_zero(&buf[..n]) {
-                        pwrite_all(&out, copied, &buf[..n])?;
-                    }
+                    pwrite_sparse_blocks(&out, copied, &buf[..n])?;
                     copied += n as u64;
                 }
                 Err(Errno::INTR) => continue,
@@ -849,11 +926,41 @@ fn parse_stale_zfs_snaps(out: &str) -> Vec<String> {
     res
 }
 
+fn sweep_stale_btrfs_under(mount_point: &Path) {
+    let Ok(parent_fd) = open_trusted_btrfs_parent(mount_point) else {
+        return;
+    };
+    let Ok(dir) = rustix::fs::Dir::read_from(&parent_fd) else {
+        return;
+    };
+    for entry in dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if !is_hex_suffix(name, ".strata-file-snap-") {
+            continue;
+        }
+        if verify_btrfs_snap_dir(parent_fd.as_fd(), name).is_err() {
+            continue;
+        }
+        let snap_path = mount_point.join(name);
+        log::warn!("sweeping stale btrfs snapshot {}", snap_path.display());
+        let s = snap_path.to_string_lossy();
+        if let Err(e) = run_tool_retry_busy("btrfs", &["subvolume", "delete", s.as_ref()]) {
+            log::warn!("sweeping stale btrfs snapshot {}: {e}", snap_path.display());
+        }
+    }
+}
+
 fn sweep_stale_mounts() {
     let mut swept_zfs = HashSet::new();
     let mut swept_lvm = HashSet::new();
-    for entry in read_mountinfo().into_iter().rev() {
-        let Some(kind) = stale_open_target(&entry) else {
+    let mounts = read_mountinfo();
+    for entry in mounts.iter().rev() {
+        let Some(kind) = stale_open_target(entry) else {
             continue;
         };
         log::warn!("sweeping stale strata-open mount {}", entry.mount_point.display());
@@ -904,6 +1011,13 @@ fn sweep_stale_mounts() {
             }
         }
     }
+    let mut swept_btrfs_mps = HashSet::new();
+    for entry in &mounts {
+        if entry.fs_type != "btrfs" || !swept_btrfs_mps.insert(entry.mount_point.clone()) {
+            continue;
+        }
+        sweep_stale_btrfs_under(&entry.mount_point);
+    }
 }
 
 fn is_thin_lvm_lv(origin: &str) -> bool {
@@ -932,13 +1046,14 @@ struct Captured {
 }
 
 fn open_checked_block_device(path: &Path, flush: bool) -> anyhow::Result<(OwnedFd, u64, u64)> {
-    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())
         .map_err(io::Error::from)
         .with_context(|| format!("opening {}", path.display()))?;
     let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::BlockDevice {
         bail!("{} is not a block device", path.display());
     }
+    clear_nonblock(fd.as_fd())?;
     sysfs::check_not_removable_bus(st.st_rdev)?;
     if flush {
         flush_bdev_cache(fd.as_fd(), path);
@@ -1160,13 +1275,19 @@ fn open_live_file_nofollow(path: &Path) -> anyhow::Result<(OwnedFd, rustix::fs::
     }
 
     let parent_fd = stack.last().map_or(root_fd.as_fd(), |(_, fd)| fd.as_fd());
-    let fd = rustix::fs::openat(parent_fd, leaf, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-        .map_err(io::Error::from)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let fd = rustix::fs::openat(
+        parent_fd,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+    .with_context(|| format!("opening {}", path.display()))?;
     let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         bail!("{} is not a regular file", path.display());
     }
+    clear_nonblock(fd.as_fd())?;
     let mut resolved = PathBuf::from("/");
     for (seg, _) in &stack {
         resolved.push(seg);
@@ -1195,13 +1316,19 @@ fn open_regular_under_root(root_dir: &Path, rel: &Path) -> anyhow::Result<(Owned
             .map_err(io::Error::from)
             .with_context(|| format!("traversing {} under {}", rel.display(), root_dir.display()))?;
     }
-    let fd = rustix::fs::openat(&dir_fd, *leaf, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-        .map_err(io::Error::from)
-        .with_context(|| format!("opening {} under {}", rel.display(), root_dir.display()))?;
+    let fd = rustix::fs::openat(
+        &dir_fd,
+        *leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+    .with_context(|| format!("opening {} under {}", rel.display(), root_dir.display()))?;
     let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         bail!("{} under {} is not a regular file", rel.display(), root_dir.display());
     }
+    clear_nonblock(fd.as_fd())?;
     Ok((fd, st))
 }
 
@@ -1344,12 +1471,16 @@ fn capture_file_btrfs(
     pre_meta: FileStatMeta,
     unreliable_mtime: bool,
 ) -> anyhow::Result<Captured> {
-    let snap_path = subvol_mp.join(format!(".strata-file-snap-{}", random_hex(8)));
+    // Only place temporary btrfs snapshots inside a root-owned, non-group/world-writable btrfs
+    // mountpoint so unprivileged users cannot swap `.strata-file-snap-*` with a symlink before cleanup.
+    let _parent_fd = open_trusted_btrfs_parent(subvol_mp)?;
+    let snap_name = format!(".strata-file-snap-{}", random_hex(8));
+    let snap_path = subvol_mp.join(&snap_name);
     let src_s = subvol_mp.to_string_lossy();
     let dst_s = snap_path.to_string_lossy();
     run_tool("btrfs", &["subvolume", "snapshot", "-r", src_s.as_ref(), dst_s.as_ref()])
         .map_err(|e| anyhow::anyhow!(e))?;
-    let guard = CaptureGuard::BtrfsSnap { snap_path: snap_path.clone() };
+    let guard = CaptureGuard::BtrfsSnap { parent: subvol_mp.to_path_buf(), name: snap_name };
     finish_file_snapshot(&snap_path, rel, pre_meta, unreliable_mtime, guard)
 }
 
@@ -1855,5 +1986,73 @@ rpool/vms@strata-file-zz
             let c2 = OpenClient::Socket(sock2);
             assert!(c2.open("vm1", cfg.source("vm1").unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn fifo_leaf_rejected_without_blocking_and_nonblock_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.fifo");
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+
+        assert!(open_live_file(&fifo).is_err());
+        assert!(open_regular_under_root(dir.path(), Path::new("pipe.fifo")).is_err());
+        assert!(open_checked_block_device(&fifo, false).is_err());
+
+        let reg = dir.path().join("ok.img");
+        std::fs::write(&reg, b"data").unwrap();
+        let live = open_live_file(&reg).unwrap();
+        assert!(!rustix::fs::fcntl_getfl(&live.fd).unwrap().contains(OFlags::NONBLOCK));
+        let (sub_fd, _) = open_regular_under_root(dir.path(), Path::new("ok.img")).unwrap();
+        assert!(!rustix::fs::fcntl_getfl(&sub_fd).unwrap().contains(OFlags::NONBLOCK));
+    }
+
+    #[test]
+    fn btrfs_trust_checks_and_sparse_subchunk_copy() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_snap = dir.path().join(".strata-file-snap-0123abcd");
+        std::fs::create_dir(&real_snap).unwrap();
+        let link_snap = dir.path().join(".strata-file-snap-deadbeef");
+        symlink(&real_snap, &link_snap).unwrap();
+        let file_snap = dir.path().join(".strata-file-snap-cafebabe");
+        std::fs::write(&file_snap, b"x").unwrap();
+
+        let dir_fd = rustix::fs::open(
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-0123abcd").is_ok());
+        assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-deadbeef").is_err(), "symlink must fail");
+        assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-cafebabe").is_err(), "regular file must fail");
+        assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-nothex").is_err());
+        assert!(capture_file_btrfs(dir.path(), Path::new("a"), EMPTY_STAT, false).is_err());
+        if !rustix::process::geteuid().is_root() {
+            assert!(open_trusted_root_dir(dir.path()).is_err());
+        }
+        let link_root = dir.path().join("root-link");
+        symlink("/", &link_root).unwrap();
+        assert!(open_trusted_root_dir(&link_root).is_err());
+
+        // Sparse 64 KiB sub-chunk copy writes non-zero blocks and leaves zero blocks as holes.
+        let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
+        let mut src_buf = vec![0u8; bs * 4];
+        src_buf[10] = 0x5A;
+        src_buf[bs * 2 + 20] = 0xA5;
+        let out = create_anon_buffer().unwrap();
+        out.set_len(src_buf.len() as u64).unwrap();
+        pwrite_sparse_blocks(&out, 0, &src_buf).unwrap();
+        let mut got = vec![0u8; src_buf.len()];
+        let mut off = 0u64;
+        while (off as usize) < got.len() {
+            let n = rustix::io::pread(&out, &mut got[off as usize..], off).unwrap();
+            assert!(n > 0);
+            off += n as u64;
+        }
+        assert_eq!(got, src_buf);
+        assert_eq!(rustix::fs::seek(&out, rustix::fs::SeekFrom::Data(bs as u64)).unwrap(), (bs * 2) as u64);
+        assert_eq!(rustix::fs::seek(&out, rustix::fs::SeekFrom::Data((bs * 3) as u64)), Err(Errno::NXIO));
     }
 }

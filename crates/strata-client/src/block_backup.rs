@@ -132,17 +132,25 @@ struct FileResyncSource<'a> {
     is_block_dev: bool,
     is_regular_file: bool,
     seek_data_unsupported: bool,
+    known_zero_from: u64,
+    known_zero_until: u64,
 }
 
 impl FileResyncSource<'_> {
     fn new(file: &File, allow_short_eof: bool) -> FileResyncSource<'_> {
         let file_type = rustix::fs::fstat(file).ok().map(|st| FileType::from_raw_mode(st.st_mode));
+        let is_regular_file = file_type == Some(FileType::RegularFile);
+        if is_regular_file {
+            let _ = rustix::fs::fadvise(file, 0, None, Advice::Sequential);
+        }
         FileResyncSource {
             file,
             allow_short_eof,
             is_block_dev: file_type == Some(FileType::BlockDevice),
-            is_regular_file: file_type == Some(FileType::RegularFile),
+            is_regular_file,
             seek_data_unsupported: false,
+            known_zero_from: 0,
+            known_zero_until: 0,
         }
     }
 }
@@ -158,15 +166,32 @@ impl ResyncSource for FileResyncSource<'_> {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| strata_blockio::Error::InvalidGeometry("is_zero_range offset overflow".into()))?;
+        if !self.allow_short_eof && offset >= self.known_zero_from && end <= self.known_zero_until {
+            return Ok(true);
+        }
         if i64::try_from(offset).is_err() {
             return Ok(false);
         }
         // `read_at` uses `pread` (offset-independent), and `strata-open` drops its fd right after
         // passing it, so advancing the open file description offset via `SEEK_DATA` is unshared.
+        // Only cache the discovered hole span on immutable snapshots (`!allow_short_eof`) so
+        // concurrent writes into a live file's hole are never skipped.
         loop {
             match rustix::fs::seek(self.file, rustix::fs::SeekFrom::Data(offset)) {
-                Ok(next_data) => return Ok(next_data >= end),
-                Err(rustix::io::Errno::NXIO) => return Ok(true),
+                Ok(next_data) => {
+                    if !self.allow_short_eof && next_data > offset {
+                        self.known_zero_from = offset;
+                        self.known_zero_until = next_data;
+                    }
+                    return Ok(next_data >= end);
+                }
+                Err(rustix::io::Errno::NXIO) => {
+                    if !self.allow_short_eof {
+                        self.known_zero_from = offset;
+                        self.known_zero_until = u64::MAX;
+                    }
+                    return Ok(true);
+                }
                 Err(rustix::io::Errno::INVAL | rustix::io::Errno::SPIPE | rustix::io::Errno::OPNOTSUPP) => {
                     self.seek_data_unsupported = true;
                     return Ok(false);
@@ -297,13 +322,15 @@ pub fn backup_block(
         && !force_resync
         && meta == cache.meta
         && older_than_one_tick(&meta, SystemTime::now())
-        && let Ok((server_gen, head_snapshot, in_progress)) = check_block_head(net, source)
-        && !in_progress
-        && server_gen == cache.server_gen
-        && head_snapshot.as_deref() == Some(cache.head_snapshot.as_str())
     {
-        log::info!("{source}: unchanged since gen {}; skipping backup", cache.server_gen);
-        return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
+        let (server_gen, head_snapshot, in_progress) = check_block_head(net, source)?;
+        if !in_progress
+            && server_gen == cache.server_gen
+            && head_snapshot.as_deref() == Some(cache.head_snapshot.as_str())
+        {
+            log::info!("{source}: unchanged since gen {}; skipping backup", cache.server_gen);
+            return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
+        }
     }
 
     let opened = open_client.open(source, src)?;
@@ -454,15 +481,15 @@ mod tests {
     use std::io::{Seek, SeekFrom, Write};
 
     #[test]
-    fn seek_data_detects_sparse_holes_and_trailing_enxio() {
+    fn seek_data_detects_sparse_holes_caches_snapshots_and_skips_cache_on_live_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sparse.img");
         let mut f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
         let mb = 1024 * 1024u64;
-        // Write at 0..4 KiB and 2 MiB..2 MiB+4 KiB; leave 1 MiB..2 MiB and 3 MiB..4 MiB sparse.
-        f.set_len(4 * mb).unwrap();
+        // Write at 0..4 KiB and 4 MiB..4 MiB+4 KiB; leave 1 MiB..4 MiB and 5 MiB..6 MiB sparse.
+        f.set_len(6 * mb).unwrap();
         f.write_all(&[0x5Au8; 4096]).unwrap();
-        f.seek(SeekFrom::Start(2 * mb)).unwrap();
+        f.seek(SeekFrom::Start(4 * mb)).unwrap();
         f.write_all(&[0xA5u8; 4096]).unwrap();
         f.sync_all().unwrap();
 
@@ -470,8 +497,24 @@ mod tests {
         let mut src = FileResyncSource::new(&ro, false);
         assert!(!src.is_zero_range(0, mb).unwrap());
         assert!(src.is_zero_range(mb, mb).unwrap());
-        assert!(!src.is_zero_range(2 * mb, mb).unwrap());
-        assert!(src.is_zero_range(3 * mb, mb).unwrap(), "trailing sparse hole must return Ok(true) via ENXIO");
+        assert_eq!(src.known_zero_until, 4 * mb);
+        assert!(src.is_zero_range(2 * mb, mb).unwrap());
+        assert!(src.is_zero_range(3 * mb, mb).unwrap());
+        assert!(!src.is_zero_range(4 * mb, mb).unwrap());
+        assert!(src.is_zero_range(5 * mb, mb).unwrap(), "trailing sparse hole must return Ok(true) via ENXIO");
+        assert_eq!(src.known_zero_until, u64::MAX);
+        // Out-of-order check before `known_zero_from` must not falsely report data as zero.
+        assert!(!src.is_zero_range(0, mb).unwrap());
+
+        // Live-file mode (`allow_short_eof = true`) must never cache `known_zero_until` so a
+        // concurrent write into a previously sparse range is detected immediately.
+        let mut live = FileResyncSource::new(&ro, true);
+        assert!(live.is_zero_range(mb, mb).unwrap());
+        assert_eq!(live.known_zero_until, 0);
+        f.seek(SeekFrom::Start(2 * mb)).unwrap();
+        f.write_all(&[0xCCu8; 4096]).unwrap();
+        f.sync_all().unwrap();
+        assert!(!live.is_zero_range(2 * mb, mb).unwrap());
     }
 
     #[test]
@@ -493,5 +536,49 @@ mod tests {
 
         let fresh_mtime = FileStatMeta { mtime_sec: 1_700_000_010, mtime_nsec: 100, ..base };
         assert!(!older_than_one_tick(&fresh_mtime, now));
+    }
+
+    #[test]
+    fn check_block_head_error_propagates_without_deleting_stat_cache() {
+        use strata_proto::local::LocalSock;
+        use strata_proto::msg::ErrorCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("disk.img");
+        std::fs::write(&img, vec![0x11u8; 4096]).unwrap();
+        let state_dir = dir.path().join("state");
+        let src: SourceConfig = serde_json::from_value(serde_json::json!({ "file": img })).unwrap();
+        let open_client = OpenClient::Direct;
+        let (_, mut meta) = open_client.stat_file("vm1", &src).unwrap();
+        // Backdate file timestamps so `older_than_one_tick` passes and triggers `check_block_head`.
+        let old = rustix::fs::Timespec { tv_sec: meta.mtime_sec - 10, tv_nsec: 123 };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            &img,
+            &rustix::fs::Timestamps { last_access: old, last_modification: old },
+            rustix::fs::AtFlags::empty(),
+        )
+        .unwrap();
+        let (_, fresh) = open_client.stat_file("vm1", &src).unwrap();
+        meta = fresh;
+        // Guard against coarse filesystems where ctime stayed within the last second.
+        if !older_than_one_tick(&meta, SystemTime::now()) {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        let cache = StatCache { server_gen: 1, head_snapshot: "strata-20260101T000000Z-g1".into(), meta };
+        save_stat_cache(&state_dir, "vm1", &cache).unwrap();
+
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let rcv = peer_sock.recv().unwrap().unwrap();
+            assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::CheckBlockHead { source: "vm1".into() });
+            peer_sock.send(&CResp::error(ErrorCode::Internal, "transient disconnect").encode().unwrap(), &[]).unwrap();
+        });
+        let net = NetClient::new(client_sock);
+        let opts = BlockBackupOpts { state_dir: state_dir.clone(), ..Default::default() };
+        let err = backup_block(&open_client, &net, "vm1", &src, None, &opts).unwrap_err();
+        assert!(err.to_string().contains("transient disconnect"), "{err:#}");
+        assert_eq!(load_stat_cache(&state_dir, "vm1"), Some(cache), "stat.json must be preserved on pre-check error");
+        peer.join().unwrap();
     }
 }
