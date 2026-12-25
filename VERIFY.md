@@ -834,7 +834,7 @@ cmd /c rmdir C:\Temp\mnt-junc
 
 # 3. Interactive read-only mount at --mount-dir (or auto drive letter), write-protect check, and clean detach:
 # In terminal 1:  & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt
-# In terminal 2:  Get-ChildItem C:\Temp\mnt; try { Set-Content C:\Temp\mnt\ro.txt "fail" -EA Stop; throw "RO failed" } catch {}
+# In terminal 2:  Get-ChildItem C:\Temp\mnt; $roOk = $false; try { Set-Content C:\Temp\mnt\ro.txt "fail" -EA Stop } catch { $roOk = $true }; if (-not $roOk) { throw "RO failed" }
 # Press Enter (or Ctrl+C / close console) in terminal 1 -> confirm C:\Temp\mnt is empty/unbound and Get-Disk shows VHDX detached.
 
 # 4. Incremental --delta refresh + whole-disk / --partition browse:

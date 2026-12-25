@@ -776,7 +776,7 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
                 }
                 Ok(SourceTarget::File(path)) => {
                     let target_display = src.status_target();
-                    match crate::win::file::resolve_file_hosting_volume(Path::new(path)) {
+                    match crate::win::file::resolve_file_location(Path::new(path)) {
                         Ok(resolved) => {
                             volumes.push(query_driver_volume_row(
                                 &client,

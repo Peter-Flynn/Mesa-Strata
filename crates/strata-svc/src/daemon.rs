@@ -955,11 +955,15 @@ mod win_daemon {
         fn drop(&mut self) {
             if self.armed {
                 let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !rt.state.run_identity_matches(&self.source, self.run_identity) {
-                    let cur_dir = rt.state.config().map(|c| c.state_dir.as_path());
-                    delete_extent_map_in_dirs(&self.state_dir, cur_dir, &self.source);
+                let stale_cur_dir = {
+                    let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    (!rt.state.run_identity_matches(&self.source, self.run_identity))
+                        .then(|| rt.state.config().map(|c| c.state_dir.clone()))
+                };
+                if let Some(cur_dir) = stale_cur_dir {
+                    delete_extent_map_in_dirs(&self.state_dir, cur_dir.as_deref(), &self.source);
                 }
+                let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 rt.state.finish_cancelled(&self.source, self.run_identity, unix_now());
             }
         }
@@ -1092,14 +1096,14 @@ mod win_daemon {
                     );
                     {
                         let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        let matched = rt.state.run_identity_matches(source, run_identity);
+                        let (matched, state_dir, cur_dir) = {
+                            let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let matched = rt.state.run_identity_matches(source, run_identity);
+                            let cur_dir = rt.state.config().map(|c| c.state_dir.clone());
+                            let state_dir = cur_dir.clone().unwrap_or_else(|| cfg_snap.state_dir.clone());
+                            (matched, state_dir, cur_dir)
+                        };
                         if matched {
-                            let state_dir = rt
-                                .state
-                                .config()
-                                .map(|c| c.state_dir.clone())
-                                .unwrap_or_else(|| cfg_snap.state_dir.clone());
                             // Persist `extents-<source>.bin` strictly BEFORE `schedule.json` so a
                             // crash between the two leaves a snapshot-head mismatch and fails closed.
                             if let Some(ext) = out.file_extents.as_ref() {
@@ -1111,30 +1115,31 @@ mod win_daemon {
                                 delete_extent_map(&state_dir, source);
                             }
                         } else {
-                            let cur_dir = rt.state.config().map(|c| c.state_dir.as_path());
-                            delete_extent_map_in_dirs(&cfg_snap.state_dir, cur_dir, source);
+                            delete_extent_map_in_dirs(&cfg_snap.state_dir, cur_dir.as_deref(), source);
                         }
-                        rt.state.record_success(
-                            source,
-                            run_identity,
-                            out.snapshot.clone(),
-                            Some(mode.clone()),
-                            out.cbt_state.clone(),
-                            out.partition_cbt.clone(),
-                            out.last_boot_id,
-                            out.file_identity,
-                            now,
-                        );
-                        rt.state.record_event(
-                            now,
-                            Some(source),
-                            ActivityLevel::Info,
-                            Some(&mode),
-                            summary,
-                            out.stats.bytes_sent,
-                        );
-                        let save = rt.state.config().map(|c| (c.state_dir.clone(), rt.state.persisted_state()));
-                        drop(rt);
+                        let save = {
+                            let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            rt.state.record_success(
+                                source,
+                                run_identity,
+                                out.snapshot.clone(),
+                                Some(mode.clone()),
+                                out.cbt_state.clone(),
+                                out.partition_cbt.clone(),
+                                out.last_boot_id,
+                                out.file_identity,
+                                now,
+                            );
+                            rt.state.record_event(
+                                now,
+                                Some(source),
+                                ActivityLevel::Info,
+                                Some(&mode),
+                                summary,
+                                out.stats.bytes_sent,
+                            );
+                            rt.state.config().map(|c| (c.state_dir.clone(), rt.state.persisted_state()))
+                        };
                         if let Some((state_dir, persisted)) = save
                             && let Err(e) = persisted.save_atomic(&state_dir)
                         {
@@ -1153,11 +1158,15 @@ mod win_daemon {
                     let cancelled = self.cancel.load(Ordering::Acquire);
                     {
                         let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if !rt.state.run_identity_matches(source, run_identity) {
-                            let cur_dir = rt.state.config().map(|c| c.state_dir.as_path());
-                            delete_extent_map_in_dirs(&cfg_snap.state_dir, cur_dir, source);
+                        let stale_cur_dir = {
+                            let rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            (!rt.state.run_identity_matches(source, run_identity))
+                                .then(|| rt.state.config().map(|c| c.state_dir.clone()))
+                        };
+                        if let Some(cur_dir) = stale_cur_dir {
+                            delete_extent_map_in_dirs(&cfg_snap.state_dir, cur_dir.as_deref(), source);
                         }
+                        let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         if cancelled {
                             rt.state.finish_cancelled(source, run_identity, now);
                             rt.state.record_event(now, Some(source), ActivityLevel::Warn, None, "backup cancelled", 0);

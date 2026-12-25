@@ -44,6 +44,14 @@ const MAX_FILE_REGION_ENTRIES: usize = 65_536;
 const INIT_FILE_REGION_WORDS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFileLocation {
+    pub hosting_vol_guid: String,
+    pub vol_rel_path: String,
+    pub canonical_dedup_key: String,
+    pub stored_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedFileSource {
     pub hosting_vol_guid: String,
     pub vol_rel_path: String,
@@ -280,7 +288,10 @@ pub fn query_valid_data_length(handle: &OwnedHandle, file_size: u64) -> anyhow::
     bail!("FSCTL_QUERY_FILE_REGIONS failed to converge after buffer growth")
 }
 
-pub fn resolve_file_hosting_volume(path: &Path) -> anyhow::Result<ResolvedFileSource> {
+/// Lightweight read-only file location resolution (prefix/attribute checks +
+/// `GetFinalPathNameByHandleW(VOLUME_NAME_GUID)` + mount-point cross-check) without WMI or raw-disk
+/// refusal probes, suitable for status-pipe polling and existing-source deduplication.
+pub fn resolve_file_location(path: &Path) -> anyhow::Result<ResolvedFileLocation> {
     let raw_str = path.to_str().context("file path is not valid UTF-8")?;
     reject_unsafe_file_prefix(raw_str)?;
 
@@ -331,15 +342,21 @@ pub fn resolve_file_hosting_volume(path: &Path) -> anyhow::Result<ResolvedFileSo
         None => guid_from_handle,
     };
 
-    let check = refusals::check_volume(&hosting_vol_guid)
-        .with_context(|| format!("hosting volume {hosting_vol_guid} for file {stored_path:?} refused"))?;
-    let canonical_dedup_key = format!("{}{}", check.volume_guid, vol_rel_path.to_ascii_lowercase());
+    let canonical_dedup_key = format!("{}{}", hosting_vol_guid, vol_rel_path.to_ascii_lowercase());
+    Ok(ResolvedFileLocation { hosting_vol_guid, vol_rel_path, canonical_dedup_key, stored_path })
+}
+
+pub fn resolve_file_hosting_volume(path: &Path) -> anyhow::Result<ResolvedFileSource> {
+    let loc = resolve_file_location(path)?;
+    let check = refusals::check_volume(&loc.hosting_vol_guid)
+        .with_context(|| format!("hosting volume {} for file {:?} refused", loc.hosting_vol_guid, loc.stored_path))?;
+    let canonical_dedup_key = format!("{}{}", check.volume_guid, loc.vol_rel_path.to_ascii_lowercase());
 
     Ok(ResolvedFileSource {
         hosting_vol_guid: check.volume_guid,
-        vol_rel_path,
+        vol_rel_path: loc.vol_rel_path,
         canonical_dedup_key,
-        stored_path,
+        stored_path: loc.stored_path,
         is_dynamic: check.is_dynamic,
     })
 }

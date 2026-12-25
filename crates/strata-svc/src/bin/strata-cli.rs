@@ -608,6 +608,10 @@ fn cmd_browse(
         res.restore_stats.blocks_unchanged,
     );
 
+    if !is_temp {
+        temp_guard.disarm();
+    }
+
     if no_mount {
         temp_guard.disarm();
         return Ok(());
@@ -1011,7 +1015,7 @@ mod win_cli {
                 // across drive letters, junctions, and NTFS directory mount points while allowing
                 // co-location with Volume/Disk sources on the same hosting volume via `VolumeCbtHub`.
                 for (existing_name, existing_file) in &existing_files {
-                    let existing_key = win_file::resolve_file_hosting_volume(Path::new(existing_file))
+                    let existing_key = win_file::resolve_file_location(Path::new(existing_file))
                         .ok()
                         .map(|r| r.canonical_dedup_key)
                         .or_else(|| canonical_file_key(existing_file).ok());

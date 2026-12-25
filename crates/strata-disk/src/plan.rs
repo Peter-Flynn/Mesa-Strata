@@ -222,10 +222,11 @@ impl DiskRestoreEngine {
                     layout.logical_sector_size
                 );
                 for want in layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
-                    let matched = existing
-                        .partitions
-                        .iter()
-                        .any(|cur| cur.start_offset == want.start_offset && cur.length_bytes == want.length_bytes);
+                    let matched = existing.partitions.iter().any(|cur| {
+                        cur.role.has_backup_data()
+                            && cur.start_offset == want.start_offset
+                            && cur.length_bytes == want.length_bytes
+                    });
                     ensure!(
                         matched,
                         "delta restore refused: target disk lacks partition {:?} at exact range {}..+{}",
@@ -233,6 +234,19 @@ impl DiskRestoreEngine {
                         want.start_offset,
                         want.length_bytes
                     );
+                }
+
+                // Zero and flush any co-resident volatile partitions (such as Model 1B CBT Store)
+                // BEFORE writing delta extents so a cancelled or failed Delta restore can never
+                // leave stale VALID_SHUTDOWN slots paired with partially rolled-back partitions.
+                let mut zeroed_volatile = false;
+                for part in existing.partitions.iter().filter(|p| !p.role.has_backup_data()) {
+                    check_cancel(cancel)?;
+                    zero_volatile_partition(backend, part, true)?;
+                    zeroed_volatile = true;
+                }
+                if zeroed_volatile {
+                    backend.flush().context("flushing zeroed volatile partitions before delta restore")?;
                 }
 
                 for part in layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
@@ -256,13 +270,6 @@ impl DiskRestoreEngine {
                     );
                     accumulate_restore(&mut total_restore, st);
                     restored_geoms.push((part, st.size_bytes, st.block_size));
-                }
-
-                // Zero any co-resident volatile partitions (such as Model 1B CBT Store) present on
-                // the target disk so offline Delta rollback cannot leave stale VALID_SHUTDOWN slots.
-                for part in existing.partitions.iter().filter(|p| !p.role.has_backup_data()) {
-                    check_cancel(cancel)?;
-                    zero_volatile_partition(backend, part, true)?;
                 }
 
                 backend.flush().context("flushing delta-restored disk")?;
@@ -795,6 +802,9 @@ mod tests {
             let bs = TEST_BS as usize;
             for &(start, count) in ranges {
                 for i in 0..count {
+                    if self.fail_mid_stream {
+                        return Err(strata_blockio::Error::Transport("injected mid-stream delta failure".into()));
+                    }
                     let b = (start + u64::from(i)) as usize;
                     let off = (b as u64) * u64::from(TEST_BS);
                     let h = l0[b];
@@ -1083,5 +1093,26 @@ mod tests {
         let mut head = [0xffu8; 4096];
         backend.read_at_exact(4 * ONE_MIB, &mut head).unwrap();
         assert!(head.iter().all(|&b| b == 0), "Delta restore must zero existing StrataCbtStore absent from snapshot");
+
+        // Even when a subsequent partition delta restore fails mid-stream, StrataCbtStore must
+        // ALREADY be zeroed and flushed before any delta extents are written.
+        backend.write_at_exact(4 * ONE_MIB, &vec![0xE5u8; ONE_MIB as usize]).unwrap();
+        backend.write_at_exact(2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
+        transport.fail_part = Some("p2_os".into());
+        assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).is_err());
+        transport.fail_part = None;
+        backend.read_at_exact(4 * ONE_MIB, &mut store_bytes).unwrap();
+        assert!(
+            store_bytes.iter().all(|&b| b == 0),
+            "StrataCbtStore must be zeroed BEFORE restore_delta so failed Delta restores cannot leave stale slots"
+        );
+
+        // Delta mode must refuse restoring a backup-data partition onto a target StrataCbtStore slot.
+        let mut bad_layout = layout.clone();
+        bad_layout.partitions[2].role = PartitionRole::Data;
+        bad_layout.partitions[2].gpt_type_guid = Some(GPT_TYPE_BASIC_DATA);
+        let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &bad_layout, &delta_opts, &cancel)
+            .expect_err("Delta restore must not match a target StrataCbtStore partition as backup data");
+        assert!(format!("{err:#}").contains("delta restore refused"), "{err:#}");
     }
 }

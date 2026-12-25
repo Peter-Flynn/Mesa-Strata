@@ -216,7 +216,7 @@ impl VhdxHeader {
         buf
     }
 
-    fn parse(raw: &[u8; HEADER_LEN], file_len: u64) -> anyhow::Result<Self> {
+    fn parse_crc(raw: &[u8; HEADER_LEN]) -> anyhow::Result<Self> {
         ensure!(&raw[0..4] == HEADER_SIGNATURE, "missing VHDX header signature");
         let stored_crc = read_u32_le(raw, 4);
         let mut tmp = *raw;
@@ -227,43 +227,48 @@ impl VhdxHeader {
             "VHDX header CRC-32C mismatch (stored 0x{stored_crc:08x}, calc 0x{calc_crc:08x})"
         );
 
-        let version = read_u16_le(raw, 66);
-        ensure!(version == 1, "unsupported VHDX version {version} (expected 1)");
-        let log_version = read_u16_le(raw, 64);
-        let mut log_guid = [0u8; 16];
-        log_guid.copy_from_slice(&raw[48..64]);
-        ensure!(log_guid == [0u8; 16], "VHDX contains an active un-replayed log (non-zero LogGuid)");
-        ensure!(log_version == 0, "unsupported VHDX log version {log_version}");
-
-        let log_length = read_u32_le(raw, 68);
-        let log_offset = read_u64_le(raw, 72);
-        ensure!(
-            u64::from(log_length).is_multiple_of(ONE_MIB) && log_offset.is_multiple_of(ONE_MIB),
-            "VHDX log region (offset={log_offset}, len={log_length}) is not 1 MiB-aligned"
-        );
-        if log_length > 0 {
-            ensure!(log_offset >= ONE_MIB, "VHDX log offset {log_offset} overlaps header section");
-            let log_end = log_offset
-                .checked_add(u64::from(log_length))
-                .ok_or_else(|| anyhow::anyhow!("VHDX log end overflow"))?;
-            ensure!(log_end <= file_len, "VHDX log region ({log_offset}..{log_end}) exceeds file length {file_len}");
-        }
-
         let mut file_write_guid = [0u8; 16];
         file_write_guid.copy_from_slice(&raw[16..32]);
         let mut data_write_guid = [0u8; 16];
         data_write_guid.copy_from_slice(&raw[32..48]);
+        let mut log_guid = [0u8; 16];
+        log_guid.copy_from_slice(&raw[48..64]);
 
         Ok(Self {
             sequence_number: read_u64_le(raw, 8),
             file_write_guid,
             data_write_guid,
             log_guid,
-            log_version,
-            version,
-            log_length,
-            log_offset,
+            log_version: read_u16_le(raw, 64),
+            version: read_u16_le(raw, 66),
+            log_length: read_u32_le(raw, 68),
+            log_offset: read_u64_le(raw, 72),
         })
+    }
+
+    fn validate(&self, file_len: u64) -> anyhow::Result<()> {
+        ensure!(self.version == 1, "unsupported VHDX version {} (expected 1)", self.version);
+        ensure!(self.log_guid == [0u8; 16], "VHDX contains an active un-replayed log (non-zero LogGuid)");
+        ensure!(self.log_version == 0, "unsupported VHDX log version {}", self.log_version);
+        ensure!(
+            u64::from(self.log_length).is_multiple_of(ONE_MIB) && self.log_offset.is_multiple_of(ONE_MIB),
+            "VHDX log region (offset={}, len={}) is not 1 MiB-aligned",
+            self.log_offset,
+            self.log_length
+        );
+        if self.log_length > 0 {
+            ensure!(self.log_offset >= ONE_MIB, "VHDX log offset {} overlaps header section", self.log_offset);
+            let log_end = self
+                .log_offset
+                .checked_add(u64::from(self.log_length))
+                .ok_or_else(|| anyhow::anyhow!("VHDX log end overflow"))?;
+            ensure!(
+                log_end <= file_len,
+                "VHDX log region ({}..{log_end}) exceeds file length {file_len}",
+                self.log_offset
+            );
+        }
+        Ok(())
     }
 }
 
@@ -291,7 +296,7 @@ fn encode_region_table(entries: &[RegionEntry]) -> Vec<u8> {
     buf
 }
 
-fn parse_region_table(raw: &[u8], file_len: u64, log_offset: u64, log_length: u32) -> anyhow::Result<Vec<RegionEntry>> {
+fn parse_region_table_raw(raw: &[u8]) -> anyhow::Result<&[u8]> {
     ensure!(raw.len() == REGION_TABLE_LEN, "region table must be {REGION_TABLE_LEN} bytes");
     ensure!(&raw[0..4] == REGION_SIGNATURE, "missing VHDX region table signature");
     let stored_crc = read_u32_le(raw, 4);
@@ -302,7 +307,16 @@ fn parse_region_table(raw: &[u8], file_len: u64, log_offset: u64, log_length: u3
         calc_crc == stored_crc,
         "VHDX region table CRC-32C mismatch (stored 0x{stored_crc:08x}, calc 0x{calc_crc:08x})"
     );
+    Ok(raw)
+}
 
+fn validate_region_table(
+    raw: &[u8],
+    file_len: u64,
+    log_offset: u64,
+    log_length: u32,
+) -> anyhow::Result<Vec<RegionEntry>> {
+    ensure!(raw.len() == REGION_TABLE_LEN, "region table must be {REGION_TABLE_LEN} bytes");
     let count = read_u32_le(raw, 8);
     let reserved = read_u32_le(raw, 12);
     ensure!(reserved == 0, "non-zero VHDX region table reserved field 0x{reserved:08x}");
@@ -659,8 +673,11 @@ impl VhdxFile {
         file.seek(SeekFrom::Start(HEADER2_OFFSET))?;
         file.read_exact(&mut raw_h2)?;
 
-        let h1 = VhdxHeader::parse(&raw_h1, file_len);
-        let h2 = VhdxHeader::parse(&raw_h2, file_len);
+        // MS-VHDX §2.3.1: select the current header strictly by higher SequenceNumber across
+        // signature/CRC-valid headers BEFORE semantic validation so a newer active-log header
+        // (LogGuid != 0) can never fall back to a stale clean header.
+        let h1 = VhdxHeader::parse_crc(&raw_h1);
+        let h2 = VhdxHeader::parse_crc(&raw_h2);
         let (header, active_header_slot) = match (h1, h2) {
             (Ok(a), Ok(b)) => {
                 ensure!(
@@ -673,6 +690,7 @@ impl VhdxFile {
             (Err(_), Ok(b)) => (b, 1u8),
             (Err(e1), Err(e2)) => bail!("both VHDX headers are invalid (H1: {e1:#}; H2: {e2:#})"),
         };
+        header.validate(file_len)?;
 
         let mut raw_r1 = vec![0u8; REGION_TABLE_LEN];
         file.seek(SeekFrom::Start(REGION1_OFFSET))?;
@@ -681,9 +699,11 @@ impl VhdxFile {
         file.seek(SeekFrom::Start(REGION2_OFFSET))?;
         file.read_exact(&mut raw_r2)?;
 
-        let r1 = parse_region_table(&raw_r1, file_len, header.log_offset, header.log_length);
-        let r2 = parse_region_table(&raw_r2, file_len, header.log_offset, header.log_length);
-        let regions = match (r1, r2) {
+        // Enforce raw equality across CRC-valid region tables BEFORE semantic validation so an
+        // unsupported required region or bad entry in one copy cannot silently fall back to the other.
+        let r1 = parse_region_table_raw(&raw_r1);
+        let r2 = parse_region_table_raw(&raw_r2);
+        let raw_region = match (r1, r2) {
             (Ok(a), Ok(b)) => {
                 ensure!(a == b, "VHDX Region Table 1 and Region Table 2 disagree");
                 a
@@ -692,6 +712,7 @@ impl VhdxFile {
             (Err(_), Ok(b)) => b,
             (Err(e1), Err(e2)) => bail!("both VHDX region tables are invalid (R1: {e1:#}; R2: {e2:#})"),
         };
+        let regions = validate_region_table(raw_region, file_len, header.log_offset, header.log_length)?;
 
         let meta_region = regions
             .iter()
@@ -1912,5 +1933,103 @@ mod tests {
         backend2.vhdx_mut().read_at(3 * ONE_MIB, &mut got_p2).unwrap();
         assert_eq!(got_p1, p1);
         assert_eq!(got_p2, p2);
+    }
+
+    #[test]
+    fn open_existing_rejects_newer_active_log_header_and_differing_crc_valid_region_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_valid = |name: &str| -> PathBuf {
+            let p = dir.path().join(name);
+            let mut v = VhdxFile::create(&p, 8 * ONE_MIB, 512).unwrap();
+            v.flush().unwrap();
+            p
+        };
+
+        // 1. Newer active-log header (seq=3, LogGuid != 0) must be selected over older clean
+        //    header (seq=2, LogGuid == 0) and rejected instead of falling back to seq=2.
+        let p_log_h1 = make_valid("newer_log_h1.vhdx");
+        let active_log_h = VhdxHeader {
+            sequence_number: 3,
+            file_write_guid: new_guid_v4().unwrap(),
+            data_write_guid: new_guid_v4().unwrap(),
+            log_guid: [0xAB; 16],
+            log_version: 0,
+            version: 1,
+            log_length: LOG_LENGTH,
+            log_offset: LOG_OFFSET,
+        };
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_log_h1).unwrap();
+        f.seek(SeekFrom::Start(HEADER1_OFFSET)).unwrap();
+        f.write_all(&active_log_h.encode()).unwrap();
+        drop(f);
+        let err = VhdxFile::open_existing(&p_log_h1)
+            .err()
+            .expect("newer CRC-valid active-log Header 1 must not fall back to older clean Header 2");
+        assert!(format!("{err:#}").contains("active un-replayed log"), "{err:#}");
+
+        // Also check mirror slot: Header 1 clean (seq=2) vs Header 2 active log (seq=3).
+        let p_log_h2 = make_valid("newer_log_h2.vhdx");
+        let clean_h1 = VhdxHeader {
+            sequence_number: 2,
+            file_write_guid: new_guid_v4().unwrap(),
+            data_write_guid: new_guid_v4().unwrap(),
+            log_guid: [0u8; 16],
+            log_version: 0,
+            version: 1,
+            log_length: LOG_LENGTH,
+            log_offset: LOG_OFFSET,
+        };
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_log_h2).unwrap();
+        f.seek(SeekFrom::Start(HEADER1_OFFSET)).unwrap();
+        f.write_all(&clean_h1.encode()).unwrap();
+        f.seek(SeekFrom::Start(HEADER2_OFFSET)).unwrap();
+        f.write_all(&active_log_h.encode()).unwrap();
+        drop(f);
+        let err = VhdxFile::open_existing(&p_log_h2)
+            .err()
+            .expect("newer CRC-valid active-log Header 2 must not fall back to older clean Header 1");
+        assert!(format!("{err:#}").contains("active un-replayed log"), "{err:#}");
+
+        // Equal sequence numbers across two CRC-valid headers must fail even if one has active log.
+        let p_eq = make_valid("equal_seq_log.vhdx");
+        let mut active_seq2 = active_log_h.clone();
+        active_seq2.sequence_number = 2;
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_eq).unwrap();
+        f.seek(SeekFrom::Start(HEADER1_OFFSET)).unwrap();
+        f.write_all(&active_seq2.encode()).unwrap();
+        drop(f);
+        let err = VhdxFile::open_existing(&p_eq)
+            .err()
+            .expect("identical SequenceNumber across CRC-valid headers must be rejected");
+        assert!(format!("{err:#}").contains("identical SequenceNumber"), "{err:#}");
+
+        // 2. Two CRC-valid region tables that disagree (e.g., Region Table 2 carries an extra
+        //    unsupported required region) must be rejected instead of falling back to Region Table 1.
+        let p_reg = make_valid("differing_regions.vhdx");
+        let extra_region_table = encode_region_table(&[
+            RegionEntry {
+                guid: REGION_METADATA_GUID,
+                file_offset: METADATA_OFFSET,
+                length: METADATA_LENGTH,
+                required: 1,
+            },
+            RegionEntry { guid: REGION_BAT_GUID, file_offset: BAT_OFFSET, length: ONE_MIB as u32, required: 1 },
+            RegionEntry { guid: new_guid_v4().unwrap(), file_offset: 5 * ONE_MIB, length: ONE_MIB as u32, required: 1 },
+        ]);
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_reg).unwrap();
+        f.seek(SeekFrom::Start(REGION2_OFFSET)).unwrap();
+        f.write_all(&extra_region_table).unwrap();
+        drop(f);
+        let err = VhdxFile::open_existing(&p_reg)
+            .err()
+            .expect("differing CRC-valid region tables must be rejected before semantic validation");
+        assert!(format!("{err:#}").contains("disagree"), "{err:#}");
+
+        // Corrupting Region Table 2's CRC (invalid CRC) still recovers cleanly via Region Table 1.
+        let mut f = OpenOptions::new().read(true).write(true).open(&p_reg).unwrap();
+        f.seek(SeekFrom::Start(REGION2_OFFSET + 16)).unwrap();
+        f.write_all(&[0xFF]).unwrap();
+        drop(f);
+        assert!(VhdxFile::open_existing(&p_reg).is_ok());
     }
 }

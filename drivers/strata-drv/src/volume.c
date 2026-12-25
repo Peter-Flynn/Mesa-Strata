@@ -596,9 +596,14 @@ _Use_decl_annotations_ NTSTATUS StrataPreprocessWrite(WDFDEVICE Device, PIRP Irp
         if (len > 0u && offset >= 0 && StrataAcquireWriteRundown(vol, &guard)) {
             STRATA_BITMAP_STATE *state =
                 (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-            if (state != NULL && ReadAcquire(&vol->Suppressed) == 0 &&
-                StrataCbtMarkRange(state, (STRATA_U64)offset, (STRATA_U64)len)) {
-                StrataEnqueueResize(vol);
+            if (state != NULL && ReadAcquire(&vol->Suppressed) == 0) {
+                if (ReadAcquire(&g_Global.ShuttingDown) != 0) {
+                    /* Fail closed to CONSUMED if any write races with LastChanceShutdown. */
+                    StrataCbtMarkResyncRequired(state);
+                }
+                if (StrataCbtMarkRange(state, (STRATA_U64)offset, (STRATA_U64)len)) {
+                    StrataEnqueueResize(vol);
+                }
             }
             StrataReleaseWriteRundown(vol, &guard);
         }
@@ -630,6 +635,10 @@ StrataHandleDsmAttributes(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ PIRP Irp,
     }
     STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
     if (state != NULL && ReadAcquire(&Vol->Suppressed) == 0) {
+        if (ReadAcquire(&g_Global.ShuttingDown) != 0) {
+            /* Fail closed to CONSUMED if any destructive DSM/TRIM races with LastChanceShutdown. */
+            StrataCbtMarkResyncRequired(state);
+        }
         BOOLEAN overflow = FALSE;
         if ((dsm->Flags & DEVICE_DSM_FLAG_ENTIRE_DATA_SET_RANGE) != 0u) {
             /* Avoid O(N) whole-volume bitmap marking at DISPATCH_LEVEL (DPC watchdog risk). */
