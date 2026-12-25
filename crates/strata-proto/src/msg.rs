@@ -3,9 +3,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::crypto::Role;
 
 pub const PROTOCOL_VERSION: u16 = 1;
-/// Versions this build accepts from a peer. From version 2 on it lists the previous version
-/// too, so servers and clients upgrade independently.
-pub const SUPPORTED_VERSIONS: &[u16] = &[PROTOCOL_VERSION];
 
 mod sig64 {
     use super::*;
@@ -281,7 +278,11 @@ pub fn encode(msg: &Msg, out: &mut Vec<u8>) {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Msg, postcard::Error> {
-    postcard::from_bytes(bytes)
+    let (msg, rest) = postcard::take_from_bytes(bytes)?;
+    if !rest.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok(msg)
 }
 
 pub fn select_snapshot<'a>(snaps: &'a [SnapshotInfo], source: &str, want: &str) -> Result<&'a SnapshotInfo, String> {
@@ -430,5 +431,16 @@ mod tests {
         assert_eq!(select_snapshot(&snaps, "vm1", "s1").unwrap().name, "s1");
         assert!(select_snapshot(&snaps, "vm1", "missing").is_err());
         assert!(select_snapshot(&[], "vm1", "latest").is_err());
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes() {
+        let mut buf = Vec::new();
+        encode(&Msg::ListSources, &mut buf);
+        let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+        let mut with_trailing = buf[4..4 + len].to_vec();
+        assert_eq!(decode(&with_trailing).unwrap(), Msg::ListSources);
+        with_trailing.push(0);
+        assert_eq!(decode(&with_trailing).unwrap_err(), postcard::Error::DeserializeBadEncoding);
     }
 }

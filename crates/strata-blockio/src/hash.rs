@@ -82,6 +82,35 @@ pub fn block_len(logical_size: u64, block_size: u32, idx: u64) -> usize {
     (logical_size - start).min(bs) as usize
 }
 
+pub(crate) fn validate_block_range(
+    offset: u64,
+    len: u64,
+    logical_size: u64,
+    block_size: u32,
+    what: &str,
+) -> Result<(u64, u64)> {
+    if !valid_block_size(block_size) {
+        return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
+    }
+    let bs = u64::from(block_size);
+    if !offset.is_multiple_of(bs) {
+        return Err(Error::InvalidGeometry(format!("unaligned {what} offset {offset} (block_size {bs})")));
+    }
+    let end = offset.checked_add(len).ok_or_else(|| Error::InvalidGeometry(format!("{what} offset overflow")))?;
+    if end > logical_size {
+        return Err(Error::InvalidGeometry(format!("{what} end {end} exceeds logical_size {logical_size}")));
+    }
+    if len == 0 {
+        return Ok((offset / bs, 0));
+    }
+    if !len.is_multiple_of(bs) && end != logical_size {
+        return Err(Error::InvalidGeometry(format!(
+            "unaligned {what} length {len} does not reach logical_size {logical_size}"
+        )));
+    }
+    Ok((offset / bs, len.div_ceil(bs)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestHeader {
     pub magic: [u8; 8],

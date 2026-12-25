@@ -95,22 +95,6 @@ fn reason_from(v: u8) -> Result<RejectReason, Malformed> {
     REASONS.get(v as usize).copied().ok_or(Malformed("bad reject reason"))
 }
 
-const EMPTY_GEOM: BlockGeometry = BlockGeometry { size_bytes: 0, block_size: 0 };
-
-fn put_opt_geometry(e: &mut Enc, g: Option<BlockGeometry>) {
-    let (present, g) = g.map(|g| (true, g)).unwrap_or((false, EMPTY_GEOM));
-    e.bool(present).u64(g.size_bytes).u32(g.block_size);
-}
-
-fn get_opt_geometry(d: &mut Dec) -> Result<Option<BlockGeometry>, Malformed> {
-    let present = d.bool()?;
-    let g = BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? };
-    if !present && g != EMPTY_GEOM {
-        return Err(Malformed("absent geometry with content"));
-    }
-    Ok(present.then_some(g))
-}
-
 impl ZReq {
     pub fn encode(&self) -> Result<LocalBuf, Malformed> {
         match self {
@@ -122,12 +106,13 @@ impl ZReq {
             }
             ZReq::ListSources => Enc::new(5).finish(),
             ZReq::ListSnapshots { source } => Enc::new(6).str(source, NAME_MAX).finish(),
-            ZReq::BeginBackup { source, kind, raw, geometry, base_gen } => {
-                let mut e = Enc::new(7);
-                e.str(source, NAME_MAX).kind(*kind).bool(*raw);
-                put_opt_geometry(&mut e, *geometry);
-                e.opt_u64(*base_gen).finish()
-            }
+            ZReq::BeginBackup { source, kind, raw, geometry, base_gen } => Enc::new(7)
+                .str(source, NAME_MAX)
+                .kind(*kind)
+                .bool(*raw)
+                .opt_geometry(*geometry)
+                .opt_u64(*base_gen)
+                .finish(),
             ZReq::DiscardResume => Enc::new(8).finish(),
             ZReq::StartReceive => Enc::new(9).finish(),
             ZReq::Commit { generation, interval_secs } => {
@@ -207,7 +192,7 @@ impl ZReq {
                 source: d.str(NAME_MAX)?,
                 kind: d.kind()?,
                 raw: d.bool()?,
-                geometry: get_opt_geometry(&mut d)?,
+                geometry: d.opt_geometry()?,
                 base_gen: d.opt_u64()?,
             },
             8 => ZReq::DiscardResume,

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hash::{
     GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
-    block_count, block_len, canonical_hash, group_count, group_hash, valid_block_size,
+    block_count, block_len, canonical_hash, group_count, group_hash, valid_block_size, validate_block_range,
 };
 use crate::pipe::ReadOp;
 use crate::{Error, Result};
@@ -83,37 +83,16 @@ pub fn apply_extent<T: RestoreTarget + ?Sized>(
     hashes: &[[u8; 16]],
     mut expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
-    if !valid_block_size(block_size) {
-        return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
-    }
-    let bs = u64::from(block_size);
-    let bs_u = block_size as usize;
-    if !offset.is_multiple_of(bs) {
-        return Err(Error::InvalidGeometry(format!("unaligned extent offset {offset} (block_size {bs})")));
-    }
-    let end =
-        offset.checked_add(data.len() as u64).ok_or_else(|| Error::InvalidGeometry("extent offset overflow".into()))?;
-    if end > size_bytes {
-        return Err(Error::InvalidGeometry(format!("extent end {end} exceeds image size {size_bytes}")));
-    }
-    if data.is_empty() {
-        if !hashes.is_empty() {
-            return Err(Error::InvalidGeometry("empty extent with non-empty hashes".into()));
-        }
-        return Ok(0);
-    }
-    if !(data.len() as u64).is_multiple_of(bs) && end != size_bytes {
-        return Err(Error::InvalidGeometry(format!(
-            "unaligned extent length {} does not reach image size {size_bytes}",
-            data.len()
-        )));
-    }
-    let n_blocks = (data.len() as u64).div_ceil(bs) as usize;
+    let (first_block, n_blocks) = validate_block_range(offset, data.len() as u64, size_bytes, block_size, "extent")?;
+    let n_blocks = n_blocks as usize;
     if hashes.len() != n_blocks {
         return Err(Error::InvalidGeometry(format!("extent hash count {} != block count {n_blocks}", hashes.len())));
     }
+    if n_blocks == 0 {
+        return Ok(0);
+    }
+    let bs_u = block_size as usize;
 
-    let first_block = offset / bs;
     // Verify every block's canonical XXH3-128 (and manifest match in delta mode) before mutating target.
     for (i, &claimed) in hashes.iter().enumerate() {
         let b = first_block + i as u64;
@@ -164,27 +143,10 @@ pub fn apply_discard<T: RestoreTarget + ?Sized>(
     len: u64,
     expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
-    if !valid_block_size(block_size) {
-        return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
-    }
-    let bs = u64::from(block_size);
-    if !offset.is_multiple_of(bs) {
-        return Err(Error::InvalidGeometry(format!("unaligned discard offset {offset}")));
-    }
-    let end = offset.checked_add(len).ok_or_else(|| Error::InvalidGeometry("discard offset overflow".into()))?;
-    if end > size_bytes {
-        return Err(Error::InvalidGeometry(format!("discard end {end} exceeds image size {size_bytes}")));
-    }
-    if len == 0 {
+    let (first_block, n_blocks) = validate_block_range(offset, len, size_bytes, block_size, "discard")?;
+    if n_blocks == 0 {
         return Ok(0);
     }
-    if !len.is_multiple_of(bs) && end != size_bytes {
-        return Err(Error::InvalidGeometry(format!(
-            "unaligned discard length {len} does not reach image size {size_bytes}"
-        )));
-    }
-    let first_block = offset / bs;
-    let n_blocks = len.div_ceil(bs);
     if let Some(exp) = expected_blocks {
         for i in 0..n_blocks {
             let b = first_block + i;

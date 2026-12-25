@@ -19,7 +19,7 @@ use strata_proto::crypto::Role;
 
 use crate::block_backup::remove_stat_cache;
 use crate::config::{SourceConfig, SourceTarget};
-use crate::ipc::{BlockRestoreMode, CReq, CResp};
+use crate::ipc::{CReq, CResp, RestoreMode};
 use crate::net::NetClient;
 use crate::open_helper::{block_device_size, pwrite_all, random_hex};
 use crate::restore::{confirm, list_snapshots, select_snapshot};
@@ -223,7 +223,7 @@ fn start_restore_stream(
     net: &NetClient,
     source: &str,
     snapshot: &str,
-    mode: BlockRestoreMode,
+    mode: RestoreMode,
 ) -> anyhow::Result<(u64, u32, OwnedFd)> {
     let req = CReq::StartBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
     let mut backoff = BusyBackoff::restore(1.0);
@@ -272,7 +272,7 @@ struct NetRestoreTransport<'a> {
 impl NetRestoreTransport<'_> {
     fn run_stream(
         &mut self,
-        mode: BlockRestoreMode,
+        mode: RestoreMode,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
         let (size_bytes, block_size, pipe_r) =
@@ -300,7 +300,7 @@ impl RestoreTransport for NetRestoreTransport<'_> {
         &mut self,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        self.run_stream(BlockRestoreMode::Full, on_event)
+        self.run_stream(RestoreMode::Full, on_event)
     }
 
     fn stream_ranges(
@@ -308,7 +308,7 @@ impl RestoreTransport for NetRestoreTransport<'_> {
         ranges: &[(u64, u32)],
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        self.run_stream(BlockRestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
+        self.run_stream(RestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
     }
 }
 

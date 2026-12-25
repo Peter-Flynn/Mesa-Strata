@@ -152,13 +152,6 @@ impl Validator {
     }
 
     fn check_begin(&mut self, h: &[u8]) -> Result<usize, StreamError> {
-        let magic = u64_at(h, 8);
-        if magic == DMU_BACKUP_MAGIC.swap_bytes() {
-            return invalid("byte-swapped (big-endian) streams are not supported");
-        }
-        if magic != DMU_BACKUP_MAGIC {
-            return invalid("not a ZFS send stream (bad magic)");
-        }
         let vi = u64_at(h, 16);
         if vi >> 58 != 0 {
             return invalid(format!("stream has reserved versioninfo bits {:#x}", vi >> 58));
@@ -624,9 +617,6 @@ impl Validator {
             }
             len
         } else {
-            if t != DRR_BEGIN {
-                return Err(StreamError::Invalid("stream does not start with BEGIN".into()).into());
-            }
             let h: [u8; HEADER] = self.cur[..HEADER].try_into().unwrap();
             let len = self.check_begin(&h)?;
             self.ck.update(&h);

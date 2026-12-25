@@ -1,10 +1,19 @@
-//! Portable atomic file writing and Unix `/etc/passwd` lookup.
+//! Portable atomic file writing, bounded secret reading, and Unix filesystem/subprocess helpers.
 
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+#[cfg(unix)]
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+
+use zeroize::Zeroizing;
+
+#[cfg(unix)]
+pub const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
 
 /// Writes `data` to a unique sibling temp file, applies `fchmod`/`fchown` (Unix), fsyncs the
 /// file, atomically replaces `path` (`rename` + parent-dir fsync on Unix, `MoveFileExW` with
@@ -63,6 +72,43 @@ pub fn atomic_write_file_opts(
 
 pub fn atomic_write_file(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     atomic_write_file_opts(path, data, mode, None)
+}
+
+/// Reads up to `max_bytes` from `path` into a preallocated `Zeroizing<Vec<u8>>` without
+/// reallocating (avoiding unzeroized heap copies of secret bytes), retrying `EINTR` and
+/// failing with `InvalidData` if the file exceeds `max_bytes`.
+pub fn read_bounded_secret(path: &Path, max_bytes: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let cap =
+        max_bytes.checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "max_bytes overflow"))?;
+    let mut buf = Zeroizing::new(vec![0u8; cap]);
+    let mut len = 0usize;
+    while len < cap {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds maximum size of {max_bytes} bytes", path.display()),
+        ));
+    }
+    buf.truncate(len);
+    Ok(buf)
+}
+
+#[cfg(unix)]
+pub fn clean_tool_command(bin: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(bin);
+    let path = std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| OsString::from("/usr/sbin:/usr/bin:/sbin:/bin"));
+    cmd.env_clear().env("PATH", path).env("LC_ALL", "C").env("TZ", "UTC").current_dir("/").stdin(Stdio::null());
+    cmd
 }
 
 #[cfg(unix)]
@@ -136,6 +182,23 @@ mod tests {
 
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1, "no temp files should remain");
+
+        assert_eq!(&*read_bounded_secret(&target, 6).unwrap(), b"second");
+        let err = read_bounded_secret(&target, 5).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_tool_command_sanitizes_env_and_cwd() {
+        let out = clean_tool_command("env").output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        let vars: std::collections::BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+        assert_eq!(vars.get("LC_ALL"), Some(&"C"));
+        assert_eq!(vars.get("TZ"), Some(&"UTC"));
+        assert!(vars.get("PATH").is_some_and(|p| !p.is_empty()));
+        assert!(!vars.contains_key("HOME"));
     }
 }

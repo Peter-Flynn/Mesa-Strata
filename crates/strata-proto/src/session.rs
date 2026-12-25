@@ -37,7 +37,9 @@ const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 const KEEPALIVE_PROBES: u32 = 6;
-const WRITE_STALL: Duration = Duration::from_secs(15 * 60);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_STALL: Duration = DEFAULT_IDLE_TIMEOUT;
 const RECOVER_ERR_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const SHUTDOWN_IO_TIMEOUT: Duration = Duration::from_millis(50);
@@ -195,12 +197,26 @@ impl Compression {
     }
 }
 
-const NO_IDLE_TIMEOUT: u64 = u64::MAX;
+impl std::fmt::Display for Compression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Compression::Off => "off",
+            Compression::Fast => "fast",
+            Compression::Wan => "wan",
+        })
+    }
+}
 
-fn encode_idle_timeout(timeout: Option<Duration>) -> u64 {
-    match timeout {
-        Some(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX - 1).clamp(1, u64::MAX - 1),
-        None => NO_IDLE_TIMEOUT,
+impl std::str::FromStr for Compression {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Compression::Off),
+            "fast" => Ok(Compression::Fast),
+            "wan" => Ok(Compression::Wan),
+            other => Err(format!("invalid compression profile {other:?} (expected off, fast, or wan)")),
+        }
     }
 }
 
@@ -209,7 +225,7 @@ struct TlsCore {
     write_sock: Mutex<BufWriter<SharedTcp>>,
     base: Instant,
     last_io_ms: AtomicU64,
-    idle_timeout_ms: AtomicU64,
+    idle_timeout: Option<Duration>,
 }
 
 impl TlsCore {
@@ -218,15 +234,8 @@ impl TlsCore {
         self.last_io_ms.fetch_max(ms, Ordering::Relaxed);
     }
 
-    fn set_idle_timeout(&self, timeout: Option<Duration>) {
-        self.idle_timeout_ms.store(encode_idle_timeout(timeout), Ordering::Release);
-    }
-
     fn remaining_idle_ms(&self) -> Option<u64> {
-        let limit_ms = self.idle_timeout_ms.load(Ordering::Acquire);
-        if limit_ms == NO_IDLE_TIMEOUT {
-            return None;
-        }
+        let limit_ms = u64::try_from(self.idle_timeout?.as_millis()).unwrap_or(u64::MAX).max(1);
         let now_ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
         let last_ms = self.last_io_ms.load(Ordering::Relaxed);
         Some(limit_ms.saturating_sub(now_ms.saturating_sub(last_ms)))
@@ -316,6 +325,8 @@ pub(crate) struct TlsReadHalf {
     ct_out: Vec<u8>,
     eof: bool,
     closed: Option<Arc<AtomicBool>>,
+    #[cfg(not(windows))]
+    shortened_timeout: bool,
 }
 
 impl TlsReadHalf {
@@ -401,8 +412,8 @@ impl Read for TlsReadHalf {
                 self.wait_readable()?;
             }
 
-            let raw_buf = match self.read_sock.fill_buf() {
-                Ok(b) => b,
+            let raw_empty = match self.read_sock.fill_buf() {
+                Ok(b) => b.is_empty(),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 #[cfg(not(windows))]
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -412,19 +423,29 @@ impl Read for TlsReadHalf {
                     }
                     // Keep the reader alive across long unidirectional writes (e.g. >15 min
                     // backups/restores) as long as either direction made progress within the
-                    // socket's idle timeout.
-                    if self.core.remaining_idle_ms().is_some_and(|rem| rem > 0) {
+                    // socket's idle timeout, shrinking SO_RCVTIMEO to the remaining window.
+                    if let Some(rem) = self.core.remaining_idle_ms()
+                        && rem > 0
+                    {
+                        let _ = self.read_sock.get_ref().0.set_read_timeout(Some(Duration::from_millis(rem)));
+                        self.shortened_timeout = true;
                         continue;
                     }
                     return Err(e);
                 }
                 Err(e) => return Err(e),
             };
-            if raw_buf.is_empty() {
+            #[cfg(not(windows))]
+            if self.shortened_timeout {
+                let _ = self.read_sock.get_ref().0.set_read_timeout(self.core.idle_timeout);
+                self.shortened_timeout = false;
+            }
+            if raw_empty {
                 self.eof = true;
                 return Ok(0);
             }
             self.core.record_io();
+            let raw_buf = self.read_sock.buffer();
             let (consumed, got, wants_write, peer_closed) = {
                 let mut conn = self.core.conn.lock().unwrap();
                 let mut slice = raw_buf;
@@ -571,7 +592,7 @@ impl TlsPreAuth {
             write_sock: Mutex::new(BufWriter::with_capacity(IO_BUF_SIZE, shared_tcp.clone())),
             base: Instant::now(),
             last_io_ms: AtomicU64::new(0),
-            idle_timeout_ms: AtomicU64::new(encode_idle_timeout(idle_timeout)),
+            idle_timeout,
         });
         let read = TlsReadHalf {
             core: Arc::clone(&core),
@@ -579,6 +600,8 @@ impl TlsPreAuth {
             ct_out: Vec::with_capacity(1024),
             eof: self.eof,
             closed: None,
+            #[cfg(not(windows))]
+            shortened_timeout: false,
         };
         let write = TlsWriteHalf { core: Arc::clone(&core), ct_buf: Vec::with_capacity(IO_BUF_SIZE + 4096) };
         let reader_shutdown = Arc::clone(&stream);
@@ -730,28 +753,37 @@ struct WriteJob {
     buf: Vec<u8>,
 }
 
-fn encode_batch(mut job: WriteJob, shared: &WShared, z: &mut zstd::bulk::Compressor<'static>) -> Vec<u8> {
+fn encode_batch(mut job: WriteJob, shared: &WShared, z: &mut Option<zstd::bulk::Compressor<'static>>) -> Vec<u8> {
     let raw_len = job.buf.len() - BATCH_HEADER;
     let level = Compression::from_u8(shared.compression.load(Ordering::Relaxed)).level();
     let try_compress =
         level.is_some() && raw_len >= MIN_COMPRESS && job.seq >= shared.raw_until.load(Ordering::Relaxed);
     if let (true, Some(lvl)) = (try_compress, level) {
-        let limit = raw_len - raw_len * 3 / 100;
-        let mut out = shared.pool.take(BATCH_HEADER + limit);
-        out.resize(BATCH_HEADER + limit, 0);
-        match z
-            .set_compression_level(lvl)
-            .and_then(|_| z.compress_to_buffer(&job.buf[BATCH_HEADER..], &mut out[BATCH_HEADER..]))
+        if z.is_none()
+            && let Ok(c) = zstd::bulk::Compressor::new(lvl)
         {
-            Ok(n) if n < limit => {
-                out.truncate(BATCH_HEADER + n);
-                write_batch_header(&mut out[..BATCH_HEADER], 1, raw_len as u32, n as u32);
-                shared.pool.put(job.buf);
-                return out;
-            }
-            _ => {
-                shared.pool.put(out);
-                shared.raw_until.fetch_max(job.seq + 1 + RAW_PAUSE_BATCHES, Ordering::Relaxed);
+            *z = Some(c);
+        }
+        if let Some(comp) = z.as_mut() {
+            let limit = raw_len - raw_len * 3 / 100;
+            let mut out = shared.pool.take(BATCH_HEADER + limit);
+            out.resize(BATCH_HEADER, 0);
+            let mut cur = io::Cursor::new(out);
+            cur.set_position(BATCH_HEADER as u64);
+            match comp
+                .set_compression_level(lvl)
+                .and_then(|_| comp.compress_to_buffer(&job.buf[BATCH_HEADER..], &mut cur))
+            {
+                Ok(n) if n < limit => {
+                    let mut out = cur.into_inner();
+                    write_batch_header(&mut out[..BATCH_HEADER], 1, raw_len as u32, n as u32);
+                    shared.pool.put(job.buf);
+                    return out;
+                }
+                _ => {
+                    shared.pool.put(cur.into_inner());
+                    shared.raw_until.fetch_max(job.seq + 1 + RAW_PAUSE_BATCHES, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -824,7 +856,7 @@ impl MsgWriter {
             let tx = res_tx.clone();
             let sh = shared.clone();
             handles.push(std::thread::spawn(move || {
-                let mut z = zstd::bulk::Compressor::new(1).expect("zstd context");
+                let mut z: Option<zstd::bulk::Compressor<'static>> = None;
                 loop {
                     if sh.closed.load(Ordering::Acquire) {
                         return;
@@ -960,7 +992,7 @@ impl SyncReader {
             0 => std::mem::swap(out, &mut self.enc),
             1 => {
                 out.clear();
-                out.resize(raw_len, 0);
+                out.reserve(raw_len);
                 if self.unzstd.is_none() {
                     self.unzstd = Some(zstd::bulk::Decompressor::new()?);
                 }
@@ -968,7 +1000,7 @@ impl SyncReader {
                     .unzstd
                     .as_mut()
                     .unwrap()
-                    .decompress_to_buffer(&self.enc, &mut out[..])
+                    .decompress_to_buffer(&self.enc, out)
                     .map_err(|e| Error::Protocol(format!("zstd: {e}")))?;
                 if n != raw_len {
                     return Err(Error::Protocol("batch decompressed to the wrong length".into()));
@@ -1071,7 +1103,8 @@ impl ParallelReader {
         self.shared.pool.put(buf);
     }
 
-    fn next_batch(&mut self) -> Result<Vec<u8>> {
+    fn recv_batch(&mut self, timeout: Option<Duration>) -> Result<Vec<u8>> {
+        let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             if let Some(res) = self.pending.remove(&self.next_seq) {
                 self.next_seq += 1;
@@ -1080,40 +1113,28 @@ impl ParallelReader {
                 self.shared.cv.notify_all();
                 return res;
             }
-            match self.res_rx.recv() {
-                Ok((seq, res)) => {
-                    self.pending.insert(seq, res);
+            let (seq, res) = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(Error::Io(io::Error::new(ErrorKind::TimedOut, "reader timed out")));
+                    }
+                    match self.res_rx.recv_timeout(rem) {
+                        Ok(item) => item,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            return Err(Error::Io(io::Error::new(ErrorKind::TimedOut, "reader timed out")));
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(Error::Io(io::Error::new(ErrorKind::UnexpectedEof, "reader stopped")));
+                        }
+                    }
                 }
-                Err(_) => return Err(Error::Io(io::Error::new(ErrorKind::UnexpectedEof, "reader stopped"))),
-            }
-        }
-    }
-
-    fn recv_timeout(&mut self, timeout: Duration) -> Result<Vec<u8>> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(res) = self.pending.remove(&self.next_seq) {
-                self.next_seq += 1;
-                let mut st = self.shared.state.lock().unwrap();
-                st.consumed = self.next_seq;
-                self.shared.cv.notify_all();
-                return res;
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(Error::Io(io::Error::new(ErrorKind::TimedOut, "reader timed out")));
-            }
-            match self.res_rx.recv_timeout(rem) {
-                Ok((seq, res)) => {
-                    self.pending.insert(seq, res);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(Error::Io(io::Error::new(ErrorKind::TimedOut, "reader timed out")));
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Error::Io(io::Error::new(ErrorKind::UnexpectedEof, "reader stopped")));
-                }
-            }
+                None => match self.res_rx.recv() {
+                    Ok(item) => item,
+                    Err(_) => return Err(Error::Io(io::Error::new(ErrorKind::UnexpectedEof, "reader stopped"))),
+                },
+            };
+            self.pending.insert(seq, res);
         }
     }
 }
@@ -1189,7 +1210,7 @@ impl MsgReader {
             let tx = res_tx.clone();
             let sh = shared.clone();
             handles.push(std::thread::spawn(move || {
-                let mut z = zstd::bulk::Decompressor::new().expect("zstd decompressor");
+                let mut z: Option<zstd::bulk::Decompressor<'static>> = None;
                 loop {
                     if sh.closed.load(Ordering::Acquire) {
                         return;
@@ -1202,18 +1223,28 @@ impl MsgReader {
                         sh.pool.put(job.payload);
                         return;
                     }
-                    let mut out = sh.pool.take(job.raw_len);
-                    out.resize(job.raw_len, 0);
-                    let res = match z.decompress_to_buffer(&job.payload, &mut out) {
-                        Ok(n) if n == job.raw_len => Ok(out),
-                        Ok(_) => {
-                            sh.pool.put(out);
-                            Err(Error::Protocol("batch decompressed to the wrong length".into()))
+                    let decomp = match z.as_mut() {
+                        Some(d) => Ok(d),
+                        None => zstd::bulk::Decompressor::new()
+                            .map(|d| z.insert(d))
+                            .map_err(|e| Error::Protocol(format!("zstd: {e}"))),
+                    };
+                    let res = match decomp {
+                        Ok(d) => {
+                            let mut out = sh.pool.take(job.raw_len);
+                            match d.decompress_to_buffer(&job.payload, &mut out) {
+                                Ok(n) if n == job.raw_len => Ok(out),
+                                Ok(_) => {
+                                    sh.pool.put(out);
+                                    Err(Error::Protocol("batch decompressed to the wrong length".into()))
+                                }
+                                Err(e) => {
+                                    sh.pool.put(out);
+                                    Err(Error::Protocol(format!("zstd: {e}")))
+                                }
+                            }
                         }
-                        Err(e) => {
-                            sh.pool.put(out);
-                            Err(Error::Protocol(format!("zstd: {e}")))
-                        }
+                        Err(e) => Err(e),
                     };
                     sh.pool.put(job.payload);
                     if tx.send((job.seq, res)).is_err() {
@@ -1255,10 +1286,7 @@ impl MsgReader {
             ReaderBackend::Parallel(pr) => {
                 let old = std::mem::take(&mut self.batch);
                 pr.recycle(old);
-                self.batch = match timeout {
-                    Some(t) => pr.recv_timeout(t)?,
-                    None => pr.next_batch()?,
-                };
+                self.batch = pr.recv_batch(timeout)?;
             }
         }
         Ok(())
@@ -1319,13 +1347,6 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
-        let idle = apply_session_read_timeout(&self.stream, t)?;
-        self.core.record_io();
-        self.core.set_idle_timeout(idle);
-        Ok(())
-    }
-
     pub fn close(mut self) -> Result<()> {
         self.writer.flush()?;
         let _ = self.core.send_close_notify();
@@ -1345,11 +1366,9 @@ impl Session {
         self.reader.recv()
     }
 
-    /// On peer-closed write errors, checks whether the server already queued a structured
-    /// `Msg::Error` before closing so callers surface the real `ErrorCode` rather than `BrokenPipe`.
-    pub fn recover_write_err(&mut self, err: Error) -> (ErrorCode, String) {
+    fn try_recover_remote_err(&mut self, err: &Error) -> Option<(ErrorCode, String)> {
         let broken = matches!(
-            &err,
+            err,
             Error::Io(ioe)
                 if matches!(
                     ioe.kind(),
@@ -1360,9 +1379,30 @@ impl Session {
                 )
         );
         if broken && let Ok(Msg::Error { code, message }) = self.reader.recv_timeout(RECOVER_ERR_TIMEOUT) {
-            return (code, message);
+            return Some((code, message));
         }
-        (ErrorCode::Internal, format!("sending block data: {err}"))
+        None
+    }
+
+    /// On peer-closed write errors, checks whether the server already queued a structured
+    /// `Msg::Error` before closing so callers surface the real `ErrorCode` rather than `BrokenPipe`.
+    pub fn recover_write_err(&mut self, err: Error) -> (ErrorCode, String) {
+        if let Some(remote) = self.try_recover_remote_err(&err) {
+            return remote;
+        }
+        (err.error_code(), format!("sending block data: {err}"))
+    }
+
+    /// Sends `msg` and reads the reply via `expect`, recovering any queued server `Msg::Error`
+    /// if the write fails because the server closed the connection after sending an error.
+    pub fn call_or_recover(&mut self, msg: &Msg) -> Result<Msg> {
+        if let Err(e) = self.writer.send_now(msg) {
+            if let Some((code, message)) = self.try_recover_remote_err(&e) {
+                return Err(Error::Remote { code, message });
+            }
+            return Err(e);
+        }
+        self.reader.expect()
     }
 
     /// Sends `Msg::Abort` and waits up to `timeout` for clean server EOF so callers only treat
@@ -1562,19 +1602,31 @@ mod tests {
 
     #[test]
     fn incompressible_batches_pause_and_off_skips_compression() {
+        assert_eq!("OFF".parse::<Compression>().unwrap(), Compression::Off);
+        assert_eq!("Fast".parse::<Compression>().unwrap(), Compression::Fast);
+        assert_eq!("wan".parse::<Compression>().unwrap(), Compression::Wan);
+        assert!("bogus".parse::<Compression>().is_err());
+        assert_eq!(Compression::Wan.to_string(), "wan");
+
         let shared = WShared {
             state: Mutex::new(WState { written: 0, error: None }),
             cv: Condvar::new(),
-            compression: AtomicU8::new(Compression::Fast.to_u8()),
+            compression: AtomicU8::new(Compression::Off.to_u8()),
             raw_until: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             pool: BufPool::new(4),
         };
+        let mut z: Option<zstd::bulk::Compressor<'static>> = None;
+        let zeros_off = encode_batch(WriteJob { seq: 0, buf: vec![0u8; BATCH_HEADER + 100_000] }, &shared, &mut z);
+        assert_eq!(zeros_off[0], 0, "Compression::Off never compresses");
+        assert!(z.is_none(), "Compressor must stay lazily uninitialized until first compressed attempt");
+
+        shared.compression.store(Compression::Fast.to_u8(), Ordering::Relaxed);
         let mut noise = vec![0u8; BATCH_HEADER + 100_000];
         getrandom::fill(&mut noise[BATCH_HEADER..]).unwrap();
-        let mut z = zstd::bulk::Compressor::new(1).unwrap();
         let out = encode_batch(WriteJob { seq: 5, buf: noise }, &shared, &mut z);
         assert_eq!(out[0], 0);
+        assert!(z.is_some());
         assert_eq!(shared.raw_until.load(Ordering::Relaxed), 5 + 1 + RAW_PAUSE_BATCHES);
 
         let zeros = encode_batch(WriteJob { seq: 10, buf: vec![0u8; BATCH_HEADER + 100_000] }, &shared, &mut z);
@@ -1582,10 +1634,6 @@ mod tests {
 
         let zeros = encode_batch(WriteJob { seq: 70, buf: vec![0u8; BATCH_HEADER + 100_000] }, &shared, &mut z);
         assert_eq!(zeros[0], 1, "compression probes again after the pause");
-
-        shared.compression.store(Compression::Off.to_u8(), Ordering::Relaxed);
-        let zeros_off = encode_batch(WriteJob { seq: 71, buf: vec![0u8; BATCH_HEADER + 100_000] }, &shared, &mut z);
-        assert_eq!(zeros_off[0], 0, "Compression::Off never compresses");
     }
 
     #[test]
@@ -1739,5 +1787,22 @@ mod tests {
         let (mut c3, _silent) = tls_pair(Compression::Off, Compression::Off);
         let terr = c3.abort_and_wait(Duration::from_millis(80)).unwrap_err();
         assert!(matches!(terr, Error::Io(ref e) if e.kind() == ErrorKind::TimedOut), "{terr:?}");
+    }
+
+    #[test]
+    fn call_or_recover_surfaces_remote_error_and_error_code() {
+        let (mut c, mut s) = tls_pair(Compression::Off, Compression::Off);
+        let peer = std::thread::spawn(move || {
+            assert_eq!(s.reader.recv().unwrap(), Msg::ListSources);
+            s.writer.send_now(&Msg::Error { code: ErrorCode::Forbidden, message: "denied".into() }).unwrap();
+            s
+        });
+        let err = c.call_or_recover(&Msg::ListSources).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::Forbidden);
+        assert!(matches!(err, Error::Remote { code: ErrorCode::Forbidden, ref message } if message == "denied"));
+        drop(peer.join().unwrap());
+
+        assert_eq!(Error::Rejected(crate::msg::RejectReason::AuthFailed).error_code(), ErrorCode::Forbidden);
+        assert_eq!(Error::Protocol("x".into()).error_code(), ErrorCode::Internal);
     }
 }

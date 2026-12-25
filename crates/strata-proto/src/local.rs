@@ -13,8 +13,8 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::path::Path;
-#[cfg(unix)]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use rustix::net::{
@@ -24,7 +24,7 @@ use rustix::net::{
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::crypto::Role;
-use crate::msg::{ErrorCode, RestoreMode, ResumePoint, SnapshotInfo, SourceKind};
+use crate::msg::{BlockGeometry, ErrorCode, RestoreMode, ResumePoint, SnapshotInfo, SourceInfo, SourceKind};
 use crate::session::Compression;
 
 pub const LOCAL_MSG: usize = 2048;
@@ -44,23 +44,6 @@ pub const MAX_CLIENT_HASH_RANGE: u32 = 4096;
 // 1920 bytes leaves room for tag, length, and final_chunk flag inside LOCAL_MSG (2048 B).
 pub const LAYOUT_IPC_CHUNK: usize = 1920;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BlockRestoreMode {
-    Full,
-    Delta { from: String },
-    Ranges { ranges: Vec<(u64, u32)> },
-}
-
-impl From<BlockRestoreMode> for RestoreMode {
-    fn from(mode: BlockRestoreMode) -> Self {
-        match mode {
-            BlockRestoreMode::Full => RestoreMode::Full,
-            BlockRestoreMode::Delta { from } => RestoreMode::Delta { from },
-            BlockRestoreMode::Ranges { ranges } => RestoreMode::Ranges { ranges },
-        }
-    }
-}
-
 pub fn sanitize_bounded(s: &str, max_bytes: usize) -> String {
     let mut m = s.replace('\0', " ");
     if m.len() > max_bytes {
@@ -79,6 +62,7 @@ pub fn sanitize_text(message: impl Into<String>) -> String {
 }
 
 const EMPTY_RESUME: ResumePoint = ResumePoint { fromguid: 0, toguid: 0, object: 0, offset: 0, raw: false };
+const EMPTY_GEOM: BlockGeometry = BlockGeometry { size_bytes: 0, block_size: 0 };
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct LocalBuf(Box<[u8; LOCAL_MSG]>);
@@ -122,24 +106,28 @@ impl Drop for LocalBuf {
 pub struct Malformed(pub &'static str);
 
 pub struct Enc {
-    buf: LocalBuf,
+    buf: Option<LocalBuf>,
     pos: usize,
     err: Option<&'static str>,
 }
 
 impl Enc {
     pub fn new(tag: u16) -> Enc {
-        let mut e = Enc { buf: LocalBuf::zeroed(), pos: 0, err: None };
+        let mut e = Enc { buf: Some(LocalBuf::zeroed()), pos: 0, err: None };
         e.u16(tag);
         e
     }
 
     fn put(&mut self, b: &[u8]) -> &mut Self {
+        let Some(buf) = self.buf.as_mut() else {
+            self.err.get_or_insert("encoder already finished");
+            return self;
+        };
         if self.pos + b.len() > LOCAL_MSG {
             self.err.get_or_insert("message overflow");
             return self;
         }
-        self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
+        buf[self.pos..self.pos + b.len()].copy_from_slice(b);
         self.pos += b.len();
         self
     }
@@ -221,6 +209,15 @@ impl Enc {
         }
     }
 
+    pub fn source_info(&mut self, s: &SourceInfo) -> &mut Self {
+        self.str(&s.name, NAME_MAX).kind(s.kind).u32(s.snapshots).opt_snapshot(s.newest.as_ref())
+    }
+
+    pub fn opt_geometry(&mut self, g: Option<BlockGeometry>) -> &mut Self {
+        let (present, g) = g.map(|g| (true, g)).unwrap_or((false, EMPTY_GEOM));
+        self.bool(present).u64(g.size_bytes).u32(g.block_size)
+    }
+
     pub fn opt_resume(&mut self, r: Option<&ResumePoint>) -> &mut Self {
         let (present, r) = r.map(|r| (true, *r)).unwrap_or((false, EMPTY_RESUME));
         self.bool(present).u64(r.fromguid).u64(r.toguid).u64(r.object).u64(r.offset).bool(r.raw)
@@ -239,19 +236,25 @@ impl Enc {
             self.err.get_or_insert("block ranges exceed BLOCK_RANGES_MAX");
             return self;
         }
-        let mut raw = Vec::with_capacity(ranges.len() * 12);
+        let byte_len = ranges.len() * 12;
+        self.u16(byte_len as u16);
         for &(start, count) in ranges {
-            raw.extend_from_slice(&start.to_le_bytes());
-            raw.extend_from_slice(&count.to_le_bytes());
+            self.u64(start).u32(count);
         }
-        self.var_bytes(&raw, BLOCK_RANGES_MAX * 12)
+        let pad = BLOCK_RANGES_MAX * 12 - byte_len;
+        if self.pos + pad > LOCAL_MSG {
+            self.err.get_or_insert("message overflow");
+        } else {
+            self.pos += pad;
+        }
+        self
     }
 
-    pub fn block_restore_mode(&mut self, mode: &BlockRestoreMode) -> &mut Self {
+    pub fn restore_mode(&mut self, mode: &RestoreMode) -> &mut Self {
         match mode {
-            BlockRestoreMode::Full => self.u8(0),
-            BlockRestoreMode::Delta { from } => self.u8(1).str(from, SNAP_MAX),
-            BlockRestoreMode::Ranges { ranges } => self.u8(2).block_ranges(ranges),
+            RestoreMode::Full => self.u8(0),
+            RestoreMode::Delta { from } => self.u8(1).str(from, SNAP_MAX),
+            RestoreMode::Ranges { ranges } => self.u8(2).block_ranges(ranges),
         }
     }
 
@@ -293,11 +296,14 @@ impl Enc {
     }
 
     pub fn finish(&mut self) -> Result<LocalBuf, Malformed> {
+        let Some(buf) = self.buf.take() else {
+            return Err(Malformed("encoder already finished"));
+        };
         if let Some(e) = self.err {
-            self.buf.zeroize();
+            drop(buf);
             return Err(Malformed(e));
         }
-        Ok(std::mem::replace(&mut self.buf, LocalBuf::zeroed()))
+        Ok(buf)
     }
 }
 
@@ -426,6 +432,24 @@ impl<'a> Dec<'a> {
         Ok(present.then_some(s))
     }
 
+    pub fn source_info(&mut self) -> Result<SourceInfo, Malformed> {
+        Ok(SourceInfo {
+            name: self.str(NAME_MAX)?,
+            kind: self.kind()?,
+            snapshots: self.u32()?,
+            newest: self.opt_snapshot()?,
+        })
+    }
+
+    pub fn opt_geometry(&mut self) -> Result<Option<BlockGeometry>, Malformed> {
+        let present = self.bool()?;
+        let g = BlockGeometry { size_bytes: self.u64()?, block_size: self.u32()? };
+        if !present && g != EMPTY_GEOM {
+            return Err(Malformed("absent geometry with content"));
+        }
+        Ok(present.then_some(g))
+    }
+
     pub fn opt_resume(&mut self) -> Result<Option<ResumePoint>, Malformed> {
         let present = self.bool()?;
         let r = ResumePoint {
@@ -466,12 +490,12 @@ impl<'a> Dec<'a> {
             .collect())
     }
 
-    pub fn block_restore_mode(&mut self) -> Result<BlockRestoreMode, Malformed> {
+    pub fn read_restore_mode(&mut self) -> Result<RestoreMode, Malformed> {
         match self.u8()? {
-            0 => Ok(BlockRestoreMode::Full),
-            1 => Ok(BlockRestoreMode::Delta { from: self.str(SNAP_MAX)? }),
-            2 => Ok(BlockRestoreMode::Ranges { ranges: self.block_ranges()? }),
-            _ => Err(Malformed("bad block restore mode")),
+            0 => Ok(RestoreMode::Full),
+            1 => Ok(RestoreMode::Delta { from: self.str(SNAP_MAX)? }),
+            2 => Ok(RestoreMode::Ranges { ranges: self.block_ranges()? }),
+            _ => Err(Malformed("bad restore mode")),
         }
     }
 
@@ -521,21 +545,18 @@ impl<'a> Dec<'a> {
     }
 }
 
-#[cfg(unix)]
 pub struct ConnSemaphore {
-    active: Mutex<usize>,
+    active: AtomicUsize,
     max: usize,
 }
 
-#[cfg(unix)]
 pub struct ConnPermit {
     sem: Arc<ConnSemaphore>,
 }
 
-#[cfg(unix)]
 impl ConnSemaphore {
     pub fn new(max: usize) -> Arc<Self> {
-        Arc::new(Self { active: Mutex::new(0), max: max.max(1) })
+        Arc::new(Self { active: AtomicUsize::new(0), max: max.max(1) })
     }
 
     pub fn max(&self) -> usize {
@@ -543,20 +564,22 @@ impl ConnSemaphore {
     }
 
     pub fn try_acquire(self: &Arc<Self>) -> Option<ConnPermit> {
-        let mut active = self.active.lock().unwrap();
-        if *active >= self.max {
-            return None;
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(ConnPermit { sem: Arc::clone(self) }),
+                Err(next) => cur = next,
+            }
         }
-        *active += 1;
-        Some(ConnPermit { sem: self.clone() })
     }
 }
 
-#[cfg(unix)]
 impl Drop for ConnPermit {
     fn drop(&mut self) {
-        let mut active = self.sem.active.lock().unwrap();
-        *active -= 1;
+        self.sem.active.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -606,11 +629,17 @@ impl LocalSock {
     pub fn send(&self, msg: &[u8; LOCAL_MSG], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
         assert!(fds.len() <= MAX_FDS);
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        if !fds.is_empty() {
-            control.push(SendAncillaryMessage::ScmRights(fds));
-        }
-        let n = rustix::net::sendmsg(&self.fd, &[IoSlice::new(&msg[..])], &mut control, SendFlags::NOSIGNAL)?;
+        let n = loop {
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            if !fds.is_empty() {
+                control.push(SendAncillaryMessage::ScmRights(fds));
+            }
+            match rustix::net::sendmsg(&self.fd, &[IoSlice::new(&msg[..])], &mut control, SendFlags::NOSIGNAL) {
+                Ok(n) => break n,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
         if n != LOCAL_MSG {
             return Err(io::Error::other("short seqpacket send"));
         }
@@ -621,19 +650,27 @@ impl LocalSock {
         let mut msg = LocalBuf::zeroed();
         let mut extra = [0u8; 1];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let r = rustix::net::recvmsg(
-            &self.fd,
-            &mut [IoSliceMut::new(&mut msg[..]), IoSliceMut::new(&mut extra)],
-            &mut control,
-            RecvFlags::CMSG_CLOEXEC,
-        )?;
-        let mut fds = Vec::new();
-        for m in control.drain() {
-            if let RecvAncillaryMessage::ScmRights(it) = m {
-                fds.extend(it);
+        let (r, fds) = loop {
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            match rustix::net::recvmsg(
+                &self.fd,
+                &mut [IoSliceMut::new(&mut msg[..]), IoSliceMut::new(&mut extra)],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            ) {
+                Ok(r) => {
+                    let mut fds = Vec::new();
+                    for m in control.drain() {
+                        if let RecvAncillaryMessage::ScmRights(it) = m {
+                            fds.extend(it);
+                        }
+                    }
+                    break (r, fds);
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
             }
-        }
+        };
         if r.bytes == 0 && fds.is_empty() {
             return Ok(None);
         }
@@ -678,6 +715,31 @@ impl LocalListener {
         rustix::net::bind(&fd, &SocketAddrUnix::new(path)?)?;
         rustix::net::listen(&fd, 64)?;
         Ok(LocalListener { fd })
+    }
+
+    pub fn bind_group(path: &Path, gid: Option<u32>, mode: u32) -> io::Result<LocalListener> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let listener = Self::bind(path)?;
+        let setup = (|| -> io::Result<()> {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+            if let Some(gid) = gid
+                && rustix::process::geteuid().is_root()
+            {
+                rustix::fs::chown(path, None, Some(rustix::process::Gid::from_raw(gid)))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = setup {
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(listener)
     }
 
     pub fn accept(&self) -> io::Result<LocalSock> {
@@ -747,14 +809,30 @@ mod tests {
         assert_eq!(sanitize_bounded("ab€cd", 4), "ab");
         assert_eq!(sanitize_bounded("ab€cd", 5), "ab€");
 
-        let msg = Enc::new(7)
+        let src = SourceInfo {
+            name: "vm1".into(),
+            kind: SourceKind::Block,
+            snapshots: 2,
+            newest: Some(SnapshotInfo { name: "s1".into(), guid: 1, generation: 2, unix_time: 3, used_bytes: 4 }),
+        };
+        let geom = Some(BlockGeometry { size_bytes: 1 << 20, block_size: 65_536 });
+        let mode = RestoreMode::Ranges { ranges: vec![(0, 4), (16, 2)] };
+
+        let mut enc = Enc::new(7);
+        let msg = enc
             .u64(42)
             .str("tank/strata", 64)
             .opt_str(None, 16)
             .var_bytes(b"abc", 8)
             .bool(true)
+            .source_info(&src)
+            .opt_geometry(geom)
+            .opt_geometry(None)
+            .restore_mode(&mode)
             .finish()
             .unwrap();
+        assert!(enc.finish().is_err(), "second finish on consumed Enc must fail");
+
         let mut d = Dec::new(&msg);
         assert_eq!(d.u16().unwrap(), 7);
         assert_eq!(d.u64().unwrap(), 42);
@@ -762,6 +840,10 @@ mod tests {
         assert_eq!(d.opt_str(16).unwrap(), None);
         assert_eq!(d.var_bytes(8).unwrap(), b"abc");
         assert!(d.bool().unwrap());
+        assert_eq!(d.source_info().unwrap(), src);
+        assert_eq!(d.opt_geometry().unwrap(), geom);
+        assert_eq!(d.opt_geometry().unwrap(), None);
+        assert_eq!(d.read_restore_mode().unwrap(), mode);
         d.finish().unwrap();
 
         let mut bad = *msg;
@@ -773,9 +855,28 @@ mod tests {
         d.opt_str(16).unwrap();
         d.var_bytes(8).unwrap();
         d.bool().unwrap();
+        d.source_info().unwrap();
+        d.opt_geometry().unwrap();
+        d.opt_geometry().unwrap();
+        d.read_restore_mode().unwrap();
         assert!(d.finish().is_err());
 
         assert!(Enc::new(1).str(&"x".repeat(65), 64).finish().is_err());
+    }
+
+    #[test]
+    fn conn_semaphore_bounds_and_releases() {
+        let sem = ConnSemaphore::new(2);
+        assert_eq!(sem.max(), 2);
+        let p1 = sem.try_acquire().unwrap();
+        let p2 = sem.try_acquire().unwrap();
+        assert!(sem.try_acquire().is_none());
+        drop(p1);
+        let p3 = sem.try_acquire().unwrap();
+        assert!(sem.try_acquire().is_none());
+        drop(p2);
+        drop(p3);
+        assert!(sem.try_acquire().is_some());
     }
 
     #[cfg(unix)]

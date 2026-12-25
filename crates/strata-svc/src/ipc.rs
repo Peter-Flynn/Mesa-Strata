@@ -11,9 +11,10 @@ use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use strata_proto::crypto::{Role, TlsEkm};
 pub use strata_proto::local::{
-    ADDR_MAX, BLOCK_RANGES_MAX, BlockRestoreMode, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, NAME_MAX, SNAP_MAX, TEXT_MAX,
+    ADDR_MAX, BLOCK_RANGES_MAX, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, NAME_MAX, SNAP_MAX, TEXT_MAX,
 };
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, sanitize_text};
+pub use strata_proto::msg::RestoreMode;
 use strata_proto::msg::{BlockGeometry, ErrorCode, SnapshotInfo, SourceInfo};
 use strata_proto::session::Compression;
 use zeroize::Zeroizing;
@@ -37,7 +38,7 @@ pub enum WReq {
     StartBlockWrite,
     BlockCheckpoint { seq: u64 },
     BlockCommit { generation: u64, interval_secs: Option<u64> },
-    BeginBlockRestore { source: String, snapshot: String, mode: BlockRestoreMode },
+    BeginBlockRestore { source: String, snapshot: String, mode: RestoreMode },
     Rebase { source: String, snapshot: String },
     Abort,
     BeginDiskBackup { source: String, base_gen: Option<u64> },
@@ -45,7 +46,7 @@ pub enum WReq {
     SelectPartition { part: String, geometry: BlockGeometry },
     GetDiskLayout { source: String, snapshot: String },
     HashPartitionRange { source: String, snapshot: String, part: String, level: u8, start_index: u64, count: u32 },
-    BeginPartitionRestore { source: String, snapshot: String, part: String, mode: BlockRestoreMode },
+    BeginPartitionRestore { source: String, snapshot: String, part: String, mode: RestoreMode },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,7 +357,7 @@ impl WReq {
                 Enc::new(10).u64(*generation).opt_u64(*interval_secs).finish()
             }
             WReq::BeginBlockRestore { source, snapshot, mode } => {
-                Enc::new(11).str(source, NAME_MAX).str(snapshot, SNAP_MAX).block_restore_mode(mode).finish()
+                Enc::new(11).str(source, NAME_MAX).str(snapshot, SNAP_MAX).restore_mode(mode).finish()
             }
             WReq::Rebase { source, snapshot } => Enc::new(12).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
             WReq::Abort => Enc::new(13).finish(),
@@ -384,7 +385,7 @@ impl WReq {
                 .str(source, NAME_MAX)
                 .str(snapshot, SNAP_MAX)
                 .str(part, NAME_MAX)
-                .block_restore_mode(mode)
+                .restore_mode(mode)
                 .finish(),
         }
     }
@@ -420,7 +421,7 @@ impl WReq {
             11 => WReq::BeginBlockRestore {
                 source: d.str(NAME_MAX)?,
                 snapshot: d.str(SNAP_MAX)?,
-                mode: d.block_restore_mode()?,
+                mode: d.read_restore_mode()?,
             },
             12 => WReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
             13 => WReq::Abort,
@@ -443,7 +444,7 @@ impl WReq {
                 source: d.str(NAME_MAX)?,
                 snapshot: d.str(SNAP_MAX)?,
                 part: d.str(NAME_MAX)?,
-                mode: d.block_restore_mode()?,
+                mode: d.read_restore_mode()?,
             },
             _ => return Err(Malformed("unknown WReq tag")),
         };
@@ -918,16 +919,16 @@ mod tests {
             WReq::StartBlockWrite,
             WReq::BlockCheckpoint { seq: 3 },
             WReq::BlockCommit { generation: 8, interval_secs: Some(900) },
-            WReq::BeginBlockRestore { source: "sys".into(), snapshot: snap.name.clone(), mode: BlockRestoreMode::Full },
+            WReq::BeginBlockRestore { source: "sys".into(), snapshot: snap.name.clone(), mode: RestoreMode::Full },
             WReq::BeginBlockRestore {
                 source: "sys".into(),
                 snapshot: snap.name.clone(),
-                mode: BlockRestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
+                mode: RestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
             },
             WReq::BeginBlockRestore {
                 source: "sys".into(),
                 snapshot: snap.name.clone(),
-                mode: BlockRestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect() },
+                mode: RestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect() },
             },
             WReq::Rebase { source: "sys".into(), snapshot: snap.name.clone() },
             WReq::Abort,
@@ -952,19 +953,19 @@ mod tests {
                 source: "sysdisk".into(),
                 snapshot: snap.name.clone(),
                 part: "p3_os".into(),
-                mode: BlockRestoreMode::Full,
+                mode: RestoreMode::Full,
             },
             WReq::BeginPartitionRestore {
                 source: "sysdisk".into(),
                 snapshot: snap.name.clone(),
                 part: "p3_os".into(),
-                mode: BlockRestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
+                mode: RestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
             },
             WReq::BeginPartitionRestore {
                 source: "sysdisk".into(),
                 snapshot: snap.name.clone(),
                 part: "p3_os".into(),
-                mode: BlockRestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect() },
+                mode: RestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect() },
             },
         ];
         for r in &w_reqs {
@@ -1120,7 +1121,7 @@ mod tests {
             WReq::BeginBlockRestore {
                 source: "sys".into(),
                 snapshot: "s".into(),
-                mode: BlockRestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
+                mode: RestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
             }
             .encode()
             .is_err()
@@ -1130,7 +1131,7 @@ mod tests {
                 source: "sysdisk".into(),
                 snapshot: "s".into(),
                 part: "p1".into(),
-                mode: BlockRestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
+                mode: RestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
             }
             .encode()
             .is_err()

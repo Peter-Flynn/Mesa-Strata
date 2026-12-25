@@ -63,7 +63,7 @@ fn parse_args() -> Result<Expect, String> {
 
 #[cfg(target_os = "linux")]
 mod sandbox {
-    use std::ffi::{c_int, c_long, c_uint, c_ulong};
+    use std::ffi::{c_int, c_long, c_ulong};
     use std::io;
 
     // Linux syscall and prctl/BPF/seccomp ABI constants (<linux/prctl.h>, <linux/seccomp.h>,
@@ -149,9 +149,9 @@ mod sandbox {
     }
 
     fn close_extra_fds() -> io::Result<()> {
-        // SAFETY: close_range(3, u32::MAX, 0) takes three integer arguments and closes
-        // inherited descriptors >= 3 without affecting stdin/stdout/stderr.
-        let rc = unsafe { syscall(SYS_CLOSE_RANGE, 3 as c_uint, u32::MAX as c_uint, 0 as c_uint) };
+        // SAFETY: close_range(3, u32::MAX, 0) passes three `c_ulong` arguments to variadic
+        // `syscall(2)` and closes inherited descriptors >= 3 without affecting stdin/stdout/stderr.
+        let rc = unsafe { syscall(SYS_CLOSE_RANGE, 3 as c_ulong, u32::MAX as c_ulong, 0 as c_ulong) };
         if rc == 0 {
             return Ok(());
         }

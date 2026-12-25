@@ -41,9 +41,13 @@ pub unsafe fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
             let raw = SD_LISTEN_FDS_START.checked_add(i)?;
             // SAFETY: Under the socket-activation protocol systemd hands this process
             // ownership of descriptors 3..3+LISTEN_FDS, and `TAKEN` guarantees nothing else
-            // wraps them a second time.
+            // wraps them a second time. If `raw` is not actually open (`EBADF`), we forget
+            // `fd` below rather than dropping an invalid descriptor.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
+            if rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC) == Err(rustix::io::Errno::BADF) {
+                std::mem::forget(fd);
+                return None;
+            }
             let name = names.get(i as usize).filter(|s| !s.is_empty()).cloned();
             Some((name, fd))
         })

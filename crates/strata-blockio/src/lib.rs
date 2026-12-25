@@ -33,3 +33,38 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn sleep_cancellable(dur: std::time::Duration, cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    const POLL_SLICE: Duration = Duration::from_millis(50);
+
+    let deadline = Instant::now() + dur;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(rem.min(POLL_SLICE));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    #[test]
+    fn sleep_cancellable_honors_cancel_and_completes() {
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(sleep_cancellable(Duration::from_secs(10), &cancel), Err(Error::Cancelled)));
+
+        let active = AtomicBool::new(false);
+        sleep_cancellable(Duration::from_millis(5), &active).unwrap();
+    }
+}

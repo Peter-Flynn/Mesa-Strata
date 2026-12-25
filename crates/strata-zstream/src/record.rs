@@ -47,7 +47,6 @@ pub const DMU_BACKUP_MAGIC: u64 = 0x2F5B_ACBAC;
 pub const DMU_SUBSTREAM: u64 = 1;
 
 pub const FEATURE_DEDUP: u64 = 1 << 0;
-pub const FEATURE_DEDUPPROPS: u64 = 1 << 1;
 pub const FEATURE_SA_SPILL: u64 = 1 << 2;
 pub const FEATURE_EMBED_DATA: u64 = 1 << 16;
 pub const FEATURE_LZ4: u64 = 1 << 17;
@@ -142,7 +141,8 @@ pub fn deduce_nblkptr(bonustype: u32, bonuslen: u32, dn_slots: u8) -> u8 {
     if bonustype == DMU_OT_SA {
         1
     } else {
-        let slots_bonus = (dn_slots as u32) * 512 - DN_CORE_PLUS_BP;
+        let slots = dn_slots.max(DN_MIN_SLOTS) as u32;
+        let slots_bonus = slots * 512 - DN_CORE_PLUS_BP;
         let extra = (slots_bonus - slots_bonus.min(bonuslen)) >> 7;
         (1 + extra).min(DN_MAX_NBLKPTR as u32) as u8
     }

@@ -12,7 +12,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, Connection, ServerConnection};
 
 use crate::crypto::{Ed25519PublicKey, Role, TlsEkm, client_tls_config, export_tls_ekm, server_tls_config};
-use crate::msg::{Msg, PROTOCOL_VERSION, RejectReason, SUPPORTED_VERSIONS};
+use crate::msg::{Msg, PROTOCOL_VERSION, RejectReason};
 use crate::names::valid_name;
 use crate::session::{Compression, DeadlineTcp, Session, TlsPreAuth};
 use crate::{Error, Result};
@@ -65,7 +65,7 @@ pub fn client_handshake(
     let Msg::AuthChallenge { version: srv_ver, nonce } = pre.recv_msg()? else {
         return Err(Error::Protocol("expected AuthChallenge".into()));
     };
-    if !SUPPORTED_VERSIONS.contains(&srv_ver) {
+    if srv_ver != PROTOCOL_VERSION {
         return Err(Error::Rejected(RejectReason::UnsupportedVersion));
     }
 
@@ -74,7 +74,7 @@ pub fn client_handshake(
 
     match pre.recv_msg()? {
         Msg::AuthOk { version, role } => {
-            if !SUPPORTED_VERSIONS.contains(&version) {
+            if version != PROTOCOL_VERSION {
                 return Err(Error::Rejected(RejectReason::UnsupportedVersion));
             }
             let session = pre.into_session(compression, threads, read_timeout)?;

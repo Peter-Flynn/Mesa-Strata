@@ -21,7 +21,6 @@ pub const DEFAULT_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
 pub struct ResyncConfig {
     pub logical_size: u64,
     pub block_size: u32,
-    pub group_blocks: u32,
     pub window_bytes: usize,
     pub checkpoint_bytes: u64,
     pub server_has_data: bool,
@@ -32,7 +31,6 @@ impl ResyncConfig {
         Self {
             logical_size,
             block_size: DEFAULT_BLOCK_SIZE,
-            group_blocks: GROUP_BLOCKS,
             window_bytes: DEFAULT_WINDOW_BYTES,
             checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
             server_has_data: true,
@@ -401,9 +399,6 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
     if !valid_block_size(cfg.block_size) {
         return Err(Error::InvalidGeometry(format!("invalid block_size {}", cfg.block_size)));
     }
-    if cfg.group_blocks == 0 {
-        return Err(Error::InvalidGeometry("group_blocks must be non-zero".into()));
-    }
     if cfg.logical_size > MAX_BLOCK_SIZE_BYTES {
         return Err(Error::InvalidGeometry(format!(
             "logical_size {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}",
@@ -416,15 +411,15 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
 
     let bs = cfg.block_size as u64;
     let bs_usize = cfg.block_size as usize;
-    let gb = cfg.group_blocks as u64;
-    let gb_usize = cfg.group_blocks as usize;
+    let gb = u64::from(GROUP_BLOCKS);
+    let gb_usize = GROUP_BLOCKS as usize;
     let group_bytes = bs_usize.saturating_mul(gb_usize);
     let win_groups = (cfg.window_bytes / group_bytes).clamp(1, MAX_HASH_RANGE as usize) as u64;
     let win_bytes_max =
         usize::try_from(win_groups.saturating_mul(group_bytes as u64).min(cfg.logical_size)).unwrap_or(usize::MAX);
 
     let n_blocks = block_count(cfg.logical_size, cfg.block_size);
-    let n_groups = group_count(n_blocks, cfg.group_blocks);
+    let n_groups = group_count(n_blocks, GROUP_BLOCKS);
 
     let mut window = vec![0u8; win_bytes_max];
     let mut local_l0: Vec<[u8; 16]> = Vec::new();
@@ -637,7 +632,6 @@ mod tests {
         let cfg = ResyncConfig {
             logical_size: size as u64,
             block_size: bs,
-            group_blocks: GROUP_BLOCKS,
             window_bytes: bs_u * 32,
             checkpoint_bytes: (bs_u * 6) as u64,
             server_has_data: true,
@@ -722,7 +716,6 @@ mod tests {
         let cfg = ResyncConfig {
             logical_size: image.len() as u64,
             block_size: bs,
-            group_blocks: GROUP_BLOCKS,
             window_bytes: image.len(),
             checkpoint_bytes: 0,
             server_has_data: true,
@@ -773,7 +766,6 @@ mod tests {
         let cfg_all = ResyncConfig {
             logical_size: size as u64,
             block_size: bs,
-            group_blocks: GROUP_BLOCKS,
             window_bytes: size,
             checkpoint_bytes: 0,
             server_has_data: true,

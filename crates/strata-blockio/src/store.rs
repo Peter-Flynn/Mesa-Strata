@@ -25,7 +25,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use crate::hash::{
     GROUP_BLOCKS, HASH_LEN, HASH_ZERO, HEADER_LEN, MAGIC_L0, MAGIC_L1, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES,
     MAX_EXTENT_BYTES, ManifestHeader, block_count, block_len, canonical_hash, group_count, group_hash,
-    valid_block_size,
+    valid_block_size, validate_block_range,
 };
 use crate::{Error, Result};
 
@@ -311,7 +311,7 @@ impl BlockStore {
             dirty_l0: BTreeMap::new(),
             dirty_l1_groups: BTreeSet::new(),
             header_dirty: false,
-            io_buf: AlignedBuf::new_zeroed(MAX_EXTENT_BYTES),
+            io_buf: AlignedBuf::new_zeroed(0),
         })
     }
 
@@ -329,7 +329,7 @@ impl BlockStore {
             dirty_l0: BTreeMap::new(),
             dirty_l1_groups: BTreeSet::new(),
             header_dirty: false,
-            io_buf: AlignedBuf::new_zeroed(MAX_EXTENT_BYTES),
+            io_buf: AlignedBuf::new_zeroed(0),
         })
     }
 
@@ -455,34 +455,23 @@ impl BlockStore {
     }
 
     pub fn write_extent(&mut self, offset: u64, data: &[u8], expected_hashes: &[[u8; 16]]) -> Result<()> {
+        self.write_extent_inner(offset, data, expected_hashes, true)
+    }
+
+    fn write_extent_inner(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        expected_hashes: &[[u8; 16]],
+        verify_hashes: bool,
+    ) -> Result<()> {
         self.require_writable()?;
-        let bs = self.block_size as u64;
-        if !offset.is_multiple_of(bs) {
-            return Err(Error::InvalidGeometry(format!("offset {offset} not aligned to block_size {bs}")));
-        }
         if data.len() > MAX_EXTENT_BYTES {
             return Err(Error::InvalidGeometry(format!("extent length {} exceeds {MAX_EXTENT_BYTES}", data.len())));
         }
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| Error::InvalidGeometry("extent offset overflow".into()))?;
-        if end > self.logical_size {
-            return Err(Error::InvalidGeometry(format!("extent end {end} exceeds logical_size {}", self.logical_size)));
-        }
-        if data.is_empty() {
-            if !expected_hashes.is_empty() {
-                return Err(Error::InvalidGeometry("empty extent with non-empty hashes".into()));
-            }
-            return Ok(());
-        }
-        if !(data.len() as u64).is_multiple_of(bs) && end != self.logical_size {
-            return Err(Error::InvalidGeometry(format!(
-                "unaligned extent length {} does not reach logical_size {}",
-                data.len(),
-                self.logical_size
-            )));
-        }
-        let n_blocks = (data.len() as u64).div_ceil(bs) as usize;
+        let (first_block, n_blocks) =
+            validate_block_range(offset, data.len() as u64, self.logical_size, self.block_size, "extent")?;
+        let n_blocks = n_blocks as usize;
         if expected_hashes.len() != n_blocks {
             return Err(Error::InvalidGeometry(format!(
                 "expected {n_blocks} hashes for {} bytes, got {}",
@@ -490,16 +479,20 @@ impl BlockStore {
                 expected_hashes.len()
             )));
         }
-        let first_block = offset / bs;
+        if n_blocks == 0 {
+            return Ok(());
+        }
         let bs_usize = self.block_size as usize;
 
-        // Verify all block hashes before modifying `data` so a mismatch leaves no partial write.
-        for (i, &expected) in expected_hashes.iter().enumerate() {
-            let start = i * bs_usize;
-            let end_slice = (start + bs_usize).min(data.len());
-            let actual = canonical_hash(&data[start..end_slice]);
-            if actual != expected {
-                return Err(Error::HashMismatch { block: first_block + i as u64 });
+        if verify_hashes {
+            // Verify all block hashes before modifying `data` so a mismatch leaves no partial write.
+            for (i, &expected) in expected_hashes.iter().enumerate() {
+                let start = i * bs_usize;
+                let end_slice = (start + bs_usize).min(data.len());
+                let actual = canonical_hash(&data[start..end_slice]);
+                if actual != expected {
+                    return Err(Error::HashMismatch { block: first_block + i as u64 });
+                }
             }
         }
 
@@ -539,29 +532,11 @@ impl BlockStore {
         if len > MAX_DISCARD_BYTES {
             return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
         }
-        let bs = self.block_size as u64;
-        if !offset.is_multiple_of(bs) {
-            return Err(Error::InvalidGeometry(format!("discard offset {offset} not aligned to {bs}")));
-        }
-        let end = offset.checked_add(len).ok_or_else(|| Error::InvalidGeometry("discard range overflow".into()))?;
-        if end > self.logical_size {
-            return Err(Error::InvalidGeometry(format!(
-                "discard end {end} exceeds logical_size {}",
-                self.logical_size
-            )));
-        }
-        if len == 0 {
+        let (first_block, n_blocks) = validate_block_range(offset, len, self.logical_size, self.block_size, "discard")?;
+        if n_blocks == 0 {
             return Ok(());
         }
-        if !len.is_multiple_of(bs) && end != self.logical_size {
-            return Err(Error::InvalidGeometry(format!(
-                "unaligned discard length {len} does not reach logical_size {}",
-                self.logical_size
-            )));
-        }
         self.punch_or_zero(offset, len)?;
-        let first_block = offset / bs;
-        let n_blocks = len.div_ceil(bs);
         for i in 0..n_blocks {
             self.dirty_l0.insert(first_block + i, HASH_ZERO);
         }
@@ -613,36 +588,41 @@ impl BlockStore {
         file_datasync(&self.hashes)?;
 
         let n_blocks = self.block_count();
-        let mut grp_buf = vec![0u8; self.group_blocks as usize * HASH_LEN];
-        let mut l1_run_start: Option<u64> = None;
-        let mut l1_run_bytes: Vec<u8> = Vec::new();
-        for g in affected_groups {
-            let start_b = g * gb;
-            if start_b >= n_blocks {
-                continue;
+        let n_groups = group_count(n_blocks, self.group_blocks);
+        let mut l0_buf: Vec<u8> = Vec::new();
+        let mut l1_buf: Vec<u8> = Vec::new();
+        let mut flush_l1_run = |start_g: u64, count_g: u64| -> Result<()> {
+            let start_b = start_g * gb;
+            let end_b = ((start_g + count_g) * gb).min(n_blocks);
+            l0_buf.resize((end_b - start_b) as usize * HASH_LEN, 0);
+            pread_exact(&self.hashes, HEADER_LEN as u64 + start_b * HASH_LEN as u64, &mut l0_buf)?;
+            let l0_hashes = l0_buf.as_chunks::<HASH_LEN>().0;
+            l1_buf.clear();
+            l1_buf.reserve(count_g as usize * HASH_LEN);
+            for gi in 0..count_g {
+                let rel_start = (gi * gb) as usize;
+                let rel_end = ((gi + 1) * gb).min(end_b - start_b) as usize;
+                l1_buf.extend_from_slice(&group_hash(&l0_hashes[rel_start..rel_end]));
             }
-            let count = (n_blocks - start_b).min(gb) as usize;
-            let byte_len = count * HASH_LEN;
-            pread_exact(&self.hashes, HEADER_LEN as u64 + start_b * HASH_LEN as u64, &mut grp_buf[..byte_len])?;
-            let gh = group_hash(grp_buf[..byte_len].as_chunks::<HASH_LEN>().0);
-            match l1_run_start {
-                Some(s) if s + (l1_run_bytes.len() / HASH_LEN) as u64 == g => {
-                    l1_run_bytes.extend_from_slice(&gh);
+            pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + start_g * HASH_LEN as u64, &l1_buf)?;
+            Ok(())
+        };
+
+        let mut l1_run: Option<(u64, u64)> = None;
+        for g in affected_groups.into_iter().take_while(|&g| g < n_groups) {
+            match l1_run {
+                Some((s, len)) if s + len == g && len < VERIFY_L1_CHUNK_GROUPS => {
+                    l1_run = Some((s, len + 1));
                 }
-                Some(s) => {
-                    pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + s * HASH_LEN as u64, &l1_run_bytes)?;
-                    l1_run_bytes.clear();
-                    l1_run_start = Some(g);
-                    l1_run_bytes.extend_from_slice(&gh);
+                Some((s, len)) => {
+                    flush_l1_run(s, len)?;
+                    l1_run = Some((g, 1));
                 }
-                None => {
-                    l1_run_start = Some(g);
-                    l1_run_bytes.extend_from_slice(&gh);
-                }
+                None => l1_run = Some((g, 1)),
             }
         }
-        if let Some(s) = l1_run_start {
-            pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + s * HASH_LEN as u64, &l1_run_bytes)?;
+        if let Some((s, len)) = l1_run {
+            flush_l1_run(s, len)?;
         }
         let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
         pwrite_all(&self.hashes_l1, 0, &l1_hdr.encode())?;
@@ -785,15 +765,18 @@ impl BlockStore {
         } else {
             let mut out = vec![[0u8; HASH_LEN]; actual];
             pread_exact(&self.hashes_l1, HEADER_LEN as u64 + start_index * HASH_LEN as u64, out.as_flattened_mut())?;
-            let gb = self.group_blocks as u64;
-            for (i, slot) in out.iter_mut().enumerate() {
-                let g = start_index + i as u64;
-                let g_start = g * gb;
-                let g_end = (g_start + gb).min(n_blocks);
-                let dirty = self.dirty_l1_groups.contains(&g) || self.dirty_l0.range(g_start..g_end).next().is_some();
-                if dirty {
-                    let l0 = self.read_hash_range(0, g_start, (g_end - g_start) as u32)?;
-                    *slot = group_hash(&l0);
+            if !self.dirty_l0.is_empty() || !self.dirty_l1_groups.is_empty() {
+                let gb = self.group_blocks as u64;
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let g = start_index + i as u64;
+                    let g_start = g * gb;
+                    let g_end = (g_start + gb).min(n_blocks);
+                    let dirty =
+                        self.dirty_l1_groups.contains(&g) || self.dirty_l0.range(g_start..g_end).next().is_some();
+                    if dirty {
+                        let l0 = self.read_hash_range(0, g_start, (g_end - g_start) as u32)?;
+                        *slot = group_hash(&l0);
+                    }
                 }
             }
             Ok(out)
@@ -910,19 +893,21 @@ impl BlockStore {
             while gi < src_l1.len() {
                 let sh = src_l1[gi];
                 let dh = dst_l1[gi];
+                if sh == dh {
+                    gi += 1;
+                    continue;
+                }
                 if sh == HASH_ZERO {
-                    if dh != HASH_ZERO {
-                        let start_b = (g + gi as u64) * gb;
-                        let end_b = (start_b + gb).min(n_blocks);
-                        let start_off = start_b * bs;
-                        let end_off = (end_b * bs).min(self.logical_size);
-                        discard_chunked(dst, start_off, end_off - start_off)?;
-                    }
+                    let start_b = (g + gi as u64) * gb;
+                    let end_b = (start_b + gb).min(n_blocks);
+                    let start_off = start_b * bs;
+                    let end_off = (end_b * bs).min(self.logical_size);
+                    discard_chunked(dst, start_off, end_off - start_off)?;
                     gi += 1;
                     continue;
                 }
                 let run_g_start = gi;
-                while gi < src_l1.len() && src_l1[gi] != HASH_ZERO {
+                while gi < src_l1.len() && src_l1[gi] != HASH_ZERO && src_l1[gi] != dst_l1[gi] {
                     gi += 1;
                 }
                 let run_start_b = (g + run_g_start as u64) * gb;
@@ -962,7 +947,7 @@ impl BlockStore {
                         let blk = run_start_b + run_start as u64;
                         let hashes = &src_l0[run_start..i];
                         let data = self.read_extent_slice(blk, hashes)?;
-                        dst.write_extent(blk * bs, data, hashes)?;
+                        dst.write_extent_inner(blk * bs, data, hashes, false)?;
                     }
                 }
             }
@@ -1178,47 +1163,50 @@ impl BlockStore {
         Ok(())
     }
 
-    fn pread_data(&mut self, offset: u64, len: usize) -> Result<()> {
-        self.io_buf.ensure_len(len);
-        #[cfg(unix)]
-        {
-            match pread_exact_errno(&self.data, offset, &mut self.io_buf[..len]) {
-                Ok(()) => Ok(()),
-                // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
-                Err(rustix::io::Errno::INVAL) if self.direct_io && !len.is_multiple_of(DIRECT_ALIGN) => {
-                    with_direct_disabled(&self.data, || pread_exact(&self.data, offset, &mut self.io_buf[..len]))
-                        .map_err(Error::Io)
-                }
-                Err(e) => Err(Error::Io(e.into())),
-            }
+    fn ensure_io_buf(&mut self, len: usize) {
+        if len > self.io_buf.capacity() {
+            self.io_buf = AlignedBuf::new_zeroed(len.max(MAX_EXTENT_BYTES));
         }
-        #[cfg(not(unix))]
-        {
-            pread_exact(&self.data, offset, &mut self.io_buf[..len]).map_err(Error::Io)
+        self.io_buf.ensure_len(len);
+    }
+
+    fn pread_data(&mut self, offset: u64, len: usize) -> Result<()> {
+        self.ensure_io_buf(len);
+        match pread_exact(&self.data, offset, &mut self.io_buf[..len]) {
+            Ok(()) => Ok(()),
+            // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
+            #[cfg(unix)]
+            Err(e)
+                if self.direct_io
+                    && !len.is_multiple_of(DIRECT_ALIGN)
+                    && e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) =>
+            {
+                with_direct_disabled(&self.data, || pread_exact(&self.data, offset, &mut self.io_buf[..len]))
+                    .map_err(Error::Io)
+            }
+            Err(e) => Err(Error::Io(e)),
         }
     }
 
     fn pwrite_io_buf(&mut self, offset: u64, len: usize) -> Result<()> {
-        #[cfg(unix)]
-        {
-            match pwrite_all_errno(&self.data, offset, &self.io_buf[..len]) {
-                Ok(()) => Ok(()),
-                // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
-                Err(rustix::io::Errno::INVAL) if self.direct_io && !len.is_multiple_of(DIRECT_ALIGN) => {
-                    with_direct_disabled(&self.data, || pwrite_all(&self.data, offset, &self.io_buf[..len]))
-                        .map_err(Error::Io)
-                }
-                Err(e) => Err(Error::Io(e.into())),
+        match pwrite_all(&self.data, offset, &self.io_buf[..len]) {
+            Ok(()) => Ok(()),
+            // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
+            #[cfg(unix)]
+            Err(e)
+                if self.direct_io
+                    && !len.is_multiple_of(DIRECT_ALIGN)
+                    && e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) =>
+            {
+                with_direct_disabled(&self.data, || pwrite_all(&self.data, offset, &self.io_buf[..len]))
+                    .map_err(Error::Io)
             }
-        }
-        #[cfg(not(unix))]
-        {
-            pwrite_all(&self.data, offset, &self.io_buf[..len]).map_err(Error::Io)
+            Err(e) => Err(Error::Io(e)),
         }
     }
 
     fn pwrite_data(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        self.io_buf.ensure_len(data.len());
+        self.ensure_io_buf(data.len());
         self.io_buf[..data.len()].copy_from_slice(data);
         self.pwrite_io_buf(offset, data.len())
     }
@@ -1244,7 +1232,7 @@ impl BlockStore {
         }
         let chunk_max = MAX_EXTENT_BYTES as u64;
         let buf_len = chunk_max.min(len) as usize;
-        self.io_buf.ensure_len(buf_len);
+        self.ensure_io_buf(buf_len);
         self.io_buf[..buf_len].fill(0);
         let mut pos = offset;
         let mut rem = len;
@@ -1352,40 +1340,6 @@ fn with_direct_disabled<T>(f: &File, op: impl FnOnce() -> io::Result<T>) -> io::
     let res = op();
     let restore = rustix::fs::fcntl_setfl(f, fl).map_err(io::Error::from);
     res.and_then(|v| restore.map(|()| v))
-}
-
-#[cfg(unix)]
-fn pread_exact_errno(f: &File, mut offset: u64, mut buf: &mut [u8]) -> rustix::io::Result<()> {
-    use rustix::io::Errno;
-    while !buf.is_empty() {
-        match rustix::io::pread(f, &mut *buf, offset) {
-            Ok(0) => return Err(Errno::IO),
-            Ok(n) => {
-                offset += n as u64;
-                buf = &mut buf[n..];
-            }
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn pwrite_all_errno(f: &File, mut offset: u64, mut buf: &[u8]) -> rustix::io::Result<()> {
-    use rustix::io::Errno;
-    while !buf.is_empty() {
-        match rustix::io::pwrite(f, buf, offset) {
-            Ok(0) => return Err(Errno::IO),
-            Ok(n) => {
-                offset += n as u64;
-                buf = &buf[n..];
-            }
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 fn pread_exact(f: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {

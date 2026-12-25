@@ -82,8 +82,11 @@ impl Ed25519PublicKey {
     pub fn parse(s: &str) -> Result<Self, String> {
         let h =
             s.trim().strip_prefix("ed25519:").ok_or_else(|| "public key must start with \"ed25519:\"".to_string())?;
-        let raw = hex::decode(h).map_err(|e| format!("bad public key hex: {e}"))?;
-        let arr: [u8; 32] = raw.try_into().map_err(|_| "public key must be 32 bytes".to_string())?;
+        if h.len() != 64 {
+            return Err("public key must be 32 bytes".to_string());
+        }
+        let mut arr = [0u8; 32];
+        hex::decode_to_slice(h, &mut arr).map_err(|e| format!("bad public key hex: {e}"))?;
         Ok(Self(arr))
     }
 
@@ -158,14 +161,20 @@ impl Ed25519Seed {
             .trim()
             .strip_prefix("ed25519-priv:")
             .ok_or_else(|| "private key must start with \"ed25519-priv:\"".to_string())?;
-        let mut raw = Zeroizing::new(hex::decode(h).map_err(|e| format!("bad private key hex: {e}"))?);
-        if raw.len() != 32 {
+        if h.len() != 64 {
             return Err("private key must be 32 bytes".to_string());
         }
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&raw);
-        raw.zeroize();
-        Ok(Self(arr))
+        let mut out = Self([0u8; 32]);
+        hex::decode_to_slice(h, &mut out.0).map_err(|e| format!("bad private key hex: {e}"))?;
+        Ok(out)
+    }
+
+    pub fn read_file(path: &std::path::Path) -> std::io::Result<Self> {
+        const MAX_SEED_FILE_BYTES: usize = 4096;
+        let raw = crate::fs::read_bounded_secret(path, MAX_SEED_FILE_BYTES)?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?;
+        Self::parse(text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     fn key_pair(&self) -> Ed25519KeyPair {
@@ -346,17 +355,24 @@ impl RestoreToken {
         if spec == "-" { Self::parse_cli_arg_from(spec, std::io::stdin().lock()) } else { Self::parse(spec) }
     }
 
-    fn parse_cli_arg_from(spec: &str, stdin: impl std::io::Read) -> Result<Self, String> {
+    fn parse_cli_arg_from(spec: &str, mut stdin: impl std::io::Read) -> Result<Self, String> {
         if spec == "-" {
-            // Pre-allocate 256 bytes so normal 32-byte tokens never reallocate unzeroized heap
-            // copies, and cap the read at 257 bytes so stdin memory stays strictly bounded.
-            let mut text = Zeroizing::new(String::with_capacity(256));
-            std::io::Read::read_to_string(&mut std::io::Read::take(stdin, 257), &mut text)
-                .map_err(|e| format!("reading restore token from stdin: {e}"))?;
-            if text.len() > 256 {
+            let mut buf = Zeroizing::new([0u8; 257]);
+            let mut len = 0usize;
+            while len < buf.len() {
+                match stdin.read(&mut buf[len..]) {
+                    Ok(0) => break,
+                    Ok(n) => len += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("reading restore token from stdin: {e}")),
+                }
+            }
+            if len > 256 {
                 return Err("restore token from stdin is too long".to_string());
             }
-            Self::parse(&text)
+            let text =
+                std::str::from_utf8(&buf[..len]).map_err(|e| format!("reading restore token from stdin: {e}"))?;
+            Self::parse(text)
         } else {
             Self::parse(spec)
         }
@@ -366,9 +382,9 @@ impl RestoreToken {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, RESTORE_HKDF_SALT);
         let prk = salt.extract(&self.0);
         let okm = prk.expand(&[], Len32).expect("hkdf expand 32");
-        let mut seed = Zeroizing::new([0u8; 32]);
-        okm.fill(&mut *seed).expect("hkdf fill");
-        Ed25519Seed::from_bytes(*seed)
+        let mut seed = Ed25519Seed([0u8; 32]);
+        okm.fill(&mut seed.0).expect("hkdf fill");
+        seed
     }
 
     pub fn derive_public_key(&self) -> Ed25519PublicKey {
@@ -572,6 +588,15 @@ mod tests {
         let sig = seed.sign(b"test message");
         pk.verify(b"test message", &sig).unwrap();
         assert!(pk.verify(b"other message", &sig).is_err());
+        assert!(Ed25519Seed::parse("ed25519-priv:deadbeef").is_err());
+        assert!(Ed25519PublicKey::parse("ed25519:deadbeef").is_err());
+
+        let path = std::env::temp_dir().join(format!("strata-proto-seed-test-{}.key", std::process::id()));
+        std::fs::write(&path, format!("  {}\n", encoded.as_str())).unwrap();
+        assert_eq!(Ed25519Seed::read_file(&path).unwrap().as_bytes(), seed.as_bytes());
+        std::fs::write(&path, vec![b'a'; 4097]).unwrap();
+        assert_eq!(Ed25519Seed::read_file(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

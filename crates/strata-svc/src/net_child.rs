@@ -18,9 +18,7 @@ use strata_proto::local::MAX_CLIENT_HASH_RANGE;
 use strata_proto::msg::{BlockGeometry, CommitMeta, ErrorCode, MAX_LAYOUT_BYTES, Msg, SourceKind};
 use strata_proto::session::{Compression, RestoreChunk, RestoreStreamOutcome, Session};
 
-use crate::ipc::{
-    BlockRestoreMode, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, WReq, WResp, recv_msg, send_msg, write_local_frame,
-};
+use crate::ipc::{HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, RestoreMode, WReq, WResp, recv_msg, send_msg, write_local_frame};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -518,9 +516,9 @@ fn handle_block_restore<C: Read + Write, D: Read + Write>(
     s: &mut Session,
     source: String,
     snapshot: String,
-    mode: BlockRestoreMode,
+    mode: RestoreMode,
 ) -> anyhow::Result<bool> {
-    handle_restore_stream(ctl, data, s, &Msg::BeginRestore { source, snapshot, mode: mode.into() })
+    handle_restore_stream(ctl, data, s, &Msg::BeginRestore { source, snapshot, mode })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,9 +529,9 @@ fn handle_partition_restore<C: Read + Write, D: Read + Write>(
     source: String,
     snapshot: String,
     part: String,
-    mode: BlockRestoreMode,
+    mode: RestoreMode,
 ) -> anyhow::Result<bool> {
-    handle_restore_stream(ctl, data, s, &Msg::BeginPartitionRestore { source, snapshot, part, mode: mode.into() })
+    handle_restore_stream(ctl, data, s, &Msg::BeginPartitionRestore { source, snapshot, part, mode })
 }
 
 pub fn run_net_child<C, D>(ctl: &mut C, data: &mut D) -> anyhow::Result<()>

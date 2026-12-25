@@ -19,7 +19,7 @@ use strata_proto::crypto::Role;
 use strata_proto::msg::{SourceKind, select_snapshot};
 
 use crate::backup::NetSession;
-use crate::ipc::BlockRestoreMode;
+use crate::ipc::RestoreMode;
 
 fn transport_err(e: anyhow::Error) -> strata_blockio::Error {
     strata_blockio::Error::Transport(format!("{e:#}"))
@@ -52,7 +52,7 @@ struct SessionRestoreTransport<'a, C: Read + Write, D: Read + Write> {
 impl<C: Read + Write, D: Read + Write> SessionRestoreTransport<'_, C, D> {
     fn run_stream(
         &mut self,
-        mode: BlockRestoreMode,
+        mode: RestoreMode,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
         let (size_bytes, block_size) =
@@ -72,7 +72,7 @@ impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionRestoreTransp
         &mut self,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        self.run_stream(BlockRestoreMode::Full, on_event)
+        self.run_stream(RestoreMode::Full, on_event)
     }
 
     fn stream_ranges(
@@ -80,7 +80,7 @@ impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionRestoreTransp
         ranges: &[(u64, u32)],
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        self.run_stream(BlockRestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
+        self.run_stream(RestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
     }
 }
 
@@ -94,7 +94,7 @@ pub struct SessionPartitionRestoreTransport<'a, C: Read + Write, D: Read + Write
 impl<C: Read + Write, D: Read + Write> SessionPartitionRestoreTransport<'_, C, D> {
     fn run_stream(
         &mut self,
-        mode: BlockRestoreMode,
+        mode: RestoreMode,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
         let (size_bytes, block_size) = self
@@ -116,7 +116,7 @@ impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionPartitionRest
         &mut self,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        self.run_stream(BlockRestoreMode::Full, on_event)
+        self.run_stream(RestoreMode::Full, on_event)
     }
 
     fn stream_ranges(
@@ -124,7 +124,7 @@ impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionPartitionRest
         ranges: &[(u64, u32)],
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        self.run_stream(BlockRestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
+        self.run_stream(RestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
     }
 }
 

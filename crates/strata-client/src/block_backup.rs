@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use rustix::fs::{Advice, FileType};
 use serde::{Deserialize, Serialize};
-use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, GROUP_BLOCKS};
+use strata_blockio::hash::DEFAULT_BLOCK_SIZE;
 use strata_blockio::pipe::WriteOp;
 use strata_blockio::resync::{
     BlockWriteSink, DEFAULT_CHECKPOINT_BYTES, DEFAULT_WINDOW_BYTES, ResyncConfig, ResyncSink, ResyncSource,
@@ -360,7 +360,6 @@ pub fn backup_block(
     let mut cfg = ResyncConfig {
         logical_size: opened.size_bytes,
         block_size: opts.block_size,
-        group_blocks: GROUP_BLOCKS,
         window_bytes: opts.window_bytes,
         checkpoint_bytes: opts.checkpoint_bytes,
         server_has_data: server_gen > 0 || in_progress,

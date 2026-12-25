@@ -33,7 +33,7 @@ use crate::bitmap::BlockMask;
 use crate::daemon::PersistedFileIdentity;
 use crate::exclusions::ExclusionSet;
 use crate::file_cbt::{FileDirtyPlan, PersistedExtentMap};
-use crate::ipc::{BackupPhase, BackupProgress, BlockRestoreMode, LAYOUT_IPC_CHUNK, WReq, WResp, recv_msg, send_msg};
+use crate::ipc::{BackupPhase, BackupProgress, LAYOUT_IPC_CHUNK, RestoreMode, WReq, WResp, recv_msg, send_msg};
 use crate::tracker::{ChangeMap, PersistedCbtState};
 
 pub type ProgressCallback<'a> = &'a dyn Fn(BackupProgress);
@@ -652,7 +652,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         &mut self,
         source: &str,
         snapshot: &str,
-        mode: BlockRestoreMode,
+        mode: RestoreMode,
     ) -> anyhow::Result<(u64, u32)> {
         let req = WReq::BeginBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
         self.begin_restore_req(&req, "BeginBlockRestore")
@@ -663,7 +663,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         source: &str,
         snapshot: &str,
         part: &str,
-        mode: BlockRestoreMode,
+        mode: RestoreMode,
     ) -> anyhow::Result<(u64, u32)> {
         let req = WReq::BeginPartitionRestore {
             source: source.to_string(),
@@ -1046,7 +1046,6 @@ where
         let cfg = ResyncConfig {
             logical_size: geometry.size_bytes,
             block_size: geometry.block_size,
-            group_blocks: GROUP_BLOCKS,
             window_bytes: DEFAULT_WINDOW_BYTES,
             checkpoint_bytes,
             server_has_data,
@@ -1328,7 +1327,6 @@ where
             let cfg = ResyncConfig {
                 logical_size: plan.geometry.size_bytes,
                 block_size: plan.geometry.block_size,
-                group_blocks: GROUP_BLOCKS,
                 window_bytes: DEFAULT_WINDOW_BYTES,
                 checkpoint_bytes,
                 server_has_data,
@@ -1640,7 +1638,6 @@ where
         let cfg = ResyncConfig {
             logical_size: geometry.size_bytes,
             block_size: geometry.block_size,
-            group_blocks: GROUP_BLOCKS,
             window_bytes: DEFAULT_WINDOW_BYTES,
             checkpoint_bytes,
             server_has_data,
@@ -3573,7 +3570,7 @@ mod tests {
         use strata_disk::plan::{DiskRestoreMode, DiskRestoreOptions, FileDiskBackend};
 
         use super::{PlannedPartitionBackup, run_planned_disk_backup};
-        use crate::ipc::{BlockRestoreMode, LAYOUT_IPC_CHUNK};
+        use crate::ipc::{LAYOUT_IPC_CHUNK, RestoreMode};
         use crate::restore::{run_disk_restore, run_partition_restore};
 
         let mut rnd = [0u8; 8];
@@ -3788,11 +3785,11 @@ mod tests {
                         send_msg(&mut c_ctl, &WResp::BlockRestoreReady { size_bytes, block_size: bs }).unwrap();
                         let mut buf = Vec::new();
                         let blocks: Vec<u64> = match mode {
-                            BlockRestoreMode::Full => (0..block_count(size_bytes, bs)).collect(),
-                            BlockRestoreMode::Ranges { ranges } => {
+                            RestoreMode::Full => (0..block_count(size_bytes, bs)).collect(),
+                            RestoreMode::Ranges { ranges } => {
                                 ranges.into_iter().flat_map(|(st, cnt)| st..st + u64::from(cnt)).collect()
                             }
-                            BlockRestoreMode::Delta { .. } => panic!("unexpected Delta mode in test"),
+                            RestoreMode::Delta { .. } => panic!("unexpected Delta mode in test"),
                         };
                         for b in blocks {
                             let off = b * u64::from(bs);

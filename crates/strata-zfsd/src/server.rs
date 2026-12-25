@@ -33,7 +33,7 @@ use strata_proto::crypto::{
 use strata_proto::fault;
 use strata_proto::local::{ConnSemaphore, LocalListener, LocalSock};
 use strata_proto::msg::{
-    BlockGeometry, ErrorCode, MAX_LAYOUT_BYTES, RejectReason, ResumePoint, SUPPORTED_VERSIONS, SourceKind,
+    BlockGeometry, ErrorCode, MAX_LAYOUT_BYTES, PROTOCOL_VERSION, RejectReason, ResumePoint, SourceKind,
 };
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
 use strata_proto::zipc::{HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, ZReq, ZResp};
@@ -1649,7 +1649,7 @@ impl Conn {
             };
             (nonce, budget_ok, role)
         };
-        if !SUPPORTED_VERSIONS.contains(&version) {
+        if version != PROTOCOL_VERSION {
             return one(ZResp::Reject { reason: RejectReason::UnsupportedVersion });
         }
         if !budget_ok {
@@ -1669,10 +1669,9 @@ impl Conn {
             log::warn!("client {client} failed authentication: invalid signature");
             return one(ZResp::Reject { reason: RejectReason::AuthFailed });
         }
-        let chosen = version.min(*SUPPORTED_VERSIONS.iter().max().unwrap());
         log::info!("client {client} authenticated ({role:?})");
         self.authed = Some((client, role));
-        one(ZResp::Authenticated { version: chosen, role })
+        one(ZResp::Authenticated { version: PROTOCOL_VERSION, role })
     }
 
     fn locate(&self, source: &str) -> Result<Result<LocatedSource, Reply>, String> {

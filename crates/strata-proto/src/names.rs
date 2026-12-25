@@ -88,7 +88,6 @@ pub fn parse_duration_secs(spec: &str) -> Result<u64, DurationError> {
     }
 
     let mut total = 0u64;
-    let mut count = 0usize;
     for tok in trimmed.split_whitespace() {
         let split = tok.find(|c: char| !c.is_ascii_digit()).unwrap_or(tok.len());
         if split == 0 {
@@ -105,10 +104,6 @@ pub fn parse_duration_secs(spec: &str) -> Result<u64, DurationError> {
         };
         let part = n.checked_mul(mult).ok_or(DurationError::Overflow)?;
         total = total.checked_add(part).ok_or(DurationError::Overflow)?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(DurationError::Invalid);
     }
     Ok(total)
 }

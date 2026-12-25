@@ -18,7 +18,7 @@ use strata_proto::local::{HASH_CHUNK_MAX, LocalSock, MAX_CLIENT_HASH_RANGE};
 use strata_proto::msg::{CommitMeta, ErrorCode, Msg, RestoreMode, SourceKind, ZFS_CHUNK};
 use strata_proto::session::{Compression, RestoreChunk, RestoreStreamOutcome, Session};
 
-use crate::ipc::{BlockRestoreMode, CReq, CResp};
+use crate::ipc::{CReq, CResp};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -595,9 +595,9 @@ fn block_restore(
     s: &mut Session,
     source: String,
     snapshot: String,
-    mode: BlockRestoreMode,
+    mode: RestoreMode,
 ) -> anyhow::Result<bool> {
-    match s.call_raw(&Msg::BeginRestore { source, snapshot, mode: mode.into() })? {
+    match s.call_raw(&Msg::BeginRestore { source, snapshot, mode })? {
         Msg::BlockRestoreReady { size_bytes, block_size } => {
             let (pipe_r, pipe_w) = strata_zfs::pipe()?;
             let ready_buf = CResp::BlockRestoreReady { size_bytes, block_size }.encode()?;

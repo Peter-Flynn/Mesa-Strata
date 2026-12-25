@@ -5,8 +5,9 @@
 //! privileged half signs over its own pinned `server_pk` and replies with `AuthSignature`.
 
 use strata_proto::crypto::{Role, TlsEkm};
-pub use strata_proto::local::{ADDR_MAX, BlockRestoreMode};
+pub use strata_proto::local::ADDR_MAX;
 use strata_proto::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, NAME_MAX, SNAP_MAX, TEXT_MAX, sanitize_text};
+pub use strata_proto::msg::RestoreMode;
 use strata_proto::msg::{BlockGeometry, ErrorCode, ResumePoint, SnapshotInfo, SourceKind};
 use strata_proto::session::Compression;
 
@@ -29,7 +30,7 @@ pub enum CReq {
     StartBlockWrite,
     BlockCheckpoint { seq: u64 },
     BlockCommit { generation: u64, interval_secs: Option<u64> },
-    StartBlockRestore { source: String, snapshot: String, mode: BlockRestoreMode },
+    StartBlockRestore { source: String, snapshot: String, mode: RestoreMode },
     CheckBlockHead { source: String },
 }
 
@@ -90,7 +91,7 @@ impl CReq {
                 Enc::new(17).u64(*generation).opt_u64(*interval_secs).finish()
             }
             CReq::StartBlockRestore { source, snapshot, mode } => {
-                Enc::new(18).str(source, NAME_MAX).str(snapshot, SNAP_MAX).block_restore_mode(mode).finish()
+                Enc::new(18).str(source, NAME_MAX).str(snapshot, SNAP_MAX).restore_mode(mode).finish()
             }
             CReq::CheckBlockHead { source } => Enc::new(19).str(source, NAME_MAX).finish(),
         }
@@ -134,7 +135,7 @@ impl CReq {
             18 => CReq::StartBlockRestore {
                 source: d.str(NAME_MAX)?,
                 snapshot: d.str(SNAP_MAX)?,
-                mode: d.block_restore_mode()?,
+                mode: d.read_restore_mode()?,
             },
             19 => CReq::CheckBlockHead { source: d.str(NAME_MAX)? },
             _ => return Err(Malformed("unknown request tag")),
@@ -255,16 +256,16 @@ mod tests {
             CReq::StartBlockWrite,
             CReq::BlockCheckpoint { seq: 5 },
             CReq::BlockCommit { generation: 4, interval_secs: Some(3600) },
-            CReq::StartBlockRestore { source: "vm1".into(), snapshot: "s1".into(), mode: BlockRestoreMode::Full },
+            CReq::StartBlockRestore { source: "vm1".into(), snapshot: "s1".into(), mode: RestoreMode::Full },
             CReq::StartBlockRestore {
                 source: "vm1".into(),
                 snapshot: "s2".into(),
-                mode: BlockRestoreMode::Delta { from: "s1".into() },
+                mode: RestoreMode::Delta { from: "s1".into() },
             },
             CReq::StartBlockRestore {
                 source: "vm1".into(),
                 snapshot: "s2".into(),
-                mode: BlockRestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 8, 2)).collect() },
+                mode: RestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 8, 2)).collect() },
             },
             CReq::CheckBlockHead { source: "vm1".into() },
         ];
