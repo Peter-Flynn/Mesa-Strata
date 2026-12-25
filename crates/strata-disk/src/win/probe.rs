@@ -33,10 +33,9 @@ use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_MAX_NAME_UTF16_UNITS, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
     MAX_GPT_PARTITIONS, MAX_MBR_PRIMARY_PARTITIONS, MAX_PHYSICAL_SECTOR_SIZE, MBR_BOOT_CODE_LEN, PartitionRecord,
     PartitionRole, PartitionStyle, classify_gpt_role, classify_mbr_role, default_part_name, encode_mbr_boot_code,
-    guid_from_fields, read_u16_le, read_u32_le, read_u64_le, synthesize_dynamic_system_layout,
-    valid_logical_sector_size,
+    read_u16_le, read_u32_le, read_u64_le, synthesize_dynamic_system_layout, valid_logical_sector_size,
 };
-use crate::plan::parse_physical_drive_number;
+use crate::plan::{normalize_win_volume_device, parse_physical_drive_number};
 use crate::win::raw_io::{
     FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, PageAlignedBuf, device_io_control, from_wide, last_os_error,
     last_win32_error, open_device, open_existing_raw, query_disk_length, query_sector_size, query_storage_property,
@@ -120,11 +119,7 @@ fn words_as_bytes(words: &[u64]) -> &[u8] {
 }
 
 fn read_guid_le(slice: &[u8], off: usize) -> [u8; 16] {
-    let d1 = read_u32_le(slice, off);
-    let d2 = read_u16_le(slice, off + 4);
-    let d3 = read_u16_le(slice, off + 6);
-    let d4: [u8; 8] = slice[off + 8..off + 16].try_into().expect("8 bytes");
-    guid_from_fields(d1, d2, d3, d4)
+    slice[off..off + 16].try_into().expect("16 bytes")
 }
 
 #[allow(non_upper_case_globals)]
@@ -510,7 +505,7 @@ pub fn drive_letter_from_path(s: &str) -> Option<char> {
 }
 
 /// Resolves a volume mount point (such as `C:\` or `\\?\Volume{uuid}\`) to its canonical
-/// lowercase `\\?\Volume{uuid}\` GUID path via `GetVolumeNameForVolumeMountPointW`.
+/// `\\?\Volume{<lowercase-uuid>}\` GUID path via `GetVolumeNameForVolumeMountPointW`.
 pub fn volume_guid_for_mount_point(mount_point: &str) -> anyhow::Result<String> {
     let wide_mount = to_wide(mount_point);
     let mut out = [0u16; 128];
@@ -519,10 +514,10 @@ pub fn volume_guid_for_mount_point(mount_point: &str) -> anyhow::Result<String> 
         return Err(last_os_error()).with_context(|| format!("GetVolumeNameForVolumeMountPointW({mount_point})"));
     }
     let resolved = from_wide(&out);
-    if !resolved.starts_with(r"\\?\Volume{") || !resolved.ends_with(r"}\") {
+    let Some(dev) = normalize_win_volume_device(&resolved).filter(|d| d.starts_with(r"\\?\Volume{")) else {
         bail!("resolved volume path {resolved:?} for {mount_point:?} is not a canonical \\\\?\\Volume{{uuid}}\\ path");
-    }
-    Ok(resolved.to_ascii_lowercase())
+    };
+    Ok(format!(r"{dev}\"))
 }
 
 pub fn resolve_drive_volume_guid(letter: char) -> Option<String> {
@@ -710,8 +705,11 @@ pub fn enumerate_physical_disks() -> anyhow::Result<Vec<DiskInfo>> {
     Ok(disks)
 }
 
-fn query_volume_filesystem(volume_guid: &str) -> Option<String> {
-    let root_w = to_wide(volume_guid);
+pub fn query_volume_filesystem(volume_root: &str) -> Option<String> {
+    if volume_root.is_empty() {
+        return None;
+    }
+    let root_w = if volume_root.ends_with('\\') { to_wide(volume_root) } else { to_wide(&format!(r"{volume_root}\")) };
     let mut fs_name = [0u16; 64];
     // SAFETY: `root_w` is NUL-terminated UTF-16 and `fs_name` is writable for `fs_name.len()` code units.
     let ok = unsafe {

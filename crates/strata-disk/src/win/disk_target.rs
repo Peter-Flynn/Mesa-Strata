@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! WinRE-safe raw physical disk restore target (`WinRawDiskBackend`) with boot-medium and
-//! read-only attribute refusal, volume lock/dismount, GPT/MBR wipe & rewrite, RZAT-verified
-//! chunked `DeviceDsmAction_Trim` in Full mode with deterministic zero-write fallback, and
-//! post-restore offline-attribute clearing before `MountedDevices` / `bcdboot`.
+//! read-only attribute refusal, volume lock/dismount, GPT/MBR wipe & rewrite, and RZAT-verified
+//! chunked `DeviceDsmAction_Trim` on aligned interior spans in Full mode with deterministic
+//! zero-write fallback for unaligned edges and failures.
 
 use std::collections::BTreeSet;
 use std::mem::{offset_of, size_of};
@@ -16,9 +16,8 @@ use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE};
 use windows_sys::Win32::System::Ioctl::{
     DEVICE_DATA_SET_RANGE, DEVICE_LB_PROVISIONING_DESCRIPTOR, DEVICE_MANAGE_DATA_SET_ATTRIBUTES,
-    DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_READ_ONLY, FSCTL_UNLOCK_VOLUME, GET_DISK_ATTRIBUTES,
-    IOCTL_DISK_DELETE_DRIVE_LAYOUT, IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_SET_DISK_ATTRIBUTES,
-    IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, SET_DISK_ATTRIBUTES,
+    DISK_ATTRIBUTE_READ_ONLY, FSCTL_UNLOCK_VOLUME, GET_DISK_ATTRIBUTES, IOCTL_DISK_DELETE_DRIVE_LAYOUT,
+    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
     StorageDeviceLBProvisioningProperty,
 };
 
@@ -66,14 +65,29 @@ struct RzatTrimGeometry {
 }
 
 impl RzatTrimGeometry {
-    fn is_aligned(&self, disk_offset: u64, len: u64) -> bool {
-        if len == 0 || !len.is_multiple_of(self.granularity_bytes) {
-            return false;
+    fn aligned_interior(&self, disk_offset: u64, len: u64) -> Option<(u64, u64)> {
+        let gran = self.granularity_bytes;
+        if len == 0 || gran == 0 {
+            return None;
         }
-        disk_offset.checked_sub(self.alignment_bytes).is_some_and(|rel| rel.is_multiple_of(self.granularity_bytes))
+        let end = disk_offset.checked_add(len)?;
+        if end <= self.alignment_bytes {
+            return None;
+        }
+        let trim_start = if disk_offset <= self.alignment_bytes {
+            self.alignment_bytes
+        } else {
+            let rem = (disk_offset - self.alignment_bytes) % gran;
+            if rem == 0 { disk_offset } else { disk_offset.checked_add(gran - rem)? }
+        };
+        let trim_end = end - ((end - self.alignment_bytes) % gran);
+        (trim_start < trim_end).then_some((trim_start, trim_end))
     }
 
     fn chunk_cap_bytes(&self) -> u64 {
+        if self.granularity_bytes == 0 {
+            return 0;
+        }
         let default_cap = DEFAULT_TRIM_CHUNK_BYTES.max(self.granularity_bytes);
         let raw_cap = self.max_bytes.map_or(default_cap, |m| m.min(default_cap));
         (raw_cap / self.granularity_bytes) * self.granularity_bytes
@@ -125,7 +139,7 @@ fn query_rzat_trim_geometry(handle: &OwnedHandle, logical_sector_size: u32) -> O
     Some(RzatTrimGeometry { granularity_bytes, alignment_bytes, max_bytes })
 }
 
-fn query_disk_attributes(handle: &OwnedHandle) -> Result<Option<u64>, u32> {
+pub(crate) fn query_disk_attributes(handle: &OwnedHandle) -> Result<Option<u64>, u32> {
     let mut attrs = GET_DISK_ATTRIBUTES { Version: 0, Reserved1: 0, Attributes: 0 };
     // SAFETY: `handle` is an open disk handle and `attrs` is writable storage for `GET_DISK_ATTRIBUTES`.
     match unsafe {
@@ -146,6 +160,17 @@ fn query_disk_attributes(handle: &OwnedHandle) -> Result<Option<u64>, u32> {
     }
 }
 
+pub(crate) fn update_disk_properties(handle: &OwnedHandle, device_path: &str) -> anyhow::Result<()> {
+    match ioctl_no_data(handle, IOCTL_DISK_UPDATE_PROPERTIES, None) {
+        Ok(()) => Ok(()),
+        Err(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => {
+            log::warn!("IOCTL_DISK_UPDATE_PROPERTIES({device_path}) unsupported");
+            Ok(())
+        }
+        Err(err) => Err(win32_io_error(err)).with_context(|| format!("IOCTL_DISK_UPDATE_PROPERTIES({device_path})")),
+    }
+}
+
 pub struct WinRawDiskBackend {
     disk_number: u32,
     io: AlignedRawIo,
@@ -161,23 +186,9 @@ impl WinRawDiskBackend {
             "refusing PhysicalDrive{disk_number}: disk is a live Windows OS or WinRE boot medium"
         );
 
-        let volumes = enumerate_volumes_on_disk(disk_number)
-            .with_context(|| format!("enumerating volumes on PhysicalDrive{disk_number}"))?;
-        let mut seen_devs = BTreeSet::new();
-        let mut locked_volumes = Vec::new();
-        for vol in volumes {
-            if seen_devs.insert(vol.volume_device.to_ascii_lowercase()) {
-                let h = open_device(
-                    &vol.volume_device,
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    0,
-                )?;
-                lock_and_dismount_handle(&h, &vol.volume_device, &cancel)?;
-                locked_volumes.push(h);
-            }
-        }
-
+        // Open the physical disk and verify `DISK_ATTRIBUTE_READ_ONLY` + geometry BEFORE
+        // enumerating or dismounting volumes so read-only disks fail cleanly instead of hitting
+        // raw `ERROR_WRITE_PROTECT` or dismounting live volumes prematurely.
         let device_path = format!(r"\\.\PhysicalDrive{disk_number}");
         let handle = open_device(
             &device_path,
@@ -204,81 +215,39 @@ impl WinRawDiskBackend {
         let rzat_trim = query_rzat_trim_geometry(&handle, logical_sector_size);
         let io = AlignedRawIo::new(handle, device_path, disk_size_bytes, logical_sector_size, cancel)?;
 
+        io.check_cancel()?;
+        let volumes = enumerate_volumes_on_disk(disk_number)
+            .with_context(|| format!("enumerating volumes on PhysicalDrive{disk_number}"))?;
+        let mut seen_devs = BTreeSet::new();
+        let mut locked_volumes = Vec::new();
+        for vol in volumes {
+            if seen_devs.insert(vol.volume_device.to_ascii_lowercase()) {
+                let h = open_device(
+                    &vol.volume_device,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    0,
+                )?;
+                lock_and_dismount_handle(&h, &vol.volume_device, io.cancel())?;
+                locked_volumes.push(h);
+            }
+        }
+
         Ok(Self { disk_number, io, locked_volumes, rzat_trim })
     }
 
-    fn update_disk_properties(&self) -> anyhow::Result<()> {
-        match ioctl_no_data(self.io.handle(), IOCTL_DISK_UPDATE_PROPERTIES, None) {
-            Ok(()) => Ok(()),
-            Err(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => {
-                log::warn!("IOCTL_DISK_UPDATE_PROPERTIES({}) unsupported", self.io.device_path());
-                Ok(())
-            }
-            Err(err) => Err(win32_io_error(err))
-                .with_context(|| format!("IOCTL_DISK_UPDATE_PROPERTIES({})", self.io.device_path())),
-        }
-    }
-
-    fn clear_offline_if_set(&self) -> anyhow::Result<()> {
-        let attrs = match query_disk_attributes(self.io.handle()) {
-            Ok(Some(a)) => a,
-            Ok(None) => return Ok(()),
-            Err(err) => {
-                log::warn!(
-                    "IOCTL_DISK_GET_DISK_ATTRIBUTES({}) failed (win32 error {err}) before post-restore",
-                    self.io.device_path()
-                );
-                return Ok(());
-            }
-        };
-        if (attrs & DISK_ATTRIBUTE_OFFLINE) == 0 {
-            return Ok(());
-        }
-
-        let req = SET_DISK_ATTRIBUTES {
-            Version: size_of::<SET_DISK_ATTRIBUTES>() as u32,
-            Persist: true,
-            Reserved1: [0; 3],
-            Attributes: 0,
-            AttributesMask: DISK_ATTRIBUTE_OFFLINE,
-            Reserved2: [0; 4],
-        };
-        // SAFETY: `self.io.handle()` is an open writable disk handle and `req` is a fully
-        // initialized `SET_DISK_ATTRIBUTES` clearing `DISK_ATTRIBUTE_OFFLINE` with `Persist = true`.
-        unsafe {
-            device_io_control(
-                self.io.handle(),
-                None,
-                IOCTL_DISK_SET_DISK_ATTRIBUTES,
-                (&raw const req).cast(),
-                size_of::<SET_DISK_ATTRIBUTES>() as u32,
-                null_mut(),
-                0,
-            )
-        }
-        .map_err(|(err, _)| {
-            anyhow::Error::new(win32_io_error(err))
-                .context(format!("IOCTL_DISK_SET_DISK_ATTRIBUTES(clear offline, {})", self.io.device_path()))
-        })?;
-
-        log::info!("cleared DISK_ATTRIBUTE_OFFLINE on {} before post-restore boot repair", self.io.device_path());
-        self.update_disk_properties()
-    }
-
-    /// Attempts to RZAT-TRIM `offset..offset+len` in granularity-aligned chunks `<= max_bytes`.
-    /// Returns the prefix length (in bytes) trimmed; on failure, disables future TRIMs and returns
-    /// the trimmed prefix so the caller zero-writes only the untrimmed remainder.
+    /// Attempts to RZAT-TRIM an already-aligned `offset..offset+len` span in granularity-aligned
+    /// chunks `<= chunk_cap_bytes()`. Returns the prefix length (in bytes) trimmed; on failure,
+    /// disables future TRIMs and returns the trimmed prefix so the caller zero-writes the tail.
     fn try_trim_disk_range(&mut self, offset: u64, len: u64) -> anyhow::Result<u64> {
         let Some(geom) = self.rzat_trim else {
             return Ok(0);
         };
-        if !geom.is_aligned(offset, len) {
-            return Ok(0);
-        }
         let chunk_cap = geom.chunk_cap_bytes();
-        if chunk_cap == 0 {
+        if len == 0 || chunk_cap == 0 {
             return Ok(0);
         }
+        debug_assert_eq!(geom.aligned_interior(offset, len), Some((offset, offset + len)));
 
         let mut trimmed = 0u64;
         while trimmed < len {
@@ -348,19 +317,28 @@ impl RawDiskSliceIo for WinRawDiskBackend {
     }
 
     fn zero_disk_slice(&mut self, disk_offset: u64, len: u64, delta: bool) -> strata_blockio::Result<()> {
-        let mut off = disk_offset;
-        let mut rem = len;
+        if len == 0 {
+            return Ok(());
+        }
         // In Delta mode (and volatile CBT store zeroing), always write deterministic zeros; only
-        // use RZAT TRIM on aligned Full-mode holes.
-        if !delta {
-            let trimmed = self.try_trim_disk_range(off, rem).map_err(backend_io_err)?;
-            off += trimmed;
-            rem -= trimmed;
+        // use RZAT TRIM on aligned interior spans of Full-mode holes.
+        if !delta
+            && let Some(geom) = self.rzat_trim
+            && let Some((trim_start, trim_end)) = geom.aligned_interior(disk_offset, len)
+        {
+            if trim_start > disk_offset {
+                self.io.zero_bytes(disk_offset, trim_start - disk_offset).map_err(backend_io_err)?;
+            }
+            let trim_len = trim_end - trim_start;
+            let trimmed = self.try_trim_disk_range(trim_start, trim_len).map_err(backend_io_err)?;
+            let tail_start = trim_start + trimmed;
+            let disk_end = disk_offset + len;
+            if tail_start < disk_end {
+                self.io.zero_bytes(tail_start, disk_end - tail_start).map_err(backend_io_err)?;
+            }
+            return Ok(());
         }
-        if rem > 0 {
-            self.io.zero_bytes(off, rem).map_err(backend_io_err)?;
-        }
-        Ok(())
+        self.io.zero_bytes(disk_offset, len).map_err(backend_io_err)
     }
 }
 
@@ -412,7 +390,7 @@ impl RawDiskBackend for WinRawDiskBackend {
         let disk_size = self.io.size_bytes();
         write_layout_tables(layout, disk_size, |off, data| self.io.write_bytes(off, data))?;
         self.io.flush()?;
-        self.update_disk_properties()
+        update_disk_properties(self.io.handle(), self.io.device_path())
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {
@@ -422,9 +400,6 @@ impl RawDiskBackend for WinRawDiskBackend {
     fn post_restore_os(&mut self, layout: &DiskLayout, cancel: &AtomicBool) -> anyhow::Result<()> {
         self.locked_volumes.clear();
         self.io.flush()?;
-        // Clear `DISK_ATTRIBUTE_OFFLINE` strictly after fresh-GUID `write_partition_tables` has
-        // eliminated any disk signature collision with an untouched original disk.
-        self.clear_offline_if_set()?;
         run_post_restore(self.disk_number, layout, cancel)
     }
 }
@@ -435,5 +410,45 @@ impl Drop for WinRawDiskBackend {
         for vol in self.locked_volumes.drain(..) {
             let _ = ioctl_no_data(&vol, FSCTL_UNLOCK_VOLUME, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::ONE_MIB;
+
+    #[test]
+    fn aligned_interior_odd_mib_and_unaligned_edges() {
+        let g2 = RzatTrimGeometry { granularity_bytes: 2 * ONE_MIB, alignment_bytes: 0, max_bytes: None };
+
+        // Odd-MiB partition starting at 1 MiB on a 2 MiB-granularity drive trims interior [2, 10) MiB.
+        assert_eq!(g2.aligned_interior(ONE_MIB, 10 * ONE_MIB), Some((2 * ONE_MIB, 10 * ONE_MIB)));
+        // Prefix only (1 MiB..4 MiB -> trim 2..4 MiB); suffix only (2 MiB..5 MiB -> trim 2..4 MiB).
+        assert_eq!(g2.aligned_interior(ONE_MIB, 3 * ONE_MIB), Some((2 * ONE_MIB, 4 * ONE_MIB)));
+        assert_eq!(g2.aligned_interior(2 * ONE_MIB, 3 * ONE_MIB), Some((2 * ONE_MIB, 4 * ONE_MIB)));
+        // Exact alignment trims the entire span.
+        assert_eq!(g2.aligned_interior(2 * ONE_MIB, 4 * ONE_MIB), Some((2 * ONE_MIB, 6 * ONE_MIB)));
+        // Span straddling only one boundary (1..3 MiB) has no full 2 MiB interior granule.
+        assert_eq!(g2.aligned_interior(ONE_MIB, 2 * ONE_MIB), None);
+        assert_eq!(g2.aligned_interior(ONE_MIB, 65_536), None);
+
+        // Non-zero alignment offset (4 KiB) with 1 MiB granularity.
+        let g1_off =
+            RzatTrimGeometry { granularity_bytes: ONE_MIB, alignment_bytes: 4096, max_bytes: Some(4 * ONE_MIB) };
+        assert_eq!(g1_off.aligned_interior(0, 3 * ONE_MIB), Some((4096, 2 * ONE_MIB + 4096)));
+        assert_eq!(g1_off.aligned_interior(65_536, 2 * ONE_MIB), Some((ONE_MIB + 4096, 2 * ONE_MIB + 4096)));
+        assert_eq!(g1_off.aligned_interior(4096, ONE_MIB + 65_536), Some((4096, ONE_MIB + 4096)));
+        assert_eq!(g1_off.aligned_interior(0, 4096), None);
+        assert_eq!(g1_off.aligned_interior(0, ONE_MIB), None);
+        assert_eq!(g1_off.chunk_cap_bytes(), 4 * ONE_MIB);
+
+        // Degenerate and overflow edge cases return None without panicking.
+        assert_eq!(g2.aligned_interior(2 * ONE_MIB, 0), None);
+        assert_eq!(g2.aligned_interior(u64::MAX - 4096, 4096), None);
+        assert_eq!(g2.aligned_interior(u64::MAX - 4096, 8192), None);
+        let zero_gran = RzatTrimGeometry { granularity_bytes: 0, alignment_bytes: 0, max_bytes: None };
+        assert_eq!(zero_gran.aligned_interior(0, 4 * ONE_MIB), None);
+        assert_eq!(zero_gran.chunk_cap_bytes(), 0);
     }
 }

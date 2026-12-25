@@ -58,6 +58,8 @@ const METADATA_OFFSET: u64 = 2 * ONE_MIB;
 const METADATA_LENGTH: u32 = ONE_MIB as u32;
 const METADATA_PAYLOAD_START: u32 = 0x10000;
 const BAT_OFFSET: u64 = 3 * ONE_MIB;
+const BAT_CHUNK_BYTES: usize = 65_536;
+const BAT_CHUNK_ENTRIES: usize = BAT_CHUNK_BYTES / 8;
 const MAX_TABLE_ENTRIES: u32 = 2047;
 
 const PAYLOAD_BLOCK_NOT_PRESENT: u64 = 0;
@@ -511,7 +513,7 @@ pub struct VhdxFile {
     active_header_slot: u8,
     next_alloc_offset: u64,
     file_write_guid_bumped: bool,
-    bat_dirty: bool,
+    dirty_bat_chunks: BTreeSet<usize>,
     data_dirty: bool,
 }
 
@@ -617,7 +619,7 @@ impl VhdxFile {
             active_header_slot: 1,
             next_alloc_offset,
             file_write_guid_bumped: true,
-            bat_dirty: false,
+            dirty_bat_chunks: BTreeSet::new(),
             data_dirty: false,
         })
     }
@@ -794,7 +796,7 @@ impl VhdxFile {
             active_header_slot,
             next_alloc_offset,
             file_write_guid_bumped: false,
-            bat_dirty: false,
+            dirty_bat_chunks: BTreeSet::new(),
             data_dirty: false,
         })
     }
@@ -848,7 +850,7 @@ impl VhdxFile {
         self.file.set_len(new_end)?;
         self.next_alloc_offset = new_end;
         self.bat[bat_idx] = PAYLOAD_BLOCK_FULLY_PRESENT | block_off;
-        self.bat_dirty = true;
+        self.dirty_bat_chunks.insert(bat_idx / BAT_CHUNK_ENTRIES);
         self.data_dirty = true;
         Ok(block_off)
     }
@@ -909,7 +911,7 @@ impl VhdxFile {
             } else if is_all_zero(chunk) {
                 if state != PAYLOAD_BLOCK_NOT_PRESENT {
                     self.bat[bat_idx] = PAYLOAD_BLOCK_NOT_PRESENT;
-                    self.bat_dirty = true;
+                    self.dirty_bat_chunks.insert(bat_idx / BAT_CHUNK_ENTRIES);
                     self.data_dirty = true;
                 }
             } else {
@@ -954,7 +956,7 @@ impl VhdxFile {
                 self.data_dirty = true;
             } else if state != PAYLOAD_BLOCK_NOT_PRESENT {
                 self.bat[bat_idx] = PAYLOAD_BLOCK_NOT_PRESENT;
-                self.bat_dirty = true;
+                self.dirty_bat_chunks.insert(bat_idx / BAT_CHUNK_ENTRIES);
                 self.data_dirty = true;
             }
 
@@ -965,22 +967,27 @@ impl VhdxFile {
     }
 
     fn write_bat_to_disk(&mut self) -> io::Result<()> {
-        let mut buf = [0u8; 65_536];
-        let per_chunk = buf.len() / 8;
-        for (chunk_idx, chunk) in self.bat.chunks(per_chunk).enumerate() {
-            for (i, &val) in chunk.iter().enumerate() {
+        let mut buf = [0u8; BAT_CHUNK_BYTES];
+        for &chunk_idx in &self.dirty_bat_chunks {
+            let start = chunk_idx * BAT_CHUNK_ENTRIES;
+            if start >= self.bat.len() {
+                continue;
+            }
+            let end = (start + BAT_CHUNK_ENTRIES).min(self.bat.len());
+            let slice = &self.bat[start..end];
+            for (i, &val) in slice.iter().enumerate() {
                 buf[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
             }
-            let file_off = self.bat_offset + (chunk_idx * per_chunk * 8) as u64;
-            file_write_all_at(&self.file, file_off, &buf[..chunk.len() * 8])?;
+            let file_off = self.bat_offset + (start as u64) * 8;
+            file_write_all_at(&self.file, file_off, &buf[..slice.len() * 8])?;
         }
+        self.dirty_bat_chunks.clear();
         Ok(())
     }
 
     pub fn flush(&mut self) -> anyhow::Result<()> {
-        if self.bat_dirty {
+        if !self.dirty_bat_chunks.is_empty() {
             self.write_bat_to_disk().context("writing VHDX BAT region")?;
-            self.bat_dirty = false;
         }
 
         if self.data_dirty {
@@ -1830,5 +1837,41 @@ mod tests {
         f.write_all(&[0xFF]).unwrap();
         drop(f);
         assert!(VhdxFile::open_existing(&p_reg).is_ok());
+    }
+
+    #[test]
+    fn dirty_bat_chunks_flush_only_modified_chunks_and_clamp_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dirty_chunks.vhdx");
+        // 20 GiB @ 512e => 10,244 BAT entries spanning chunk 0 (0..8192) and partial tail chunk 1 (8192..10244).
+        let twenty_gib = 20 * 1024 * ONE_MIB;
+        let mut vhdx = VhdxFile::create(&path, twenty_gib, 512).unwrap();
+        assert!(vhdx.bat.len() > BAT_CHUNK_ENTRIES && vhdx.bat.len() < 2 * BAT_CHUNK_ENTRIES);
+        assert!(vhdx.dirty_bat_chunks.is_empty());
+
+        let off0 = 0;
+        let off1 = 18 * 1024 * ONE_MIB;
+        let off2 = 19 * 1024 * ONE_MIB;
+        vhdx.write_at(off0, b"CHUNK0").unwrap();
+        vhdx.write_at(off1, b"CHUNK1A").unwrap();
+        assert_eq!(vhdx.dirty_bat_chunks, BTreeSet::from([0, 1]));
+        vhdx.flush().unwrap();
+        assert!(vhdx.dirty_bat_chunks.is_empty());
+
+        vhdx.write_at(off2, b"CHUNK1B").unwrap();
+        assert_eq!(vhdx.dirty_bat_chunks, BTreeSet::from([1]));
+        vhdx.flush().unwrap();
+        assert!(vhdx.dirty_bat_chunks.is_empty());
+        drop(vhdx);
+
+        let mut reopened = VhdxFile::open_existing(&path).unwrap();
+        assert_eq!(reopened.allocated_block_count(), 3);
+        let mut buf = [0u8; 7];
+        reopened.read_at(off0, &mut buf[..6]).unwrap();
+        assert_eq!(&buf[..6], b"CHUNK0");
+        reopened.read_at(off1, &mut buf).unwrap();
+        assert_eq!(&buf, b"CHUNK1A");
+        reopened.read_at(off2, &mut buf).unwrap();
+        assert_eq!(&buf, b"CHUNK1B");
     }
 }

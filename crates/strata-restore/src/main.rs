@@ -595,6 +595,11 @@ fn run() -> anyhow::Result<()> {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = strata_proto::sandbox::disable_core_dumps() {
+        eprintln!("strata-restore: disabling core dumps: {e}");
+        std::process::exit(1);
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     if let Err(e) = run() {
         eprintln!("strata-restore: {e:#}");

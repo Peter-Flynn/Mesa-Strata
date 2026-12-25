@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: CC0-1.0
 
-//! Non-mutating Windows post-restore OS boot repair: locates the newly restored OS and ESP/boot
-//! volumes strictly by `(target_disk_number, starting_offset)`, clears `MountedDevices` inside
-//! the restored offline `SYSTEM` registry hive via `RegLoadKeyW`, and runs native `bcdboot.exe`
-//! using temporary unused drive letters so any untouched original disk is never modified.
+//! Non-mutating Windows post-restore OS boot repair: verifies OS + ESP/boot partitions, clears
+//! `DISK_ATTRIBUTE_OFFLINE` on offline OS target disks, locates the restored volumes strictly by
+//! `(target_disk_number, starting_offset)`, clears `MountedDevices` inside the restored offline
+//! `SYSTEM` registry hive via `RegLoadKeyW`, and runs native `bcdboot.exe` using temporary unused
+//! drive letters so any untouched original disk is never modified.
 
+use std::mem::size_of;
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,20 +15,24 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
 };
 use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
-use windows_sys::Win32::Storage::FileSystem::{DeleteVolumeMountPointW, GetLogicalDrives, SetVolumeMountPointW};
+use windows_sys::Win32::Storage::FileSystem::{
+    DeleteVolumeMountPointW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetLogicalDrives, SetVolumeMountPointW,
+};
+use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, RegDeleteValueW, RegEnumValueW, RegLoadKeyW, RegOpenKeyExW,
     RegUnLoadKeyW,
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
+use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
-    OwnedRegKey, enable_privilege, last_os_error, last_win32_error, open_process_token, system32_exe, to_wide,
-    win32_io_error,
+    OwnedRegKey, device_io_control, enable_privilege, last_os_error, last_win32_error, open_device, open_process_token,
+    system32_exe, to_wide, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -264,6 +270,51 @@ fn clear_offline_mounted_devices(os_letter: char) -> anyhow::Result<usize> {
     Ok(deleted)
 }
 
+fn clear_offline_if_set(target_disk_number: u32) -> anyhow::Result<()> {
+    let device_path = format!(r"\\.\PhysicalDrive{target_disk_number}");
+    let handle = open_device(&device_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)?;
+    let attrs = match query_disk_attributes(&handle) {
+        Ok(Some(a)) => a,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            log::warn!("IOCTL_DISK_GET_DISK_ATTRIBUTES({device_path}) failed (win32 error {err}) before post-restore");
+            return Ok(());
+        }
+    };
+    if (attrs & DISK_ATTRIBUTE_OFFLINE) == 0 {
+        return Ok(());
+    }
+
+    let req = SET_DISK_ATTRIBUTES {
+        Version: size_of::<SET_DISK_ATTRIBUTES>() as u32,
+        Persist: true,
+        Reserved1: [0; 3],
+        Attributes: 0,
+        AttributesMask: DISK_ATTRIBUTE_OFFLINE,
+        Reserved2: [0; 4],
+    };
+    // SAFETY: `handle` is an open writable disk handle and `req` is a fully initialized
+    // `SET_DISK_ATTRIBUTES` clearing `DISK_ATTRIBUTE_OFFLINE` with `Persist = true`.
+    unsafe {
+        device_io_control(
+            &handle,
+            None,
+            IOCTL_DISK_SET_DISK_ATTRIBUTES,
+            (&raw const req).cast(),
+            size_of::<SET_DISK_ATTRIBUTES>() as u32,
+            null_mut(),
+            0,
+        )
+    }
+    .map_err(|(err, _)| {
+        anyhow::Error::new(win32_io_error(err))
+            .context(format!("IOCTL_DISK_SET_DISK_ATTRIBUTES(clear offline, {device_path})"))
+    })?;
+
+    log::info!("cleared DISK_ATTRIBUTE_OFFLINE on {device_path} before post-restore boot repair");
+    update_disk_properties(&handle, &device_path)
+}
+
 pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &AtomicBool) -> anyhow::Result<()> {
     let Some(os_part) = layout.partitions.iter().find(|p| p.role == PartitionRole::WindowsOs) else {
         log::info!("layout has no WindowsOs partition; skipping MountedDevices clear and bcdboot");
@@ -278,6 +329,13 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
             .ok_or_else(|| anyhow::anyhow!("GPT Windows OS layout missing ESP partition for bcdboot"))?,
         PartitionStyle::Mbr => layout.partitions.iter().find(|p| p.mbr_bootable).unwrap_or(os_part),
     };
+
+    if cancel.load(Ordering::Acquire) {
+        bail!("post-restore cancelled before clearing offline attribute");
+    }
+    // Online offline OS disks strictly after confirming OS + boot partitions (leaving non-OS
+    // offline data disks untouched) and before polling volumes in both Full and Delta restores.
+    clear_offline_if_set(target_disk_number)?;
 
     let (os_vol, boot_vol) =
         poll_restored_volumes(target_disk_number, os_part.start_offset, boot_part.start_offset, cancel)?;

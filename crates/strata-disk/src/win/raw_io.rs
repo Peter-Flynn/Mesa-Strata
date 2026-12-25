@@ -40,10 +40,10 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent};
-use windows_sys::core::{GUID, PCWSTR};
+use windows_sys::core::PCWSTR;
 
 pub use crate::layout::MAX_SECTOR_SIZE;
-use crate::layout::{guid_from_fields, valid_logical_sector_size};
+use crate::layout::valid_logical_sector_size;
 
 // Win32 `VirtualAlloc` always returns memory aligned to the 64 KiB allocation granularity.
 const VIRTUAL_ALLOC_GRANULARITY: usize = 65_536;
@@ -712,10 +712,6 @@ pub fn last_win32_error() -> u32 {
 
 pub fn win32_io_error(code: u32) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
-}
-
-pub fn guid_to_bytes(g: GUID) -> [u8; 16] {
-    guid_from_fields(g.data1, g.data2, g.data3, g.data4)
 }
 
 pub fn open_process_token(process: Option<&OwnedHandle>, access: u32) -> anyhow::Result<OwnedHandle> {

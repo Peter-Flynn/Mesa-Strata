@@ -8,17 +8,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use strata_blockio::pipe::ReadOp;
 use strata_blockio::restore::{RestoreEvent, RestoreTransport};
 use strata_disk::DiskLayout;
 use strata_disk::plan::DiskRestoreTransport;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, Role, client_auth_message};
 use strata_proto::hs;
+use strata_proto::local::{MAX_LIST_SNAPSHOTS, MAX_LIST_SOURCES};
 use strata_proto::msg::{Msg, RestoreMode, SnapshotInfo, SourceInfo};
 use strata_proto::session::{BusyBackoff, Compression, DEFAULT_IDLE_TIMEOUT, Session};
 
 const SLEEP_SLICE: Duration = Duration::from_millis(100);
+const RECOVER_ERR_TIMEOUT: Duration = Duration::from_secs(2);
 
 const _: () = assert!(
     strata_blockio::hash::MAX_HASH_RANGE <= strata_proto::local::MAX_CLIENT_HASH_RANGE,
@@ -223,26 +225,55 @@ impl DirectClient {
 
     fn call_cancellable(&mut self, req: &Msg) -> strata_blockio::Result<Msg> {
         check_cancel(&self.cancel)?;
-        let msg = self.session.call_or_recover(req).map_err(|e| match e {
-            strata_proto::Error::Remote { code, message } => {
-                strata_blockio::Error::Transport(format!("server error ({code:?}): {message}"))
+        if let Err(err) = self.session.writer.send_now(req) {
+            let peer_closed = matches!(
+                &err,
+                strata_proto::Error::Io(ioe)
+                    if matches!(
+                        ioe.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::UnexpectedEof
+                    )
+            );
+            if peer_closed
+                && let Ok(Msg::Error { code, message }) = self.session.reader.recv_timeout(RECOVER_ERR_TIMEOUT)
+            {
+                return Err(strata_blockio::Error::Transport(format!("server error ({code:?}): {message}")));
             }
-            other => strata_blockio::Error::Transport(other.to_string()),
-        })?;
+            return Err(strata_blockio::Error::Transport(err.to_string()));
+        }
+        let msg = match self.recv_cancellable()? {
+            Msg::Error { code, message } => {
+                return Err(strata_blockio::Error::Transport(format!("server error ({code:?}): {message}")));
+            }
+            other => other,
+        };
         check_cancel(&self.cancel)?;
         Ok(msg)
     }
 
     pub fn list_sources(&mut self) -> anyhow::Result<Vec<SourceInfo>> {
         match self.call_cancellable(&Msg::ListSources).context("ListSources")? {
-            Msg::Sources(v) => Ok(v),
+            Msg::Sources(v) => {
+                ensure!(v.len() <= MAX_LIST_SOURCES, "server returned {} sources (max {MAX_LIST_SOURCES})", v.len());
+                Ok(v)
+            }
             other => bail!("unexpected reply to ListSources: {other:?}"),
         }
     }
 
     pub fn list_snapshots(&mut self, source: &str) -> anyhow::Result<Vec<SnapshotInfo>> {
         match self.call_cancellable(&Msg::ListSnapshots { source: source.to_string() }).context("ListSnapshots")? {
-            Msg::Snapshots(v) => Ok(v),
+            Msg::Snapshots(v) => {
+                ensure!(
+                    v.len() <= MAX_LIST_SNAPSHOTS,
+                    "server returned {} snapshots (max {MAX_LIST_SNAPSHOTS})",
+                    v.len()
+                );
+                Ok(v)
+            }
             other => bail!("unexpected reply to ListSnapshots: {other:?}"),
         }
     }
@@ -390,7 +421,15 @@ impl RestoreTransport for DirectBlockTransport<'_> {
             },
         };
         match self.client.call_cancellable(&req)? {
-            Msg::HashRangeReply { hashes } => Ok(hashes),
+            Msg::HashRangeReply { hashes } => {
+                if hashes.len() > count as usize {
+                    return Err(strata_blockio::Error::Transport(format!(
+                        "server returned {} hashes for request of {count}",
+                        hashes.len()
+                    )));
+                }
+                Ok(hashes)
+            }
             other => Err(strata_blockio::Error::Transport(format!("unexpected reply to HashRange: {other:?}"))),
         }
     }
@@ -408,5 +447,104 @@ impl RestoreTransport for DirectBlockTransport<'_> {
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
         self.run_stream(RestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use strata_proto::msg::{ErrorCode, SourceKind};
+
+    use super::*;
+
+    fn loopback_pair(cancel: Arc<AtomicBool>) -> (DirectClient, Session) {
+        let srv_seed = Arc::new(Ed25519Seed::generate());
+        let srv_pk = srv_seed.public_key();
+        let cli_seed = Ed25519Seed::generate();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv_seed_bg = Arc::clone(&srv_seed);
+        let srv_handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            hs::server_handshake(
+                stream,
+                srv_pk,
+                move |msg| Ok(srv_seed_bg.sign(msg)),
+                || Ok([0x42u8; 32]),
+                |ver, _client, _ekm, _nonce, _sig| Ok(Ok((ver, Role::RestoreOnly))),
+                Compression::Off,
+                1,
+                Some(Duration::from_secs(5)),
+            )
+            .unwrap()
+            .unwrap()
+            .session
+        });
+
+        let client = DirectClient::connect(&addr, srv_pk, "test", &cli_seed, Compression::Off, cancel).unwrap();
+        let server = srv_handle.join().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn call_cancellable_honors_cancel_surfaces_error_and_enforces_reply_bounds() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (mut client, mut server) = loopback_pair(Arc::clone(&cancel));
+
+        let srv = std::thread::spawn(move || {
+            assert_eq!(server.reader.recv().unwrap(), Msg::ListSources);
+            server.writer.send_now(&Msg::Error { code: ErrorCode::Forbidden, message: "denied".into() }).unwrap();
+
+            assert_eq!(server.reader.recv().unwrap(), Msg::ListSources);
+            let too_many_sources =
+                vec![
+                    SourceInfo { name: String::new(), kind: SourceKind::Block, snapshots: 0, newest: None };
+                    MAX_LIST_SOURCES + 1
+                ];
+            server.writer.send_now(&Msg::Sources(too_many_sources)).unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::ListSnapshots { .. }));
+            let too_many_snaps =
+                vec![
+                    SnapshotInfo { name: String::new(), guid: 0, generation: 0, unix_time: 0, used_bytes: 0 };
+                    MAX_LIST_SNAPSHOTS + 1
+                ];
+            server.writer.send_now(&Msg::Snapshots(too_many_snaps)).unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::HashRange { count: 2, .. }));
+            server.writer.send_now(&Msg::HashRangeReply { hashes: vec![[1u8; 16]; 3] }).unwrap();
+
+            // Hold silent on the final request until the client cancels and drops the session.
+            assert_eq!(server.reader.recv().unwrap(), Msg::ListSources);
+            let _ = server.reader.recv_timeout(Duration::from_secs(3));
+        });
+
+        let err = client.call_cancellable(&Msg::ListSources).unwrap_err();
+        assert!(matches!(err, strata_blockio::Error::Transport(ref m) if m.contains("denied")), "{err:?}");
+
+        let err = client.list_sources().unwrap_err();
+        assert!(format!("{err:#}").contains("max"), "{err:#}");
+
+        let err = client.list_snapshots("s1").unwrap_err();
+        assert!(format!("{err:#}").contains("max"), "{err:#}");
+
+        let err = client.block_transport("s1", "snap1", None).hash_range(0, 0, 2).unwrap_err();
+        assert!(matches!(err, strata_blockio::Error::Transport(ref m) if m.contains("hashes")), "{err:?}");
+
+        let cancel_bg = Arc::clone(&cancel);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = client.call_cancellable(&Msg::ListSources).unwrap_err();
+        assert!(matches!(err, strata_blockio::Error::Cancelled), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2), "cancel took {:?}", started.elapsed());
+
+        flipper.join().unwrap();
+        drop(client);
+        srv.join().unwrap();
     }
 }
