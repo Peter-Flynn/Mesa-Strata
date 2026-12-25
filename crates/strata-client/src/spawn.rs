@@ -124,7 +124,9 @@ pub fn net_child_socket() -> anyhow::Result<LocalSock> {
     let null = File::open("/dev/null")?;
     rustix::stdio::dup2_stdin(&null)?;
     drop(null);
-    close_fds_from(4)?;
+    // SAFETY: Runs single-threaded at net-child startup after `tmp` and `null` were dropped;
+    // no live `OwnedFd` holds a descriptor >= 4 (`fd` is 3).
+    unsafe { close_fds_from(4)? };
     Ok(LocalSock::from_fd(fd))
 }
 

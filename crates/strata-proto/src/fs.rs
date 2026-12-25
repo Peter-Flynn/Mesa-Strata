@@ -74,31 +74,40 @@ pub fn atomic_write_file(path: &Path, data: &[u8], mode: u32) -> io::Result<()> 
     atomic_write_file_opts(path, data, mode, None)
 }
 
-/// Reads up to `max_bytes` from `path` into a preallocated `Zeroizing<Vec<u8>>` without
-/// reallocating (avoiding unzeroized heap copies of secret bytes), retrying `EINTR` and
-/// failing with `InvalidData` if the file exceeds `max_bytes`.
-pub fn read_bounded_secret(path: &Path, max_bytes: usize) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut file = File::open(path)?;
-    let cap =
-        max_bytes.checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "max_bytes overflow"))?;
-    let mut buf = Zeroizing::new(vec![0u8; cap]);
+pub(crate) fn read_exact_bounded(mut reader: impl Read, dst: &mut [u8]) -> io::Result<Option<usize>> {
+    assert!(!dst.is_empty(), "read_exact_bounded requires capacity >= 1");
     let mut len = 0usize;
-    while len < cap {
-        match file.read(&mut buf[len..]) {
-            Ok(0) => break,
+    while len < dst.len() {
+        match reader.read(&mut dst[len..]) {
+            Ok(0) => return Ok(Some(len)),
             Ok(n) => len += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    if len > max_bytes {
+    Ok(None)
+}
+
+/// Reads up to `max_bytes` from `reader` into a preallocated `Zeroizing<Vec<u8>>` without
+/// reallocating (avoiding unzeroized heap copies of secret bytes), retrying `EINTR` and
+/// failing with `InvalidData` if the stream exceeds `max_bytes`.
+pub fn read_bounded_secret_from(reader: impl Read, max_bytes: usize, label: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+    let cap =
+        max_bytes.checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "max_bytes overflow"))?;
+    let mut buf = Zeroizing::new(vec![0u8; cap]);
+    let Some(len) = read_exact_bounded(reader, &mut buf)? else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{} exceeds maximum size of {max_bytes} bytes", path.display()),
+            format!("{label} exceeds maximum size of {max_bytes} bytes"),
         ));
-    }
+    };
     buf.truncate(len);
     Ok(buf)
+}
+
+pub fn read_bounded_secret(path: &Path, max_bytes: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let file = File::open(path)?;
+    read_bounded_secret_from(file, max_bytes, &path.display().to_string())
 }
 
 #[cfg(unix)]

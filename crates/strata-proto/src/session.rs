@@ -31,6 +31,7 @@ const BATCH_HEADER: usize = 9;
 const MIN_COMPRESS: usize = 4096;
 const RAW_PAUSE_BATCHES: u64 = 64;
 const IO_BUF_SIZE: usize = 256 * 1024;
+const MAX_CODEC_THREADS: usize = 8;
 #[cfg(unix)]
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 #[cfg(unix)]
@@ -696,6 +697,50 @@ impl BufPool {
     }
 }
 
+struct BoundedWriteBuf<'a> {
+    buf: &'a mut Vec<u8>,
+    start: usize,
+    max_len: usize,
+}
+
+impl<'a> BoundedWriteBuf<'a> {
+    fn new(buf: &'a mut Vec<u8>, start: usize, max_len: usize) -> Self {
+        assert!(start <= buf.len(), "BoundedWriteBuf start past initialized prefix");
+        let end = start.checked_add(max_len).expect("BoundedWriteBuf range overflow");
+        assert!(end <= buf.capacity(), "BoundedWriteBuf exceeds Vec capacity");
+        Self { buf, start, max_len }
+    }
+}
+
+// SAFETY: `BoundedWriteBuf::new` enforces `start <= buf.len()` (prefix `0..start` is initialized)
+// and `start + max_len <= buf.capacity()`, so `as_mut_ptr()` points to `max_len` writable bytes
+// inside `buf`'s allocation, `as_slice()` exposes only initialized bytes within `start..start+max_len`,
+// and `filled_until(n)` asserts `n <= max_len` before setting `buf`'s length to `start + n`.
+unsafe impl zstd::zstd_safe::WriteBuf for BoundedWriteBuf<'_> {
+    fn as_slice(&self) -> &[u8] {
+        let end = self.buf.len().min(self.start + self.max_len);
+        &self.buf[self.start..end]
+    }
+
+    fn capacity(&self) -> usize {
+        self.max_len
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        // SAFETY: `self.start <= self.buf.len() <= self.buf.capacity()`, so offsetting by
+        // `self.start` stays within (or one past the end of) `self.buf`'s allocation.
+        unsafe { self.buf.as_mut_ptr().add(self.start) }
+    }
+
+    unsafe fn filled_until(&mut self, n: usize) {
+        assert!(n <= self.max_len, "zstd filled past BoundedWriteBuf limit");
+        // SAFETY: Prefix `0..self.start` was already initialized before construction, the
+        // `WriteBuf::filled_until` contract guarantees `self.start..self.start + n` is now
+        // initialized, and `self.start + n <= self.start + self.max_len <= self.buf.capacity()`.
+        unsafe { self.buf.set_len(self.start + n) };
+    }
+}
+
 fn take_batch_buf(pool: &BufPool) -> Vec<u8> {
     let mut v = pool.take(BATCH_HEADER + BATCH_TARGET + 1024);
     v.resize(BATCH_HEADER, 0);
@@ -712,7 +757,7 @@ fn parse_batch_header(hdr: &[u8; BATCH_HEADER]) -> Result<(u8, usize, usize)> {
     let kind = hdr[0];
     let raw_len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
     let enc_len = u32::from_le_bytes(hdr[5..9].try_into().unwrap()) as usize;
-    if raw_len == 0 || raw_len > MAX_BATCH_RAW || enc_len > raw_len {
+    if raw_len == 0 || enc_len == 0 || raw_len > MAX_BATCH_RAW || enc_len > raw_len {
         return Err(Error::Protocol(format!("bad batch header: raw {raw_len}, encoded {enc_len}")));
     }
     match kind {
@@ -768,20 +813,20 @@ fn encode_batch(mut job: WriteJob, shared: &WShared, z: &mut Option<zstd::bulk::
             let limit = raw_len - raw_len * 3 / 100;
             let mut out = shared.pool.take(BATCH_HEADER + limit);
             out.resize(BATCH_HEADER, 0);
-            let mut cur = io::Cursor::new(out);
-            cur.set_position(BATCH_HEADER as u64);
-            match comp
-                .set_compression_level(lvl)
-                .and_then(|_| comp.compress_to_buffer(&job.buf[BATCH_HEADER..], &mut cur))
-            {
+            let res = comp.set_compression_level(lvl).and_then(|_| {
+                comp.compress_to_buffer(
+                    &job.buf[BATCH_HEADER..],
+                    &mut BoundedWriteBuf::new(&mut out, BATCH_HEADER, limit - 1),
+                )
+            });
+            match res {
                 Ok(n) if n < limit => {
-                    let mut out = cur.into_inner();
                     write_batch_header(&mut out[..BATCH_HEADER], 1, raw_len as u32, n as u32);
                     shared.pool.put(job.buf);
                     return out;
                 }
                 _ => {
-                    shared.pool.put(cur.into_inner());
+                    shared.pool.put(out);
                     shared.raw_until.fetch_max(job.seq + 1 + RAW_PAUSE_BATCHES, Ordering::Relaxed);
                 }
             }
@@ -837,7 +882,7 @@ pub struct MsgWriter {
 
 impl MsgWriter {
     fn new(tw: TlsWriteHalf, shutdown_sock: Arc<TcpStream>, compression: Compression, threads: usize) -> MsgWriter {
-        let threads = threads.max(1);
+        let threads = threads.clamp(1, MAX_CODEC_THREADS);
         let max_inflight = threads as u64 * 2 + 2;
         let shared = Arc::new(WShared {
             state: Mutex::new(WState { written: 0, error: None }),
@@ -1000,7 +1045,7 @@ impl SyncReader {
                     .unzstd
                     .as_mut()
                     .unwrap()
-                    .decompress_to_buffer(&self.enc, out)
+                    .decompress_to_buffer(&self.enc, &mut BoundedWriteBuf::new(out, 0, raw_len))
                     .map_err(|e| Error::Protocol(format!("zstd: {e}")))?;
                 if n != raw_len {
                     return Err(Error::Protocol("batch decompressed to the wrong length".into()));
@@ -1191,7 +1236,7 @@ impl MsgReader {
     }
 
     fn parallel(mut tr: TlsReadHalf, shutdown_sock: Arc<TcpStream>, threads: usize) -> MsgReader {
-        let threads = threads.max(1);
+        let threads = threads.clamp(1, MAX_CODEC_THREADS);
         let max_inflight = threads as u64 * 2 + 2;
         let closed = Arc::new(AtomicBool::new(false));
         tr.closed = Some(Arc::clone(&closed));
@@ -1232,7 +1277,11 @@ impl MsgReader {
                     let res = match decomp {
                         Ok(d) => {
                             let mut out = sh.pool.take(job.raw_len);
-                            match d.decompress_to_buffer(&job.payload, &mut out) {
+                            let r = d.decompress_to_buffer(
+                                &job.payload,
+                                &mut BoundedWriteBuf::new(&mut out, 0, job.raw_len),
+                            );
+                            match r {
                                 Ok(n) if n == job.raw_len => Ok(out),
                                 Ok(_) => {
                                     sh.pool.put(out);
@@ -1804,5 +1853,44 @@ mod tests {
 
         assert_eq!(Error::Rejected(crate::msg::RejectReason::AuthFailed).error_code(), ErrorCode::Forbidden);
         assert_eq!(Error::Protocol("x".into()).error_code(), ErrorCode::Internal);
+    }
+
+    #[test]
+    fn bounded_zstd_rejects_bomb_into_oversized_recycled_buffer_and_empty_enc() {
+        let mut bad_hdr = [0u8; BATCH_HEADER];
+        write_batch_header(&mut bad_hdr, 1, 64, 0);
+        assert!(matches!(parse_batch_header(&bad_hdr), Err(Error::Protocol(_))));
+
+        // Streaming zstd frame omits pledged content size so libzstd must enforce dstCapacity live.
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.write_all(&vec![0u8; 256 * 1024]).unwrap();
+        let bomb = enc.finish().unwrap();
+        let small_raw = bomb.len().max(64);
+        assert!(small_raw < 4096);
+
+        let mut recycled = Vec::with_capacity(4 * 1024 * 1024);
+        let mut decomp = zstd::bulk::Decompressor::new().unwrap();
+        assert!(decomp.decompress_to_buffer(&bomb, &mut BoundedWriteBuf::new(&mut recycled, 0, small_raw)).is_err());
+        assert_eq!(recycled.len(), 0);
+
+        // Prime SyncReader's batch buffer with a large raw batch, then feed the small-raw_len bomb:
+        // decompression must fail inside zstd at `small_raw`, never expanding to 256 KiB.
+        let mut wire = Vec::new();
+        let mut raw_msg = Vec::new();
+        msg::encode(&Msg::ZfsChunk(vec![0u8; 256 * 1024]), &mut raw_msg);
+        let mut hdr = [0u8; BATCH_HEADER];
+        write_batch_header(&mut hdr, 0, raw_msg.len() as u32, raw_msg.len() as u32);
+        wire.extend_from_slice(&hdr);
+        wire.extend_from_slice(&raw_msg);
+        write_batch_header(&mut hdr, 1, small_raw as u32, bomb.len() as u32);
+        wire.extend_from_slice(&hdr);
+        wire.extend_from_slice(&bomb);
+
+        let mut reader = MsgReader::plain(io::Cursor::new(wire));
+        assert!(matches!(reader.recv().unwrap(), Msg::ZfsChunk(d) if d.len() == 256 * 1024));
+        assert!(reader.batch.capacity() >= 256 * 1024);
+        let err = reader.recv().unwrap_err();
+        assert!(matches!(err, Error::Protocol(ref m) if m.starts_with("zstd:")), "unexpected error: {err:?}");
+        assert_eq!(reader.batch.len(), 0);
     }
 }

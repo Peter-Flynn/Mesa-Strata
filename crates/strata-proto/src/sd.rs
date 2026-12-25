@@ -1,9 +1,16 @@
+use std::ffi::c_int;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const SD_LISTEN_FDS_START: i32 = 3;
 const MAX_LISTEN_FDS: i32 = 1024;
+const F_SETFD: c_int = 2;
+const FD_CLOEXEC: c_int = 1;
 static TAKEN: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
 
 /// Takes systemd socket-activation descriptors (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`)
 /// with `FD_CLOEXEC` set and clears the variables. Subsequent calls return an empty list.
@@ -39,15 +46,15 @@ pub unsafe fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
     (0..n)
         .filter_map(|i| {
             let raw = SD_LISTEN_FDS_START.checked_add(i)?;
-            // SAFETY: Under the socket-activation protocol systemd hands this process
-            // ownership of descriptors 3..3+LISTEN_FDS, and `TAKEN` guarantees nothing else
-            // wraps them a second time. If `raw` is not actually open (`EBADF`), we forget
-            // `fd` below rather than dropping an invalid descriptor.
-            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            if rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC) == Err(rustix::io::Errno::BADF) {
-                std::mem::forget(fd);
+            // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` validates `raw` in the kernel without
+            // Rust descriptor-validity preconditions, returning -1 if `raw` is not open.
+            if unsafe { fcntl(raw as c_int, F_SETFD, FD_CLOEXEC) } < 0 {
                 return None;
             }
+            // SAFETY: `fcntl` just confirmed `raw` is an open descriptor, systemd hands this
+            // process sole ownership of descriptors 3..3+LISTEN_FDS, and `TAKEN` guarantees
+            // nothing else wraps them a second time.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             let name = names.get(i as usize).filter(|s| !s.is_empty()).cloned();
             Some((name, fd))
         })

@@ -327,9 +327,8 @@ impl RestoreToken {
         if count != 27 {
             return Err(format!("restore token must have 27 characters, got {count}"));
         }
-        let mut data_syms = Zeroizing::new([0u8; 26]);
-        data_syms.copy_from_slice(&syms[..26]);
-        if crc5_symbols(&data_syms) != syms[26] {
+        let data_syms: &[u8; 26] = syms[..26].try_into().unwrap();
+        if crc5_symbols(data_syms) != syms[26] {
             return Err("restore token check character mismatch".to_string());
         }
         if data_syms[25] & 0x03 != 0 {
@@ -339,7 +338,7 @@ impl RestoreToken {
         let mut acc: u32 = 0;
         let mut bits: u32 = 0;
         let mut out_idx = 0;
-        for &sym in data_syms.iter() {
+        for &sym in data_syms {
             acc = (acc << 5) | u32::from(sym);
             bits += 5;
             if bits >= 8 && out_idx < 16 {
@@ -355,21 +354,14 @@ impl RestoreToken {
         if spec == "-" { Self::parse_cli_arg_from(spec, std::io::stdin().lock()) } else { Self::parse(spec) }
     }
 
-    fn parse_cli_arg_from(spec: &str, mut stdin: impl std::io::Read) -> Result<Self, String> {
+    fn parse_cli_arg_from(spec: &str, stdin: impl std::io::Read) -> Result<Self, String> {
         if spec == "-" {
             let mut buf = Zeroizing::new([0u8; 257]);
-            let mut len = 0usize;
-            while len < buf.len() {
-                match stdin.read(&mut buf[len..]) {
-                    Ok(0) => break,
-                    Ok(n) => len += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(format!("reading restore token from stdin: {e}")),
-                }
-            }
-            if len > 256 {
+            let Some(len) = crate::fs::read_exact_bounded(stdin, &mut *buf)
+                .map_err(|e| format!("reading restore token from stdin: {e}"))?
+            else {
                 return Err("restore token from stdin is too long".to_string());
-            }
+            };
             let text =
                 std::str::from_utf8(&buf[..len]).map_err(|e| format!("reading restore token from stdin: {e}"))?;
             Self::parse(text)

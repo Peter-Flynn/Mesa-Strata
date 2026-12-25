@@ -591,22 +591,6 @@ impl BlockStore {
         let n_groups = group_count(n_blocks, self.group_blocks);
         let mut l0_buf: Vec<u8> = Vec::new();
         let mut l1_buf: Vec<u8> = Vec::new();
-        let mut flush_l1_run = |start_g: u64, count_g: u64| -> Result<()> {
-            let start_b = start_g * gb;
-            let end_b = ((start_g + count_g) * gb).min(n_blocks);
-            l0_buf.resize((end_b - start_b) as usize * HASH_LEN, 0);
-            pread_exact(&self.hashes, HEADER_LEN as u64 + start_b * HASH_LEN as u64, &mut l0_buf)?;
-            let l0_hashes = l0_buf.as_chunks::<HASH_LEN>().0;
-            l1_buf.clear();
-            l1_buf.reserve(count_g as usize * HASH_LEN);
-            for gi in 0..count_g {
-                let rel_start = (gi * gb) as usize;
-                let rel_end = ((gi + 1) * gb).min(end_b - start_b) as usize;
-                l1_buf.extend_from_slice(&group_hash(&l0_hashes[rel_start..rel_end]));
-            }
-            pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + start_g * HASH_LEN as u64, &l1_buf)?;
-            Ok(())
-        };
 
         let mut l1_run: Option<(u64, u64)> = None;
         for g in affected_groups.into_iter().take_while(|&g| g < n_groups) {
@@ -615,14 +599,14 @@ impl BlockStore {
                     l1_run = Some((s, len + 1));
                 }
                 Some((s, len)) => {
-                    flush_l1_run(s, len)?;
+                    self.recompute_l1_range(s, len, n_blocks, &mut l0_buf, &mut l1_buf)?;
                     l1_run = Some((g, 1));
                 }
                 None => l1_run = Some((g, 1)),
             }
         }
         if let Some((s, len)) = l1_run {
-            flush_l1_run(s, len)?;
+            self.recompute_l1_range(s, len, n_blocks, &mut l0_buf, &mut l1_buf)?;
         }
         let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
         pwrite_all(&self.hashes_l1, 0, &l1_hdr.encode())?;
@@ -631,6 +615,31 @@ impl BlockStore {
         self.dirty_l0.clear();
         self.dirty_l1_groups.clear();
         self.header_dirty = false;
+        Ok(())
+    }
+
+    fn recompute_l1_range(
+        &self,
+        start_g: u64,
+        count_g: u64,
+        n_blocks: u64,
+        l0_buf: &mut Vec<u8>,
+        l1_buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let gb = self.group_blocks as u64;
+        let start_b = start_g * gb;
+        let end_b = ((start_g + count_g) * gb).min(n_blocks);
+        l0_buf.resize((end_b - start_b) as usize * HASH_LEN, 0);
+        pread_exact(&self.hashes, HEADER_LEN as u64 + start_b * HASH_LEN as u64, l0_buf)?;
+        let l0_hashes = l0_buf.as_chunks::<HASH_LEN>().0;
+        l1_buf.clear();
+        l1_buf.reserve(count_g as usize * HASH_LEN);
+        for gi in 0..count_g {
+            let rel_start = (gi * gb) as usize;
+            let rel_end = ((gi + 1) * gb).min(end_b - start_b) as usize;
+            l1_buf.extend_from_slice(&group_hash(&l0_hashes[rel_start..rel_end]));
+        }
+        pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + start_g * HASH_LEN as u64, l1_buf)?;
         Ok(())
     }
 
@@ -710,28 +719,12 @@ impl BlockStore {
         let l1_len = l1_hdr.expected_file_len()?;
         file_truncate(&self.hashes_l1, l1_len)?;
 
-        let gb = self.group_blocks as u64;
         let mut l0_chunk = Vec::new();
         let mut l1_chunk = Vec::new();
-
         let mut g = 0u64;
         while g < n_groups {
             let chunk_groups = (n_groups - g).min(REBUILD_CHUNK_GROUPS);
-            let start_b = g * gb;
-            let end_b = ((g + chunk_groups) * gb).min(n_blocks);
-            let block_bytes = (end_b - start_b) as usize * HASH_LEN;
-            l0_chunk.resize(block_bytes, 0);
-            pread_exact(&self.hashes, HEADER_LEN as u64 + start_b * HASH_LEN as u64, &mut l0_chunk)?;
-
-            let l0_hashes = l0_chunk.as_chunks::<HASH_LEN>().0;
-            l1_chunk.clear();
-            l1_chunk.reserve(chunk_groups as usize * HASH_LEN);
-            for gi in 0..chunk_groups {
-                let rel_start = (gi * gb) as usize;
-                let rel_end = ((gi + 1) * gb).min(end_b - start_b) as usize;
-                l1_chunk.extend_from_slice(&group_hash(&l0_hashes[rel_start..rel_end]));
-            }
-            pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + g * HASH_LEN as u64, &l1_chunk)?;
+            self.recompute_l1_range(g, chunk_groups, n_blocks, &mut l0_chunk, &mut l1_chunk)?;
             g += chunk_groups;
         }
 

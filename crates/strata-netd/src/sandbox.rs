@@ -66,7 +66,9 @@ pub fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Resul
     let zfsd_fd = relocate_to_slot(&zfsd_tmp, WORKER_ZFSD_FD)?;
     drop(tcp_tmp);
     drop(zfsd_tmp);
-    close_fds_from(5)?;
+    // SAFETY: Runs single-threaded at worker startup after `tcp_tmp` and `zfsd_tmp` were dropped;
+    // no live `OwnedFd` holds a descriptor >= 5 (`tcp_fd` is 3, `zfsd_fd` is 4).
+    unsafe { close_fds_from(5)? };
 
     // Exercise aws-lc-rs RNG and X25519MLKEM768 keygen before installing seccomp so lazy CPU
     // feature detection or /dev/urandom / /proc initialization never triggers post-sandbox.

@@ -43,6 +43,8 @@ pub const BLOCK_RANGES_MAX: usize = 128;
 pub const MAX_CLIENT_HASH_RANGE: u32 = 4096;
 // 1920 bytes leaves room for tag, length, and final_chunk flag inside LOCAL_MSG (2048 B).
 pub const LAYOUT_IPC_CHUNK: usize = 1920;
+pub const MAX_LIST_SOURCES: usize = 65_536;
+pub const MAX_LIST_SNAPSHOTS: usize = 65_536;
 
 pub fn sanitize_bounded(s: &str, max_bytes: usize) -> String {
     let mut m = s.replace('\0', " ");
@@ -279,15 +281,7 @@ impl Enc {
             self.err.get_or_insert("string too long or contains NUL");
             return self;
         }
-        self.u16(s.len() as u16);
-        self.put(s.as_bytes());
-        let pad = max - s.len();
-        if self.pos + pad > LOCAL_MSG {
-            self.err.get_or_insert("message overflow");
-        } else {
-            self.pos += pad;
-        }
-        self
+        self.var_bytes(s.as_bytes(), max)
     }
 
     pub fn opt_str(&mut self, s: Option<&str>, max: usize) -> &mut Self {
@@ -318,7 +312,7 @@ impl<'a> Dec<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], Malformed> {
-        if self.pos + n > self.buf.len() {
+        if n > self.buf.len() - self.pos {
             return Err(Malformed("truncated"));
         }
         let s = &self.buf[self.pos..self.pos + n];
@@ -725,21 +719,26 @@ impl LocalListener {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let listener = Self::bind(path)?;
+        let _ = std::fs::remove_file(path);
+        let fd = rustix::net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
+        rustix::net::bind(&fd, &SocketAddrUnix::new(path)?)?;
+        // Apply final group ownership and mode before listen(2) so connect() gets ECONNREFUSED
+        // until permissions are locked down instead of racing default umask permissions.
         let setup = (|| -> io::Result<()> {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
             if let Some(gid) = gid
                 && rustix::process::geteuid().is_root()
             {
                 rustix::fs::chown(path, None, Some(rustix::process::Gid::from_raw(gid)))?;
             }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+            rustix::net::listen(&fd, 64)?;
             Ok(())
         })();
         if let Err(e) = setup {
             let _ = std::fs::remove_file(path);
             return Err(e);
         }
-        Ok(listener)
+        Ok(LocalListener { fd })
     }
 
     pub fn accept(&self) -> io::Result<LocalSock> {
@@ -860,6 +859,7 @@ mod tests {
         d.opt_geometry().unwrap();
         d.read_restore_mode().unwrap();
         assert!(d.finish().is_err());
+        assert!(d.bytes(usize::MAX).is_err());
 
         assert!(Enc::new(1).str(&"x".repeat(65), 64).finish().is_err());
     }
@@ -959,5 +959,14 @@ mod tests {
         assert_eq!(s, "hi");
         drop(a);
         assert!(b.recv().unwrap().is_none());
+
+        use std::os::unix::fs::PermissionsExt;
+        let sock_path = std::env::temp_dir().join(format!("strata-proto-bind-group-{}.sock", std::process::id()));
+        let listener = LocalListener::bind_group(&sock_path, None, 0o600).unwrap();
+        assert_eq!(std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let client = LocalSock::connect(&sock_path).unwrap();
+        let _server = listener.accept().unwrap();
+        drop(client);
+        let _ = std::fs::remove_file(&sock_path);
     }
 }
