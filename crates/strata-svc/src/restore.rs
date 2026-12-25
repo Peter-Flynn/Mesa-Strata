@@ -3,16 +3,20 @@
 //! and `strata_disk::plan`.
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::bail;
 use strata_blockio::pipe::ReadOp;
 pub use strata_blockio::restore::{BlockRestoreStats, RestoreTarget};
 use strata_blockio::restore::{RestoreEvent, RestoreTransport, restore_delta, restore_full, verify_target};
-use strata_disk::DiskLayout;
 use strata_disk::plan::{DiskRestoreEngine, DiskRestoreTransport, RawDiskBackend};
 pub use strata_disk::plan::{DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats, FileRestoreTarget};
+use strata_disk::vhdx::{DiskVhdxBackend, VolumeVhdxTarget};
+use strata_disk::{DiskLayout, PartitionRole};
 use strata_proto::crypto::Role;
+use strata_proto::msg::{SourceKind, select_snapshot};
 
 use crate::backup::NetSession;
 use crate::ipc::BlockRestoreMode;
@@ -248,6 +252,132 @@ where
     }
 
     Ok(stats)
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowseMaterializeResult {
+    pub source_kind: SourceKind,
+    pub snapshot: String,
+    pub partition: Option<String>,
+    pub vhdx_path: PathBuf,
+    pub virtual_disk_size: u64,
+    pub expected_volumes: usize,
+    pub restore_stats: BlockRestoreStats,
+    pub verified: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn materialize_browse_vhdx<C, D>(
+    session: &mut NetSession<C, D>,
+    source: &str,
+    snapshot_arg: Option<&str>,
+    partition: Option<&str>,
+    vhdx_path: &Path,
+    delta: bool,
+    verify: bool,
+    cancel: &Arc<AtomicBool>,
+) -> anyhow::Result<BrowseMaterializeResult>
+where
+    C: Read + Write,
+    D: Read + Write,
+{
+    let sources = session.list_sources()?;
+    let src_info = sources
+        .iter()
+        .find(|s| s.name == source)
+        .ok_or_else(|| anyhow::anyhow!("source {source:?} not found on server"))?;
+    let snaps = session.list_snapshots(source)?;
+    let want_snap = snapshot_arg.unwrap_or("latest");
+    let snap_name = select_snapshot(&snaps, source, want_snap).map_err(anyhow::Error::msg)?.name.clone();
+
+    match src_info.kind {
+        SourceKind::Block => {
+            if partition.is_some() {
+                bail!("--partition only applies to Disk sources, not Block volume source {source:?}");
+            }
+            let mut target = VolumeVhdxTarget::new(vhdx_path, 512, Arc::clone(cancel));
+            let stats = run_block_restore(session, source, &snap_name, &mut target, delta, verify, false, cancel)?;
+            Ok(BrowseMaterializeResult {
+                source_kind: SourceKind::Block,
+                snapshot: snap_name,
+                partition: None,
+                vhdx_path: vhdx_path.to_path_buf(),
+                virtual_disk_size: target.virtual_disk_size(),
+                expected_volumes: 1,
+                restore_stats: stats,
+                verified: verify,
+            })
+        }
+        SourceKind::Disk => {
+            let layout_bytes = session.get_disk_layout(source, &snap_name)?;
+            let layout = DiskLayout::from_json_bytes(&layout_bytes)?;
+            if let Some(part_name) = partition {
+                if !layout.partitions.iter().any(|p| p.part_name == part_name) {
+                    let avail: Vec<&str> = layout.partitions.iter().map(|p| p.part_name.as_str()).collect();
+                    bail!(
+                        "partition {part_name:?} not found in {source}@{snap_name} (available: [{}])",
+                        avail.join(", ")
+                    );
+                }
+                let mut target = VolumeVhdxTarget::new(vhdx_path, layout.logical_sector_size, Arc::clone(cancel));
+                let stats =
+                    run_partition_restore(session, source, &snap_name, part_name, &mut target, delta, verify, cancel)?;
+                Ok(BrowseMaterializeResult {
+                    source_kind: SourceKind::Disk,
+                    snapshot: snap_name,
+                    partition: Some(part_name.to_string()),
+                    vhdx_path: vhdx_path.to_path_buf(),
+                    virtual_disk_size: target.virtual_disk_size(),
+                    expected_volumes: 1,
+                    restore_stats: stats,
+                    verified: verify,
+                })
+            } else {
+                let (mut backend, mode) = if delta && vhdx_path.exists() {
+                    (DiskVhdxBackend::open_existing(vhdx_path, Arc::clone(cancel))?, DiskRestoreMode::Delta)
+                } else {
+                    (
+                        DiskVhdxBackend::create(
+                            vhdx_path,
+                            layout.disk_size_bytes,
+                            layout.logical_sector_size,
+                            Arc::clone(cancel),
+                        )?,
+                        DiskRestoreMode::Full,
+                    )
+                };
+                let opts = DiskRestoreOptions { mode, verify, keep_guids: false, run_post_restore: false };
+                let mut transport = SessionDiskRestoreTransport::new(session, source, &snap_name);
+                let st = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, cancel)?;
+                let expected_volumes = layout
+                    .partitions
+                    .iter()
+                    .filter(|p| {
+                        matches!(
+                            p.role,
+                            PartitionRole::WindowsOs | PartitionRole::Data | PartitionRole::Esp | PartitionRole::WinRe
+                        )
+                    })
+                    .count()
+                    .max(1);
+                Ok(BrowseMaterializeResult {
+                    source_kind: SourceKind::Disk,
+                    snapshot: snap_name,
+                    partition: None,
+                    vhdx_path: vhdx_path.to_path_buf(),
+                    virtual_disk_size: backend.disk_size_bytes(),
+                    expected_volumes,
+                    restore_stats: st.total_restore,
+                    verified: st.total_verify.is_some(),
+                })
+            }
+        }
+        other => {
+            bail!(
+                "source {source:?} has unsupported kind {other:?} for VHDX browse (only Block and Disk are supported)"
+            )
+        }
+    }
 }
 
 #[cfg(windows)]

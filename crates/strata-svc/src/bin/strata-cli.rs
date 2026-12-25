@@ -1,14 +1,23 @@
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(not(windows))]
 use anyhow::bail;
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
-use strata_proto::crypto::Ed25519Seed;
-use strata_proto::names::utc_readable;
+use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
+use strata_proto::names::{check_name, utc_readable};
 use strata_proto::session::Compression;
+use strata_svc::backup::{ClientAuth, DynPipe, NetSession};
 use strata_svc::config::{DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, MAX_KEY_FILE_BYTES, SvcConfig, read_bounded_key_file};
+use strata_svc::daemon::MemoryPipeEnd;
 use strata_svc::ipc::{BackupProgress, ServiceStatusSnapshot, SourceRunState, SourceStatus};
+use strata_svc::net_child::run_net_child;
+use strata_svc::restore::materialize_browse_vhdx;
+
+const CTL_MEM_CAP: usize = 64 * 1024;
+const DATA_MEM_CAP: usize = 1024 * 1024;
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum CompressionArg {
@@ -150,6 +159,27 @@ enum Cmd {
         #[command(flatten)]
         conn: ConnectArgs,
     },
+    /// Materializes a block or disk snapshot as a dynamic VHDX and mounts it read-only for file browsing.
+    Browse {
+        source: String,
+        snapshot: Option<String>,
+        #[arg(long)]
+        partition: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        mount_dir: Option<PathBuf>,
+        #[arg(long)]
+        keep: bool,
+        #[arg(long)]
+        no_mount: bool,
+        #[arg(long)]
+        delta: bool,
+        #[arg(long)]
+        verify: bool,
+        #[command(flatten)]
+        conn: ConnectArgs,
+    },
     /// Exports a WinRE recovery bundle (strata-restore.exe, non-secret recovery.json, and drivers).
     ExportRecovery {
         #[arg(long)]
@@ -286,33 +316,308 @@ fn format_service_status(snap: &ServiceStatusSnapshot) -> String {
     out
 }
 
+struct ResolvedConn {
+    server: String,
+    server_pubkey: Ed25519PublicKey,
+    client: String,
+    compression: Compression,
+    auth: ClientAuth,
+}
+
+fn resolve_direct_conn(config_path: &Path, conn: &ConnectArgs) -> anyhow::Result<ResolvedConn> {
+    if conn.restore_token.is_some() && conn.key_file.is_some() {
+        bail!("specify either --restore-token or --key-file, not both");
+    }
+    let (cfg, cfg_err) = match SvcConfig::load(config_path) {
+        Ok(c) => (Some(c), None),
+        Err(e) => {
+            let not_found = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<io::Error>())
+                .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound);
+            (None, (!not_found).then_some(e))
+        }
+    };
+    let missing = |flag: &str| -> anyhow::Error {
+        match &cfg_err {
+            Some(e) => anyhow::anyhow!("missing {flag} and failed to load {}: {e:#}", config_path.display()),
+            None => anyhow::anyhow!("missing {flag} (and {} not found)", config_path.display()),
+        }
+    };
+
+    let server =
+        conn.server.clone().or_else(|| cfg.as_ref().map(|c| c.server.clone())).ok_or_else(|| missing("--server"))?;
+    let spk_str = conn
+        .server_pubkey
+        .clone()
+        .or_else(|| cfg.as_ref().map(|c| c.server_pubkey.clone()))
+        .ok_or_else(|| missing("--server-pubkey"))?;
+    let server_pubkey = Ed25519PublicKey::parse(&spk_str).map_err(|e| anyhow::anyhow!("bad --server-pubkey: {e}"))?;
+    let client =
+        conn.client.clone().or_else(|| cfg.as_ref().map(|c| c.name.clone())).ok_or_else(|| missing("--client"))?;
+    check_name("client", &client).map_err(anyhow::Error::msg)?;
+    let compression =
+        conn.compression.map(Compression::from).or_else(|| cfg.as_ref().map(|c| c.compression)).unwrap_or_default();
+
+    let auth = if let Some(tok) = &conn.restore_token {
+        ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(tok).map_err(anyhow::Error::msg)?)
+    } else {
+        let key_path = conn
+            .key_file
+            .clone()
+            .or_else(|| cfg.as_ref().map(|c| c.key_file.clone()))
+            .ok_or_else(|| missing("--key-file / --restore-token"))?;
+        ClientAuth::Seed(load_seed_file(&key_path)?)
+    };
+
+    Ok(ResolvedConn { server, server_pubkey, client, compression, auth })
+}
+
+fn with_direct_session<T>(
+    conn: &ResolvedConn,
+    cancel: Arc<AtomicBool>,
+    f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    #[cfg(windows)]
+    if strata_svc::win::is_local_system() {
+        return strata_svc::win::appcontainer::with_net_session(
+            &conn.server,
+            conn.server_pubkey,
+            &conn.client,
+            conn.compression,
+            &conn.auth,
+            cancel,
+            f,
+        );
+    }
+
+    // Interactive Administrator / standalone recovery does not hold `SE_ASSIGNPRIMARYTOKEN_NAME`
+    // for `LocalService` AppContainer spawning; run the identical `net_child` loop over a bounded
+    // in-process pipe pair so private keys/tokens still never enter `net_child`.
+    let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(CTL_MEM_CAP);
+    let (p_data, mut c_data) = MemoryPipeEnd::pair(DATA_MEM_CAP);
+    let mut p_ctl = p_ctl.with_cancel(Arc::clone(&cancel));
+    let mut p_data = p_data.with_cancel(Arc::clone(&cancel));
+    let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+
+    let res = (|| {
+        let mut session = NetSession::connect(
+            DynPipe(&mut p_ctl),
+            DynPipe(&mut p_data),
+            &conn.server,
+            conn.server_pubkey,
+            &conn.client,
+            conn.compression,
+            &conn.auth,
+        )?;
+        session.set_cancel(Arc::clone(&cancel));
+        f(&mut session)
+    })();
+    drop(p_ctl);
+    drop(p_data);
+    // Do not block Ctrl-C teardown on a worker thread stuck in a synchronous TCP syscall.
+    if !cancel.load(Ordering::Acquire) {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("in-process network worker exited with error: {e:#}"),
+            Err(_) => log::warn!("in-process network worker panicked"),
+        }
+    }
+    res
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_enter_or_cancel(cancel: &AtomicBool) {
+    let enter_pressed = Arc::new(AtomicBool::new(false));
+    let enter_bg = Arc::clone(&enter_pressed);
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        enter_bg.store(true, Ordering::Release);
+    });
+    while !cancel.load(Ordering::Acquire) && !enter_pressed.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_browse(
+    config_path: &Path,
+    source: String,
+    snapshot: Option<String>,
+    partition: Option<String>,
+    out: Option<PathBuf>,
+    mount_dir: Option<PathBuf>,
+    keep: bool,
+    no_mount: bool,
+    delta: bool,
+    verify: bool,
+    conn: &ConnectArgs,
+) -> anyhow::Result<()> {
+    check_name("source", &source).map_err(anyhow::Error::msg)?;
+    if let Some(part) = &partition {
+        check_name("partition", part).map_err(anyhow::Error::msg)?;
+    }
+    if no_mount && out.is_none() {
+        bail!("--no-mount requires --out <path.vhdx>");
+    }
+    if no_mount && mount_dir.is_some() {
+        bail!("--mount-dir cannot be used with --no-mount");
+    }
+    if delta && out.is_none() {
+        bail!("--delta requires --out <path.vhdx> specifying the VHDX path to refresh");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (&mount_dir, keep);
+        if !no_mount {
+            bail!("mounting VHDX requires Windows (pass --no-mount --out <path.vhdx> on non-Windows platforms)");
+        }
+    }
+
+    #[cfg(windows)]
+    if !no_mount
+        && let Some(p) = &out
+        && !p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
+    {
+        bail!("--out path {} must end with .vhdx for Windows virtual disk attachment", p.display());
+    }
+
+    #[cfg(windows)]
+    let validated_mount_dir = mount_dir.as_deref().map(strata_svc::win::vhdx_mount::validate_mount_dir).transpose()?;
+
+    let (vhdx_path, keep_file, is_temp) = match out {
+        Some(p) => (p, true, false),
+        None => {
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("CSPRNG failure creating temp VHDX name: {e}"))?;
+            let path = std::env::temp_dir().join(format!("strata-browse-{source}-{}.vhdx", hex::encode(rnd)));
+            (path, keep, true)
+        }
+    };
+    let existed_before = vhdx_path.exists();
+    let mut temp_guard = TempFileGuard((is_temp || (!delta && !existed_before)).then(|| vhdx_path.clone()));
+
+    let resolved = resolve_direct_conn(config_path, conn)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let _ctrl = strata_svc::win::ConsoleCtrlGuard::install(Arc::clone(&cancel));
+
+    let res = with_direct_session(&resolved, Arc::clone(&cancel), |session| {
+        materialize_browse_vhdx(
+            session,
+            &source,
+            snapshot.as_deref(),
+            partition.as_deref(),
+            &vhdx_path,
+            delta,
+            verify,
+            &cancel,
+        )
+    })?;
+
+    let part_label = match &res.partition {
+        Some(p) => format!("{source}/{p}"),
+        None => source.clone(),
+    };
+    let verified = if res.verified { ", verified=ok" } else { "" };
+    println!(
+        "Materialized {part_label}@{} -> {} (virtual_size={} B, written={}, discarded={}, unchanged={}{verified})",
+        res.snapshot,
+        res.vhdx_path.display(),
+        res.virtual_disk_size,
+        res.restore_stats.blocks_written,
+        res.restore_stats.blocks_discarded,
+        res.restore_stats.blocks_unchanged,
+    );
+
+    if no_mount {
+        temp_guard.disarm();
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    {
+        let attached = strata_svc::win::vhdx_mount::AttachedVhdx::attach(
+            res.vhdx_path.clone(),
+            validated_mount_dir.as_deref(),
+            keep_file,
+            res.expected_volumes,
+            &cancel,
+        )?;
+        // Ownership of temporary-file deletion transfers to `AttachedVhdx::drop` once attached.
+        temp_guard.disarm();
+
+        println!("Attached read-only VHDX: {}", attached.physical_path());
+        if let Some(dir) = attached.mount_dir() {
+            println!("Mounted volume {} at {}", attached.mounted_volume_guid().unwrap_or("-"), dir.display());
+        } else if attached.volumes().is_empty() {
+            println!("No mounted volumes detected yet on {} (check Disk Management).", attached.physical_path());
+        } else {
+            for v in attached.volumes() {
+                let fs = v.filesystem.as_deref().unwrap_or("RAW");
+                let mounts = if v.mount_points.is_empty() { v.volume_guid.clone() } else { v.mount_points.join(", ") };
+                println!("  volume: {mounts} (fs={fs}, size={} B, guid={})", v.extent_length, v.volume_guid);
+            }
+        }
+        println!("Press Enter or Ctrl+C to detach...");
+
+        wait_for_enter_or_cancel(&cancel);
+        let kept_path = if keep_file { Some(attached.vhdx_path().to_path_buf()) } else { None };
+        attached.detach()?;
+        if let Some(p) = kept_path {
+            println!("Detached read-only VHDX (kept {}).", p.display());
+        } else {
+            println!("Detached read-only VHDX and removed temporary image.");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (keep_file, temp_guard);
+        unreachable!("non-Windows --no-mount check rejected mount above")
+    }
+}
+
 #[cfg(windows)]
 mod win_cli {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     use anyhow::{Context, bail};
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
     use strata_disk::win::disk_target::WinRawDiskBackend;
     use strata_disk::win::probe::{enumerate_volumes_on_disk, probe_disk_layout};
-    use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role};
+    use strata_proto::crypto::{Ed25519Seed, Role};
     use strata_proto::msg::{SnapshotInfo, SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
     use strata_proto::names::{check_name, unix_now};
-    use strata_proto::session::Compression;
-    use strata_svc::backup::{
-        ClientAuth, DynPipe, NetSession, backup_disk_source_with, backup_volume_source_with, resolve_disk_selector,
-    };
+    use strata_svc::backup::{ClientAuth, backup_disk_source_with, backup_volume_source_with, resolve_disk_selector};
     use strata_svc::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
     use strata_svc::config::{
         RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, normalize_disk_selector, normalize_volume,
         parse_restore_target,
     };
-    use strata_svc::daemon::{MemoryPipeEnd, PersistedScheduleState};
+    use strata_svc::daemon::PersistedScheduleState;
     use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverStatusSnapshot};
-    use strata_svc::net_child::run_net_child;
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::restore::{
         DiskRestoreMode, DiskRestoreOptions, FileRestoreTarget, VolumeRestoreTarget, run_block_restore,
@@ -321,127 +626,14 @@ mod win_cli {
     use strata_svc::tracker::ChangeTracker;
     use strata_svc::win::cbt::{KernelCbtClient, KernelCbtTracker, query_driver_status_report};
     use strata_svc::win::{
-        ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, flatten_err, pipe, refusals,
+        ComGuard, ConsoleCtrlGuard, dpapi, enable_privileges, eventlog, flatten_err, pipe, refusals,
         resolve_svc_exe_path, scm,
     };
 
-    use super::{CompressionArg, ConnectArgs, DriverCmd, ServiceCmd, format_service_status, load_seed_file};
-
-    const CTL_MEM_CAP: usize = 64 * 1024;
-    const DATA_MEM_CAP: usize = 1024 * 1024;
-
-    struct ResolvedConn {
-        server: String,
-        server_pubkey: Ed25519PublicKey,
-        client: String,
-        compression: Compression,
-        auth: ClientAuth,
-    }
-
-    fn resolve_direct_conn(config_path: &Path, conn: &ConnectArgs) -> anyhow::Result<ResolvedConn> {
-        if conn.restore_token.is_some() && conn.key_file.is_some() {
-            bail!("specify either --restore-token or --key-file, not both");
-        }
-        let (cfg, cfg_err) = match SvcConfig::load(config_path) {
-            Ok(c) => (Some(c), None),
-            Err(e) => {
-                let not_found = e
-                    .chain()
-                    .find_map(|c| c.downcast_ref::<io::Error>())
-                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound);
-                (None, (!not_found).then_some(e))
-            }
-        };
-        let missing = |flag: &str| -> anyhow::Error {
-            match &cfg_err {
-                Some(e) => anyhow::anyhow!("missing {flag} and failed to load {}: {e:#}", config_path.display()),
-                None => anyhow::anyhow!("missing {flag} (and {} not found)", config_path.display()),
-            }
-        };
-
-        let server = conn
-            .server
-            .clone()
-            .or_else(|| cfg.as_ref().map(|c| c.server.clone()))
-            .ok_or_else(|| missing("--server"))?;
-        let spk_str = conn
-            .server_pubkey
-            .clone()
-            .or_else(|| cfg.as_ref().map(|c| c.server_pubkey.clone()))
-            .ok_or_else(|| missing("--server-pubkey"))?;
-        let server_pubkey =
-            Ed25519PublicKey::parse(&spk_str).map_err(|e| anyhow::anyhow!("bad --server-pubkey: {e}"))?;
-        let client =
-            conn.client.clone().or_else(|| cfg.as_ref().map(|c| c.name.clone())).ok_or_else(|| missing("--client"))?;
-        check_name("client", &client).map_err(anyhow::Error::msg)?;
-        let compression =
-            conn.compression.map(Compression::from).or_else(|| cfg.as_ref().map(|c| c.compression)).unwrap_or_default();
-
-        let auth = if let Some(tok) = &conn.restore_token {
-            ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(tok).map_err(anyhow::Error::msg)?)
-        } else {
-            let key_path = conn
-                .key_file
-                .clone()
-                .or_else(|| cfg.as_ref().map(|c| c.key_file.clone()))
-                .ok_or_else(|| missing("--key-file / --restore-token"))?;
-            ClientAuth::Seed(load_seed_file(&key_path)?)
-        };
-
-        Ok(ResolvedConn { server, server_pubkey, client, compression, auth })
-    }
-
-    fn with_direct_session<T>(
-        conn: &ResolvedConn,
-        cancel: Arc<AtomicBool>,
-        f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        if strata_svc::win::is_local_system() {
-            return appcontainer::with_net_session(
-                &conn.server,
-                conn.server_pubkey,
-                &conn.client,
-                conn.compression,
-                &conn.auth,
-                cancel,
-                f,
-            );
-        }
-
-        // Interactive Administrator / standalone recovery does not hold `SE_ASSIGNPRIMARYTOKEN_NAME`
-        // for `LocalService` AppContainer spawning; run the identical `net_child` loop over a bounded
-        // in-process pipe pair so private keys/tokens still never enter `net_child`.
-        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(CTL_MEM_CAP);
-        let (p_data, mut c_data) = MemoryPipeEnd::pair(DATA_MEM_CAP);
-        let mut p_ctl = p_ctl.with_cancel(Arc::clone(&cancel));
-        let mut p_data = p_data.with_cancel(Arc::clone(&cancel));
-        let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
-
-        let res = (|| {
-            let mut session = NetSession::connect(
-                DynPipe(&mut p_ctl),
-                DynPipe(&mut p_data),
-                &conn.server,
-                conn.server_pubkey,
-                &conn.client,
-                conn.compression,
-                &conn.auth,
-            )?;
-            session.set_cancel(Arc::clone(&cancel));
-            f(&mut session)
-        })();
-        drop(p_ctl);
-        drop(p_data);
-        // Do not block Ctrl-C teardown on a worker thread stuck in a synchronous TCP syscall.
-        if !cancel.load(Ordering::Acquire) {
-            match worker.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => log::warn!("in-process network worker exited with error: {e:#}"),
-                Err(_) => log::warn!("in-process network worker panicked"),
-            }
-        }
-        res
-    }
+    use super::{
+        CompressionArg, ConnectArgs, DriverCmd, ResolvedConn, ServiceCmd, format_service_status, load_seed_file,
+        resolve_direct_conn, with_direct_session,
+    };
 
     fn notify_service_reload() -> anyhow::Result<()> {
         match pipe::request_reload() {
@@ -1196,6 +1388,9 @@ fn main() -> anyhow::Result<()> {
             println!("{}", seed.public_key().encode());
             Ok(())
         }
+        Cmd::Browse { source, snapshot, partition, out, mount_dir, keep, no_mount, delta, verify, conn } => {
+            cmd_browse(&cli.config, source, snapshot, partition, out, mount_dir, keep, no_mount, delta, verify, &conn)
+        }
         #[cfg(windows)]
         Cmd::Init { server, server_pubkey, name, compression, key_file, state_dir } => {
             win_cli::cmd_init(&cli.config, server, server_pubkey, name, compression, key_file, state_dir)
@@ -1264,5 +1459,66 @@ fn main() -> anyhow::Result<()> {
             let _ = (&cli.config, other);
             bail!("this strata-cli subcommand is only supported on Windows")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browse_cli_parsing_and_guard_validation() {
+        let parsed = Cli::try_parse_from([
+            "strata",
+            "browse",
+            "winvol",
+            "--out",
+            "out.vhdx",
+            "--no-mount",
+            "--delta",
+            "--verify",
+            "--restore-token",
+            "ABCD-EFGH-JKLM-NPQR-STUV-WXYZ",
+            "--server",
+            "127.0.0.1:7420",
+            "--server-pubkey",
+            "ed25519:deadbeef",
+            "--client",
+            "workstation",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Cmd::Browse { source, snapshot, partition, out, no_mount, delta, verify, conn, .. } => {
+                assert_eq!(source, "winvol");
+                assert!(snapshot.is_none());
+                assert!(partition.is_none());
+                assert_eq!(out, Some(PathBuf::from("out.vhdx")));
+                assert!(no_mount && delta && verify);
+                assert!(conn.restore_token.is_some());
+            }
+            _ => panic!("expected Cmd::Browse"),
+        }
+
+        // Guard checks: --no-mount without --out, --no-mount with --mount-dir, and --delta without --out must fail.
+        let cfg = Path::new("/nonexistent/config.json");
+        let conn = ConnectArgs::default();
+        assert!(cmd_browse(cfg, "src".into(), None, None, None, None, false, true, false, false, &conn).is_err());
+        assert!(
+            cmd_browse(
+                cfg,
+                "src".into(),
+                None,
+                None,
+                Some(PathBuf::from("a.vhdx")),
+                Some(PathBuf::from("mnt")),
+                false,
+                true,
+                false,
+                false,
+                &conn,
+            )
+            .is_err()
+        );
+        assert!(cmd_browse(cfg, "src".into(), None, None, None, None, false, false, true, false, &conn).is_err());
     }
 }

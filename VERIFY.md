@@ -793,3 +793,46 @@ Invoke-VM {
 Expected: `Build-WindowsRelease.ps1` emits clean `0.1.0` and `0.1.1` MSIs via `dotnet build MesaStrata.wixproj` with all `dumpbin /imports` assertions passing; fresh silent install exits `0` with Standby `MesaStrata`, Event Log, Machine `PATH`, `S-1-15-2-1` RX, Start Menu shortcut, `MesaStrataTray`, and zero driver/filter modifications; live upgrade over active `strata_drv` + running `strata-ui.exe` exits `0` (zero reboot), closes/replaces `strata-ui.exe` (`WM_CLOSE`/`WM_ENDSESSION` same-session or deferred `TerminateProcess="0"` in Session 0), preserves `BootId` and `C:\ProgramData\Strata`, and keeps next backup in `mode=cbt`; unprivileged `strata-ui.exe` serves live read-only status with zero UAC prompt, rejects forged `Host` (`403`) and unauthenticated API calls (`401`), and elevates cleanly for admin actions; `strata export-recovery` writes non-secret WinRE media; 2-phase `Uninstall-StrataDriver.ps1` disables boot-start loading after stripping `UpperFilters` and enforces reboot before service/package deletion; and `msiexec /x` cleanly removes userspace, Start Menu shortcut, `MesaStrataTray`, Event Log source, and Machine `PATH` while preserving `C:\ProgramData\Strata`, `volsnap`, and `strata_drv` state.
 
 Latest result: not run yet.
+
+## Milestone 7 Pillar 3 — Read-Only VHDX File-Level Browsing (Hyper-V Gen 2)
+
+Verifies Windows native read-only MS-VHDX v1.0 attachment (`virtdisk.dll` / `vhdmp.sys`), synthetic GPT volume wrapping, whole-disk and `--partition` browsing, `--mount-dir` binding, `--delta` incremental VHDX refresh, read-only enforcement, and handle-scoped auto-detach on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because `vhdmp.sys`, `virtdisk.dll`, and Win32 `SetVolumeMountPointW` are Windows-only):
+
+1. **Import hygiene:** `dumpbin /imports` confirms `strata-svc.exe` and `strata-cli.exe` carry zero `user32.dll`, `gdi32.dll`, or `shell32.dll` imports, and `strata-restore.exe` carries zero `virtdisk.dll` imports.
+2. **Offline export (`--no-mount`) & Hyper-V/Windows compatibility:** `strata.exe browse data --out C:\Temp\data.vhdx --no-mount --verify` (and `--restore-token`) emits a valid dynamic MS-VHDX v1.0 image that `Test-VHD` / `Get-VHD` accept as `Dynamic` (`BlockSize = 2 MiB`, container-sparse on disk) and `Mount-VHD -ReadOnly` mounts cleanly without colliding with the live `D:\` disk GUID.
+3. **Interactive read-only mount, `--mount-dir`, `--delta`, and auto-detach:**
+   - `strata.exe browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt` (also verifying non-empty dir and junction/reparse point are rejected) binds the read-only volume at `C:\Temp\mnt`, serves readable backup files with exact SHA-256 hashes, rejects writes (`ERROR_WRITE_PROTECT`), and cleanly calls `DeleteVolumeMountPointW` + `DetachVirtualDisk` on Enter or Ctrl+C.
+   - Mutating `D:\`, backing up gen 2, and re-running `strata.exe browse data latest --out C:\Temp\data.vhdx --delta --verify --mount-dir C:\Temp\mnt` refreshes only changed blocks and exposes the updated files.
+   - `strata.exe browse sys latest` and `strata.exe browse sys latest --partition p3_os` attach whole-disk and single-partition VHDX images with fresh GUIDs (leaving live `C:` untouched).
+   - Terminating `strata.exe browse data` unexpectedly (without `--keep`) verifies `vhdmp.sys` automatically detaches the virtual disk (no `ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME`).
+
+```powershell
+# On Windows 11 Gen 2 VM (assumes configured 'data' volume source and 'sys' disk source):
+$bin = "C:\Program Files\Strata"
+New-Item -ItemType Directory -Force C:\Temp\mnt | Out-Null
+
+# 1. Offline VHDX export + native Windows VHD parser check:
+& "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --no-mount --verify
+Get-VHD C:\Temp\data.vhdx | Select-Object VhdFormat, VhdType, BlockSize, Size, FileSize
+
+# 2. Negative --mount-dir guards (non-empty dir and junction must fail):
+Set-Content C:\Temp\mnt\block.txt "x"
+& "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt; if ($LASTEXITCODE -eq 0) { throw "non-empty --mount-dir unexpectedly accepted" }
+Remove-Item C:\Temp\mnt\block.txt -Force
+
+# 3. Interactive read-only mount at --mount-dir (or auto drive letter), write-protect check, and clean detach:
+# In terminal 1:  & "$bin\strata.exe" browse data --out C:\Temp\data.vhdx --mount-dir C:\Temp\mnt
+# In terminal 2:  Get-ChildItem C:\Temp\mnt; try { Set-Content C:\Temp\mnt\ro.txt "fail" -EA Stop; throw "RO failed" } catch {}
+# Press Enter (or Ctrl+C) in terminal 1 -> confirm C:\Temp\mnt is empty/unbound and Get-Disk shows VHDX detached.
+
+# 4. Incremental --delta refresh + whole-disk / --partition browse:
+& "$bin\strata.exe" browse data latest --out C:\Temp\data.vhdx --delta --verify --no-mount
+& "$bin\strata.exe" browse sys latest --out C:\Temp\sys.vhdx --no-mount --verify
+& "$bin\strata.exe" browse sys latest --partition p3_os --out C:\Temp\p3.vhdx --no-mount --verify
+Get-VHD C:\Temp\sys.vhdx, C:\Temp\p3.vhdx | Select-Object Path, VhdFormat, VhdType, Size, FileSize
+```
+
+Expected: zero forbidden DLL imports (`strata-restore.exe` has zero `virtdisk.dll`); `Get-VHD` reports `VHDX` / `Dynamic` / `2097152` block size; `--mount-dir` rejects non-empty directories and reparse points, mounts read-only (refusing writes), and unbinds + detaches cleanly on Enter, Ctrl+C, or abrupt process termination; `--delta` refreshes only modified blocks; and live host disks/volumes remain untouched.
+
+Latest result: not run yet.
+

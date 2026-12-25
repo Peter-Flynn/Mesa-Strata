@@ -8,6 +8,7 @@ pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod plan;
+pub mod vhdx;
 #[cfg(windows)]
 pub mod win;
 
@@ -19,4 +20,8 @@ pub use layout::{
 pub use plan::{
     DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats, DiskRestoreTransport, FileDiskBackend,
     FileRestoreTarget, RawDiskBackend, RestoreStats, normalize_win_volume_device, parse_physical_drive_number,
+};
+pub use vhdx::{
+    DiskVhdxBackend, VHDX_DEFAULT_BLOCK_SIZE, VhdxFile, VolumeVhdxTarget, crc32c, synthetic_volume_vhdx_geometry,
+    vhdx_bat_index, vhdx_chunk_ratio, vhdx_total_bat_entries,
 };

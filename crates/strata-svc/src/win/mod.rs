@@ -1,9 +1,9 @@
 //! Shared Win32 RAII primitives, COM/privilege initialization, and I/O priority helpers.
 //!
 //! All imports stay strictly within `kernel32.dll`, `advapi32.dll`, `crypt32.dll`, `userenv.dll`,
-//! `ole32.dll`, `oleaut32.dll`, and dynamically loaded `ntdll.dll` / `vssapi.dll` so
-//! `strata-svc.exe` carries zero static imports of `user32.dll`, `gdi32.dll`, or `shell32.dll`
-//! (required for Session-0 AppContainer).
+//! `ole32.dll`, `oleaut32.dll`, `virtdisk.dll`, and dynamically loaded `ntdll.dll` / `vssapi.dll`
+//! so `strata-svc.exe` and `strata-cli.exe` carry zero static imports of `user32.dll`,
+//! `gdi32.dll`, or `shell32.dll` (required for Session-0 AppContainer).
 
 pub mod appcontainer;
 pub mod cbt;
@@ -14,6 +14,7 @@ pub mod iocp_reader;
 pub mod pipe;
 pub mod refusals;
 pub mod scm;
+pub mod vhdx_mount;
 pub mod vss;
 
 pub use strata_disk::win::raw_io::{

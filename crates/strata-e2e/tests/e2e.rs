@@ -3357,6 +3357,245 @@ fn t_disk_crash_resume_partition_removal_retention_and_forget() -> anyhow::Resul
     Ok(())
 }
 
+fn strata_cli_bin() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = format!("strata-cli{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors().skip(1).take(6).map(|a| a.join(&name)).find(|cand| cand.is_file())
+}
+
+fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
+    use strata_blockio::resync::ResyncSource;
+    use strata_disk::gpt::parse_gpt_from_sectors;
+    use strata_disk::layout::{ONE_MIB, PartitionStyle, gpt_backup_reserved_sectors, gpt_first_usable_lba};
+    use strata_disk::vhdx::VhdxFile;
+    use strata_proto::crypto::{RestoreToken, Role};
+    use strata_proto::msg::BlockGeometry;
+    use strata_proto::session::Compression;
+    use strata_svc::backup::{ClientAuth, NetSession, run_block_backup};
+    use strata_svc::daemon::MemoryPipeEnd;
+    use strata_svc::net_child::run_net_child;
+    use strata_svc::restore::materialize_browse_vhdx;
+
+    struct SliceSrc<'a>(&'a [u8]);
+    impl ResyncSource for SliceSrc<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            let off = offset as usize;
+            buf.copy_from_slice(&self.0[off..off + buf.len()]);
+            Ok(())
+        }
+    }
+
+    fn with_svc_session<T>(
+        w: &World,
+        auth: &ClientAuth,
+        f: impl FnOnce(&mut NetSession<MemoryPipeEnd, MemoryPipeEnd>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, mut c_data) = MemoryPipeEnd::pair(1024 * 1024);
+        let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+        let res = (|| {
+            let mut sess = NetSession::connect(
+                p_ctl,
+                p_data,
+                &format!("127.0.0.1:{}", w.port),
+                w.server_pubkey,
+                "nas",
+                Compression::Fast,
+                auth,
+            )?;
+            sess.set_busy_retry_scale(0.01);
+            f(&mut sess)
+        })();
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => bail!("net_child exited with error: {e:#}"),
+            Err(_) => bail!("net_child panicked"),
+        }
+        res
+    }
+
+    fn parse_vhdx_gpt(vhdx: &mut VhdxFile) -> anyhow::Result<strata_disk::DiskLayout> {
+        let ss = vhdx.logical_sector_size();
+        let disk_sz = vhdx.virtual_disk_size();
+        let pri_len = (gpt_first_usable_lba(ss) * u64::from(ss)) as usize;
+        let bkp_len = (gpt_backup_reserved_sectors(ss) * u64::from(ss)) as usize;
+        let mut pri = vec![0u8; pri_len];
+        let mut bkp = vec![0u8; bkp_len];
+        vhdx.read_at(0, &mut pri)?;
+        vhdx.read_at(disk_sz - bkp_len as u64, &mut bkp)?;
+        parse_gpt_from_sectors(ss, disk_sz, &pri, &bkp)
+    }
+
+    let w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 65_536u32;
+    let bs_u = bs as usize;
+
+    // 1. Seed a Block volume source with two generations (gen 1 + gen 2 with 1 write + 1 zeroed block).
+    let vol_size = 3 * ONE_MIB as usize;
+    let mut vol_g1 = vec![0u8; vol_size];
+    vol_g1[0..bs_u].fill(0x11);
+    vol_g1[ONE_MIB as usize..ONE_MIB as usize + bs_u].fill(0x22);
+    vol_g1[ONE_MIB as usize + bs_u..ONE_MIB as usize + 2 * bs_u].fill(0x33);
+    vol_g1[vol_size - 512..].fill(0x99);
+
+    let mut vol_g2 = vol_g1.clone();
+    vol_g2[ONE_MIB as usize..ONE_MIB as usize + bs_u].fill(0);
+    vol_g2[2 * ONE_MIB as usize..2 * ONE_MIB as usize + bs_u].fill(0x55);
+
+    let (vol_s1, vol_s2) = with_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()), |sess| {
+        let geom = BlockGeometry { size_bytes: vol_size as u64, block_size: bs };
+        let o1 = run_block_backup(sess, "winvol", geom, Some(900), &mut SliceSrc(&vol_g1), 1024 * 1024)?;
+        let o2 = run_block_backup(sess, "winvol", geom, Some(900), &mut SliceSrc(&vol_g2), 1024 * 1024)?;
+        Ok((o1.snapshot, o2.snapshot))
+    })?;
+
+    // 2. Seed a whole-disk source with two generations (gen 2 mutates one block of p3_os).
+    let (layout, p1_esp, p2_msr, mut p3_os, p4_winre) = make_four_part_disk_fixture(bs);
+    let p3_os_g1 = p3_os.clone();
+    let disk_s1 = {
+        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let snap = push_disk_generation(
+            &mut s,
+            "sysdisk",
+            &layout,
+            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os_g1), ("p4_winre", &p4_winre)],
+            bs,
+        )?;
+        let _ = s.close();
+        snap
+    };
+    p3_os[bs_u..2 * bs_u].fill(0xC7);
+    let disk_s2 = {
+        let (mut s, _) = connect_block_session(&w, "nas", &rw_seed)?;
+        let snap = push_disk_generation(
+            &mut s,
+            "sysdisk",
+            &layout,
+            &[("p1_esp", &p1_esp), ("p2_msr", &p2_msr), ("p3_os", &p3_os), ("p4_winre", &p4_winre)],
+            bs,
+        )?;
+        let _ = s.close();
+        snap
+    };
+
+    // Use a Role::RestoreOnly ephemeral token for all VHDX browse operations.
+    let token_str = admin::issue_restore_token(&w.path("admin.sock"), "nas", 300)?;
+    let ro_auth = ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(&token_str).map_err(anyhow::Error::msg)?);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 3. Block source full (g1) -> --delta --verify with omitted snapshot (resolves g2).
+    let vol_vhdx = w.path("browse-vol.vhdx");
+    let (g1_disk_guid, g1_seq, g1_data_guid) = with_svc_session(&w, &ro_auth, |sess| {
+        ensure!(sess.role() == Role::RestoreOnly);
+        let r1 = materialize_browse_vhdx(sess, "winvol", Some(&vol_s1), None, &vol_vhdx, false, true, &cancel)?;
+        ensure!(r1.snapshot == vol_s1 && r1.verified);
+
+        let mut vf = VhdxFile::open_existing(&vol_vhdx)?;
+        let gpt = parse_vhdx_gpt(&mut vf)?;
+        ensure!(gpt.style == PartitionStyle::Gpt && gpt.partitions.len() == 1);
+        ensure!(gpt.partitions[0].start_offset == ONE_MIB && gpt.partitions[0].length_bytes == vol_size as u64);
+        let mut got = vec![0u8; vol_size];
+        vf.read_at(ONE_MIB, &mut got)?;
+        ensure!(got == vol_g1, "block VHDX g1 payload mismatch");
+        Ok((gpt.disk_guid, vf.sequence_number(), vf.data_write_guid()))
+    })?;
+
+    with_svc_session(&w, &ro_auth, |sess| {
+        let r2 = materialize_browse_vhdx(sess, "winvol", None, None, &vol_vhdx, true, true, &cancel)?;
+        ensure!(r2.snapshot == vol_s2 && r2.verified);
+        ensure!(r2.restore_stats.blocks_written == 1 && r2.restore_stats.blocks_discarded == 1);
+        ensure!(r2.restore_stats.blocks_unchanged > 0);
+
+        let mut vf = VhdxFile::open_existing(&vol_vhdx)?;
+        ensure!(vf.sequence_number() > g1_seq && vf.data_write_guid() != g1_data_guid);
+        let gpt = parse_vhdx_gpt(&mut vf)?;
+        ensure!(gpt.disk_guid != g1_disk_guid, "delta refresh must rotate synthetic Disk GUID");
+        let mut got = vec![0u8; vol_size];
+        vf.read_at(ONE_MIB, &mut got)?;
+        ensure!(got == vol_g2, "block VHDX g2 delta payload mismatch");
+        Ok(())
+    })?;
+
+    // 4. Whole-disk source full (g1) -> --delta --verify (latest = g2) + --partition extraction.
+    let disk_vhdx = w.path("browse-disk.vhdx");
+    with_svc_session(&w, &ro_auth, |sess| {
+        let r1 = materialize_browse_vhdx(sess, "sysdisk", Some(&disk_s1), None, &disk_vhdx, false, true, &cancel)?;
+        ensure!(r1.snapshot == disk_s1 && r1.verified);
+
+        let mut vf = VhdxFile::open_existing(&disk_vhdx)?;
+        let gpt = parse_vhdx_gpt(&mut vf)?;
+        ensure!(gpt.disk_guid != layout.disk_guid, "whole-disk browse VHDX must use fresh Disk GUID");
+        ensure!(gpt.partitions.len() == 4);
+        let mut got_p3 = vec![0u8; p3_os_g1.len()];
+        vf.read_at(4 * ONE_MIB, &mut got_p3)?;
+        ensure!(got_p3 == p3_os_g1, "whole-disk VHDX g1 p3_os mismatch");
+        Ok(())
+    })?;
+
+    with_svc_session(&w, &ro_auth, |sess| {
+        let r2 = materialize_browse_vhdx(sess, "sysdisk", Some("latest"), None, &disk_vhdx, true, true, &cancel)?;
+        ensure!(r2.snapshot == disk_s2 && r2.verified);
+        ensure!(r2.restore_stats.blocks_written == 1 && r2.restore_stats.blocks_unchanged > 0);
+
+        let mut vf = VhdxFile::open_existing(&disk_vhdx)?;
+        let mut got_p1 = vec![0u8; p1_esp.len()];
+        let mut got_p3 = vec![0u8; p3_os.len()];
+        vf.read_at(ONE_MIB, &mut got_p1)?;
+        vf.read_at(4 * ONE_MIB, &mut got_p3)?;
+        ensure!(got_p1 == p1_esp, "whole-disk VHDX g2 p1_esp mismatch");
+        ensure!(got_p3 == p3_os, "whole-disk VHDX g2 delta p3_os mismatch");
+
+        let part_vhdx = w.path("browse-part.vhdx");
+        let rp =
+            materialize_browse_vhdx(sess, "sysdisk", Some("latest"), Some("p3_os"), &part_vhdx, false, true, &cancel)?;
+        ensure!(rp.snapshot == disk_s2 && rp.partition.as_deref() == Some("p3_os") && rp.verified);
+        let mut pvf = VhdxFile::open_existing(&part_vhdx)?;
+        let pgpt = parse_vhdx_gpt(&mut pvf)?;
+        ensure!(pgpt.partitions.len() == 1 && pgpt.partitions[0].start_offset == ONE_MIB);
+        let mut got_part = vec![0u8; p3_os.len()];
+        pvf.read_at(ONE_MIB, &mut got_part)?;
+        ensure!(got_part == p3_os, "partition browse VHDX payload mismatch");
+        Ok(())
+    })?;
+
+    // 5. Exercise the real `strata-cli browse --no-mount --out ...` binary when built in target dir.
+    if let Some(cli_bin) = strata_cli_bin() {
+        let cli_vhdx = w.path("cli-browse.vhdx");
+        let out = Command::new(&cli_bin)
+            .args([
+                "browse",
+                "winvol",
+                "--out",
+                cli_vhdx.to_str().unwrap(),
+                "--no-mount",
+                "--verify",
+                "--server",
+                &format!("127.0.0.1:{}", w.port),
+                "--server-pubkey",
+                &w.server_pubkey.encode(),
+                "--client",
+                "nas",
+                "--restore-token",
+                &token_str,
+            ])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "strata-cli browse --no-mount failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut vf = VhdxFile::open_existing(&cli_vhdx)?;
+        let mut got = vec![0u8; vol_size];
+        vf.read_at(ONE_MIB, &mut got)?;
+        ensure!(got == vol_g2, "strata-cli browse VHDX payload mismatch");
+    }
+
+    w.reap_netds();
+    Ok(())
+}
+
 fn parse_worker_fds() -> anyhow::Result<(std::os::fd::RawFd, std::os::fd::RawFd)> {
     let mut tcp = None;
     let mut zfsd = None;
@@ -3430,6 +3669,7 @@ fn main() {
             "disk_crash_resume_partition_removal_retention_and_forget",
             t_disk_crash_resume_partition_removal_retention_and_forget,
         ),
+        ("vhdx_browse_block_and_disk_full_and_delta", t_vhdx_browse_block_and_disk_full_and_delta),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let mut failed = 0;
