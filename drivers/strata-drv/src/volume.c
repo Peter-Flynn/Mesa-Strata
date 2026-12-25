@@ -140,7 +140,7 @@ StrataReleaseWriteRundown(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ const STRATA_WRIT
 _IRQL_requires_max_(DISPATCH_LEVEL) static VOID StrataEnqueueResize(_Inout_ PSTRATA_VOLUME_CTX Vol)
 {
     if (ReadAcquire(&g_Global.ShuttingDown) == 0 && Vol->ResizeWorkItem != NULL &&
-        ReadAcquire(&Vol->TrackingEligible) != 0 &&
+        ReadAcquire(&Vol->TrackingEligible) > 0 &&
         InterlockedExchange(&Vol->ResizePending, 1) == 0) {
         WdfWorkItemEnqueue(Vol->ResizeWorkItem);
     }
@@ -206,6 +206,7 @@ _IRQL_requires_(PASSIVE_LEVEL) static BOOLEAN StrataIsRemovableBus(_In_ WDFDEVIC
         return FALSE;
     }
     return (BOOLEAN)(desc.BusType == BusTypeUsb || desc.BusType == BusTypeSd ||
+                     desc.BusType == BusType1394 || desc.BusType == BusTypeAtapi ||
                      (desc.BusType == BusTypeMmc && desc.RemovableMedia != FALSE));
 }
 
@@ -283,7 +284,7 @@ StrataQueryPartitionInfoEx(_In_ WDFDEVICE Device, _Out_writes_bytes_all_(16) PUC
 _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
 {
     if (g_Global.PassthroughMode || ReadAcquire(&g_Global.ShuttingDown) != 0 ||
-        ReadAcquire(&Vol->TrackingEligible) == 0) {
+        ReadAcquire(&Vol->TrackingEligible) <= 0) {
         return;
     }
 
@@ -298,7 +299,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
 
     /* Hold TeardownRundown across lower-stack IOCTLs so WDFIOTARGET cannot tear down. */
     PEX_RUNDOWN_REF_CACHE_AWARE rundown = Vol->TeardownRundown;
-    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) == 0 ||
+    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) <= 0 ||
         rundown == NULL || !ExAcquireRundownProtectionCacheAware(rundown)) {
         StrataUnlockReconcile(Vol);
         return;
@@ -312,7 +313,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     /* Release rundown before StateLock; SelfManagedIoCleanup waits on rundown under StateLock. */
     ExReleaseRundownProtectionCacheAware(rundown);
     if (isCbtStore) {
-        WriteRelease(&Vol->TrackingEligible, 0);
+        WriteRelease(&Vol->TrackingEligible, -1);
         StrataUnlockReconcile(Vol);
         return;
     }
@@ -322,7 +323,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     }
 
     StrataLockVolumeState(Vol);
-    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) == 0) {
+    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) <= 0) {
         StrataUnlockVolumeState(Vol);
         StrataUnlockReconcile(Vol);
         return;
@@ -356,7 +357,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     StrataGenerateRandomId(freshCid);
 
     StrataLockVolumeState(Vol);
-    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) == 0) {
+    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) <= 0) {
         unusedNew = newState;
     } else {
         STRATA_BITMAP_STATE *existing =
@@ -395,7 +396,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     if (activated) {
         /* Assign InstanceId under VolumeListLock so VolumeList stays sorted by ascending ID. */
         WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
-        if (!Vol->InVolumeList && ReadAcquire(&Vol->TrackingEligible) != 0 &&
+        if (!Vol->InVolumeList && ReadAcquire(&Vol->TrackingEligible) > 0 &&
             ReadPointerAcquire(&Vol->ActiveState) != NULL) {
             Vol->InstanceId = (ULONG64)InterlockedIncrement64(&g_Global.NextInstanceId);
             InsertTailList(&g_Global.VolumeList, &Vol->ListEntry);
@@ -458,28 +459,33 @@ _Use_decl_annotations_ NTSTATUS StrataEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_
 
     /* Never fail DeviceAdd on OOM after WdfDeviceCreate (fail open to avoid boot 0x7B). */
     if (g_Global.PassthroughMode) {
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
 
     ULONG cpuCount = KeQueryMaximumProcessorCountEx(ALL_PROCESSOR_GROUPS);
     if (cpuCount == 0u) {
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
 
     SIZE_T slotsBytes = 0u;
     if (!NT_SUCCESS(RtlSizeTMult((SIZE_T)cpuCount, sizeof(STRATA_CPU_SLOT), &slotsBytes))) {
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
 
     PSTRATA_CPU_SLOT slots = (PSTRATA_CPU_SLOT)ExAllocatePool2(
         POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, slotsBytes, STRATA_POOL_TAG);
     if (slots == NULL) {
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
 
     SIZE_T rundownBytes = ExSizeOfRundownProtectionCacheAware();
     if (rundownBytes == 0u) {
         ExFreePoolWithTag(slots, STRATA_POOL_TAG);
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
 
@@ -488,6 +494,7 @@ _Use_decl_annotations_ NTSTATUS StrataEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_
         POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, rundownBytes, STRATA_POOL_TAG);
     if (rundown == NULL) {
         ExFreePoolWithTag(slots, STRATA_POOL_TAG);
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
     ExInitializeRundownProtectionCacheAware(rundown, rundownBytes);
@@ -503,6 +510,7 @@ _Use_decl_annotations_ NTSTATUS StrataEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_
     if (!NT_SUCCESS(status)) {
         ExFreePoolWithTag(rundown, STRATA_POOL_TAG);
         ExFreePoolWithTag(slots, STRATA_POOL_TAG);
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
     StrataGetResizeWorkItemCtx(wi)->VolumeDevice = device;
@@ -517,10 +525,14 @@ _Use_decl_annotations_ NTSTATUS StrataEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_
 _Use_decl_annotations_ NTSTATUS StrataEvtSelfManagedIoInit(WDFDEVICE Device)
 {
     PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(Device);
+    if (ReadAcquire(&vol->TrackingEligible) != 0) {
+        return STATUS_SUCCESS;
+    }
+
     /* Fail open to passthrough on removable media, missing resources, or offline/OOM states. */
     if (g_Global.PassthroughMode || vol->TeardownRundown == NULL || vol->CpuSlots == NULL ||
-        vol->ResizeWorkItem == NULL || ReadAcquire(&vol->TrackingEligible) != 0 ||
-        StrataIsRemovableBus(Device)) {
+        vol->ResizeWorkItem == NULL || StrataIsRemovableBus(Device)) {
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
 
@@ -529,10 +541,12 @@ _Use_decl_annotations_ NTSTATUS StrataEvtSelfManagedIoInit(WDFDEVICE Device)
     BOOLEAN hasGpt = StrataQueryPartitionInfoEx(Device, gptGuid, &isCbtStore);
     if (isCbtStore) {
         /* Never track the Model 1B persistence partition itself. */
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
 
     if (vol->PdoName.Buffer == NULL && !NT_SUCCESS(StrataQueryPdoName(Device, &vol->PdoName))) {
+        WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
 
@@ -552,7 +566,7 @@ _Use_decl_annotations_ VOID StrataEvtSelfManagedIoCleanup(WDFDEVICE Device)
     PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(Device);
 
     StrataLockVolumeState(vol);
-    WriteRelease(&vol->TrackingEligible, 0);
+    WriteRelease(&vol->TrackingEligible, -1);
     STRATA_BITMAP_STATE *oldState = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     WritePointerRelease(&vol->ActiveState, NULL);
     if (vol->TeardownRundown != NULL && !vol->TeardownDrained) {
@@ -638,46 +652,24 @@ StrataMarkWriteInState(_Inout_ PSTRATA_VOLUME_CTX Vol, _Inout_ STRATA_BITMAP_STA
 _Use_decl_annotations_ NTSTATUS StrataPreprocessWrite(WDFDEVICE Device, PIRP Irp)
 {
     PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(Device);
-    if (!g_Global.PassthroughMode) {
-        if (ReadPointerAcquire(&vol->ActiveState) != NULL) {
-            if (ReadAcquire(&vol->Suppressed) == 0) {
-                PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-                ULONG len = irpSp->Parameters.Write.Length;
-                LONGLONG offset = irpSp->Parameters.Write.ByteOffset.QuadPart;
-                STRATA_WRITE_GUARD guard = {0};
-                if (len > 0u && offset >= 0 && StrataAcquireWriteRundown(vol, &guard)) {
+    if (!g_Global.PassthroughMode && ReadAcquire(&vol->TrackingEligible) >= 0 &&
+        ReadAcquire(&vol->Suppressed) == 0) {
+        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+        ULONG len = irpSp->Parameters.Write.Length;
+        if (len > 0u) {
+            LONGLONG offset = irpSp->Parameters.Write.ByteOffset.QuadPart;
+            STRATA_WRITE_GUARD guard = {0};
+            if (StrataAcquireWriteRundown(vol, &guard)) {
+                if (ReadAcquire(&vol->Suppressed) == 0) {
                     STRATA_BITMAP_STATE *state =
                         (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-                    if (state != NULL && ReadAcquire(&vol->Suppressed) == 0) {
+                    if (state != NULL) {
                         StrataMarkWriteInState(vol, state, offset, len);
+                    } else if (ReadAcquire(&vol->UntrackedWriteObserved) == 0) {
+                        WriteRelease(&vol->UntrackedWriteObserved, 1);
                     }
-                    StrataReleaseWriteRundown(vol, &guard);
                 }
-            }
-        } else if (ReadAcquire(&vol->Suppressed) == 0) {
-            PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-            ULONG len = irpSp->Parameters.Write.Length;
-            LONGLONG offset = irpSp->Parameters.Write.ByteOffset.QuadPart;
-            if (len > 0u) {
-                if (ReadAcquire(&vol->TrackingEligible) != 0) {
-                    STRATA_WRITE_GUARD guard = {0};
-                    if (StrataAcquireWriteRundown(vol, &guard)) {
-                        STRATA_BITMAP_STATE *state =
-                            (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-                        if (ReadAcquire(&vol->Suppressed) == 0) {
-                            if (state == NULL) {
-                                if (ReadAcquire(&vol->UntrackedWriteObserved) == 0) {
-                                    WriteRelease(&vol->UntrackedWriteObserved, 1);
-                                }
-                            } else {
-                                StrataMarkWriteInState(vol, state, offset, len);
-                            }
-                        }
-                        StrataReleaseWriteRundown(vol, &guard);
-                    }
-                } else if (ReadAcquire(&vol->UntrackedWriteObserved) == 0) {
-                    WriteRelease(&vol->UntrackedWriteObserved, 1);
-                }
+                StrataReleaseWriteRundown(vol, &guard);
             }
         }
     }
@@ -689,7 +681,7 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static VOID
 StrataHandleDsmAttributes(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ PIRP Irp,
                           _In_ PIO_STACK_LOCATION IrpSp)
 {
-    if (ReadAcquire(&Vol->Suppressed) != 0) {
+    if (ReadAcquire(&Vol->TrackingEligible) < 0 || ReadAcquire(&Vol->Suppressed) != 0) {
         return;
     }
 
@@ -708,19 +700,12 @@ StrataHandleDsmAttributes(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ PIRP Irp,
         return;
     }
 
-    if (ReadPointerAcquire(&Vol->ActiveState) == NULL && ReadAcquire(&Vol->TrackingEligible) == 0) {
-        if (ReadAcquire(&Vol->UntrackedWriteObserved) == 0) {
-            WriteRelease(&Vol->UntrackedWriteObserved, 1);
-        }
-        return;
-    }
-
     STRATA_WRITE_GUARD guard = {0};
     if (!StrataAcquireWriteRundown(Vol, &guard)) {
         return;
     }
-    STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
     if (ReadAcquire(&Vol->Suppressed) == 0) {
+        STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
         if (state == NULL) {
             if (ReadAcquire(&Vol->UntrackedWriteObserved) == 0) {
                 WriteRelease(&Vol->UntrackedWriteObserved, 1);
@@ -953,7 +938,7 @@ _Use_decl_annotations_ NTSTATUS StrataPreprocessDeviceControl(WDFDEVICE Device, 
     case IOCTL_DISK_UPDATE_DRIVE_SIZE:
     case IOCTL_VOLUME_ONLINE:
     case IOCTL_VOLUME_POST_ONLINE:
-        if (!g_Global.PassthroughMode && ReadAcquire(&vol->TrackingEligible) != 0) {
+        if (!g_Global.PassthroughMode && ReadAcquire(&vol->TrackingEligible) > 0) {
             WdfObjectReference(Device);
             IoCopyCurrentIrpStackLocationToNext(Irp);
             NTSTATUS compStatus =

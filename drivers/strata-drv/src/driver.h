@@ -71,7 +71,7 @@ typedef struct _STRATA_GLOBAL_CTX {
     volatile LONG BootStrikeCount;
     volatile LONG CheckedIn;
     volatile LONG ShuttingDown;
-    volatile LONG StoreClearInvalidatedRegPending;
+    volatile LONG StoreInvalidatedRegDirty;
     BOOLEAN PassthroughMode;
     BOOLEAN DisabledByReg;
     BOOLEAN StrikeTripped;
@@ -100,6 +100,9 @@ typedef struct _STRATA_VOLUME_CTX {
     volatile LONG64 ActiveGen;
     /* STRATA_BITMAP_STATE *, published via WritePointerRelease / ReadPointerAcquire. */
     PVOID volatile ActiveState;
+    /* Tristate: 0 = pending SelfManagedIoInit, 1 = eligible, -1 = rejected or cleaned up. */
+    volatile LONG TrackingEligible;
+    volatile LONG UntrackedWriteObserved;
     /* Separate hot write-path reads from control mutexes without DECLSPEC_CACHEALIGN (C4324). */
     UCHAR HotControlPad[SYSTEM_CACHE_ALIGNMENT_SIZE];
     KMUTEX StateLock;
@@ -110,8 +113,6 @@ typedef struct _STRATA_VOLUME_CTX {
     UNICODE_STRING PdoName;
     WDFWORKITEM ResizeWorkItem;
     volatile LONG ResizePending;
-    volatile LONG TrackingEligible;
-    volatile LONG UntrackedWriteObserved;
     volatile LONG64 VolsnapFlushSeq;
     WDFFILEOBJECT OwnerFile;
     UCHAR ContinuityId[16];
@@ -121,6 +122,10 @@ typedef struct _STRATA_VOLUME_CTX {
     BOOLEAN TeardownDrained;
     BOOLEAN InVolumeList;
 } STRATA_VOLUME_CTX, *PSTRATA_VOLUME_CTX;
+C_ASSERT(FIELD_OFFSET(STRATA_VOLUME_CTX, HotControlPad) <= SYSTEM_CACHE_ALIGNMENT_SIZE);
+C_ASSERT(FIELD_OFFSET(STRATA_VOLUME_CTX, StateLock) -
+             FIELD_OFFSET(STRATA_VOLUME_CTX, HotControlPad) >=
+         SYSTEM_CACHE_ALIGNMENT_SIZE);
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(STRATA_VOLUME_CTX, StrataGetVolumeCtx)
 
@@ -195,9 +200,8 @@ StrataWriteStorePartitionGuid(_In_reads_bytes_(16) const UCHAR Guid[16],
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS StrataDeleteStoreParams(VOID);
 
-_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
-StrataStoreInit(_In_ PDRIVER_OBJECT DriverObject, _In_ WDFDEVICE ControlDevice);
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreInit(_In_ PDRIVER_OBJECT DriverObject,
+                                                    _In_ WDFDEVICE ControlDevice);
 
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreUnload(VOID);
 

@@ -40,6 +40,12 @@ StrataEpochCtrlNoFlush(_In_ STRATA_I32 Ctrl)
     return (((STRATA_U32)Ctrl & STRATA_EPOCH_CTRL_NO_FLUSH_BIT) != 0u) ? STRATA_TRUE : STRATA_FALSE;
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE STRATA_U64
+StrataNextNonZeroU64(_In_ STRATA_U64 Value)
+{
+    return (Value == STRATA_U64_MAX) ? 1ULL : (Value + 1ULL);
+}
+
 _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE void
 StrataCbtSetWordBits(_Inout_ STRATA_ATOMIC_U64 *Word, _In_ STRATA_U64 Mask)
 {
@@ -285,7 +291,7 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtBeginArm(STRATA_BITMAP_STATE *State,
     StrataAtomicStoreI32Release(
         &State->EpochControl, StrataEpochCtrlPack(STRATA_MODE_DUAL_MARK, activeIdx, STRATA_FALSE));
 
-    State->ArmToken++;
+    State->ArmToken = StrataNextNonZeroU64(State->ArmToken);
     *OutArmToken = State->ArmToken;
     *OutActiveEpochId = State->CurrentEpochId;
     *OutFlags = StrataCbtQueryFlags(State);
@@ -316,7 +322,7 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtFreezeEpoch(STRATA_BITMAP_STATE *Sta
                             (noFlush ? STRATA_VOL_FLAG_NO_FLUSH_BARRIER : 0u);
 
     State->FrozenEpochId = State->CurrentEpochId;
-    State->CurrentEpochId++;
+    State->CurrentEpochId = StrataNextNonZeroU64(State->CurrentEpochId);
 
     StrataAtomicStoreI32Release(
         &State->EpochControl, StrataEpochCtrlPack(STRATA_MODE_FROZEN_WAITING_ACK, newIdx, noFlush));
@@ -494,7 +500,7 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtResetBaseline(STRATA_BITMAP_STATE *S
     StrataCbtClearEpoch(State->Epochs[1], State->WordCount);
     State->FrozenEpochId = 0ULL;
     StrataAtomicStoreI32Release(&State->FlushObserved, 0);
-    State->CurrentEpochId++;
+    State->CurrentEpochId = StrataNextNonZeroU64(State->CurrentEpochId);
 
     STRATA_U64 newBits = (STRATA_U64)(NewFlags & STRATA_CBT_PERSISTENT_FLAG_MASK);
     STRATA_U64 cur = StrataAtomicLoadU64Acquire(&State->FlagState);
@@ -541,10 +547,10 @@ _Use_decl_annotations_ void StrataCbtCopyForResize(STRATA_BITMAP_STATE *NewState
     }
 
     if (NewState->CurrentEpochId <= OldState->CurrentEpochId) {
-        NewState->CurrentEpochId = OldState->CurrentEpochId + 1ULL;
+        NewState->CurrentEpochId = StrataNextNonZeroU64(OldState->CurrentEpochId);
     }
     if (NewState->ArmToken <= OldState->ArmToken) {
-        NewState->ArmToken = OldState->ArmToken + 1ULL;
+        NewState->ArmToken = StrataNextNonZeroU64(OldState->ArmToken);
     }
 
     StrataCbtMarkResyncRequired(NewState);

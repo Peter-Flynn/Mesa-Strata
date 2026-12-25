@@ -451,6 +451,44 @@ static void test_merge_persisted_and_concurrency(void)
     free(backing);
 }
 
+static void test_epoch_and_token_wrap_nonzero(void)
+{
+    uint64_t vol_size = 64ULL * STRATA_CBT_BLOCK_SIZE;
+    STRATA_BITMAP_STATE state;
+    STRATA_ATOMIC_U64 *backing = init_state(&state, vol_size, 0u);
+
+    state.ArmToken = STRATA_U64_MAX;
+    state.CurrentEpochId = STRATA_U64_MAX;
+
+    uint64_t tok = 0;
+    uint64_t ep = 0;
+    uint32_t fl = 0;
+    TEST_ASSERT(StrataCbtBeginArm(&state, &tok, &ep, &fl));
+    TEST_ASSERT(tok == 1ULL && state.ArmToken == 1ULL);
+    TEST_ASSERT(ep == STRATA_U64_MAX);
+    TEST_ASSERT(StrataCbtOnVolsnapFlush(&state));
+
+    uint64_t frozen = 0;
+    uint32_t freeze_fl = 0;
+    TEST_ASSERT(StrataCbtFreezeEpoch(&state, tok, &frozen, &freeze_fl));
+    TEST_ASSERT(frozen == STRATA_U64_MAX && state.CurrentEpochId == 1ULL);
+    TEST_ASSERT(StrataCbtAckCommit(&state, frozen));
+
+    state.CurrentEpochId = STRATA_U64_MAX;
+    TEST_ASSERT(StrataCbtResetBaseline(&state, 0u));
+    TEST_ASSERT(state.CurrentEpochId == 1ULL);
+
+    state.ArmToken = STRATA_U64_MAX;
+    state.CurrentEpochId = STRATA_U64_MAX;
+    STRATA_BITMAP_STATE resized;
+    STRATA_ATOMIC_U64 *resized_backing = init_state(&resized, vol_size * 2ULL, 0u);
+    StrataCbtCopyForResize(&resized, &state);
+    TEST_ASSERT(resized.ArmToken == 1ULL && resized.CurrentEpochId == 1ULL);
+
+    free(resized_backing);
+    free(backing);
+}
+
 int main(void)
 {
     test_abi_and_guid();
@@ -458,6 +496,7 @@ int main(void)
     test_geometry_and_ab_selection();
     test_directory_all_zero_and_capacity_omission();
     test_merge_persisted_and_concurrency();
+    test_epoch_and_token_wrap_nonzero();
     printf("cbt_store_test: all tests passed\n");
     return 0;
 }

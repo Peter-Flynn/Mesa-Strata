@@ -405,7 +405,8 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
                 /* Drain dual-mark writers so the frozen epoch is immutable before reads start. */
                 StrataDrainWritePath(vol);
                 reply.Freeze.AbiVersion = STRATA_CBT_ABI_VERSION;
-                reply.Freeze.EpochFlags = StrataComposeVolumeFlagsLocked(vol, epochFlags);
+                reply.Freeze.EpochFlags =
+                    StrataComposeVolumeFlagsLocked(vol, StrataCbtQueryFlags(state));
                 reply.Freeze.EpochId = outEpochId;
                 reply.Freeze.VolumeSizeBytes = state->VolumeSizeBytes;
                 reply.Freeze.BlockCount = state->BlockCount;

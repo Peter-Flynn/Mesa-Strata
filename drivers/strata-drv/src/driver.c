@@ -255,7 +255,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
     }
 
     /* Fail open to Model 1A if store initialization cannot allocate resources at boot. */
-    (VOID) StrataStoreInit(DriverObject, g_Global.ControlDevice);
+    StrataStoreInit(DriverObject, g_Global.ControlDevice);
     /* Expose the control device only after g_Store is initialized. */
     WdfControlFinishInitializing(g_Global.ControlDevice);
 
