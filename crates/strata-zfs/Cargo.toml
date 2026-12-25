@@ -17,6 +17,7 @@ sha2.workspace = true
 hex.workspace = true
 rustix.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 strata-zstream.workspace = true
 thiserror.workspace = true
 

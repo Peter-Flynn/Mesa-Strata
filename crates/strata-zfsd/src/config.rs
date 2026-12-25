@@ -99,7 +99,7 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.pool.is_empty() || self.pool.contains('/') || self.pool.contains('@') || self.pool.contains('#') {
+        if !strata_zfs::valid_pool_name(&self.pool) {
             bail!("invalid pool {:?}", self.pool);
         }
         if self.max_sessions == 0 {
@@ -271,5 +271,14 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_rs.validate().is_err());
+
+        for bad_pool in ["", "1", "mirror", "raidz", "draid", "tank\"q", "tank\nnl"] {
+            let bad_cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+                "pool": bad_pool,
+                "clients": {}
+            }))
+            .unwrap();
+            assert!(bad_cfg.validate().is_err(), "should reject pool {bad_pool:?}");
+        }
     }
 }

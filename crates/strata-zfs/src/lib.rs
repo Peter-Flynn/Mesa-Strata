@@ -209,6 +209,7 @@ pub enum ScanState {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VdevErrorSummary {
     pub read: u64,
     pub write: u64,
@@ -217,6 +218,7 @@ pub struct VdevErrorSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PoolScrubStatus {
     pub pool: String,
     pub state: String,
@@ -251,12 +253,18 @@ impl PoolScrubStatus {
     }
 }
 
+// OpenZFS `pool_namecheck` rules (1..=255 bytes, leading ASCII letter, `[A-Za-z0-9_.:-]`,
+// excluding reserved vdev keywords). Requiring a leading letter also prevents `zpool status -- <N>`
+// from interpreting a numeric argument as a repeat interval.
 pub fn valid_pool_name(pool: &str) -> bool {
-    !pool.is_empty()
-        && !pool.starts_with('-')
-        && pool != "."
-        && pool != ".."
-        && pool.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    let bytes = pool.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= 255
+        && first.is_ascii_alphabetic()
+        && rest.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+        && !matches!(pool, "mirror" | "raidz" | "draid")
 }
 
 pub trait Zfs: Send + Sync {
@@ -360,5 +368,57 @@ mod tests {
         assert!(joined.load(Ordering::Acquire), "stderr thread was not joined");
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
         assert!(stat.is_err(), "child pid {pid} was not reaped");
+    }
+
+    #[test]
+    fn pool_name_validation_and_scrub_status_camel_case_json() {
+        let max_len = "a".repeat(255);
+        for ok in ["tank", "rpool", "A", "Z0_.:-", max_len.as_str(), "mirror0", "raidzpool", "draid1"] {
+            assert!(valid_pool_name(ok), "should accept {ok:?}");
+        }
+        let too_long = "a".repeat(256);
+        for bad in [
+            "",
+            "1",
+            "0pool",
+            "-tank",
+            ".",
+            "..",
+            "_tank",
+            ":tank",
+            "mirror",
+            "raidz",
+            "draid",
+            "tank\"foo",
+            "tank\nfoo",
+            "tank\rfoo",
+            "tank pool",
+            "tank/sub",
+            "tank;id",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_pool_name(bad), "should reject {bad:?}");
+        }
+
+        let st = PoolScrubStatus::online_never_scrubbed("tank");
+        let val = serde_json::to_value(&st).unwrap();
+        let obj = val.as_object().unwrap();
+        for key in [
+            "pool",
+            "state",
+            "errorCount",
+            "scanFunction",
+            "scanState",
+            "scanStartUnix",
+            "scanEndUnix",
+            "scanToExamine",
+            "scanExamined",
+            "scanErrors",
+            "scanRepaired",
+            "vdevErrors",
+        ] {
+            assert!(obj.contains_key(key), "missing camelCase key {key:?} in {val}");
+        }
+        assert!(obj["vdevErrors"].as_object().unwrap().contains_key("unhealthyVdevs"), "{val}");
     }
 }

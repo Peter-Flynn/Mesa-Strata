@@ -1261,7 +1261,15 @@ impl Zfs for Fake {
         if !valid_pool_name(pool) {
             return Err(ZfsError::Failed(format!("invalid pool name {pool:?}")));
         }
-        self.with(|st| Ok(st.pools.get(pool).cloned().unwrap_or_else(|| PoolScrubStatus::online_never_scrubbed(pool))))
+        self.with(|st| {
+            if let Some(status) = st.pools.get(pool) {
+                return Ok(status.clone());
+            }
+            if st.datasets.contains_key(pool) {
+                return Ok(PoolScrubStatus::online_never_scrubbed(pool));
+            }
+            Err(ZfsError::NotFound(format!("no such pool {pool:?}")))
+        })
     }
 
     fn dataset_dir(&self, ds: &str) -> Option<PathBuf> {
@@ -1425,5 +1433,21 @@ mod tests {
         assert!(!dir.join("uncommitted").exists());
         let names: Vec<String> = z.snapshots("tank/blk", &[]).unwrap().into_iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["s1", "s2"]);
+    }
+
+    #[test]
+    fn pool_scrub_status_returns_not_found_for_missing_pool() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        assert!(matches!(z.pool_scrub_status("missing"), Err(ZfsError::NotFound(_))));
+        assert!(matches!(z.pool_scrub_status("1"), Err(ZfsError::Failed(_))));
+
+        z.create_pool("tank").unwrap();
+        assert_eq!(z.pool_scrub_status("tank").unwrap(), PoolScrubStatus::online_never_scrubbed("tank"));
+
+        let mut custom = PoolScrubStatus::online_never_scrubbed("other");
+        custom.state = "DEGRADED".into();
+        z.set_pool_scrub_status(custom.clone()).unwrap();
+        assert_eq!(z.pool_scrub_status("other").unwrap(), custom);
     }
 }

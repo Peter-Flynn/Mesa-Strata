@@ -19,7 +19,7 @@ use rustix::process::{Gid, Uid};
 use strata_proto::local::{LocalListener, LocalSock};
 use strata_proto::names::valid_name;
 use strata_proto::zipc::{DS_MAX, MountReq, MountResp};
-use strata_zfs::{Zfs, ZfsError};
+use strata_zfs::{Zfs, ZfsError, valid_pool_name};
 
 use crate::config::ServerConfig;
 
@@ -35,16 +35,8 @@ pub enum MountTarget {
     Clone { clone_id: String },
 }
 
-fn valid_pool(pool: &str) -> bool {
-    !pool.is_empty()
-        && !pool.starts_with('-')
-        && pool != "."
-        && pool != ".."
-        && pool.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-}
-
 pub fn validate_mount_dataset(pool: &str, dataset: &str) -> Result<MountTarget, String> {
-    if !valid_pool(pool) {
+    if !valid_pool_name(pool) {
         return Err(format!("invalid pool {pool:?}"));
     }
     if dataset.len() > DS_MAX || dataset.contains('\0') || dataset.contains('@') || dataset.contains('#') {
@@ -82,7 +74,7 @@ pub struct Mountd {
 
 impl Mountd {
     pub fn new(pool: String, zfs_uid: u32, zfs_gid: u32) -> anyhow::Result<Self> {
-        if !valid_pool(&pool) {
+        if !valid_pool_name(&pool) {
             bail!("invalid pool {pool:?}");
         }
         Ok(Self { pool, zfs_uid, zfs_gid, zfs: PathBuf::from("zfs") })
@@ -568,8 +560,12 @@ mod tests {
         for ds in rejected {
             assert!(validate_mount_dataset("tank", ds).is_err(), "must reject {ds:?}");
         }
-        assert!(validate_mount_dataset("-tank", "-tank/strata/nas/blk/vm1").is_err());
-        assert!(validate_mount_dataset("tank pool", "tank pool/strata/nas/blk/vm1").is_err());
+        for bad_pool in ["-tank", "tank pool", "1", "mirror", "raidz", "draid", "tank\"q", "tank\nnl"] {
+            assert!(
+                validate_mount_dataset(bad_pool, &format!("{bad_pool}/strata/nas/blk/vm1")).is_err(),
+                "must reject pool {bad_pool:?}"
+            );
+        }
     }
 
     #[test]

@@ -878,6 +878,7 @@ in
         assert server.succeed("stat -c %a /var/lib/strata-metrics/strata-scrub.prom").strip() == "644"
         prom = server.succeed("cat /var/lib/strata-metrics/strata-scrub.prom")
         assert 'strata_pool_online{pool="tank"} 1' in prom, prom
+        assert 'strata_pool_unhealthy_vdevs{pool="tank"} 0' in prom, prom
         assert 'strata_pool_scrub_stale{pool="tank"} 0' in prom, prom
         assert 'strata_manifest_verify_ok{client="client",source="vmimg"} 1' in prom, prom
         assert 'strata_manifest_verify_ok{client="client",source="sysdisk"} 1' in prom, prom
@@ -887,7 +888,12 @@ in
         st_txt = server.succeed("strata-server status")
         assert "pool tank: ONLINE" in st_txt and "last scrub:" in st_txt, st_txt
         st_json = json.loads(server.succeed("strata-server status --json"))
-        assert st_json["pool"]["state"] == "ONLINE" and st_json["pool"]["scan_state"] == "Finished", st_json
+        assert (
+            st_json["pool"]["state"] == "ONLINE"
+            and st_json["pool"]["scanState"] == "Finished"
+            and st_json["pool"]["errorCount"] == 0
+            and st_json["pool"]["vdevErrors"]["unhealthyVdevs"] == 0
+        ), st_json
 
         # Full-data RO verification across all block and disk head snapshots.
         full_out = server.succeed("strata-server scrub-report --verify-data --json 2>/tmp/scrub-data.err")

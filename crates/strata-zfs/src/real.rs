@@ -420,19 +420,42 @@ impl Zfs for Real {
             return Err(ZfsError::Failed(format!("invalid pool name {pool:?}")));
         }
         let mut cmd = Command::new(&self.zpool);
-        cmd.env_clear().env("LC_ALL", "C").env("TZ", "UTC").current_dir("/").stdin(Stdio::null()).args([
-            "status",
-            "-j",
-            "--json-int",
-            "--",
-            pool,
-        ]);
+        cmd.env_clear()
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(["status", "-j", "--json-int", "--", pool]);
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);
         }
-        let out = cmd.output()?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let mut child = cmd.spawn()?;
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut err_bytes = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut err_bytes);
+            String::from_utf8_lossy(&err_bytes).trim().to_string()
+        });
+        let mut out_bytes = Vec::new();
+        let read_res = stdout.take((MAX_ZPOOL_JSON_BYTES + 1) as u64).read_to_end(&mut out_bytes);
+        if out_bytes.len() > MAX_ZPOOL_JSON_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_thread.join();
+            return Err(ZfsError::Failed(format!("zpool status JSON exceeds {MAX_ZPOOL_JSON_BYTES} bytes")));
+        }
+        if let Err(e) = read_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_thread.join();
+            return Err(e.into());
+        }
+        let status = child.wait()?;
+        let err = stderr_thread.join().unwrap_or_default();
+        if !status.success() {
             let what = format!("zpool status -j --json-int -- {pool}: {err}");
             return if err.contains("no such pool") || err.contains("does not exist") {
                 Err(ZfsError::NotFound(what))
@@ -440,9 +463,7 @@ impl Zfs for Real {
                 Err(ZfsError::Failed(what))
             };
         }
-        let stdout = String::from_utf8(out.stdout)
-            .map_err(|e| ZfsError::Failed(format!("zpool status JSON is not valid UTF-8: {e}")))?;
-        parse_zpool_status_json(pool, &stdout)
+        parse_zpool_status_json(pool, &out_bytes)
     }
 }
 
@@ -536,269 +557,15 @@ pub fn parse_local_allows(ds: &str, out: &str) -> Vec<Delegation> {
     sets
 }
 
-// Bounds JSON nesting so malformed zpool output cannot exhaust the stack.
-const MAX_JSON_DEPTH: usize = 64;
+// Caps `zpool status -j` stdout/parser input so anomalous output cannot exhaust memory.
+const MAX_ZPOOL_JSON_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug)]
-enum JsonVal {
-    Null,
-    Bool,
-    Num(String),
-    Str(String),
-    Array,
-    Object(BTreeMap<String, JsonVal>),
-}
-
-impl JsonVal {
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonVal>> {
-        match self {
-            JsonVal::Object(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonVal::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn parse(input: &'a str) -> Result<JsonVal> {
-        let mut p = JsonParser { bytes: input.as_bytes(), pos: 0 };
-        let val = p.parse_value(0)?;
-        p.skip_ws();
-        if p.pos != p.bytes.len() {
-            return Err(ZfsError::Failed(format!("trailing bytes in zpool JSON at offset {}", p.pos)));
-        }
-        Ok(val)
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonVal> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(ZfsError::Failed("zpool JSON exceeds maximum nesting depth".into()));
-        }
-        self.skip_ws();
-        let b = self.peek().ok_or_else(|| ZfsError::Failed("unexpected end of zpool JSON".into()))?;
-        match b {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b'"' => self.parse_string().map(JsonVal::Str),
-            b't' => self.parse_literal(b"true", JsonVal::Bool),
-            b'f' => self.parse_literal(b"false", JsonVal::Bool),
-            b'n' => self.parse_literal(b"null", JsonVal::Null),
-            b'-' | b'0'..=b'9' => self.parse_number().map(JsonVal::Num),
-            _ => Err(ZfsError::Failed(format!("unexpected byte 0x{b:02x} in zpool JSON at offset {}", self.pos))),
-        }
-    }
-
-    fn parse_literal(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(ZfsError::Failed(format!("invalid literal in zpool JSON at offset {}", self.pos)))
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonVal> {
-        self.pos += 1;
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(ZfsError::Failed(format!("expected JSON object key at offset {}", self.pos)));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(ZfsError::Failed(format!("expected ':' after key {key:?} at offset {}", self.pos)));
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Object(map));
-                }
-                _ => {
-                    return Err(ZfsError::Failed(format!("expected ',' or '}}' in zpool JSON at offset {}", self.pos)));
-                }
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonVal> {
-        self.pos += 1;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Array);
-        }
-        loop {
-            let _ = self.parse_value(depth)?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Array);
-                }
-                _ => return Err(ZfsError::Failed(format!("expected ',' or ']' in zpool JSON at offset {}", self.pos))),
-            }
-        }
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| ZfsError::Failed("truncated \\u escape in zpool JSON".into()))?;
-        let s = std::str::from_utf8(slice).map_err(|_| ZfsError::Failed("invalid \\u escape in zpool JSON".into()))?;
-        let v = u16::from_str_radix(s, 16)
-            .map_err(|_| ZfsError::Failed(format!("invalid hex escape \\u{s} in zpool JSON")))?;
-        self.pos += 4;
-        Ok(v)
-    }
-
-    fn parse_string(&mut self) -> Result<String> {
-        self.pos += 1;
-        let mut out = String::new();
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or_else(|| ZfsError::Failed("truncated string escape in zpool JSON".into()))?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hi = self.parse_hex4()?;
-                        let ch = if (0xD800..=0xDBFF).contains(&hi) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err(ZfsError::Failed("unpaired UTF-16 high surrogate in zpool JSON".into()));
-                            }
-                            self.pos += 2;
-                            let lo = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&lo) {
-                                return Err(ZfsError::Failed("invalid UTF-16 low surrogate in zpool JSON".into()));
-                            }
-                            let cp = 0x1_0000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
-                            char::from_u32(cp)
-                                .ok_or_else(|| ZfsError::Failed("invalid surrogate code point in zpool JSON".into()))?
-                        } else {
-                            char::from_u32(hi as u32)
-                                .ok_or_else(|| ZfsError::Failed("unpaired UTF-16 surrogate in zpool JSON".into()))?
-                        };
-                        out.push(ch);
-                    }
-                    _ => return Err(ZfsError::Failed(format!("invalid escape \\x{esc:02x} in zpool JSON"))),
-                }
-            } else if b < 0x20 {
-                return Err(ZfsError::Failed(format!("unescaped control byte 0x{b:02x} in zpool JSON string")));
-            } else {
-                let start = self.pos;
-                while let Some(&c) = self.bytes.get(self.pos) {
-                    if c == b'"' || c == b'\\' || c < 0x20 {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| ZfsError::Failed("invalid UTF-8 in zpool JSON string".into()))?;
-                out.push_str(s);
-            }
-        }
-        Err(ZfsError::Failed("unterminated string in zpool JSON".into()))
-    }
-
-    fn parse_number(&mut self) -> Result<String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(ZfsError::Failed(format!("invalid JSON number at offset {start}"))),
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(ZfsError::Failed(format!("invalid JSON fraction at offset {start}")));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(ZfsError::Failed(format!("invalid JSON exponent at offset {start}")));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        Ok(std::str::from_utf8(&self.bytes[start..self.pos]).expect("ASCII JSON number").to_string())
-    }
-}
-
-fn json_u64(field: &str, val: Option<&JsonVal>) -> Result<u64> {
+fn json_u64(field: &str, val: Option<&serde_json::Value>) -> Result<u64> {
     let Some(v) = val else { return Ok(0) };
     match v {
-        JsonVal::Null => Ok(0),
-        JsonVal::Num(s) => s.parse::<u64>().map_err(|_| ZfsError::Failed(format!("non-u64 {field}: {s:?}"))),
-        JsonVal::Str(s) => {
+        serde_json::Value::Null => Ok(0),
+        serde_json::Value::Number(n) => n.as_u64().ok_or_else(|| ZfsError::Failed(format!("non-u64 {field}: {n}"))),
+        serde_json::Value::String(s) => {
             let trimmed = s.trim();
             if trimmed.is_empty() || trimmed == "-" {
                 Ok(0)
@@ -810,21 +577,46 @@ fn json_u64(field: &str, val: Option<&JsonVal>) -> Result<u64> {
     }
 }
 
-fn json_unix_ts(field: &str, val: Option<&JsonVal>) -> Result<Option<i64>> {
+fn json_unix_ts(field: &str, val: Option<&serde_json::Value>) -> Result<Option<i64>> {
     let Some(v) = val else { return Ok(None) };
-    let ts = match v {
-        JsonVal::Null => return Ok(None),
-        JsonVal::Num(s) => s.parse::<i64>().map_err(|_| ZfsError::Failed(format!("non-i64 {field}: {s:?}")))?,
-        JsonVal::Str(s) => {
+    let ts: u64 = match v {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Number(n) => {
+            n.as_u64().ok_or_else(|| ZfsError::Failed(format!("invalid Unix timestamp {field}: {n}")))?
+        }
+        serde_json::Value::String(s) => {
             let trimmed = s.trim();
             if trimmed.is_empty() || trimmed == "-" {
                 return Ok(None);
             }
-            trimmed.parse::<i64>().map_err(|_| ZfsError::Failed(format!("non-numeric {field}: {s:?}")))?
+            trimmed.parse::<u64>().map_err(|_| ZfsError::Failed(format!("invalid Unix timestamp {field}: {s:?}")))?
         }
         _ => return Err(ZfsError::Failed(format!("unexpected JSON type for {field}"))),
     };
-    Ok((ts > 0).then_some(ts))
+    if ts == 0 {
+        return Ok(None);
+    }
+    let ts = i64::try_from(ts).map_err(|_| ZfsError::Failed(format!("Unix timestamp overflow in {field}: {ts}")))?;
+    Ok(Some(ts))
+}
+
+fn json_opt_str<'a>(field: &str, val: Option<&'a serde_json::Value>) -> Result<Option<&'a str>> {
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(ZfsError::Failed(format!("unexpected JSON type for {field}"))),
+    }
+}
+
+fn json_opt_object<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(m)) => Ok(Some(m)),
+        Some(_) => Err(ZfsError::Failed(format!("zpool status JSON {key} is not an object"))),
+    }
 }
 
 fn parse_scan_function(s: &str) -> ScanFunction {
@@ -855,17 +647,25 @@ fn parse_scan_state(s: &str) -> ScanState {
     }
 }
 
-fn walk_vdev_map(map: &BTreeMap<String, JsonVal>, is_spare: bool, out: &mut VdevErrorSummary) -> Result<()> {
-    for v in map.values() {
-        let Some(obj) = v.as_object() else { continue };
-        let vtype = obj.get("vdev_type").and_then(JsonVal::as_str);
-        let class = obj.get("class").and_then(JsonVal::as_str);
+fn walk_vdev_map(
+    map: &serde_json::Map<String, serde_json::Value>,
+    is_spare: bool,
+    out: &mut VdevErrorSummary,
+) -> Result<()> {
+    for (name, v) in map {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| ZfsError::Failed(format!("zpool status JSON vdev entry {name:?} is not an object")))?;
+        let vtype = obj.get("vdev_type").and_then(serde_json::Value::as_str);
+        let class = obj.get("class").and_then(serde_json::Value::as_str);
         if vtype.is_some_and(|t| t.eq_ignore_ascii_case("hole"))
             || class.is_some_and(|c| c.eq_ignore_ascii_case("hole"))
         {
             continue;
         }
-        if let Some(children) = obj.get("vdevs").and_then(JsonVal::as_object).filter(|c| !c.is_empty()) {
+        if let Some(children) = json_opt_object(obj, "vdevs")?
+            && !children.is_empty()
+        {
             // Only leaf vdevs contribute to error totals and unhealthy_vdevs so parent/root
             // vdevs never double-count their children's counters.
             walk_vdev_map(children, is_spare, out)?;
@@ -873,43 +673,48 @@ fn walk_vdev_map(map: &BTreeMap<String, JsonVal>, is_spare: bool, out: &mut Vdev
             out.read = out.read.saturating_add(json_u64("read_errors", obj.get("read_errors"))?);
             out.write = out.write.saturating_add(json_u64("write_errors", obj.get("write_errors"))?);
             out.checksum = out.checksum.saturating_add(json_u64("checksum_errors", obj.get("checksum_errors"))?);
-            if let Some(state) = obj.get("state").and_then(JsonVal::as_str) {
-                let healthy = if is_spare {
-                    state.eq_ignore_ascii_case("AVAIL")
-                        || state.eq_ignore_ascii_case("INUSE")
-                        || state.eq_ignore_ascii_case("ONLINE")
-                } else {
-                    state.eq_ignore_ascii_case("ONLINE")
-                };
-                if !healthy {
-                    out.unhealthy_vdevs = out.unhealthy_vdevs.saturating_add(1);
-                }
+            let state = obj.get("state").and_then(serde_json::Value::as_str).ok_or_else(|| {
+                ZfsError::Failed(format!("zpool status JSON leaf vdev {name:?} missing string state"))
+            })?;
+            let healthy = if is_spare {
+                state.eq_ignore_ascii_case("AVAIL")
+                    || state.eq_ignore_ascii_case("INUSE")
+                    || state.eq_ignore_ascii_case("ONLINE")
+            } else {
+                state.eq_ignore_ascii_case("ONLINE")
+            };
+            if !healthy {
+                out.unhealthy_vdevs = out.unhealthy_vdevs.saturating_add(1);
             }
         }
     }
     Ok(())
 }
 
-/// Parses OpenZFS `>= 2.4.4` `zpool status -j --json-int -- <pool>` output into `PoolScrubStatus`.
-pub fn parse_zpool_status_json(pool: &str, input: &str) -> Result<PoolScrubStatus> {
+pub fn parse_zpool_status_json(pool: &str, input: &[u8]) -> Result<PoolScrubStatus> {
     if !valid_pool_name(pool) {
         return Err(ZfsError::Failed(format!("invalid pool name {pool:?}")));
     }
-    let root = JsonParser::parse(input)?;
+    if input.len() > MAX_ZPOOL_JSON_BYTES {
+        return Err(ZfsError::Failed(format!("zpool status JSON exceeds {MAX_ZPOOL_JSON_BYTES} bytes")));
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(input).map_err(|e| ZfsError::Failed(format!("parsing zpool status JSON: {e}")))?;
     let root_obj =
         root.as_object().ok_or_else(|| ZfsError::Failed("zpool status JSON root is not an object".into()))?;
     let pools = root_obj
         .get("pools")
-        .and_then(JsonVal::as_object)
+        .and_then(serde_json::Value::as_object)
         .ok_or_else(|| ZfsError::Failed("zpool status JSON missing pools object".into()))?;
-    let pool_obj = pools
-        .get(pool)
-        .and_then(JsonVal::as_object)
-        .ok_or_else(|| ZfsError::NotFound(format!("pool {pool} missing from zpool status JSON")))?;
+    let pool_obj = match pools.get(pool) {
+        None => return Err(ZfsError::NotFound(format!("pool {pool} missing from zpool status JSON"))),
+        Some(serde_json::Value::Object(m)) => m,
+        Some(_) => return Err(ZfsError::Failed(format!("pool {pool} entry is not an object in zpool status JSON"))),
+    };
 
     let state = pool_obj
         .get("state")
-        .and_then(JsonVal::as_str)
+        .and_then(serde_json::Value::as_str)
         .ok_or_else(|| ZfsError::Failed(format!("pool {pool} missing state in zpool status JSON")))?
         .to_string();
     let error_count = json_u64("error_count", pool_obj.get("error_count"))?;
@@ -923,34 +728,34 @@ pub fn parse_zpool_status_json(pool: &str, input: &str) -> Result<PoolScrubStatu
         scan_examined,
         scan_errors,
         scan_repaired,
-    ) = match pool_obj.get("scan_stats") {
-        Some(JsonVal::Object(scan)) => {
-            let func =
-                scan.get("function").and_then(JsonVal::as_str).map(parse_scan_function).unwrap_or(ScanFunction::None);
-            let st = scan.get("state").and_then(JsonVal::as_str).map(parse_scan_state).unwrap_or(ScanState::None);
+    ) = match json_opt_object(pool_obj, "scan_stats")? {
+        Some(scan) => {
+            let func = json_opt_str("scan_stats.function", scan.get("function"))?
+                .map(parse_scan_function)
+                .unwrap_or(ScanFunction::None);
+            let st =
+                json_opt_str("scan_stats.state", scan.get("state"))?.map(parse_scan_state).unwrap_or(ScanState::None);
             let start = json_unix_ts("scan_stats.start_time", scan.get("start_time"))?;
             let end = json_unix_ts("scan_stats.end_time", scan.get("end_time"))?;
             let to_examine = json_u64("scan_stats.to_examine", scan.get("to_examine"))?;
             let examined = json_u64("scan_stats.examined", scan.get("examined"))?;
             let errors = json_u64("scan_stats.errors", scan.get("errors"))?;
-            // OpenZFS 2.4 `zpool status -j --json-int` serializes `pss_processed` (repaired bytes
-            // for scrubs) under `processed`; also accept `repaired` and `bytes_repaired`.
-            let repaired_val =
-                scan.get("repaired").or_else(|| scan.get("bytes_repaired")).or_else(|| scan.get("processed"));
-            let repaired = json_u64("scan_stats.repaired", repaired_val)?;
+            // OpenZFS `zpool status -j --json-int` emits `pss_processed` under `"processed"`,
+            // which counts repaired bytes for scrubs but total resilvered bytes for resilvers.
+            let repaired =
+                if func == ScanFunction::Scrub { json_u64("scan_stats.processed", scan.get("processed"))? } else { 0 };
             (func, st, start, end, to_examine, examined, errors, repaired)
         }
-        Some(JsonVal::Null) | None => (ScanFunction::None, ScanState::None, None, None, 0, 0, 0, 0),
-        Some(_) => return Err(ZfsError::Failed("zpool status JSON scan_stats is not an object".into())),
+        None => (ScanFunction::None, ScanState::None, None, None, 0, 0, 0, 0),
     };
 
     let mut vdev_errors = VdevErrorSummary::default();
     for key in ["vdevs", "dedup", "special", "logs", "l2cache"] {
-        if let Some(map) = pool_obj.get(key).and_then(JsonVal::as_object) {
+        if let Some(map) = json_opt_object(pool_obj, key)? {
             walk_vdev_map(map, false, &mut vdev_errors)?;
         }
     }
-    if let Some(spares) = pool_obj.get("spares").and_then(JsonVal::as_object) {
+    if let Some(spares) = json_opt_object(pool_obj, "spares")? {
         walk_vdev_map(spares, true, &mut vdev_errors)?;
     }
 
@@ -1082,7 +887,7 @@ Local+Descendent permissions:
                 }
             }
         }"#;
-        let st = parse_zpool_status_json("tank", online_finished).unwrap();
+        let st = parse_zpool_status_json("tank", online_finished.as_bytes()).unwrap();
         assert_eq!(st.pool, "tank");
         assert_eq!(st.state, "ONLINE");
         assert_eq!(st.error_count, 0);
@@ -1096,8 +901,7 @@ Local+Descendent permissions:
         assert_eq!(st.scan_repaired, 0);
         assert_eq!(st.vdev_errors, VdevErrorSummary::default());
 
-        // 2. DEGRADED + nested raidz/mirror leaf vdev aggregation (no parent double-counting) + numeric strings.
-        let degraded = r#"{
+        let degraded = br#"{
             "pools": {
                 "tank": {
                     "state": "DEGRADED",
@@ -1109,7 +913,7 @@ Local+Descendent permissions:
                         "end_time": "1735002000",
                         "to_examine": "2048",
                         "examined": "2048",
-                        "bytes_repaired": "65536",
+                        "processed": "65536",
                         "errors": "3"
                     },
                     "vdevs": {
@@ -1158,31 +962,80 @@ Local+Descendent permissions:
         assert_eq!(deg.scan_repaired, 65536);
         assert_eq!(deg.vdev_errors, VdevErrorSummary { read: 10, write: 11, checksum: 15, unhealthy_vdevs: 2 });
 
-        // 3. SCANNING (end_time=0 -> None) and CANCELED and never-scrubbed.
-        let scanning = r#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"SCRUB","state":"SCANNING","start_time":1735005000,"end_time":0,"to_examine":1000,"examined":400,"errors":0,"repaired":0},"vdevs":{}}}}"#;
+        let scanning = br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"SCRUB","state":"SCANNING","start_time":1735005000,"end_time":0,"to_examine":1000,"examined":400,"errors":0,"processed":0},"vdevs":{}}}}"#;
         let sc = parse_zpool_status_json("tank", scanning).unwrap();
         assert_eq!(sc.scan_function, ScanFunction::Scrub);
         assert_eq!(sc.scan_state, ScanState::Scanning);
         assert_eq!(sc.scan_start_unix, Some(1735005000));
         assert_eq!(sc.scan_end_unix, None);
 
-        let canceled = r#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"SCRUB","state":"CANCELED","start_time":1735005000,"end_time":1735005100,"to_examine":1000,"examined":500,"errors":0,"processed":0},"vdevs":{}}}}"#;
+        let canceled = br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"SCRUB","state":"CANCELED","start_time":1735005000,"end_time":1735005100,"to_examine":1000,"examined":500,"errors":0,"processed":0},"vdevs":{}}}}"#;
         let can = parse_zpool_status_json("tank", canceled).unwrap();
         assert_eq!(can.scan_state, ScanState::Canceled);
         assert_eq!(can.scan_end_unix, Some(1735005100));
 
-        let never = r#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"vdevs":{}}}}"#;
+        // RESILVER `processed` is total bytes resilvered, never scrub-repaired bytes.
+        let resilver = br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"RESILVER","state":"FINISHED","start_time":1735005000,"end_time":1735009000,"to_examine":4398046511104,"examined":4398046511104,"processed":4398046511104,"errors":0},"vdevs":{}}}}"#;
+        let res = parse_zpool_status_json("tank", resilver).unwrap();
+        assert_eq!(res.scan_function, ScanFunction::Resilver);
+        assert_eq!(res.scan_state, ScanState::Finished);
+        assert_eq!(res.scan_repaired, 0);
+
+        // Non-OpenZFS fallback keys (`repaired`/`bytes_repaired`) are ignored.
+        let legacy_key = br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"SCRUB","state":"FINISHED","start_time":1735005000,"end_time":1735005100,"bytes_repaired":4096,"repaired":4096,"errors":0},"vdevs":{}}}}"#;
+        assert_eq!(parse_zpool_status_json("tank", legacy_key).unwrap().scan_repaired, 0);
+
+        let never = br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"vdevs":{}}}}"#;
         let nv = parse_zpool_status_json("tank", never).unwrap();
         assert_eq!(nv.scan_function, ScanFunction::None);
         assert_eq!(nv.scan_state, ScanState::None);
         assert_eq!(nv.scan_end_unix, None);
 
-        // 4. Invalid pool names rejected both in parser and before invoking zpool.
         let real = Real::default().with_zpool("/nonexistent/zpool");
-        for bad in ["", "-tank", "tank pool", "tank/sub", "..", ".", "tank;id"] {
+        for bad in [
+            "",
+            "1",
+            "-tank",
+            "mirror",
+            "raidz",
+            "draid",
+            "tank\"q",
+            "tank\nnl",
+            "tank pool",
+            "tank/sub",
+            "..",
+            ".",
+            "tank;id",
+        ] {
             assert!(!valid_pool_name(bad), "should reject {bad:?}");
             assert!(parse_zpool_status_json(bad, never).is_err());
             assert!(matches!(real.pool_scrub_status(bad), Err(ZfsError::Failed(_))));
         }
+    }
+
+    #[test]
+    fn zpool_status_json_fails_closed_on_bad_vdevs_timestamps_and_oversized_input() {
+        let bad_cases: &[&[u8]] = &[
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"vdevs":[]}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"spares":"bad"}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"logs":42}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"vdevs":{"disk0":123}}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"vdevs":{"root":{"state":"ONLINE","vdevs":[]}}}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"vdevs":{"disk0":{"vdev_type":"disk","read_errors":0}}}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"vdevs":{"disk0":{"vdev_type":"disk","state":null}}}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"SCRUB","state":"FINISHED","start_time":-1,"end_time":100},"vdevs":{}}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"SCRUB","state":"FINISHED","start_time":100,"end_time":"-5"},"vdevs":{}}}}"#,
+            br#"{"pools":{"tank":{"state":"ONLINE","error_count":0,"scan_stats":{"function":"SCRUB","state":"FINISHED","start_time":9223372036854775808,"end_time":100},"vdevs":{}}}}"#,
+        ];
+        for raw in bad_cases {
+            assert!(
+                matches!(parse_zpool_status_json("tank", raw), Err(ZfsError::Failed(_))),
+                "must fail closed on {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        let oversized = vec![b' '; MAX_ZPOOL_JSON_BYTES + 1];
+        assert!(matches!(parse_zpool_status_json("tank", &oversized), Err(ZfsError::Failed(_))));
     }
 }

@@ -237,12 +237,16 @@ in
         message = "services.strata.server needs OpenZFS 2.4.4 or newer (CVE-2026-79619); boot.zfs.package is ${zfsPkg.version}.";
       }
       {
-        assertion = cfg.staleCheck.textfile == null || lib.hasPrefix "/" cfg.staleCheck.textfile;
-        message = "services.strata.server.staleCheck.textfile must be an absolute path.";
+        assertion =
+          cfg.staleCheck.textfile == null
+          || (lib.hasPrefix "/" cfg.staleCheck.textfile && builtins.dirOf cfg.staleCheck.textfile != "/");
+        message = "services.strata.server.staleCheck.textfile must be an absolute path inside a subdirectory (not directly under /).";
       }
       {
-        assertion = cfg.scrubReport.textfile == null || lib.hasPrefix "/" cfg.scrubReport.textfile;
-        message = "services.strata.server.scrubReport.textfile must be an absolute path.";
+        assertion =
+          cfg.scrubReport.textfile == null
+          || (lib.hasPrefix "/" cfg.scrubReport.textfile && builtins.dirOf cfg.scrubReport.textfile != "/");
+        message = "services.strata.server.scrubReport.textfile must be an absolute path inside a subdirectory (not directly under /).";
       }
       {
         assertion =
@@ -495,6 +499,8 @@ in
         Type = "oneshot";
         User = "strata-zfs";
         Group = "strata-zfs";
+        Nice = 10;
+        IOSchedulingPriority = 7;
         DeviceAllow = [ "/dev/zfs rw" ];
         DevicePolicy = "closed";
         RestrictAddressFamilies = [ "AF_UNIX" ];

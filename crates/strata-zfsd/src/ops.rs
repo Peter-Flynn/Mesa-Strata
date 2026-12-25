@@ -1000,9 +1000,9 @@ pub fn open_block_write(
         }
         ensure_block_dataset(zfs, cfg, client, source, &target_ds)?;
         let setup_res = (|| -> Result<(OwnedFd, BlockStore), BlockOpenError> {
-            let ro = RoClone::create(zfs, mount, &cfg.clones_root(), &origin_snap)?;
-            let copy_res = (|| -> Result<(OwnedFd, BlockStore), BlockOpenError> {
-                let mut src_store = BlockStore::open_at(ro.dir_fd.as_fd(), true, None)?;
+            let (dst_dir_fd, mut dst_store) = {
+                let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &origin_snap)?;
+                let mut src_store = BlockStore::open_at(ro.dir_fd(), true, None)?;
                 if src_store.block_size() != geom.block_size {
                     return Err(BlockOpenError::Conflict(format!(
                         "source {source} uses block_size {}, got {}",
@@ -1017,10 +1017,8 @@ pub fn open_block_write(
                     Some((src_store.logical_size(), src_store.block_size())),
                 )?;
                 src_store.copy_to(&mut dst_store)?;
-                Ok((dst_dir_fd, dst_store))
-            })();
-            ro.close(zfs, mount);
-            let (dst_dir_fd, mut dst_store) = copy_res?;
+                (dst_dir_fd, dst_store)
+            };
             // Set strata:in_progress only after copy_to completes so a crash mid-copy cleanly re-copies.
             zfs.set_props(&target_ds, &[(IN_PROGRESS_PROP, next_gen_s.as_str())])?;
             if dst_store.logical_size() != geom.size_bytes {
@@ -1254,10 +1252,8 @@ pub fn open_disk_write(
             // Mount parent first so copied partition mounts stay under the mounted ZFS parent.
             let dst_parent_fd = mount.mount_open(zfs, &target_ds, false)?;
             let layout_bytes = {
-                let ro_parent = RoClone::create(zfs, mount, &cfg.clones_root(), &origin_snap)?;
-                let res = read_layout_at(ro_parent.dir_fd.as_fd());
-                ro_parent.close(zfs, mount);
-                res.map_err(anyhow::Error::from)?
+                let ro_parent = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &origin_snap)?;
+                read_layout_at(ro_parent.dir_fd()).map_err(anyhow::Error::from)?
             };
             write_layout_atomic(dst_parent_fd.as_fd(), &layout_bytes)?;
 
@@ -1273,9 +1269,9 @@ pub fn open_disk_write(
                 check_part_ds_len(&dst_part_ds).map_err(BlockOpenError::BadRequest)?;
                 ensure_block_dataset(zfs, cfg, client, source, &dst_part_ds)?;
                 let origin_part_snap = full(&child_ds, snap_name);
-                let ro = RoClone::create(zfs, mount, &cfg.clones_root(), &origin_part_snap)?;
-                let copy_res = (|| -> Result<(), BlockOpenError> {
-                    let mut src_store = BlockStore::open_at(ro.dir_fd.as_fd(), true, None)?;
+                {
+                    let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &origin_part_snap)?;
+                    let mut src_store = BlockStore::open_at(ro.dir_fd(), true, None)?;
                     let dst_part_fd = mount.mount_open(zfs, &dst_part_ds, false)?;
                     let mut dst_store = BlockStore::open_at(
                         dst_part_fd.as_fd(),
@@ -1284,10 +1280,7 @@ pub fn open_disk_write(
                     )?;
                     src_store.copy_to(&mut dst_store)?;
                     dst_store.set_writable(false)?;
-                    Ok(())
-                })();
-                ro.close(zfs, mount);
-                copy_res?;
+                }
                 baseline_snaps.push(full(&dst_part_ds, &ckpt_snapshot_name(0)));
             }
             // Atomically snapshot `<disk>.g<N>@ckpt-0` + every copied child `@ckpt-0` strictly

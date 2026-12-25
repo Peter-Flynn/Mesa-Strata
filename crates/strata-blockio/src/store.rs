@@ -37,6 +37,7 @@ const MAX_DIRTY_L0: usize = 65_536;
 // Caps retained mismatch indices per report so massively corrupt images stay bounded in RAM.
 pub const MAX_VERIFY_MISMATCHES: usize = 64;
 const VERIFY_L1_CHUNK_GROUPS: u64 = 256;
+#[cfg(target_os = "linux")]
 const VERIFY_HOLE_L0_CHUNK: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,46 +316,7 @@ impl BlockStore {
     }
 
     fn open_existing(data: File, hashes: File, hashes_l1: File, readonly: bool, direct_io: bool) -> Result<Self> {
-        let mut raw = [0u8; HEADER_LEN];
-        pread_exact(&hashes, 0, &mut raw).map_err(|e| Error::Corrupt(format!("reading hashes header: {e}")))?;
-        let l0_hdr = ManifestHeader::decode(&raw)?;
-        l0_hdr.validate(MAGIC_L0)?;
-        let expected_l0 = l0_hdr.expected_file_len()?;
-        let actual_l0 = file_len(&hashes)?;
-        if readonly {
-            if actual_l0 != expected_l0 {
-                return Err(Error::Corrupt(format!("hashes length {actual_l0} != expected {expected_l0}")));
-            }
-        } else if actual_l0 < expected_l0 {
-            return Err(Error::Corrupt(format!("hashes length {actual_l0} < expected {expected_l0}")));
-        }
-
-        if readonly {
-            let mut raw_l1 = [0u8; HEADER_LEN];
-            pread_exact(&hashes_l1, 0, &mut raw_l1)
-                .map_err(|e| Error::Corrupt(format!("reading hashes.l1 header: {e}")))?;
-            let l1_hdr = ManifestHeader::decode(&raw_l1)?;
-            l1_hdr.validate(MAGIC_L1)?;
-            if l1_hdr.block_size != l0_hdr.block_size
-                || l1_hdr.group_blocks != l0_hdr.group_blocks
-                || l1_hdr.logical_size != l0_hdr.logical_size
-            {
-                return Err(Error::Corrupt("hashes.l1 header geometry disagrees with hashes".into()));
-            }
-            let expected_l1 = l1_hdr.expected_file_len()?;
-            let actual_l1 = file_len(&hashes_l1)?;
-            if actual_l1 != expected_l1 {
-                return Err(Error::Corrupt(format!("hashes.l1 length {actual_l1} != expected {expected_l1}")));
-            }
-            let actual_data = file_len(&data)?;
-            if actual_data != l0_hdr.logical_size {
-                return Err(Error::Corrupt(format!(
-                    "data length {actual_data} != logical_size {}",
-                    l0_hdr.logical_size
-                )));
-            }
-        }
-
+        let l0_hdr = validate_manifest_files(&data, &hashes, &hashes_l1, readonly)?;
         Ok(Self {
             data,
             hashes,
@@ -1009,50 +971,24 @@ impl BlockStore {
         dst.checkpoint()
     }
 
-    pub fn verify(&self, mode: VerifyMode) -> Result<BlockVerifyReport> {
+    pub fn verify(&mut self, mode: VerifyMode) -> Result<BlockVerifyReport> {
         if !self.dirty_l0.is_empty() || !self.dirty_l1_groups.is_empty() || self.header_dirty {
             return Err(Error::InvalidGeometry("cannot verify BlockStore with unflushed dirty state".into()));
         }
 
-        let mut raw_l0 = [0u8; HEADER_LEN];
-        pread_exact(&self.hashes, 0, &mut raw_l0).map_err(|e| Error::Corrupt(format!("reading hashes header: {e}")))?;
-        let l0_hdr = ManifestHeader::decode(&raw_l0)?;
-        l0_hdr.validate(MAGIC_L0)?;
-        let expected_l0 = l0_hdr.expected_file_len()?;
-        let actual_l0 = file_len(&self.hashes)?;
-        if actual_l0 != expected_l0 {
-            return Err(Error::Corrupt(format!("hashes length {actual_l0} != expected {expected_l0}")));
-        }
-
-        let mut raw_l1 = [0u8; HEADER_LEN];
-        pread_exact(&self.hashes_l1, 0, &mut raw_l1)
-            .map_err(|e| Error::Corrupt(format!("reading hashes.l1 header: {e}")))?;
-        let l1_hdr = ManifestHeader::decode(&raw_l1)?;
-        l1_hdr.validate(MAGIC_L1)?;
-        if l1_hdr.block_size != l0_hdr.block_size
-            || l1_hdr.group_blocks != l0_hdr.group_blocks
-            || l1_hdr.logical_size != l0_hdr.logical_size
+        let l0_hdr = validate_manifest_files(&self.data, &self.hashes, &self.hashes_l1, true)?;
+        if l0_hdr.logical_size != self.logical_size
+            || l0_hdr.block_size != self.block_size
+            || l0_hdr.group_blocks != self.group_blocks
         {
-            return Err(Error::Corrupt("hashes.l1 header geometry disagrees with hashes".into()));
-        }
-        let expected_l1 = l1_hdr.expected_file_len()?;
-        let actual_l1 = file_len(&self.hashes_l1)?;
-        if actual_l1 != expected_l1 {
-            return Err(Error::Corrupt(format!("hashes.l1 length {actual_l1} != expected {expected_l1}")));
-        }
-        let actual_data = file_len(&self.data)?;
-        if actual_data != l0_hdr.logical_size {
-            return Err(Error::Corrupt(format!("data length {actual_data} != logical_size {}", l0_hdr.logical_size)));
+            return Err(Error::Corrupt("on-disk hashes header geometry disagrees with opened BlockStore".into()));
         }
 
         let mut report = BlockVerifyReport::default();
         let n_blocks = self.block_count();
         let n_groups = self.group_count();
         let gb = self.group_blocks as u64;
-        let bs = self.block_size as u64;
-        let bs_u = self.block_size as usize;
 
-        // Pass 1 (Metadata): verify every L1 group hash matches group_hash(&l0[group]).
         let mut l0_chunk = Vec::new();
         let mut l1_chunk = Vec::new();
         let mut g = 0u64;
@@ -1095,119 +1031,53 @@ impl BlockStore {
             return Ok(report);
         }
 
-        // Pass 2 (FullData): bounded (< 1 MiB) scan of `data`, preserving O_DIRECT (DMU_UNCACHEDIO).
-        let mut io_buf = AlignedBuf::new_zeroed(MAX_EXTENT_BYTES);
-        let max_chunk_blocks = (MAX_EXTENT_BYTES / bs_u).max(1) as u64;
-
-        let verify_hole_range =
-            |start_block: u64, end_block: u64, l0_buf: &mut Vec<u8>, report: &mut BlockVerifyReport| -> Result<()> {
-                let mut b = start_block;
-                while b < end_block {
-                    let take = (end_block - b).min(VERIFY_HOLE_L0_CHUNK);
-                    l0_buf.resize(take as usize * HASH_LEN, 0);
-                    pread_exact(&self.hashes, HEADER_LEN as u64 + b * HASH_LEN as u64, l0_buf)?;
-                    for (i, h) in l0_buf.as_chunks::<HASH_LEN>().0.iter().enumerate() {
-                        report.blocks_checked += 1;
-                        report.zero_blocks += 1;
-                        if *h != HASH_ZERO {
-                            report.data_mismatch_count += 1;
-                            if report.data_mismatches.len() < MAX_VERIFY_MISMATCHES {
-                                report.data_mismatches.push(b + i as u64);
-                            }
-                        }
-                    }
-                    b += take;
-                }
-                Ok(())
-            };
-
-        let verify_data_range = |start_block: u64,
-                                 end_block: u64,
-                                 l0_buf: &mut Vec<u8>,
-                                 io_buf: &mut AlignedBuf,
-                                 report: &mut BlockVerifyReport|
-         -> Result<()> {
-            let mut b = start_block;
-            while b < end_block {
-                let mut chunk_end = (b + max_chunk_blocks).min(end_block);
-                // Keep a partial tail block in its own read so full preceding blocks stay O_DIRECT.
-                if chunk_end == n_blocks && !self.logical_size.is_multiple_of(bs) && chunk_end - b > 1 {
-                    chunk_end -= 1;
-                }
-                let take = (chunk_end - b) as usize;
-                l0_buf.resize(take * HASH_LEN, 0);
-                pread_exact(&self.hashes, HEADER_LEN as u64 + b * HASH_LEN as u64, l0_buf)?;
-                let l0_hashes = l0_buf.as_chunks::<HASH_LEN>().0;
-
-                let start_off = b * bs;
-                let end_off = (chunk_end * bs).min(self.logical_size);
-                let total_len = (end_off - start_off) as usize;
-                io_buf.ensure_len(total_len);
-                pread_data_file(&self.data, self.direct_io, start_off, &mut io_buf[..total_len])?;
-
-                for (i, expected) in l0_hashes.iter().enumerate() {
-                    let s = i * bs_u;
-                    let e = (s + bs_u).min(total_len);
-                    let actual = canonical_hash(&io_buf[s..e]);
-                    report.blocks_checked += 1;
-                    if actual == HASH_ZERO {
-                        report.zero_blocks += 1;
-                    } else {
-                        report.allocated_blocks += 1;
-                    }
-                    if actual != *expected {
-                        report.data_mismatch_count += 1;
-                        if report.data_mismatches.len() < MAX_VERIFY_MISMATCHES {
-                            report.data_mismatches.push(b + i as u64);
-                        }
-                    }
-                }
-                b = chunk_end;
-            }
-            Ok(())
-        };
-
         #[cfg(target_os = "linux")]
         {
             use rustix::fs::SeekFrom;
             use rustix::io::Errno;
 
+            let bs = self.block_size as u64;
             let mut cur_block = 0u64;
             while cur_block < n_blocks {
                 let cur_off = cur_block * bs;
                 match rustix::fs::seek(&self.data, SeekFrom::Data(cur_off)) {
+                    Ok(data_off) if data_off < cur_off => {
+                        self.verify_data_range(cur_block, n_blocks, &mut l0_chunk, &mut report)?;
+                        break;
+                    }
                     Ok(data_off) if data_off >= self.logical_size => {
-                        verify_hole_range(cur_block, n_blocks, &mut l0_chunk, &mut report)?;
+                        self.verify_hole_range(cur_block, n_blocks, &mut l0_chunk, &mut report)?;
                         break;
                     }
                     Ok(data_off) => {
-                        let data_start_block = (data_off / bs).min(n_blocks);
+                        let data_start_block = (data_off / bs).max(cur_block);
                         if data_start_block > cur_block {
-                            verify_hole_range(cur_block, data_start_block, &mut l0_chunk, &mut report)?;
+                            self.verify_hole_range(cur_block, data_start_block, &mut l0_chunk, &mut report)?;
                         }
                         cur_block = data_start_block;
-                        if cur_block >= n_blocks {
-                            break;
-                        }
                         let hole_off = match rustix::fs::seek(&self.data, SeekFrom::Hole(data_off)) {
-                            Ok(h) => h.min(self.logical_size).max(data_off.saturating_add(1)).min(self.logical_size),
+                            Ok(h) if h <= data_off => {
+                                self.verify_data_range(cur_block, n_blocks, &mut l0_chunk, &mut report)?;
+                                break;
+                            }
+                            Ok(h) => h.min(self.logical_size),
                             Err(Errno::NXIO) => self.logical_size,
                             Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {
-                                verify_data_range(cur_block, n_blocks, &mut l0_chunk, &mut io_buf, &mut report)?;
+                                self.verify_data_range(cur_block, n_blocks, &mut l0_chunk, &mut report)?;
                                 break;
                             }
                             Err(e) => return Err(Error::Io(e.into())),
                         };
-                        let data_end_block = hole_off.div_ceil(bs).min(n_blocks).max(cur_block + 1).min(n_blocks);
-                        verify_data_range(cur_block, data_end_block, &mut l0_chunk, &mut io_buf, &mut report)?;
+                        let data_end_block = hole_off.div_ceil(bs).clamp(cur_block + 1, n_blocks);
+                        self.verify_data_range(cur_block, data_end_block, &mut l0_chunk, &mut report)?;
                         cur_block = data_end_block;
                     }
                     Err(Errno::NXIO) => {
-                        verify_hole_range(cur_block, n_blocks, &mut l0_chunk, &mut report)?;
+                        self.verify_hole_range(cur_block, n_blocks, &mut l0_chunk, &mut report)?;
                         break;
                     }
                     Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {
-                        verify_data_range(cur_block, n_blocks, &mut l0_chunk, &mut io_buf, &mut report)?;
+                        self.verify_data_range(cur_block, n_blocks, &mut l0_chunk, &mut report)?;
                         break;
                     }
                     Err(e) => return Err(Error::Io(e.into())),
@@ -1216,11 +1086,89 @@ impl BlockStore {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = &verify_hole_range;
-            verify_data_range(0, n_blocks, &mut l0_chunk, &mut io_buf, &mut report)?;
+            self.verify_data_range(0, n_blocks, &mut l0_chunk, &mut report)?;
         }
 
         Ok(report)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_hole_range(
+        &self,
+        start_block: u64,
+        end_block: u64,
+        l0_buf: &mut Vec<u8>,
+        report: &mut BlockVerifyReport,
+    ) -> Result<()> {
+        let mut b = start_block;
+        while b < end_block {
+            let take = (end_block - b).min(VERIFY_HOLE_L0_CHUNK);
+            l0_buf.resize(take as usize * HASH_LEN, 0);
+            pread_exact(&self.hashes, HEADER_LEN as u64 + b * HASH_LEN as u64, l0_buf)?;
+            for (i, h) in l0_buf.as_chunks::<HASH_LEN>().0.iter().enumerate() {
+                report.blocks_checked += 1;
+                report.zero_blocks += 1;
+                if *h != HASH_ZERO {
+                    report.data_mismatch_count += 1;
+                    if report.data_mismatches.len() < MAX_VERIFY_MISMATCHES {
+                        report.data_mismatches.push(b + i as u64);
+                    }
+                }
+            }
+            b += take;
+        }
+        Ok(())
+    }
+
+    fn verify_data_range(
+        &mut self,
+        start_block: u64,
+        end_block: u64,
+        l0_buf: &mut Vec<u8>,
+        report: &mut BlockVerifyReport,
+    ) -> Result<()> {
+        let n_blocks = self.block_count();
+        let bs = self.block_size as u64;
+        let bs_u = self.block_size as usize;
+        let max_chunk_blocks = (MAX_EXTENT_BYTES / bs_u).max(1) as u64;
+
+        let mut b = start_block;
+        while b < end_block {
+            let mut chunk_end = (b + max_chunk_blocks).min(end_block);
+            // Keep a partial tail block in its own read so full preceding blocks stay O_DIRECT.
+            if chunk_end == n_blocks && !self.logical_size.is_multiple_of(bs) && chunk_end - b > 1 {
+                chunk_end -= 1;
+            }
+            let take = (chunk_end - b) as usize;
+            l0_buf.resize(take * HASH_LEN, 0);
+            pread_exact(&self.hashes, HEADER_LEN as u64 + b * HASH_LEN as u64, l0_buf)?;
+            let l0_hashes = l0_buf.as_chunks::<HASH_LEN>().0;
+
+            let start_off = b * bs;
+            let end_off = (chunk_end * bs).min(self.logical_size);
+            let total_len = (end_off - start_off) as usize;
+            self.pread_data(start_off, total_len)?;
+
+            for (i, expected) in l0_hashes.iter().enumerate() {
+                let s = i * bs_u;
+                let e = (s + bs_u).min(total_len);
+                let actual = canonical_hash(&self.io_buf[s..e]);
+                report.blocks_checked += 1;
+                if actual == HASH_ZERO {
+                    report.zero_blocks += 1;
+                } else {
+                    report.allocated_blocks += 1;
+                }
+                if actual != *expected {
+                    report.data_mismatch_count += 1;
+                    if report.data_mismatches.len() < MAX_VERIFY_MISMATCHES {
+                        report.data_mismatches.push(b + i as u64);
+                    }
+                }
+            }
+            b = chunk_end;
+        }
+        Ok(())
     }
 
     fn require_writable(&self) -> Result<()> {
@@ -1232,7 +1180,22 @@ impl BlockStore {
 
     fn pread_data(&mut self, offset: u64, len: usize) -> Result<()> {
         self.io_buf.ensure_len(len);
-        pread_data_file(&self.data, self.direct_io, offset, &mut self.io_buf[..len])
+        #[cfg(unix)]
+        {
+            match pread_exact_errno(&self.data, offset, &mut self.io_buf[..len]) {
+                Ok(()) => Ok(()),
+                // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
+                Err(rustix::io::Errno::INVAL) if self.direct_io && !len.is_multiple_of(DIRECT_ALIGN) => {
+                    with_direct_disabled(&self.data, || pread_exact(&self.data, offset, &mut self.io_buf[..len]))
+                        .map_err(Error::Io)
+                }
+                Err(e) => Err(Error::Io(e.into())),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            pread_exact(&self.data, offset, &mut self.io_buf[..len]).map_err(Error::Io)
+        }
     }
 
     fn pwrite_io_buf(&mut self, offset: u64, len: usize) -> Result<()> {
@@ -1295,23 +1258,43 @@ impl BlockStore {
     }
 }
 
-fn pread_data_file(data: &File, direct_io: bool, offset: u64, buf: &mut [u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        match pread_exact_errno(data, offset, buf) {
-            Ok(()) => Ok(()),
-            // Non-ZFS filesystems reject unaligned tail-block lengths under O_DIRECT with EINVAL.
-            Err(rustix::io::Errno::INVAL) if direct_io && !buf.len().is_multiple_of(DIRECT_ALIGN) => {
-                with_direct_disabled(data, || pread_exact(data, offset, buf)).map_err(Error::Io)
-            }
-            Err(e) => Err(Error::Io(e.into())),
+fn validate_manifest_files(data: &File, hashes: &File, hashes_l1: &File, strict: bool) -> Result<ManifestHeader> {
+    let mut raw_l0 = [0u8; HEADER_LEN];
+    pread_exact(hashes, 0, &mut raw_l0).map_err(|e| Error::Corrupt(format!("reading hashes header: {e}")))?;
+    let l0_hdr = ManifestHeader::decode(&raw_l0)?;
+    l0_hdr.validate(MAGIC_L0)?;
+    let expected_l0 = l0_hdr.expected_file_len()?;
+    let actual_l0 = file_len(hashes)?;
+    if strict {
+        if actual_l0 != expected_l0 {
+            return Err(Error::Corrupt(format!("hashes length {actual_l0} != expected {expected_l0}")));
+        }
+    } else if actual_l0 < expected_l0 {
+        return Err(Error::Corrupt(format!("hashes length {actual_l0} < expected {expected_l0}")));
+    }
+
+    if strict {
+        let mut raw_l1 = [0u8; HEADER_LEN];
+        pread_exact(hashes_l1, 0, &mut raw_l1).map_err(|e| Error::Corrupt(format!("reading hashes.l1 header: {e}")))?;
+        let l1_hdr = ManifestHeader::decode(&raw_l1)?;
+        l1_hdr.validate(MAGIC_L1)?;
+        if l1_hdr.block_size != l0_hdr.block_size
+            || l1_hdr.group_blocks != l0_hdr.group_blocks
+            || l1_hdr.logical_size != l0_hdr.logical_size
+        {
+            return Err(Error::Corrupt("hashes.l1 header geometry disagrees with hashes".into()));
+        }
+        let expected_l1 = l1_hdr.expected_file_len()?;
+        let actual_l1 = file_len(hashes_l1)?;
+        if actual_l1 != expected_l1 {
+            return Err(Error::Corrupt(format!("hashes.l1 length {actual_l1} != expected {expected_l1}")));
+        }
+        let actual_data = file_len(data)?;
+        if actual_data != l0_hdr.logical_size {
+            return Err(Error::Corrupt(format!("data length {actual_data} != logical_size {}", l0_hdr.logical_size)));
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = direct_io;
-        pread_exact(data, offset, buf).map_err(Error::Io)
-    }
+    Ok(l0_hdr)
 }
 
 #[cfg(unix)]
@@ -1827,8 +1810,7 @@ mod tests {
         st.checkpoint().unwrap();
         drop(st);
 
-        // 1. Clean sparse + data + partial tail passes both Metadata and FullData.
-        let ro = BlockStore::open_path(dir.path(), true, None).unwrap();
+        let mut ro = BlockStore::open_path(dir.path(), true, None).unwrap();
         let meta = ro.verify(VerifyMode::Metadata).unwrap();
         assert!(meta.is_ok(), "{meta:?}");
         assert_eq!(meta.groups_checked, 2);
@@ -1844,13 +1826,12 @@ mod tests {
         assert_eq!(full.zero_blocks, 17);
         drop(ro);
 
-        // 2. L1 bit-flip in group 1 caught by Metadata and FullData.
         let l1_path = dir.path().join("hashes.l1");
         let orig_l1 = std::fs::read(&l1_path).unwrap();
         let mut bad_l1 = orig_l1.clone();
         bad_l1[HEADER_LEN + HASH_LEN] ^= 0x80;
         std::fs::write(&l1_path, &bad_l1).unwrap();
-        let ro = BlockStore::open_path(dir.path(), true, None).unwrap();
+        let mut ro = BlockStore::open_path(dir.path(), true, None).unwrap();
         let r = ro.verify(VerifyMode::Metadata).unwrap();
         assert!(!r.is_ok());
         assert_eq!(r.l1_mismatch_count, 1);
@@ -1859,14 +1840,13 @@ mod tests {
         drop(ro);
         std::fs::write(&l1_path, &orig_l1).unwrap();
 
-        // 3. Data payload bit-flip in block 2 + tail block 20 caught by FullData (Metadata stays ok).
         let data_path = dir.path().join("data");
         {
             let f = std::fs::OpenOptions::new().read(true).write(true).open(&data_path).unwrap();
             pwrite_all(&f, bs as u64 * 2 + 17, &[0x22 ^ 0x01]).unwrap();
             pwrite_all(&f, bs as u64 * 20 + 100, &[0x77 ^ 0x01]).unwrap();
         }
-        let ro = BlockStore::open_path(dir.path(), true, None).unwrap();
+        let mut ro = BlockStore::open_path(dir.path(), true, None).unwrap();
         assert!(ro.verify(VerifyMode::Metadata).unwrap().is_ok());
         let r = ro.verify(VerifyMode::FullData).unwrap();
         assert_eq!(r.data_mismatch_count, 2);
@@ -1878,12 +1858,11 @@ mod tests {
             pwrite_all(&f, bs as u64 * 20 + 100, &[0x77]).unwrap();
         }
 
-        // 4. Non-zero corruption inside a HASH_ZERO sparse block (block 5) caught by FullData.
         {
             let f = std::fs::OpenOptions::new().read(true).write(true).open(&data_path).unwrap();
             pwrite_all(&f, bs as u64 * 5 + 123, &[0xAB]).unwrap();
         }
-        let ro = BlockStore::open_path(dir.path(), true, None).unwrap();
+        let mut ro = BlockStore::open_path(dir.path(), true, None).unwrap();
         let r = ro.verify(VerifyMode::FullData).unwrap();
         assert_eq!(r.data_mismatch_count, 1);
         assert_eq!(r.data_mismatches, vec![5]);
@@ -1893,7 +1872,6 @@ mod tests {
             pwrite_all(&f, bs as u64 * 5 + 123, &[0x00]).unwrap();
         }
 
-        // 5. Punched hole inside a non-zero L0 block (block 17) caught by FullData even when SEEK_DATA skips it.
         {
             let f = std::fs::OpenOptions::new().read(true).write(true).open(&data_path).unwrap();
             #[cfg(target_os = "linux")]
@@ -1911,13 +1889,12 @@ mod tests {
                 pwrite_all(&f, bs as u64 * 17, &vec![0u8; bs_u]).unwrap();
             }
         }
-        let ro = BlockStore::open_path(dir.path(), true, None).unwrap();
+        let mut ro = BlockStore::open_path(dir.path(), true, None).unwrap();
         let r = ro.verify(VerifyMode::FullData).unwrap();
         assert_eq!(r.data_mismatch_count, 1);
         assert_eq!(r.data_mismatches, vec![17]);
         drop(ro);
 
-        // 6. Mismatch vector stays capped at MAX_VERIFY_MISMATCHES (64) while preserving exact count.
         let big_dir = tempfile::tempdir().unwrap();
         let n_bad = (MAX_VERIFY_MISMATCHES + 10) as u64;
         let mut big = BlockStore::open_path(big_dir.path(), false, Some((n_bad * bs as u64, bs))).unwrap();
@@ -1934,11 +1911,17 @@ mod tests {
                 pwrite_all(&f, b * bs as u64, &[0x55 ^ 0xFF]).unwrap();
             }
         }
-        let ro_big = BlockStore::open_path(big_dir.path(), true, None).unwrap();
+        let mut ro_big = BlockStore::open_path(big_dir.path(), true, None).unwrap();
         let rep = ro_big.verify(VerifyMode::FullData).unwrap();
         assert_eq!(rep.data_mismatch_count, n_bad);
         assert_eq!(rep.data_mismatches.len(), MAX_VERIFY_MISMATCHES);
         assert_eq!(rep.data_mismatches[0], 0);
         assert_eq!(rep.data_mismatches[MAX_VERIFY_MISMATCHES - 1], (MAX_VERIFY_MISMATCHES - 1) as u64);
+
+        // Concurrent external geometry change after open is caught by verify().
+        let mut rw_resize = BlockStore::open_path(big_dir.path(), false, None).unwrap();
+        rw_resize.resize(bs as u64).unwrap();
+        drop(rw_resize);
+        assert!(matches!(ro_big.verify(VerifyMode::Metadata), Err(Error::Corrupt(_))));
     }
 }

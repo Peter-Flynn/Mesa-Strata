@@ -948,6 +948,7 @@ dependencies = [
  "postcard",
  "rustix",
  "serde",
+ "serde_json",
  "sha2",
  "strata-zstream",
  "tempfile",

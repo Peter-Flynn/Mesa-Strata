@@ -108,6 +108,23 @@ pub fn status_table(st: &[SourceStatus], now: i64) -> String {
     s
 }
 
+fn prom_escape(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_journal_line(s: &str) -> String {
+    s.chars().map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c }).collect()
+}
+
 pub fn textfile(st: &[SourceStatus], now: i64) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# TYPE strata_source_last_success_timestamp_seconds gauge");
@@ -116,26 +133,38 @@ pub fn textfile(st: &[SourceStatus], now: i64) -> String {
             let _ = writeln!(
                 s,
                 "strata_source_last_success_timestamp_seconds{{client=\"{}\",source=\"{}\"}} {t}",
-                x.client, x.source
+                prom_escape(&x.client),
+                prom_escape(&x.source)
             );
         }
     }
     let _ = writeln!(s, "# TYPE strata_source_used_bytes gauge");
     for x in st {
-        let _ = writeln!(s, "strata_source_used_bytes{{client=\"{}\",source=\"{}\"}} {}", x.client, x.source, x.used);
+        let _ = writeln!(
+            s,
+            "strata_source_used_bytes{{client=\"{}\",source=\"{}\"}} {}",
+            prom_escape(&x.client),
+            prom_escape(&x.source),
+            x.used
+        );
     }
     let _ = writeln!(s, "# TYPE strata_source_snapshots gauge");
     for x in st {
-        let _ =
-            writeln!(s, "strata_source_snapshots{{client=\"{}\",source=\"{}\"}} {}", x.client, x.source, x.snapshots);
+        let _ = writeln!(
+            s,
+            "strata_source_snapshots{{client=\"{}\",source=\"{}\"}} {}",
+            prom_escape(&x.client),
+            prom_escape(&x.source),
+            x.snapshots
+        );
     }
     let _ = writeln!(s, "# TYPE strata_source_stale gauge");
     for x in st {
         let _ = writeln!(
             s,
             "strata_source_stale{{client=\"{}\",source=\"{}\"}} {}",
-            x.client,
-            x.source,
+            prom_escape(&x.client),
+            prom_escape(&x.source),
             x.stale(now) as u8
         );
     }
@@ -150,7 +179,11 @@ pub fn check_stale(cfg: &ServerConfig, zfs: &dyn Zfs, textfile_path: Option<&Pat
         any = true;
         let newest = x.newest.as_ref().map(|(_, t)| utc_readable(*t)).unwrap_or_default();
         let note = if x.configured { "" } else { " (unconfigured)" };
-        eprintln!("<4>{}/{}{} is stale: newest snapshot from {newest}", x.client, x.source, note);
+        let line = sanitize_journal_line(&format!(
+            "{}/{}{} is stale: newest snapshot from {newest}",
+            x.client, x.source, note
+        ));
+        eprintln!("<4>{line}");
     }
     if let Some(p) = textfile_path {
         atomic_write_file(p, textfile(&st, t).as_bytes(), 0o644).with_context(|| format!("writing {}", p.display()))?;
@@ -483,6 +516,34 @@ pub struct ManifestVerifyStatus {
     pub error: Option<String>,
 }
 
+impl ManifestVerifyStatus {
+    fn failed(
+        client: impl Into<String>,
+        source: impl Into<String>,
+        kind: impl Into<String>,
+        snapshot: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            client: client.into(),
+            source: source.into(),
+            kind: kind.into(),
+            snapshot: snapshot.into(),
+            ok: false,
+            blocks_checked: 0,
+            groups_checked: 0,
+            allocated_blocks: 0,
+            zero_blocks: 0,
+            l1_mismatch_count: 0,
+            data_mismatch_count: 0,
+            l1_mismatches: Vec::new(),
+            data_mismatches: Vec::new(),
+            partitions: Vec::new(),
+            error: Some(error.into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScrubReport {
@@ -506,7 +567,7 @@ fn verify_block_snapshot(
     mode: VerifyMode,
 ) -> anyhow::Result<strata_blockio::store::BlockVerifyReport> {
     let ro = RoCloneGuard::create(zfs, mount, clones_root, origin_snap)?;
-    let store = BlockStore::open_at(ro.dir_fd(), true, None)?;
+    let mut store = BlockStore::open_at(ro.dir_fd(), true, None)?;
     let report = store.verify(mode)?;
     // Drop open file handles strictly before RoCloneGuard unmounts and destroys the clone.
     drop(store);
@@ -527,25 +588,8 @@ fn verify_blk_source(
     let set = match SourceSet::load(zfs, &blk_parent, source) {
         Ok(s) => s,
         Err(e) => {
-            let msg = format!("{client}/{source}: loading source set: {e}");
-            issues.push(msg.clone());
-            return Some(ManifestVerifyStatus {
-                client: client.into(),
-                source: source.into(),
-                kind: "block".into(),
-                snapshot: String::new(),
-                ok: false,
-                blocks_checked: 0,
-                groups_checked: 0,
-                allocated_blocks: 0,
-                zero_blocks: 0,
-                l1_mismatch_count: 0,
-                data_mismatch_count: 0,
-                l1_mismatches: Vec::new(),
-                data_mismatches: Vec::new(),
-                partitions: Vec::new(),
-                error: Some(e.to_string()),
-            });
+            issues.push(format!("{client}/{source}: loading source set: {e}"));
+            return Some(ManifestVerifyStatus::failed(client, source, "block", "", e.to_string()));
         }
     };
     let (head_ds, head_snap) = set.head()?;
@@ -555,25 +599,8 @@ fn verify_blk_source(
     let is_disk = match is_disk_source(zfs, &set) {
         Ok(d) => d,
         Err(e) => {
-            let msg = format!("{client}/{source}@{snap_name}: reading source kind: {e}");
-            issues.push(msg);
-            return Some(ManifestVerifyStatus {
-                client: client.into(),
-                source: source.into(),
-                kind: "block".into(),
-                snapshot: snap_name,
-                ok: false,
-                blocks_checked: 0,
-                groups_checked: 0,
-                allocated_blocks: 0,
-                zero_blocks: 0,
-                l1_mismatch_count: 0,
-                data_mismatch_count: 0,
-                l1_mismatches: Vec::new(),
-                data_mismatches: Vec::new(),
-                partitions: Vec::new(),
-                error: Some(e.to_string()),
-            });
+            issues.push(format!("{client}/{source}@{snap_name}: reading source kind: {e}"));
+            return Some(ManifestVerifyStatus::failed(client, source, "block", snap_name, e.to_string()));
         }
     };
 
@@ -608,23 +635,7 @@ fn verify_blk_source(
             }
             Err(e) => {
                 issues.push(format!("{client}/{source}@{snap_name}: verification error: {e}"));
-                ManifestVerifyStatus {
-                    client: client.into(),
-                    source: source.into(),
-                    kind: "block".into(),
-                    snapshot: snap_name,
-                    ok: false,
-                    blocks_checked: 0,
-                    groups_checked: 0,
-                    allocated_blocks: 0,
-                    zero_blocks: 0,
-                    l1_mismatch_count: 0,
-                    data_mismatch_count: 0,
-                    l1_mismatches: Vec::new(),
-                    data_mismatches: Vec::new(),
-                    partitions: Vec::new(),
-                    error: Some(e.to_string()),
-                }
+                ManifestVerifyStatus::failed(client, source, "block", snap_name, e.to_string())
             }
         });
     }
@@ -639,23 +650,7 @@ fn verify_blk_source(
         Ok(p) => p,
         Err(e) => {
             issues.push(format!("{client}/{source}@{snap_name}: invalid disk layout.json: {e}"));
-            return Some(ManifestVerifyStatus {
-                client: client.into(),
-                source: source.into(),
-                kind: "disk".into(),
-                snapshot: snap_name,
-                ok: false,
-                blocks_checked: 0,
-                groups_checked: 0,
-                allocated_blocks: 0,
-                zero_blocks: 0,
-                l1_mismatch_count: 0,
-                data_mismatch_count: 0,
-                l1_mismatches: Vec::new(),
-                data_mismatches: Vec::new(),
-                partitions: Vec::new(),
-                error: Some(e.to_string()),
-            });
+            return Some(ManifestVerifyStatus::failed(client, source, "disk", snap_name, e.to_string()));
         }
     };
 
@@ -806,10 +801,27 @@ pub fn run_scrub_report(
             issues.push(format!("pool {} last scrub was canceled", pool.pool));
             true
         }
-        (ScanFunction::Scrub, ScanState::Scanning) => {
-            issues.push(format!("pool {} scrub is currently in progress with no completed scrub timestamp", pool.pool));
-            true
-        }
+        (ScanFunction::Scrub, ScanState::Scanning) => match pool.scan_start_unix {
+            Some(start) => {
+                let elapsed = (i128::from(now) - i128::from(start)).max(0) as u64;
+                if elapsed > max_scrub_age_secs {
+                    issues.push(format!(
+                        "pool {} scrub has been running for {}s (since {}), exceeding max scrub age {}s",
+                        pool.pool,
+                        elapsed,
+                        utc_readable(start),
+                        max_scrub_age_secs
+                    ));
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                issues.push(format!("pool {} active scrub has no start timestamp", pool.pool));
+                true
+            }
+        },
         (ScanFunction::None, _) | (_, ScanState::None) => {
             issues.push(format!("pool {} has never been scrubbed", pool.pool));
             true
@@ -845,23 +857,13 @@ pub fn run_scrub_report(
                     Ok(s) => s,
                     Err(ListSourcesError::Collision(dup)) => {
                         issues.push(format!("client {client}: source {dup} exists under both ds/ and blk/"));
-                        manifests.push(ManifestVerifyStatus {
-                            client: client.clone(),
-                            source: dup,
-                            kind: "block".into(),
-                            snapshot: String::new(),
-                            ok: false,
-                            blocks_checked: 0,
-                            groups_checked: 0,
-                            allocated_blocks: 0,
-                            zero_blocks: 0,
-                            l1_mismatch_count: 0,
-                            data_mismatch_count: 0,
-                            l1_mismatches: Vec::new(),
-                            data_mismatches: Vec::new(),
-                            partitions: Vec::new(),
-                            error: Some("source exists under both ds/ and blk/".into()),
-                        });
+                        manifests.push(ManifestVerifyStatus::failed(
+                            client.clone(),
+                            dup,
+                            "block",
+                            "",
+                            "source exists under both ds/ and blk/",
+                        ));
                         continue;
                     }
                     Err(ListSourcesError::Zfs(e)) => {
@@ -897,7 +899,7 @@ pub fn run_scrub_report(
 }
 
 pub fn scrub_textfile(report: &ScrubReport) -> String {
-    let p = &report.pool.pool;
+    let p = prom_escape(&report.pool.pool);
     let mut s = String::new();
     let _ = writeln!(s, "# TYPE strata_pool_online gauge");
     let _ = writeln!(s, "strata_pool_online{{pool=\"{p}\"}} {}", u8::from(report.pool_online));
@@ -912,6 +914,8 @@ pub fn scrub_textfile(report: &ScrubReport) -> String {
         "strata_pool_vdev_errors_total{{pool=\"{p}\",kind=\"checksum\"}} {}",
         report.pool.vdev_errors.checksum
     );
+    let _ = writeln!(s, "# TYPE strata_pool_unhealthy_vdevs gauge");
+    let _ = writeln!(s, "strata_pool_unhealthy_vdevs{{pool=\"{p}\"}} {}", report.pool.vdev_errors.unhealthy_vdevs);
     let _ = writeln!(s, "# TYPE strata_pool_scrub_timestamp_seconds gauge");
     let _ = writeln!(s, "strata_pool_scrub_timestamp_seconds{{pool=\"{p}\"}} {}", report.last_scrub_unix.unwrap_or(0));
     if let Some(age) = report.scrub_age_secs {
@@ -930,8 +934,8 @@ pub fn scrub_textfile(report: &ScrubReport) -> String {
             let _ = writeln!(
                 s,
                 "strata_manifest_verify_ok{{client=\"{}\",source=\"{}\"}} {}",
-                m.client,
-                m.source,
+                prom_escape(&m.client),
+                prom_escape(&m.source),
                 u8::from(m.ok)
             );
         }
@@ -982,7 +986,7 @@ pub fn execute_scrub_report(
 ) -> anyhow::Result<ScrubReport> {
     let report = run_scrub_report(cfg, zfs, mount, max_scrub_age_secs, verify_mode, now)?;
     for issue in &report.issues {
-        eprintln!("<4>{issue}");
+        eprintln!("<4>{}", sanitize_journal_line(issue));
     }
     if let Some(p) = textfile_path {
         atomic_write_file(p, scrub_textfile(&report).as_bytes(), 0o644)
@@ -1076,18 +1080,17 @@ mod tests {
         assert_eq!(max_age, 35 * 86_400);
         assert!(parse_max_scrub_age("0s").is_err());
 
-        // 1. Default unset Fake pool -> ONLINE never-scrubbed fails with scrub_stale=1.
         let never = run_scrub_report(&cfg, &z, &mount, max_age, ScrubVerifyMode::None, now).unwrap();
         assert!(!never.ok);
         assert!(never.pool_online);
         assert!(never.scrub_stale);
         assert!(never.issues.iter().any(|i| i.contains("never been scrubbed")), "{:?}", never.issues);
         let never_prom = scrub_textfile(&never);
+        assert!(never_prom.contains("strata_pool_unhealthy_vdevs{pool=\"tank\"} 0"), "{never_prom}");
         assert!(never_prom.contains("strata_pool_scrub_timestamp_seconds{pool=\"tank\"} 0"), "{never_prom}");
         assert!(!never_prom.contains("strata_pool_scrub_age_seconds"), "{never_prom}");
         assert!(never_prom.contains("strata_pool_scrub_stale{pool=\"tank\"} 1"), "{never_prom}");
 
-        // 2. Healthy recent scrub passes and writes 0644 Prometheus textfile + status summary.
         let healthy_status = PoolScrubStatus {
             pool: "tank".into(),
             state: "ONLINE".into(),
@@ -1113,21 +1116,53 @@ mod tests {
         assert_eq!(mode, 0o644);
         let prom = std::fs::read_to_string(&prom_path).unwrap();
         assert!(prom.contains("strata_pool_online{pool=\"tank\"} 1"), "{prom}");
+        assert!(prom.contains("strata_pool_unhealthy_vdevs{pool=\"tank\"} 0"), "{prom}");
         assert!(prom.contains("strata_pool_scrub_age_seconds{pool=\"tank\"} 3600"), "{prom}");
         assert!(prom.contains("strata_pool_scrub_stale{pool=\"tank\"} 0"), "{prom}");
         let st = status_report(&cfg, &z).unwrap();
         let txt = st.render_text(now);
         assert!(txt.contains("pool tank: ONLINE") && txt.contains("last scrub:"), "{txt}");
-        assert_eq!(st.to_json(now).pool.unwrap().state, "ONLINE");
+        let st_json = serde_json::to_value(st.to_json(now)).unwrap();
+        assert_eq!(st_json["pool"]["state"], "ONLINE");
+        assert_eq!(st_json["pool"]["scanState"], "Finished");
+        assert_eq!(st_json["pool"]["errorCount"], 0);
+        assert_eq!(st_json["pool"]["vdevErrors"]["unhealthyVdevs"], 0);
 
-        // 3. Stale scrub fails.
+        let mut active_scan = healthy_status.clone();
+        active_scan.scan_state = ScanState::Scanning;
+        active_scan.scan_start_unix = Some(now - 3600);
+        active_scan.scan_end_unix = None;
+        active_scan.scan_examined = 5_000;
+        z.set_pool_scrub_status(active_scan.clone()).unwrap();
+        let rep = run_scrub_report(&cfg, &z, &mount, max_age, ScrubVerifyMode::None, now).unwrap();
+        assert!(rep.ok, "{:?}", rep.issues);
+        assert!(!rep.scrub_stale);
+        assert_eq!(rep.last_scrub_unix, None);
+
+        let mut active_with_errs = active_scan.clone();
+        active_with_errs.scan_errors = 1;
+        z.set_pool_scrub_status(active_with_errs).unwrap();
+        let rep = run_scrub_report(&cfg, &z, &mount, max_age, ScrubVerifyMode::None, now).unwrap();
+        assert!(!rep.ok && !rep.scrub_stale);
+
+        let mut stuck_scan = active_scan.clone();
+        stuck_scan.scan_start_unix = Some(now - (max_age as i64) - 10);
+        z.set_pool_scrub_status(stuck_scan).unwrap();
+        let rep = run_scrub_report(&cfg, &z, &mount, max_age, ScrubVerifyMode::None, now).unwrap();
+        assert!(!rep.ok && rep.scrub_stale);
+
+        let mut no_start_scan = active_scan;
+        no_start_scan.scan_start_unix = None;
+        z.set_pool_scrub_status(no_start_scan).unwrap();
+        let rep = run_scrub_report(&cfg, &z, &mount, max_age, ScrubVerifyMode::None, now).unwrap();
+        assert!(!rep.ok && rep.scrub_stale);
+
         let mut stale = healthy_status.clone();
         stale.scan_end_unix = Some(now - (max_age as i64) - 10);
         z.set_pool_scrub_status(stale).unwrap();
         let rep = run_scrub_report(&cfg, &z, &mount, max_age, ScrubVerifyMode::None, now).unwrap();
         assert!(!rep.ok && rep.scrub_stale);
 
-        // 4. Degraded + vdev errors + scrub errors + repaired bytes all flag issues.
         let mut bad = healthy_status;
         bad.state = "DEGRADED".into();
         bad.error_count = 1;
@@ -1138,6 +1173,47 @@ mod tests {
         let rep = run_scrub_report(&cfg, &z, &mount, max_age, ScrubVerifyMode::None, now).unwrap();
         assert!(!rep.ok && !rep.pool_online);
         assert!(rep.issues.len() >= 5, "{:?}", rep.issues);
+        let bad_prom = scrub_textfile(&rep);
+        assert!(bad_prom.contains("strata_pool_unhealthy_vdevs{pool=\"tank\"} 1"), "{bad_prom}");
+    }
+
+    #[test]
+    fn prometheus_escaping_and_journal_sanitization() {
+        assert_eq!(prom_escape("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+        assert_eq!(sanitize_journal_line("line1\r\n<0>forged\nline3"), "line1  <0>forged line3");
+
+        let st = vec![SourceStatus {
+            client: "c\"\\\n1".into(),
+            source: "s\"\\\n2".into(),
+            snapshots: 1,
+            newest: Some(("s1".into(), 1000)),
+            interval: Some(3600),
+            used: 42,
+            configured: true,
+        }];
+        let stale_prom = textfile(&st, 1500);
+        let expected_lbl = r#"client="c\"\\\n1",source="s\"\\\n2""#;
+        assert!(stale_prom.contains(&format!("strata_source_last_success_timestamp_seconds{{{expected_lbl}}} 1000")));
+        assert!(stale_prom.contains(&format!("strata_source_used_bytes{{{expected_lbl}}} 42")));
+        assert!(stale_prom.contains(&format!("strata_source_snapshots{{{expected_lbl}}} 1")));
+        assert!(stale_prom.contains(&format!("strata_source_stale{{{expected_lbl}}} 0")));
+
+        let rep = ScrubReport {
+            ok: false,
+            pool: PoolScrubStatus::online_never_scrubbed("p\"\\\n0"),
+            pool_online: true,
+            scrub_stale: true,
+            last_scrub_unix: None,
+            scrub_age_secs: None,
+            max_scrub_age_secs: 60,
+            verify_mode: ScrubVerifyMode::Manifests,
+            manifests: vec![ManifestVerifyStatus::failed("c\"\\\n1", "s\"\\\n2", "block", "g1", "err")],
+            issues: vec!["line1\n<0>bad".into()],
+        };
+        let sp = scrub_textfile(&rep);
+        assert!(sp.contains(r#"strata_pool_online{pool="p\"\\\n0"} 1"#), "{sp}");
+        assert!(sp.contains(r#"strata_pool_unhealthy_vdevs{pool="p\"\\\n0"} 0"#), "{sp}");
+        assert!(sp.contains(&format!("strata_manifest_verify_ok{{{expected_lbl}}} 0")), "{sp}");
     }
 
     #[test]
@@ -1181,7 +1257,6 @@ mod tests {
         let b0 = vec![0x33u8; bs as usize];
         let h0 = canonical_hash(&b0);
 
-        // Create committed Block source `vm1`.
         let mut bw = open_block_write(&z, &mount, &cfg, "nas", "vm1", geom).ok().unwrap();
         bw.store.write_extent(0, &b0, &[h0]).unwrap();
         bw.store.checkpoint().unwrap();
@@ -1192,8 +1267,9 @@ mod tests {
         let snap1 = "strata-20261225T000000Z-g1";
         z.snapshot(&[full(&bw.target_ds, snap1)], &[]).unwrap();
 
-        // Create committed Disk source `sysdisk` with 2 partitions (`p1_esp`, `p2_os`).
-        let layout = br#"{"partitions":[{"partName":"p1_esp"},{"partName":"p2_os"}]}"#;
+        // Include a Model 1B `strataCbtStore` entry with no ZFS child dataset to verify it is skipped.
+        let layout =
+            br#"{"partitions":[{"partName":"p1_esp"},{"partName":"p2_os"},{"partName":"p3_cbt","role":"strataCbtStore"}]}"#;
         let dw = open_disk_write(&z, &mount, &cfg, "nas", "sysdisk").ok().unwrap();
         write_layout_atomic(dw.dir_fd.as_fd(), layout).unwrap();
         for part in ["p1_esp", "p2_os"] {
@@ -1219,19 +1295,20 @@ mod tests {
         )
         .unwrap();
 
-        // Positive check: both Manifests and Data pass cleanly with zero leaked _clones.
         for mode in [ScrubVerifyMode::Manifests, ScrubVerifyMode::Data] {
             let rep = run_scrub_report(&cfg, &z, &mount, 35 * 86_400, mode, now).unwrap();
             assert!(rep.ok, "mode={mode:?}: {:?}", rep.issues);
             assert_eq!(rep.manifests.len(), 2);
             assert!(rep.manifests.iter().all(|m| m.ok));
+            let sys = rep.manifests.iter().find(|m| m.source == "sysdisk").unwrap();
+            assert_eq!(sys.partitions.len(), 2);
+            assert!(sys.partitions.iter().all(|p| p.partition != "p3_cbt"));
             assert!(z.children("tank/strata/_clones").unwrap().is_empty());
             let prom = scrub_textfile(&rep);
             assert!(prom.contains("strata_manifest_verify_ok{client=\"nas\",source=\"vm1\"} 1"), "{prom}");
             assert!(prom.contains("strata_manifest_verify_ok{client=\"nas\",source=\"sysdisk\"} 1"), "{prom}");
         }
 
-        // Negative check 1: corrupt `vm1`'s hashes.l1 in a new g2 snapshot; `sysdisk` still passes.
         let vm1_dir = z.dataset_dir(&bw.target_ds).unwrap();
         let l1_path = vm1_dir.join("hashes.l1");
         std::fs::set_permissions(&l1_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1250,7 +1327,6 @@ mod tests {
         assert!(sys_res.ok);
         assert!(z.children("tank/strata/_clones").unwrap().is_empty());
 
-        // Negative check 2: corrupt `sysdisk/p2_os` data byte in g2; Data mode catches it while p1_esp stays ok.
         let p2_dir = z.dataset_dir(&format!("{}/p2_os", dw.target_ds)).unwrap();
         let p2_data = p2_dir.join("data");
         std::fs::set_permissions(&p2_data, std::fs::Permissions::from_mode(0o600)).unwrap();
