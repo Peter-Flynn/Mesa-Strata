@@ -8,8 +8,8 @@ Quick full NixOS KVM suite:
 nix build -L .#checks.x86_64-linux.{fmt,clippy,package,vm-backup-restore,vm-crash-resume}
 ```
 
-Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + C11 CBT driver core + Windows cross-check):
-`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo build --workspace`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo clippy -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc -p strata-restore --target x86_64-pc-windows-gnu`, `cargo build --release -p strata-restore --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/strata-restore.exe | grep -i 'DLL Name:'` (minimal WinRE DLLs: zero `user32`/`gdi32`/`shell32`/`ole32`/`oleaut32`/`userenv`/`crypt32`/`setupapi`/`vssapi`/`rpcrt4`; note GNU debug builds retain uncalled `libstd` `std::env::home_dir` -> `USERENV.dll` until section GC/LTO runs in `--release` or MSVC `+crt-static`), `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
+Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + C11 CBT driver core + Windows cross-check + UI/packaging checks):
+`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo build --workspace`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check --target x86_64-pc-windows-gnu -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui`, `cargo clippy -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu`, `cargo build --release -p strata-restore --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/strata-restore.exe | grep -i 'DLL Name:'` (minimal WinRE DLLs: zero `user32`/`gdi32`/`shell32`/`ole32`/`oleaut32`/`userenv`/`crypt32`/`setupapi`/`vssapi`/`rpcrt4`; note GNU debug builds retain uncalled `libstd` `std::env::home_dir` -> `USERENV.dll` until section GC/LTO runs in `--release` or MSVC `+crt-static`), `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `node --check crates/strata-ui/assets/app.js`, `python3 -c 'import xml.etree.ElementTree as ET; [ET.parse(p) for p in ("packaging/windows/MesaStrata.wxs", "packaging/windows/MesaStrata.wixproj")]'`, `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 
@@ -645,3 +645,133 @@ The Linux dev sandbox has no Windows SCM, named-pipe kernel DACLs, DPAPI, `strat
 
 Latest result: not run yet.
 
+## Milestone 6 — Windows Desktop UI (`strata-ui`), MSI Packaging & Decoupled Driver Lifecycle (Hyper-V Gen 2)
+
+Verifies the complete Windows desktop UX, userspace-only WiX v5/v6 MSI packaging, zero-reboot live userspace upgrades with an active kernel CBT filter, and decoupled boot-safe driver install/uninstall scripts on a Windows 11 Enterprise Hyper-V Gen 2 VM:
+
+1. **Reproducible MSVC + WiX MSI build & import checks:** `packaging\windows\Build-WindowsRelease.ps1` builds `strata-svc.exe`, `strata-cli.exe` (staged as `strata.exe`), `strata-ui.exe`, and static-CRT `strata-restore.exe`, asserts `dumpbin /imports` (zero `user32`/`gdi32`/`shell32` on `strata-svc.exe`/`strata-cli.exe`; zero CRT/COM/WMI/AppContainer/GUI DLLs on `strata-restore.exe`), and emits `MesaStrata-0.1.0-x64.msi` and `MesaStrata-0.1.1-x64.msi` (`-SkipBuild`) with zero ICE errors.
+2. **Fresh silent userspace-only MSI install:** `msiexec /i MesaStrata-0.1.0-x64.msi /qn /l*v ...` exits `0` (zero reboot), starts `MesaStrata` in unconfigured Standby mode (`strata.exe status --json` reports `service.configured == false`), registers Application Event Log source `MesaStrata` (`TypesSupported=7`, `EventMessageFile`), appends `C:\Program Files\Strata\` to Machine `PATH`, preserves `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) RX on `strata-svc.exe`, installs Start Menu shortcut `MesaStrata.lnk` (`--open`) and `HKLM\...\Run\MesaStrataTray` (`--tray`), and makes **zero** changes to `Volume\UpperFilters` or `strata_drv`.
+3. **Live userspace upgrade with active `strata_drv` and running `strata-ui.exe`:** After installing signed `strata_drv` via `Install-StrataDriver.ps1`, rebooting once, enrolling/adding volume `D:` (`data`), running baseline `mode=resync`, and launching `strata-ui.exe --tray`, upgrading silently to `MesaStrata-0.1.1-x64.msi` exits `0` (zero reboot), cleanly closes and replaces `strata-ui.exe` via `util:CloseApplication` (`WM_CLOSE`), leaves `BootId` unchanged and `strata_drv` in `tracking`, preserves `C:\ProgramData\Strata`, and runs the next `strata backup data` in `mode=cbt`.
+4. **Desktop UI (`strata-ui.exe`) privilege isolation, loopback security & UAC elevation:** As a standard interactive desktop user (`IU`), launching `strata-ui.exe --open` triggers zero UAC prompt and loads live status over `\\.\pipe\strata-svc-status` (while `\\.\pipe\strata-svc` stays denied); probing `strata-ui`'s bound `127.0.0.1:<port>` confirms wrong `Host` (`403`), missing session cookie (`401`), and missing/bad `X-Strata-Csrf` or cross-site `Origin` (`403`) rejections; clicking `Open Admin Mode` / `Back Up Now` elevates via UAC and executes a live backup over `\\.\pipe\strata-svc`.
+5. **Recovery export, strict 2-phase driver uninstall & clean MSI uninstall:** `strata export-recovery --to E:\StrataRecovery` stages `strata-restore.exe`, non-secret `recovery.json`, and `drivers\`. `Uninstall-StrataDriver.ps1` Phase 1 strips only `strata_drv` from `Volume\UpperFilters`, verifies `volsnap` remains, exits `3010`, and refuses pre-reboot service/package deletion (verified by asserting pre-reboot `-Finalize` exits `1`); post-reboot `-Finalize` exits `0` and deletes `strata_drv` service (`sc.exe query` -> `1060`) and all `strata_drv.inf` `oem*.inf` driver store entries. Finally, `msiexec /x` exits `0`, cleanly removes `C:\Program Files\Strata`, `MesaStrata` service, Start Menu shortcut, `MesaStrataTray`, and Machine `PATH` entry, while preserving `C:\ProgramData\Strata` and leaving `Volume\UpperFilters` untouched.
+
+The Linux dev sandbox has no Windows MSVC/WiX toolchain, `msiexec.exe`, Win32 desktop session/tray/UAC, `pnputil.exe`, or Hyper-V Gen 2 VM.
+
+```powershell
+# Part A — On Windows 11 x64 build host (x64 Native Tools Command Prompt, WiX v5/v6 + WixToolset.Util.wixext):
+.\packaging\windows\Build-WindowsRelease.ps1 -Version 0.1.0 -OutDir .\dist
+.\packaging\windows\Build-WindowsRelease.ps1 -Version 0.1.1 -OutDir .\dist -SkipBuild
+
+# Part B — On Hyper-V host (reuses Invoke-VM and Restart-StrataVM defined in Milestone 4 above;
+# stage dist\MesaStrata-0.1.{0,1}-x64.msi into C:\StrataMsi and signed strata_drv.* into C:\StrataDrv inside $VM):
+Checkpoint-VM -Name $VM -SnapshotName "pre-strata-m6"
+
+# B1. Fresh silent userspace-only MSI install (zero driver / UpperFilters / reboot impact):
+Invoke-VM {
+    $volClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}'
+    $filtersBefore = @((Get-ItemProperty $volClass).UpperFilters)
+
+    $p = Start-Process msiexec.exe -ArgumentList '/i','C:\StrataMsi\MesaStrata-0.1.0-x64.msi','/qn','/l*v','C:\Windows\Temp\strata-m6-install.log' -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "Fresh MSI install failed or requested reboot (exit=$($p.ExitCode))" }
+
+    if ((Get-Service MesaStrata).Status -ne 'Running') { throw "MesaStrata service not running in Standby mode" }
+    $st = (Invoke-Native { & "$bin\strata.exe" status --json }) | ConvertFrom-Json
+    if ($st.service.configured -ne $false) { throw "Expected unconfigured Standby mode after fresh install" }
+
+    $ev = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\MesaStrata'
+    if ($ev.TypesSupported -ne 7 -or $ev.EventMessageFile -notlike '*strata-svc.exe') { throw "Invalid EventLog registration" }
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if ($machinePath -notlike '*C:\Program Files\Strata*') { throw "Machine PATH missing C:\Program Files\Strata" }
+    $acl = Invoke-Native { icacls "$bin\strata-svc.exe" }
+    if ($acl -notmatch 'ALL APPLICATION PACKAGES|S-1-15-2-1') { throw "Missing S-1-15-2-1 RX ACE on strata-svc.exe" }
+    if (-not (Test-Path 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\MesaStrata\MesaStrata.lnk')) { throw "Missing Start Menu shortcut" }
+    $runVal = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run').MesaStrataTray
+    if ($runVal -notlike '*strata-ui.exe*--tray*') { throw "Unexpected MesaStrataTray Run value: $runVal" }
+
+    $filtersAfter = @((Get-ItemProperty $volClass).UpperFilters)
+    if (($filtersAfter -join ',') -ne ($filtersBefore -join ',')) { throw "Userspace MSI unexpectedly mutated UpperFilters" }
+    Invoke-Native { sc.exe query strata_drv } -OkCodes @(1060) | Out-Null
+}
+
+# B2. Decoupled driver install + service enrollment + baseline backup:
+Invoke-VM {
+    Invoke-Native { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$bin\scripts\Install-StrataDriver.ps1" -DriverDir 'C:\StrataDrv' -AllowTestSigned } -OkCodes @(3010) | Out-Host
+}
+Restart-StrataVM
+$pub = Invoke-VM -ArgumentList @($Server, $ServerPubKey) -Body {
+    param($Server, $ServerPubKey)
+    (Invoke-Native { & "$bin\strata.exe" init --server $Server --server-pubkey $ServerPubKey --name win11-hv }).Trim()
+}
+Write-Host "Enroll client pubkey for 'win11-hv' on the NixOS server before continuing: $pub"
+
+Invoke-VM {
+    Invoke-Native { & "$bin\strata.exe" add data --volume D:\ --interval 15m } | Out-Host
+    $b1 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b1
+    if ($b1 -notmatch 'mode=resync') { throw "Expected baseline resync: $b1" }
+}
+
+# B3. Live userspace upgrade (0.1.0 -> 0.1.1) while strata_drv is tracking and strata-ui.exe is running:
+$bootIdBefore = Invoke-VM {
+    $drvBefore = (Invoke-Native { & "$bin\strata.exe" driver status --json }) | ConvertFrom-Json
+    if (-not $drvBefore.driver.available) { throw "strata_drv unavailable before upgrade" }
+    # In an interactive desktop session, start `"C:\Program Files\Strata\strata-ui.exe" --tray` before running the upgrade below.
+    $p = Start-Process msiexec.exe -ArgumentList '/i','C:\StrataMsi\MesaStrata-0.1.1-x64.msi','/qn','/l*v','C:\Windows\Temp\strata-m6-upgrade.log' -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "Live MSI upgrade failed or requested reboot (exit=$($p.ExitCode))" }
+
+    if ((Get-Service MesaStrata).Status -ne 'Running') { throw "MesaStrata did not restart after live upgrade" }
+    if (Get-Process strata-ui -ErrorAction SilentlyContinue) { throw "Old strata-ui.exe was not closed during upgrade" }
+    if (-not (Test-Path 'C:\ProgramData\Strata\config.json')) { throw "ProgramData config.json lost during upgrade" }
+
+    $drvAfter = (Invoke-Native { & "$bin\strata.exe" driver status --json }) | ConvertFrom-Json
+    if ($drvAfter.driver.boot_id -ne $drvBefore.driver.boot_id) { throw "BootId changed across userspace-only upgrade" }
+    if (-not ($drvAfter.volumes | Where-Object { $_.source -eq 'data' -and $_.state -eq 'tracking' })) { throw "data volume not tracking after live upgrade" }
+    Set-Content D:\m6-post-upgrade.txt "cbt-still-alive"
+    $b2 = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $b2
+    if ($b2 -notmatch 'mode=cbt') { throw "Expected mode=cbt after live userspace upgrade: $b2" }
+    $drvAfter.driver.boot_id
+}
+
+# B4. Interactive desktop UI checks (sign in to the VM console as a standard non-admin user):
+# - Run `"C:\Program Files\Strata\strata-ui.exe" --open` -> verify zero UAC prompt and live dashboard over `\\.\pipe\strata-svc-status`.
+# - Probe the bound loopback port from PowerShell (`$port = (Get-NetTCPConnection -OwningProcess (Get-Process strata-ui).Id -State Listen).LocalPort`):
+#     1) `curl.exe -s -o NUL -w "%{http_code}" -H "Host: evil.example:$port" "http://127.0.0.1:$port/"` -> expect 403.
+#     2) `curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:$port/api/status"` -> expect 401.
+#     3) `curl.exe -s -o NUL -w "%{http_code}" -X POST -H "Origin: http://evil.example" "http://127.0.0.1:$port/api/backup"` -> expect 401/403.
+# - Click "Open Admin Mode" / "Back Up Now", approve UAC, and verify live progress + completed backup over `\\.\pipe\strata-svc`.
+
+# B5. Recovery export, strict 2-phase driver uninstall, and clean userspace MSI uninstall:
+Invoke-VM {
+    Invoke-Native { & "$bin\strata.exe" export-recovery --to E:\StrataRecovery } | Out-Host
+    foreach ($f in @('E:\StrataRecovery\strata-restore.exe', 'E:\StrataRecovery\recovery.json')) {
+        if (-not (Test-Path $f)) { throw "Missing exported recovery file: $f" }
+    }
+    if (Test-Path 'E:\StrataRecovery\client.key.dpapi') { throw "Secret DPAPI key leaked into recovery bundle" }
+
+    # Phase 1 strips strata_drv only and refuses pre-reboot service/package deletion:
+    Invoke-Native { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$bin\scripts\Uninstall-StrataDriver.ps1" } -OkCodes @(3010) | Out-Host
+    Invoke-Native { sc.exe query strata_drv } -OkCodes @(0) | Out-Null
+    Invoke-Native { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$bin\scripts\Uninstall-StrataDriver.ps1" -Finalize } -OkCodes @(1) | Out-Host
+}
+Restart-StrataVM
+Invoke-VM {
+    # Phase 2 post-reboot finalization deletes service and driver store package(s):
+    Invoke-Native { powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$bin\scripts\Uninstall-StrataDriver.ps1" -Finalize } -OkCodes @(0) | Out-Host
+    Invoke-Native { sc.exe query strata_drv } -OkCodes @(1060) | Out-Null
+    $enum = Invoke-Native { pnputil.exe /enum-drivers }
+    if ($enum -imatch 'Original Name\s*:\s*strata_drv\.inf') { throw "strata_drv.inf remained in driver store after -Finalize" }
+
+    # Userspace MSI uninstall removes binaries/service/Run/PATH/shortcut while preserving ProgramData and volsnap:
+    $p = Start-Process msiexec.exe -ArgumentList '/x','C:\StrataMsi\MesaStrata-0.1.1-x64.msi','/qn','/l*v','C:\Windows\Temp\strata-m6-uninstall.log' -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "MSI uninstall failed or requested reboot (exit=$($p.ExitCode))" }
+    if (Test-Path 'C:\Program Files\Strata\strata-svc.exe') { throw "strata-svc.exe remained after uninstall" }
+    if (Get-Service MesaStrata -ErrorAction SilentlyContinue) { throw "MesaStrata service remained after uninstall" }
+    if (-not (Test-Path 'C:\ProgramData\Strata\config.json')) { throw "MSI uninstall deleted C:\ProgramData\Strata" }
+    $filters = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}').UpperFilters)
+    if ($filters -notcontains 'volsnap') { throw "volsnap missing from Volume UpperFilters after uninstall" }
+}
+# Restore-VMSnapshot -VMName $VM -Name "pre-strata-m6" -Confirm:$false
+```
+
+Expected: `Build-WindowsRelease.ps1` emits clean `0.1.0` and `0.1.1` MSIs with all `dumpbin /imports` assertions passing; fresh silent install exits `0` with Standby `MesaStrata`, Event Log, Machine `PATH`, `S-1-15-2-1` RX, Start Menu shortcut, `MesaStrataTray`, and zero driver/filter modifications; live upgrade over active `strata_drv` + running `strata-ui.exe` exits `0` (zero reboot), closes/replaces `strata-ui.exe`, preserves `BootId` and `C:\ProgramData\Strata`, and keeps next backup in `mode=cbt`; unprivileged `strata-ui.exe` serves live read-only status with zero UAC prompt, rejects forged `Host`/unauthenticated/CSRF requests, and elevates cleanly for admin actions; `strata export-recovery` writes non-secret WinRE media; 2-phase `Uninstall-StrataDriver.ps1` enforces reboot before service/package deletion; and `msiexec /x` cleanly removes userspace while preserving `C:\ProgramData\Strata` and `volsnap`.
+
+Latest result: not run yet.

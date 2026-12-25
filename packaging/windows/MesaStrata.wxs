@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC0-1.0 -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <!-- Userspace-only per-machine installer: kernel driver deployment is decoupled into scripts/. -->
+  <Package Name="MesaStrata"
+           Manufacturer="MesaStrata"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="8A4E2F91-6D13-4B0F-9C25-3E7B1A5C8D40"
+           Scope="perMachine"
+           InstallerVersion="500">
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of MesaStrata is already installed."
+                  AllowSameVersionUpgrades="yes" />
+
+    <Launch Condition="VersionNT64 >= 603"
+            Message="MesaStrata requires 64-bit Windows 11." />
+
+    <!-- Materializes the advertised Start Menu shortcut as a regular per-machine .lnk while
+         keeping the component KeyPath on strata-ui.exe (avoids ICE38/ICE43/ICE57 errors and
+         HKCU registry leftovers). -->
+    <Property Id="DISABLEADVTSHORTCUTS" Value="1" />
+
+    <!-- Gracefully closes both standard and elevated strata-ui.exe tray windows before file
+         replacement so userspace upgrades complete with zero reboot prompt. -->
+    <util:CloseApplication Id="CloseStrataUi"
+                           Target="strata-ui.exe"
+                           CloseMessage="yes"
+                           ElevatedCloseMessage="yes"
+                           Timeout="5"
+                           TerminateProcess="0"
+                           RebootPrompt="no" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Strata">
+        <Directory Id="ScriptsFolder" Name="scripts" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="StrataMenuFolder" Name="MesaStrata" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="MesaStrata" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="CoreComponents" />
+      <Feature Id="TrayAutostart" Title="Start tray icon at sign-in" Level="1">
+        <ComponentRef Id="TrayAutostartComponent" />
+      </Feature>
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="CoreComponents">
+      <Component Id="StrataServiceComponent" Directory="INSTALLFOLDER" Guid="B7C2D901-4E56-48A1-9F3C-12D4E6F8A0B1">
+        <File Id="StrataSvcExe" Source="$(var.StageDir)\strata-svc.exe" KeyPath="yes" />
+        <ServiceInstall Id="InstallMesaStrata"
+                        Name="MesaStrata"
+                        DisplayName="MesaStrata Backup Service"
+                        Description="Incremental block-level backup service for Windows 11"
+                        Type="ownProcess"
+                        Start="auto"
+                        ErrorControl="normal"
+                        Vital="yes"
+                        Arguments='--config "C:\ProgramData\Strata\config.json"'>
+          <!-- MSI 5.0 ServiceConfig sets FailureActionsWhen and PreShutdownDelay, which
+               util:ServiceConfig does not expose. -->
+          <ServiceConfig OnInstall="yes"
+                         OnReinstall="yes"
+                         FailureActionsWhen="failedToStopOrReturnedError"
+                         PreShutdownDelay="30000" />
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart"
+                              RestartServiceDelayInSeconds="30"
+                              ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="ControlMesaStrata"
+                        Name="MesaStrata"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+        <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\MesaStrata">
+          <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
+          <RegistryValue Name="EventMessageFile" Type="expandable" Value="[INSTALLFOLDER]strata-svc.exe" />
+        </RegistryKey>
+      </Component>
+
+      <Component Id="StrataCliComponent" Directory="INSTALLFOLDER" Guid="3F6B8D12-9A24-4C7E-8510-2E4F6A8C0B23">
+        <File Id="StrataCliExe" Source="$(var.StageDir)\strata.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="StrataUiComponent" Directory="INSTALLFOLDER" Guid="6A1C4E78-2B39-4D5F-A091-7C3E5B9D1F45">
+        <File Id="StrataUiExe" Source="$(var.StageDir)\strata-ui.exe" KeyPath="yes">
+          <Shortcut Id="StrataStartMenuShortcut"
+                    Directory="StrataMenuFolder"
+                    Name="MesaStrata"
+                    Description="Open MesaStrata Dashboard"
+                    Arguments="--open"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="yes" />
+        </File>
+        <RemoveFolder Id="RemoveStrataMenuFolder" Directory="StrataMenuFolder" On="uninstall" />
+      </Component>
+
+      <Component Id="StrataRestoreComponent" Directory="INSTALLFOLDER" Guid="9D4E7A23-5F81-4B6C-92E0-4A6C8E0B2D67">
+        <File Id="StrataRestoreExe" Source="$(var.StageDir)\strata-restore.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="DriverInstallScriptComponent" Directory="ScriptsFolder" Guid="2E8F1C45-6A93-4D0B-B734-8E1A3C5F7B89">
+        <File Id="InstallStrataDriverPs1" Source="$(var.StageDir)\scripts\Install-StrataDriver.ps1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="DriverUninstallScriptComponent" Directory="ScriptsFolder" Guid="5B9A2D67-1C48-4E2F-8615-0F2B4D6A8C90">
+        <File Id="UninstallStrataDriverPs1" Source="$(var.StageDir)\scripts\Uninstall-StrataDriver.ps1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="StrataPathComponent" Directory="INSTALLFOLDER" Guid="C4A8E123-7B90-4D2E-A6F1-5C8B2D4E9F01">
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\MesaStrata"
+                       Name="InstallFolder"
+                       Type="string"
+                       Value="[INSTALLFOLDER]"
+                       KeyPath="yes" />
+        <Environment Id="StrataPath"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="TrayAutostartComponent" Directory="INSTALLFOLDER" Guid="D9F1A234-8C01-4E3F-B7A2-6D9C3E5FA102">
+      <RegistryValue Root="HKLM"
+                     Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                     Name="MesaStrataTray"
+                     Type="string"
+                     Value='"[INSTALLFOLDER]strata-ui.exe" --tray'
+                     KeyPath="yes" />
+    </Component>
+  </Fragment>
+</Wix>
