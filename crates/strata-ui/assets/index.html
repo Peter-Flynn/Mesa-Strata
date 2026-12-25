@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MesaStrata Dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='5' width='26' height='5' rx='2' fill='%232563eb'/%3E%3Crect x='3' y='13.5' width='26' height='5' rx='2' fill='%230ea5e9'/%3E%3Crect x='3' y='22' width='26' height='5' rx='2' fill='%2310b981'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-glyph" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+          <rect x="3" y="5" width="26" height="5" rx="2" class="slab-top"></rect>
+          <rect x="3" y="13.5" width="26" height="5" rx="2" class="slab-mid"></rect>
+          <rect x="3" y="22" width="26" height="5" rx="2" class="slab-bot"></rect>
+        </svg>
+        <div>
+          <div class="brand-row">
+            <h1 class="brand-title">MesaStrata</h1>
+            <span id="health-badge" class="badge badge-standby">Connecting...</span>
+            <span id="mode-badge" class="badge badge-muted">Standard Mode</span>
+          </div>
+          <p id="client-meta" class="meta-line">Local Windows Backup Service</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-open-admin" type="button" class="btn btn-secondary hidden">Open Admin Mode</button>
+        <button id="btn-reload" type="button" class="btn btn-secondary">Reload Config</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="banner hidden" role="status" aria-live="polite">
+      <span id="toast-text"></span>
+      <button id="toast-close" type="button" class="btn-link" aria-label="Dismiss message">Dismiss</button>
+    </div>
+
+    <section id="offline-banner" class="banner banner-error hidden">
+      <div>
+        <h2>MesaStrata service is offline</h2>
+        <p id="offline-detail">Unable to connect to the local status pipe. This dashboard will reconnect automatically when the service starts.</p>
+      </div>
+    </section>
+
+    <section id="standby-banner" class="banner banner-info hidden">
+      <div class="standby-content">
+        <h2>Standby Mode — Configuration Required</h2>
+        <p>The MesaStrata service is running and waiting for initial configuration (<code id="standby-config-path"></code>).</p>
+        <p>Run the following commands in an elevated PowerShell or Command Prompt to initialize this machine and add backup sources:</p>
+        <pre class="cmd-block"><code>strata init --server &lt;host:port&gt; --server-pubkey ed25519:&lt;pubkey&gt; --name &lt;client-name&gt;
+strata add system --disk system --interval hourly
+strata add data --volume D: --interval hourly</code></pre>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="sources-heading">
+      <div class="panel-header">
+        <h2 id="sources-heading">Backup Sources</h2>
+        <span id="sources-count" class="muted"></span>
+      </div>
+      <div id="sources-list" class="sources-grid">
+        <p class="empty-state">Loading backup sources...</p>
+      </div>
+    </section>
+
+    <div class="two-col">
+      <section class="panel" aria-labelledby="driver-heading">
+        <div class="panel-header">
+          <h2 id="driver-heading">CBT Driver Health</h2>
+          <span id="driver-badge" class="badge badge-muted">Unknown</span>
+        </div>
+        <dl id="driver-summary" class="kv-grid"></dl>
+        <div id="driver-error" class="callout callout-warn hidden"></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Partition</th>
+                <th>Volume</th>
+                <th>State</th>
+                <th>Generation</th>
+                <th>Dirty Blocks</th>
+                <th>Size</th>
+              </tr>
+            </thead>
+            <tbody id="driver-volumes-body">
+              <tr><td colspan="7" class="empty-cell">No tracked volumes reported.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="recovery-heading">
+        <div class="panel-header">
+          <h2 id="recovery-heading">Recovery Media Export</h2>
+        </div>
+        <p class="muted">Exports <code>strata-restore.exe</code>, non-secret <code>recovery.json</code>, and optional host drivers for WinRE bare-metal recovery. Client private keys are never exported.</p>
+        <form id="export-form" class="export-form">
+          <label class="field-label" for="export-dir">Target Directory (USB or external folder)</label>
+          <input id="export-dir" name="targetDir" type="text" class="text-input" placeholder="E:\StrataRecovery" maxlength="260" autocomplete="off" required>
+          <label class="checkbox-row" for="export-drivers">
+            <input id="export-drivers" name="includeDrivers" type="checkbox" checked>
+            <span>Export host drivers (<code>pnputil</code>)</span>
+          </label>
+          <div class="form-actions">
+            <button id="btn-export" type="submit" class="btn btn-primary">Export Recovery Media</button>
+          </div>
+        </form>
+        <div id="export-status" class="callout hidden"></div>
+      </section>
+    </div>
+
+    <section class="panel" aria-labelledby="events-heading">
+      <div class="panel-header">
+        <h2 id="events-heading">Recent Activity</h2>
+        <span id="events-count" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Level</th>
+              <th>Source</th>
+              <th>Mode</th>
+              <th>Sent</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody id="events-body">
+            <tr><td colspan="6" class="empty-cell">No recent activity recorded.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

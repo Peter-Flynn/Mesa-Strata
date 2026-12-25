@@ -923,6 +923,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "getrandom 0.3.4",
+ "hex",
+ "log",
+ "serde",
+ "serde_json",
+ "strata-proto",
+ "strata-svc",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "strata-zfs"
 version = "0.1.0"
 dependencies = [
