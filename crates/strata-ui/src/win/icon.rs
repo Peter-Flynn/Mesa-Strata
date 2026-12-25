@@ -203,10 +203,13 @@ pub fn create_tray_icon(health: TrayHealth, light_taskbar: bool) -> anyhow::Resu
     let color_bmp = unsafe {
         CreateDIBSection(null_mut(), (&raw const header).cast::<BITMAPINFO>(), DIB_RGB_COLORS, &mut bits, null_mut(), 0)
     };
-    if color_bmp.is_null() || bits.is_null() {
+    if color_bmp.is_null() {
         return Err(last_os_error()).context("CreateDIBSection(tray icon)");
     }
     let _color_guard = OwnedGdiObj(color_bmp);
+    if bits.is_null() {
+        return Err(last_os_error()).context("CreateDIBSection(tray icon) returned null pixel buffer");
+    }
 
     // SAFETY: `bits` is a valid writable `ICON_SIZE * ICON_SIZE * 4` byte DIB buffer distinct from `pixels`.
     unsafe {

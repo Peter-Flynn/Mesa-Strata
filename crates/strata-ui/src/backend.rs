@@ -70,7 +70,7 @@ pub trait UiBackend: Send + Sync {
 mod win_impl {
     use std::mem::size_of;
     use std::path::{Path, PathBuf};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
     use std::sync::{Arc, Mutex};
 
     use anyhow::{Context, bail};
@@ -78,60 +78,27 @@ mod win_impl {
     use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverSummary};
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::win::pipe::{
-        admin_pipe_exists, is_pipe_access_denied, query_driver_status, query_recent_events, query_snapshots,
-        query_status, request_reload, trigger_backup,
+        is_pipe_access_denied, pipe_exists, query_driver_status, query_recent_events, query_snapshots, query_status,
+        request_reload, trigger_backup,
     };
-    use strata_svc::win::{OwnedHandle, last_os_error, last_win32_error, to_wide};
-    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use strata_svc::win::{OwnedHandle, last_win32_error, open_process_token, to_wide, to_wide_os, win32_io_error};
+    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-    use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
-    };
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     use super::{ActionOutcome, DashboardSnapshot, ExportJobState, SnapshotOutcome, UiBackend};
     use crate::state::{quote_win32_arg, validate_source_name, validate_target_dir};
+    use crate::win::ComStaGuard;
 
     // Bounded synchronous wait for fast `strata reload` after UAC approval so the UI gets an immediate outcome.
     const RELOAD_SYNC_WAIT_MS: u32 = 4_000;
 
-    struct ComStaGuard {
-        should_uninit: bool,
-    }
-
-    impl ComStaGuard {
-        fn enter() -> Self {
-            // `ShellExecuteExW` delegates to Shell verbs that expect STA COM on the calling thread.
-            let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
-            // SAFETY: Standard per-thread COM STA initialization; paired with `CoUninitialize` only on `S_OK`/`S_FALSE`.
-            let hr = unsafe { CoInitializeEx(null(), flags) };
-            Self { should_uninit: hr == S_OK || hr == S_FALSE }
-        }
-    }
-
-    impl Drop for ComStaGuard {
-        fn drop(&mut self) {
-            if self.should_uninit {
-                // SAFETY: Matches a successful `CoInitializeEx` on this thread.
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-        }
-    }
-
     fn detect_process_elevation() -> bool {
-        let mut raw_token: HANDLE = null_mut();
-        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `raw_token` receives a newly opened token handle.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
-            return false;
-        }
-        // SAFETY: `OpenProcessToken` succeeded and returned an owned kernel token handle.
-        let Some(token) = (unsafe { OwnedHandle::from_raw(raw_token) }) else {
+        let Ok(token) = open_process_token(None, TOKEN_QUERY) else {
             return false;
         };
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
@@ -167,23 +134,28 @@ mod win_impl {
     }
 
     fn shell_execute_elevated(exe: &Path, args: &[&str], show_cmd: i32) -> Result<Option<OwnedHandle>, ShellExecError> {
+        if args.iter().any(|a| a.contains('\0')) {
+            return Err(ShellExecError::Failed("elevated command argument contains NUL".to_string()));
+        }
         let _com = ComStaGuard::enter();
         let verb_w = to_wide("runas");
-        let file_w = to_wide(&exe.to_string_lossy());
+        let file_w = to_wide_os(exe.as_os_str());
+        let dir_w = exe.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| to_wide_os(p.as_os_str()));
         let params = args.iter().map(|a| quote_win32_arg(a)).collect::<Vec<_>>().join(" ");
         let params_w = to_wide(&params);
 
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
             lpVerb: verb_w.as_ptr(),
             lpFile: file_w.as_ptr(),
             lpParameters: if params.is_empty() { null() } else { params_w.as_ptr() },
+            lpDirectory: dir_w.as_ref().map_or(null(), |d| d.as_ptr()),
             nShow: show_cmd,
             ..Default::default()
         };
 
-        // SAFETY: `verb_w`, `file_w`, and `params_w` remain live NUL-terminated UTF-16 buffers across the call.
+        // SAFETY: `verb_w`, `file_w`, `params_w`, and `dir_w` remain live NUL-terminated UTF-16 buffers across the call.
         let ok = unsafe { ShellExecuteExW(&mut sei) };
         if ok == 0 {
             let err = last_win32_error();
@@ -193,7 +165,7 @@ mod win_impl {
             return Err(ShellExecError::Failed(format!(
                 "ShellExecuteExW({}) failed: {}",
                 exe.display(),
-                last_os_error()
+                win32_io_error(err)
             )));
         }
         // SAFETY: `SEE_MASK_NOCLOSEPROCESS` transfers ownership of `sei.hProcess` (if non-null) to us.
@@ -209,6 +181,34 @@ mod win_impl {
         let mut code = 0u32;
         // SAFETY: `handle` is valid and signaled; `code` is a valid out-pointer.
         if unsafe { GetExitCodeProcess(handle.as_raw(), &mut code) } != 0 { Some(code) } else { None }
+    }
+
+    struct ExportJobGuard {
+        job: Arc<Mutex<ExportJobState>>,
+        target_dir: String,
+        finished: bool,
+    }
+
+    impl ExportJobGuard {
+        fn new(job: Arc<Mutex<ExportJobState>>, target_dir: String) -> Self {
+            Self { job, target_dir, finished: false }
+        }
+
+        fn complete(mut self, next: ExportJobState) {
+            *self.job.lock().unwrap_or_else(|p| p.into_inner()) = next;
+            self.finished = true;
+        }
+    }
+
+    impl Drop for ExportJobGuard {
+        fn drop(&mut self) {
+            if !self.finished {
+                *self.job.lock().unwrap_or_else(|p| p.into_inner()) = ExportJobState::Failed {
+                    target_dir: self.target_dir.clone(),
+                    error: "recovery export worker terminated unexpectedly".to_string(),
+                };
+            }
+        }
     }
 
     pub struct WindowsBackend {
@@ -314,7 +314,7 @@ mod win_impl {
             }
             let source_owned = source.to_string();
             if self.elevated {
-                if !admin_pipe_exists(ADMIN_PIPE_NAME) {
+                if !pipe_exists(ADMIN_PIPE_NAME) {
                     return ActionOutcome::Failed("MesaStrata service is not running".to_string());
                 }
                 std::thread::spawn(move || {
@@ -375,9 +375,6 @@ mod win_impl {
                             ActionOutcome::Completed("Configuration reload finished".to_string())
                         }
                     } else if wait == WAIT_TIMEOUT {
-                        std::thread::spawn(move || {
-                            let _ = wait_process_exit_code(&handle, INFINITE);
-                        });
                         ActionOutcome::Accepted("Configuration reload in progress".to_string())
                     } else {
                         ActionOutcome::Accepted("Configuration reload requested".to_string())
@@ -390,6 +387,7 @@ mod win_impl {
         }
 
         fn export_recovery(&self, target_dir: &str, include_drivers: bool) -> ActionOutcome {
+            let target_dir = target_dir.trim();
             if !validate_target_dir(target_dir) {
                 return ActionOutcome::Failed("invalid target directory".to_string());
             }
@@ -404,7 +402,8 @@ mod win_impl {
             if self.elevated {
                 let config_path =
                     query_status().map(|st| st.service.config_path).unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
-                std::thread::spawn(move || {
+                let guard = ExportJobGuard::new(Arc::clone(&job), target_owned.clone());
+                if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
                     let result =
                         export_recovery_bundle(Path::new(&config_path), Path::new(&target_owned), include_drivers);
                     let next = match result {
@@ -422,8 +421,10 @@ mod win_impl {
                         }
                         Err(e) => ExportJobState::Failed { target_dir: target_owned, error: format!("{e:#}") },
                     };
-                    *job.lock().unwrap_or_else(|p| p.into_inner()) = next;
-                });
+                    guard.complete(next);
+                }) {
+                    return ActionOutcome::Failed(format!("failed to start export worker: {e}"));
+                }
                 return ActionOutcome::Accepted(format!("Exporting recovery media to {target_dir}"));
             }
 
@@ -437,13 +438,26 @@ mod win_impl {
                 }
             };
 
-            let mut args = vec!["export-recovery", "--to", target_dir];
+            let non_default_cfg = query_status()
+                .ok()
+                .map(|st| st.service.config_path)
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(DEFAULT_CONFIG_PATH));
+            let config_arg = non_default_cfg.as_deref().map(|p| format!("--config={p}"));
+            let to_arg = format!("--to={target_dir}");
+            let mut args: Vec<&str> = Vec::with_capacity(4);
+            if let Some(cfg_arg) = config_arg.as_deref() {
+                args.push(cfg_arg);
+            }
+            args.push("export-recovery");
+            args.push(&to_arg);
             if !include_drivers {
                 args.push("--no-drivers");
             }
+
             match shell_execute_elevated(&cli, &args, SW_HIDE) {
                 Ok(Some(handle)) => {
-                    std::thread::spawn(move || {
+                    let guard = ExportJobGuard::new(Arc::clone(&job), target_owned.clone());
+                    if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
                         let next = match wait_process_exit_code(&handle, INFINITE) {
                             Some(0) => ExportJobState::Done {
                                 target_dir: target_owned.clone(),
@@ -458,8 +472,10 @@ mod win_impl {
                                 error: "unable to retrieve strata export-recovery exit status".to_string(),
                             },
                         };
-                        *job.lock().unwrap_or_else(|p| p.into_inner()) = next;
-                    });
+                        guard.complete(next);
+                    }) {
+                        return ActionOutcome::Failed(format!("failed to watch export worker: {e}"));
+                    }
                     ActionOutcome::Accepted(format!("Elevated recovery export started for {target_dir}"))
                 }
                 Ok(None) => {

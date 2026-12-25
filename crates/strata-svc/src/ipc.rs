@@ -147,9 +147,10 @@ pub struct DriverVolumeInfo {
     pub partition: Option<String>,
     pub volume: String,
     pub state: String,
-    pub generation: u64,
+    pub instance_id: u64,
+    pub block_count: u64,
     pub epoch_id: u64,
-    pub dirty_blocks: u64,
+    pub flush_seq: u64,
     pub size_bytes: u64,
 }
 
@@ -588,9 +589,10 @@ impl CliResp {
                 .opt_str(v.partition.as_deref(), NAME_MAX)
                 .str(&v.volume, VOLUME_MAX)
                 .str(&v.state, STATE_MAX)
-                .u64(v.generation)
+                .u64(v.instance_id)
+                .u64(v.block_count)
                 .u64(v.epoch_id)
-                .u64(v.dirty_blocks)
+                .u64(v.flush_seq)
                 .u64(v.size_bytes)
                 .finish(),
             CliResp::ActivityEvent(ev) => Enc::new(11)
@@ -653,9 +655,10 @@ impl CliResp {
                 partition: d.opt_str(NAME_MAX)?,
                 volume: d.str(VOLUME_MAX)?,
                 state: d.str(STATE_MAX)?,
-                generation: d.u64()?,
+                instance_id: d.u64()?,
+                block_count: d.u64()?,
                 epoch_id: d.u64()?,
-                dirty_blocks: d.u64()?,
+                flush_seq: d.u64()?,
                 size_bytes: d.u64()?,
             }),
             11 => CliResp::ActivityEvent(ActivityEvent {
@@ -1053,9 +1056,10 @@ mod tests {
                 partition: None,
                 volume: r"C:\".into(),
                 state: "tracking".into(),
-                generation: 1,
+                instance_id: 1,
+                block_count: 16_384,
                 epoch_id: 2,
-                dirty_blocks: 0,
+                flush_seq: 5,
                 size_bytes: 1 << 30,
             }),
             CliResp::ActivityEvent(ActivityEvent {
@@ -1180,9 +1184,10 @@ mod tests {
             partition: Some(max_name.clone()),
             volume: max_vol.clone(),
             state: max_state.clone(),
-            generation: u64::MAX,
+            instance_id: u64::MAX,
+            block_count: u64::MAX,
             epoch_id: u64::MAX,
-            dirty_blocks: u64::MAX,
+            flush_seq: u64::MAX,
             size_bytes: u64::MAX,
         };
         let worst_event = ActivityEvent {

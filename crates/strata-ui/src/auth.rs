@@ -57,13 +57,13 @@ impl AuthManager {
         self.csrf_token.as_str()
     }
 
-    pub fn mint_launch_token(&self) -> String {
+    pub fn mint_launch_token(&self) -> anyhow::Result<Zeroizing<String>> {
         self.mint_launch_token_at(Instant::now())
     }
 
-    pub(crate) fn mint_launch_token_at(&self, now: Instant) -> String {
-        let secret = SecretToken::generate().expect("OS CSPRNG unavailable");
-        let minted = secret.as_str().to_string();
+    pub(crate) fn mint_launch_token_at(&self, now: Instant) -> anyhow::Result<Zeroizing<String>> {
+        let secret = SecretToken::generate()?;
+        let minted = Zeroizing::new(secret.as_str().to_string());
         let mut queue = self.launch_tokens.lock().unwrap_or_else(|p| p.into_inner());
         prune_expired(&mut queue, now);
         while queue.len() >= MAX_LAUNCH_TOKENS {
@@ -71,14 +71,14 @@ impl AuthManager {
             queue.pop_front();
         }
         queue.push_back(LaunchToken { token: secret, expires_at: now + LAUNCH_TOKEN_TTL });
-        minted
+        Ok(minted)
     }
 
-    pub fn exchange_launch_token(&self, token: &str) -> Option<String> {
+    pub fn exchange_launch_token(&self, token: &str) -> Option<Zeroizing<String>> {
         self.exchange_launch_token_at(token, Instant::now())
     }
 
-    pub(crate) fn exchange_launch_token_at(&self, token: &str, now: Instant) -> Option<String> {
+    pub(crate) fn exchange_launch_token_at(&self, token: &str, now: Instant) -> Option<Zeroizing<String>> {
         let mut queue = self.launch_tokens.lock().unwrap_or_else(|p| p.into_inner());
         prune_expired(&mut queue, now);
 
@@ -91,7 +91,7 @@ impl AuthManager {
         }
         let idx = matched_idx?;
         let _consumed = queue.remove(idx);
-        Some(self.session_token.as_str().to_string())
+        Some(Zeroizing::new(self.session_token.as_str().to_string()))
     }
 
     pub fn validate_session(&self, cookie_header: Option<&str>) -> bool {
@@ -177,20 +177,19 @@ mod tests {
         let auth = AuthManager::new().unwrap();
         let t0 = Instant::now();
 
-        let tok = auth.mint_launch_token_at(t0);
+        let tok = auth.mint_launch_token_at(t0).unwrap();
         assert_eq!(tok.len(), 64);
         let session = auth.exchange_launch_token_at(&tok, t0 + Duration::from_secs(1)).unwrap();
         assert_eq!(session.len(), 64);
         assert!(auth.exchange_launch_token_at(&tok, t0 + Duration::from_secs(2)).is_none());
 
-        let expired = auth.mint_launch_token_at(t0);
+        let expired = auth.mint_launch_token_at(t0).unwrap();
         assert!(auth.exchange_launch_token_at(&expired, t0 + LAUNCH_TOKEN_TTL).is_none());
 
-        // Minting more than `MAX_LAUNCH_TOKENS` evicts the oldest token.
-        let oldest = auth.mint_launch_token_at(t0);
-        let mut newest = String::new();
+        let oldest = auth.mint_launch_token_at(t0).unwrap();
+        let mut newest = Zeroizing::new(String::new());
         for _ in 0..MAX_LAUNCH_TOKENS {
-            newest = auth.mint_launch_token_at(t0);
+            newest = auth.mint_launch_token_at(t0).unwrap();
         }
         assert!(auth.exchange_launch_token_at(&oldest, t0 + Duration::from_secs(1)).is_none());
         assert!(auth.exchange_launch_token_at(&newest, t0 + Duration::from_secs(1)).is_some());
@@ -199,7 +198,7 @@ mod tests {
     #[test]
     fn host_cookie_and_csrf_checks_enforce_exact_loopback_origin() {
         let auth = AuthManager::new().unwrap();
-        let tok = auth.mint_launch_token();
+        let tok = auth.mint_launch_token().unwrap();
         let sess = auth.exchange_launch_token(&tok).unwrap();
 
         assert!(validate_host(Some("127.0.0.1:43210"), 43210));
@@ -208,7 +207,7 @@ mod tests {
         assert!(!validate_host(Some("127.0.0.1:43211"), 43210));
         assert!(!validate_host(None, 43210));
 
-        let header = format!("foo=bar; {SESSION_COOKIE_NAME}={sess}; theme=dark");
+        let header = format!("foo=bar; {SESSION_COOKIE_NAME}={}; theme=dark", sess.as_str());
         assert_eq!(extract_session_cookie(Some(&header)), Some(sess.as_str()));
         assert!(auth.validate_session(Some(&header)));
         assert!(!auth.validate_session(Some("strata_session=deadbeef")));

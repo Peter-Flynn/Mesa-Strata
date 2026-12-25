@@ -36,7 +36,6 @@ use crate::tracker::{ChangeMap, PersistedCbtState};
 pub type ProgressCallback<'a> = &'a dyn Fn(BackupProgress);
 
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(250);
-const PROGRESS_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
 #[cfg(windows)]
 fn emit_phase(
@@ -71,10 +70,34 @@ fn dirty_work_bytes(dirty: &BlockMask, logical_size: u64, block_size: u32) -> u6
     let tail = block_len(logical_size, block_size, n_blocks - 1) as u64;
     if tail < bs && dirty.get(n_blocks - 1) {
         count = count.saturating_sub(1);
-        count.saturating_mul(bs).saturating_add(tail)
+        count.saturating_mul(bs).saturating_add(tail).min(logical_size)
     } else {
         count.saturating_mul(bs).min(logical_size)
     }
+}
+
+fn can_use_cbt(
+    change_map: &ChangeMap,
+    in_progress: bool,
+    server_gen: u64,
+    head_snapshot: Option<&str>,
+    expected_cbt: Option<&PersistedCbtState>,
+) -> bool {
+    let Some(expected) = expected_cbt else {
+        return false;
+    };
+    let Some(expected_head) = expected.head_snapshot.as_deref().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(server_head) = head_snapshot.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !change_map.full_resync
+        && !in_progress
+        && server_gen > 0
+        && expected.server_gen == server_gen
+        && server_head == expected_head
+        && change_map.allocated_blocks.is_some()
 }
 
 struct ProgressTracker<'a> {
@@ -82,7 +105,6 @@ struct ProgressTracker<'a> {
     last_emit: Option<Instant>,
     last_phase: Option<BackupPhase>,
     last_partition: Option<String>,
-    last_bytes_done: u64,
     phase: BackupPhase,
     bytes_done: u64,
     bytes_total: u64,
@@ -98,7 +120,6 @@ impl<'a> ProgressTracker<'a> {
             last_emit: None,
             last_phase: None,
             last_partition: None,
-            last_bytes_done: 0,
             phase: BackupPhase::Preparing,
             bytes_done: 0,
             bytes_total,
@@ -116,7 +137,6 @@ impl<'a> ProgressTracker<'a> {
         self.last_emit = Some(Instant::now());
         self.last_phase = Some(self.phase);
         self.last_partition = self.active_partition.clone();
-        self.last_bytes_done = done;
         cb(BackupProgress {
             phase: self.phase,
             bytes_done: done,
@@ -141,11 +161,7 @@ impl<'a> ProgressTracker<'a> {
         }
         let phase_or_part_changed =
             self.last_phase != Some(self.phase) || self.last_partition.as_deref() != self.active_partition.as_deref();
-        let done = self.bytes_done.min(self.bytes_total);
-        if phase_or_part_changed
-            || done.saturating_sub(self.last_bytes_done) >= PROGRESS_MIN_BYTES
-            || self.last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_MIN_INTERVAL)
-        {
+        if phase_or_part_changed || self.last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_MIN_INTERVAL) {
             self.emit_now();
         }
     }
@@ -850,7 +866,9 @@ where
     let bs = u64::from(block_size);
     let mut sink = SessionResyncSink { session };
     let mut batcher = BlockWriteBatcher::new(&mut sink, block_size, n_blocks, checkpoint_bytes)?;
+    const PROGRESS_BLOCK_STRIDE: u64 = 64;
     let mut done_in_part = 0u64;
+    let mut blocks_since_check = 0u64;
 
     for blk in dirty_blocks.iter_set() {
         if blk >= n_blocks {
@@ -873,11 +891,15 @@ where
         }
 
         done_in_part = done_in_part.saturating_add(blk_len as u64);
-        let st = batcher.stats();
-        tracker.bytes_done = base_bytes.saturating_add(done_in_part);
-        tracker.blocks_sent = base_sent.saturating_add(st.blocks_sent);
-        tracker.blocks_discarded = base_discarded.saturating_add(st.blocks_discarded);
-        tracker.emit_throttled();
+        blocks_since_check += 1;
+        if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
+            blocks_since_check = 0;
+            let st = batcher.stats();
+            tracker.bytes_done = base_bytes.saturating_add(done_in_part);
+            tracker.blocks_sent = base_sent.saturating_add(st.blocks_sent);
+            tracker.blocks_discarded = base_discarded.saturating_add(st.blocks_discarded);
+            tracker.emit_throttled();
+        }
     }
 
     let stats = batcher.finish()?;
@@ -949,13 +971,7 @@ where
     let expected_head = expected_cbt.and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
     let (server_gen, head_snapshot, in_progress) = session.begin_block_backup(source_name, geometry, expected_gen)?;
 
-    let use_cbt = !change_map.full_resync
-        && !in_progress
-        && server_gen > 0
-        && expected_gen == Some(server_gen)
-        && expected_head.is_some()
-        && head_snapshot.as_deref() == expected_head
-        && change_map.allocated_blocks.is_some();
+    let use_cbt = can_use_cbt(&change_map, in_progress, server_gen, head_snapshot.as_deref(), expected_cbt);
 
     if !change_map.full_resync && !use_cbt {
         log::info!(
@@ -1163,15 +1179,13 @@ where
     let planned_work: Vec<u64> = partitions
         .iter()
         .map(|p| {
-            let expected_cbt_ok = !p.change_map.full_resync
-                && !disk_in_progress
-                && server_gen > 0
-                && p.change_map.allocated_blocks.is_some()
-                && p.expected_cbt.as_ref().is_some_and(|c| {
-                    c.server_gen == server_gen
-                        && c.head_snapshot.as_deref().filter(|s| !s.is_empty()) == head_snapshot.as_deref()
-                });
-            if expected_cbt_ok {
+            if can_use_cbt(
+                &p.change_map,
+                disk_in_progress,
+                server_gen,
+                head_snapshot.as_deref(),
+                p.expected_cbt.as_ref(),
+            ) {
                 dirty_work_bytes(&p.change_map.dirty_blocks, p.geometry.size_bytes, p.geometry.block_size)
             } else {
                 p.geometry.size_bytes
@@ -1209,14 +1223,13 @@ where
         let expected_gen = plan.expected_cbt.as_ref().map(|c| c.server_gen);
         let expected_head =
             plan.expected_cbt.as_ref().and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
-        let use_cbt = !plan.change_map.full_resync
-            && !disk_in_progress
-            && !part_in_progress
-            && server_gen > 0
-            && expected_gen == Some(server_gen)
-            && expected_head.is_some()
-            && head_snapshot.as_deref() == expected_head
-            && plan.change_map.allocated_blocks.is_some();
+        let use_cbt = can_use_cbt(
+            &plan.change_map,
+            disk_in_progress || part_in_progress,
+            server_gen,
+            head_snapshot.as_deref(),
+            plan.expected_cbt.as_ref(),
+        );
 
         if !plan.change_map.full_resync && !use_cbt {
             log::info!(
@@ -2728,7 +2741,7 @@ mod tests {
         assert_eq!(out2.stats.blocks_discarded, 4);
         assert!(out2.stats.checkpoints >= 1);
         let ev2 = events2.into_inner().unwrap();
-        // Hot-loop updates on 7 tiny blocks (< 16 MiB, < 250 ms) are throttled down to the
+        // Hot-loop updates on 7 blocks (< 64-block stride, < 250 ms) are throttled down to the
         // immediate Uploading + Committing phase transitions.
         assert_eq!(ev2.first().unwrap().phase, crate::ipc::BackupPhase::Uploading);
         assert_eq!(ev2.last().unwrap().phase, crate::ipc::BackupPhase::Committing);

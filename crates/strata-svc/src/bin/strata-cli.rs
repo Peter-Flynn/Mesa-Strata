@@ -321,7 +321,7 @@ mod win_cli {
     use strata_svc::tracker::ChangeTracker;
     use strata_svc::win::cbt::{KernelCbtClient, KernelCbtTracker, query_driver_status_report};
     use strata_svc::win::{
-        ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, pipe, refusals,
+        ComGuard, ConsoleCtrlGuard, appcontainer, dpapi, enable_privileges, eventlog, flatten_err, pipe, refusals,
         resolve_svc_exe_path, scm,
     };
 
@@ -741,7 +741,7 @@ mod win_cli {
         // Persist updated CBT state only when strata-svc is stopped so standalone runs do not
         // clobber live in-memory daemon state, reloading schedule.json right before writing to
         // preserve concurrent standalone runs for other sources.
-        let svc_stopped = !pipe::admin_pipe_exists(ADMIN_PIPE_NAME);
+        let svc_stopped = !pipe::pipe_exists(ADMIN_PIPE_NAME);
 
         let out = match backup_res {
             Ok(out) => out,
@@ -1089,10 +1089,6 @@ mod win_cli {
         }
     }
 
-    fn flatten_err(e: &anyhow::Error) -> String {
-        format!("{e:#}").replace(['\r', '\n'], " ")
-    }
-
     fn cmd_driver_status(config_path: &Path, json: bool) -> anyhow::Result<()> {
         let (cfg, cfg_err) = match SvcConfig::load(config_path) {
             Ok(c) => (Some(c), None),
@@ -1102,7 +1098,10 @@ mod win_cli {
         let report = query_driver_status_report(cfg.as_ref());
         if !report.summary.available {
             if let Some(err) = &report.summary.error {
-                bail!("opening strata-drv control device (requires Administrator privileges): {err}");
+                if report.access_denied {
+                    bail!("opening strata-drv control device (requires Administrator privileges): {err}");
+                }
+                bail!("querying strata-drv control device: {err}");
             }
             if json {
                 let snap = DriverStatusSnapshot { driver: report.summary, volumes: Vec::new() };
@@ -1155,12 +1154,12 @@ mod win_cli {
                 None => row.info.source.clone(),
             };
             let nt = row.nt_device.as_deref().unwrap_or("-");
-            let (inst, epoch, size, flushes) = if let Some(flush_seq) = row.flush_seq {
+            let (inst, epoch, size, flushes) = if row.queried {
                 (
-                    row.info.generation.to_string(),
+                    row.info.instance_id.to_string(),
                     row.info.epoch_id.to_string(),
                     row.info.size_bytes.to_string(),
-                    flush_seq.to_string(),
+                    row.info.flush_seq.to_string(),
                 )
             } else {
                 ("-".into(), "-".into(), "-".into(), "-".into())

@@ -228,6 +228,10 @@ pub fn format_hresult(hr: HRESULT) -> String {
     format!("0x{:08X}", hr as u32)
 }
 
+pub fn flatten_err(e: &anyhow::Error) -> String {
+    format!("{e:#}").replace(['\r', '\n'], " ")
+}
+
 pub fn resolve_svc_exe_path() -> anyhow::Result<std::path::PathBuf> {
     let cur_exe = std::env::current_exe().context("resolving current executable path")?;
     if cur_exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("strata-svc.exe")) {

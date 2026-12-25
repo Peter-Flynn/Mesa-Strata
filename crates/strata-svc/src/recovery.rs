@@ -4,9 +4,9 @@
 //! with `strata-restore.exe`, non-secret `recovery.json` (matching `strata-restore`'s exact
 //! `RecoveryConfig` schema), and optional Windows third-party driver export via `pnputil.exe`.
 
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(windows)]
 use anyhow::bail;
@@ -80,6 +80,31 @@ fn has_windows_drive_prefix(s: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
+fn is_unc_or_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let b = raw.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+}
+
+fn strip_trailing_seps(path: &Path) -> PathBuf {
+    let mut out: PathBuf = path.components().collect();
+    if out.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    if !cfg!(windows)
+        && let Some(s) = out.to_str()
+        && has_windows_drive_prefix(s)
+    {
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        if trimmed.len() == 2 {
+            out = PathBuf::from(format!("{trimmed}\\"));
+        } else {
+            out = PathBuf::from(trimmed);
+        }
+    }
+    out
+}
+
 fn resolve_existing_ancestors(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     // Preserve Windows drive paths verbatim when tested on non-Windows hosts.
@@ -133,7 +158,12 @@ fn normalized_components(path: &Path) -> (bool, Vec<String>) {
             continue;
         }
         if win_style {
-            out.push(seg.to_ascii_lowercase());
+            // Win32 strips trailing dots and spaces from path segments (`Strata.` -> `Strata`).
+            let trimmed = seg.trim_end_matches(['.', ' ']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            out.push(trimmed.to_lowercase());
         } else {
             out.push(seg.to_string());
         }
@@ -157,18 +187,45 @@ fn path_is_same_or_under(candidate: &Path, forbidden: &Path) -> bool {
 }
 
 fn check_not_symlink(path: &Path, label: &str) -> anyhow::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
+    // Strip trailing separators before `symlink_metadata` so `lstat` inspects the link itself
+    // rather than following a trailing `/` or `\` into its target directory.
+    let probe = strip_trailing_seps(path);
+    match fs::symlink_metadata(&probe) {
         Ok(meta) => {
             ensure!(
                 !meta.file_type().is_symlink(),
                 "refusing recovery export {label} {}: symbolic links and junctions are not permitted",
-                path.display()
+                probe.display()
             );
             Ok(Some(meta))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("inspecting {label} {}", path.display())),
+        Err(e) => Err(e).with_context(|| format!("inspecting {label} {}", probe.display())),
     }
+}
+
+fn check_dest_and_ancestors_not_symlink(dest_dir: &Path) -> anyhow::Result<()> {
+    let cleaned = strip_trailing_seps(dest_dir);
+    if !cfg!(windows) && has_windows_drive_prefix(&cleaned.to_string_lossy()) {
+        return Ok(());
+    }
+    let abs = std::path::absolute(&cleaned).unwrap_or(cleaned);
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if let Some(meta) = check_not_symlink(&cur, "destination")? {
+            ensure!(
+                meta.is_dir(),
+                "export destination {} (or ancestor {}) exists and is not a directory",
+                dest_dir.display(),
+                cur.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 const DEFAULT_STRATA_DATA_DIR: &str = r"C:\ProgramData\Strata";
@@ -195,8 +252,66 @@ fn forbidden_export_dirs(cfg: &SvcConfig, config_path: &Path) -> Vec<(&'static s
     if !cfg.state_dir.as_os_str().is_empty() {
         dirs.push(("state directory", cfg.state_dir.clone()));
     }
+    #[cfg(windows)]
+    if let Some(pd) = std::env::var_os("ProgramData").filter(|s| !s.is_empty()) {
+        dirs.push(("Strata ProgramData directory", PathBuf::from(pd).join("Strata")));
+    }
     dirs.push(("default Strata ProgramData directory", PathBuf::from(DEFAULT_STRATA_DATA_DIR)));
     dirs
+}
+
+#[cfg(not(windows))]
+fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(src, dst)
+}
+
+#[cfg(windows)]
+fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let src_w = crate::win::to_wide_os(src.as_os_str());
+    let dst_w = crate::win::to_wide_os(dst.as_os_str());
+    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 paths live for the call.
+    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(crate::win::last_os_error());
+    }
+    Ok(())
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom failed: {e}"))?;
+    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
+    let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
+
+    let copy_res: anyhow::Result<()> = (|| {
+        let mut src_file = File::open(src).with_context(|| format!("opening {}", src.display()))?;
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("creating temp file {}", tmp.display()))?;
+        io::copy(&mut src_file, &mut tmp_file)
+            .with_context(|| format!("copying {} -> {}", src.display(), tmp.display()))?;
+        #[cfg(unix)]
+        if let Ok(meta) = src_file.metadata() {
+            let _ = tmp_file.set_permissions(meta.permissions());
+        }
+        tmp_file.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
+        Ok(())
+    })();
+
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = replace_file(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replacing {} with {}", dst.display(), tmp.display()));
+    }
+    Ok(())
 }
 
 /// Validates destination safety, copies `restore_exe_src` to `<dest_dir>/strata-restore.exe`, and
@@ -212,13 +327,16 @@ pub fn export_recovery_files(
         !raw_dest.is_empty() && !raw_dest.contains(&0),
         "export destination path must be non-empty and contain no NUL"
     );
+    ensure!(
+        !is_unc_or_device_path(dest_dir),
+        "refusing recovery export destination {}: UNC, device (\\\\.\\), and verbatim (\\\\?\\) paths are not permitted",
+        dest_dir.display()
+    );
 
     let bundle_cfg = RecoveryBundleConfig::from_svc_config(cfg)?;
     let recovery_bytes = bundle_cfg.to_json_bytes()?;
 
-    if let Some(meta) = check_not_symlink(dest_dir, "destination")? {
-        ensure!(meta.is_dir(), "export destination {} already exists and is not a directory", dest_dir.display());
-    }
+    check_dest_and_ancestors_not_symlink(dest_dir)?;
 
     for (label, forbidden) in forbidden_export_dirs(cfg, config_path) {
         ensure!(
@@ -227,29 +345,36 @@ pub fn export_recovery_files(
             forbidden.display()
         );
     }
+    if let Some(restore_src_dir) = portable_parent(restore_exe_src) {
+        ensure!(
+            !path_is_same_or_under(dest_dir, &restore_src_dir),
+            "refusing to export recovery bundle into {} (contains source {RESTORE_EXE_NAME}); choose an external drive or separate directory",
+            restore_src_dir.display()
+        );
+    }
 
     let src_meta = fs::metadata(restore_exe_src)
         .with_context(|| format!("locating {RESTORE_EXE_NAME} at {}", restore_exe_src.display()))?;
     ensure!(src_meta.is_file(), "expected {RESTORE_EXE_NAME} at {} to be a regular file", restore_exe_src.display());
 
-    fs::create_dir_all(dest_dir).with_context(|| format!("creating export directory {}", dest_dir.display()))?;
+    let dest_clean = strip_trailing_seps(dest_dir);
+    fs::create_dir_all(&dest_clean).with_context(|| format!("creating export directory {}", dest_clean.display()))?;
 
-    let restore_dst = dest_dir.join(RESTORE_EXE_NAME);
+    let restore_dst = dest_clean.join(RESTORE_EXE_NAME);
     if let Some(meta) = check_not_symlink(&restore_dst, "target binary")? {
         ensure!(meta.is_file(), "target path {} exists and is not a regular file", restore_dst.display());
     }
-    let recovery_dst = dest_dir.join(RECOVERY_JSON_NAME);
+    let recovery_dst = dest_clean.join(RECOVERY_JSON_NAME);
     if let Some(meta) = check_not_symlink(&recovery_dst, "recovery.json")? {
         ensure!(meta.is_file(), "target path {} exists and is not a regular file", recovery_dst.display());
     }
 
-    fs::copy(restore_exe_src, &restore_dst)
-        .with_context(|| format!("copying {} -> {}", restore_exe_src.display(), restore_dst.display()))?;
+    atomic_copy_file(restore_exe_src, &restore_dst)?;
     strata_proto::fs::atomic_write_file(&recovery_dst, &recovery_bytes, 0o644)
         .with_context(|| format!("writing {}", recovery_dst.display()))?;
 
     Ok(RecoveryExportResult {
-        dest_dir: dest_dir.to_path_buf(),
+        dest_dir: dest_clean,
         restore_exe: restore_dst,
         recovery_json: recovery_dst,
         drivers_dir: None,
@@ -280,18 +405,31 @@ fn pnputil_exe_path() -> PathBuf {
 }
 
 #[cfg(windows)]
+fn normalize_pnputil_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // `pnputil.exe` rejects `\\?\` verbatim prefixes on standard-length paths; strip when < MAX_PATH.
+    if let Some(s) = abs.to_str()
+        && let Some(stripped) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"//?/"))
+        && stripped.encode_utf16().count() < 260
+    {
+        return PathBuf::from(stripped);
+    }
+    abs
+}
+
+#[cfg(windows)]
 pub fn export_windows_drivers(dest_dir: &Path) -> anyhow::Result<(PathBuf, Option<String>)> {
     use std::process::{Command, Stdio};
     use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 
-    let drivers_dir = dest_dir.join(RECOVERY_DRIVERS_DIR);
+    let drivers_dir = strip_trailing_seps(dest_dir).join(RECOVERY_DRIVERS_DIR);
     if let Some(meta) = check_not_symlink(&drivers_dir, "drivers directory")? {
         ensure!(meta.is_dir(), "target path {} exists and is not a directory", drivers_dir.display());
     }
     fs::create_dir_all(&drivers_dir)
         .with_context(|| format!("creating drivers export directory {}", drivers_dir.display()))?;
 
-    let abs_drivers = std::path::absolute(&drivers_dir).unwrap_or_else(|_| drivers_dir.clone());
+    let abs_drivers = normalize_pnputil_path(&drivers_dir);
     let pnputil = pnputil_exe_path();
     let output = Command::new(&pnputil)
         .arg("/export-driver")
@@ -331,7 +469,7 @@ pub fn export_recovery_bundle(
     let restore_src = resolve_sibling_restore_exe()?;
     let mut res = export_recovery_files(&cfg, config_path, &restore_src, dest_dir)?;
     if include_drivers {
-        let (drivers_dir, note) = export_windows_drivers(dest_dir)?;
+        let (drivers_dir, note) = export_windows_drivers(&res.dest_dir)?;
         res.drivers_dir = Some(drivers_dir);
         res.drivers_note = note;
     }
@@ -374,15 +512,12 @@ mod tests {
     fn recovery_json_schema_has_no_secrets_and_matches_restore_contract() {
         let base = temp_dir("schema");
         let (cfg, cfg_path) = sample_svc_config(&base);
-        // Deliberately leave `cfg.key_file` absent (or containing sentinel bytes) to prove export
-        // never reads or copies any secret key material.
         fs::write(&cfg.key_file, b"SUPER-SECRET-DO-NOT-EXPORT").unwrap();
 
         let fake_restore = base.join("bin").join(RESTORE_EXE_NAME);
         fs::create_dir_all(fake_restore.parent().unwrap()).unwrap();
         fs::write(&fake_restore, b"MZ-fake-restore-binary").unwrap();
 
-        // Sibling directory sharing prefix `cfg_export` must be permitted.
         let dest = base.join("cfg_export");
         let res = export_recovery_files(&cfg, &cfg_path, &fake_restore, &dest).unwrap();
 
@@ -403,7 +538,6 @@ mod tests {
         parsed.validate().unwrap();
         assert_eq!(parsed.client, cfg.name);
 
-        // No key file was copied into the destination directory.
         assert!(!dest.join("client.key.dpapi").exists());
         let _ = fs::remove_dir_all(&base);
     }
@@ -412,13 +546,14 @@ mod tests {
     fn recovery_export_refuses_protected_directories_and_non_directory_targets() {
         let base = temp_dir("refusal");
         let (cfg, cfg_path) = sample_svc_config(&base);
-        let fake_restore = base.join(RESTORE_EXE_NAME);
-        fs::write(&fake_restore, b"MZ").unwrap();
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_restore = bin_dir.join(RESTORE_EXE_NAME);
+        fs::write(&fake_restore, b"MZ-original").unwrap();
 
         let cfg_dir = cfg_path.parent().unwrap();
         let key_dir = cfg.key_file.parent().unwrap();
 
-        // Refuse config dir, nested subdir, key dir, state dir, and default C:\ProgramData\Strata.
         for bad in [
             cfg_dir.to_path_buf(),
             cfg_dir.join("recovery"),
@@ -427,9 +562,17 @@ mod tests {
             key_dir.join("out"),
             cfg.state_dir.clone(),
             cfg.state_dir.join("bundle"),
+            bin_dir.clone(),
+            bin_dir.join("sub"),
             PathBuf::from(r"C:\ProgramData\Strata"),
             PathBuf::from(r"c:\programdata\strata\recovery"),
             PathBuf::from("C:/ProgramData/Strata/sub"),
+            PathBuf::from(r"C:\ProgramData\Strata."),
+            PathBuf::from(r"C:\ProgramData\Strata \nested"),
+            PathBuf::from(r"\\server\share\recovery"),
+            PathBuf::from(r"\\.\C:\Recovery"),
+            PathBuf::from(r"\\?\C:\Recovery"),
+            PathBuf::from("//server/share/recovery"),
         ] {
             assert!(
                 export_recovery_files(&cfg, &cfg_path, &fake_restore, &bad).is_err(),
@@ -437,19 +580,27 @@ mod tests {
                 bad.display()
             );
         }
+        // Refusing self-target must leave source binary intact.
+        assert_eq!(fs::read(&fake_restore).unwrap(), b"MZ-original");
 
-        // Refuse existing regular file target.
         let file_target = base.join("not-a-dir");
         fs::write(&file_target, b"occupied").unwrap();
         assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &file_target).is_err());
 
-        // Refuse symlink targeting the config directory.
         #[cfg(unix)]
         {
-            let link_target = base.join("link-to-cfg");
-            std::os::unix::fs::symlink(cfg_dir, &link_target).unwrap();
-            assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &link_target).is_err());
-            assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &link_target.join("nested")).is_err());
+            let benign_target = base.join("benign");
+            fs::create_dir_all(&benign_target).unwrap();
+            let link_to_benign = base.join("link-to-benign");
+            std::os::unix::fs::symlink(&benign_target, &link_to_benign).unwrap();
+            let link_with_slash = PathBuf::from(format!("{}/", link_to_benign.display()));
+            assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &link_with_slash).is_err());
+            assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &link_to_benign.join("nested")).is_err());
+
+            let link_to_cfg = base.join("link-to-cfg");
+            std::os::unix::fs::symlink(cfg_dir, &link_to_cfg).unwrap();
+            assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &link_to_cfg).is_err());
+            assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &link_to_cfg.join("nested")).is_err());
         }
 
         let _ = fs::remove_dir_all(&base);

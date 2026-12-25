@@ -8,8 +8,16 @@
   let elevated = false;
   let pollTimer = null;
   let pollInFlight = false;
+  let pendingPollDelay = null;
+  let sessionExpired = false;
+  let exportSubmitInFlight = false;
   let lastState = null;
+  let lastSourcesKey = null;
+  let lastDriverKey = null;
+  let lastEventsKey = null;
   const snapshotDrawers = new Map();
+  const snapshotSeq = new Map();
+  const inFlightBackups = new Set();
 
   const el = {
     healthBadge: document.getElementById('health-badge'),
@@ -105,6 +113,15 @@
     el.toastText.textContent = '';
   }
 
+  function markSessionExpired() {
+    sessionExpired = true;
+    pendingPollDelay = null;
+    clearPollTimer();
+    el.healthBadge.className = 'badge badge-error';
+    el.healthBadge.textContent = 'Session Expired';
+    showToast('error', 'Dashboard session expired. Re-open MesaStrata from the system tray icon.');
+  }
+
   async function apiGet(url) {
     const resp = await fetch(url, {
       method: 'GET',
@@ -112,7 +129,7 @@
       headers: { Accept: 'application/json' },
     });
     if (resp.status === 401) {
-      showToast('error', 'Dashboard session expired. Re-open MesaStrata from the system tray icon.');
+      markSessionExpired();
       throw new Error('unauthorized');
     }
     const data = await resp.json().catch(() => ({}));
@@ -135,7 +152,7 @@
     });
     const data = await resp.json().catch(() => ({}));
     if (resp.status === 401) {
-      showToast('error', 'Dashboard session expired. Re-open MesaStrata from the system tray icon.');
+      markSessionExpired();
       throw new Error('unauthorized');
     }
     if (!resp.ok) {
@@ -190,7 +207,14 @@
     }
   }
 
+  function nextSnapshotSeq(sourceName) {
+    const next = (snapshotSeq.get(sourceName) || 0) + 1;
+    snapshotSeq.set(sourceName, next);
+    return next;
+  }
+
   async function loadSnapshots(sourceName) {
+    const seq = nextSnapshotSeq(sourceName);
     const entry = snapshotDrawers.get(sourceName) || { open: true };
     entry.open = true;
     entry.loading = true;
@@ -201,10 +225,16 @@
     }
     try {
       const data = await apiGet(`/api/snapshots?source=${encodeURIComponent(sourceName)}`);
+      if (snapshotSeq.get(sourceName) !== seq) {
+        return;
+      }
       entry.loading = false;
       entry.elevationRequired = Boolean(data.elevationRequired);
       entry.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
     } catch (err) {
+      if (snapshotSeq.get(sourceName) !== seq) {
+        return;
+      }
       entry.loading = false;
       entry.error = err.message || 'Failed to query snapshots';
     }
@@ -281,6 +311,24 @@
 
   function renderSources(dashboard) {
     const sources = Array.isArray(dashboard.sources) ? dashboard.sources : [];
+    const openDrawers = [];
+    for (const src of sources) {
+      const entry = snapshotDrawers.get(src.name);
+      if (entry && entry.open) {
+        openDrawers.push([src.name, entry]);
+      }
+    }
+    const sourcesKey = JSON.stringify({
+      reachable: Boolean(dashboard.service_reachable),
+      sources,
+      drawers: openDrawers,
+      inFlight: Array.from(inFlightBackups).sort(),
+    });
+    if (sourcesKey === lastSourcesKey) {
+      return;
+    }
+    lastSourcesKey = sourcesKey;
+
     el.sourcesCount.textContent = `${sources.length} configured`;
 
     if (sources.length === 0) {
@@ -364,18 +412,37 @@
       }
 
       const actions = makeEl('div', 'source-actions');
-      const backupBtn = makeEl('button', 'btn btn-primary btn-sm', stateKey === 'running' ? 'Running...' : 'Back Up Now');
+      const isStarting = inFlightBackups.has(src.name);
+      const backupBtn = makeEl(
+        'button',
+        'btn btn-primary btn-sm',
+        stateKey === 'running' ? 'Running...' : (isStarting ? 'Starting...' : 'Back Up Now')
+      );
       backupBtn.type = 'button';
-      backupBtn.disabled = stateKey === 'running';
+      backupBtn.disabled = stateKey === 'running' || isStarting;
       backupBtn.addEventListener('click', async () => {
-        backupBtn.disabled = true;
+        if (inFlightBackups.has(src.name)) {
+          return;
+        }
+        inFlightBackups.add(src.name);
+        if (lastState) {
+          renderSources(lastState.dashboard);
+        } else {
+          backupBtn.disabled = true;
+        }
         try {
           const res = await apiPost('/api/backup', { source: src.name });
           handleActionResponse(res);
           schedulePoll(300);
         } catch (err) {
-          showToast('error', `Backup failed: ${err.message}`);
-          backupBtn.disabled = false;
+          if (err.message !== 'unauthorized') {
+            showToast('error', `Backup failed: ${err.message}`);
+          }
+        } finally {
+          inFlightBackups.delete(src.name);
+          if (lastState) {
+            renderSources(lastState.dashboard);
+          }
         }
       });
       actions.appendChild(backupBtn);
@@ -387,7 +454,9 @@
       snapBtn.addEventListener('click', () => {
         const cur = snapshotDrawers.get(src.name);
         if (cur && cur.open) {
+          nextSnapshotSeq(src.name);
           cur.open = false;
+          cur.loading = false;
           renderSources(lastState ? lastState.dashboard : dashboard);
         } else {
           loadSnapshots(src.name);
@@ -407,8 +476,14 @@
   }
 
   function renderDriver(dashboard) {
-    const drv = dashboard.driver;
+    const drv = dashboard.driver || null;
     const volumes = Array.isArray(dashboard.driver_volumes) ? dashboard.driver_volumes : [];
+    const degradedVolumes = dashboard.service ? (dashboard.service.driver_degraded_volumes || 0) : 0;
+    const driverKey = JSON.stringify({ drv, volumes, degradedVolumes });
+    if (driverKey === lastDriverKey) {
+      return;
+    }
+    lastDriverKey = driverKey;
 
     if (!drv) {
       el.driverBadge.className = 'badge badge-muted';
@@ -419,7 +494,7 @@
         (() => {
           const tr = makeEl('tr');
           const td = makeEl('td', 'empty-cell', 'No driver status available.');
-          td.colSpan = 7;
+          td.colSpan = 9;
           tr.appendChild(td);
           return tr;
         })()
@@ -427,7 +502,12 @@
       return;
     }
 
-    const healthy = drv.available && !drv.disable_tracking && drv.strike_count === 0 && !drv.error;
+    const healthy = drv.available
+      && !drv.disable_tracking
+      && drv.strike_count === 0
+      && !drv.error
+      && !(dashboard.service && dashboard.service.driver_degraded_volumes > 0)
+      && !volumes.some((v) => v.state !== 'tracking' && v.state !== 'resync-only');
     el.driverBadge.className = healthy ? 'badge badge-healthy' : (drv.available ? 'badge badge-warning' : 'badge badge-error');
     el.driverBadge.textContent = healthy ? 'Active' : (drv.available ? 'Degraded' : 'Unavailable');
 
@@ -457,7 +537,7 @@
     if (volumes.length === 0) {
       const tr = makeEl('tr');
       const td = makeEl('td', 'empty-cell', 'No tracked volumes reported.');
-      td.colSpan = 7;
+      td.colSpan = 9;
       tr.appendChild(td);
       el.driverVolumesBody.replaceChildren(tr);
       return;
@@ -477,8 +557,10 @@
           : 'badge badge-warning';
       stateTd.appendChild(makeEl('span', cls, v.state || 'unknown'));
       tr.appendChild(stateTd);
-      tr.appendChild(makeEl('td', null, String(v.generation ?? 0)));
-      tr.appendChild(makeEl('td', null, String(v.dirty_blocks ?? 0)));
+      tr.appendChild(makeEl('td', 'mono', String(v.instance_id ?? 0)));
+      tr.appendChild(makeEl('td', null, String(v.block_count ?? 0)));
+      tr.appendChild(makeEl('td', null, String(v.epoch_id ?? 0)));
+      tr.appendChild(makeEl('td', null, String(v.flush_seq ?? 0)));
       tr.appendChild(makeEl('td', null, formatBytes(v.size_bytes)));
       return tr;
     });
@@ -488,8 +570,10 @@
   function renderExportJob(dashboard) {
     const job = dashboard.export_job || { status: 'idle' };
     const status = String(job.status || 'idle').toLowerCase();
-    el.btnExport.disabled = status === 'running';
-    el.btnExport.textContent = status === 'running' ? 'Exporting...' : 'Export Recovery Media';
+    el.btnExport.disabled = status === 'running' || exportSubmitInFlight;
+    el.btnExport.textContent = status === 'running'
+      ? 'Exporting...'
+      : (exportSubmitInFlight ? 'Starting...' : 'Export Recovery Media');
 
     if (status === 'idle') {
       el.exportStatus.className = 'callout hidden';
@@ -508,6 +592,12 @@
 
   function renderEvents(dashboard) {
     const events = Array.isArray(dashboard.events) ? dashboard.events : [];
+    const eventsKey = JSON.stringify(events);
+    if (eventsKey === lastEventsKey) {
+      return;
+    }
+    lastEventsKey = eventsKey;
+
     el.eventsCount.textContent = `${events.length} recent`;
     if (events.length === 0) {
       const tr = makeEl('tr');
@@ -554,20 +644,32 @@
   }
 
   function schedulePoll(delayMs) {
+    if (sessionExpired) {
+      return;
+    }
+    if (pollInFlight) {
+      if (pendingPollDelay === null || delayMs < pendingPollDelay) {
+        pendingPollDelay = delayMs;
+      }
+      return;
+    }
     clearPollTimer();
     if (document.hidden) {
       return;
     }
     pollTimer = window.setTimeout(() => {
+      pollTimer = null;
       pollState();
     }, delayMs);
   }
 
   async function pollState() {
-    if (pollInFlight || document.hidden) {
+    if (sessionExpired || pollInFlight || document.hidden) {
       return;
     }
+    clearPollTimer();
     pollInFlight = true;
+    pendingPollDelay = null;
     let delay = POLL_IDLE_MS;
     try {
       const state = await apiGet('/api/state');
@@ -588,7 +690,11 @@
       }
     } finally {
       pollInFlight = false;
-      schedulePoll(delay);
+      if (!sessionExpired) {
+        const nextDelay = pendingPollDelay !== null ? Math.min(delay, pendingPollDelay) : delay;
+        pendingPollDelay = null;
+        schedulePoll(nextDelay);
+      }
     }
   }
 
@@ -597,7 +703,9 @@
       const res = await apiPost('/api/open-admin', {});
       handleActionResponse(res);
     } catch (err) {
-      showToast('error', `Unable to open Admin Mode: ${err.message}`);
+      if (err.message !== 'unauthorized') {
+        showToast('error', `Unable to open Admin Mode: ${err.message}`);
+      }
     }
   }
 
@@ -614,7 +722,9 @@
       handleActionResponse(res);
       schedulePoll(250);
     } catch (err) {
-      showToast('error', `Reload failed: ${err.message}`);
+      if (err.message !== 'unauthorized') {
+        showToast('error', `Reload failed: ${err.message}`);
+      }
     } finally {
       el.btnReload.disabled = false;
     }
@@ -622,29 +732,48 @@
 
   el.exportForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    if (exportSubmitInFlight) {
+      return;
+    }
     const targetDir = el.exportDir.value.trim();
     if (!targetDir) {
       showToast('warn', 'Enter a target directory for recovery media export.');
       return;
     }
+    exportSubmitInFlight = true;
     el.btnExport.disabled = true;
+    el.btnExport.textContent = 'Starting...';
+    let cancelled = false;
     try {
       const res = await apiPost('/api/export-recovery', {
         targetDir,
         includeDrivers: el.exportDrivers.checked,
       });
+      cancelled = res.status === 'cancelled' || Boolean(res.cancelled);
       handleActionResponse(res);
       schedulePoll(300);
     } catch (err) {
-      showToast('error', `Recovery export failed: ${err.message}`);
-      el.btnExport.disabled = false;
+      if (err.message !== 'unauthorized') {
+        showToast('error', `Recovery export failed: ${err.message}`);
+      }
+    } finally {
+      exportSubmitInFlight = false;
+      if (cancelled) {
+        el.btnExport.disabled = false;
+        el.btnExport.textContent = 'Export Recovery Media';
+      } else if (lastState) {
+        renderExportJob(lastState.dashboard);
+      } else {
+        el.btnExport.disabled = false;
+        el.btnExport.textContent = 'Export Recovery Media';
+      }
     }
   });
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       clearPollTimer();
-    } else {
+    } else if (!sessionExpired) {
       pollState();
     }
   });

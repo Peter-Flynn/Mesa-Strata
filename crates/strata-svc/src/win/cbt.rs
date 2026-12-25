@@ -15,8 +15,8 @@ use strata_disk::layout::PartitionRole;
 use strata_disk::win::probe::probe_disk_layout;
 use strata_proto::local::sanitize_bounded;
 use windows_sys::Win32::Foundation::{
-    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_REMOVED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND,
-    ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
+    ERROR_ACCESS_DENIED, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_REMOVED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, QueryDosDeviceW};
 
@@ -37,7 +37,7 @@ use crate::config::{SourceTarget, SvcConfig, normalize_volume};
 use crate::ipc::{DriverSummary, DriverVolumeInfo, NAME_MAX, STATE_MAX, SUMMARY_MAX, VOLUME_MAX};
 use crate::tracker::{ArmedEpoch, ChangeMap, ChangeTracker, PersistedCbtState};
 use crate::win::{
-    OwnedHandle, device_io_control, last_win32_error, open_existing_raw, refusals, to_wide, win32_io_error,
+    OwnedHandle, device_io_control, flatten_err, last_win32_error, open_existing_raw, refusals, to_wide, win32_io_error,
 };
 
 // 1 MiB chunk matches `strata_drv.sys`'s `METHOD_OUT_DIRECT` MDL read window.
@@ -988,7 +988,7 @@ impl Drop for KernelCbtTracker {
 pub struct DriverVolumeRow {
     pub info: DriverVolumeInfo,
     pub nt_device: Option<String>,
-    pub flush_seq: Option<u64>,
+    pub queried: bool,
     pub flags_text: String,
 }
 
@@ -997,10 +997,7 @@ pub struct DriverStatusReport {
     pub summary: DriverSummary,
     pub volumes: Vec<DriverVolumeRow>,
     pub raw_info: Option<StrataDriverInfoOut>,
-}
-
-fn flatten_err(e: &anyhow::Error) -> String {
-    format!("{e:#}").replace(['\r', '\n'], " ")
+    pub access_denied: bool,
 }
 
 fn passthrough_note(driver_flags: u32) -> Option<String> {
@@ -1054,13 +1051,14 @@ fn make_error_row(
             partition: partition.map(|p| sanitize_bounded(p, NAME_MAX)),
             volume: sanitize_bounded(volume_display, VOLUME_MAX),
             state: sanitize_bounded(state, STATE_MAX),
-            generation: 0,
+            instance_id: 0,
+            block_count: 0,
             epoch_id: 0,
-            dirty_blocks: 0,
+            flush_seq: 0,
             size_bytes: 0,
         },
         nt_device,
-        flush_seq: None,
+        queried: false,
         flags_text,
     }
 }
@@ -1097,13 +1095,14 @@ fn query_driver_volume_row(
                     partition: partition.map(|p| sanitize_bounded(p, NAME_MAX)),
                     volume: sanitize_bounded(target_display, VOLUME_MAX),
                     state: sanitize_bounded(vstate, STATE_MAX),
-                    generation: v.instance_id,
+                    instance_id: v.instance_id,
+                    block_count: v.block_count,
                     epoch_id: v.current_epoch_id,
-                    dirty_blocks: 0,
+                    flush_seq: v.volsnap_flush_seq,
                     size_bytes: v.volume_size_bytes,
                 },
                 nt_device: Some(nt_name),
-                flush_seq: Some(v.volsnap_flush_seq),
+                queried: true,
                 flags_text: format_volume_flags(v.volume_flags),
             }
         }
@@ -1134,9 +1133,14 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
                 },
                 volumes: Vec::new(),
                 raw_info: None,
+                access_denied: false,
             };
         }
         Err(e) => {
+            let access_denied = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<std::io::Error>())
+                .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32));
             return DriverStatusReport {
                 summary: DriverSummary {
                     available: false,
@@ -1148,6 +1152,7 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
                 },
                 volumes: Vec::new(),
                 raw_info: None,
+                access_denied,
             };
         }
     };
@@ -1166,6 +1171,7 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
                 },
                 volumes: Vec::new(),
                 raw_info: None,
+                access_denied: false,
             };
         }
     };
@@ -1257,7 +1263,7 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
         }
     }
 
-    DriverStatusReport { summary, volumes, raw_info: Some(info) }
+    DriverStatusReport { summary, volumes, raw_info: Some(info), access_denied: false }
 }
 
 pub fn query_driver_status(cfg: Option<&SvcConfig>) -> (DriverSummary, Vec<DriverVolumeInfo>) {

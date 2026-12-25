@@ -96,20 +96,8 @@ pub fn truncate_utf16(s: &str, max_units: usize) -> String {
     if s.encode_utf16().count() <= max_units {
         return s.to_string();
     }
-    if max_units <= 3 {
-        let mut out = String::new();
-        let mut units = 0usize;
-        for ch in s.chars() {
-            let n = ch.len_utf16();
-            if units + n > max_units {
-                break;
-            }
-            out.push(ch);
-            units += n;
-        }
-        return out;
-    }
-    let budget = max_units - 3;
+    let ellipsis = max_units > 3;
+    let budget = if ellipsis { max_units - 3 } else { max_units };
     let mut out = String::new();
     let mut units = 0usize;
     for ch in s.chars() {
@@ -120,7 +108,9 @@ pub fn truncate_utf16(s: &str, max_units: usize) -> String {
         out.push(ch);
         units += n;
     }
-    out.push_str("...");
+    if ellipsis {
+        out.push_str("...");
+    }
     out
 }
 
@@ -202,7 +192,13 @@ impl NotificationTracker {
         let mut current_failures = BTreeMap::new();
         for src in &dashboard.sources {
             if src.state == SourceRunState::Error {
-                let err = src.last_error.clone().unwrap_or_else(|| "backup failed".to_string());
+                let err = src
+                    .last_error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("backup failed")
+                    .to_string();
                 current_failures.insert(src.name.clone(), err);
             }
         }
@@ -215,17 +211,9 @@ impl NotificationTracker {
         self.failing_sources = current_failures;
 
         let drv_reason = driver_warning_reason(dashboard);
-        let new_driver_warning = match &drv_reason {
-            Some(reason) if !self.driver_alert_active => {
-                self.driver_alert_active = true;
-                Some(reason.clone())
-            }
-            Some(_) => None,
-            None => {
-                self.driver_alert_active = false;
-                None
-            }
-        };
+        if drv_reason.is_none() {
+            self.driver_alert_active = false;
+        }
 
         if let Some((name, err)) = new_failure {
             return Some(TrayNotification {
@@ -243,7 +231,10 @@ impl NotificationTracker {
             });
         }
 
-        if let Some(reason) = new_driver_warning {
+        if let Some(reason) = drv_reason
+            && !self.driver_alert_active
+        {
+            self.driver_alert_active = true;
             return Some(TrayNotification {
                 title: truncate_utf16("MesaStrata CBT driver warning", MAX_BALLOON_TITLE_UTF16),
                 body: truncate_utf16(&reason, MAX_BALLOON_BODY_UTF16),
@@ -258,7 +249,7 @@ impl NotificationTracker {
 /// Quotes one argument according to Win32 `CommandLineToArgvW` / MSVCRT parsing rules so
 /// `ShellExecuteExW` passes arbitrary paths safely without ever invoking a shell.
 pub fn quote_win32_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
         return arg.to_string();
     }
     let mut out = String::with_capacity(arg.len() + 2);
@@ -295,7 +286,24 @@ pub fn validate_source_name(name: &str) -> bool {
 }
 
 pub fn validate_target_dir(dir: &str) -> bool {
-    !dir.trim().is_empty() && dir.len() <= MAX_TARGET_DIR_LEN && !dir.chars().any(|c| c == '\0' || c.is_control())
+    if dir.is_empty() || dir.len() > MAX_TARGET_DIR_LEN || dir.trim() != dir {
+        return false;
+    }
+    if dir.chars().any(|c| c == '\0' || c.is_control()) {
+        return false;
+    }
+    let bytes = dir.as_bytes();
+    // Require a rooted local Windows drive path (`X:\...` or `X:/...`), rejecting leading `-`,
+    // relative paths, UNC `\\...`, and device/verbatim prefixes (`\\.\`, `\\?\`).
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || !matches!(bytes[2], b'\\' | b'/') {
+        return false;
+    }
+    for seg in dir[3..].split(['\\', '/']) {
+        if seg.trim_end_matches(' ') == ".." || seg.contains(':') {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -387,16 +395,15 @@ mod tests {
         let healthy = base_dashboard();
         assert!(tracker.update(&healthy).is_none());
 
-        // Transition into source Error emits once, then stays silent on steady-state polls.
         let mut err = base_dashboard();
         err.sources[0].state = SourceRunState::Error;
-        err.sources[0].last_error = Some("connection refused".into());
+        err.sources[0].last_error = Some("   ".into());
         let first = tracker.update(&err).expect("expected error notification");
         assert!(first.is_error);
         assert!(first.title.contains("sys"));
+        assert_eq!(first.body, "backup failed");
         assert!(tracker.update(&err).is_none());
 
-        // Adding a second failing source triggers a fresh alert even while overall health is Error.
         let mut err2 = err.clone();
         err2.sources.push(SourceStatus {
             name: "data".into(),
@@ -409,16 +416,18 @@ mod tests {
             mode: None,
             progress: None,
         });
+        // Simultaneous driver warning must NOT be suppressed while source error is emitted first.
+        err2.driver.as_mut().unwrap().disable_tracking = true;
         let second = tracker.update(&err2).expect("expected second source notification");
         assert!(second.is_error);
         assert!(second.title.contains("data"));
+        let deferred_warn = tracker.update(&err2).expect("driver warning must fire on subsequent poll");
+        assert!(!deferred_warn.is_error);
         assert!(tracker.update(&err2).is_none());
 
-        // Recovery clears failure tracking so a future failure alerts again.
         assert!(tracker.update(&healthy).is_none());
         assert!(tracker.update(&err).is_some());
 
-        // Driver disabled warning is also edge-triggered and resets cleanly.
         assert!(tracker.update(&healthy).is_none());
         let mut drv = base_dashboard();
         drv.driver.as_mut().unwrap().disable_tracking = true;
@@ -438,15 +447,25 @@ mod tests {
         assert_eq!(quote_win32_arg(r#"a"b"#), r#""a\"b""#);
         assert_eq!(quote_win32_arg(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(quote_win32_arg("tab\there"), "\"tab\there\"");
+        assert_eq!(quote_win32_arg("a\u{00A0}b"), "\"a\u{00A0}b\"");
 
         assert!(validate_source_name("sys-1_a"));
         assert!(!validate_source_name("_bad"));
         assert!(!validate_source_name("Bad"));
         assert!(!validate_source_name(""));
         assert!(validate_target_dir(r"E:\Recovery"));
+        assert!(validate_target_dir("e:/Recovery/sub"));
         assert!(!validate_target_dir("   "));
+        assert!(!validate_target_dir(" E:\\Recovery"));
+        assert!(!validate_target_dir("--no-drivers"));
+        assert!(!validate_target_dir(r"\\server\share\out"));
+        assert!(!validate_target_dir(r"\\.\E:\Recovery"));
+        assert!(!validate_target_dir(r"\\?\E:\Recovery"));
+        assert!(!validate_target_dir(r"relative\dir"));
+        assert!(!validate_target_dir(r"E:relative"));
+        assert!(!validate_target_dir(r"E:\Recovery\..\Windows"));
         assert!(!validate_target_dir("E:\\bad\0path"));
         assert!(!validate_target_dir("E:\\bad\npath"));
-        assert!(!validate_target_dir(&"a".repeat(MAX_TARGET_DIR_LEN + 1)));
+        assert!(!validate_target_dir(&format!("E:\\{}", "a".repeat(MAX_TARGET_DIR_LEN))));
     }
 }

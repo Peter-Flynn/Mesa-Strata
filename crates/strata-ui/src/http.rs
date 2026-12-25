@@ -17,7 +17,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ pub const MAX_HEADER_BYTES: usize = 8 * 1024;
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const SHUTDOWN_WAKE_TIMEOUT: Duration = Duration::from_millis(200);
 
 const CSP_HEADER: &str = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -50,6 +51,14 @@ pub struct LoopbackServer {
 
 impl LoopbackServer {
     pub fn start(backend: Arc<dyn UiBackend>, auth: Arc<AuthManager>) -> anyhow::Result<Self> {
+        Self::start_with_io_timeout(backend, auth, IO_TIMEOUT)
+    }
+
+    fn start_with_io_timeout(
+        backend: Arc<dyn UiBackend>,
+        auth: Arc<AuthManager>,
+        io_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         let listener =
             TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).context("binding loopback HTTP listener")?;
         let port = listener.local_addr().context("querying bound loopback port")?.port();
@@ -61,7 +70,7 @@ impl LoopbackServer {
         let handle = thread::Builder::new()
             .name("strata-ui-http".to_string())
             .spawn(move || {
-                accept_loop(listener, port, backend, auth_bg, stopped_bg, active_conns);
+                accept_loop(listener, port, io_timeout, backend, auth_bg, stopped_bg, active_conns);
             })
             .context("spawning loopback HTTP accept thread")?;
 
@@ -72,9 +81,9 @@ impl LoopbackServer {
         self.port
     }
 
-    pub fn launch_url(&self) -> String {
-        let token = self.auth.mint_launch_token();
-        format!("http://127.0.0.1:{}/auth?token={token}", self.port)
+    pub fn launch_url(&self) -> anyhow::Result<Zeroizing<String>> {
+        let token = self.auth.mint_launch_token()?;
+        Ok(Zeroizing::new(format!("http://127.0.0.1:{}/auth?token={}", self.port, token.as_str())))
     }
 
     pub fn shutdown(&self) {
@@ -82,9 +91,23 @@ impl LoopbackServer {
             return;
         }
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-        let _ = TcpStream::connect_timeout(&addr, SHUTDOWN_WAKE_TIMEOUT);
+        let mut woken = false;
+        for attempt in 0..2 {
+            if TcpStream::connect_timeout(&addr, SHUTDOWN_WAKE_TIMEOUT).is_ok() {
+                woken = true;
+                break;
+            }
+            if attempt == 0 {
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
         if let Some(handle) = self.accept_thread.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = handle.join();
+            if woken {
+                let _ = handle.join();
+            } else {
+                // Avoid blocking `WM_CLOSE` past the installer's 5s shutdown window if loopback wake failed.
+                log::warn!("loopback HTTP shutdown wake connect failed; detaching accept thread");
+            }
         }
     }
 }
@@ -121,6 +144,7 @@ impl Drop for ConnGuard {
 fn accept_loop(
     listener: TcpListener,
     port: u16,
+    io_timeout: Duration,
     backend: Arc<dyn UiBackend>,
     auth: Arc<AuthManager>,
     stopped: Arc<AtomicBool>,
@@ -145,7 +169,7 @@ fn accept_loop(
         }
 
         let Some(guard) = ConnGuard::try_acquire(&active_conns) else {
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.set_write_timeout(Some(OVERLOAD_WRITE_TIMEOUT));
             let _ = write_response(
                 &mut stream,
                 &HttpResponse::json(503, "Service Unavailable", r#"{"error":"too many concurrent requests"}"#),
@@ -157,7 +181,7 @@ fn accept_loop(
         let auth = Arc::clone(&auth);
         if let Err(e) = thread::Builder::new().name("strata-ui-conn".to_string()).spawn(move || {
             let _guard = guard;
-            handle_connection(stream, port, &backend, &auth);
+            handle_connection(stream, port, io_timeout, &backend, &auth);
         }) {
             log::warn!("failed to spawn HTTP connection worker: {e}");
         }
@@ -167,13 +191,11 @@ fn accept_loop(
 struct HttpRequest {
     method: String,
     path: String,
-    query: Option<String>,
-    host: Option<String>,
-    cookie: Option<String>,
+    query: Option<Zeroizing<String>>,
+    cookie: Option<Zeroizing<String>>,
     origin: Option<String>,
     sec_fetch_site: Option<String>,
-    csrf: Option<String>,
-    content_length: Option<usize>,
+    csrf: Option<Zeroizing<String>>,
     body: Vec<u8>,
 }
 
@@ -182,12 +204,12 @@ struct HttpResponse {
     reason: &'static str,
     content_type: &'static str,
     extra_headers: Vec<(String, Zeroizing<String>)>,
-    body: Vec<u8>,
+    body: Zeroizing<Vec<u8>>,
 }
 
 impl HttpResponse {
     fn new(status: u16, reason: &'static str, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, reason, content_type, extra_headers: Vec::new(), body: body.into() }
+        Self { status, reason, content_type, extra_headers: Vec::new(), body: Zeroizing::new(body.into()) }
     }
 
     fn json(status: u16, reason: &'static str, body: impl Into<Vec<u8>>) -> Self {
@@ -201,8 +223,8 @@ impl HttpResponse {
         }
     }
 
-    fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.extra_headers.push((name.to_string(), Zeroizing::new(value.into())));
+    fn with_header(mut self, name: &str, value: Zeroizing<String>) -> Self {
+        self.extra_headers.push((name.to_string(), value));
         self
     }
 }
@@ -210,6 +232,7 @@ impl HttpResponse {
 enum ParseError {
     Empty,
     BadRequest(&'static str),
+    RequestTimeout,
     HeadersTooLarge,
     PayloadTooLarge,
     HostForbidden,
@@ -219,20 +242,34 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|idx| idx + 4)
 }
 
-fn read_and_parse_request(stream: &mut TcpStream, port: u16) -> Result<HttpRequest, ParseError> {
-    let mut raw = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
+fn remaining_read_timeout(deadline: Instant) -> Result<Duration, ParseError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(ParseError::RequestTimeout);
+    }
+    Ok(deadline.saturating_duration_since(now).max(Duration::from_millis(1)))
+}
+
+fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duration) -> Result<HttpRequest, ParseError> {
+    let deadline = Instant::now() + io_timeout;
+    let mut raw = Zeroizing::new(Vec::with_capacity(1024));
+    let mut chunk = Zeroizing::new([0u8; 2048]);
+    let mut scan_from = 0usize;
     let header_end = loop {
-        if let Some(end) = find_header_end(&raw) {
+        if let Some(rel) = find_header_end(&raw[scan_from..]) {
+            let end = scan_from + rel;
             if end > MAX_HEADER_BYTES {
                 return Err(ParseError::HeadersTooLarge);
             }
             break end;
         }
+        scan_from = raw.len().saturating_sub(3);
         if raw.len() >= MAX_HEADER_BYTES {
             return Err(ParseError::HeadersTooLarge);
         }
-        match stream.read(&mut chunk) {
+        let rem = remaining_read_timeout(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut *chunk) {
             Ok(0) => {
                 if raw.is_empty() {
                     return Err(ParseError::Empty);
@@ -243,6 +280,9 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16) -> Result<HttpReque
                 raw.extend_from_slice(&chunk[..n]);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(ParseError::RequestTimeout);
+            }
             Err(_) => return Err(ParseError::BadRequest("request read failed")),
         }
     };
@@ -254,6 +294,9 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16) -> Result<HttpReque
     let header_str = std::str::from_utf8(header_bytes).map_err(|_| ParseError::BadRequest("non-UTF-8 headers"))?;
     let mut lines = header_str.split("\r\n");
     let req_line = lines.next().ok_or(ParseError::BadRequest("missing request line"))?;
+    if req_line.bytes().any(|b| b < b' ' || b == 0x7f) {
+        return Err(ParseError::BadRequest("control character in request line"));
+    }
     let mut parts = req_line.split(' ');
     let method = parts.next().ok_or(ParseError::BadRequest("missing method"))?;
     let target = parts.next().ok_or(ParseError::BadRequest("missing target"))?;
@@ -267,15 +310,15 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16) -> Result<HttpReque
     }
 
     let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        Some((p, q)) => (p.to_string(), Some(Zeroizing::new(q.to_string()))),
         None => (target.to_string(), None),
     };
 
     let mut host: Option<String> = None;
-    let mut cookie: Option<String> = None;
+    let mut cookie: Option<Zeroizing<String>> = None;
     let mut origin: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
-    let mut csrf: Option<String> = None;
+    let mut csrf: Option<Zeroizing<String>> = None;
     let mut content_length: Option<usize> = None;
     let mut header_count = 0usize;
 
@@ -284,17 +327,16 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16) -> Result<HttpReque
         if header_count > MAX_HEADERS {
             return Err(ParseError::BadRequest("too many headers"));
         }
-        if line.contains('\r') || line.contains('\n') {
-            return Err(ParseError::BadRequest("bare CR/LF in header"));
+        if line.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
+            return Err(ParseError::BadRequest("control character in header"));
         }
-        let Some((name, val)) = line.split_once(':') else {
+        let Some((name, raw_val)) = line.split_once(':') else {
             return Err(ParseError::BadRequest("malformed header"));
         };
-        let name = name.trim();
-        let val = val.trim();
-        if name.is_empty() || name.bytes().any(|b| b <= b' ') {
+        if name.is_empty() || name.bytes().any(|b| b <= b' ' || b >= 0x7f) {
             return Err(ParseError::BadRequest("invalid header name"));
         }
+        let val = raw_val.trim_matches([' ', '\t']);
 
         if name.eq_ignore_ascii_case("host") {
             if host.is_some() {
@@ -307,7 +349,7 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16) -> Result<HttpReque
                     existing.push_str("; ");
                     existing.push_str(val);
                 }
-                None => cookie = Some(val.to_string()),
+                None => cookie = Some(Zeroizing::new(val.to_string())),
             }
         } else if name.eq_ignore_ascii_case("origin") {
             if origin.is_some() {
@@ -323,10 +365,13 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16) -> Result<HttpReque
             if csrf.is_some() {
                 return Err(ParseError::BadRequest("duplicate X-Strata-Csrf header"));
             }
-            csrf = Some(val.to_string());
+            csrf = Some(Zeroizing::new(val.to_string()));
         } else if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(ParseError::BadRequest("duplicate Content-Length header"));
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ParseError::BadRequest("invalid Content-Length"));
             }
             let parsed = val.parse::<usize>().map_err(|_| ParseError::BadRequest("invalid Content-Length"))?;
             content_length = Some(parsed);
@@ -352,33 +397,27 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16) -> Result<HttpReque
         body.extend_from_slice(&already[..take]);
     }
     while body.len() < want_len {
+        let rem_timeout = remaining_read_timeout(deadline)?;
+        let _ = stream.set_read_timeout(Some(rem_timeout));
         let rem = want_len - body.len();
         let to_read = rem.min(chunk.len());
         match stream.read(&mut chunk[..to_read]) {
             Ok(0) => return Err(ParseError::BadRequest("truncated request body")),
             Ok(n) => body.extend_from_slice(&chunk[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(ParseError::RequestTimeout);
+            }
             Err(_) => return Err(ParseError::BadRequest("request body read failed")),
         }
     }
 
-    Ok(HttpRequest {
-        method: method.to_string(),
-        path,
-        query,
-        host,
-        cookie,
-        origin,
-        sec_fetch_site,
-        csrf,
-        content_length,
-        body,
-    })
+    Ok(HttpRequest { method: method.to_string(), path, query, cookie, origin, sec_fetch_site, csrf, body })
 }
 
-fn percent_decode(s: &str) -> Option<String> {
+fn percent_decode(s: &str) -> Option<Zeroizing<String>> {
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -401,10 +440,16 @@ fn percent_decode(s: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    match String::from_utf8(std::mem::take(&mut *out)) {
+        Ok(decoded) => Some(Zeroizing::new(decoded)),
+        Err(e) => {
+            let _scrub = Zeroizing::new(e.into_bytes());
+            None
+        }
+    }
 }
 
-fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+fn query_param(query: Option<&str>, key: &str) -> Option<Zeroizing<String>> {
     let q = query?;
     for pair in q.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
@@ -532,15 +577,11 @@ fn action_to_response(outcome: ActionOutcome) -> HttpResponse {
 }
 
 fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &AuthManager) -> HttpResponse {
-    if !validate_host(req.host.as_deref(), port) {
-        return HttpResponse::json_value(403, "Forbidden", &ErrorResponse { error: "invalid Host header" });
-    }
-
     if req.path == "/auth" {
         if req.method != "GET" {
             return HttpResponse::json_value(405, "Method Not Allowed", &ErrorResponse { error: "method not allowed" });
         }
-        let Some(token) = query_param(req.query.as_deref(), "token") else {
+        let Some(token) = query_param(req.query.as_deref().map(String::as_str), "token") else {
             return HttpResponse::json_value(401, "Unauthorized", &ErrorResponse { error: "missing launch token" });
         };
         let Some(session) = auth.exchange_launch_token(&token) else {
@@ -550,13 +591,14 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
                 &ErrorResponse { error: "invalid or expired launch token" },
             );
         };
-        let cookie = format!("{SESSION_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/");
+        let cookie =
+            Zeroizing::new(format!("{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/", session.as_str()));
         return HttpResponse::new(303, "See Other", "text/plain; charset=utf-8", Vec::new())
-            .with_header("Location", "/")
+            .with_header("Location", Zeroizing::new("/".to_string()))
             .with_header("Set-Cookie", cookie);
     }
 
-    if !auth.validate_session(req.cookie.as_deref()) {
+    if !auth.validate_session(req.cookie.as_deref().map(String::as_str)) {
         return HttpResponse::json_value(401, "Unauthorized", &ErrorResponse { error: "authentication required" });
     }
 
@@ -575,7 +617,7 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
             )
         }
         ("GET", "/api/snapshots") => {
-            let Some(source) = query_param(req.query.as_deref(), "source") else {
+            let Some(source) = query_param(req.query.as_deref().map(String::as_str), "source") else {
                 return HttpResponse::json_value(400, "Bad Request", &ErrorResponse { error: "missing source" });
             };
             if !validate_source_name(&source) {
@@ -598,7 +640,12 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
             }
         }
         ("POST", "/api/backup" | "/api/reload" | "/api/export-recovery" | "/api/open-admin") => {
-            if !auth.validate_csrf(req.origin.as_deref(), req.sec_fetch_site.as_deref(), req.csrf.as_deref(), port) {
+            if !auth.validate_csrf(
+                req.origin.as_deref(),
+                req.sec_fetch_site.as_deref(),
+                req.csrf.as_deref().map(String::as_str),
+                port,
+            ) {
                 return HttpResponse::json_value(403, "Forbidden", &ErrorResponse { error: "CSRF validation failed" });
             }
             match req.path.as_str() {
@@ -634,14 +681,15 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
                             );
                         }
                     };
-                    if !validate_target_dir(&parsed.target_dir) {
+                    let target_dir = parsed.target_dir.trim();
+                    if !validate_target_dir(target_dir) {
                         return HttpResponse::json_value(
                             400,
                             "Bad Request",
                             &ErrorResponse { error: "invalid target directory" },
                         );
                     }
-                    action_to_response(backend.export_recovery(&parsed.target_dir, parsed.include_drivers))
+                    action_to_response(backend.export_recovery(target_dir, parsed.include_drivers))
                 }
                 "/api/open-admin" => action_to_response(backend.open_admin_dashboard()),
                 _ => unreachable!(),
@@ -652,6 +700,7 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
             "/"
             | "/app.css"
             | "/app.js"
+            | "/favicon.ico"
             | "/api/state"
             | "/api/snapshots"
             | "/api/backup"
@@ -666,21 +715,24 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
 fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
     let mut head = Zeroizing::new(String::with_capacity(512));
     use std::fmt::Write as _;
+    let _ = write!(head, "HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    if resp.status != 204 {
+        let _ = write!(
+            head,
+            "Content-Type: {}\r\n\
+             Content-Length: {}\r\n",
+            resp.content_type,
+            resp.body.len(),
+        );
+    }
     let _ = write!(
         head,
-        "HTTP/1.1 {} {}\r\n\
-         Content-Type: {}\r\n\
-         Content-Length: {}\r\n\
-         Content-Security-Policy: {}\r\n\
+        "Content-Security-Policy: {}\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n",
-        resp.status,
-        resp.reason,
-        resp.content_type,
-        resp.body.len(),
         CSP_HEADER,
     );
     for (name, val) in &resp.extra_headers {
@@ -689,25 +741,30 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
     head.push_str("\r\n");
 
     stream.write_all(head.as_bytes())?;
-    if !resp.body.is_empty() {
+    if resp.status != 204 && !resp.body.is_empty() {
         stream.write_all(&resp.body)?;
     }
     stream.flush()
 }
 
-fn handle_connection(mut stream: TcpStream, port: u16, backend: &Arc<dyn UiBackend>, auth: &AuthManager) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+fn handle_connection(
+    mut stream: TcpStream,
+    port: u16,
+    io_timeout: Duration,
+    backend: &Arc<dyn UiBackend>,
+    auth: &AuthManager,
+) {
+    let _ = stream.set_write_timeout(Some(io_timeout));
     let _ = stream.set_nodelay(true);
 
-    let resp = match read_and_parse_request(&mut stream, port) {
-        Ok(req) => {
-            let _ = req.content_length;
-            dispatch(&req, port, backend, auth)
-        }
+    let resp = match read_and_parse_request(&mut stream, port, io_timeout) {
+        Ok(req) => dispatch(&req, port, backend, auth),
         Err(ParseError::Empty) => return,
         Err(ParseError::HostForbidden) => {
             HttpResponse::json_value(403, "Forbidden", &ErrorResponse { error: "invalid Host header" })
+        }
+        Err(ParseError::RequestTimeout) => {
+            HttpResponse::json_value(408, "Request Timeout", &ErrorResponse { error: "request timed out" })
         }
         Err(ParseError::HeadersTooLarge) => HttpResponse::json_value(
             431,
@@ -861,23 +918,24 @@ mod tests {
         let server = LoopbackServer::start(backend.clone(), auth.clone()).unwrap();
         let port = server.port();
 
-        // 1. Unauthenticated requests rejected with 401 + security headers.
         for path in ["/", "/app.js", "/api/state"] {
             let r = send_raw(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
             assert_eq!(r.status, 401, "expected 401 for {path}");
             assert_security_headers(&r);
         }
 
-        // 2. Host mismatch blocked with 403 even with a valid launch token.
-        let launch_tok = auth.mint_launch_token();
-        let bad_host =
-            send_raw(port, &format!("GET /auth?token={launch_tok} HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"));
+        let launch_tok = auth.mint_launch_token().unwrap();
+        let bad_host = send_raw(
+            port,
+            &format!("GET /auth?token={} HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n", launch_tok.as_str()),
+        );
         assert_eq!(bad_host.status, 403);
         assert_security_headers(&bad_host);
 
-        // 3. Valid launch token exchanges once for session cookie; replay returns 401.
-        let auth_ok =
-            send_raw(port, &format!("GET /auth?token={launch_tok} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        let auth_ok = send_raw(
+            port,
+            &format!("GET /auth?token={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n", launch_tok.as_str()),
+        );
         assert_eq!(auth_ok.status, 303);
         assert_eq!(auth_ok.header("location"), Some("/"));
         let set_cookie = auth_ok.header("set-cookie").expect("Set-Cookie missing");
@@ -887,20 +945,20 @@ mod tests {
         assert!(set_cookie.contains("Path=/"));
         assert_security_headers(&auth_ok);
 
-        let replay =
-            send_raw(port, &format!("GET /auth?token={launch_tok} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        let replay = send_raw(
+            port,
+            &format!("GET /auth?token={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n", launch_tok.as_str()),
+        );
         assert_eq!(replay.status, 401);
 
         let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
 
-        // Host mismatch still returns 403 even with a valid session cookie.
         let bad_host_cookie = send_raw(
             port,
             &format!("GET /api/state HTTP/1.1\r\nHost: evil.example:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
         );
         assert_eq!(bad_host_cookie.status, 403);
 
-        // 4. Authenticated GET /api/state + static assets + /api/snapshots.
         let state_r = send_raw(
             port,
             &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
@@ -917,6 +975,21 @@ mod tests {
         assert_eq!(idx_r.status, 200);
         assert_eq!(idx_r.header("content-type"), Some("text/html; charset=utf-8"));
         assert_security_headers(&idx_r);
+
+        let fav_r = send_raw(
+            port,
+            &format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
+        );
+        assert_eq!(fav_r.status, 204);
+        assert_eq!(fav_r.header("content-length"), None);
+        assert!(fav_r.body.is_empty());
+        assert_security_headers(&fav_r);
+
+        let fav_post = send_raw(
+            port,
+            &format!("POST /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\n\r\n"),
+        );
+        assert_eq!(fav_post.status, 405);
 
         let snaps_r = send_raw(
             port,
@@ -937,7 +1010,6 @@ mod tests {
         );
         assert_eq!(bad_snap.status, 400);
 
-        // 5. CSRF enforcement on POST /api/backup.
         let body = r#"{"source":"sys"}"#;
         let missing_csrf = send_raw(
             port,
@@ -975,7 +1047,6 @@ mod tests {
         );
         assert_eq!(bad_fetch_site.status, 403);
 
-        // 6. Valid POST mutations and invalid source validation.
         let post_ok = |path: &str, payload: &str| {
             send_raw(
                 port,
@@ -999,13 +1070,21 @@ mod tests {
         assert_security_headers(&reload_ok);
         assert_eq!(backend.reloads.load(Ordering::Relaxed), 1);
 
-        let export_ok = post_ok("/api/export-recovery", r#"{"targetDir":"E:\\StrataRecovery","includeDrivers":false}"#);
+        let export_ok =
+            post_ok("/api/export-recovery", r#"{"targetDir":"  E:\\StrataRecovery  ","includeDrivers":false}"#);
         assert_eq!(export_ok.status, 202);
         assert_security_headers(&export_ok);
         assert_eq!(backend.exports.lock().unwrap().as_slice(), &[(r"E:\StrataRecovery".to_string(), false)]);
 
-        let bad_export = post_ok("/api/export-recovery", r#"{"targetDir":"   ","includeDrivers":true}"#);
-        assert_eq!(bad_export.status, 400);
+        for bad_dir in [
+            r#"{"targetDir":"   ","includeDrivers":true}"#,
+            r#"{"targetDir":"\\\\server\\share\\rec","includeDrivers":true}"#,
+            r#"{"targetDir":"relative\\dir","includeDrivers":true}"#,
+            r#"{"targetDir":"--config=C:\\evil","includeDrivers":true}"#,
+        ] {
+            let r = post_ok("/api/export-recovery", bad_dir);
+            assert_eq!(r.status, 400, "expected 400 for {bad_dir}");
+        }
 
         let open_admin = post_ok("/api/open-admin", "{}");
         assert_eq!(open_admin.status, 202);
@@ -1013,12 +1092,11 @@ mod tests {
 
         server.shutdown();
 
-        // 7. Unelevated backend reports elevationRequired for snapshot queries.
         let std_auth = Arc::new(AuthManager::new().unwrap());
         let std_server = LoopbackServer::start(Arc::new(MockBackend::new(false)), std_auth.clone()).unwrap();
         let sp = std_server.port();
-        let tok = std_auth.mint_launch_token();
-        let r = send_raw(sp, &format!("GET /auth?token={tok} HTTP/1.1\r\nHost: 127.0.0.1:{sp}\r\n\r\n"));
+        let tok = std_auth.mint_launch_token().unwrap();
+        let r = send_raw(sp, &format!("GET /auth?token={} HTTP/1.1\r\nHost: 127.0.0.1:{sp}\r\n\r\n", tok.as_str()));
         assert_eq!(r.status, 303);
         let c = r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
         let snaps = send_raw(
@@ -1029,5 +1107,40 @@ mod tests {
         let snaps_json: serde_json::Value = serde_json::from_str(&snaps.body).unwrap();
         assert_eq!(snaps_json["elevationRequired"], true);
         std_server.shutdown();
+    }
+
+    #[test]
+    fn strict_http_parser_and_slowloris_deadline() {
+        let backend = Arc::new(MockBackend::new(true));
+        let auth = Arc::new(AuthManager::new().unwrap());
+        let server = LoopbackServer::start_with_io_timeout(backend, auth, Duration::from_millis(200)).unwrap();
+        let port = server.port();
+
+        // Reject obs-fold, space-before-colon, and signed Content-Length.
+        for bad_req in [
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n Folded: value\r\n\r\n"),
+            format!("GET / HTTP/1.1\r\nHost : 127.0.0.1:{port}\r\n\r\n"),
+            format!("POST /api/reload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: +10\r\n\r\n0123456789"),
+        ] {
+            let r = send_raw(port, &bad_req);
+            assert_eq!(r.status, 400, "expected 400 for {bad_req:?}");
+        }
+
+        // Slow-drip headers past the end-to-end deadline must time out with 408.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(40));
+            if stream.write_all(b"X-Drip: a\r\n").is_err() {
+                break;
+            }
+        }
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        assert!(text.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "unexpected reply: {text:?}");
+
+        server.shutdown();
     }
 }

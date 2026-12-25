@@ -41,6 +41,7 @@ fn run(_args: Args) -> anyhow::Result<()> {
 }
 
 fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse();
     if let Err(e) = run(args) {
         log::error!("strata-ui failed: {e:#}");

@@ -181,6 +181,22 @@ impl PersistedScheduleState {
     }
 }
 
+/// Loads persisted `schedule.json` during Standby -> Active activation. Returns
+/// `(persisted, should_persist, load_error)`: when `schedule.json` exists but is unreadable,
+/// `should_persist` is `false` so callers preserve the on-disk file instead of clobbering it.
+pub fn prepare_reload_persisted(
+    was_standby: bool,
+    state_dir: &Path,
+) -> (Option<PersistedScheduleState>, bool, Option<anyhow::Error>) {
+    if !was_standby {
+        return (None, true, None);
+    }
+    match PersistedScheduleState::load(state_dir) {
+        Ok(st) => (Some(st), true, None),
+        Err(e) => (None, false, Some(e)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRuntimeStatus {
     pub name: String,
@@ -840,7 +856,7 @@ mod win_daemon {
 
     use super::{
         BeginRunError, DaemonOps, PersistedScheduleState, ServiceState, StatusOps, dispatch_cli_request,
-        dispatch_status_request, summarize_driver_volumes,
+        dispatch_status_request, prepare_reload_persisted, summarize_driver_volumes,
     };
     use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError, SourceSummary};
     use crate::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
@@ -852,7 +868,7 @@ mod win_daemon {
     use crate::tracker::ChangeTracker;
     use crate::win::cbt::{KernelCbtClient, KernelCbtTracker, query_driver_status};
     use crate::win::eventlog::EventLogger;
-    use crate::win::{ComGuard, appcontainer, dpapi, enable_privileges, pipe};
+    use crate::win::{ComGuard, OwnedHandle, appcontainer, dpapi, enable_privileges, pipe};
 
     const SCHEDULER_POLL_MAX: Duration = Duration::from_millis(500);
     const STATUS_PIPE_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -906,6 +922,8 @@ mod win_daemon {
     struct DaemonRuntime<'a> {
         config_path: PathBuf,
         inner: Mutex<RuntimeInner>,
+        // Serializes `reload_config` (lock order: `reload_lock` -> `persist_lock` -> `inner`).
+        reload_lock: Mutex<()>,
         // Serializes `schedule.json` atomic saves (lock order: `persist_lock` -> `inner`) so
         // concurrent completions/reloads cannot overwrite a newer state snapshot with an older one.
         persist_lock: Mutex<()>,
@@ -957,9 +975,14 @@ mod win_daemon {
         fn run_backup_inner(&self, source: &str, scheduled: bool) -> anyhow::Result<Option<BlockBackupOutcome>> {
             let (cfg_snap, seed_snap, run_identity, prev_cbt, prev_partition_cbt) = {
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !rt.state.is_configured() {
+                    bail!("MesaStrata service is in Standby mode (run 'strata init' first)");
+                }
+                // Validate key availability BEFORE `try_begin_run` so a missing seed cannot leave
+                // `source` marked running with no `RunningGuard` to clear it.
+                let seed = rt.seed.clone().context("MesaStrata service key not loaded (Standby mode)")?;
                 match rt.state.try_begin_run(source) {
                     Ok((cfg, id)) => {
-                        let seed = rt.seed.clone().context("MesaStrata service key not loaded (Standby mode)")?;
                         let persisted = rt.state.source(source).map(|s| &s.persisted);
                         let cbt = persisted.and_then(|p| p.cbt.clone());
                         let part_cbt = persisted.map(|p| p.partition_cbt.clone()).unwrap_or_default();
@@ -1168,23 +1191,15 @@ mod win_daemon {
         }
 
         fn reload_config(&self) -> anyhow::Result<()> {
+            let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
             let new_cfg = SvcConfig::load(&self.config_path)?;
             let new_seed = dpapi::load_key_file(&new_cfg.key_file)?;
             let was_standby = !self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.is_configured();
-            let persisted = if was_standby {
-                match PersistedScheduleState::load(&new_cfg.state_dir) {
-                    Ok(st) => Some(st),
-                    Err(e) => {
-                        self.logger.warn(&format!(
-                            "ignoring unreadable schedule state in {}: {e:#}",
-                            new_cfg.state_dir.display()
-                        ));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+            let (persisted, should_persist, load_err) = prepare_reload_persisted(was_standby, &new_cfg.state_dir);
+            if let Some(e) = load_err {
+                self.logger
+                    .warn(&format!("preserving unreadable schedule state in {}: {e:#}", new_cfg.state_dir.display()));
+            }
             let now = unix_now();
             let src_count = new_cfg.sources.len();
             {
@@ -1199,7 +1214,9 @@ mod win_daemon {
                 rt.state.record_event(now, None, ActivityLevel::Info, None, msg, 0);
             }
             self.invalidate_driver_cache();
-            self.persist_state("schedule state after reload");
+            if should_persist {
+                self.persist_state("schedule state after reload");
+            }
             self.wake_cv.notify_all();
             self.logger.info(&format!("reloaded configuration from {}", self.config_path.display()));
             Ok(())
@@ -1229,18 +1246,23 @@ mod win_daemon {
         client.disconnect_server();
     }
 
-    fn serve_status_client(client: pipe::PipeEnd, runtime: &DaemonRuntime<'_>) {
-        match client.read_frame_with_timeout(STATUS_PIPE_IO_TIMEOUT, &runtime.cancel) {
+    fn serve_status_client(mut client: pipe::PipeEnd, runtime: &DaemonRuntime<'_>) {
+        let deadline = Instant::now() + STATUS_PIPE_IO_TIMEOUT;
+        match client.read_frame_until(deadline, &runtime.cancel) {
             Ok(Some(buf)) => {
                 let resps = match CliReq::decode(&buf) {
                     Ok(req) => dispatch_status_request(req, runtime),
                     Err(e) => vec![CliResp::err(format!("malformed status request: {e}"))],
                 };
                 for resp in resps {
-                    let Ok(wire) = resp.encode() else {
-                        break;
+                    let wire = match resp.encode() {
+                        Ok(w) => w,
+                        Err(e) => {
+                            runtime.logger.warn(&format!("status pipe response encode failed: {e}"));
+                            break;
+                        }
                     };
-                    if let Err(e) = client.write_frame_with_timeout(&wire, STATUS_PIPE_IO_TIMEOUT, &runtime.cancel) {
+                    if let Err(e) = client.write_frame_until(&wire, deadline, &runtime.cancel) {
                         log::debug!("status pipe write ended: {e:#}");
                         break;
                     }
@@ -1256,6 +1278,73 @@ mod win_daemon {
         // Drop (`CloseHandle`) without `DisconnectNamedPipe` so the kernel retains buffered
         // response frames until the client drains them, without blocking on `FlushFileBuffers`.
         drop(client);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pipe_acceptor<'scope, 'env, 'log>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        rt: &'env DaemonRuntime<'log>,
+        active: &'env AtomicUsize,
+        initial_server: OwnedHandle,
+        label: &'static str,
+        max_concurrent: usize,
+        create_next: impl Fn() -> anyhow::Result<OwnedHandle>,
+        on_reject: impl Fn(pipe::PipeEnd, &'env DaemonRuntime<'log>),
+        on_accept: fn(pipe::PipeEnd, &DaemonRuntime<'_>),
+    ) {
+        let mut server = Some(initial_server);
+        while !rt.cancel.load(Ordering::Acquire) {
+            match pipe::accept_pipe_client(&mut server, &rt.cancel) {
+                Ok(None) => break,
+                Ok(Some(client_pipe)) => {
+                    // Allocate a replacement listening instance BEFORE handing off or dropping
+                    // `client_pipe` so the kernel named-pipe object refcount never reaches 0.
+                    while server.is_none() && !rt.cancel.load(Ordering::Acquire) {
+                        match create_next() {
+                            Ok(h) => server = Some(h),
+                            Err(e) => {
+                                rt.logger.error(&format!("{label} pipe instance creation failed: {e:#}"));
+                                let _ = crate::backup::sleep_cancellable(Duration::from_millis(200), Some(&rt.cancel));
+                            }
+                        }
+                    }
+                    if rt.cancel.load(Ordering::Acquire) {
+                        drop(client_pipe);
+                        break;
+                    }
+                    let prev = active.fetch_add(1, Ordering::AcqRel);
+                    if prev >= max_concurrent {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        on_reject(client_pipe, rt);
+                        continue;
+                    }
+                    scope.spawn(move || {
+                        let _guard = ActiveCliGuard(active);
+                        on_accept(client_pipe, rt);
+                    });
+                }
+                Err(e) => {
+                    if rt.cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    rt.logger.warn(&format!("{label} pipe accept error: {e:#}"));
+                    // Create a replacement pipe instance BEFORE dropping the failed handle so
+                    // the kernel pipe object refcount never reaches 0.
+                    match create_next() {
+                        Ok(replacement) => {
+                            server = Some(replacement);
+                        }
+                        Err(ce) => {
+                            rt.logger.error(&format!("{label} pipe replacement creation failed: {ce:#}"));
+                            if let Some(h) = server.as_ref() {
+                                pipe::disconnect_raw_server(h);
+                            }
+                        }
+                    }
+                    let _ = crate::backup::sleep_cancellable(Duration::from_millis(200), Some(&rt.cancel));
+                }
+            }
+        }
     }
 
     fn checkin_cbt_driver(logger: &EventLogger) -> (ActivityLevel, String) {
@@ -1358,6 +1447,7 @@ mod win_daemon {
         let runtime = DaemonRuntime {
             config_path: config_path.to_path_buf(),
             inner: Mutex::new(RuntimeInner { state, seed }),
+            reload_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
             driver_cache: Mutex::new(None),
             wake_lock: Mutex::new(()),
@@ -1380,98 +1470,48 @@ mod win_daemon {
             let rt = &runtime;
             let active = &active_cli;
             scope.spawn(move || {
-                let mut next_server = Some(initial_admin_pipe);
-                while !rt.cancel.load(Ordering::Acquire) {
-                    let server = match next_server.take() {
-                        Some(h) => h,
-                        None => match pipe::create_admin_pipe_instance(ADMIN_PIPE_NAME) {
-                            Ok(h) => h,
-                            Err(e) => {
-                                rt.logger.error(&format!("admin pipe instance creation failed: {e:#}"));
-                                std::thread::sleep(Duration::from_millis(500));
-                                continue;
-                            }
-                        },
-                    };
-                    match pipe::accept_admin_client(server, &rt.cancel) {
-                        Ok(None) => break,
-                        Ok(Some(client_pipe)) => {
-                            next_server = pipe::create_admin_pipe_instance(ADMIN_PIPE_NAME).ok();
-                            let prev = active.fetch_add(1, Ordering::AcqRel);
-                            if prev >= pipe::MAX_CONCURRENT_CLI {
-                                active.fetch_sub(1, Ordering::AcqRel);
-                                let mut rejected = client_pipe.with_cancel(Arc::clone(&rt.cancel));
-                                let _ = send_msg(&mut rejected, &CliResp::err("too many concurrent CLI connections"));
-                                // Drop (`CloseHandle`) without `DisconnectNamedPipe` so the kernel keeps the
-                                // buffered `CliResp::Err` readable by the CLI instead of failing with `ERROR_BROKEN_PIPE`.
-                                drop(rejected);
-                                continue;
-                            }
-                            let cancel_ref = Arc::clone(&rt.cancel);
-                            scope.spawn(move || {
-                                let _guard = ActiveCliGuard(active);
-                                serve_cli_client(client_pipe.with_cancel(cancel_ref), rt);
-                            });
-                        }
-                        Err(e) => {
-                            if rt.cancel.load(Ordering::Acquire) {
-                                break;
-                            }
-                            rt.logger.warn(&format!("admin pipe accept error: {e:#}"));
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                    }
-                }
+                run_pipe_acceptor(
+                    scope,
+                    rt,
+                    active,
+                    initial_admin_pipe,
+                    "admin",
+                    pipe::MAX_CONCURRENT_CLI,
+                    || pipe::create_admin_pipe_instance(ADMIN_PIPE_NAME),
+                    |client_pipe, rt| {
+                        let mut rejected = client_pipe.with_cancel(Arc::clone(&rt.cancel));
+                        let _ = send_msg(&mut rejected, &CliResp::err("too many concurrent CLI connections"));
+                        // Drop (`CloseHandle`) without `DisconnectNamedPipe` so the buffered error stays readable.
+                        drop(rejected);
+                    },
+                    |client_pipe, rt| serve_cli_client(client_pipe.with_cancel(Arc::clone(&rt.cancel)), rt),
+                );
             });
 
             let status_rt = &runtime;
             let status_active = &active_status;
             scope.spawn(move || {
-                let mut next_server = Some(initial_status_pipe);
-                while !status_rt.cancel.load(Ordering::Acquire) {
-                    let server = match next_server.take() {
-                        Some(h) => h,
-                        None => match pipe::create_status_pipe_next(STATUS_PIPE_NAME) {
-                            Ok(h) => h,
-                            Err(e) => {
-                                status_rt.logger.error(&format!("status pipe instance creation failed: {e:#}"));
-                                std::thread::sleep(Duration::from_millis(500));
-                                continue;
-                            }
-                        },
-                    };
-                    match pipe::accept_admin_client(server, &status_rt.cancel) {
-                        Ok(None) => break,
-                        Ok(Some(client_pipe)) => {
-                            next_server = pipe::create_status_pipe_next(STATUS_PIPE_NAME).ok();
-                            let prev = status_active.fetch_add(1, Ordering::AcqRel);
-                            if prev >= pipe::MAX_CONCURRENT_STATUS {
-                                status_active.fetch_sub(1, Ordering::AcqRel);
-                                if let Ok(wire) = CliResp::err("too many concurrent status connections").encode() {
-                                    let _ = client_pipe.write_frame_with_timeout(
-                                        &wire,
-                                        STATUS_PIPE_IO_TIMEOUT,
-                                        &status_rt.cancel,
-                                    );
-                                }
-                                // Drop (`CloseHandle`) without `DisconnectNamedPipe` so the error frame stays readable.
-                                drop(client_pipe);
-                                continue;
-                            }
-                            scope.spawn(move || {
-                                let _guard = ActiveCliGuard(status_active);
-                                serve_status_client(client_pipe, status_rt);
-                            });
+                run_pipe_acceptor(
+                    scope,
+                    status_rt,
+                    status_active,
+                    initial_status_pipe,
+                    "status",
+                    pipe::MAX_CONCURRENT_STATUS,
+                    || pipe::create_status_pipe_next(STATUS_PIPE_NAME),
+                    |mut client_pipe, rt| {
+                        if let Ok(wire) = CliResp::err("too many concurrent status connections").encode() {
+                            let _ = client_pipe.write_frame_until(
+                                &wire,
+                                Instant::now() + STATUS_PIPE_IO_TIMEOUT,
+                                &rt.cancel,
+                            );
                         }
-                        Err(e) => {
-                            if status_rt.cancel.load(Ordering::Acquire) {
-                                break;
-                            }
-                            status_rt.logger.warn(&format!("status pipe accept error: {e:#}"));
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                    }
-                }
+                        // Drop (`CloseHandle`) without `DisconnectNamedPipe` so the buffered error stays readable.
+                        drop(client_pipe);
+                    },
+                    serve_status_client,
+                );
             });
 
             while !runtime.cancel.load(Ordering::Acquire) {
@@ -1902,9 +1942,10 @@ mod tests {
                         partition: None,
                         volume: r"C:\".into(),
                         state: "tracking".into(),
-                        generation: 1,
+                        instance_id: 1,
+                        block_count: 16,
                         epoch_id: 3,
-                        dirty_blocks: 0,
+                        flush_seq: 4,
                         size_bytes: 1_048_576,
                     }],
                 )
@@ -1956,7 +1997,6 @@ mod tests {
         st.record_event(10_000, None, ActivityLevel::Info, None, "started", 0);
         let ops = FakeOps { state: Mutex::new(st), reloads: Mutex::new(0) };
 
-        // Status emits ServiceState + SourceStatus* + ListEnd.
         let status = dispatch_cli_request(CliReq::Status, &ops);
         assert_eq!(status.len(), 4);
         assert!(matches!(status[0], CliResp::ServiceState(ref s) if s.configured && s.driver_tracking_volumes == 2));
@@ -1964,7 +2004,6 @@ mod tests {
         assert!(matches!(status[2], CliResp::SourceStatus(_)));
         assert_eq!(status[3], CliResp::ListEnd);
 
-        // Read-only status dispatcher permits Status, DriverStatus, and RecentEvents...
         assert_eq!(dispatch_status_request(CliReq::Status, &ops), status);
         let drv = dispatch_status_request(CliReq::DriverStatus, &ops);
         assert_eq!(drv.len(), 3);
@@ -1976,7 +2015,6 @@ mod tests {
         assert!(matches!(evs[0], CliResp::ActivityEvent(ref e) if e.summary == "started"));
         assert_eq!(evs[1], CliResp::ListEnd);
 
-        // ...and structurally rejects every mutating or remote-server request.
         for forbidden in [
             CliReq::RunBackup { source: "sys".into() },
             CliReq::ReloadConfig,
@@ -2018,6 +2056,37 @@ mod tests {
 
         assert_eq!(dispatch_cli_request(CliReq::ReloadConfig, &ops), vec![CliResp::Ok]);
         assert_eq!(*ops.reloads.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn standby_reload_preserves_unreadable_schedule_json() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let state_dir = std::env::temp_dir().join(format!("strata-standby-sched-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let sched_path = state_dir.join(SCHEDULE_STATE_FILE);
+        let corrupt_sentinel = "{corrupt-schedule-json";
+        std::fs::write(&sched_path, corrupt_sentinel).unwrap();
+
+        let mut st = ServiceState::standby();
+        let mut cfg = sample_config();
+        cfg.state_dir = state_dir.clone();
+
+        let was_standby = !st.is_configured();
+        let (persisted, should_persist, load_err) = prepare_reload_persisted(was_standby, &cfg.state_dir);
+        assert!(was_standby);
+        assert!(persisted.is_none());
+        assert!(!should_persist);
+        assert!(load_err.is_some());
+
+        st.reload_config_with_persisted(cfg, persisted.as_ref(), 10_000).unwrap();
+        assert!(st.is_configured());
+        if should_persist {
+            st.persisted_state().save_atomic(&state_dir).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&sched_path).unwrap(), corrupt_sentinel);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]
