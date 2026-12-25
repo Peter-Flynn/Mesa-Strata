@@ -821,7 +821,7 @@
       if (pendingAcceptedExport) {
         if (pendingAcceptedExport.gen < myGen) {
           pendingAcceptedExport = null;
-        } else if (!dashboard.export_job || dashboard.export_job.status === 'idle') {
+        } else {
           dashboard.export_job = { status: 'running', targetDir: pendingAcceptedExport.targetDir };
         }
       }

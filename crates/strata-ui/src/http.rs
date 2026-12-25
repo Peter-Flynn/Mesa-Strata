@@ -169,38 +169,63 @@ fn accept_loop(
     }
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: Option<Zeroizing<String>>,
-    cookie: Option<Zeroizing<String>>,
-    origin: Option<String>,
-    sec_fetch_site: Option<String>,
-    csrf: Option<Zeroizing<String>>,
+struct HttpRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: Option<&'a str>,
+    cookies: Vec<&'a str>,
+    origin: Option<&'a str>,
+    sec_fetch_site: Option<&'a str>,
+    csrf: Option<&'a str>,
     body: Vec<u8>,
+}
+
+enum ResponseBody {
+    Static(&'static [u8]),
+    Owned(Zeroizing<Vec<u8>>),
+}
+
+impl ResponseBody {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(b) => b,
+            Self::Owned(b) => b.as_slice(),
+        }
+    }
 }
 
 struct HttpResponse {
     status: u16,
     reason: &'static str,
     content_type: &'static str,
-    extra_headers: Vec<(String, Zeroizing<String>)>,
-    body: Zeroizing<Vec<u8>>,
+    extra_headers: Vec<(&'static str, Zeroizing<String>)>,
+    body: ResponseBody,
 }
 
 impl HttpResponse {
-    fn new(status: u16, reason: &'static str, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, reason, content_type, extra_headers: Vec::new(), body: Zeroizing::new(body.into()) }
+    fn static_bytes(status: u16, reason: &'static str, content_type: &'static str, body: &'static [u8]) -> Self {
+        Self { status, reason, content_type, extra_headers: Vec::new(), body: ResponseBody::Static(body) }
     }
 
-    fn json(status: u16, reason: &'static str, body: impl Into<Vec<u8>>) -> Self {
-        Self::new(status, reason, "application/json; charset=utf-8", body)
+    fn json_owned(status: u16, reason: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            reason,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: Vec::new(),
+            body: ResponseBody::Owned(Zeroizing::new(body)),
+        }
     }
 
     fn json_value<T: Serialize>(status: u16, reason: &'static str, val: &T) -> Self {
         match serde_json::to_vec(val) {
-            Ok(bytes) => Self::json(status, reason, bytes),
-            Err(_) => Self::json(500, "Internal Server Error", r#"{"error":"serialization failed"}"#),
+            Ok(bytes) => Self::json_owned(status, reason, bytes),
+            Err(_) => Self::static_bytes(
+                500,
+                "Internal Server Error",
+                "application/json; charset=utf-8",
+                br#"{"error":"serialization failed"}"#,
+            ),
         }
     }
 
@@ -208,8 +233,8 @@ impl HttpResponse {
         Self::json_value(status, reason, &ErrorResponse { error: message })
     }
 
-    fn with_header(mut self, name: &str, value: Zeroizing<String>) -> Self {
-        self.extra_headers.push((name.to_string(), value));
+    fn with_header(mut self, name: &'static str, value: Zeroizing<String>) -> Self {
+        self.extra_headers.push((name, value));
         self
     }
 }
@@ -235,11 +260,13 @@ fn remaining_read_timeout(deadline: Instant) -> Result<Duration, ParseError> {
     Ok(deadline.saturating_duration_since(now).max(Duration::from_millis(1)))
 }
 
-fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duration) -> Result<HttpRequest, ParseError> {
+fn read_and_parse_request<'a>(
+    stream: &mut TcpStream,
+    raw: &'a mut [u8; MAX_HEADER_BYTES],
+    port: u16,
+    io_timeout: Duration,
+) -> Result<HttpRequest<'a>, ParseError> {
     let deadline = Instant::now() + io_timeout;
-    // Fixed-capacity boxed buffer avoids heap reallocations that would leave unzeroized copies of
-    // `Cookie`, `X-Strata-Csrf`, or `/auth?token=...` in freed memory.
-    let mut raw = Box::new(Zeroizing::new([0u8; MAX_HEADER_BYTES]));
     let mut len = 0usize;
     let mut scan_from = 0usize;
     let header_end = loop {
@@ -270,6 +297,7 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duratio
         }
     };
 
+    let raw: &'a [u8] = &raw[..len];
     let header_bytes = &raw[..header_end - 4];
     if header_bytes.contains(&0) {
         return Err(ParseError::BadRequest("NUL in headers"));
@@ -293,15 +321,15 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duratio
     }
 
     let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(Zeroizing::new(q.to_string()))),
-        None => (target.to_string(), None),
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
     };
 
-    let mut host: Option<String> = None;
-    let mut cookie: Option<Zeroizing<String>> = None;
-    let mut origin: Option<String> = None;
-    let mut sec_fetch_site: Option<String> = None;
-    let mut csrf: Option<Zeroizing<String>> = None;
+    let mut host: Option<&'a str> = None;
+    let mut cookies: Vec<&'a str> = Vec::new();
+    let mut origin: Option<&'a str> = None;
+    let mut sec_fetch_site: Option<&'a str> = None;
+    let mut csrf: Option<&'a str> = None;
     let mut content_length: Option<usize> = None;
     let mut header_count = 0usize;
 
@@ -325,30 +353,24 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duratio
             if host.is_some() {
                 return Err(ParseError::BadRequest("duplicate Host header"));
             }
-            host = Some(val.to_string());
+            host = Some(val);
         } else if name.eq_ignore_ascii_case("cookie") {
-            match &mut cookie {
-                Some(existing) => {
-                    existing.push_str("; ");
-                    existing.push_str(val);
-                }
-                None => cookie = Some(Zeroizing::new(val.to_string())),
-            }
+            cookies.push(val);
         } else if name.eq_ignore_ascii_case("origin") {
             if origin.is_some() {
                 return Err(ParseError::BadRequest("duplicate Origin header"));
             }
-            origin = Some(val.to_string());
+            origin = Some(val);
         } else if name.eq_ignore_ascii_case("sec-fetch-site") {
             if sec_fetch_site.is_some() {
                 return Err(ParseError::BadRequest("duplicate Sec-Fetch-Site header"));
             }
-            sec_fetch_site = Some(val.to_string());
+            sec_fetch_site = Some(val);
         } else if name.eq_ignore_ascii_case("x-strata-csrf") {
             if csrf.is_some() {
                 return Err(ParseError::BadRequest("duplicate X-Strata-Csrf header"));
             }
-            csrf = Some(Zeroizing::new(val.to_string()));
+            csrf = Some(val);
         } else if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(ParseError::BadRequest("duplicate Content-Length header"));
@@ -364,7 +386,7 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duratio
     }
 
     // Enforce Host pinning before reading any request body (blocks DNS rebinding on all routes).
-    if !validate_host(host.as_deref(), port) {
+    if !validate_host(host, port) {
         return Err(ParseError::HostForbidden);
     }
 
@@ -374,7 +396,7 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duratio
     }
 
     let mut body = vec![0u8; want_len];
-    let already = &raw[header_end..len];
+    let already = &raw[header_end..];
     let mut written = already.len().min(want_len);
     if written > 0 {
         body[..written].copy_from_slice(&already[..written]);
@@ -393,7 +415,7 @@ fn read_and_parse_request(stream: &mut TcpStream, port: u16, io_timeout: Duratio
         }
     }
 
-    Ok(HttpRequest { method: method.to_string(), path, query, cookie, origin, sec_fetch_site, csrf, body })
+    Ok(HttpRequest { method, path, query, cookies, origin, sec_fetch_site, csrf, body })
 }
 
 fn percent_decode(s: &str) -> Option<Zeroizing<String>> {
@@ -541,12 +563,12 @@ fn action_to_response(outcome: ActionOutcome) -> HttpResponse {
     }
 }
 
-fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &AuthManager) -> HttpResponse {
+fn dispatch(req: &HttpRequest<'_>, port: u16, backend: &Arc<dyn UiBackend>, auth: &AuthManager) -> HttpResponse {
     if req.path == "/auth" {
         if req.method != "GET" {
             return HttpResponse::error(405, "Method Not Allowed", "method not allowed");
         }
-        let Some(token) = query_param(req.query.as_deref().map(String::as_str), "token") else {
+        let Some(token) = query_param(req.query, "token") else {
             return HttpResponse::error(401, "Unauthorized", "missing launch token");
         };
         let Some(session) = auth.exchange_launch_token(&token) else {
@@ -559,26 +581,28 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
             session.as_str(),
             scope_path.as_str(),
         ));
-        return HttpResponse::new(303, "See Other", "text/plain; charset=utf-8", Vec::new())
+        return HttpResponse::static_bytes(303, "See Other", "text/plain; charset=utf-8", b"")
             .with_header("Location", scope_path)
             .with_header("Set-Cookie", cookie);
     }
 
     // Validate the port-qualified session cookie before checking the path scope so unauthenticated
     // probes to `/`, `/api/*`, or `/s/<scope>/*` consistently return 401.
-    if !auth.validate_session(req.cookie.as_deref().map(String::as_str), port) {
+    if !auth.validate_session(req.cookies.iter().copied(), port) {
         return HttpResponse::error(401, "Unauthorized", "authentication required");
     }
 
-    let Some(route) = auth.strip_scope(&req.path) else {
+    let Some(route) = auth.strip_scope(req.path) else {
         return HttpResponse::error(404, "Not Found", "not found");
     };
 
-    match (req.method.as_str(), route) {
-        ("GET", "/") => HttpResponse::new(200, "OK", "text/html; charset=utf-8", ASSET_INDEX_HTML),
-        ("GET", "/app.css") => HttpResponse::new(200, "OK", "text/css; charset=utf-8", ASSET_APP_CSS),
-        ("GET", "/app.js") => HttpResponse::new(200, "OK", "application/javascript; charset=utf-8", ASSET_APP_JS),
-        ("GET", "/favicon.ico") => HttpResponse::new(204, "No Content", "image/x-icon", Vec::new()),
+    match (req.method, route) {
+        ("GET", "/") => HttpResponse::static_bytes(200, "OK", "text/html; charset=utf-8", ASSET_INDEX_HTML),
+        ("GET", "/app.css") => HttpResponse::static_bytes(200, "OK", "text/css; charset=utf-8", ASSET_APP_CSS),
+        ("GET", "/app.js") => {
+            HttpResponse::static_bytes(200, "OK", "application/javascript; charset=utf-8", ASSET_APP_JS)
+        }
+        ("GET", "/favicon.ico") => HttpResponse::static_bytes(204, "No Content", "image/x-icon", b""),
         ("GET", "/api/state") => {
             let dashboard = backend.fetch_dashboard();
             let health = compute_health(&dashboard);
@@ -589,7 +613,7 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
             )
         }
         ("GET", "/api/snapshots") => {
-            let Some(source) = query_param(req.query.as_deref().map(String::as_str), "source") else {
+            let Some(source) = query_param(req.query, "source") else {
                 return HttpResponse::error(400, "Bad Request", "missing source");
             };
             if !validate_source_name(&source) {
@@ -610,12 +634,7 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
             }
         }
         ("POST", "/api/backup" | "/api/reload" | "/api/export-recovery" | "/api/open-admin") => {
-            if !auth.validate_csrf(
-                req.origin.as_deref(),
-                req.sec_fetch_site.as_deref(),
-                req.csrf.as_deref().map(String::as_str),
-                port,
-            ) {
+            if !auth.validate_csrf(req.origin, req.sec_fetch_site, req.csrf, port) {
                 return HttpResponse::error(403, "Forbidden", "CSRF validation failed");
             }
             match route {
@@ -663,6 +682,7 @@ fn dispatch(req: &HttpRequest, port: u16, backend: &Arc<dyn UiBackend>, auth: &A
 }
 
 fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
+    let body = resp.body.as_slice();
     let extra_len: usize = resp.extra_headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
     // Fixed headers are ~420 B; pre-sizing past 512 + extra_headers (min 1024 B) ensures `/auth`
     // 303 responses never reallocate a heap buffer containing `Set-Cookie`.
@@ -675,7 +695,7 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
             "Content-Type: {}\r\n\
              Content-Length: {}\r\n",
             resp.content_type,
-            resp.body.len(),
+            body.len(),
         );
     }
     let _ = write!(
@@ -694,8 +714,8 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
     head.push_str("\r\n");
 
     stream.write_all(head.as_bytes())?;
-    if resp.status != 204 && !resp.body.is_empty() {
-        stream.write_all(&resp.body)?;
+    if resp.status != 204 && !body.is_empty() {
+        stream.write_all(body)?;
     }
     stream.flush()
 }
@@ -710,7 +730,10 @@ fn handle_connection(
     let _ = stream.set_write_timeout(Some(io_timeout));
     let _ = stream.set_nodelay(true);
 
-    let resp = match read_and_parse_request(&mut stream, port, io_timeout) {
+    // Fixed-capacity boxed buffer owned here so `HttpRequest` borrows directly into `raw` without
+    // allocating unzeroized copies of `path_scope`, `Cookie`, `X-Strata-Csrf`, or `/auth?token=...`.
+    let mut raw = Box::new(Zeroizing::new([0u8; MAX_HEADER_BYTES]));
+    let resp = match read_and_parse_request(&mut stream, &mut raw, port, io_timeout) {
         Ok(req) => dispatch(&req, port, backend, auth),
         Err(ParseError::Empty) => return,
         Err(ParseError::HostForbidden) => HttpResponse::error(403, "Forbidden", "invalid Host header"),
@@ -723,6 +746,8 @@ fn handle_connection(
         }
         Err(ParseError::BadRequest(msg)) => HttpResponse::error(400, "Bad Request", msg),
     };
+    // Scrub raw request headers as soon as dispatch completes, before writing the response.
+    drop(raw);
 
     let _ = write_response(&mut stream, &resp);
 }
@@ -952,6 +977,21 @@ mod tests {
         let csrf = state_json["csrfToken"].as_str().unwrap().to_string();
         assert_eq!(state_json["health"], "healthy");
         assert_eq!(state_json["elevated"], true);
+
+        let multi_cookie_ok = send_raw(
+            port,
+            &format!(
+                "GET {scope_base}/api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: theme=dark\r\nCookie: {cookie_pair}\r\n\r\n"
+            ),
+        );
+        assert_eq!(multi_cookie_ok.status, 200);
+        let multi_cookie_dup = send_raw(
+            port,
+            &format!(
+                "GET {scope_base}/api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nCookie: {cookie_pair}\r\n\r\n"
+            ),
+        );
+        assert_eq!(multi_cookie_dup.status, 401);
 
         let idx_r = send_raw(
             port,

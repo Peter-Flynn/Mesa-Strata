@@ -109,8 +109,8 @@ impl AuthManager {
         Some(Zeroizing::new(self.session_token.as_str().to_string()))
     }
 
-    pub fn validate_session(&self, cookie_header: Option<&str>, port: u16) -> bool {
-        extract_session_cookie(cookie_header, port)
+    pub fn validate_session<'a>(&self, cookie_headers: impl IntoIterator<Item = &'a str>, port: u16) -> bool {
+        extract_session_cookie(cookie_headers, port)
             .is_some_and(|val| ct_eq(val.as_bytes(), self.session_token.as_bytes()))
     }
 
@@ -169,21 +169,22 @@ pub fn session_cookie_name(port: u16) -> String {
     format!("{SESSION_COOKIE_PREFIX}{port}")
 }
 
-pub fn extract_session_cookie(cookie_header: Option<&str>, port: u16) -> Option<&str> {
-    let header = cookie_header?;
+pub fn extract_session_cookie<'a>(cookie_headers: impl IntoIterator<Item = &'a str>, port: u16) -> Option<&'a str> {
     let expected = session_cookie_name(port);
-    let mut found: Option<&str> = None;
-    for part in header.split(';') {
-        let trimmed = part.trim();
-        let Some((name, val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if name.trim() == expected {
-            let val = val.trim();
-            if val.is_empty() || found.is_some() {
-                return None;
+    let mut found: Option<&'a str> = None;
+    for header in cookie_headers {
+        for part in header.split(';') {
+            let trimmed = part.trim();
+            let Some((name, val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if name.trim() == expected {
+                let val = val.trim();
+                if val.is_empty() || found.is_some() {
+                    return None;
+                }
+                found = Some(val);
             }
-            found = Some(val);
         }
     }
     found
@@ -242,12 +243,16 @@ mod tests {
         let cookie_name = session_cookie_name(43210);
         assert_eq!(cookie_name, "strata_session_43210");
         let header = format!("strata_session_43211=other; {cookie_name}={}; theme=dark", sess.as_str());
-        assert_eq!(extract_session_cookie(Some(&header), 43210), Some(sess.as_str()));
-        assert!(auth.validate_session(Some(&header), 43210));
+        assert_eq!(extract_session_cookie(Some(header.as_str()), 43210), Some(sess.as_str()));
+        assert!(auth.validate_session(Some(header.as_str()), 43210));
+        // Separate Cookie header lines validate cleanly while duplicate session cookies across lines fail closed.
+        let pair = format!("{cookie_name}={}", sess.as_str());
+        assert!(auth.validate_session(["theme=dark", pair.as_str()], 43210));
+        assert!(!auth.validate_session([pair.as_str(), pair.as_str()], 43210));
         // Cross-port and unscoped cookies must never authenticate port 43210.
-        assert!(!auth.validate_session(Some(&format!("strata_session_43211={}", sess.as_str())), 43210));
-        assert!(!auth.validate_session(Some(&format!("strata_session={}", sess.as_str())), 43210));
-        assert!(!auth.validate_session(Some(&format!("{cookie_name}=deadbeef")), 43210));
+        assert!(!auth.validate_session(Some(format!("strata_session_43211={}", sess.as_str()).as_str()), 43210));
+        assert!(!auth.validate_session(Some(format!("strata_session={}", sess.as_str()).as_str()), 43210));
+        assert!(!auth.validate_session(Some(format!("{cookie_name}=deadbeef").as_str()), 43210));
         assert!(!auth.validate_session(None, 43210));
 
         let csrf = auth.csrf_token();

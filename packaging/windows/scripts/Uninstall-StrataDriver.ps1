@@ -152,7 +152,7 @@ if ($svcState -ne 'NotFound') {
 }
 
 try {
-    $publishedNames = [string[]]@(Get-StrataDriverPackages)
+    $publishedNames = Get-StrataDriverPackages
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1

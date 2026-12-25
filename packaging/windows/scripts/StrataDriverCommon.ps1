@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: CC0-1.0
 # Shared kernel-driver helpers dot-sourced by Install-StrataDriver.ps1 and Uninstall-StrataDriver.ps1.
 
+if (-not [Environment]::Is64BitProcess) {
+    throw "64-bit PowerShell is required to manage strata_drv (32-bit WOW64 process detected). Re-run from 64-bit Windows PowerShell or PowerShell 7."
+}
+
 $volumeClassSubKey = 'SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}'
 $scExe = Join-Path (Join-Path $env:SystemRoot 'System32') 'sc.exe'
 $pnputilExe = Join-Path (Join-Path $env:SystemRoot 'System32') 'pnputil.exe'
@@ -175,12 +179,13 @@ function Get-StrataDriverPackages {
             $stanzaIsStrata = $false
             continue
         }
-        if ($line -imatch '^\s*[^:]+:\s*(oem\d+\.inf)\s*$') {
+        # Match ASCII ':' and CJK full-width U+FF1A via \uFF1A so BOM-less PowerShell 5.1 stays codepage-safe.
+        if ($line -imatch '^\s*[^:\uFF1A]+[:\uFF1A]\s*(oem\d+\.inf)\s*$') {
             $stanzaPublished = $Matches[1].ToLowerInvariant()
-        } elseif ($line -imatch '^\s*[^:]+:\s*(?:.+[\\/])?strata_drv\.inf\s*$') {
+        } elseif ($line -imatch '^\s*[^:\uFF1A]+[:\uFF1A]\s*(?:.+[\\/])?strata_drv\.inf\s*$') {
             $stanzaIsStrata = $true
         }
     }
 
-    return [string[]]$publishedNames.ToArray()
+    return ,([string[]]$publishedNames.ToArray())
 }

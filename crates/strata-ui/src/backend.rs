@@ -75,11 +75,11 @@ mod win_impl {
 
     use anyhow::{Context, bail};
     use strata_svc::config::DEFAULT_CONFIG_PATH;
-    use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverSummary};
+    use strata_svc::ipc::ADMIN_PIPE_NAME;
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::win::pipe::{
-        is_pipe_access_denied, is_pipe_not_found, pipe_exists, query_driver_status, query_recent_events,
-        query_snapshots, query_status, request_reload, trigger_backup,
+        is_pipe_access_denied, pipe_exists, query_driver_status, query_recent_events, query_snapshots, query_status,
+        request_reload, trigger_backup,
     };
     use strata_svc::win::{OwnedHandle, last_win32_error, open_process_token, to_wide, to_wide_os, win32_io_error};
     use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -283,26 +283,13 @@ mod win_impl {
 
             let (driver, driver_volumes) = match query_driver_status() {
                 Ok(drv) => (Some(drv.driver), drv.volumes),
-                Err(e) if is_pipe_not_found(&e) => return offline_snapshot(e, export_job),
-                Err(e) => (
-                    Some(DriverSummary {
-                        available: false,
-                        version: 0,
-                        boot_id: None,
-                        strike_count: 0,
-                        disable_tracking: false,
-                        model1b_configured: false,
-                        model1b_bound: false,
-                        model1b_loaded_on_boot: false,
-                        model1b_slot_seq: 0,
-                        model1b_persisted_volumes: 0,
-                        error: Some(format!("{e:#}")),
-                    }),
-                    Vec::new(),
-                ),
+                Err(e) => return offline_snapshot(e, export_job),
             };
 
-            let events = query_recent_events().unwrap_or_default();
+            let events = match query_recent_events() {
+                Ok(ev) => ev,
+                Err(e) => return offline_snapshot(e, export_job),
+            };
 
             DashboardSnapshot {
                 service_reachable: true,

@@ -44,6 +44,9 @@ impl TrayHealth {
 
 fn driver_warning_reason(dashboard: &DashboardSnapshot) -> Option<String> {
     let service = dashboard.service.as_ref()?;
+    if !service.configured {
+        return None;
+    }
     if let Some(driver) = &dashboard.driver {
         if driver.disable_tracking {
             return Some("CBT driver tracking is disabled (DisableTracking=1)".to_string());
@@ -54,7 +57,7 @@ fn driver_warning_reason(dashboard: &DashboardSnapshot) -> Option<String> {
         if let Some(err) = driver.error.as_deref().filter(|s| !s.trim().is_empty()) {
             return Some(err.to_string());
         }
-        if !driver.available && service.configured {
+        if !driver.available {
             return Some("CBT driver unavailable; backups use full resync".to_string());
         }
     }
@@ -64,7 +67,7 @@ fn driver_warning_reason(dashboard: &DashboardSnapshot) -> Option<String> {
     if dashboard.driver_volumes.iter().any(|v| v.state != "tracking" && v.state != "resync-only") {
         return Some("one or more volumes are not actively tracked by CBT driver".to_string());
     }
-    if service.configured && !service.driver_available {
+    if !service.driver_available {
         return Some("CBT driver unavailable; backups use full resync".to_string());
     }
     None
@@ -383,6 +386,14 @@ mod tests {
     #[test]
     fn notification_tracker_is_strictly_edge_triggered_and_resets_on_recovery() {
         let mut tracker = NotificationTracker::default();
+        let mut standby = base_dashboard();
+        standby.service.as_mut().unwrap().configured = false;
+        standby.service.as_mut().unwrap().driver_available = false;
+        standby.sources.clear();
+        standby.driver.as_mut().unwrap().available = false;
+        standby.driver.as_mut().unwrap().error = Some("CBT driver not installed".into());
+        assert!(tracker.update(&standby).is_none());
+
         let healthy = base_dashboard();
         assert!(tracker.update(&healthy).is_none());
 

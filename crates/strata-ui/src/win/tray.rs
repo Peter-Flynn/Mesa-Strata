@@ -283,7 +283,10 @@ impl TrayAppState {
         // if shutdown began mid-call, delete the icon immediately so no orphan remains in the shell.
         if self.mutable.borrow().shutting_down {
             let del = self.base_nid();
-            // SAFETY: `del` matches the icon just added for this live `hwnd`; no borrow held.
+            // SAFETY: `del` is a valid `NOTIFYICONDATAW` naming the `(hWnd, uID)` pair just added
+            // and no `RefCell` borrow is held; even if a re-entrant `WM_CLOSE` already destroyed
+            // `self.hwnd`, `Shell_NotifyIconW(NIM_DELETE)` matches by `(hWnd, uID)` value and
+            // fails harmlessly if already removed.
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &del);
             }
@@ -361,28 +364,50 @@ impl TrayAppState {
         };
         let next_health = compute_health(&snapshot);
         let next_tip = format_tooltip(&snapshot);
-        let (need_add, needs_update, notif) = {
+        let (need_add, changed) = {
             let mut m = self.mutable.borrow_mut();
             if m.shutting_down {
                 return;
             }
-            let notif = m.tracker.update(&snapshot);
             let changed = next_health != m.health || next_tip != m.tooltip;
             m.health = next_health;
             m.tooltip = next_tip;
             m.sources = snapshot.sources.iter().take(MAX_MENU_SOURCES).map(|s| s.name.clone()).collect();
-            (!m.icon_added, changed || notif.is_some(), notif)
+            (!m.icon_added, changed)
         };
-        if need_add {
-            if let Err(e) = self.add_tray_icon() {
-                log::warn!("tray icon registration retry failed: {e:#}");
+        if need_add && let Err(e) = self.add_tray_icon() {
+            log::warn!("tray icon registration retry failed: {e:#}");
+            return;
+        }
+        // Advance the edge-triggered tracker only after the tray icon exists so logon-time
+        // registration failures retry and deliver notifications once Explorer is ready.
+        let notif = {
+            let mut m = self.mutable.borrow_mut();
+            if m.shutting_down || !m.icon_added {
                 return;
             }
-            if notif.is_some() {
-                self.update_tray_icon(notif.as_ref());
-            }
-        } else if needs_update {
+            m.tracker.update(&snapshot)
+        };
+        if notif.is_some() || (!need_add && changed) {
             self.update_tray_icon(notif.as_ref());
+        }
+    }
+
+    fn spawn_tray_action(&self, label: String, action: impl FnOnce(&dyn UiBackend) -> ActionOutcome + Send + 'static) {
+        let backend = Arc::clone(&self.backend);
+        let signal = Arc::clone(&self.poller_signal);
+        if let Err(e) = thread::Builder::new().name("strata-ui-action".to_string()).spawn(move || {
+            let outcome = action(backend.as_ref());
+            match &outcome {
+                ActionOutcome::Failed(err) => log::warn!("tray {label} failed: {err}"),
+                ActionOutcome::ElevationRequired => log::warn!("tray {label} requires elevation"),
+                ActionOutcome::Cancelled | ActionOutcome::Accepted(_) | ActionOutcome::Completed(_) => {}
+            }
+            if !matches!(outcome, ActionOutcome::Cancelled) {
+                nudge_poller(&signal);
+            }
+        }) {
+            log::warn!("failed to spawn tray action worker: {e}");
         }
     }
 
@@ -481,21 +506,7 @@ impl TrayAppState {
         match cmd {
             0 => {}
             CMD_OPEN => self.open_dashboard(),
-            CMD_RELOAD => {
-                let backend = Arc::clone(&self.backend);
-                let signal = Arc::clone(&self.poller_signal);
-                thread::spawn(move || {
-                    let outcome = backend.reload_config();
-                    match &outcome {
-                        ActionOutcome::Failed(err) => log::warn!("tray reload config failed: {err}"),
-                        ActionOutcome::ElevationRequired => log::warn!("tray reload config requires elevation"),
-                        ActionOutcome::Cancelled | ActionOutcome::Accepted(_) | ActionOutcome::Completed(_) => {}
-                    }
-                    if !matches!(outcome, ActionOutcome::Cancelled) {
-                        nudge_poller(&signal);
-                    }
-                });
-            }
+            CMD_RELOAD => self.spawn_tray_action("reload config".to_string(), |b| b.reload_config()),
             CMD_EXIT => {
                 // SAFETY: `self.hwnd` is live on this UI thread and `WM_CLOSE` carries no pointer payloads.
                 unsafe {
@@ -504,19 +515,8 @@ impl TrayAppState {
             }
             id if id >= CMD_BACKUP_BASE && ((id - CMD_BACKUP_BASE) as usize) < menu_sources.len() => {
                 let source = menu_sources[(id - CMD_BACKUP_BASE) as usize].clone();
-                let backend = Arc::clone(&self.backend);
-                let signal = Arc::clone(&self.poller_signal);
-                thread::spawn(move || {
-                    let outcome = backend.trigger_backup(&source);
-                    match &outcome {
-                        ActionOutcome::Failed(err) => log::warn!("tray backup '{source}' failed: {err}"),
-                        ActionOutcome::ElevationRequired => log::warn!("tray backup '{source}' requires elevation"),
-                        ActionOutcome::Cancelled | ActionOutcome::Accepted(_) | ActionOutcome::Completed(_) => {}
-                    }
-                    if !matches!(outcome, ActionOutcome::Cancelled) {
-                        nudge_poller(&signal);
-                    }
-                });
+                let label = format!("backup '{source}'");
+                self.spawn_tray_action(label, move |b| b.trigger_backup(&source));
             }
             _ => {}
         }

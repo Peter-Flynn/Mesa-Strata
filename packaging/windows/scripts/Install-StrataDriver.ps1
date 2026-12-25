@@ -149,6 +149,74 @@ function Assert-AuthenticodeSigned {
     Write-Host "Signature verified ($(Split-Path -Leaf $FilePath)): Status=$status Subject=$($sig.SignerCertificate.Subject)"
 }
 
+function Resolve-KernelImagePath {
+    param([Parameter(Mandatory = $true)][string]$RawImagePath)
+    $expanded = [Environment]::ExpandEnvironmentVariables($RawImagePath)
+    if ([string]::IsNullOrWhiteSpace($expanded)) {
+        return $null
+    }
+    $systemRoot = $env:SystemRoot
+    if ([string]::IsNullOrWhiteSpace($systemRoot)) {
+        throw "SystemRoot environment variable is not set."
+    }
+    if ($expanded -imatch '^\\SystemRoot\\(.+)$') {
+        return Join-Path $systemRoot $Matches[1]
+    }
+    if ($expanded -imatch '^\\\?\?\\([A-Za-z]:\\.+)$') {
+        return $Matches[1]
+    }
+    if ($expanded -imatch '^System32\\(.+)$') {
+        return Join-Path $systemRoot $expanded
+    }
+    if ($expanded -match '^[A-Za-z]:\\') {
+        return $expanded
+    }
+    return $null
+}
+
+function Assert-StrataBootServiceReady {
+    $svcSubKey = 'SYSTEM\CurrentControlSet\Services\strata_drv'
+    $svcKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($svcSubKey, $false)
+    if ($null -eq $svcKey) {
+        throw "Service registry key HKLM:\$svcSubKey does not exist."
+    }
+    try {
+        $startVal = $svcKey.GetValue('Start', $null)
+        if (-not ($startVal -is [int]) -or $startVal -ne 0) {
+            throw "Expected HKLM:\$svcSubKey\Start to be DWORD 0 (SERVICE_BOOT_START), found '$startVal'."
+        }
+
+        $errorControlVal = $svcKey.GetValue('ErrorControl', $null)
+        if (-not ($errorControlVal -is [int]) -or $errorControlVal -ne 0) {
+            throw "Expected HKLM:\$svcSubKey\ErrorControl to be DWORD 0 (SERVICE_ERROR_IGNORE), found '$errorControlVal'."
+        }
+
+        $deleteFlagVal = $svcKey.GetValue('DeleteFlag', $null)
+        if ($null -ne $deleteFlagVal -and (-not ($deleteFlagVal -is [int]) -or $deleteFlagVal -ne 0)) {
+            throw "HKLM:\$svcSubKey\DeleteFlag is set ('$deleteFlagVal'); service is marked for deletion on reboot."
+        }
+
+        $rawImagePath = $svcKey.GetValue('ImagePath', $null)
+        if (-not ($rawImagePath -is [string]) -or [string]::IsNullOrWhiteSpace($rawImagePath)) {
+            throw "HKLM:\$svcSubKey\ImagePath is missing or empty."
+        }
+    } finally {
+        $svcKey.Close()
+    }
+
+    $resolvedImagePath = Resolve-KernelImagePath -RawImagePath $rawImagePath
+    if ([string]::IsNullOrWhiteSpace($resolvedImagePath)) {
+        throw "Unable to resolve HKLM:\$svcSubKey\ImagePath ('$rawImagePath') to a local on-disk path."
+    }
+    if (-not [System.IO.Path]::GetExtension($resolvedImagePath).Equals('.sys', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Resolved HKLM:\$svcSubKey\ImagePath ('$resolvedImagePath') is not a .sys binary."
+    }
+    if (-not (Test-Path -LiteralPath $resolvedImagePath -PathType Leaf)) {
+        throw "Resolved HKLM:\$svcSubKey\ImagePath binary does not exist on disk: '$resolvedImagePath' (raw: '$rawImagePath')."
+    }
+    return $resolvedImagePath
+}
+
 function Invoke-InstallRollback {
     param(
         [Parameter(Mandatory = $true)][pscustomobject]$UpperFiltersSnapshot,
@@ -181,9 +249,19 @@ function Invoke-InstallRollback {
             $canDeletePackages = $true
         } elseif (-not $ServiceExistedBefore -and $postSvcState -eq 1) {
             $delRes = Invoke-NativeCapture -Command { & $scExe delete strata_drv }
-            if ($delRes.ExitCode -eq 0 -or $delRes.ExitCode -eq 1060) {
-                Write-Host "Rollback deleted newly registered strata_drv service."
+            if ($delRes.ExitCode -eq 1060) {
+                Write-Host "Rollback confirmed newly registered strata_drv service is absent."
                 $canDeletePackages = $true
+            } elseif ($delRes.ExitCode -eq 0) {
+                # sc.exe delete returns 0 even when open handles leave DeleteFlag=1; re-verify absence before deleting DIRID 13 files.
+                $afterDelState = [StrataDriverNative]::QueryServiceState('strata_drv')
+                if ($afterDelState -eq -1) {
+                    Write-Host "Rollback deleted newly registered strata_drv service."
+                    $canDeletePackages = $true
+                } else {
+                    [Console]::Error.WriteLine("Rollback warning: strata_drv service remains present after sc.exe delete (state=$afterDelState; likely pending DeleteFlag=1); preserving staged driver packages until post-reboot cleanup.")
+                    $serviceRemainsPresent = $true
+                }
             } else {
                 [Console]::Error.WriteLine("Rollback warning: sc.exe delete strata_drv failed ($($delRes.ExitCode)): $($delRes.Lines | Out-String)")
                 $serviceRemainsPresent = $true
@@ -206,6 +284,8 @@ function Invoke-InstallRollback {
             $cfgRes = Invoke-NativeCapture -Command { & $scExe config strata_drv start= disabled }
             if ($cfgRes.ExitCode -eq 0) {
                 Write-Host "Rollback disabled boot-start service strata_drv (takes effect on reboot)."
+            } elseif ($cfgRes.ExitCode -eq 1072) {
+                Write-Host "Rollback note: strata_drv service is already marked for deletion on reboot (ERROR_SERVICE_MARKED_FOR_DELETE)."
             } elseif ($cfgRes.ExitCode -ne 1060) {
                 [Console]::Error.WriteLine("Rollback warning: sc.exe config strata_drv start= disabled failed ($($cfgRes.ExitCode)): $($cfgRes.Lines | Out-String)")
             }
@@ -218,7 +298,7 @@ function Invoke-InstallRollback {
 
     if ($canDeletePackages) {
         try {
-            $postPackages = [string[]]@(Get-StrataDriverPackages)
+            $postPackages = Get-StrataDriverPackages
             foreach ($pkg in $postPackages) {
                 if (-not (Test-ListContains -Items $PreInstallPackages -Needle $pkg)) {
                     Write-Host "Rollback deleting newly staged driver package $pkg..."
@@ -276,7 +356,7 @@ try {
 try {
     $beforeSnapshot = Get-VolumeUpperFilters
     $preServiceExisted = ([StrataDriverNative]::QueryServiceState('strata_drv') -ne -1)
-    $prePackages = [string[]]@(Get-StrataDriverPackages)
+    $prePackages = Get-StrataDriverPackages
 } catch {
     [Console]::Error.WriteLine("Failed to capture pre-install snapshot: $($_.Exception.Message)")
     exit 1
@@ -336,5 +416,15 @@ if ($null -ne $orderError) {
 }
 
 Write-Host "Verified Volume UpperFilters boot-safe order (volsnap precedes strata_drv)."
+
+try {
+    $verifiedImagePath = Assert-StrataBootServiceReady
+} catch {
+    [Console]::Error.WriteLine("Boot-safety check failed: $($_.Exception.Message) Rolling back pre-install state.")
+    Invoke-InstallRollback -UpperFiltersSnapshot $beforeSnapshot -ServiceExistedBefore $preServiceExisted -PreInstallPackages $prePackages
+    exit 1
+}
+
+Write-Host "Verified strata_drv boot-start service registration ($verifiedImagePath)."
 Write-Host "Driver staged and registered. Reboot Windows to activate strata_drv.sys (exit 3010)."
 exit 3010
