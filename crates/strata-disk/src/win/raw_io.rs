@@ -448,10 +448,10 @@ pub fn flush_file_buffers(handle: &OwnedHandle, label: &str) -> anyhow::Result<(
     Ok(())
 }
 
-pub fn lock_volume_with_retry(handle: &OwnedHandle, label: &str, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
+pub fn lock_volume_with_retry(handle: &OwnedHandle, label: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
     let mut last_err = 0u32;
     for attempt in 0..=LOCK_RETRIES {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if cancel.load(Ordering::Acquire) {
             return Err(strata_blockio::Error::Cancelled.into());
         }
         match ioctl_no_data(handle, FSCTL_LOCK_VOLUME, None) {
@@ -460,7 +460,7 @@ pub fn lock_volume_with_retry(handle: &OwnedHandle, label: &str, cancel: Option<
                 if attempt < LOCK_RETRIES =>
             {
                 last_err = e;
-                sleep_cancellable(LOCK_RETRY_WAIT, cancel)?;
+                strata_blockio::sleep_cancellable(LOCK_RETRY_WAIT, cancel)?;
             }
             Err(e) => {
                 return Err(win32_io_error(e))
@@ -471,7 +471,7 @@ pub fn lock_volume_with_retry(handle: &OwnedHandle, label: &str, cancel: Option<
     Err(win32_io_error(last_err)).with_context(|| format!("FSCTL_LOCK_VOLUME({label}) failed after retries"))
 }
 
-pub fn lock_and_dismount_handle(handle: &OwnedHandle, label: &str, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
+pub fn lock_and_dismount_handle(handle: &OwnedHandle, label: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
     lock_volume_with_retry(handle, label, cancel)?;
     if let Err(err) = ioctl_no_data(handle, FSCTL_DISMOUNT_VOLUME, None) {
         let _ = ioctl_no_data(handle, FSCTL_UNLOCK_VOLUME, None);
@@ -786,16 +786,6 @@ pub fn system32_exe(exe_name: &str) -> PathBuf {
         .or_else(|| std::env::var_os("SystemRoot").filter(|s| !s.is_empty()).map(|v| v.to_string_lossy().into_owned()))
         .unwrap_or_else(|| r"C:\Windows".to_string());
     PathBuf::from(win_dir).join("System32").join(exe_name)
-}
-
-pub fn sleep_cancellable(wait: Duration, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
-    match cancel {
-        Some(flag) => Ok(strata_blockio::sleep_cancellable(wait, flag)?),
-        None => {
-            std::thread::sleep(wait);
-            Ok(())
-        }
-    }
 }
 
 // Windows allows ~5 s before terminating a process on `CTRL_CLOSE_EVENT`, and terminates it as

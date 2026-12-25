@@ -29,7 +29,7 @@ use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::fault;
 use strata_proto::hs::server_handshake;
 use strata_proto::local::{LocalSock, MAX_CLIENT_HASH_RANGE};
-use strata_proto::msg::{ErrorCode, HeadRef, MAX_LAYOUT_BYTES, Msg, RestoreMode, SourceInfo, SourceKind, ZFS_CHUNK};
+use strata_proto::msg::{ErrorCode, HeadRef, MAX_LAYOUT_BYTES, Msg, RestoreMode, SourceKind, ZFS_CHUNK};
 use strata_proto::names::valid_name;
 use strata_proto::session::{Compression, DEFAULT_IDLE_TIMEOUT, Session};
 use strata_proto::zipc::{BLOCK_RANGES_MAX, LAYOUT_IPC_CHUNK, SNAP_MAX, ZReq, ZResp};
@@ -90,7 +90,7 @@ impl Zfsd {
             match resp {
                 ZResp::ListEnd => return Ok(Ok(out)),
                 ZResp::Error { code, message } => return Ok(Err(Msg::Error { code, message })),
-                ZResp::Source { .. } | ZResp::Snapshot(_) => out.push(resp),
+                ZResp::Source(_) | ZResp::Snapshot(_) => out.push(resp),
                 other => bail!("unexpected zfsd reply in a list: {other:?}"),
             }
         }
@@ -285,9 +285,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         items
                             .into_iter()
                             .filter_map(|r| match r {
-                                ZResp::Source { name, kind, snapshots, newest } => {
-                                    Some(SourceInfo { name, kind, snapshots, newest })
-                                }
+                                ZResp::Source(s) => Some(s),
                                 _ => None,
                             })
                             .collect(),

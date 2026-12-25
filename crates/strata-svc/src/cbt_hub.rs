@@ -348,7 +348,6 @@ impl CaptureLease {
             sub.committed_epoch_id = self.next_epoch_id;
         }
         Some(PersistedCbtState {
-            boot_id: self.boot_id,
             continuity_id: self.continuity_id,
             server_gen,
             head_snapshot: Some(head_snapshot.to_string()),
@@ -1157,7 +1156,6 @@ mod tests {
         // Boot 1: establish baseline at epoch 1 -> persisted next_epoch_id=2 with continuity_id=[0x33; 16].
         let ((), l1) = hub1.capture_single_volume(Some(&drv1), vol, sub.clone(), None, "sys_c", || Ok(())).unwrap();
         let persisted = l1.unwrap().commit(1, "snap-g1").unwrap();
-        assert_eq!(persisted.boot_id, [0x11; 16]);
         assert_eq!(persisted.continuity_id, [0x33; 16]);
         assert_eq!(persisted.next_epoch_id, 2);
 
@@ -1181,7 +1179,6 @@ mod tests {
         assert!(!l2.full_resync(), "Model 1B cold reboot with matching ContinuityId + epoch must stay in CBT");
         assert_eq!(l2.dirty_bitmap_64k().unwrap().iter_set().collect::<Vec<_>>(), vec![4, 11]);
         let persisted2 = l2.commit(2, "snap-g2").unwrap();
-        assert_eq!(persisted2.boot_id, [0x22; 16]);
         assert_eq!(persisted2.continuity_id, [0x33; 16]);
         assert_eq!(persisted2.next_epoch_id, 3);
 

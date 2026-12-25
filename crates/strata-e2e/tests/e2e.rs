@@ -2041,14 +2041,8 @@ fn with_svc_session<T>(
     }
 }
 
-fn make_cbt_cursor(
-    boot_byte: u8,
-    cont_byte: u8,
-    server_gen: u64,
-    snap: &str,
-) -> strata_svc::tracker::PersistedCbtState {
+fn make_cbt_cursor(cont_byte: u8, server_gen: u64, snap: &str) -> strata_svc::tracker::PersistedCbtState {
     strata_svc::tracker::PersistedCbtState {
-        boot_id: [boot_byte; 16],
         continuity_id: [cont_byte; 16],
         server_gen,
         head_snapshot: Some(snap.to_string()),
@@ -2322,7 +2316,7 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
 
         let out1 = cbt_step(sess, &img, full_cm(allocated.clone()), ExclusionSet::empty(), None, 256 * 1024, None)?;
         ensure!(!out1.used_cbt && out1.server_gen == 1);
-        let mut cursor = make_cbt_cursor(0x22, 0xA1, out1.server_gen, &out1.snapshot);
+        let mut cursor = make_cbt_cursor(0xA1, out1.server_gen, &out1.snapshot);
 
         // (a) 0-dirty CBT commit from BlockWriteState::Idle.
         let out_idle = cbt_step(
@@ -2343,7 +2337,7 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
             "unexpected 0-dirty CBT outcome: {out_idle:?}"
         );
         verify_file_restore(&w, sess, "wincbt", &out_idle.snapshot, &img, "idle", false)?;
-        cursor = make_cbt_cursor(0x22, 0xA1, out_idle.server_gen, &out_idle.snapshot);
+        cursor = make_cbt_cursor(0xA1, out_idle.server_gen, &out_idle.snapshot);
 
         // (b) Non-contiguous sparse Extent/Discard + full/sub-block exclusions + unaligned tail Extent.
         img[cbt_bs_u..2 * cbt_bs_u].fill(0xA1);
@@ -2381,7 +2375,7 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
         expected_sparse[14 * cbt_bs_u..15 * cbt_bs_u].fill(0);
         expected_sparse[11 * cbt_bs_u + 4_096..11 * cbt_bs_u + 8_192].fill(0);
         verify_file_restore(&w, sess, "wincbt", &out_sparse.snapshot, &expected_sparse, "sparse-tail", false)?;
-        cursor = make_cbt_cursor(0x22, 0xA1, out_sparse.server_gen, &out_sparse.snapshot);
+        cursor = make_cbt_cursor(0xA1, out_sparse.server_gen, &out_sparse.snapshot);
 
         // (c) Unaligned final tail Discard (block 16 zeroed).
         img = expected_sparse;
@@ -2403,7 +2397,7 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
             "unexpected tail-discard CBT outcome: {out_tail:?}"
         );
         verify_file_restore(&w, sess, "wincbt", &out_tail.snapshot, &img, "tail-discard", false)?;
-        cursor = make_cbt_cursor(0x22, 0xA1, out_tail.server_gen, &out_tail.snapshot);
+        cursor = make_cbt_cursor(0xA1, out_tail.server_gen, &out_tail.snapshot);
 
         // (d) Grow resync -> post-grow CBT -> shrink resync (older snapshot stays intact).
         let size_grow = 20 * u64::from(cbt_bs) + 777;
@@ -2417,7 +2411,7 @@ fn t_svc_net_child_block_and_cbt() -> anyhow::Result<()> {
         ensure!(!out_grow.used_cbt && out_grow.server_gen == 5);
         verify_file_restore(&w, sess, "wincbt", &out_grow.snapshot, &img, "grow", false)?;
         let grown_img = img.clone();
-        cursor = make_cbt_cursor(0x22, 0xA1, out_grow.server_gen, &out_grow.snapshot);
+        cursor = make_cbt_cursor(0xA1, out_grow.server_gen, &out_grow.snapshot);
 
         img[19 * cbt_bs_u..20 * cbt_bs_u].fill(0xD1);
         img[20 * cbt_bs_u..].fill(0xD2);
@@ -2525,7 +2519,7 @@ fn t_svc_net_child_disk_backup_and_restore() -> anyhow::Result<()> {
         os_img[2 * dbs_u..3 * dbs_u].fill(0x99);
         let mut dirty_os = BlockMask::empty(block_count(os_len, dbs));
         dirty_os.set(2);
-        let cursor1 = make_cbt_cursor(0x33, 0xA2, out1.server_gen, &out1.snapshot);
+        let cursor1 = make_cbt_cursor(0xA2, out1.server_gen, &out1.snapshot);
         let out2 = push_disk(
             sess,
             vec![
@@ -3362,7 +3356,7 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
 
         let (out1, _) = run_file_gen(sess, &img, None, None)?;
         ensure!(!out1.used_cbt && out1.server_gen == 1);
-        let cursor1 = make_cbt_cursor(0x77, 0xA3, out1.server_gen, &out1.snapshot);
+        let cursor1 = make_cbt_cursor(0xA3, out1.server_gen, &out1.snapshot);
 
         // Gen 2 CBT: block 1 mutated, block 2 moved dirty (dedup), block 8 moved clean (ReFS clone dedup),
         // block 3 newly punched sparse hole (0 reads), block 4 zeroed in place, blocks 16..32 L1-zero skip.
@@ -3408,7 +3402,7 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         ensure!(reads2 == vec![1, 2, 4, 8], "sparse holes must incur zero local disk reads; got {reads2:?}");
         let r2 = verify_file_restore(&w, sess, "vmfile", &out2.snapshot, &img, "g2", true)?;
         ensure!(r2.blocks_discarded >= 20, "expected sparse discards on restore: {r2:?}");
-        let cursor2 = make_cbt_cursor(0x77, 0xA3, out2.server_gen, &out2.snapshot);
+        let cursor2 = make_cbt_cursor(0xA3, out2.server_gen, &out2.snapshot);
 
         // Gen 3 growth across partial tail block 36 on a clean volume bitmap.
         let size3 = 40 * u64::from(bs) + 500;
@@ -3445,7 +3439,7 @@ fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
         ensure!(reads3 == vec![36, 38, 40]);
         let img3 = img.clone();
         verify_file_restore(&w, sess, "vmfile", &out3.snapshot, &img3, "g3-grow", true)?;
-        let cursor3 = make_cbt_cursor(0x77, 0xA3, out3.server_gen, &out3.snapshot);
+        let cursor3 = make_cbt_cursor(0xA3, out3.server_gen, &out3.snapshot);
 
         // Gen 4 shrink mutating only block 0 via CBT fast path; older snapshot stays intact.
         let size4 = 12 * u64::from(bs) + 777;

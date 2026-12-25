@@ -173,7 +173,7 @@ impl WinRawDiskBackend {
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     0,
                 )?;
-                lock_and_dismount_handle(&h, &vol.volume_device, Some(&cancel))?;
+                lock_and_dismount_handle(&h, &vol.volume_device, &cancel)?;
                 locked_volumes.push(h);
             }
         }

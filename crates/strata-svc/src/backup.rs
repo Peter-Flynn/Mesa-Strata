@@ -1869,7 +1869,7 @@ mod win_backup {
                 }
             }
 
-            lock_volume_with_retry(&handle, &device_path, Some(&cancel)).map_err(|e| {
+            lock_volume_with_retry(&handle, &device_path, &cancel).map_err(|e| {
                 let cancelled = e.chain().any(|c| {
                     matches!(c.downcast_ref::<strata_blockio::Error>(), Some(strata_blockio::Error::Cancelled))
                 });
@@ -2887,7 +2887,6 @@ mod tests {
 
     fn cbt_cursor_for(server_gen: u64, head_snapshot: Option<&str>) -> PersistedCbtState {
         PersistedCbtState {
-            boot_id: [0x11; 16],
             continuity_id: [0x22; 16],
             server_gen,
             head_snapshot: head_snapshot.map(str::to_string),

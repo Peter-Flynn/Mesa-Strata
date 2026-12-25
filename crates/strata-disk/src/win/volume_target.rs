@@ -133,7 +133,7 @@ impl WinVolumeRestoreTarget {
             }
         }
 
-        lock_and_dismount_handle(self.io.handle(), self.io.device_path(), Some(self.io.cancel()))?;
+        lock_and_dismount_handle(self.io.handle(), self.io.device_path(), self.io.cancel())?;
         self.locked = true;
         Ok(())
     }

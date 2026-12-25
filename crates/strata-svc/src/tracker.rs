@@ -7,7 +7,6 @@ use crate::bitmap::BlockMask;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedCbtState {
-    pub boot_id: [u8; 16],
     pub continuity_id: [u8; 16],
     pub server_gen: u64,
     #[serde(default)]

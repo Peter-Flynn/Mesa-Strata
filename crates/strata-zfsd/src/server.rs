@@ -33,7 +33,7 @@ use strata_proto::crypto::{
 use strata_proto::fault;
 use strata_proto::local::{ConnSemaphore, LocalListener, LocalSock};
 use strata_proto::msg::{
-    BlockGeometry, ErrorCode, MAX_LAYOUT_BYTES, PROTOCOL_VERSION, RejectReason, ResumePoint, SourceKind,
+    BlockGeometry, ErrorCode, MAX_LAYOUT_BYTES, PROTOCOL_VERSION, RejectReason, ResumePoint, SourceInfo, SourceKind,
 };
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
 use strata_proto::zipc::{HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, ZReq, ZResp};
@@ -1856,12 +1856,12 @@ impl Conn {
                     };
                     let Ok(Some(t)) = set.kind(zfs) else { continue };
                     out.push((
-                        ZResp::Source {
+                        ZResp::Source(SourceInfo {
                             kind: kind_of(t),
                             snapshots: set.snaps.len() as u32,
                             newest: set.head().map(|(_, s)| snapshot_info(s)),
                             name: src.name,
-                        },
+                        }),
                         None,
                     ));
                 }
@@ -1871,12 +1871,12 @@ impl Conn {
                     };
                     let Ok(kind) = blk_source_kind(zfs, &set) else { continue };
                     out.push((
-                        ZResp::Source {
+                        ZResp::Source(SourceInfo {
                             kind,
                             snapshots: set.snaps.len() as u32,
                             newest: set.head().map(|(_, s)| snapshot_info(s)),
                             name: src.name,
-                        },
+                        }),
                         None,
                     ));
                 }
@@ -3423,9 +3423,10 @@ mod tests {
         // ListSources reports SourceKind::Disk and CheckBlockHead reports the new head.
         rw.send(&ZReq::ListSources.encode().unwrap(), &[]).unwrap();
         let first = ZResp::decode(&rw.recv().unwrap().unwrap().msg).unwrap();
-        assert!(
-            matches!(first, ZResp::Source { ref name, kind: SourceKind::Disk, snapshots: 1, .. } if name == "sysdisk")
-        );
+        assert!(matches!(
+            first,
+            ZResp::Source(SourceInfo { ref name, kind: SourceKind::Disk, snapshots: 1, .. }) if name == "sysdisk"
+        ));
         assert_eq!(ZResp::decode(&rw.recv().unwrap().unwrap().msg).unwrap(), ZResp::ListEnd);
         assert_eq!(
             rpc(&rw, &ZReq::CheckBlockHead { source: "sysdisk".into() }),

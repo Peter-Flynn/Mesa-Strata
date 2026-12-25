@@ -10,7 +10,7 @@ use crate::crypto::{Role, TLS13_VERIFY_MAX_LEN, TlsEkm};
 pub use crate::local::{BLOCK_RANGES_MAX, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, NAME_MAX, SNAP_MAX, TEXT_MAX};
 use crate::local::{Dec, Enc, LOCAL_MSG, LocalBuf, Malformed, sanitize_text};
 pub use crate::msg::MAX_LAYOUT_BYTES;
-use crate::msg::{BlockGeometry, ErrorCode, RejectReason, ResumePoint, SnapshotInfo, SourceKind};
+use crate::msg::{BlockGeometry, ErrorCode, RejectReason, ResumePoint, SnapshotInfo, SourceInfo, SourceKind};
 
 pub const DS_MAX: usize = SNAP_MAX;
 
@@ -53,7 +53,7 @@ pub enum ZResp {
     Challenge { nonce: [u8; 32] },
     Authenticated { version: u16, role: Role },
     Reject { reason: RejectReason },
-    Source { name: String, kind: SourceKind, snapshots: u32, newest: Option<SnapshotInfo> },
+    Source(SourceInfo),
     Snapshot(SnapshotInfo),
     ListEnd,
     Ready { server_gen: u64, head: Option<(String, u64)>, resume: Option<ResumePoint>, in_progress: bool },
@@ -267,9 +267,7 @@ impl ZResp {
             ZResp::Challenge { nonce } => Enc::new(4).bytes(nonce).finish(),
             ZResp::Authenticated { version, role } => Enc::new(5).u16(*version).role(*role).finish(),
             ZResp::Reject { reason } => Enc::new(6).u8(reason_to(*reason)).finish(),
-            ZResp::Source { name, kind, snapshots, newest } => {
-                Enc::new(7).str(name, NAME_MAX).kind(*kind).u32(*snapshots).opt_snapshot(newest.as_ref()).finish()
-            }
+            ZResp::Source(s) => Enc::new(7).source_info(s).finish(),
             ZResp::Snapshot(s) => Enc::new(8).snapshot(s).finish(),
             ZResp::ListEnd => Enc::new(9).finish(),
             ZResp::Ready { server_gen, head, resume, in_progress } => Enc::new(10)
@@ -307,12 +305,7 @@ impl ZResp {
             4 => ZResp::Challenge { nonce: d.array()? },
             5 => ZResp::Authenticated { version: d.u16()?, role: d.role()? },
             6 => ZResp::Reject { reason: reason_from(d.u8()?)? },
-            7 => ZResp::Source {
-                name: d.str(NAME_MAX)?,
-                kind: d.kind()?,
-                snapshots: d.u32()?,
-                newest: d.opt_snapshot()?,
-            },
+            7 => ZResp::Source(d.source_info()?),
             8 => ZResp::Snapshot(d.snapshot()?),
             9 => ZResp::ListEnd,
             10 => {
@@ -502,9 +495,19 @@ mod tests {
             ZResp::Challenge { nonce: [3; 32] },
             ZResp::Authenticated { version: 1, role: Role::RestoreOnly },
             ZResp::Reject { reason: RejectReason::AuthFailed },
-            ZResp::Source { name: "home".into(), kind: SourceKind::Dataset, snapshots: 3, newest: Some(snap.clone()) },
-            ZResp::Source { name: "vm1".into(), kind: SourceKind::Block, snapshots: 0, newest: None },
-            ZResp::Source { name: "sysdisk".into(), kind: SourceKind::Disk, snapshots: 2, newest: Some(snap.clone()) },
+            ZResp::Source(SourceInfo {
+                name: "home".into(),
+                kind: SourceKind::Dataset,
+                snapshots: 3,
+                newest: Some(snap.clone()),
+            }),
+            ZResp::Source(SourceInfo { name: "vm1".into(), kind: SourceKind::Block, snapshots: 0, newest: None }),
+            ZResp::Source(SourceInfo {
+                name: "sysdisk".into(),
+                kind: SourceKind::Disk,
+                snapshots: 2,
+                newest: Some(snap.clone()),
+            }),
             ZResp::Snapshot(snap),
             ZResp::Ready {
                 server_gen: 3,

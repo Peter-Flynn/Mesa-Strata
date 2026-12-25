@@ -1700,7 +1700,6 @@ mod tests {
         let cfg = sample_config();
         let mut st = ServiceState::new(cfg.clone(), 10_000).unwrap();
         let stale_cbt = PersistedCbtState {
-            boot_id: [0x55; 16],
             continuity_id: [0x66; 16],
             server_gen: 3,
             head_snapshot: Some("strata-20261220T010000Z-g3".into()),
@@ -1864,7 +1863,6 @@ mod tests {
 
         let (_, sys_id) = st.try_begin_run("sys").unwrap();
         let cbt = PersistedCbtState {
-            boot_id: [0x42; 16],
             continuity_id: [0x43; 16],
             server_gen: 4,
             head_snapshot: Some("strata-20261220T050000Z-g4".into()),
