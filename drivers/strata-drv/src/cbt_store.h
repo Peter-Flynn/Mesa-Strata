@@ -11,10 +11,9 @@
  * - SlotBytes = align_down(PartitionBytes / 2, 4096), PartitionBytes in [16 MiB, 64 MiB].
  * - Slot 0 starts at byte offset 0; Slot 1 starts at byte offset SlotBytes.
  * - Each slot contains:
- *     [0 .. 4096)                                 STRATA_STORE_SLOT_HEADER
- *     [4096 .. 4096 + DirectoryBytes)             VolumeCount * STRATA_STORE_VOL_ENTRY
- * (zero-padded) [4096 + DirectoryBytes .. +PayloadBytes)    Packed 8-byte-aligned LE bitmaps
- * (zero-padded to 4 KiB)
+ *     [0 .. 4096)                          STRATA_STORE_SLOT_HEADER
+ *     [4096 .. 4096 + DirectoryBytes)      VolumeCount * STRATA_STORE_VOL_ENTRY (0-padded)
+ *     [4096 + DirectoryBytes .. +Payload)  Packed 8B-aligned LE bitmaps (0-padded to 4 KiB)
  * - PayloadSha256 covers Directory[0..DirectoryBytes] || Payload[0..PayloadBytes].
  * - HeaderSha256 covers the 4096-byte header with HeaderSha256[0..32] zeroed.
  */
@@ -187,10 +186,12 @@ _IRQL_requires_max_(DISPATCH_LEVEL) void StrataStoreSelectSlot(
     _In_reads_bytes_(16) const STRATA_U8 ExpectedStoreGuid[16], _In_ STRATA_U64 SlotBytes,
     _Out_ STRATA_I32 *OutLoadSlot, _Out_ STRATA_I32 *OutLastSlot, _Out_ STRATA_U64 *OutMaxSeq);
 
-_Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_BOOL StrataStoreValidateDirectory(
-    _In_reads_bytes_opt_(DirectoryBytes) const STRATA_U8 *DirBuf, _In_ STRATA_U64 DirectoryBytes,
-    _In_ STRATA_U32 VolumeCount, _In_ STRATA_U64 PayloadBytes,
-    _Out_writes_all_(VolumeCount) STRATA_STORE_VOL_ENTRY *OutEntries);
+_Success_(return != STRATA_FALSE) _Must_inspect_result_
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_BOOL
+StrataStoreValidateDirectory(_In_reads_bytes_opt_(DirectoryBytes) const STRATA_U8 *DirBuf,
+                             _In_ STRATA_U64 DirectoryBytes, _In_ STRATA_U32 VolumeCount,
+                             _In_ STRATA_U64 PayloadBytes,
+                             _Out_writes_all_opt_(VolumeCount) STRATA_STORE_VOL_ENTRY *OutEntries);
 
 _Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_BOOL StrataStoreVerifyBodySha256(
     _In_reads_bytes_opt_(DirectoryBytes) const STRATA_U8 *DirBuf, _In_ STRATA_U64 DirectoryBytes,

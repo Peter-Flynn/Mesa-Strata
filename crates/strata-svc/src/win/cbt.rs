@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: CC0-1.0
 
-//! Windows `strata_drv.sys` (`\\.\MesaStrataCbt`) IOCTL client, restore-suppression guard,
-//! and `VolumeCbtHub` driver capture adapters.
+//! Windows `strata_drv.sys` (`\\.\MesaStrataCbt`) IOCTL client, Model 1B store management,
+//! restore-suppression guard, and `VolumeCbtHub` driver capture adapters.
 //!
-//! Imports remain strictly within `kernel32.dll` (`CreateFileW`, `DeviceIoControl`,
-//! `QueryDosDeviceW`) to keep Session-0 AppContainer static imports clean.
+//! Direct Win32 calls remain within non-GUI system DLLs so `strata-svc.exe` and `strata-cli.exe`
+//! carry zero `user32.dll`, `gdi32.dll`, or `shell32.dll` static imports.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
@@ -706,10 +706,7 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
             };
         }
         Err(e) => {
-            let access_denied = e
-                .chain()
-                .find_map(|c| c.downcast_ref::<std::io::Error>())
-                .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32));
+            let access_denied = is_access_denied(&e);
             return DriverStatusReport {
                 summary: DriverSummary {
                     available: false,
@@ -890,36 +887,29 @@ pub struct CbtStoreBindResult {
     pub info: StrataDriverInfoOut,
 }
 
-fn open_driver_for_store_ops(read_only: bool) -> anyhow::Result<KernelCbtClient> {
-    match KernelCbtClient::open_optional(read_only) {
-        Ok(Some(client)) => Ok(client),
-        Ok(None) => bail!("strata-drv is not installed (\\\\.\\MesaStrataCbt unavailable)"),
-        Err(e) => {
-            let access_denied = e
-                .chain()
-                .find_map(|c| c.downcast_ref::<std::io::Error>())
-                .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32));
-            if access_denied {
-                bail!("opening strata-drv control device (requires Administrator privileges): {e:#}");
-            }
-            Err(e)
-        }
-    }
+fn is_access_denied(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32))
 }
 
-pub fn query_cbt_store_info() -> anyhow::Result<Option<StrataDriverInfoOut>> {
-    let Some(client) = KernelCbtClient::open_optional(true).map_err(|e| {
-        let access_denied = e
-            .chain()
-            .find_map(|c| c.downcast_ref::<std::io::Error>())
-            .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32));
-        if access_denied {
+fn open_driver_optional_admin(read_only: bool) -> anyhow::Result<Option<KernelCbtClient>> {
+    KernelCbtClient::open_optional(read_only).map_err(|e| {
+        if is_access_denied(&e) {
             anyhow::anyhow!("opening strata-drv control device (requires Administrator privileges): {e:#}")
         } else {
             e
         }
-    })?
-    else {
+    })
+}
+
+fn open_driver_for_store_ops(read_only: bool) -> anyhow::Result<KernelCbtClient> {
+    open_driver_optional_admin(read_only)?
+        .ok_or_else(|| anyhow::anyhow!("strata-drv is not installed (\\\\.\\MesaStrataCbt unavailable)"))
+}
+
+pub fn query_cbt_store_info() -> anyhow::Result<Option<StrataDriverInfoOut>> {
+    let Some(client) = open_driver_optional_admin(true)? else {
         return Ok(None);
     };
     Ok(Some(client.driver_info()?))
@@ -955,8 +945,9 @@ pub fn bind_cbt_store(partition_guid: [u8; 16]) -> anyhow::Result<CbtStoreBindRe
                         format_guid(&partition_guid)
                     );
                 }
-                let has_mounted_fs =
-                    probed.volumes.iter().any(|v| v.starting_offset == part.start_offset && v.filesystem.is_some());
+                let has_mounted_fs = probed.volumes.iter().any(|v| {
+                    v.starting_offset == part.start_offset && (v.filesystem.is_some() || !v.mount_points.is_empty())
+                });
                 found = Some(FoundStorePart {
                     disk_number: disk.disk_number,
                     partition_number: part.partition_number,
@@ -1001,7 +992,7 @@ pub fn bind_cbt_store(partition_guid: [u8; 16]) -> anyhow::Result<CbtStoreBindRe
     })?;
     ensure!(
         !has_mounted_fs,
-        "refusing to initialize GPT partition {} on PhysicalDrive{disk_number}: partition has a mounted filesystem",
+        "refusing to initialize GPT partition {} on PhysicalDrive{disk_number}: partition has a mounted filesystem or assigned mount point",
         format_guid(&partition_guid)
     );
     refusals::check_disk_bus_non_removable(disk_number).with_context(|| {

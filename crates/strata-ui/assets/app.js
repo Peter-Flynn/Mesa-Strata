@@ -521,6 +521,9 @@
     const m1bLoaded = Boolean(drv.model1b_loaded_on_boot);
     const m1bSlotSeq = drv.model1b_slot_seq ?? 0;
     const m1bPersistedVols = drv.model1b_persisted_volumes ?? 0;
+    const inPassthrough = Boolean(
+      drv.available && (drv.disable_tracking || drv.error || volumes.some((v) => v.state === 'passthrough'))
+    );
     if (el.driverModel1bBadge) {
       if (!drv.available) {
         el.driverModel1bBadge.className = 'badge badge-muted hidden';
@@ -532,7 +535,7 @@
         el.driverModel1bBadge.textContent = 'Model 1B (Bound)';
       } else if (m1bConfigured) {
         el.driverModel1bBadge.className = 'badge badge-warning';
-        el.driverModel1bBadge.textContent = 'Model 1B (Unbound)';
+        el.driverModel1bBadge.textContent = inPassthrough ? 'Model 1B (Passthrough)' : 'Model 1B (Unbound)';
       } else {
         el.driverModel1bBadge.className = 'badge badge-muted';
         el.driverModel1bBadge.textContent = 'Model 1A';
@@ -543,7 +546,7 @@
       ? 'Off (Model 1A)'
       : m1bBound
         ? (m1bLoaded ? 'Bound · Loaded on Boot' : 'Bound · Fresh Boot')
-        : 'Configured · Partition Offline';
+        : (inPassthrough ? 'Configured · Inactive (Passthrough)' : 'Configured · Partition Offline');
 
     const kvs = [
       ['Available', drv.available ? 'Yes' : 'No'],

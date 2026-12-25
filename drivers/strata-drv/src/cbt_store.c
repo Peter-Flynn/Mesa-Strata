@@ -380,6 +380,10 @@ _Use_decl_annotations_ STRATA_BOOL StrataStoreValidateHeader(const STRATA_STORE_
         return STRATA_FALSE;
     }
 
+    if (Header->SlotSeq == STRATA_U64_MAX) {
+        return STRATA_FALSE;
+    }
+
     if (Header->SlotState == STRATA_STORE_STATE_CONSUMED) {
         return (Header->VolumeCount == 0u && Header->DirectoryBytes == 0ULL &&
                 Header->PayloadBytes == 0ULL)
@@ -387,7 +391,8 @@ _Use_decl_annotations_ STRATA_BOOL StrataStoreValidateHeader(const STRATA_STORE_
                    : STRATA_FALSE;
     }
 
-    if (Header->SlotSeq == 0ULL || Header->VolumeCount > STRATA_STORE_MAX_VOLUMES) {
+    if (Header->SlotSeq == 0ULL || Header->VolumeCount > STRATA_STORE_MAX_VOLUMES ||
+        (Header->VolumeCount == 0u && Header->PayloadBytes != 0ULL)) {
         return STRATA_FALSE;
     }
     if (Header->DirectoryBytes != StrataStoreDirBytesForCount(Header->VolumeCount)) {

@@ -10,14 +10,17 @@
  * - All code and pool allocations remain NonPagedNx (filters boot/paging/hibernate/dump
  *   volumes; zero allocations on the I/O hot path).
  * - Lock order:
- *   - g_Global.BootGuardLock is a leaf lock serializing StrataBootReinit and
- *     StrataResetBootStrikes (never nested with StoreLock, VolumeListLock, ReconcileLock, or
- *     StateLock).
- *   - g_Store.Lock (StoreLock, KMUTEX in store.c) serializes Model 1B partition binding, raw I/O,
- *     pending boot-merge entries, and LastChanceShutdown persistence. StoreLock may briefly acquire
- *     VolumeListLock (to snapshot WDFDEVICE references) or vol->StateLock (for boot-time merge or
- *     shutdown bitmap reads), and is NEVER acquired while holding VolumeListLock, ReconcileLock, or
- *     StateLock.
+ *   - g_Global.BootGuardLock is a leaf lock serializing BootStrikeCount/CheckedIn updates in
+ *     StrataBootReinit and StrataResetBootStrikes (never nested with StoreLock, VolumeListLock,
+ *     ReconcileLock, or StateLock).
+ *   - g_Store.Lock (StoreLock, KMUTEX in store.c) serializes Model 1B store config/flags
+ *     (StoreConfigured, StorePartitionGuid, StoreInvalidatedByPassthrough and its registry sync
+ *     via StrataStoreSyncInvalidatedRegistry), binding publication/retirement transitions, raw
+ *     slot I/O, pending boot-merge entries, and LastChanceShutdown persistence. PnP enumeration,
+ *     registration/unregistration, ZwOpenFile/IOCTL probes, and ObDereferenceObject are NEVER
+ *     invoked while holding StoreLock. StoreLock may briefly acquire VolumeListLock (to snapshot
+ *     WDFDEVICE references) or vol->StateLock (for boot-time merge or shutdown bitmap reads), and
+ *     is NEVER acquired while holding BootGuardLock, VolumeListLock, ReconcileLock, or StateLock.
  *   - g_Global.VolumeListLock is a leaf lock protecting VolumeList (sorted by ascending
  *     InstanceId) and AttachedVolumeCount. VolumeListLock is NEVER held while acquiring
  *     StoreLock, vol->ReconcileLock, vol->StateLock, or calling StrataDrainWritePath(); callers
@@ -66,6 +69,7 @@ typedef struct _STRATA_GLOBAL_CTX {
     volatile LONG64 NextInstanceId;
     volatile LONG BootStrikeCount;
     volatile LONG CheckedIn;
+    volatile LONG ShuttingDown;
     volatile LONG StoreClearInvalidatedRegPending;
     BOOLEAN PassthroughMode;
     BOOLEAN DisabledByReg;
@@ -183,7 +187,8 @@ StrataWriteStoreInvalidatedFlag(_In_ ULONG Value);
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-StrataWriteStorePartitionGuid(_In_reads_bytes_(16) const UCHAR Guid[16]);
+StrataWriteStorePartitionGuid(_In_reads_bytes_(16) const UCHAR Guid[16],
+                              _In_ ULONG InvalidatedFlag);
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS StrataDeleteStoreParams(VOID);
@@ -199,6 +204,8 @@ _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreFillInfo(_Inout_ STRATA_DRIVER_IN
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreTryMergeVolume(_Inout_ PSTRATA_VOLUME_CTX Vol);
 
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreOnCheckin(VOID);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreSyncInvalidatedRegistry(VOID);
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS

@@ -20,6 +20,7 @@ AttributeMacros:
   - _Must_inspect_result_
   - _Use_decl_annotations_
   - _Check_return_
+  - _Success_
   - _In_
   - _In_opt_
   - _In_z_
@@ -30,6 +31,7 @@ AttributeMacros:
   - _Out_opt_
   - _Out_writes_
   - _Out_writes_all_
+  - _Out_writes_all_opt_
   - _Out_writes_bytes_
   - _Out_writes_bytes_all_
   - _Out_writes_bytes_to_

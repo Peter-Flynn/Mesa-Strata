@@ -931,7 +931,7 @@ Verifies optional cross-reboot Model 1B CBT persistence via a dedicated raw 16â€
    - Confirm `strata cbt-store status --json` reports `loadedOnBoot=false` (`StoreInvalidatedByPassthrough` cleared after invalidating both A/B slots to `CONSUMED` + flush) and the next `strata backup data` runs in `mode=resync` capturing the passthrough-era write.
 6. **Whole-disk backup & restore with `PartitionRole::StrataCbtStore`:**
    - Add the GPT disk hosting the 32 MiB CBT store partition as a Disk source and run `strata backup sysdisk`: verify backup succeeds, `layout.json` records the `strataCbtStore` partition entry with `gptTypeGuid = 9b7e52c4-3f8a-4d61-a82e-1c4f7b90e352`, and `strata-zfsd` creates NO child dataset for it.
-   - Materialize a full VHDX (`strata browse sysdisk latest --out C:\Temp\sysdisk.vhdx --no-mount --verify`) or perform a Full bare-metal disk restore to a spare VHDX: verify the recreated GPT contains the `strataCbtStore` partition with the same Type GUID, a fresh Partition GUID, and all-zero partition contents.
+   - Materialize a full VHDX (`strata browse sysdisk latest --out C:\Temp\sysdisk.vhdx --no-mount --verify`) or perform a Full bare-metal disk restore to a spare VHDX: verify the recreated GPT contains the `strataCbtStore` partition with the same Type GUID, a fresh Partition GUID, and all-zero partition contents; verify offline Delta disk restore likewise zeros any co-resident `strataCbtStore` partition before flushing.
 7. **Manual invalidation escape hatch & clean disable (`clear`):**
    - Run `strata cbt-store invalidate` (verifies both A/B slots overwritten to `CONSUMED` + flushed cleanly).
    - Run `strata cbt-store clear`, verify `strata cbt-store status` reports `configured=false, bound=false`, reboot cleanly, and confirm the system reverts cleanly to Model 1A (`loadedOnBoot=false`, `mode=resync` after reboot).
@@ -987,7 +987,7 @@ Restart-Computer -Force
 & "$bin\strata.exe" cbt-store status
 ```
 
-Expected: WDK `/analyze`, SDV, CodeQL, and Driver Verifier `0x02000000` pass with zero errors/bugchecks across shutdown and boot load; clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload and recreating it zeroed with a fresh Partition GUID on Full restore; and `invalidate`/`clear` leave Model 1A working cleanly.
+Expected: WDK `/analyze`, SDV, CodeQL, and Driver Verifier `0x02000000` pass with zero errors/bugchecks across shutdown and boot load; clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload, recreating it zeroed with a fresh Partition GUID on Full restore and zeroing co-resident `strataCbtStore` partitions on Delta restore; and `invalidate`/`clear` leave Model 1A working cleanly.
 
 Latest result: not run yet.
 

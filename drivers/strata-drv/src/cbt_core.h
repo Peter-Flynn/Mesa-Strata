@@ -86,6 +86,9 @@ typedef bool STRATA_BOOL;
 #ifndef _Out_writes_all_
 #define _Out_writes_all_(size)
 #endif
+#ifndef _Out_writes_all_opt_
+#define _Out_writes_all_opt_(size)
+#endif
 #ifndef _Out_writes_bytes_all_
 #define _Out_writes_bytes_all_(size)
 #endif
@@ -94,6 +97,9 @@ typedef bool STRATA_BOOL;
 #endif
 #ifndef _Out_writes_bytes_to_opt_
 #define _Out_writes_bytes_to_opt_(size, count)
+#endif
+#ifndef _Success_
+#define _Success_(expr)
 #endif
 #ifndef _Must_inspect_result_
 #define _Must_inspect_result_

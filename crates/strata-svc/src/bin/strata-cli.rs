@@ -940,6 +940,11 @@ mod win_cli {
                     .with_context(|| format!("probing PhysicalDrive{disk_num} for source {source:?}"))?;
                 refusals::check_disk(disk_num, is_system_disk, &probed)
                     .with_context(|| format!("disk {norm_disk:?} refused during setup for source {source:?}"))?;
+                if !probed.layout.partitions.iter().any(|p| p.role.has_backup_data()) {
+                    bail!(
+                        "PhysicalDrive{disk_num} ({norm_disk}) has no backupable data partitions (e.g., contains only a Strata CBT store partition)"
+                    );
+                }
                 for (existing_name, existing_sel) in &existing_disks {
                     if resolve_disk_selector(existing_sel).ok().map(|(n, _)| n) == Some(disk_num) {
                         bail!(

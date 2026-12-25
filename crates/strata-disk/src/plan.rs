@@ -138,6 +138,22 @@ impl DiskRestoreEngine {
             Ok(Some(vtotal))
         };
 
+        let zero_volatile_partition = |backend: &mut B, part: &PartitionRecord, delta: bool| -> anyhow::Result<()> {
+            let mut target = backend
+                .partition_target(part)
+                .with_context(|| format!("opening partition target {:?}", part.part_name))?;
+            target
+                .prepare(part.length_bytes, delta)
+                .with_context(|| format!("preparing volatile partition {:?}", part.part_name))?;
+            target
+                .zero_range(0, part.length_bytes)
+                .with_context(|| format!("zeroing volatile partition {:?}", part.part_name))?;
+            target
+                .finish(part.length_bytes)
+                .with_context(|| format!("finishing volatile partition {:?}", part.part_name))?;
+            Ok(())
+        };
+
         let (applied_layout, total_verify) = match opts.mode {
             DiskRestoreMode::Full => {
                 // Wipe both primary and backup partition tables before writing any partition data
@@ -150,18 +166,7 @@ impl DiskRestoreEngine {
                         // Volatile partitions (such as Model 1B CBT Store) have no server dataset:
                         // zero the partition slice so restored media never carries stale slots,
                         // then let `write_partition_tables` recreate the GPT entry with a fresh GUID.
-                        let mut target = backend
-                            .partition_target(part)
-                            .with_context(|| format!("opening partition target {:?}", part.part_name))?;
-                        target
-                            .prepare(part.length_bytes, false)
-                            .with_context(|| format!("preparing empty partition {:?}", part.part_name))?;
-                        target
-                            .zero_range(0, part.length_bytes)
-                            .with_context(|| format!("zeroing volatile partition {:?}", part.part_name))?;
-                        target
-                            .finish(part.length_bytes)
-                            .with_context(|| format!("finishing empty partition {:?}", part.part_name))?;
+                        zero_volatile_partition(backend, part, false)?;
                         continue;
                     }
                     let st = {
@@ -251,6 +256,13 @@ impl DiskRestoreEngine {
                     );
                     accumulate_restore(&mut total_restore, st);
                     restored_geoms.push((part, st.size_bytes, st.block_size));
+                }
+
+                // Zero any co-resident volatile partitions (such as Model 1B CBT Store) present on
+                // the target disk so offline Delta rollback cannot leave stale VALID_SHUTDOWN slots.
+                for part in existing.partitions.iter().filter(|p| !p.role.has_backup_data()) {
+                    check_cancel(cancel)?;
+                    zero_volatile_partition(backend, part, true)?;
                 }
 
                 backend.flush().context("flushing delta-restored disk")?;
@@ -1062,8 +1074,9 @@ mod tests {
         backend.read_at_exact(4 * ONE_MIB, &mut store_bytes).unwrap();
         assert!(store_bytes.iter().all(|&b| b == 0), "Full restore must zero recreated StrataCbtStore partition");
 
-        // Delta restore must skip StrataCbtStore without touching its bytes or calling transport.
-        backend.write_at_exact(4 * ONE_MIB, &[0x5Au8; 4096]).unwrap();
+        // Delta restore must zero co-resident StrataCbtStore partitions (even if absent from the
+        // older snapshot layout) without invoking transport so stale VALID_SHUTDOWN slots cannot survive.
+        backend.write_at_exact(4 * ONE_MIB, &vec![0x5Au8; ONE_MIB as usize]).unwrap();
         let delta_opts = DiskRestoreOptions {
             mode: DiskRestoreMode::Delta,
             verify: true,
@@ -1072,8 +1085,18 @@ mod tests {
         };
         let dstats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
         assert_eq!(dstats.partitions_restored, 2);
-        let mut head = [0u8; 4096];
+        backend.read_at_exact(4 * ONE_MIB, &mut store_bytes).unwrap();
+        assert!(store_bytes.iter().all(|&b| b == 0), "Delta restore must zero co-resident StrataCbtStore partition");
+
+        // Also verify when the snapshot layout pre-dates the StrataCbtStore partition on disk.
+        let mut older_layout = layout.clone();
+        older_layout.partitions.retain(|p| p.role.has_backup_data());
+        backend.write_at_exact(4 * ONE_MIB, &[0xC3u8; 4096]).unwrap();
+        let dstats2 =
+            DiskRestoreEngine::restore(&mut backend, &mut transport, &older_layout, &delta_opts, &cancel).unwrap();
+        assert_eq!(dstats2.partitions_restored, 2);
+        let mut head = [0xffu8; 4096];
         backend.read_at_exact(4 * ONE_MIB, &mut head).unwrap();
-        assert!(head.iter().all(|&b| b == 0x5A), "Delta restore must leave StrataCbtStore untouched");
+        assert!(head.iter().all(|&b| b == 0), "Delta restore must zero existing StrataCbtStore absent from snapshot");
     }
 }

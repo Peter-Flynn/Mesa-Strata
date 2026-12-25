@@ -610,14 +610,17 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtMergePersisted(
         }
     }
 
-    State->CurrentEpochId = SavedEpochId;
-
     /*
      * Clear ONLY RESYNC_REQUIRED while invalidation seq remains 0 so any pre-existing or
      * concurrent OVERFLOW (or concurrent resize/resync raising seq > 0) stays preserved.
+     * If a concurrent invalidation raised seq > 0 during the bitmap copy, fail closed so callers
+     * do not record persisted continuity or clear RESYNC_REQUIRED.
      */
     STRATA_U64 cur = StrataAtomicLoadU64Acquire(&State->FlagState);
-    while ((cur >> STRATA_FLAG_SEQ_SHIFT) == 0ULL) {
+    for (;;) {
+        if ((cur >> STRATA_FLAG_SEQ_SHIFT) != 0ULL) {
+            return STRATA_FALSE;
+        }
         STRATA_U64 desired = cur & ~(STRATA_U64)STRATA_VOL_FLAG_RESYNC_REQUIRED;
         if (desired == cur ||
             StrataAtomicCompareExchangeU64AcqRel(&State->FlagState, &cur, desired)) {
@@ -625,5 +628,6 @@ _Use_decl_annotations_ STRATA_BOOL StrataCbtMergePersisted(
         }
     }
 
+    State->CurrentEpochId = SavedEpochId;
     return STRATA_TRUE;
 }

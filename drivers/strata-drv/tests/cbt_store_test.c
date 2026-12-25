@@ -171,6 +171,24 @@ static void test_geometry_and_ab_selection(void)
     StrataStoreBuildHeader(&tampered, STRATA_STORE_STATE_VALID_SHUTDOWN, 7ULL, store_guid, 1u,
                            4096u, slot_bytes, empty_sha);
     TEST_ASSERT(!StrataStoreValidateHeader(&tampered, store_guid, slot_bytes));
+
+    /* SlotSeq == UINT64_MAX is rejected for both VALID_SHUTDOWN and CONSUMED; UINT64_MAX-1 ok. */
+    StrataStoreBuildHeader(&tampered, STRATA_STORE_STATE_VALID_SHUTDOWN, STRATA_U64_MAX, store_guid,
+                           1u, 4096u, 4096u, empty_sha);
+    TEST_ASSERT(!StrataStoreValidateHeader(&tampered, store_guid, slot_bytes));
+    StrataStoreBuildConsumedHeader(&tampered, STRATA_U64_MAX, store_guid);
+    TEST_ASSERT(!StrataStoreValidateHeader(&tampered, store_guid, slot_bytes));
+    StrataStoreBuildHeader(&tampered, STRATA_STORE_STATE_VALID_SHUTDOWN, STRATA_U64_MAX - 1ULL,
+                           store_guid, 1u, 4096u, 4096u, empty_sha);
+    TEST_ASSERT(StrataStoreValidateHeader(&tampered, store_guid, slot_bytes));
+
+    /* VolumeCount == 0 with non-zero PayloadBytes is rejected; zero PayloadBytes is valid. */
+    StrataStoreBuildHeader(&tampered, STRATA_STORE_STATE_VALID_SHUTDOWN, 8ULL, store_guid, 0u, 0ULL,
+                           4096ULL, empty_sha);
+    TEST_ASSERT(!StrataStoreValidateHeader(&tampered, store_guid, slot_bytes));
+    StrataStoreBuildHeader(&tampered, STRATA_STORE_STATE_VALID_SHUTDOWN, 8ULL, store_guid, 0u, 0ULL,
+                           0ULL, empty_sha);
+    TEST_ASSERT(StrataStoreValidateHeader(&tampered, store_guid, slot_bytes));
 }
 
 static void test_directory_all_zero_and_capacity_omission(void)
@@ -379,7 +397,7 @@ static void test_merge_persisted_and_concurrency(void)
     atomic_store(&arg.Stop, true);
     TEST_ASSERT(pthread_join(th, NULL) == 0);
 
-    /* Whether overflow arrived before or during merge, OVERFLOW is preserved (if triggered). */
+    /* Whether overflow arrived before or during merge, fail-closed invariants must hold. */
     if (merged) {
         TEST_ASSERT(state.CurrentEpochId == 12ULL);
         TEST_ASSERT(StrataCbtReadActiveChunk(&state, 0, readback, sizeof(readback), &copied));
@@ -387,8 +405,40 @@ static void test_merge_persisted_and_concurrency(void)
         TEST_ASSERT(bitmap_get_bit(readback, 5));
         TEST_ASSERT(bitmap_get_bit(readback, 255));
     } else {
-        TEST_ASSERT((StrataCbtQueryFlags(&state) & STRATA_VOL_FLAG_OVERFLOW) != 0u);
+        TEST_ASSERT(state.CurrentEpochId == 1ULL);
+        TEST_ASSERT((StrataCbtQueryFlags(&state) &
+                     (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) ==
+                    (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED));
     }
+    free(backing);
+
+    /* Large-bitmap merge raced against concurrent OVERFLOW exercises mid-copy rejection (L16). */
+    const uint64_t big_blocks = 1ULL << 20; /* 1M blocks -> 128 KiB bitmap */
+    uint8_t *big_persisted = malloc((size_t)(big_blocks >> 3));
+    TEST_ASSERT(big_persisted != NULL);
+    memset(big_persisted, 0xA5, (size_t)(big_blocks >> 3));
+
+    backing =
+        init_state(&state, big_blocks * STRATA_CBT_BLOCK_SIZE, STRATA_VOL_FLAG_RESYNC_REQUIRED);
+    arg.State = &state;
+    atomic_store(&arg.Stop, false);
+    arg.TriggerOverflow = true;
+
+    TEST_ASSERT(pthread_create(&th, NULL, concurrent_writer_fn, &arg) == 0);
+    merged = StrataCbtMergePersisted(&state, state.BlockCount, 20ULL, big_persisted,
+                                     big_blocks >> 3, STRATA_FALSE);
+    atomic_store(&arg.Stop, true);
+    TEST_ASSERT(pthread_join(th, NULL) == 0);
+
+    if (merged) {
+        TEST_ASSERT(state.CurrentEpochId == 20ULL);
+    } else {
+        TEST_ASSERT(state.CurrentEpochId == 1ULL);
+        TEST_ASSERT((StrataCbtQueryFlags(&state) &
+                     (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED)) ==
+                    (STRATA_VOL_FLAG_OVERFLOW | STRATA_VOL_FLAG_RESYNC_REQUIRED));
+    }
+    free(big_persisted);
     free(backing);
 }
 

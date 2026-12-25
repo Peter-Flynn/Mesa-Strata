@@ -343,6 +343,10 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
     STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     if (state == NULL) {
         status = STATUS_DEVICE_REMOVED;
+    } else if (IoControlCode != IOCTL_STRATA_QUERY_VOLUME &&
+               IoControlCode != IOCTL_STRATA_READ_BITMAP &&
+               ReadAcquire(&g_Global.ShuttingDown) != 0) {
+        status = STATUS_SHUTDOWN_IN_PROGRESS;
     } else {
         switch (IoControlCode) {
         case IOCTL_STRATA_QUERY_VOLUME:
@@ -535,6 +539,12 @@ _Use_decl_annotations_ VOID StrataEvtControlIoDeviceControl(WDFQUEUE Queue, WDFR
     /* Queue uses WdfExecutionLevelPassive; guard runtime & static IRQL analysis. */
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_STATE);
+        return;
+    }
+
+    if (ReadAcquire(&g_Global.ShuttingDown) != 0 && IoControlCode != IOCTL_STRATA_GET_DRIVER_INFO &&
+        IoControlCode != IOCTL_STRATA_QUERY_VOLUME && IoControlCode != IOCTL_STRATA_READ_BITMAP) {
+        WdfRequestComplete(Request, STATUS_SHUTDOWN_IN_PROGRESS);
         return;
     }
 

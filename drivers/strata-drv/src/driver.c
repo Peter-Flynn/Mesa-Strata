@@ -111,7 +111,8 @@ _Use_decl_annotations_ NTSTATUS StrataWriteStoreInvalidatedFlag(ULONG Value)
     return status;
 }
 
-_Use_decl_annotations_ NTSTATUS StrataWriteStorePartitionGuid(const UCHAR Guid[16])
+_Use_decl_annotations_ NTSTATUS StrataWriteStorePartitionGuid(const UCHAR Guid[16],
+                                                              ULONG InvalidatedFlag)
 {
     DECLARE_CONST_UNICODE_STRING(valStoreGuid, L"StorePartitionGuid");
     DECLARE_CONST_UNICODE_STRING(valStoreInv, L"StoreInvalidatedByPassthrough");
@@ -124,9 +125,18 @@ _Use_decl_annotations_ NTSTATUS StrataWriteStorePartitionGuid(const UCHAR Guid[1
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = WdfRegistryAssignValue(key, &valStoreGuid, REG_BINARY, sizeof(guidCopy), guidCopy);
-    if (NT_SUCCESS(status)) {
-        status = WdfRegistryAssignULong(key, &valStoreInv, 0u);
+    /* When setting InvalidatedFlag=1 (passthrough), persist invalidation before the GUID. */
+    if (InvalidatedFlag != 0u) {
+        status = WdfRegistryAssignULong(key, &valStoreInv, InvalidatedFlag);
+        if (NT_SUCCESS(status)) {
+            status =
+                WdfRegistryAssignValue(key, &valStoreGuid, REG_BINARY, sizeof(guidCopy), guidCopy);
+        }
+    } else {
+        status = WdfRegistryAssignValue(key, &valStoreGuid, REG_BINARY, sizeof(guidCopy), guidCopy);
+        if (NT_SUCCESS(status)) {
+            status = WdfRegistryAssignULong(key, &valStoreInv, 0u);
+        }
     }
     WdfRegistryClose(key);
     return status;
@@ -162,19 +172,16 @@ _Use_decl_annotations_ VOID StrataBootReinit(PDRIVER_OBJECT DriverObject, PVOID 
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Count);
 
-    WdfWaitLockAcquire(g_Global.BootGuardLock, NULL);
     if (g_Global.PassthroughMode) {
         /*
-         * Record passthrough invalidation strictly in registry (zero raw disk I/O in passthrough);
+         * Record passthrough invalidation strictly in registry under StoreLock (zero raw disk I/O);
          * the next tracking boot invalidates both A/B slot headers before clearing this flag.
          */
-        if (g_Global.StoreConfigured && NT_SUCCESS(StrataWriteStoreInvalidatedFlag(1u))) {
-            g_Global.StoreInvalidatedByPassthrough = TRUE;
-        }
-        WdfWaitLockRelease(g_Global.BootGuardLock);
+        StrataStoreSyncInvalidatedRegistry();
         return;
     }
 
+    WdfWaitLockAcquire(g_Global.BootGuardLock, NULL);
     if (ReadAcquire(&g_Global.CheckedIn) == 0) {
         LONG cur = ReadAcquire(&g_Global.BootStrikeCount);
         LONG next = (cur < (LONG)STRATA_MAX_BOOT_STRIKES) ? (cur + 1) : cur;
@@ -182,11 +189,10 @@ _Use_decl_annotations_ VOID StrataBootReinit(PDRIVER_OBJECT DriverObject, PVOID 
             InterlockedExchange(&g_Global.BootStrikeCount, next);
         }
     }
-    if (ReadAcquire(&g_Global.StoreClearInvalidatedRegPending) != 0 &&
-        NT_SUCCESS(StrataWriteStoreInvalidatedFlag(0u))) {
-        WriteRelease(&g_Global.StoreClearInvalidatedRegPending, 0);
-    }
     WdfWaitLockRelease(g_Global.BootGuardLock);
+
+    /* Never nest StoreLock inside BootGuardLock. */
+    StrataStoreSyncInvalidatedRegistry();
 }
 
 _Use_decl_annotations_ NTSTATUS StrataResetBootStrikes(VOID)
@@ -197,11 +203,10 @@ _Use_decl_annotations_ NTSTATUS StrataResetBootStrikes(VOID)
         InterlockedExchange(&g_Global.BootStrikeCount, 0);
         WriteRelease(&g_Global.CheckedIn, 1);
     }
-    if (ReadAcquire(&g_Global.StoreClearInvalidatedRegPending) != 0 &&
-        NT_SUCCESS(StrataWriteStoreInvalidatedFlag(0u))) {
-        WriteRelease(&g_Global.StoreClearInvalidatedRegPending, 0);
-    }
     WdfWaitLockRelease(g_Global.BootGuardLock);
+
+    /* Never nest StoreLock inside BootGuardLock. */
+    StrataStoreSyncInvalidatedRegistry();
     return status;
 }
 
