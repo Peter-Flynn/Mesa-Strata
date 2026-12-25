@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
@@ -373,10 +372,10 @@ pub fn reject_unsafe_file_prefix(raw: &str) -> anyhow::Result<String> {
         bail!("refusing Win32 device path {raw:?}: file sources must be local filesystem paths");
     }
     if let Some(rest) = norm.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
             bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
         }
-        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(r"Pipe\") {
+        if rest.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(r"Pipe\")) {
             bail!("refusing Win32 pipe device path {raw:?}: file sources must be local filesystem paths");
         }
         return Ok(norm);
@@ -445,14 +444,10 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()
 }
 
 pub fn read_bounded_key_file(path: &Path, max_bytes: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut raw = Zeroizing::new(Vec::new());
-    file.take(max_bytes as u64 + 1).read_to_end(&mut raw).with_context(|| format!("reading {}", path.display()))?;
+    let raw = strata_proto::fs::read_bounded_secret(path, max_bytes)
+        .with_context(|| format!("reading key file {}", path.display()))?;
     if raw.is_empty() {
         bail!("key file {} is empty", path.display());
-    }
-    if raw.len() > max_bytes {
-        bail!("key file {} exceeds maximum size of {max_bytes} bytes", path.display());
     }
     Ok(raw)
 }
@@ -589,6 +584,9 @@ mod tests {
         assert!(normalize_file_path(r"\\?\UNC\server\share\disk.vhdx").is_err());
         assert!(normalize_file_path(r"\\.\PhysicalDrive0").is_err());
         assert!(normalize_file_path(r"\\?\Pipe\strata-svc").is_err());
+        assert!(reject_unsafe_file_prefix(r"\\?\abcé").is_ok());
+        assert!(reject_unsafe_file_prefix(r"\\?\abcdé").is_ok());
+        assert!(normalize_file_path(r"\\?\abcé\disk.vhdx").is_err());
         assert!(normalize_file_path(r"\??\C:\disk.vhdx").is_err());
         assert!(normalize_file_path(r"D:\").is_err());
         assert!(normalize_file_path(r"relative\disk.vhdx").is_err());

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail, ensure};
 use strata_blockio::resync::ResyncSource;
+use strata_disk::win::probe::volume_guid_for_mount_point;
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GENERIC_READ,
 };
@@ -22,8 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, GetDiskFreeSpaceW, GetFileInformationByHandle, GetFileType,
-    GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, ReadFile, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID,
+    GetVolumePathNameW, ReadFile, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Ioctl::{
@@ -35,8 +35,8 @@ use crate::bitmap::BlockMask;
 use crate::config::{normalize_file_path, normalize_volume, reject_unsafe_file_prefix};
 use crate::file_cbt::FileIdentity;
 use crate::win::{
-    FILE_SHARE_ALL, OwnedHandle, device_io_control, from_wide, last_os_error, last_win32_error, open_existing_raw,
-    refusals, to_wide, win32_io_error,
+    FILE_SHARE_ALL, OwnedHandle, device_io_control, final_path_by_handle, from_wide, last_os_error, last_win32_error,
+    open_existing_raw, refusals, to_wide, win32_io_error,
 };
 
 const MAX_FINAL_PATH_CHARS: usize = 32_768;
@@ -67,25 +67,6 @@ pub struct ShadowFileInfo {
     pub identity: FileIdentity,
 }
 
-fn final_path_by_handle(handle: &OwnedHandle, flags: u32) -> anyhow::Result<String> {
-    let mut cap = 512usize;
-    loop {
-        let mut buf = vec![0u16; cap];
-        // SAFETY: `handle` is an open Win32 file handle and `buf` holds `cap` writable `u16` units.
-        let n = unsafe { GetFinalPathNameByHandleW(handle.as_raw(), buf.as_mut_ptr(), buf.len() as u32, flags) };
-        if n == 0 {
-            return Err(last_os_error()).context("GetFinalPathNameByHandleW");
-        }
-        let n = n as usize;
-        if n >= buf.len() {
-            ensure!(n < MAX_FINAL_PATH_CHARS, "GetFinalPathNameByHandleW path exceeds {MAX_FINAL_PATH_CHARS} chars");
-            cap = n + 1;
-            continue;
-        }
-        return Ok(String::from_utf16_lossy(&buf[..n]));
-    }
-}
-
 fn query_volume_path_name(path: &str) -> anyhow::Result<String> {
     let wide = to_wide(path);
     let mut cap = (wide.len() + 16).max(260);
@@ -105,20 +86,8 @@ fn query_volume_path_name(path: &str) -> anyhow::Result<String> {
     }
 }
 
-fn query_volume_guid_for_mount_point(mount_point: &str) -> anyhow::Result<String> {
-    let with_slash = if mount_point.ends_with('\\') { mount_point.to_string() } else { format!(r"{mount_point}\") };
-    let wide = to_wide(&with_slash);
-    let mut out = [0u16; 128];
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `out` has capacity `out.len()` code units.
-    let ok = unsafe { GetVolumeNameForVolumeMountPointW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
-    if ok == 0 {
-        return Err(last_os_error()).with_context(|| format!("GetVolumeNameForVolumeMountPointW({with_slash})"));
-    }
-    normalize_volume(&from_wide(&out))
-}
-
 fn parse_guid_final_path(final_path: &str) -> anyhow::Result<(String, String)> {
-    if final_path.len() >= 8 && final_path[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if final_path.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
         bail!("refusing file resolving to UNC network path {final_path:?}");
     }
     let rest =
@@ -131,6 +100,15 @@ fn parse_guid_final_path(final_path: &str) -> anyhow::Result<(String, String)> {
     let vol_rel = rest[sep + 1..].trim_start_matches('\\').to_string();
     ensure!(!vol_rel.is_empty(), "path {final_path:?} resolves to a volume root, not a regular file");
     Ok((guid_root, vol_rel))
+}
+
+fn strip_globalroot_prefix(shadow_dev: &str) -> &str {
+    const PREFIX: &str = r"\\?\GLOBALROOT";
+    if shadow_dev.get(..PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(PREFIX)) {
+        &shadow_dev[PREFIX.len()..]
+    } else {
+        shadow_dev
+    }
 }
 
 pub fn query_file_info(handle: &OwnedHandle) -> anyhow::Result<ShadowFileInfo> {
@@ -330,7 +308,8 @@ pub fn resolve_file_location(path: &Path) -> anyhow::Result<ResolvedFileLocation
     let hosting_vol_guid = match final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
         .ok()
         .and_then(|dos| query_volume_path_name(&dos).ok())
-        .and_then(|mp| query_volume_guid_for_mount_point(&mp).ok())
+        .and_then(|mp| volume_guid_for_mount_point(&mp).ok())
+        .and_then(|guid| normalize_volume(&guid).ok())
     {
         Some(mp_guid) => {
             ensure!(
@@ -363,7 +342,8 @@ pub fn resolve_file_hosting_volume(path: &Path) -> anyhow::Result<ResolvedFileSo
 
 pub fn open_shadow_file(shadow_dev: &str, vol_rel_path: &str) -> anyhow::Result<(OwnedHandle, ShadowFileInfo)> {
     let shadow_path = format!(r"{}\{}", shadow_dev.trim_end_matches('\\'), vol_rel_path.trim_start_matches('\\'));
-    // `FILE_FLAG_OPEN_REPARSE_POINT` prevents a TOCTOU symlink replacement from escaping the shadow copy.
+    // `FILE_FLAG_OPEN_REPARSE_POINT` prevents a leaf symlink replacement from escaping the shadow
+    // copy, and the `VOLUME_NAME_NT` check below closes intermediate-directory junction escapes.
     let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN;
     let handle = open_existing_raw(&shadow_path, GENERIC_READ, FILE_SHARE_ALL, flags)
         .map_err(|err| anyhow::Error::new(win32_io_error(err)).context(format!("opening shadow file {shadow_path}")))?;
@@ -382,6 +362,15 @@ pub fn open_shadow_file(shadow_dev: &str, vol_rel_path: &str) -> anyhow::Result<
     if (info.file_attributes & FILE_ATTRIBUTE_ENCRYPTED) != 0 {
         bail!("refusing EFS-encrypted file {shadow_path:?} (FILE_ATTRIBUTE_ENCRYPTED)");
     }
+
+    let final_nt = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_NT)
+        .with_context(|| format!("verifying canonical NT path for shadow file {shadow_path:?}"))?;
+    let expected_dev = strip_globalroot_prefix(shadow_dev).trim_end_matches('\\');
+    let expected_prefix = format!(r"{expected_dev}\");
+    ensure!(
+        final_nt.get(..expected_prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&expected_prefix)),
+        "refusing shadow file {shadow_path:?}: canonical NT path {final_nt:?} escapes shadow device {expected_dev:?}"
+    );
     Ok((handle, info))
 }
 

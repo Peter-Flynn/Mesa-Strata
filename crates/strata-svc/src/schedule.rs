@@ -106,7 +106,7 @@ pub fn compute_next_run(
 
     let scheduled = last.saturating_add(step);
     if now_unix >= scheduled {
-        let elapsed = (now_unix - last) as u64;
+        let elapsed = now_unix.abs_diff(last);
         let missed_runs = (elapsed / interval_secs).max(1);
         NextRun { run_at_unix: now_unix, missed_runs, is_catchup: true }
     } else {
@@ -146,27 +146,27 @@ mod tests {
         assert!(j1 <= 90);
         assert_eq!(deterministic_jitter_secs("sys", 1, 0), 0);
 
-        // First run is due immediately.
         let first = compute_next_run("sys", 900, 90, None, 10_000);
         assert_eq!(first, NextRun { run_at_unix: 10_000, missed_runs: 0, is_catchup: true });
 
-        // Normal future schedule respects interval + deterministic jitter.
         let normal = compute_next_run("sys", 900, 90, Some(10_000), 10_100);
         assert!(!normal.is_catchup);
         assert_eq!(normal.missed_runs, 0);
         assert!((10_900..=10_990).contains(&normal.run_at_unix));
         assert_eq!(normal.delay_until_secs(10_100), (normal.run_at_unix - 10_100) as u64);
 
-        // 10-hour hibernate jump coalesces 40 missed 15m runs into a single immediate catch-up.
         let wake = compute_next_run("sys", 900, 90, Some(10_000), 46_000);
         assert_eq!(wake, NextRun { run_at_unix: 46_000, missed_runs: 40, is_catchup: true });
-        // Recording completion at 46_030 resumes normal cadence without storming.
         let after = compute_next_run("sys", 900, 90, Some(46_030), 46_030);
         assert!(!after.is_catchup);
         assert_eq!(after.missed_runs, 0);
         assert!((46_930..=47_020).contains(&after.run_at_unix));
 
-        // Backward clock jump does not stall waiting for a stale future timestamp.
+        // Extreme negative `last_run_unix` must not overflow signed subtraction.
+        let extreme = compute_next_run("sys", 900, 90, Some(i64::MIN), 10_000);
+        assert!(extreme.is_catchup);
+        assert!(extreme.missed_runs > 0);
+
         let back = compute_next_run("sys", 900, 90, Some(1_000_000), 50_000);
         assert!(!back.is_catchup);
         assert!((50_900..=50_990).contains(&back.run_at_unix));

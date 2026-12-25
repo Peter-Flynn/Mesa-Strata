@@ -11,55 +11,12 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(windows)]
 use anyhow::bail;
 use anyhow::{Context, ensure};
-use serde::{Deserialize, Serialize};
-use strata_proto::crypto::Ed25519PublicKey;
-use strata_proto::names::check_name;
+pub use strata_disk::recovery::{RECOVERY_JSON_NAME, RecoveryConfig};
 
 use crate::config::SvcConfig;
 
 pub const RESTORE_EXE_NAME: &str = "strata-restore.exe";
-pub const RECOVERY_JSON_NAME: &str = "recovery.json";
 pub const RECOVERY_DRIVERS_DIR: &str = "drivers";
-
-/// Non-secret recovery metadata matching `strata-restore`'s `RecoveryConfig` (`deny_unknown_fields`,
-/// `camelCase`). Never includes any private key material or restore tokens.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct RecoveryBundleConfig {
-    pub server: String,
-    pub server_pubkey: String,
-    pub client: String,
-}
-
-impl RecoveryBundleConfig {
-    pub fn from_svc_config(cfg: &SvcConfig) -> anyhow::Result<Self> {
-        cfg.validate()?;
-        let out =
-            Self { server: cfg.server.clone(), server_pubkey: cfg.server_pubkey.clone(), client: cfg.name.clone() };
-        out.validate()?;
-        Ok(out)
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(
-            !self.server.trim().is_empty()
-                && !self.server.contains('\0')
-                && !self.server.chars().any(char::is_whitespace),
-            "invalid server address {:?}",
-            self.server
-        );
-        Ed25519PublicKey::parse(&self.server_pubkey).map_err(|e| anyhow::anyhow!("bad serverPubkey: {e}"))?;
-        check_name("client", &self.client).map_err(anyhow::Error::msg)?;
-        Ok(())
-    }
-
-    pub fn to_json_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        self.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(self).context("serializing recovery.json")?;
-        bytes.push(b'\n');
-        Ok(bytes)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryExportResult {
@@ -338,8 +295,13 @@ pub fn export_recovery_files(
         dest_dir.display()
     );
 
-    let bundle_cfg = RecoveryBundleConfig::from_svc_config(cfg)?;
-    let recovery_bytes = bundle_cfg.to_json_bytes()?;
+    cfg.validate()?;
+    let bundle_cfg = RecoveryConfig {
+        server: cfg.server.clone(),
+        server_pubkey: cfg.server_pubkey.clone(),
+        client: cfg.name.clone(),
+    };
+    let recovery_bytes = bundle_cfg.to_json_pretty()?;
 
     check_dest_and_ancestors_not_symlink(dest_dir)?;
 
@@ -401,15 +363,6 @@ pub fn resolve_sibling_restore_exe() -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn pnputil_exe_path() -> PathBuf {
-    let win_dir = strata_disk::win::raw_io::system_windows_directory()
-        .ok()
-        .or_else(|| std::env::var("SystemRoot").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| r"C:\Windows".to_string());
-    PathBuf::from(win_dir).join("System32").join("pnputil.exe")
-}
-
-#[cfg(windows)]
 fn normalize_pnputil_path(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     // `pnputil.exe` rejects `\\?\` verbatim prefixes on standard-length paths; strip when < MAX_PATH.
@@ -435,7 +388,7 @@ pub fn export_windows_drivers(dest_dir: &Path) -> anyhow::Result<(PathBuf, Optio
         .with_context(|| format!("creating drivers export directory {}", drivers_dir.display()))?;
 
     let abs_drivers = normalize_pnputil_path(&drivers_dir);
-    let pnputil = pnputil_exe_path();
+    let pnputil = strata_disk::win::raw_io::system32_exe("pnputil.exe");
     let output = Command::new(&pnputil)
         .arg("/export-driver")
         .arg("*")
@@ -539,8 +492,7 @@ mod tests {
         assert_eq!(obj["serverPubkey"], cfg.server_pubkey);
         assert_eq!(obj["client"], "win11-workstation");
 
-        let parsed: RecoveryBundleConfig = serde_json::from_str(&raw_json).unwrap();
-        parsed.validate().unwrap();
+        let parsed = RecoveryConfig::parse_json(&raw_json).unwrap();
         assert_eq!(parsed.client, cfg.name);
 
         assert!(!dest.join("client.key.dpapi").exists());

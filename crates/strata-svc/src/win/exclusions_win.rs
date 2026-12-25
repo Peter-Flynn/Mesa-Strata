@@ -143,7 +143,7 @@ fn query_reg_string(key: &OwnedRegKey, value_name: PCWSTR) -> Option<String> {
     // SAFETY: `key` is open, `value_name` is NUL-terminated UTF-16, and `buf` is writable for `cb` bytes.
     let status =
         unsafe { RegQueryValueExW(key.as_raw(), value_name, null(), &mut val_type, buf.as_mut_ptr(), &mut cb) };
-    if status != ERROR_SUCCESS {
+    if status != ERROR_SUCCESS || !matches!(val_type, REG_SZ | REG_EXPAND_SZ) {
         return None;
     }
     let s = from_wide(&decode_utf16_bytes(&buf[..(cb as usize).min(buf.len())]));
@@ -484,6 +484,14 @@ impl<'a> ExclusionCollector<'a> {
             return Ok(());
         }
         if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+            return Ok(());
+        }
+        // Excluding clusters of a hard-linked file would zero data shared with non-excluded links.
+        if info.nNumberOfLinks > 1 {
+            log::debug!(
+                "skipping cluster exclusion for hard-linked file {full_path} (nNumberOfLinks={})",
+                info.nNumberOfLinks
+            );
             return Ok(());
         }
 

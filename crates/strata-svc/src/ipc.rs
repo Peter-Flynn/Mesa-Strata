@@ -25,6 +25,8 @@ pub const VOLUME_MAX: usize = 512;
 pub const MODE_MAX: usize = 16;
 pub const SUMMARY_MAX: usize = 256;
 pub const STATE_MAX: usize = 32;
+pub(crate) const MAX_LIST_SOURCES: usize = 65_536;
+pub(crate) const MAX_LIST_SNAPSHOTS: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WReq {
@@ -33,7 +35,6 @@ pub enum WReq {
     ListSources,
     ListSnapshots { source: String },
     BeginBlockBackup { source: String, geometry: BlockGeometry, base_gen: Option<u64> },
-    DiscardResume,
     HashRange { source: Option<String>, snapshot: Option<String>, level: u8, start_index: u64, count: u32 },
     StartBlockWrite,
     BlockCheckpoint { seq: u64 },
@@ -132,7 +133,7 @@ pub struct ServiceSummary {
     pub driver_degraded_volumes: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverSummary {
     pub available: bool,
     pub version: u32,
@@ -224,18 +225,9 @@ pub enum CliReq {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliResp {
     Ok,
-    Err {
-        message: String,
-    },
+    Err { message: String },
     SourceStatus(SourceStatus),
-    BackupDone {
-        source: String,
-        snapshot: String,
-        mode: String,
-        blocks_sent: u64,
-        blocks_discarded: u64,
-        bytes_sent: u64,
-    },
+    BackupDone(BackupDoneInfo),
     Source(SourceInfo),
     Snapshot(SnapshotInfo),
     ListEnd,
@@ -320,14 +312,6 @@ fn decode_opt_progress(d: &mut Dec<'_>) -> Result<Option<BackupProgress>, Malfor
     Ok(Some(BackupProgress { phase, bytes_done, bytes_total, blocks_sent, blocks_discarded, active_partition }))
 }
 
-fn encode_source(tag: u16, s: &SourceInfo) -> Result<LocalBuf, Malformed> {
-    Enc::new(tag).str(&s.name, NAME_MAX).kind(s.kind).u32(s.snapshots).opt_snapshot(s.newest.as_ref()).finish()
-}
-
-fn decode_source(d: &mut Dec<'_>) -> Result<SourceInfo, Malformed> {
-    Ok(SourceInfo { name: d.str(NAME_MAX)?, kind: d.kind()?, snapshots: d.u32()?, newest: d.opt_snapshot()? })
-}
-
 impl WReq {
     pub fn encode(&self) -> Result<LocalBuf, Malformed> {
         match self {
@@ -343,37 +327,36 @@ impl WReq {
                 .u32(geometry.block_size)
                 .opt_u64(*base_gen)
                 .finish(),
-            WReq::DiscardResume => Enc::new(6).finish(),
-            WReq::HashRange { source, snapshot, level, start_index, count } => Enc::new(7)
+            WReq::HashRange { source, snapshot, level, start_index, count } => Enc::new(6)
                 .opt_str(source.as_deref(), NAME_MAX)
                 .opt_str(snapshot.as_deref(), SNAP_MAX)
                 .u8(*level)
                 .u64(*start_index)
                 .u32(*count)
                 .finish(),
-            WReq::StartBlockWrite => Enc::new(8).finish(),
-            WReq::BlockCheckpoint { seq } => Enc::new(9).u64(*seq).finish(),
+            WReq::StartBlockWrite => Enc::new(7).finish(),
+            WReq::BlockCheckpoint { seq } => Enc::new(8).u64(*seq).finish(),
             WReq::BlockCommit { generation, interval_secs } => {
-                Enc::new(10).u64(*generation).opt_u64(*interval_secs).finish()
+                Enc::new(9).u64(*generation).opt_u64(*interval_secs).finish()
             }
             WReq::BeginBlockRestore { source, snapshot, mode } => {
-                Enc::new(11).str(source, NAME_MAX).str(snapshot, SNAP_MAX).restore_mode(mode).finish()
+                Enc::new(10).str(source, NAME_MAX).str(snapshot, SNAP_MAX).restore_mode(mode).finish()
             }
-            WReq::Rebase { source, snapshot } => Enc::new(12).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
-            WReq::Abort => Enc::new(13).finish(),
+            WReq::Rebase { source, snapshot } => Enc::new(11).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish(),
+            WReq::Abort => Enc::new(12).finish(),
             WReq::BeginDiskBackup { source, base_gen } => {
-                Enc::new(14).str(source, NAME_MAX).opt_u64(*base_gen).finish()
+                Enc::new(13).str(source, NAME_MAX).opt_u64(*base_gen).finish()
             }
             WReq::PutDiskLayoutChunk { data, final_chunk } => {
-                Enc::new(15).var_bytes(data, LAYOUT_IPC_CHUNK).bool(*final_chunk).finish()
+                Enc::new(14).var_bytes(data, LAYOUT_IPC_CHUNK).bool(*final_chunk).finish()
             }
             WReq::SelectPartition { part, geometry } => {
-                Enc::new(16).str(part, NAME_MAX).u64(geometry.size_bytes).u32(geometry.block_size).finish()
+                Enc::new(15).str(part, NAME_MAX).u64(geometry.size_bytes).u32(geometry.block_size).finish()
             }
             WReq::GetDiskLayout { source, snapshot } => {
-                Enc::new(17).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish()
+                Enc::new(16).str(source, NAME_MAX).str(snapshot, SNAP_MAX).finish()
             }
-            WReq::HashPartitionRange { source, snapshot, part, level, start_index, count } => Enc::new(18)
+            WReq::HashPartitionRange { source, snapshot, part, level, start_index, count } => Enc::new(17)
                 .str(source, NAME_MAX)
                 .str(snapshot, SNAP_MAX)
                 .str(part, NAME_MAX)
@@ -381,7 +364,7 @@ impl WReq {
                 .u64(*start_index)
                 .u32(*count)
                 .finish(),
-            WReq::BeginPartitionRestore { source, snapshot, part, mode } => Enc::new(19)
+            WReq::BeginPartitionRestore { source, snapshot, part, mode } => Enc::new(18)
                 .str(source, NAME_MAX)
                 .str(snapshot, SNAP_MAX)
                 .str(part, NAME_MAX)
@@ -407,32 +390,31 @@ impl WReq {
                 geometry: BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? },
                 base_gen: d.opt_u64()?,
             },
-            6 => WReq::DiscardResume,
-            7 => WReq::HashRange {
+            6 => WReq::HashRange {
                 source: d.opt_str(NAME_MAX)?,
                 snapshot: d.opt_str(SNAP_MAX)?,
                 level: d.u8()?,
                 start_index: d.u64()?,
                 count: d.u32()?,
             },
-            8 => WReq::StartBlockWrite,
-            9 => WReq::BlockCheckpoint { seq: d.u64()? },
-            10 => WReq::BlockCommit { generation: d.u64()?, interval_secs: d.opt_u64()? },
-            11 => WReq::BeginBlockRestore {
+            7 => WReq::StartBlockWrite,
+            8 => WReq::BlockCheckpoint { seq: d.u64()? },
+            9 => WReq::BlockCommit { generation: d.u64()?, interval_secs: d.opt_u64()? },
+            10 => WReq::BeginBlockRestore {
                 source: d.str(NAME_MAX)?,
                 snapshot: d.str(SNAP_MAX)?,
                 mode: d.read_restore_mode()?,
             },
-            12 => WReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
-            13 => WReq::Abort,
-            14 => WReq::BeginDiskBackup { source: d.str(NAME_MAX)?, base_gen: d.opt_u64()? },
-            15 => WReq::PutDiskLayoutChunk { data: d.var_bytes(LAYOUT_IPC_CHUNK)?, final_chunk: d.bool()? },
-            16 => WReq::SelectPartition {
+            11 => WReq::Rebase { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
+            12 => WReq::Abort,
+            13 => WReq::BeginDiskBackup { source: d.str(NAME_MAX)?, base_gen: d.opt_u64()? },
+            14 => WReq::PutDiskLayoutChunk { data: d.var_bytes(LAYOUT_IPC_CHUNK)?, final_chunk: d.bool()? },
+            15 => WReq::SelectPartition {
                 part: d.str(NAME_MAX)?,
                 geometry: BlockGeometry { size_bytes: d.u64()?, block_size: d.u32()? },
             },
-            17 => WReq::GetDiskLayout { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
-            18 => WReq::HashPartitionRange {
+            16 => WReq::GetDiskLayout { source: d.str(NAME_MAX)?, snapshot: d.str(SNAP_MAX)? },
+            17 => WReq::HashPartitionRange {
                 source: d.str(NAME_MAX)?,
                 snapshot: d.str(SNAP_MAX)?,
                 part: d.str(NAME_MAX)?,
@@ -440,7 +422,7 @@ impl WReq {
                 start_index: d.u64()?,
                 count: d.u32()?,
             },
-            19 => WReq::BeginPartitionRestore {
+            18 => WReq::BeginPartitionRestore {
                 source: d.str(NAME_MAX)?,
                 snapshot: d.str(SNAP_MAX)?,
                 part: d.str(NAME_MAX)?,
@@ -463,7 +445,7 @@ impl WResp {
             WResp::Ok => Enc::new(1).finish(),
             WResp::SignAuth { tls_ekm, nonce } => Enc::new(2).bytes(&tls_ekm.0).bytes(nonce).finish(),
             WResp::AuthOk { role } => Enc::new(3).role(*role).finish(),
-            WResp::Source(s) => encode_source(4, s),
+            WResp::Source(s) => Enc::new(4).source_info(s).finish(),
             WResp::Snapshot(s) => Enc::new(5).snapshot(s).finish(),
             WResp::ListEnd => Enc::new(6).finish(),
             WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
@@ -489,7 +471,7 @@ impl WResp {
             1 => WResp::Ok,
             2 => WResp::SignAuth { tls_ekm: TlsEkm(d.array()?), nonce: d.array()? },
             3 => WResp::AuthOk { role: d.role()? },
-            4 => WResp::Source(decode_source(&mut d)?),
+            4 => WResp::Source(d.source_info()?),
             5 => WResp::Snapshot(d.snapshot()?),
             6 => WResp::ListEnd,
             7 => {
@@ -562,15 +544,15 @@ impl CliResp {
                     .opt_str(st.mode.as_deref(), MODE_MAX);
                 encode_opt_progress(&mut enc, st.progress.as_ref()).finish()
             }
-            CliResp::BackupDone { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent } => Enc::new(4)
-                .str(source, NAME_MAX)
-                .str(snapshot, SNAP_MAX)
-                .str(mode, MODE_MAX)
-                .u64(*blocks_sent)
-                .u64(*blocks_discarded)
-                .u64(*bytes_sent)
+            CliResp::BackupDone(b) => Enc::new(4)
+                .str(&b.source, NAME_MAX)
+                .str(&b.snapshot, SNAP_MAX)
+                .str(&b.mode, MODE_MAX)
+                .u64(b.blocks_sent)
+                .u64(b.blocks_discarded)
+                .u64(b.bytes_sent)
                 .finish(),
-            CliResp::Source(s) => encode_source(5, s),
+            CliResp::Source(s) => Enc::new(5).source_info(s).finish(),
             CliResp::Snapshot(s) => Enc::new(6).snapshot(s).finish(),
             CliResp::ListEnd => Enc::new(7).finish(),
             CliResp::ServiceState(s) => Enc::new(8)
@@ -633,15 +615,15 @@ impl CliResp {
                 mode: d.opt_str(MODE_MAX)?,
                 progress: decode_opt_progress(&mut d)?,
             }),
-            4 => CliResp::BackupDone {
+            4 => CliResp::BackupDone(BackupDoneInfo {
                 source: d.str(NAME_MAX)?,
                 snapshot: d.str(SNAP_MAX)?,
                 mode: d.str(MODE_MAX)?,
                 blocks_sent: d.u64()?,
                 blocks_discarded: d.u64()?,
                 bytes_sent: d.u64()?,
-            },
-            5 => CliResp::Source(decode_source(&mut d)?),
+            }),
+            5 => CliResp::Source(d.source_info()?),
             6 => CliResp::Snapshot(d.snapshot()?),
             7 => CliResp::ListEnd,
             8 => CliResp::ServiceState(ServiceSummary {
@@ -832,44 +814,45 @@ pub fn parse_driver_status_responses(resps: Vec<CliResp>) -> anyhow::Result<Driv
     Ok(DriverStatusSnapshot { driver, volumes })
 }
 
-pub fn parse_recent_events_responses(resps: Vec<CliResp>) -> anyhow::Result<Vec<ActivityEvent>> {
-    let mut events = Vec::with_capacity(resps.len());
+fn extract_list<T>(
+    resps: Vec<CliResp>,
+    label: &str,
+    mut map: impl FnMut(CliResp) -> Result<T, String>,
+) -> anyhow::Result<Vec<T>> {
+    let mut out = Vec::with_capacity(resps.len());
     for resp in resps {
-        match resp {
-            CliResp::ActivityEvent(ev) => events.push(ev),
-            other => bail!("unexpected RecentEvents response frame: {other:?}"),
+        match map(resp) {
+            Ok(item) => out.push(item),
+            Err(other) => bail!("unexpected {label} response frame: {other}"),
         }
     }
-    Ok(events)
+    Ok(out)
+}
+
+pub fn parse_recent_events_responses(resps: Vec<CliResp>) -> anyhow::Result<Vec<ActivityEvent>> {
+    extract_list(resps, "RecentEvents", |r| match r {
+        CliResp::ActivityEvent(ev) => Ok(ev),
+        other => Err(format!("{other:?}")),
+    })
 }
 
 pub fn parse_sources_responses(resps: Vec<CliResp>) -> anyhow::Result<Vec<SourceInfo>> {
-    let mut out = Vec::with_capacity(resps.len());
-    for resp in resps {
-        match resp {
-            CliResp::Source(s) => out.push(s),
-            other => bail!("unexpected ListSources response frame: {other:?}"),
-        }
-    }
-    Ok(out)
+    extract_list(resps, "ListSources", |r| match r {
+        CliResp::Source(s) => Ok(s),
+        other => Err(format!("{other:?}")),
+    })
 }
 
 pub fn parse_snapshots_responses(resps: Vec<CliResp>) -> anyhow::Result<Vec<SnapshotInfo>> {
-    let mut out = Vec::with_capacity(resps.len());
-    for resp in resps {
-        match resp {
-            CliResp::Snapshot(s) => out.push(s),
-            other => bail!("unexpected ListSnapshots response frame: {other:?}"),
-        }
-    }
-    Ok(out)
+    extract_list(resps, "ListSnapshots", |r| match r {
+        CliResp::Snapshot(s) => Ok(s),
+        other => Err(format!("{other:?}")),
+    })
 }
 
 pub fn parse_backup_done_response(resp: CliResp) -> anyhow::Result<BackupDoneInfo> {
     match resp {
-        CliResp::BackupDone { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent } => {
-            Ok(BackupDoneInfo { source, snapshot, mode, blocks_sent, blocks_discarded, bytes_sent })
-        }
+        CliResp::BackupDone(info) => Ok(info),
         other => bail!("unexpected RunBackup response from strata-svc: {other:?}"),
     }
 }
@@ -880,266 +863,18 @@ mod tests {
     use std::io::Cursor;
     use strata_proto::msg::SourceKind;
 
-    #[test]
-    fn worker_and_cli_ipc_roundtrip_and_strictness() {
-        let snap = SnapshotInfo {
-            name: "strata-20261220T010000Z-g4".into(),
-            guid: 42,
-            generation: 4,
-            unix_time: 1_797_728_400,
-            used_bytes: 1_048_576,
-        };
-        let src_sys =
-            SourceInfo { name: "sys".into(), kind: SourceKind::Block, snapshots: 12, newest: Some(snap.clone()) };
-        let src_empty = SourceInfo { name: "empty".into(), kind: SourceKind::Block, snapshots: 0, newest: None };
-
-        let w_reqs = vec![
-            WReq::Init {
-                server: "backup.lan:7420".into(),
-                server_pubkey: [0x11; 32],
-                client: "win11".into(),
-                compression: Compression::Wan,
-            },
-            WReq::AuthSignature { pubkey: [0x22; 32], sig: [0x33; 64] },
-            WReq::ListSources,
-            WReq::ListSnapshots { source: "sys".into() },
-            WReq::BeginBlockBackup {
-                source: "sys".into(),
-                geometry: BlockGeometry { size_bytes: 1 << 32, block_size: 65_536 },
-                base_gen: Some(7),
-            },
-            WReq::DiscardResume,
-            WReq::HashRange {
-                source: Some("sys".into()),
-                snapshot: Some(snap.name.clone()),
-                level: 1,
-                start_index: 16,
-                count: 64,
-            },
-            WReq::StartBlockWrite,
-            WReq::BlockCheckpoint { seq: 3 },
-            WReq::BlockCommit { generation: 8, interval_secs: Some(900) },
-            WReq::BeginBlockRestore { source: "sys".into(), snapshot: snap.name.clone(), mode: RestoreMode::Full },
-            WReq::BeginBlockRestore {
-                source: "sys".into(),
-                snapshot: snap.name.clone(),
-                mode: RestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
-            },
-            WReq::BeginBlockRestore {
-                source: "sys".into(),
-                snapshot: snap.name.clone(),
-                mode: RestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect() },
-            },
-            WReq::Rebase { source: "sys".into(), snapshot: snap.name.clone() },
-            WReq::Abort,
-            WReq::BeginDiskBackup { source: "sysdisk".into(), base_gen: Some(3) },
-            WReq::BeginDiskBackup { source: "sysdisk".into(), base_gen: None },
-            WReq::PutDiskLayoutChunk { data: vec![b'{'; LAYOUT_IPC_CHUNK], final_chunk: false },
-            WReq::PutDiskLayoutChunk { data: b"{}".to_vec(), final_chunk: true },
-            WReq::SelectPartition {
-                part: "p3_os".into(),
-                geometry: BlockGeometry { size_bytes: 1 << 34, block_size: 65_536 },
-            },
-            WReq::GetDiskLayout { source: "sysdisk".into(), snapshot: snap.name.clone() },
-            WReq::HashPartitionRange {
-                source: "sysdisk".into(),
-                snapshot: snap.name.clone(),
-                part: "p3_os".into(),
-                level: 1,
-                start_index: 32,
-                count: 128,
-            },
-            WReq::BeginPartitionRestore {
-                source: "sysdisk".into(),
-                snapshot: snap.name.clone(),
-                part: "p3_os".into(),
-                mode: RestoreMode::Full,
-            },
-            WReq::BeginPartitionRestore {
-                source: "sysdisk".into(),
-                snapshot: snap.name.clone(),
-                part: "p3_os".into(),
-                mode: RestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
-            },
-            WReq::BeginPartitionRestore {
-                source: "sysdisk".into(),
-                snapshot: snap.name.clone(),
-                part: "p3_os".into(),
-                mode: RestoreMode::Ranges { ranges: (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect() },
-            },
-        ];
-        for r in &w_reqs {
-            let enc = r.encode().unwrap();
-            let dec = WReq::decode(&enc).unwrap();
-            assert_eq!(&dec, r);
+    fn assert_roundtrip<M: LocalMsg + PartialEq + std::fmt::Debug>(msgs: &[M]) {
+        for m in msgs {
+            let enc = m.encode().expect("message must fit inside LOCAL_MSG");
+            assert_eq!(enc[LOCAL_MSG - 1], 0);
+            let dec = M::decode(&enc).unwrap();
+            assert_eq!(&dec, m);
             assert_eq!(*dec.encode().unwrap(), *enc);
         }
-
-        let w_resps = vec![
-            WResp::Ok,
-            WResp::SignAuth { tls_ekm: TlsEkm([0x44; 32]), nonce: [0x55; 32] },
-            WResp::AuthOk { role: Role::ReadWrite },
-            WResp::Source(src_sys.clone()),
-            WResp::Source(src_empty),
-            WResp::Source(SourceInfo {
-                name: "sysdisk".into(),
-                kind: SourceKind::Disk,
-                snapshots: 2,
-                newest: Some(snap.clone()),
-            }),
-            WResp::Snapshot(snap.clone()),
-            WResp::ListEnd,
-            WResp::BlockReady { server_gen: 7, head_snapshot: Some(snap.name.clone()), in_progress: true },
-            WResp::BlockReady { server_gen: 0, head_snapshot: None, in_progress: false },
-            WResp::Busy { retry_after_ms: 2500 },
-            WResp::HashChunk { hashes: vec![[0xaa; 16]; HASH_CHUNK_MAX] },
-            WResp::CheckpointAck { seq: 3 },
-            WResp::Committed { snapshot: snap.name.clone() },
-            WResp::BlockRestoreReady { size_bytes: 1 << 32, block_size: 65_536 },
-            WResp::Restored,
-            WResp::error(ErrorCode::Forbidden, "denied"),
-            WResp::DiskLayoutChunk { data: vec![b'x'; LAYOUT_IPC_CHUNK] },
-            WResp::PartitionReady { in_progress: true },
-            WResp::PartitionReady { in_progress: false },
-        ];
-        for r in &w_resps {
-            let enc = r.encode().unwrap();
-            let dec = WResp::decode(&enc).unwrap();
-            assert_eq!(&dec, r);
-            assert_eq!(*dec.encode().unwrap(), *enc);
-        }
-
-        let cli_reqs = vec![
-            CliReq::Status,
-            CliReq::RunBackup { source: "sys".into() },
-            CliReq::ListSources,
-            CliReq::ListSnapshots { source: "sys".into() },
-            CliReq::ReloadConfig,
-            CliReq::DriverStatus,
-            CliReq::RecentEvents,
-        ];
-        for r in &cli_reqs {
-            let enc = r.encode().unwrap();
-            let dec = CliReq::decode(&enc).unwrap();
-            assert_eq!(&dec, r);
-            assert_eq!(*dec.encode().unwrap(), *enc);
-        }
-
-        let cli_resps = vec![
-            CliResp::Ok,
-            CliResp::err("reload failed"),
-            CliResp::SourceStatus(SourceStatus {
-                name: "sys".into(),
-                volume: r"C:\".into(),
-                state: SourceRunState::Idle,
-                last_run_unix: Some(1_797_728_400),
-                next_run_unix: Some(1_797_729_300),
-                last_snapshot: Some(snap.name.clone()),
-                last_error: None,
-                mode: Some("cbt".into()),
-                progress: None,
-            }),
-            CliResp::BackupDone {
-                source: "sys".into(),
-                snapshot: snap.name.clone(),
-                mode: "cbt".into(),
-                blocks_sent: 120,
-                blocks_discarded: 15,
-                bytes_sent: 120 * 65_536,
-            },
-            CliResp::Source(src_sys),
-            CliResp::Snapshot(snap),
-            CliResp::ListEnd,
-            CliResp::ServiceState(ServiceSummary {
-                configured: false,
-                config_path: r"C:\ProgramData\Strata\config.json".into(),
-                server: None,
-                client_name: None,
-                driver_available: false,
-                driver_tracking_volumes: 0,
-                driver_degraded_volumes: 0,
-            }),
-            CliResp::DriverInfo(DriverSummary {
-                available: false,
-                version: 0,
-                boot_id: None,
-                strike_count: 0,
-                disable_tracking: false,
-                model1b_configured: false,
-                model1b_bound: false,
-                model1b_loaded_on_boot: false,
-                model1b_slot_seq: 0,
-                model1b_persisted_volumes: 0,
-                error: None,
-            }),
-            CliResp::DriverVolume(DriverVolumeInfo {
-                source: "sys".into(),
-                partition: None,
-                volume: r"C:\".into(),
-                state: "tracking".into(),
-                instance_id: 1,
-                block_count: 16_384,
-                epoch_id: 2,
-                flush_seq: 5,
-                size_bytes: 1 << 30,
-            }),
-            CliResp::ActivityEvent(ActivityEvent {
-                timestamp_unix: 1_797_728_400,
-                source: None,
-                level: ActivityLevel::Info,
-                mode: None,
-                summary: "service started (standby)".into(),
-                bytes_sent: 0,
-            }),
-        ];
-        for r in &cli_resps {
-            let enc = r.encode().unwrap();
-            let dec = CliResp::decode(&enc).unwrap();
-            assert_eq!(&dec, r);
-            assert_eq!(*dec.encode().unwrap(), *enc);
-        }
-
-        // Non-zero trailing padding must be rejected on decode.
-        let mut bad = *CliReq::Status.encode().unwrap();
-        bad[LOCAL_MSG - 1] = 1;
-        assert!(CliReq::decode(&bad).is_err());
-
-        let mut bad_layout_req =
-            *WReq::PutDiskLayoutChunk { data: b"ab".to_vec(), final_chunk: true }.encode().unwrap();
-        bad_layout_req[10] = 1;
-        assert!(WReq::decode(&bad_layout_req).is_err());
-
-        let mut bad_layout_resp = *WResp::DiskLayoutChunk { data: b"ab".to_vec() }.encode().unwrap();
-        bad_layout_resp[10] = 1;
-        assert!(WResp::decode(&bad_layout_resp).is_err());
-
-        // Over-limit hash chunk, layout chunk, and block ranges must fail cleanly on encode.
-        assert!(WResp::HashChunk { hashes: vec![[0; 16]; HASH_CHUNK_MAX + 1] }.encode().is_err());
-        assert!(WReq::PutDiskLayoutChunk { data: vec![0; LAYOUT_IPC_CHUNK + 1], final_chunk: true }.encode().is_err());
-        assert!(WResp::DiskLayoutChunk { data: vec![0; LAYOUT_IPC_CHUNK + 1] }.encode().is_err());
-        assert!(
-            WReq::BeginBlockRestore {
-                source: "sys".into(),
-                snapshot: "s".into(),
-                mode: RestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
-            }
-            .encode()
-            .is_err()
-        );
-        assert!(
-            WReq::BeginPartitionRestore {
-                source: "sysdisk".into(),
-                snapshot: "s".into(),
-                part: "p1".into(),
-                mode: RestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
-            }
-            .encode()
-            .is_err()
-        );
     }
 
     #[test]
-    fn observability_cli_variants_fit_local_msg_at_worst_case_bounds() {
+    fn worker_and_cli_ipc_roundtrip_bounds_and_strictness() {
         let max_name = "a".repeat(NAME_MAX);
         let max_vol = "v".repeat(VOLUME_MAX);
         let max_snap = "s".repeat(SNAP_MAX);
@@ -1148,7 +883,123 @@ mod tests {
         let max_summary = "x".repeat(SUMMARY_MAX);
         let max_state = "t".repeat(STATE_MAX);
 
-        let worst_reqs = [
+        let snap = SnapshotInfo {
+            name: max_snap.clone(),
+            guid: u64::MAX,
+            generation: u64::MAX,
+            unix_time: i64::MAX,
+            used_bytes: u64::MAX,
+        };
+        let src_full = SourceInfo {
+            name: max_name.clone(),
+            kind: SourceKind::Block,
+            snapshots: u32::MAX,
+            newest: Some(snap.clone()),
+        };
+        let src_empty = SourceInfo { name: "empty".into(), kind: SourceKind::Block, snapshots: 0, newest: None };
+        let src_disk =
+            SourceInfo { name: "sysdisk".into(), kind: SourceKind::Disk, snapshots: 2, newest: Some(snap.clone()) };
+        let max_ranges: Vec<(u64, u32)> = (0..BLOCK_RANGES_MAX as u64).map(|i| (i * 16, 4)).collect();
+
+        assert_roundtrip(&[
+            WReq::Init {
+                server: "backup.lan:7420".into(),
+                server_pubkey: [0x11; 32],
+                client: max_name.clone(),
+                compression: Compression::Wan,
+            },
+            WReq::AuthSignature { pubkey: [0x22; 32], sig: [0x33; 64] },
+            WReq::ListSources,
+            WReq::ListSnapshots { source: max_name.clone() },
+            WReq::BeginBlockBackup {
+                source: max_name.clone(),
+                geometry: BlockGeometry { size_bytes: 1 << 32, block_size: 65_536 },
+                base_gen: Some(7),
+            },
+            WReq::HashRange {
+                source: Some(max_name.clone()),
+                snapshot: Some(max_snap.clone()),
+                level: 1,
+                start_index: 16,
+                count: 64,
+            },
+            WReq::StartBlockWrite,
+            WReq::BlockCheckpoint { seq: 3 },
+            WReq::BlockCommit { generation: 8, interval_secs: Some(900) },
+            WReq::BeginBlockRestore { source: "sys".into(), snapshot: max_snap.clone(), mode: RestoreMode::Full },
+            WReq::BeginBlockRestore {
+                source: "sys".into(),
+                snapshot: max_snap.clone(),
+                mode: RestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
+            },
+            WReq::BeginBlockRestore {
+                source: max_name.clone(),
+                snapshot: max_snap.clone(),
+                mode: RestoreMode::Ranges { ranges: max_ranges.clone() },
+            },
+            WReq::Rebase { source: max_name.clone(), snapshot: max_snap.clone() },
+            WReq::Abort,
+            WReq::BeginDiskBackup { source: "sysdisk".into(), base_gen: Some(3) },
+            WReq::BeginDiskBackup { source: "sysdisk".into(), base_gen: None },
+            WReq::PutDiskLayoutChunk { data: vec![b'{'; LAYOUT_IPC_CHUNK], final_chunk: false },
+            WReq::PutDiskLayoutChunk { data: b"{}".to_vec(), final_chunk: true },
+            WReq::SelectPartition {
+                part: max_name.clone(),
+                geometry: BlockGeometry { size_bytes: 1 << 34, block_size: 65_536 },
+            },
+            WReq::GetDiskLayout { source: "sysdisk".into(), snapshot: max_snap.clone() },
+            WReq::HashPartitionRange {
+                source: "sysdisk".into(),
+                snapshot: max_snap.clone(),
+                part: "p3_os".into(),
+                level: 1,
+                start_index: 32,
+                count: 128,
+            },
+            WReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: max_snap.clone(),
+                part: "p3_os".into(),
+                mode: RestoreMode::Full,
+            },
+            WReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: max_snap.clone(),
+                part: "p3_os".into(),
+                mode: RestoreMode::Delta { from: "strata-20261219T000000Z-g3".into() },
+            },
+            WReq::BeginPartitionRestore {
+                source: max_name.clone(),
+                snapshot: max_snap.clone(),
+                part: max_name.clone(),
+                mode: RestoreMode::Ranges { ranges: max_ranges },
+            },
+        ]);
+
+        assert_roundtrip(&[
+            WResp::Ok,
+            WResp::SignAuth { tls_ekm: TlsEkm([0x44; 32]), nonce: [0x55; 32] },
+            WResp::AuthOk { role: Role::ReadWrite },
+            WResp::Source(src_full.clone()),
+            WResp::Source(src_empty),
+            WResp::Source(src_disk),
+            WResp::Snapshot(snap.clone()),
+            WResp::ListEnd,
+            WResp::BlockReady { server_gen: 7, head_snapshot: Some(max_snap.clone()), in_progress: true },
+            WResp::BlockReady { server_gen: 0, head_snapshot: None, in_progress: false },
+            WResp::Busy { retry_after_ms: 2500 },
+            WResp::HashChunk { hashes: vec![[0xaa; 16]; HASH_CHUNK_MAX] },
+            WResp::CheckpointAck { seq: 3 },
+            WResp::Committed { snapshot: max_snap.clone() },
+            WResp::BlockRestoreReady { size_bytes: 1 << 32, block_size: 65_536 },
+            WResp::Restored,
+            WResp::error(ErrorCode::Forbidden, "denied"),
+            WResp::DiskLayoutChunk { data: vec![b'x'; LAYOUT_IPC_CHUNK] },
+            WResp::PartitionReady { in_progress: true },
+            WResp::PartitionReady { in_progress: false },
+        ]);
+
+        assert_roundtrip(&[
             CliReq::Status,
             CliReq::RunBackup { source: max_name.clone() },
             CliReq::ListSources,
@@ -1156,14 +1007,7 @@ mod tests {
             CliReq::ReloadConfig,
             CliReq::DriverStatus,
             CliReq::RecentEvents,
-        ];
-        for req in &worst_reqs {
-            let enc = req.encode().expect("worst-case CliReq must fit inside LOCAL_MSG");
-            assert_eq!(enc[LOCAL_MSG - 1], 0);
-            let dec = CliReq::decode(&enc).unwrap();
-            assert_eq!(&dec, req);
-            assert_eq!(*dec.encode().unwrap(), *enc);
-        }
+        ]);
 
         let worst_source_status = SourceStatus {
             name: max_name.clone(),
@@ -1225,48 +1069,53 @@ mod tests {
             bytes_sent: u64::MAX,
         };
 
-        let worst_snap = SnapshotInfo {
-            name: max_snap.clone(),
-            guid: u64::MAX,
-            generation: u64::MAX,
-            unix_time: i64::MAX,
-            used_bytes: u64::MAX,
-        };
-        let worst_resps = [
+        assert_roundtrip(&[
             CliResp::Ok,
-            CliResp::Err { message: max_text.clone() },
+            CliResp::Err { message: max_text },
             CliResp::SourceStatus(worst_source_status.clone()),
-            CliResp::BackupDone {
-                source: max_name.clone(),
-                snapshot: max_snap.clone(),
-                mode: max_mode.clone(),
+            CliResp::SourceStatus(SourceStatus {
+                name: "sys".into(),
+                volume: r"C:\".into(),
+                state: SourceRunState::Idle,
+                last_run_unix: Some(1_797_728_400),
+                next_run_unix: Some(1_797_729_300),
+                last_snapshot: Some("s".into()),
+                last_error: None,
+                mode: Some("cbt".into()),
+                progress: None,
+            }),
+            CliResp::BackupDone(BackupDoneInfo {
+                source: max_name,
+                snapshot: max_snap,
+                mode: max_mode,
                 blocks_sent: u64::MAX,
                 blocks_discarded: u64::MAX,
                 bytes_sent: u64::MAX,
-            },
-            CliResp::Source(SourceInfo {
-                name: max_name.clone(),
-                kind: SourceKind::Block,
-                snapshots: u32::MAX,
-                newest: Some(worst_snap.clone()),
             }),
-            CliResp::Snapshot(worst_snap),
+            CliResp::Source(src_full),
+            CliResp::Snapshot(snap),
             CliResp::ListEnd,
             CliResp::ServiceState(worst_service.clone()),
-            CliResp::DriverInfo(worst_driver.clone()),
+            CliResp::DriverInfo(worst_driver),
+            CliResp::DriverInfo(DriverSummary::default()),
             CliResp::DriverVolume(worst_volume.clone()),
             CliResp::ActivityEvent(worst_event.clone()),
-        ];
-        for resp in &worst_resps {
-            let enc = resp.encode().expect("worst-case CliResp must fit inside LOCAL_MSG");
-            // Strictly inside LOCAL_MSG (final padding byte remains unused zero).
-            assert_eq!(enc[LOCAL_MSG - 1], 0);
-            let dec = CliResp::decode(&enc).unwrap();
-            assert_eq!(&dec, resp);
-            assert_eq!(*dec.encode().unwrap(), *enc);
-        }
+        ]);
 
-        // Absent progress with non-zero inner payload must fail canonical decode.
+        // Non-zero trailing or inner padding must be rejected on decode.
+        let mut bad = *CliReq::Status.encode().unwrap();
+        bad[LOCAL_MSG - 1] = 1;
+        assert!(CliReq::decode(&bad).is_err());
+
+        let mut bad_layout_req =
+            *WReq::PutDiskLayoutChunk { data: b"ab".to_vec(), final_chunk: true }.encode().unwrap();
+        bad_layout_req[10] = 1;
+        assert!(WReq::decode(&bad_layout_req).is_err());
+
+        let mut bad_layout_resp = *WResp::DiskLayoutChunk { data: b"ab".to_vec() }.encode().unwrap();
+        bad_layout_resp[10] = 1;
+        assert!(WResp::decode(&bad_layout_resp).is_err());
+
         let mut absent_progress_wire = *CliResp::SourceStatus(SourceStatus {
             name: "s".into(),
             volume: "v".into(),
@@ -1289,11 +1138,32 @@ mod tests {
             + (1 + 2 + SNAP_MAX)
             + (1 + 2 + TEXT_MAX)
             + (1 + 2 + MODE_MAX);
-        // `progress_off` is `present=0`; `progress_off + 1` is `phase` (setting it to 1 is non-canonical).
         absent_progress_wire[progress_off + 1] = 1;
         assert!(CliResp::decode(&absent_progress_wire).is_err());
 
-        // Over-limit string bounds must be rejected on encode.
+        // Over-limit payloads and strings must fail cleanly on encode.
+        assert!(WResp::HashChunk { hashes: vec![[0; 16]; HASH_CHUNK_MAX + 1] }.encode().is_err());
+        assert!(WReq::PutDiskLayoutChunk { data: vec![0; LAYOUT_IPC_CHUNK + 1], final_chunk: true }.encode().is_err());
+        assert!(WResp::DiskLayoutChunk { data: vec![0; LAYOUT_IPC_CHUNK + 1] }.encode().is_err());
+        assert!(
+            WReq::BeginBlockRestore {
+                source: "sys".into(),
+                snapshot: "s".into(),
+                mode: RestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            WReq::BeginPartitionRestore {
+                source: "sysdisk".into(),
+                snapshot: "s".into(),
+                part: "p1".into(),
+                mode: RestoreMode::Ranges { ranges: vec![(0, 1); BLOCK_RANGES_MAX + 1] },
+            }
+            .encode()
+            .is_err()
+        );
         assert!(
             CliResp::ServiceState(ServiceSummary { config_path: "x".repeat(SUMMARY_MAX + 1), ..worst_service.clone() })
                 .encode()
@@ -1315,10 +1185,9 @@ mod tests {
                 .is_err()
         );
 
-        // JSON view serialization round-trip.
-        let snap = ServiceStatusSnapshot { service: worst_service, sources: vec![worst_source_status] };
-        let json = serde_json::to_string(&snap).unwrap();
-        assert_eq!(serde_json::from_str::<ServiceStatusSnapshot>(&json).unwrap(), snap);
+        let snap_view = ServiceStatusSnapshot { service: worst_service, sources: vec![worst_source_status] };
+        let json = serde_json::to_string(&snap_view).unwrap();
+        assert_eq!(serde_json::from_str::<ServiceStatusSnapshot>(&json).unwrap(), snap_view);
     }
 
     #[test]
@@ -1334,7 +1203,6 @@ mod tests {
         assert_eq!(recv_msg::<_, WReq>(&mut cur).unwrap(), Some(r2));
         assert_eq!(recv_msg::<_, WReq>(&mut cur).unwrap(), None);
 
-        // Reject zero-length, non-canonical short, oversized, and truncated frames.
         for bad_len in [0u32, 1, (LOCAL_MSG - 1) as u32, (LOCAL_MSG + 1) as u32] {
             assert_eq!(
                 read_local_frame(&mut Cursor::new(bad_len.to_le_bytes())).err().unwrap().kind(),

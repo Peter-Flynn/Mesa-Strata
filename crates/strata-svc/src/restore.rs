@@ -43,73 +43,37 @@ fn pump_restore_stream<C: Read + Write, D: Read + Write>(
     session.finish_block_restore(saw_done).map_err(transport_err)
 }
 
-struct SessionRestoreTransport<'a, C: Read + Write, D: Read + Write> {
+pub struct SessionBlockRestoreTransport<'a, C: Read + Write, D: Read + Write> {
     session: &'a mut NetSession<C, D>,
     source: &'a str,
     snapshot: &'a str,
+    part: Option<String>,
 }
 
-impl<C: Read + Write, D: Read + Write> SessionRestoreTransport<'_, C, D> {
+impl<C: Read + Write, D: Read + Write> SessionBlockRestoreTransport<'_, C, D> {
     fn run_stream(
         &mut self,
         mode: RestoreMode,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        let (size_bytes, block_size) =
-            self.session.begin_block_restore(self.source, self.snapshot, mode).map_err(transport_err)?;
+        let (size_bytes, block_size) = match &self.part {
+            Some(part) => self.session.begin_partition_restore(self.source, self.snapshot, part, mode),
+            None => self.session.begin_block_restore(self.source, self.snapshot, mode),
+        }
+        .map_err(transport_err)?;
         pump_restore_stream(self.session, size_bytes, block_size, on_event)
     }
 }
 
-impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionRestoreTransport<'_, C, D> {
+impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionBlockRestoreTransport<'_, C, D> {
     fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
-        self.session
-            .hash_range(Some(self.source), Some(self.snapshot), level, start_index, count)
-            .map_err(transport_err)
-    }
-
-    fn stream_full(
-        &mut self,
-        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
-    ) -> strata_blockio::Result<()> {
-        self.run_stream(RestoreMode::Full, on_event)
-    }
-
-    fn stream_ranges(
-        &mut self,
-        ranges: &[(u64, u32)],
-        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
-    ) -> strata_blockio::Result<()> {
-        self.run_stream(RestoreMode::Ranges { ranges: ranges.to_vec() }, on_event)
-    }
-}
-
-pub struct SessionPartitionRestoreTransport<'a, C: Read + Write, D: Read + Write> {
-    session: &'a mut NetSession<C, D>,
-    source: &'a str,
-    snapshot: &'a str,
-    part: String,
-}
-
-impl<C: Read + Write, D: Read + Write> SessionPartitionRestoreTransport<'_, C, D> {
-    fn run_stream(
-        &mut self,
-        mode: RestoreMode,
-        on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
-    ) -> strata_blockio::Result<()> {
-        let (size_bytes, block_size) = self
-            .session
-            .begin_partition_restore(self.source, self.snapshot, &self.part, mode)
-            .map_err(transport_err)?;
-        pump_restore_stream(self.session, size_bytes, block_size, on_event)
-    }
-}
-
-impl<C: Read + Write, D: Read + Write> RestoreTransport for SessionPartitionRestoreTransport<'_, C, D> {
-    fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
-        self.session
-            .hash_partition_range(self.source, self.snapshot, &self.part, level, start_index, count)
-            .map_err(transport_err)
+        match &self.part {
+            Some(part) => {
+                self.session.hash_partition_range(self.source, self.snapshot, part, level, start_index, count)
+            }
+            None => self.session.hash_range(Some(self.source), Some(self.snapshot), level, start_index, count),
+        }
+        .map_err(transport_err)
     }
 
     fn stream_full(
@@ -142,21 +106,21 @@ impl<'s, C: Read + Write, D: Read + Write> SessionDiskRestoreTransport<'s, C, D>
 
 impl<C: Read + Write, D: Read + Write> DiskRestoreTransport for SessionDiskRestoreTransport<'_, C, D> {
     type PartTransport<'a>
-        = SessionPartitionRestoreTransport<'a, C, D>
+        = SessionBlockRestoreTransport<'a, C, D>
     where
         Self: 'a;
 
     fn partition_transport(&mut self, part_name: &str) -> anyhow::Result<Self::PartTransport<'_>> {
-        Ok(SessionPartitionRestoreTransport {
+        Ok(SessionBlockRestoreTransport {
             session: self.session,
             source: self.source,
             snapshot: self.snapshot,
-            part: part_name.to_string(),
+            part: Some(part_name.to_string()),
         })
     }
 }
 
-fn ensure_replace_allowed(role: Role, replace: bool) -> anyhow::Result<()> {
+pub fn ensure_replace_allowed(role: Role, replace: bool) -> anyhow::Result<()> {
     if replace && role == Role::RestoreOnly {
         bail!(
             "--replace requires a ReadWrite key to rebase server history; \
@@ -185,7 +149,7 @@ where
     ensure_replace_allowed(session.role(), replace)?;
 
     let stats = {
-        let mut transport = SessionRestoreTransport { session, source, snapshot };
+        let mut transport = SessionBlockRestoreTransport { session, source, snapshot, part: None };
         let stats = if delta { restore_delta(&mut transport, target)? } else { restore_full(&mut transport, target)? };
         if verify {
             verify_target(&mut transport, target, stats.size_bytes, stats.block_size, cancel)?;
@@ -216,7 +180,7 @@ where
     D: Read + Write,
     T: RestoreTarget,
 {
-    let mut transport = SessionPartitionRestoreTransport { session, source, snapshot, part: part.to_string() };
+    let mut transport = SessionBlockRestoreTransport { session, source, snapshot, part: Some(part.to_string()) };
     let stats = if delta { restore_delta(&mut transport, target)? } else { restore_full(&mut transport, target)? };
     if verify {
         verify_target(&mut transport, target, stats.size_bytes, stats.block_size, cancel)?;
@@ -412,46 +376,18 @@ pub use win_volume::VolumeRestoreTarget;
 
 #[cfg(windows)]
 mod win_volume {
-    use std::io;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::AtomicBool;
 
-    use anyhow::{Context, bail, ensure};
-    use strata_blockio::hash::MAX_EXTENT_BYTES;
-    use strata_disk::win::raw_io::{flush_file_buffers, read_aligned, write_aligned};
-    use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
-        ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE};
-    use windows_sys::Win32::System::Ioctl::{
-        FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME,
-    };
+    use strata_disk::win::volume_target::WinVolumeRestoreTarget;
 
     use super::RestoreTarget;
-    use crate::backup::sleep_cancellable;
     use crate::config::volume_device_path;
-    use crate::win::{OwnedHandle, PageAlignedBuf, ioctl_no_data, open_device, query_disk_length, query_sector_size};
-
-    const LOCK_RETRIES: usize = 5;
-    const LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
-
-    fn volume_err(e: anyhow::Error) -> strata_blockio::Error {
-        strata_blockio::Error::Io(io::Error::other(format!("{e:#}")))
-    }
 
     pub struct VolumeRestoreTarget {
-        device_path: String,
+        inner: WinVolumeRestoreTarget,
         volume_guid: Option<String>,
-        handle: OwnedHandle,
-        volume_size: u64,
-        bytes_per_sector: usize,
-        locked: bool,
         suppression: Option<crate::win::cbt::RestoreSuppressionGuard>,
-        io_buf: PageAlignedBuf,
-        zero_buf: PageAlignedBuf,
-        cancel: Option<Arc<AtomicBool>>,
     }
 
     impl VolumeRestoreTarget {
@@ -460,101 +396,19 @@ mod win_volume {
             let volume_guid = crate::win::refusals::resolve_volume_guid(volume)
                 .ok()
                 .or_else(|| crate::config::normalize_volume(volume).ok().filter(|v| v.starts_with(r"\\?\Volume{")));
-            // `FILE_FLAG_NO_BUFFERING` without `FILE_FLAG_WRITE_THROUGH` avoids per-write FUA flushes;
-            // `finish_inner` and `Drop` call `FlushFileBuffers` once all extents are written.
-            let handle = open_device(
-                &device_path,
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                FILE_FLAG_NO_BUFFERING,
-            )?;
-            let volume_size = query_disk_length(&handle, None, &device_path)?;
-            let bytes_per_sector = query_sector_size(&handle, None) as usize;
-
-            let io_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating volume restore I/O buffer")?;
-            let zero_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES).context("allocating volume restore zero buffer")?;
-
-            Ok(Self {
-                device_path,
-                volume_guid,
-                handle,
-                volume_size,
-                bytes_per_sector,
-                locked: false,
-                suppression: None,
-                io_buf,
-                zero_buf,
-                cancel: None,
-            })
+            let inner = WinVolumeRestoreTarget::open_with_device(device_path, Arc::new(AtomicBool::new(false)))?;
+            Ok(Self { inner, volume_guid, suppression: None })
         }
 
         pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
-            self.cancel = Some(cancel);
+            self.inner.set_cancel(cancel);
             self
         }
+    }
 
-        fn check_cancel(&self) -> anyhow::Result<()> {
-            if self.cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire)) {
-                bail!("volume restore cancelled");
-            }
-            Ok(())
-        }
-
-        fn prepare_inner(&mut self, size_bytes: u64) -> anyhow::Result<()> {
-            self.check_cancel()?;
-            ensure!(
-                self.volume_size >= size_bytes,
-                "target volume {} ({} bytes) is smaller than snapshot ({size_bytes} bytes)",
-                self.device_path,
-                self.volume_size
-            );
-            if self.locked {
-                return Ok(());
-            }
-
-            match ioctl_no_data(&self.handle, FSCTL_ALLOW_EXTENDED_DASD_IO, None) {
-                Ok(()) => {}
-                Err(err @ (ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) => {
-                    log::debug!(
-                        "FSCTL_ALLOW_EXTENDED_DASD_IO({}) unsupported on target volume (win32 error {err}); continuing",
-                        self.device_path
-                    );
-                }
-                Err(err) => {
-                    bail!("FSCTL_ALLOW_EXTENDED_DASD_IO({}) failed (win32 error {err})", self.device_path);
-                }
-            }
-
-            let mut lock_err = 0u32;
-            for attempt in 0..=LOCK_RETRIES {
-                self.check_cancel()?;
-                match ioctl_no_data(&self.handle, FSCTL_LOCK_VOLUME, None) {
-                    Ok(()) => {
-                        self.locked = true;
-                        break;
-                    }
-                    Err(e @ (ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
-                        if attempt < LOCK_RETRIES =>
-                    {
-                        lock_err = e;
-                        sleep_cancellable(LOCK_RETRY_WAIT, self.cancel.as_deref())?;
-                    }
-                    Err(e) => {
-                        bail!("FSCTL_LOCK_VOLUME({}) failed (win32 error {e}): volume may be in use", self.device_path);
-                    }
-                }
-            }
-            if !self.locked {
-                bail!(
-                    "FSCTL_LOCK_VOLUME({}) failed after retries (win32 error {lock_err}): volume is in use",
-                    self.device_path
-                );
-            }
-
-            ioctl_no_data(&self.handle, FSCTL_DISMOUNT_VOLUME, None).map_err(|err| {
-                anyhow::anyhow!("FSCTL_DISMOUNT_VOLUME({}) failed (win32 error {err})", self.device_path)
-            })?;
-
+    impl RestoreTarget for VolumeRestoreTarget {
+        fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
+            self.inner.prepare(size_bytes, delta)?;
             // Acquire CBT suppression only after the volume is locked and dismounted so no
             // concurrent filesystem writes can be missed while tracking is suppressed.
             if self.suppression.is_none()
@@ -563,14 +417,17 @@ mod win_volume {
                 match crate::win::cbt::KernelCbtClient::begin_restore_suppression(guid) {
                     Ok(guard) => {
                         if guard.is_some() {
-                            log::info!("suppressed strata-drv CBT tracking during restore to {}", self.device_path);
+                            log::info!(
+                                "suppressed strata-drv CBT tracking during restore to {}",
+                                self.inner.device_path()
+                            );
                         }
                         self.suppression = guard;
                     }
                     Err(e) => {
                         log::warn!(
                             "could not suppress strata-drv CBT tracking for {} ({e:#}); continuing without suppression",
-                            self.device_path
+                            self.inner.device_path()
                         );
                     }
                 }
@@ -578,134 +435,42 @@ mod win_volume {
             Ok(())
         }
 
-        fn read_padded_inner(&mut self, mut offset: u64, mut buf: &mut [u8]) -> anyhow::Result<()> {
-            self.check_cancel()?;
-            let sector = self.bytes_per_sector;
-            ensure!(offset.is_multiple_of(sector as u64), "unaligned volume read offset {offset}");
-            let max_chunk = (self.io_buf.len() / sector) * sector;
-            while !buf.is_empty() {
-                self.check_cancel()?;
-                if offset >= self.volume_size {
-                    buf.fill(0);
-                    return Ok(());
-                }
-                let want = buf.len().min(max_chunk);
-                let avail = usize::try_from(self.volume_size - offset).unwrap_or(want).min(want);
-                let aligned_len = avail.next_multiple_of(sector);
-                let got = read_aligned(&self.handle, &self.device_path, offset, &mut self.io_buf, aligned_len)?;
-                ensure!(
-                    got >= avail,
-                    "short volume read on {} at offset {offset}: got {got} of {avail} bytes",
-                    self.device_path
-                );
-                buf[..avail].copy_from_slice(&self.io_buf.as_slice()[..avail]);
-                if avail < want {
-                    buf[avail..want].fill(0);
-                }
-                offset += want as u64;
-                buf = &mut buf[want..];
-            }
-            Ok(())
+        fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            self.inner.read_padded(offset, buf)
         }
 
-        fn write_at_inner(&mut self, mut offset: u64, mut data: &[u8]) -> anyhow::Result<()> {
-            self.check_cancel()?;
-            let sector = self.bytes_per_sector;
-            ensure!(offset.is_multiple_of(sector as u64), "unaligned volume write offset {offset}");
-            let max_chunk = (self.io_buf.len() / sector) * sector;
-            while !data.is_empty() {
-                self.check_cancel()?;
-                let chunk_len = data.len().min(max_chunk);
-                let aligned_len = chunk_len.next_multiple_of(sector);
-                ensure!(
-                    offset.saturating_add(aligned_len as u64) <= self.volume_size,
-                    "aligned write {offset}..{} exceeds target volume size {}",
-                    offset.saturating_add(aligned_len as u64),
-                    self.volume_size
-                );
-                let io_slice = self.io_buf.as_mut_slice();
-                io_slice[..chunk_len].copy_from_slice(&data[..chunk_len]);
-                if aligned_len > chunk_len {
-                    io_slice[chunk_len..aligned_len].fill(0);
-                }
-                write_aligned(&self.handle, &self.device_path, offset, &self.io_buf, aligned_len)?;
-                offset += chunk_len as u64;
-                data = &data[chunk_len..];
-            }
-            Ok(())
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+            self.inner.write_at(offset, data)
         }
 
-        fn zero_range_inner(&mut self, mut offset: u64, mut len: u64) -> anyhow::Result<()> {
-            self.check_cancel()?;
-            let sector = self.bytes_per_sector;
-            ensure!(offset.is_multiple_of(sector as u64), "unaligned volume discard offset {offset}");
-            let max_chunk = (self.zero_buf.len() / sector) * sector;
-            while len > 0 {
-                self.check_cancel()?;
-                let chunk_len = usize::try_from(len.min(max_chunk as u64)).unwrap_or(max_chunk);
-                let aligned_len = chunk_len.next_multiple_of(sector);
-                ensure!(
-                    offset.saturating_add(aligned_len as u64) <= self.volume_size,
-                    "aligned zero {offset}..{} exceeds target volume size {}",
-                    offset.saturating_add(aligned_len as u64),
-                    self.volume_size
-                );
-                write_aligned(&self.handle, &self.device_path, offset, &self.zero_buf, aligned_len)?;
-                offset += chunk_len as u64;
-                len -= chunk_len as u64;
-            }
-            Ok(())
+        fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+            self.inner.zero_range(offset, len)
         }
 
-        fn finish_inner(&mut self) -> anyhow::Result<()> {
-            flush_file_buffers(&self.handle, &self.device_path)?;
+        fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
+            self.inner.finish(size_bytes)?;
             // Reset CBT baseline after flushing writes and BEFORE `Drop` unlocks/remounts the volume.
             if let Some(guard) = self.suppression.take()
                 && let Err(e) = guard.finish_reset_baseline()
             {
                 log::warn!(
                     "strata-drv baseline reset after restore to {} failed ({e:#}); next backup will resync",
-                    self.device_path
+                    self.inner.device_path()
                 );
             }
             Ok(())
         }
     }
 
-    impl RestoreTarget for VolumeRestoreTarget {
-        fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
-            self.prepare_inner(size_bytes).map_err(volume_err)
-        }
-
-        fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-            self.read_padded_inner(offset, buf).map_err(volume_err)
-        }
-
-        fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-            self.write_at_inner(offset, data).map_err(volume_err)
-        }
-
-        fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-            self.zero_range_inner(offset, len).map_err(volume_err)
-        }
-
-        fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
-            self.finish_inner().map_err(volume_err)
-        }
-    }
-
     impl Drop for VolumeRestoreTarget {
         fn drop(&mut self) {
-            if self.locked {
-                let _ = flush_file_buffers(&self.handle, &self.device_path);
+            if self.inner.is_locked() {
+                let _ = self.inner.flush();
             }
             // Release any unfinished suppression guard BEFORE `FSCTL_UNLOCK_VOLUME` so `EvtFileCleanup`
             // unsuppresses and marks RESYNC_REQUIRED before Windows remounts and writes to the volume.
             drop(self.suppression.take());
-            if self.locked {
-                let _ = ioctl_no_data(&self.handle, FSCTL_UNLOCK_VOLUME, None);
-                self.locked = false;
-            }
+            self.inner.unlock();
         }
     }
 }

@@ -9,6 +9,7 @@
 //!   and `JOB_OBJECT_UILIMIT_ALL` atomically at creation.
 //! - Pre-resume fail-closed verification of `TokenIsAppContainer != 0` and `IsProcessInJob != 0`.
 
+use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,7 +58,8 @@ const HRESULT_ALREADY_EXISTS: HRESULT = (0x8007_0000_u32 | ERROR_ALREADY_EXISTS)
 
 static PROFILE_LOCK: Mutex<()> = Mutex::new(());
 
-struct ImpersonationGuard;
+// Thread impersonation is strictly thread-affine (`!Send`, `!Sync`).
+struct ImpersonationGuard(PhantomData<*mut ()>);
 
 impl ImpersonationGuard {
     fn enter(token: &OwnedHandle) -> anyhow::Result<Self> {
@@ -65,7 +67,7 @@ impl ImpersonationGuard {
         if unsafe { ImpersonateLoggedOnUser(token.as_raw()) } == 0 {
             return Err(last_os_error()).context("ImpersonateLoggedOnUser(LocalService)");
         }
-        Ok(Self)
+        Ok(Self(PhantomData))
     }
 }
 
@@ -73,7 +75,9 @@ impl Drop for ImpersonationGuard {
     fn drop(&mut self) {
         // SAFETY: Restores the calling thread's original `LocalSystem` token after impersonation.
         if unsafe { RevertToSelf() } == 0 {
-            log::error!("RevertToSelf failed after LocalService impersonation: {}", last_os_error());
+            // Continuing with a thread stuck on an impersonated token is a security boundary failure.
+            log::error!("fatal: RevertToSelf failed after LocalService impersonation: {}; aborting", last_os_error());
+            std::process::abort();
         }
     }
 }

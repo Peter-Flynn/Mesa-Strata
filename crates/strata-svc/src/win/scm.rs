@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
-    ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR,
-    ERROR_SUCCESS, NO_ERROR,
+    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+    ERROR_SERVICE_SPECIFIC_ERROR, ERROR_SUCCESS, NO_ERROR,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW,
@@ -30,12 +30,12 @@ use windows_sys::Win32::System::Services::{
     OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
     SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
     SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
-    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PRESHUTDOWN,
-    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
-    SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP,
-    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-    StartServiceCtrlDispatcherW,
+    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONFIG_PRESHUTDOWN_INFO, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW,
+    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_PRESHUTDOWN_INFO,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+    SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 use windows_sys::core::{PWSTR, w};
 
@@ -44,11 +44,14 @@ use crate::win::{
 };
 
 pub const SERVICE_NAME: &str = "MesaStrata";
-pub const DISPLAY_NAME: &str = "MesaStrata Backup Service";
-pub const DESCRIPTION: &str = "Incremental block-level backup service for Windows 11";
+const DISPLAY_NAME: &str = "MesaStrata Backup Service";
+const DESCRIPTION: &str = "Incremental block-level backup service for Windows 11";
 
 const START_WAIT_HINT_MS: u32 = 15_000;
 const STOP_WAIT_HINT_MS: u32 = 30_000;
+// Matches `MesaStrata.wxs` `SERVICE_CONFIG_PRESHUTDOWN_INFO` (30 s) so SCM gives the service a
+// bounded window to abort backups and flush state during host reboot/shutdown.
+const PRESHUTDOWN_TIMEOUT_MS: u32 = 30_000;
 const UNINSTALL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const UNINSTALL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const FAILURE_RESET_PERIOD_SECS: u32 = 86_400;
@@ -453,6 +456,15 @@ pub fn install_service(svc_exe: &Path, config_path: &Path) -> anyhow::Result<()>
             return Err(last_os_error()).context("ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS_FLAG)");
         }
 
+        let preshutdown = SERVICE_PRESHUTDOWN_INFO { dwPreshutdownTimeout: PRESHUTDOWN_TIMEOUT_MS };
+        // SAFETY: `preshutdown` matches `SERVICE_CONFIG_PRESHUTDOWN_INFO`.
+        if unsafe {
+            ChangeServiceConfig2W(svc.as_raw(), SERVICE_CONFIG_PRESHUTDOWN_INFO, (&raw const preshutdown).cast())
+        } == 0
+        {
+            return Err(last_os_error()).context("ChangeServiceConfig2W(SERVICE_CONFIG_PRESHUTDOWN_INFO)");
+        }
+
         ensure_appcontainer_exe_acl(svc_exe)?;
         eventlog::register_event_source(svc_exe)?;
         Ok(())
@@ -489,27 +501,37 @@ pub fn uninstall_service() -> anyhow::Result<()> {
         return Err(last_os_error()).context("QueryServiceStatus(MesaStrata)");
     }
 
-    if status.dwCurrentState != SERVICE_STOPPED {
-        if status.dwCurrentState != SERVICE_STOP_PENDING {
+    let deadline = Instant::now() + UNINSTALL_STOP_TIMEOUT;
+    let mut stop_sent = status.dwCurrentState == SERVICE_STOP_PENDING;
+    while status.dwCurrentState != SERVICE_STOPPED {
+        if !stop_sent {
             // SAFETY: `svc` is open with `SERVICE_STOP` and `status` is writable.
-            if unsafe { ControlService(svc.as_raw(), SERVICE_CONTROL_STOP, &mut status) } == 0 {
+            if unsafe { ControlService(svc.as_raw(), SERVICE_CONTROL_STOP, &mut status) } != 0 {
+                stop_sent = true;
+                if status.dwCurrentState == SERVICE_STOPPED {
+                    break;
+                }
+            } else {
                 let code = last_win32_error();
-                if code != ERROR_SERVICE_NOT_ACTIVE {
+                if code == ERROR_SERVICE_NOT_ACTIVE {
+                    break;
+                }
+                if code != ERROR_SERVICE_CANNOT_ACCEPT_CTRL {
                     return Err(win32_io_error(code)).context("ControlService(SERVICE_CONTROL_STOP)");
                 }
             }
         }
 
-        let deadline = Instant::now() + UNINSTALL_STOP_TIMEOUT;
-        while status.dwCurrentState != SERVICE_STOPPED {
-            if Instant::now() >= deadline {
-                bail!("timed out after 15s waiting for service {SERVICE_NAME:?} to stop");
-            }
-            std::thread::sleep(UNINSTALL_POLL_INTERVAL);
-            // SAFETY: `svc` is open with `SERVICE_QUERY_STATUS` and `status` is writable.
-            if unsafe { QueryServiceStatus(svc.as_raw(), &mut status) } == 0 {
-                return Err(last_os_error()).context("QueryServiceStatus(MesaStrata)");
-            }
+        if Instant::now() >= deadline {
+            bail!("timed out after 15s waiting for service {SERVICE_NAME:?} to stop");
+        }
+        std::thread::sleep(UNINSTALL_POLL_INTERVAL);
+        // SAFETY: `svc` is open with `SERVICE_QUERY_STATUS` and `status` is writable.
+        if unsafe { QueryServiceStatus(svc.as_raw(), &mut status) } == 0 {
+            return Err(last_os_error()).context("QueryServiceStatus(MesaStrata)");
+        }
+        if status.dwCurrentState == SERVICE_STOP_PENDING {
+            stop_sent = true;
         }
     }
 

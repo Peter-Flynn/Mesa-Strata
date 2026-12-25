@@ -20,7 +20,6 @@ use windows_sys::core::{PCWSTR, w};
 
 use crate::win::{OwnedRegKey, last_os_error, to_wide, to_wide_os, win32_io_error};
 
-pub const EVENT_SOURCE_NAME: &str = "MesaStrata";
 const EVENT_LOG_SUBKEY: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Services\EventLog\Application\MesaStrata");
 
 // `EVENTLOG_ERROR_TYPE (1) | EVENTLOG_WARNING_TYPE (2) | EVENTLOG_INFORMATION_TYPE (4)`.

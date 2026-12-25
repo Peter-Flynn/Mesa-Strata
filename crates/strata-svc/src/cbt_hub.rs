@@ -334,17 +334,18 @@ impl CaptureLease {
         }
         {
             let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sub) = st.subscribers.get_mut(&self.subscriber)
-                && sub.generation == self.generation
-                && sub.boot_id == self.boot_id
-                && sub.continuity_id == self.continuity_id
-                && sub.instance_id == self.instance_id
-                && !sub.force_resync
+            let sub = st.subscribers.get_mut(&self.subscriber)?;
+            if sub.generation != self.generation
+                || sub.boot_id != self.boot_id
+                || sub.continuity_id != self.continuity_id
+                || sub.instance_id != self.instance_id
+                || sub.force_resync
             {
-                // Preserve any `pending_dirty` / `synced_epoch_id` fanned out by siblings while
-                // this subscriber was uploading; only advance the committed watermark.
-                sub.committed_epoch_id = self.next_epoch_id;
+                return None;
             }
+            // Preserve any `pending_dirty` / `synced_epoch_id` fanned out by siblings while
+            // this subscriber was uploading; only advance the committed watermark.
+            sub.committed_epoch_id = self.next_epoch_id;
         }
         Some(PersistedCbtState {
             boot_id: self.boot_id,
@@ -683,6 +684,26 @@ impl VolumeCbtHub {
         Some(lease)
     }
 
+    fn try_arm_volume<D: CbtVolumeDriver>(&self, driver: &D, canon: &str, label: &str) -> Option<ArmInfo> {
+        let arm = driver.arm_snapshot(canon)?;
+        if (arm.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
+            || (arm.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
+            || arm.arm_token == 0
+            || arm.active_epoch_id == 0
+        {
+            log::warn!(
+                "{label}: strata-drv arm_snapshot({canon}) reported flags={} arm_token={} epoch={}; aborting arm",
+                format_volume_flags(arm.volume_flags),
+                arm.arm_token,
+                arm.active_epoch_id
+            );
+            let _ = driver.abort_merge(canon, arm.instance_id, 0);
+            self.mark_volume_force_resync(canon);
+            return None;
+        }
+        Some(arm)
+    }
+
     pub fn capture_single_volume<D, Snap, F>(
         &self,
         driver: Option<&D>,
@@ -699,24 +720,7 @@ impl VolumeCbtHub {
         let canon = canonical_volume_key(volume_key);
         let _guard = self.lock_volume(&canon);
 
-        let armed = driver.and_then(|d| {
-            let arm = d.arm_snapshot(&canon)?;
-            if (arm.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
-                || (arm.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
-                || arm.arm_token == 0
-                || arm.active_epoch_id == 0
-            {
-                log::warn!(
-                    "{label}: strata-drv arm_snapshot({canon}) reported flags={} arm_token={} epoch={}; aborting arm",
-                    format_volume_flags(arm.volume_flags),
-                    arm.arm_token,
-                    arm.active_epoch_id
-                );
-                let _ = d.abort_merge(&canon, arm.instance_id, 0);
-                return None;
-            }
-            Some((d, arm))
-        });
+        let armed = driver.and_then(|d| self.try_arm_volume(d, &canon, label).map(|arm| (d, arm)));
 
         let snap = match take_snapshot() {
             Ok(s) => s,
@@ -759,18 +763,10 @@ impl VolumeCbtHub {
                 if !armed_keys.insert(canon.clone()) {
                     continue;
                 }
-                let Some(arm) = d.arm_snapshot(&canon) else {
-                    continue;
-                };
-                if (arm.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0
-                    || (arm.volume_flags & STRATA_VOL_FLAG_SUPPRESSED) != 0
-                    || arm.arm_token == 0
-                    || arm.active_epoch_id == 0
-                {
-                    let _ = d.abort_merge(&canon, arm.instance_id, 0);
-                    continue;
+                let label = format!("partition {}", t.part_name);
+                if let Some(arm) = self.try_arm_volume(d, &canon, &label) {
+                    armed.push((t, canon, arm));
                 }
-                armed.push((t, canon, arm));
             }
         }
 
@@ -1216,5 +1212,33 @@ mod tests {
         assert!(validate_freeze_info(&bad_freeze, 1).is_some());
         bad_freeze.continuity_id = [0x55; 16];
         assert!(validate_freeze_info(&bad_freeze, 1).is_none());
+    }
+
+    #[test]
+    fn commit_fails_closed_after_invalidation_and_invalid_arm_marks_force_resync() {
+        let vol = r"\Device\HarddiskVolume8";
+        let drv = FakeCbtDriver::new([0xDD; 16], vol, 16 * 65_536, 0);
+        let hub = VolumeCbtHub::new();
+        let sub = SubscriberId::source("vol_f");
+
+        // In-flight lease whose volume is invalidated or marked force_resync before commit returns None.
+        let (_, l1) = hub.capture_single_volume(Some(&drv), vol, sub.clone(), None, "vol_f", || Ok(())).unwrap();
+        hub.mark_volume_force_resync(vol);
+        assert!(l1.unwrap().commit(1, "snap-g1").is_none());
+
+        let (_, l2) = hub.capture_single_volume(Some(&drv), vol, sub.clone(), None, "vol_f", || Ok(())).unwrap();
+        hub.invalidate_source("vol_f");
+        assert!(l2.unwrap().commit(2, "snap-g2").is_none());
+
+        // Establish valid baseline, then return SUPPRESSED during arm_snapshot: try_arm_volume
+        // must abort the arm and force-resync existing subscribers on the volume.
+        let (_, l3) = hub.capture_single_volume(Some(&drv), vol, sub.clone(), None, "vol_f", || Ok(())).unwrap();
+        let p3 = l3.unwrap().commit(3, "snap-g3").unwrap();
+        assert_eq!(hub.subscriber_snapshot(vol, &sub), Some((4, 4, false, false)));
+
+        drv.set_persistent_flags(vol, STRATA_VOL_FLAG_SUPPRESSED);
+        let (_, l4) = hub.capture_single_volume(Some(&drv), vol, sub.clone(), Some(&p3), "vol_f", || Ok(())).unwrap();
+        assert!(l4.is_none());
+        assert_eq!(hub.subscriber_snapshot(vol, &sub), Some((0, 4, false, true)));
     }
 }

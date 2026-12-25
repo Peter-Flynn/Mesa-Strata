@@ -13,15 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
+use strata_blockio::sleep_cancellable;
 use strata_disk::plan::parse_physical_drive_number;
 use strata_disk::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk};
-use strata_disk::win::raw_io::sleep_cancellable;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE};
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    GetFileInformationByHandle, OPEN_EXISTING, SetVolumeMountPointW,
-};
+use windows_sys::Win32::Storage::FileSystem::{DeleteVolumeMountPointW, FILE_READ_ATTRIBUTES, SetVolumeMountPointW};
 use windows_sys::Win32::Storage::Vhd::{
     ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY, ATTACH_VIRTUAL_DISK_PARAMETERS,
     ATTACH_VIRTUAL_DISK_VERSION_1, AttachVirtualDisk, DETACH_VIRTUAL_DISK_FLAG_NONE, DetachVirtualDisk,
@@ -31,24 +27,12 @@ use windows_sys::Win32::Storage::Vhd::{
 };
 use windows_sys::core::GUID;
 
-use crate::win::{FILE_SHARE_ALL, OwnedHandle, from_wide, last_os_error, to_wide, to_wide_os, win32_io_error};
+use crate::win::{OwnedHandle, from_wide, last_os_error, open_non_reparse_dir, to_wide, to_wide_os, win32_io_error};
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const DELETE_RETRY_ATTEMPTS: usize = 10;
 const DELETE_RETRY_WAIT: Duration = Duration::from_millis(100);
-
-// A trailing separator causes `CreateFileW` to follow a reparse point even when
-// `FILE_FLAG_OPEN_REPARSE_POINT` is set; strip non-root trailing separators before probing.
-fn dir_wide_no_trailing_sep(dir: &Path) -> Vec<u16> {
-    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    while wide.len() > 1 && matches!(wide.last().copied(), Some(0x5C | 0x2F)) && wide[wide.len() - 2] != u16::from(b':')
-    {
-        wide.pop();
-    }
-    wide.push(0);
-    wide
-}
 
 // `SetVolumeMountPointW` and `DeleteVolumeMountPointW` require a trailing backslash.
 fn mount_dir_wide_with_trailing_sep(dir: &Path) -> Vec<u16> {
@@ -88,39 +72,9 @@ pub fn validate_mount_dir(dir: &Path) -> anyhow::Result<PathBuf> {
     let abs = std::path::absolute(dir).with_context(|| format!("resolving --mount-dir {}", dir.display()))?;
     ensure!(abs.parent().is_some(), "--mount-dir {} must be an empty subdirectory, not a drive root", abs.display());
 
-    let wide = dir_wide_no_trailing_sep(&abs);
-    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` prevents traversing
-    // junctions or symlinks when checking directory attributes.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_ALL,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    };
-    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned handle.
-    let handle = unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(|| {
-        anyhow::Error::new(last_os_error())
-            .context(format!("--mount-dir {} must be an existing directory", abs.display()))
-    })?;
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
-    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
-        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({})", abs.display()));
-    }
+    let handle = open_non_reparse_dir(&abs, FILE_READ_ATTRIBUTES)
+        .with_context(|| format!("--mount-dir {} must be an existing non-reparse directory", abs.display()))?;
     drop(handle);
-
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        bail!("refusing reparse point / junction / symlink as --mount-dir: {}", abs.display());
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-        bail!("--mount-dir {} is not a directory", abs.display());
-    }
 
     let mut entries = std::fs::read_dir(&abs).with_context(|| format!("reading --mount-dir {}", abs.display()))?;
     if entries.next().transpose().with_context(|| format!("reading --mount-dir {}", abs.display()))?.is_some() {
@@ -187,7 +141,7 @@ fn poll_attached_volumes(
         if Instant::now() >= deadline {
             return Ok(latest);
         }
-        sleep_cancellable(VOLUME_POLL_INTERVAL, Some(cancel))?;
+        sleep_cancellable(VOLUME_POLL_INTERVAL, cancel)?;
     }
 }
 
@@ -196,7 +150,6 @@ pub struct AttachedVhdx {
     attached: bool,
     vhdx_path: PathBuf,
     physical_path: String,
-    disk_number: u32,
     volumes: Vec<VolumeOnDisk>,
     mount_dir: Option<PathBuf>,
     mount_dir_wide: Option<Vec<u16>>,
@@ -270,7 +223,6 @@ impl AttachedVhdx {
             attached: true,
             vhdx_path: abs_vhdx,
             physical_path: String::new(),
-            disk_number: 0,
             volumes: Vec::new(),
             mount_dir: None,
             mount_dir_wide: None,
@@ -282,7 +234,6 @@ impl AttachedVhdx {
         let disk_number = parse_physical_drive_number(&physical_path)
             .ok_or_else(|| anyhow::anyhow!("GetVirtualDiskPhysicalPath returned unexpected path {physical_path:?}"))?;
         guard.physical_path = physical_path;
-        guard.disk_number = disk_number;
 
         let volumes = poll_attached_volumes(disk_number, validated_mount.is_none(), expected_volumes, cancel)?;
         guard.volumes = volumes;
@@ -319,10 +270,6 @@ impl AttachedVhdx {
 
     pub fn physical_path(&self) -> &str {
         &self.physical_path
-    }
-
-    pub fn disk_number(&self) -> u32 {
-        self.disk_number
     }
 
     pub fn volumes(&self) -> &[VolumeOnDisk] {

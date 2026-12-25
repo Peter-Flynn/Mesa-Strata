@@ -28,22 +28,28 @@ pub use strata_disk::win::raw_io::{
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE,
-    S_FALSE, S_OK, SysAllocString, SysFreeString,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK,
+    SysAllocString, SysFreeString,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_OBJECT_TYPE,
 };
 use windows_sys::Win32::Security::{
-    ACL, AdjustTokenPrivileges, CreateWellKnownSid, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation,
-    IsWellKnownSid, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME,
-    SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
-    TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinLocalSystemSid,
+    ACL, CreateWellKnownSid, GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
@@ -51,11 +57,12 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
+use windows_sys::core::{BSTR, GUID, HRESULT, w};
 
 // NT `THREADINFOCLASS::ThreadIoPriority` and `IO_PRIORITY_HINT::IoPriorityLow`.
 const THREAD_IO_PRIORITY: u32 = 22;
 const IO_PRIORITY_LOW: i32 = 1;
+const MAX_FINAL_PATH_CHARS: usize = 32_768;
 
 pub struct LocalFreePtr(NonNull<c_void>);
 
@@ -209,20 +216,8 @@ impl WellKnownSid {
         Ok(Self(buf))
     }
 
-    pub fn as_psid(&self) -> PSID {
-        self.0.as_ptr() as PSID
-    }
-
     pub fn as_mut_psid(&mut self) -> PSID {
         self.0.as_mut_ptr().cast()
-    }
-
-    /// # Safety
-    ///
-    /// `other` must be a valid non-null `PSID`.
-    pub unsafe fn equals(&self, other: PSID) -> bool {
-        // SAFETY: `self.0` was populated by `CreateWellKnownSid` and caller guarantees `other` is a valid `PSID`.
-        unsafe { EqualSid(self.as_psid(), other) != 0 }
     }
 }
 
@@ -232,6 +227,116 @@ pub fn format_hresult(hr: HRESULT) -> String {
 
 pub fn flatten_err(e: &anyhow::Error) -> String {
     format!("{e:#}").replace(['\r', '\n'], " ")
+}
+
+pub fn win32_error_code(err: &anyhow::Error) -> Option<u32> {
+    err.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).and_then(|ioe| ioe.raw_os_error()).map(|c| c as u32)
+}
+
+pub fn is_win32_error(err: &anyhow::Error, code: u32) -> bool {
+    win32_error_code(err) == Some(code)
+}
+
+// A trailing separator causes `CreateFileW` to traverse a reparse point even with
+// `FILE_FLAG_OPEN_REPARSE_POINT`; strip non-root trailing separators before opening.
+fn dir_wide_no_trailing_sep(dir: &Path) -> Vec<u16> {
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    while wide.len() > 1 && matches!(wide.last().copied(), Some(0x5C | 0x2F)) && wide[wide.len() - 2] != u16::from(b':')
+    {
+        wide.pop();
+    }
+    wide.push(0);
+    wide
+}
+
+/// Opens an existing directory with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`,
+/// failing closed if the target is a reparse point (junction/symlink) or not a directory.
+pub fn open_non_reparse_dir(dir: &Path, access: u32) -> anyhow::Result<OwnedHandle> {
+    let wide = dir_wide_no_trailing_sep(dir);
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` prevents following
+    // pre-created junctions or symlinks when opening the directory handle.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned handle.
+    let handle = unsafe { OwnedHandle::from_raw(raw) }
+        .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("CreateFileW({})", dir.display())))?;
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
+    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({})", dir.display()));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        bail!("refusing reparse point / junction / symlink directory {}", dir.display());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        bail!("path {} is not a directory", dir.display());
+    }
+    Ok(handle)
+}
+
+pub fn final_path_by_handle(handle: &OwnedHandle, flags: u32) -> anyhow::Result<String> {
+    let mut cap = 512usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: `handle` is an open Win32 handle and `buf` holds `cap` writable `u16` units.
+        let n = unsafe { GetFinalPathNameByHandleW(handle.as_raw(), buf.as_mut_ptr(), buf.len() as u32, flags) };
+        if n == 0 {
+            return Err(last_os_error()).context("GetFinalPathNameByHandleW");
+        }
+        let n = n as usize;
+        if n >= buf.len() {
+            ensure!(n < MAX_FINAL_PATH_CHARS, "GetFinalPathNameByHandleW path exceeds {MAX_FINAL_PATH_CHARS} chars");
+            cap = n + 1;
+            continue;
+        }
+        return Ok(String::from_utf16_lossy(&buf[..n]));
+    }
+}
+
+/// Verifies that the kernel object opened with `READ_CONTROL` is owned by `LocalSystem` or
+/// `BUILTIN\Administrators`.
+pub fn verify_handle_admin_owner(handle: &OwnedHandle, object_type: SE_OBJECT_TYPE, label: &str) -> anyhow::Result<()> {
+    let mut owner_sid: PSID = null_mut();
+    let mut raw_sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `handle` is open with `READ_CONTROL`; `raw_sd` is freed via `LocalFreePtr` below.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.as_raw(),
+            object_type,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut raw_sd,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(win32_io_error(status)).with_context(|| format!("GetSecurityInfo({label})"));
+    }
+    // SAFETY: `GetSecurityInfo` succeeded and allocated `raw_sd` via `LocalAlloc`; `owner_sid` points inside `raw_sd`.
+    let _owner_sd_guard = unsafe { LocalFreePtr::from_raw(raw_sd) };
+    if owner_sid.is_null() {
+        bail!("{label} has null owner SID");
+    }
+    // SAFETY: `owner_sid` is a non-null SID inside live `raw_sd`.
+    let trusted = unsafe {
+        IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0 || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
+    };
+    if !trusted {
+        bail!("refusing {label}: owner is neither LocalSystem nor Administrators");
+    }
+    Ok(())
 }
 
 pub fn resolve_svc_exe_path() -> anyhow::Result<std::path::PathBuf> {
@@ -246,33 +351,10 @@ pub fn resolve_svc_exe_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(sibling)
 }
 
-fn enable_single_privilege(token: &OwnedHandle, name: PCWSTR, label: &str) -> anyhow::Result<()> {
-    let mut luid = LUID { LowPart: 0, HighPart: 0 };
-    // SAFETY: `name` is a static NUL-terminated privilege name and `luid` is a valid out-pointer.
-    let ok = unsafe { LookupPrivilegeValueW(null(), name, &mut luid) };
-    if ok == 0 {
-        return Err(last_os_error()).with_context(|| format!("LookupPrivilegeValueW({label})"));
-    }
-
-    let tp = TOKEN_PRIVILEGES {
-        PrivilegeCount: 1,
-        Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
-    };
-    // SAFETY: `token` is a valid token handle opened with `TOKEN_ADJUST_PRIVILEGES` and `tp` is initialized.
-    let ok = unsafe { AdjustTokenPrivileges(token.as_raw(), 0, &tp, 0, null_mut(), null_mut()) };
-    if ok == 0 {
-        return Err(last_os_error()).with_context(|| format!("AdjustTokenPrivileges({label})"));
-    }
-    if last_win32_error() == ERROR_NOT_ALL_ASSIGNED {
-        bail!("privilege {label} is not held by the current process token (ERROR_NOT_ALL_ASSIGNED)");
-    }
-    Ok(())
-}
-
 pub fn enable_privileges() -> anyhow::Result<()> {
     let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
-    enable_single_privilege(&token, SE_BACKUP_NAME, "SeBackupPrivilege")?;
-    enable_single_privilege(&token, SE_MANAGE_VOLUME_NAME, "SeManageVolumePrivilege")?;
+    strata_disk::win::raw_io::enable_privilege(&token, "SeBackupPrivilege")?;
+    strata_disk::win::raw_io::enable_privilege(&token, "SeManageVolumePrivilege")?;
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::bail;
-use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::names::{check_name, utc_readable};
 use strata_proto::session::Compression;
@@ -16,28 +16,11 @@ use strata_svc::config::{
 };
 use strata_svc::daemon::MemoryPipeEnd;
 use strata_svc::ipc::{BackupProgress, ServiceStatusSnapshot, SourceRunState, SourceStatus};
-use strata_svc::net_child::run_net_child;
+use strata_svc::net_child::run_net_child_owned;
 use strata_svc::restore::materialize_browse_vhdx;
 
 const CTL_MEM_CAP: usize = 64 * 1024;
 const DATA_MEM_CAP: usize = 1024 * 1024;
-
-#[derive(ValueEnum, Clone, Copy, Debug)]
-enum CompressionArg {
-    Off,
-    Fast,
-    Wan,
-}
-
-impl From<CompressionArg> for Compression {
-    fn from(c: CompressionArg) -> Self {
-        match c {
-            CompressionArg::Off => Compression::Off,
-            CompressionArg::Fast => Compression::Fast,
-            CompressionArg::Wan => Compression::Wan,
-        }
-    }
-}
 
 #[derive(ClapArgs, Clone, Default)]
 struct ConnectArgs {
@@ -51,8 +34,8 @@ struct ConnectArgs {
     restore_token: Option<String>,
     #[arg(long)]
     key_file: Option<PathBuf>,
-    #[arg(long, value_enum)]
-    compression: Option<CompressionArg>,
+    #[arg(long)]
+    compression: Option<Compression>,
 }
 
 #[cfg(windows)]
@@ -85,8 +68,8 @@ enum Cmd {
         server_pubkey: String,
         #[arg(long)]
         name: String,
-        #[arg(long, value_enum, default_value_t = CompressionArg::Fast)]
-        compression: CompressionArg,
+        #[arg(long, default_value_t = Compression::Fast)]
+        compression: Compression,
         #[arg(long)]
         key_file: Option<PathBuf>,
         #[arg(long)]
@@ -247,7 +230,7 @@ enum CbtStoreCmd {
     Invalidate,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CbtStoreStatus {
     driver_available: bool,
@@ -402,8 +385,7 @@ fn resolve_direct_conn(config_path: &Path, conn: &ConnectArgs) -> anyhow::Result
     let client =
         conn.client.clone().or_else(|| cfg.as_ref().map(|c| c.name.clone())).ok_or_else(|| missing("--client"))?;
     check_name("client", &client).map_err(anyhow::Error::msg)?;
-    let compression =
-        conn.compression.map(Compression::from).or_else(|| cfg.as_ref().map(|c| c.compression)).unwrap_or_default();
+    let compression = conn.compression.or_else(|| cfg.as_ref().map(|c| c.compression)).unwrap_or_default();
 
     let auth = if let Some(tok) = &conn.restore_token {
         ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(tok).map_err(anyhow::Error::msg)?)
@@ -440,11 +422,13 @@ fn with_direct_session<T>(
     // Interactive Administrator / standalone recovery does not hold `SE_ASSIGNPRIMARYTOKEN_NAME`
     // for `LocalService` AppContainer spawning; run the identical `net_child` loop over a bounded
     // in-process pipe pair so private keys/tokens still never enter `net_child`.
-    let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(CTL_MEM_CAP);
-    let (p_data, mut c_data) = MemoryPipeEnd::pair(DATA_MEM_CAP);
+    let (p_ctl, c_ctl) = MemoryPipeEnd::pair(CTL_MEM_CAP);
+    let (p_data, c_data) = MemoryPipeEnd::pair(DATA_MEM_CAP);
     let mut p_ctl = p_ctl.with_cancel(Arc::clone(&cancel));
     let mut p_data = p_data.with_cancel(Arc::clone(&cancel));
-    let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+    let data_cancel = Arc::new(AtomicBool::new(false));
+    let c_data = c_data.with_cancel(Arc::clone(&data_cancel));
+    let worker = std::thread::spawn(move || run_net_child_owned(c_ctl, c_data, Some(data_cancel)));
 
     let res = (|| {
         let mut session = NetSession::connect(
@@ -752,14 +736,18 @@ mod win_cli {
 
     use anyhow::{Context, bail};
     use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
+    use strata_disk::DiskLayout;
     use strata_disk::layout::{format_guid, parse_guid};
+    use strata_disk::plan::DiskRestoreEngine;
     use strata_disk::win::disk_target::WinRawDiskBackend;
     use strata_disk::win::probe::{enumerate_volumes_on_disk, probe_disk_layout};
-    use strata_proto::crypto::{Ed25519Seed, Role};
+    use strata_proto::crypto::Ed25519Seed;
     use strata_proto::msg::{SnapshotInfo, SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
     use strata_proto::names::{check_name, unix_now};
+    use strata_proto::session::Compression;
     use strata_svc::backup::{
-        ClientAuth, backup_disk_source_with, backup_file_source_with, backup_volume_source_with, resolve_disk_selector,
+        ClientAuth, DynPipe, NetSession, backup_disk_source_with, backup_file_source_with, backup_volume_source_with,
+        resolve_disk_selector,
     };
     use strata_svc::cbt_hub::VolumeCbtHub;
     use strata_svc::cbt_ioctl::{
@@ -770,12 +758,12 @@ mod win_cli {
         RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, canonical_file_key, normalize_disk_selector,
         normalize_volume, parse_restore_target,
     };
-    use strata_svc::daemon::PersistedScheduleState;
+    use strata_svc::daemon::{PersistedScheduleState, SuccessRecord};
     use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverStatusSnapshot};
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::restore::{
-        DiskRestoreMode, DiskRestoreOptions, FileRestoreTarget, VolumeRestoreTarget, run_block_restore,
-        run_disk_restore, run_partition_restore,
+        DiskRestoreMode, DiskRestoreOptions, FileRestoreTarget, RestoreTarget, SessionDiskRestoreTransport,
+        VolumeRestoreTarget, ensure_replace_allowed, run_block_restore, run_partition_restore,
     };
     use strata_svc::win::cbt::{
         KernelCbtClient, bind_cbt_store, clear_cbt_store, invalidate_cbt_store, query_cbt_store_info,
@@ -787,20 +775,19 @@ mod win_cli {
     };
 
     use super::{
-        CbtStoreCmd, CbtStoreStatus, CompressionArg, ConnectArgs, DriverCmd, ResolvedConn, ServiceCmd,
-        format_service_status, load_seed_file, resolve_direct_conn, resolve_restore_target_arg,
-        validate_restore_guards, with_direct_session,
+        CbtStoreCmd, CbtStoreStatus, ConnectArgs, DriverCmd, ResolvedConn, ServiceCmd, format_service_status,
+        load_seed_file, resolve_direct_conn, resolve_restore_target_arg, validate_restore_guards, with_direct_session,
     };
 
-    fn notify_service_reload() -> anyhow::Result<()> {
+    fn notify_service_reload() -> anyhow::Result<bool> {
         match pipe::request_reload() {
             Ok(()) => {
                 eprintln!("Reloaded running strata-svc configuration.");
-                Ok(())
+                Ok(true)
             }
             Err(e) if pipe::is_pipe_not_found(&e) => {
                 eprintln!("strata-svc is not running; updated config will apply on next start.");
-                Ok(())
+                Ok(false)
             }
             Err(e) => Err(e).context("notifying strata-svc to reload config"),
         }
@@ -840,12 +827,85 @@ mod win_cli {
         }
     }
 
+    fn query_via_pipe_or_direct<T>(
+        config_path: &Path,
+        conn: &ConnectArgs,
+        via_pipe: impl FnOnce() -> anyhow::Result<T>,
+        via_direct: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        if conn.has_direct_override() {
+            let resolved = resolve_direct_conn(config_path, conn)?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
+            with_direct_session(&resolved, cancel, via_direct)
+        } else {
+            via_pipe()
+        }
+    }
+
+    enum CliRestoreTarget {
+        Volume(VolumeRestoreTarget),
+        File(FileRestoreTarget),
+    }
+
+    impl CliRestoreTarget {
+        fn open(target_spec: &RestoreTargetSpec, cancel: &Arc<AtomicBool>) -> anyhow::Result<Self> {
+            match target_spec {
+                RestoreTargetSpec::Volume(vol) => {
+                    let _ = enable_privileges();
+                    Ok(Self::Volume(VolumeRestoreTarget::open(vol)?.with_cancel(Arc::clone(cancel))))
+                }
+                RestoreTargetSpec::File(path) => {
+                    Ok(Self::File(FileRestoreTarget::new(path.clone(), Arc::clone(cancel))))
+                }
+                RestoreTargetSpec::Disk(_) => unreachable!(),
+            }
+        }
+    }
+
+    impl RestoreTarget for CliRestoreTarget {
+        fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
+            match self {
+                Self::Volume(t) => t.prepare(size_bytes, delta),
+                Self::File(t) => t.prepare(size_bytes, delta),
+            }
+        }
+
+        fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            match self {
+                Self::Volume(t) => t.read_padded(offset, buf),
+                Self::File(t) => t.read_padded(offset, buf),
+            }
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+            match self {
+                Self::Volume(t) => t.write_at(offset, data),
+                Self::File(t) => t.write_at(offset, data),
+            }
+        }
+
+        fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+            match self {
+                Self::Volume(t) => t.zero_range(offset, len),
+                Self::File(t) => t.zero_range(offset, len),
+            }
+        }
+
+        fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
+            match self {
+                Self::Volume(t) => t.finish(size_bytes),
+                Self::File(t) => t.finish(size_bytes),
+            }
+        }
+    }
+
     pub fn cmd_init(
         config_path: &Path,
         server: String,
         server_pubkey: String,
         name: String,
-        compression: CompressionArg,
+        compression: Compression,
         key_file: Option<PathBuf>,
         state_dir: Option<PathBuf>,
     ) -> anyhow::Result<()> {
@@ -864,15 +924,7 @@ mod win_cli {
             None => config_dir.join("state"),
         };
 
-        let cfg = SvcConfig {
-            server,
-            server_pubkey,
-            name,
-            key_file,
-            state_dir,
-            compression: compression.into(),
-            sources: BTreeMap::new(),
-        };
+        let cfg = SvcConfig { server, server_pubkey, name, key_file, state_dir, compression, sources: BTreeMap::new() };
         cfg.validate()?;
 
         dpapi::ensure_protected_dir(config_dir)?;
@@ -1049,7 +1101,8 @@ mod win_cli {
             _ => bail!("specify exactly one of --volume, --disk, or --file"),
         }
 
-        notify_service_reload()
+        notify_service_reload()?;
+        Ok(())
     }
 
     pub fn cmd_remove(config_path: &Path, source: String) -> anyhow::Result<()> {
@@ -1060,7 +1113,12 @@ mod win_cli {
         cfg.save_atomic(config_path)?;
         strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
         eprintln!("Removed source {source:?}.");
-        notify_service_reload()
+        if !notify_service_reload()? {
+            update_standalone_schedule_state(&cfg.state_dir, "schedule state cleanup", |latest| {
+                latest.sources.remove(&source).is_some()
+            });
+        }
+        Ok(())
     }
 
     pub fn cmd_status(json: bool) -> anyhow::Result<()> {
@@ -1167,13 +1225,14 @@ mod win_cli {
             update_standalone_schedule_state(&cfg.state_dir, "standalone schedule state", |latest| {
                 latest.record_success(
                     &source,
-                    out.snapshot.clone(),
-                    Some(mode.to_string()),
-                    out.cbt_state.clone(),
-                    out.partition_cbt.clone(),
-                    out.last_boot_id,
-                    out.file_identity,
-                    unix_now(),
+                    SuccessRecord {
+                        snapshot: out.snapshot.clone(),
+                        mode: Some(mode.to_string()),
+                        cbt: out.cbt_state.clone(),
+                        partition_cbt: out.partition_cbt.clone(),
+                        last_file_identity: out.file_identity,
+                        now_unix: unix_now(),
+                    },
                 );
                 true
             });
@@ -1191,28 +1250,19 @@ mod win_cli {
     }
 
     pub fn cmd_sources(config_path: &Path, conn: &ConnectArgs) -> anyhow::Result<()> {
-        let rows = if conn.has_direct_override() {
-            let resolved = resolve_direct_conn(config_path, conn)?;
-            let cancel = Arc::new(AtomicBool::new(false));
-            let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
-            with_direct_session(&resolved, cancel, |s| s.list_sources())?
-        } else {
-            pipe::query_sources()?
-        };
+        let rows = query_via_pipe_or_direct(config_path, conn, pipe::query_sources, |s| s.list_sources())?;
         print!("{}", format_sources_table(&rows));
         Ok(())
     }
 
     pub fn cmd_snapshots(config_path: &Path, source: String, conn: &ConnectArgs) -> anyhow::Result<()> {
         check_name("source", &source).map_err(anyhow::Error::msg)?;
-        let rows: Vec<SnapshotInfo> = if conn.has_direct_override() {
-            let resolved = resolve_direct_conn(config_path, conn)?;
-            let cancel = Arc::new(AtomicBool::new(false));
-            let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
-            with_direct_session(&resolved, cancel, |s| s.list_snapshots(&source))?
-        } else {
-            pipe::query_snapshots(&source)?
-        };
+        let rows: Vec<SnapshotInfo> = query_via_pipe_or_direct(
+            config_path,
+            conn,
+            || pipe::query_snapshots(&source),
+            |s| s.list_snapshots(&source),
+        )?;
         print!("{}", format_snapshots_table(&rows));
         Ok(())
     }
@@ -1254,12 +1304,7 @@ mod win_cli {
         let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
 
         with_direct_session(&resolved, Arc::clone(&cancel), |session| {
-            if replace && session.role() == Role::RestoreOnly {
-                bail!(
-                    "--replace requires a ReadWrite key to rebase server history; \
-                     restore without --replace or authenticate with a ReadWrite key"
-                );
-            }
+            ensure_replace_allowed(session.role(), replace)?;
             let sources = session.list_sources()?;
             let src_info = sources
                 .iter()
@@ -1279,36 +1324,9 @@ mod win_cli {
                     if partition.is_some() {
                         bail!("--partition only applies to Disk sources, not Block source {source:?}");
                     }
-                    let stats = match &target_spec {
-                        RestoreTargetSpec::Volume(vol) => {
-                            let _ = enable_privileges();
-                            let mut target = VolumeRestoreTarget::open(vol)?.with_cancel(Arc::clone(&cancel));
-                            run_block_restore(
-                                session,
-                                &source,
-                                &snap_name,
-                                &mut target,
-                                delta,
-                                verify,
-                                replace,
-                                &cancel,
-                            )?
-                        }
-                        RestoreTargetSpec::File(path) => {
-                            let mut target = FileRestoreTarget::new(path.clone(), Arc::clone(&cancel));
-                            run_block_restore(
-                                session,
-                                &source,
-                                &snap_name,
-                                &mut target,
-                                delta,
-                                verify,
-                                replace,
-                                &cancel,
-                            )?
-                        }
-                        RestoreTargetSpec::Disk(_) => unreachable!(),
-                    };
+                    let mut target = CliRestoreTarget::open(&target_spec, &cancel)?;
+                    let stats =
+                        run_block_restore(session, &source, &snap_name, &mut target, delta, verify, replace, &cancel)?;
                     let verified = if verify { ", verified=ok" } else { "" };
                     println!(
                         "Restored {source}@{snap_name} -> {to} (size={} B, written={}, discarded={}, unchanged={}{verified})",
@@ -1318,6 +1336,10 @@ mod win_cli {
                 SourceKind::Disk => {
                     match (&target_spec, partition.as_deref()) {
                         (RestoreTargetSpec::Disk(disk_num), None) => {
+                            // Fetch and validate layout BEFORE locking or suppressing the target disk.
+                            let layout_bytes = session.get_disk_layout(&source, &snap_name)?;
+                            let layout = DiskLayout::from_json_bytes(&layout_bytes)?;
+
                             let _ = enable_privileges();
                             let mut vol_guids = BTreeSet::new();
                             for vol in enumerate_volumes_on_disk(*disk_num)
@@ -1333,35 +1355,49 @@ mod win_cli {
                             let mut suppression_guards = Vec::with_capacity(vol_guids.len());
                             for vol_guid in &vol_guids {
                                 if let Some(guard) = KernelCbtClient::begin_restore_suppression(vol_guid).with_context(
-                                || format!("suppressing strata-drv CBT tracking for {vol_guid} on PhysicalDrive{disk_num}"),
-                            )? {
-                                suppression_guards.push((vol_guid.clone(), guard));
-                            }
+                                    || format!("suppressing strata-drv CBT tracking for {vol_guid} on PhysicalDrive{disk_num}"),
+                                )? {
+                                    suppression_guards.push((vol_guid.clone(), guard));
+                                }
                             }
 
+                            let mode = if delta { DiskRestoreMode::Delta } else { DiskRestoreMode::Full };
                             let opts = DiskRestoreOptions {
-                                mode: if delta { DiskRestoreMode::Delta } else { DiskRestoreMode::Full },
+                                mode,
                                 verify,
                                 keep_guids,
-                                run_post_restore: !no_bcd,
+                                // In Delta mode, defer post-restore BCD/registry repair until AFTER
+                                // `finish_reset_baseline()` and `drop(backend)` unlock/remount volumes
+                                // so post-restore writes are tracked by CBT instead of suppressed.
+                                run_post_restore: !no_bcd && mode != DiskRestoreMode::Delta,
                             };
-                            let st =
-                                run_disk_restore(session, &source, &snap_name, &mut backend, &opts, replace, &cancel)?;
+                            let st = {
+                                let mut transport = SessionDiskRestoreTransport::new(session, &source, &snap_name);
+                                DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
+                            };
 
                             // Complete CBT baseline reset (Delta) or release guards (Full, failing closed
                             // to `RESYNC_REQUIRED` via `EvtFileCleanup`) strictly BEFORE `backend` unlocks.
-                            if opts.mode == DiskRestoreMode::Delta {
+                            if mode == DiskRestoreMode::Delta {
                                 for (vol_guid, guard) in suppression_guards {
                                     guard.finish_reset_baseline().with_context(|| {
-                                    format!(
-                                        "resetting strata-drv CBT baseline for {vol_guid} on PhysicalDrive{disk_num}"
-                                    )
-                                })?;
+                                        format!(
+                                            "resetting strata-drv CBT baseline for {vol_guid} on PhysicalDrive{disk_num}"
+                                        )
+                                    })?;
                                 }
                             } else {
                                 drop(suppression_guards);
                             }
                             drop(backend);
+
+                            if mode == DiskRestoreMode::Delta && !no_bcd {
+                                strata_disk::win::post_restore::run_post_restore(*disk_num, &layout, &cancel)?;
+                            }
+
+                            if replace {
+                                session.rebase(&source, &snap_name)?;
+                            }
 
                             let verified = if st.total_verify.is_some() { ", verified=ok" } else { "" };
                             println!(
@@ -1373,27 +1409,8 @@ mod win_cli {
                                 st.total_restore.blocks_unchanged
                             );
                         }
-                        (RestoreTargetSpec::Volume(vol), Some(part_name)) => {
-                            let _ = enable_privileges();
-                            let mut target = VolumeRestoreTarget::open(vol)?.with_cancel(Arc::clone(&cancel));
-                            let stats = run_partition_restore(
-                                session,
-                                &source,
-                                &snap_name,
-                                part_name,
-                                &mut target,
-                                delta,
-                                verify,
-                                &cancel,
-                            )?;
-                            let verified = if verify { ", verified=ok" } else { "" };
-                            println!(
-                                "Restored {source}/{part_name}@{snap_name} -> {to} (size={} B, written={}, discarded={}, unchanged={}{verified})",
-                                stats.size_bytes, stats.blocks_written, stats.blocks_discarded, stats.blocks_unchanged
-                            );
-                        }
-                        (RestoreTargetSpec::File(path), Some(part_name)) => {
-                            let mut target = FileRestoreTarget::new(path.clone(), Arc::clone(&cancel));
+                        (RestoreTargetSpec::Volume(_) | RestoreTargetSpec::File(_), Some(part_name)) => {
+                            let mut target = CliRestoreTarget::open(&target_spec, &cancel)?;
                             let stats = run_partition_restore(
                                 session,
                                 &source,
@@ -1611,16 +1628,9 @@ mod win_cli {
             CbtStoreCmd::Status { json } => {
                 let Some(info) = query_cbt_store_info()? else {
                     let st = CbtStoreStatus {
-                        driver_available: false,
-                        configured: false,
-                        bound: false,
-                        loaded_on_boot: false,
-                        partition_guid: None,
-                        slot_seq: 0,
-                        persisted_volumes: 0,
-                        last_status_code: 0,
                         last_status: format_ntstatus_label(0),
                         error: Some("strata-drv not installed".into()),
+                        ..Default::default()
                     };
                     if json {
                         println!("{}", serde_json::to_string_pretty(&st).context("serializing CBT store status JSON")?);
@@ -1784,17 +1794,8 @@ fn main() -> anyhow::Result<()> {
             if json {
                 let snap = strata_svc::ipc::DriverStatusSnapshot {
                     driver: strata_svc::ipc::DriverSummary {
-                        available: false,
-                        version: 0,
-                        boot_id: None,
-                        strike_count: 0,
-                        disable_tracking: false,
-                        model1b_configured: false,
-                        model1b_bound: false,
-                        model1b_loaded_on_boot: false,
-                        model1b_slot_seq: 0,
-                        model1b_persisted_volumes: 0,
                         error: Some("strata-drv is Windows-only".into()),
+                        ..Default::default()
                     },
                     volumes: Vec::new(),
                 };
@@ -1808,16 +1809,9 @@ fn main() -> anyhow::Result<()> {
         Cmd::CbtStore { action: CbtStoreCmd::Status { json } } => {
             if json {
                 let st = CbtStoreStatus {
-                    driver_available: false,
-                    configured: false,
-                    bound: false,
-                    loaded_on_boot: false,
-                    partition_guid: None,
-                    slot_seq: 0,
-                    persisted_volumes: 0,
-                    last_status_code: 0,
                     last_status: "0x00000000".into(),
                     error: Some("strata-drv is Windows-only".into()),
+                    ..Default::default()
                 };
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {

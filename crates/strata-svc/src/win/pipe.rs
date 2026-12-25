@@ -8,21 +8,22 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use strata_proto::local::{LOCAL_MSG, LocalBuf};
+use strata_proto::local::LocalBuf;
 use strata_proto::msg::{SnapshotInfo, SourceInfo};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetHandleInformation,
     HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS,
-    SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
+    FILE_TYPE_PIPE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, GetFileType, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    READ_CONTROL, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -30,16 +31,16 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
-use zeroize::Zeroizing;
 
 use crate::ipc::{
     ADMIN_PIPE_NAME, ActivityEvent, BackupDoneInfo, CliReq, CliResp, DriverStatusSnapshot, STATUS_PIPE_NAME,
     ServiceStatusSnapshot, cli_call_list, cli_call_one, parse_backup_done_response, parse_driver_status_responses,
     parse_recent_events_responses, parse_snapshots_responses, parse_sources_responses, parse_status_responses,
+    read_local_frame, write_local_frame,
 };
 use crate::win::{
-    OwnedHandle, SecurityDescriptor, create_manual_reset_event, last_os_error, last_win32_error, to_wide,
-    win32_io_error,
+    OwnedHandle, SecurityDescriptor, create_manual_reset_event, is_win32_error, last_os_error, last_win32_error,
+    to_wide, verify_handle_admin_owner, win32_io_error,
 };
 
 pub const MAX_CONCURRENT_CLI: usize = 16;
@@ -48,20 +49,22 @@ pub const MAX_CONCURRENT_STATUS: usize = 8;
 const SESSION_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)";
 const ADMIN_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 // Interactive users (`IU`) receive `0x0012019B` (`FILE_GENERIC_READ | FILE_WRITE_DATA |
-// FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES`), explicitly omitting `0x0004`
-// (`FILE_CREATE_PIPE_INSTANCE` / `FILE_APPEND_DATA`) so interactive desktop users can connect as
-// clients but cannot create rogue server instances of `\\.\pipe\strata-svc-status`.
+// FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES`, which includes `READ_CONTROL`), explicitly omitting
+// `0x0004` (`FILE_CREATE_PIPE_INSTANCE` / `FILE_APPEND_DATA`) so interactive desktop users can
+// connect as clients but cannot create rogue server instances of `\\.\pipe\strata-svc-status`.
 pub const STATUS_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)";
-// Request individual pipe read/write/attribute/synchronize rights instead of
+// Request individual pipe read/write/attribute/read-control/synchronize rights instead of
 // `GENERIC_READ | GENERIC_WRITE`: Windows maps `GENERIC_WRITE` to `FILE_GENERIC_WRITE`, which
 // includes `FILE_CREATE_PIPE_INSTANCE` (`0x0004`) and would fail with `ERROR_ACCESS_DENIED` for
-// non-admin interactive users connecting under `STATUS_PIPE_SDDL`.
+// non-admin interactive users connecting under `STATUS_PIPE_SDDL`. `READ_CONTROL` permits
+// verifying the server pipe's owner SID via `GetSecurityInfo`.
 const CLIENT_PIPE_ACCESS: u32 =
-    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 const ADMIN_PIPE_BUF_SIZE: u32 = 64 * 1024;
 const CANCEL_POLL_MS: u32 = 100;
 const ADMIN_WAIT_MS: u32 = 5_000;
 const ADMIN_CONNECT_RETRIES: usize = 5;
+const STATUS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// # Safety
 ///
@@ -183,6 +186,28 @@ unsafe fn finish_overlapped_io(
     }
 }
 
+struct TimeoutPipe<'a> {
+    inner: &'a mut PipeEnd,
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl Read for TimeoutPipe<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_chunk(buf, Some(self.deadline), self.cancel)
+    }
+}
+
+impl Write for TimeoutPipe<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write_chunk(buf, Some(self.deadline), self.cancel)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct PipeEnd {
     handle: OwnedHandle,
     read_event: OwnedHandle,
@@ -202,11 +227,11 @@ impl PipeEnd {
         self
     }
 
-    pub fn as_raw_handle(&self) -> HANDLE {
-        self.handle.as_raw()
-    }
-
-    pub fn adopt_inherited_handle(raw: usize) -> anyhow::Result<Self> {
+    /// # Safety
+    ///
+    /// `raw` must be a valid, uniquely owned Win32 named-pipe handle inherited by this process
+    /// (not aliased by any other `OwnedHandle` or `PipeEnd`).
+    pub unsafe fn adopt_inherited_handle(raw: usize) -> anyhow::Result<Self> {
         if raw == 0 {
             bail!("inherited pipe handle is null");
         }
@@ -219,11 +244,15 @@ impl PipeEnd {
         if unsafe { GetHandleInformation(h, &mut flags) } == 0 {
             return Err(last_os_error()).with_context(|| format!("invalid inherited pipe handle {raw}"));
         }
+        // SAFETY: `h` was verified open above; confirm it is a pipe before taking ownership.
+        if unsafe { GetFileType(h) } != FILE_TYPE_PIPE {
+            bail!("inherited handle {raw} is not a named pipe");
+        }
         // SAFETY: `h` was verified open above; clearing inherit flag prevents accidental re-inheritance.
         if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) } == 0 {
             return Err(last_os_error()).context("SetHandleInformation(clear HANDLE_FLAG_INHERIT)");
         }
-        // SAFETY: `h` is a valid uniquely owned handle transferred to this child process.
+        // SAFETY: Caller guarantees `h` is a uniquely owned handle transferred to this child process.
         let owned = unsafe { OwnedHandle::from_raw(h) }.context("adopting inherited pipe handle")?;
         Self::from_handle(owned).context("initializing PipeEnd for inherited handle")
     }
@@ -316,53 +345,12 @@ impl PipeEnd {
         }
     }
 
-    fn read_chunk_until(&mut self, buf: &mut [u8], deadline: Instant, cancel: &AtomicBool) -> io::Result<usize> {
-        self.read_chunk(buf, Some(deadline), Some(cancel))
-    }
-
     pub fn read_frame_until(&mut self, deadline: Instant, cancel: &AtomicBool) -> io::Result<Option<LocalBuf>> {
-        let mut hdr = [0u8; 4];
-        let mut got = 0usize;
-        while got < 4 {
-            let n = self.read_chunk_until(&mut hdr[got..], deadline, cancel)?;
-            if n == 0 {
-                if got == 0 {
-                    return Ok(None);
-                }
-                return Err(io::Error::new(ErrorKind::UnexpectedEof, "truncated local frame length"));
-            }
-            got += n;
-        }
-        let len = u32::from_le_bytes(hdr) as usize;
-        if len != LOCAL_MSG {
-            return Err(io::Error::new(ErrorKind::InvalidData, format!("invalid local frame length {len}")));
-        }
-        let mut buf = LocalBuf::zeroed();
-        let mut read_body = 0usize;
-        while read_body < LOCAL_MSG {
-            let n = self.read_chunk_until(&mut buf[read_body..], deadline, cancel)?;
-            if n == 0 {
-                return Err(io::Error::new(ErrorKind::UnexpectedEof, "truncated local frame body"));
-            }
-            read_body += n;
-        }
-        Ok(Some(buf))
+        read_local_frame(&mut TimeoutPipe { inner: self, deadline, cancel: Some(cancel) })
     }
 
     pub fn write_frame_until(&mut self, buf: &LocalBuf, deadline: Instant, cancel: &AtomicBool) -> io::Result<()> {
-        let mut frame = Zeroizing::new([0u8; 4 + LOCAL_MSG]);
-        frame[0..4].copy_from_slice(&(LOCAL_MSG as u32).to_le_bytes());
-        frame[4..].copy_from_slice(&buf[..]);
-
-        let mut written = 0usize;
-        while written < frame.len() {
-            let n = self.write_chunk(&frame[written..], Some(deadline), Some(cancel))?;
-            if n == 0 {
-                return Err(io::Error::new(ErrorKind::WriteZero, "zero-byte pipe write"));
-            }
-            written += n;
-        }
-        Ok(())
+        write_local_frame(&mut TimeoutPipe { inner: self, deadline, cancel: Some(cancel) }, buf)
     }
 }
 
@@ -631,6 +619,7 @@ pub fn connect_pipe_named(name: &str) -> anyhow::Result<PipeEnd> {
         };
         // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned pipe handle.
         if let Some(handle) = unsafe { OwnedHandle::from_raw(raw) } {
+            verify_handle_admin_owner(&handle, SE_KERNEL_OBJECT, &format!("named pipe {name}"))?;
             return PipeEnd::from_handle(handle).with_context(|| format!("initializing PipeEnd({name})"));
         }
         let err = last_win32_error();
@@ -644,26 +633,25 @@ pub fn connect_pipe_named(name: &str) -> anyhow::Result<PipeEnd> {
     bail!("timed out waiting for pipe {name}")
 }
 
-pub fn connect_status_pipe() -> anyhow::Result<PipeEnd> {
-    connect_pipe_named(STATUS_PIPE_NAME)
-}
-
 pub fn is_pipe_not_found(err: &anyhow::Error) -> bool {
-    err.chain()
-        .find_map(|c| c.downcast_ref::<io::Error>())
-        .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))
+    is_win32_error(err, ERROR_FILE_NOT_FOUND)
 }
 
 pub fn is_pipe_access_denied(err: &anyhow::Error) -> bool {
-    err.chain()
-        .find_map(|c| c.downcast_ref::<io::Error>())
-        .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32))
+    is_win32_error(err, ERROR_ACCESS_DENIED)
 }
 
 fn call_pipe_list(pipe_name: &str, req: &CliReq) -> anyhow::Result<Vec<CliResp>> {
     let mut p =
         connect_pipe_named(pipe_name).context("connecting to strata-svc (is the MesaStrata service running?)")?;
     cli_call_list(&mut p, req)
+}
+
+fn call_pipe_list_timeout(pipe_name: &str, req: &CliReq, timeout: Duration) -> anyhow::Result<Vec<CliResp>> {
+    let mut p =
+        connect_pipe_named(pipe_name).context("connecting to strata-svc (is the MesaStrata service running?)")?;
+    let mut io = TimeoutPipe { inner: &mut p, deadline: Instant::now() + timeout, cancel: None };
+    cli_call_list(&mut io, req)
 }
 
 fn call_pipe_one(pipe_name: &str, req: &CliReq) -> anyhow::Result<CliResp> {
@@ -673,27 +661,27 @@ fn call_pipe_one(pipe_name: &str, req: &CliReq) -> anyhow::Result<CliResp> {
 }
 
 pub fn query_status_on(pipe_name: &str) -> anyhow::Result<ServiceStatusSnapshot> {
-    parse_status_responses(call_pipe_list(pipe_name, &CliReq::Status)?)
+    parse_status_responses(call_pipe_list_timeout(pipe_name, &CliReq::Status, STATUS_QUERY_TIMEOUT)?)
 }
 
 pub fn query_status() -> anyhow::Result<ServiceStatusSnapshot> {
     query_status_on(STATUS_PIPE_NAME)
 }
 
-pub fn query_driver_status_on(pipe_name: &str) -> anyhow::Result<DriverStatusSnapshot> {
-    parse_driver_status_responses(call_pipe_list(pipe_name, &CliReq::DriverStatus)?)
-}
-
 pub fn query_driver_status() -> anyhow::Result<DriverStatusSnapshot> {
-    query_driver_status_on(STATUS_PIPE_NAME)
-}
-
-pub fn query_recent_events_on(pipe_name: &str) -> anyhow::Result<Vec<ActivityEvent>> {
-    parse_recent_events_responses(call_pipe_list(pipe_name, &CliReq::RecentEvents)?)
+    parse_driver_status_responses(call_pipe_list_timeout(
+        STATUS_PIPE_NAME,
+        &CliReq::DriverStatus,
+        STATUS_QUERY_TIMEOUT,
+    )?)
 }
 
 pub fn query_recent_events() -> anyhow::Result<Vec<ActivityEvent>> {
-    query_recent_events_on(STATUS_PIPE_NAME)
+    parse_recent_events_responses(call_pipe_list_timeout(
+        STATUS_PIPE_NAME,
+        &CliReq::RecentEvents,
+        STATUS_QUERY_TIMEOUT,
+    )?)
 }
 
 pub fn query_sources() -> anyhow::Result<Vec<SourceInfo>> {

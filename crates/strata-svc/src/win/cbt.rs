@@ -47,8 +47,8 @@ use crate::config::{SourceTarget, SvcConfig, normalize_volume};
 use crate::ipc::{DriverSummary, DriverVolumeInfo, NAME_MAX, STATE_MAX, SUMMARY_MAX, VOLUME_MAX};
 use crate::tracker::PersistedCbtState;
 use crate::win::{
-    FILE_SHARE_ALL, OwnedHandle, device_io_control, flatten_err, last_win32_error, open_device, open_existing_raw,
-    refusals, to_wide, win32_io_error,
+    FILE_SHARE_ALL, OwnedHandle, device_io_control, flatten_err, is_win32_error, last_win32_error, open_device,
+    open_existing_raw, refusals, to_wide, win32_error_code, win32_io_error,
 };
 
 // 1 MiB chunk matches `strata_drv.sys`'s `METHOD_OUT_DIRECT` MDL read window.
@@ -173,14 +173,7 @@ impl KernelCbtClient {
         let op = format!("IOCTL_STRATA_QUERY_VOLUME({nt_name})");
         match self.ioctl_out(IOCTL_STRATA_QUERY_VOLUME, Some(&input), |o: &StrataVolumeInfoOut| o.abi_version, &op) {
             Ok(info) => Ok(Some(info)),
-            Err(err)
-                if err
-                    .downcast_ref::<std::io::Error>()
-                    .and_then(std::io::Error::raw_os_error)
-                    .is_some_and(|code| is_untracked_volume_error(code as u32)) =>
-            {
-                Ok(None)
-            }
+            Err(err) if win32_error_code(&err).is_some_and(is_untracked_volume_error) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -514,7 +507,7 @@ where
     }
 }
 
-pub type DiskCaptureResult<Snap> = (Snap, BTreeMap<String, CaptureLease>, Option<[u8; 16]>);
+pub type DiskCaptureResult<Snap> = (Snap, BTreeMap<String, CaptureLease>);
 
 pub fn capture_disk_with_hub<Snap, F>(
     hub: &VolumeCbtHub,
@@ -527,7 +520,6 @@ where
     F: FnOnce() -> anyhow::Result<(Snap, BTreeSet<String>)>,
 {
     let mut driver = KernelCbtDriver::open();
-    let boot_id = driver.as_ref().map(|d| d.driver_info.boot_id);
     let targets: Vec<MultiCaptureTarget<'_>> = cbt_targets
         .iter()
         .map(|&(part_name, vol_guid)| {
@@ -544,8 +536,7 @@ where
             }
         })
         .collect();
-    let (snap, leases) = hub.capture_multi_volume(driver.as_ref(), &targets, take_snapshot)?;
-    Ok((snap, leases, boot_id))
+    hub.capture_multi_volume(driver.as_ref(), &targets, take_snapshot)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,6 +553,17 @@ pub struct DriverStatusReport {
     pub volumes: Vec<DriverVolumeRow>,
     pub raw_info: Option<StrataDriverInfoOut>,
     pub access_denied: bool,
+}
+
+impl DriverStatusReport {
+    fn unavailable(error: Option<String>, access_denied: bool) -> Self {
+        Self {
+            summary: DriverSummary { error, ..Default::default() },
+            volumes: Vec::new(),
+            raw_info: None,
+            access_denied,
+        }
+    }
 }
 
 fn passthrough_note(driver_flags: u32) -> Option<String> {
@@ -685,70 +687,20 @@ fn query_driver_volume_row(
 pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport {
     let client = match KernelCbtClient::open_optional(true) {
         Ok(Some(c)) => c,
-        Ok(None) => {
-            return DriverStatusReport {
-                summary: DriverSummary {
-                    available: false,
-                    version: 0,
-                    boot_id: None,
-                    strike_count: 0,
-                    disable_tracking: false,
-                    model1b_configured: false,
-                    model1b_bound: false,
-                    model1b_loaded_on_boot: false,
-                    model1b_slot_seq: 0,
-                    model1b_persisted_volumes: 0,
-                    error: None,
-                },
-                volumes: Vec::new(),
-                raw_info: None,
-                access_denied: false,
-            };
-        }
+        Ok(None) => return DriverStatusReport::unavailable(None, false),
         Err(e) => {
-            let access_denied = is_access_denied(&e);
-            return DriverStatusReport {
-                summary: DriverSummary {
-                    available: false,
-                    version: 0,
-                    boot_id: None,
-                    strike_count: 0,
-                    disable_tracking: false,
-                    model1b_configured: false,
-                    model1b_bound: false,
-                    model1b_loaded_on_boot: false,
-                    model1b_slot_seq: 0,
-                    model1b_persisted_volumes: 0,
-                    error: Some(sanitize_bounded(&flatten_err(&e), SUMMARY_MAX)),
-                },
-                volumes: Vec::new(),
-                raw_info: None,
+            let access_denied = is_win32_error(&e, ERROR_ACCESS_DENIED);
+            return DriverStatusReport::unavailable(
+                Some(sanitize_bounded(&flatten_err(&e), SUMMARY_MAX)),
                 access_denied,
-            };
+            );
         }
     };
 
     let info = match client.driver_info() {
         Ok(i) => i,
         Err(e) => {
-            return DriverStatusReport {
-                summary: DriverSummary {
-                    available: false,
-                    version: 0,
-                    boot_id: None,
-                    strike_count: 0,
-                    disable_tracking: false,
-                    model1b_configured: false,
-                    model1b_bound: false,
-                    model1b_loaded_on_boot: false,
-                    model1b_slot_seq: 0,
-                    model1b_persisted_volumes: 0,
-                    error: Some(sanitize_bounded(&flatten_err(&e), SUMMARY_MAX)),
-                },
-                volumes: Vec::new(),
-                raw_info: None,
-                access_denied: false,
-            };
+            return DriverStatusReport::unavailable(Some(sanitize_bounded(&flatten_err(&e), SUMMARY_MAX)), false);
         }
     };
 
@@ -887,15 +839,9 @@ pub struct CbtStoreBindResult {
     pub info: StrataDriverInfoOut,
 }
 
-fn is_access_denied(err: &anyhow::Error) -> bool {
-    err.chain()
-        .find_map(|c| c.downcast_ref::<std::io::Error>())
-        .is_some_and(|ioe| ioe.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32))
-}
-
 fn open_driver_optional_admin(read_only: bool) -> anyhow::Result<Option<KernelCbtClient>> {
     KernelCbtClient::open_optional(read_only).map_err(|e| {
-        if is_access_denied(&e) {
+        if is_win32_error(&e, ERROR_ACCESS_DENIED) {
             anyhow::anyhow!("opening strata-drv control device (requires Administrator privileges): {e:#}")
         } else {
             e
@@ -931,7 +877,9 @@ pub fn bind_cbt_store(partition_guid: [u8; 16]) -> anyhow::Result<CbtStoreBindRe
 
     let mut found: Option<FoundStorePart> = None;
     for disk in enumerate_physical_disks().context("enumerating physical disks")? {
-        let Ok(probed) = probe_disk_layout(disk.disk_number, true) else {
+        // Pass `allow_dynamic_system = false`: a Model 1B CBT store partition must reside on a
+        // standard basic GPT disk, never on a dynamic (LDM) disk.
+        let Ok(probed) = probe_disk_layout(disk.disk_number, false) else {
             continue;
         };
         if probed.layout.style != PartitionStyle::Gpt {
@@ -945,8 +893,11 @@ pub fn bind_cbt_store(partition_guid: [u8; 16]) -> anyhow::Result<CbtStoreBindRe
                         format_guid(&partition_guid)
                     );
                 }
+                let part_end = part.start_offset.saturating_add(part.length_bytes);
                 let has_mounted_fs = probed.volumes.iter().any(|v| {
-                    v.starting_offset == part.start_offset && (v.filesystem.is_some() || !v.mount_points.is_empty())
+                    let vol_end = v.starting_offset.saturating_add(v.extent_length);
+                    let overlaps = v.starting_offset < part_end && vol_end > part.start_offset;
+                    overlaps && (v.filesystem.is_some() || !v.mount_points.is_empty())
                 });
                 found = Some(FoundStorePart {
                     disk_number: disk.disk_number,

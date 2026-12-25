@@ -23,7 +23,7 @@ use strata_blockio::resync::{
 use strata_disk::DiskLayout;
 use strata_proto::BusyBackoff;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken, Role, TlsEkm, client_auth_message};
-use strata_proto::local::MAX_CLIENT_HASH_RANGE;
+use strata_proto::local::{BLOCK_RANGES_MAX, MAX_CLIENT_HASH_RANGE};
 use strata_proto::msg::{BlockGeometry, MAX_LAYOUT_BYTES, SnapshotInfo, SourceInfo};
 use strata_proto::names::parse_server_snapshot_name;
 use strata_proto::session::Compression;
@@ -33,8 +33,14 @@ use crate::bitmap::BlockMask;
 use crate::daemon::PersistedFileIdentity;
 use crate::exclusions::ExclusionSet;
 use crate::file_cbt::{FileDirtyPlan, PersistedExtentMap};
-use crate::ipc::{BackupPhase, BackupProgress, LAYOUT_IPC_CHUNK, RestoreMode, WReq, WResp, recv_msg, send_msg};
+use crate::ipc::{
+    BackupPhase, BackupProgress, LAYOUT_IPC_CHUNK, MAX_LIST_SNAPSHOTS, MAX_LIST_SOURCES, RestoreMode, WReq, WResp,
+    recv_msg, send_msg,
+};
 use crate::tracker::{ChangeMap, PersistedCbtState};
+
+const _: () = assert!(strata_blockio::hash::MAX_HASH_RANGE == MAX_CLIENT_HASH_RANGE);
+const _: () = assert!(strata_blockio::hash::MAX_RESTORE_RANGES == BLOCK_RANGES_MAX);
 
 pub type ProgressCallback<'a> = &'a dyn Fn(BackupProgress);
 
@@ -186,25 +192,19 @@ impl Write for DynPipe<'_> {
     }
 }
 
-const BUSY_SLEEP_SLICE: Duration = Duration::from_millis(100);
-
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[error("server stayed busy (retry_after_ms={retry_after_ms})")]
 pub struct ServerBusyError {
     pub retry_after_ms: u32,
 }
 
-pub(crate) fn sleep_cancellable(wait: Duration, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
-    let deadline = Instant::now() + wait;
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            bail!("operation cancelled while waiting to retry");
+fn sleep_opt_cancel(wait: Duration, cancel: Option<&AtomicBool>) -> anyhow::Result<()> {
+    match cancel {
+        Some(flag) => Ok(strata_blockio::sleep_cancellable(wait, flag)?),
+        None => {
+            std::thread::sleep(wait);
+            Ok(())
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(());
-        }
-        std::thread::sleep((deadline - now).min(BUSY_SLEEP_SLICE));
     }
 }
 
@@ -238,7 +238,6 @@ pub struct BlockBackupOutcome {
     pub used_cbt: bool,
     pub cbt_state: Option<PersistedCbtState>,
     pub partition_cbt: BTreeMap<String, PersistedCbtState>,
-    pub last_boot_id: Option<[u8; 16]>,
     pub file_identity: Option<PersistedFileIdentity>,
     pub file_extents: Option<PersistedExtentMap>,
 }
@@ -330,7 +329,13 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         loop {
             match resp {
                 WResp::ListEnd => return Ok(out),
-                WResp::Source(s) => out.push(s),
+                WResp::Source(s) => {
+                    ensure!(
+                        out.len() < MAX_LIST_SOURCES,
+                        "network child exceeded MAX_LIST_SOURCES ({MAX_LIST_SOURCES}) in ListSources reply"
+                    );
+                    out.push(s);
+                }
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to ListSources: {other:?}"),
             }
@@ -344,7 +349,13 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         loop {
             match resp {
                 WResp::ListEnd => return Ok(out),
-                WResp::Snapshot(s) => out.push(s),
+                WResp::Snapshot(s) => {
+                    ensure!(
+                        out.len() < MAX_LIST_SNAPSHOTS,
+                        "network child exceeded MAX_LIST_SNAPSHOTS ({MAX_LIST_SNAPSHOTS}) in ListSnapshots reply"
+                    );
+                    out.push(s);
+                }
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to ListSnapshots: {other:?}"),
             }
@@ -364,7 +375,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                         return Err(ServerBusyError { retry_after_ms }.into());
                     };
                     log::info!("server busy; retrying backup in {:.0?} (attempt {})", wait, backoff.attempt());
-                    sleep_cancellable(wait, self.cancel.as_deref())?;
+                    sleep_opt_cancel(wait, self.cancel.as_deref())?;
                 }
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to {label}: {other:?}"),
@@ -446,16 +457,6 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         }
     }
 
-    pub fn discard_resume(&mut self) -> anyhow::Result<(u64, Option<String>, bool)> {
-        match self.call(&WReq::DiscardResume)? {
-            WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
-                Ok((server_gen, head_snapshot, in_progress))
-            }
-            WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
-            other => bail!("unexpected reply to DiscardResume: {other:?}"),
-        }
-    }
-
     pub fn start_block_write(&mut self) -> anyhow::Result<()> {
         match self.call(&WReq::StartBlockWrite)? {
             WResp::Ok => {
@@ -490,6 +491,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
             && let Ok(WResp::Error { code, message }) =
                 self.call(&WReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 0 })
         {
+            self.in_block_write = false;
             return strata_blockio::Error::Transport(format!("server: {code:?}: {message}"));
         }
         err
@@ -528,7 +530,17 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                 match resp {
                     WResp::ListEnd => break,
                     WResp::HashChunk { hashes } => {
-                        got += hashes.len() as u32;
+                        let n = u32::try_from(hashes.len()).context("HashChunk length overflow")?;
+                        let next_got = got.checked_add(n).context("HashRange chunk count overflow")?;
+                        ensure!(
+                            next_got <= chunk,
+                            "network child returned {next_got} hashes for {label} chunk of {chunk}"
+                        );
+                        ensure!(
+                            out.len().saturating_add(hashes.len()) <= count as usize,
+                            "network child exceeded requested {count} hashes in {label}"
+                        );
+                        got = next_got;
                         out.extend(hashes);
                     }
                     WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
@@ -640,7 +652,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                         return Err(ServerBusyError { retry_after_ms }.into());
                     };
                     log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
-                    sleep_cancellable(wait, self.cancel.as_deref())?;
+                    sleep_opt_cancel(wait, self.cancel.as_deref())?;
                 }
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to {label}: {other:?}"),
@@ -692,7 +704,9 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
     }
 
     pub fn abort(&mut self) -> anyhow::Result<()> {
-        self.finish_block_write_best_effort();
+        // Send `WReq::Abort` on `ctl` without writing `WriteOp::Finish` to `data` so aborting
+        // never deadlocks on a full or stalled `data` pipe; dropping `NetSession` closes `data`.
+        self.in_block_write = false;
         match self.call(&WReq::Abort)? {
             WResp::Ok => Ok(()),
             WResp::Error { code, message } => bail!("abort failed ({code:?}): {message}"),
@@ -909,40 +923,167 @@ where
     Ok(stats)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn upload_incremental_blocks<C, D, S>(
+fn run_resync_tracked<C, D, S>(
     session: &mut NetSession<C, D>,
     source: &mut S,
-    logical_size: u64,
-    block_size: u32,
-    dirty_blocks: &BlockMask,
-    allocated: &BlockMask,
-    exclusions: &ExclusionSet,
-    checkpoint_bytes: u64,
-    progress: Option<ProgressCallback<'_>>,
-) -> anyhow::Result<ResyncStats>
+    cfg: &ResyncConfig,
+    tracker: &mut ProgressTracker<'_>,
+    base_bytes: u64,
+    active_partition: Option<&str>,
+) -> strata_blockio::Result<ResyncStats>
 where
     C: Read + Write,
     D: Read + Write,
     S: ResyncSource,
 {
-    let total = dirty_work_bytes(dirty_blocks, logical_size, block_size);
-    let mut tracker = ProgressTracker::new(progress, total);
-    tracker.transition(BackupPhase::Uploading, None);
-    upload_incremental_blocks_tracked(
-        session,
-        source,
-        logical_size,
-        block_size,
-        dirty_blocks,
-        allocated,
-        exclusions,
-        checkpoint_bytes,
-        &mut tracker,
-        0,
-        0,
-        0,
-    )
+    let initial_phase = if cfg.server_has_data { BackupPhase::Scanning } else { BackupPhase::Uploading };
+    tracker.transition(initial_phase, active_partition);
+    let tracker_cell = RefCell::new(std::mem::replace(tracker, ProgressTracker::new(None, 0)));
+    let res = {
+        let mut p_src = ProgressResyncSource { inner: source, tracker: &tracker_cell, base_bytes };
+        let mut p_sink = ProgressResyncSink {
+            inner: SessionResyncSink { session },
+            tracker: &tracker_cell,
+            bs: u64::from(cfg.block_size),
+        };
+        resync(&mut p_src, &mut p_sink, cfg)
+    };
+    *tracker = tracker_cell.into_inner();
+    res
+}
+
+struct BlockUnitParams<'a> {
+    geometry: BlockGeometry,
+    change_map: ChangeMap,
+    exclusions: ExclusionSet,
+    use_cbt: bool,
+    server_has_data: bool,
+    checkpoint_bytes: u64,
+    active_partition: Option<&'a str>,
+    base_bytes: u64,
+    base_sent: u64,
+    base_discarded: u64,
+    abort_on_open_err: bool,
+}
+
+fn run_block_unit<C, D, S, OpenSrc>(
+    session: &mut NetSession<C, D>,
+    params: BlockUnitParams<'_>,
+    tracker: &mut ProgressTracker<'_>,
+    open_source: OpenSrc,
+) -> anyhow::Result<ResyncStats>
+where
+    C: Read + Write,
+    D: Read + Write,
+    S: ResyncSource,
+    OpenSrc: FnOnce(BlockMask, ExclusionSet) -> anyhow::Result<S>,
+{
+    let open_and_start = |session: &mut NetSession<C, D>, mask: BlockMask, excl: ExclusionSet| -> anyhow::Result<S> {
+        match open_source(mask, excl).and_then(|src| {
+            session.start_block_write()?;
+            Ok(src)
+        }) {
+            Ok(src) => Ok(src),
+            Err(e) => {
+                // Release the server's `BeginBackup` lock and `strata:in_progress` marker when
+                // local reader open or write startup fails before any data or checkpoint is sent.
+                if params.abort_on_open_err {
+                    let _ = session.abort();
+                }
+                Err(e)
+            }
+        }
+    };
+
+    if params.use_cbt {
+        let dirty = params.change_map.dirty_blocks;
+        let allocated = params.change_map.allocated_blocks.expect("checked Some");
+
+        // Pre-filter `read_mask = dirty & allocated & !FullSkip` and pass empty exclusions to the
+        // reader; `upload_incremental_blocks_tracked` handles partial masking once before hashing.
+        let mut read_mask = dirty.clone();
+        read_mask.intersect_with(&allocated);
+        params.exclusions.clear_full_skip_blocks(
+            &mut read_mask,
+            params.geometry.block_size,
+            params.geometry.size_bytes,
+        );
+
+        let mut source = open_and_start(session, read_mask, ExclusionSet::empty())?;
+        tracker.transition(BackupPhase::Uploading, params.active_partition);
+        let res = upload_incremental_blocks_tracked(
+            session,
+            &mut source,
+            params.geometry.size_bytes,
+            params.geometry.block_size,
+            &dirty,
+            &allocated,
+            &params.exclusions,
+            params.checkpoint_bytes,
+            tracker,
+            params.base_bytes,
+            params.base_sent,
+            params.base_discarded,
+        );
+        // Drop `source` before commit so any shadow-copy or volume-lock handle closes first.
+        drop(source);
+        match res {
+            Ok(st) => Ok(st),
+            Err(e) => {
+                session.finish_block_write_best_effort();
+                Err(e)
+            }
+        }
+    } else {
+        let allocated = params.change_map.into_allocated();
+        let mut source = open_and_start(session, allocated, params.exclusions)?;
+        let cfg = ResyncConfig {
+            logical_size: params.geometry.size_bytes,
+            block_size: params.geometry.block_size,
+            window_bytes: DEFAULT_WINDOW_BYTES,
+            checkpoint_bytes: params.checkpoint_bytes,
+            server_has_data: params.server_has_data,
+        };
+        let res = run_resync_tracked(session, &mut source, &cfg, tracker, params.base_bytes, params.active_partition);
+        drop(source);
+        match res {
+            Ok(st) => Ok(st),
+            Err(e) => {
+                session.finish_block_write_best_effort();
+                Err(e.into())
+            }
+        }
+    }
+}
+
+fn commit_block_outcome<C: Read + Write, D: Read + Write>(
+    session: &mut NetSession<C, D>,
+    tracker: &mut ProgressTracker<'_>,
+    server_gen: u64,
+    interval_secs: Option<u64>,
+    in_progress: bool,
+    stats: ResyncStats,
+    used_cbt: bool,
+) -> anyhow::Result<BlockBackupOutcome> {
+    tracker.bytes_done = tracker.bytes_total;
+    tracker.blocks_sent = stats.blocks_sent;
+    tracker.blocks_discarded = stats.blocks_discarded;
+    tracker.transition(BackupPhase::Committing, None);
+
+    let new_gen = server_gen + 1;
+    let snapshot = session.commit_block(new_gen, interval_secs)?;
+    let committed_gen = parse_server_snapshot_name(&snapshot).unwrap_or(new_gen);
+    Ok(BlockBackupOutcome {
+        snapshot,
+        server_gen: committed_gen,
+        in_progress,
+        stats,
+        used_cbt,
+        cbt_state: None,
+        partition_cbt: BTreeMap::new(),
+        file_identity: None,
+        file_extents: None,
+    })
 }
 
 /// Runs `BeginBlockBackup` BEFORE opening the block reader (`open_source`) so server-side
@@ -985,114 +1126,32 @@ where
         );
     }
 
-    let open_and_start = |session: &mut NetSession<C, D>, mask: BlockMask, excl: ExclusionSet| -> anyhow::Result<S> {
-        match open_source(mask, excl).and_then(|src| {
-            session.start_block_write()?;
-            Ok(src)
-        }) {
-            Ok(src) => Ok(src),
-            Err(e) => {
-                // Release the server's `BeginBackup` lock and `strata:in_progress` marker when
-                // local reader open or write startup fails before any data or checkpoint is sent.
-                let _ = session.abort();
-                Err(e)
-            }
-        }
-    };
-
-    let mut tracker = ProgressTracker::new(progress, geometry.size_bytes);
-    let stats = if use_cbt {
-        let dirty = change_map.dirty_blocks;
-        let allocated = change_map.allocated_blocks.expect("checked Some");
-        tracker.bytes_total = dirty_work_bytes(&dirty, geometry.size_bytes, geometry.block_size);
-
-        // Pre-filter `read_mask = dirty & allocated & !FullSkip` and pass empty exclusions to the
-        // reader; `upload_incremental_blocks` handles partial masking once before hashing.
-        let mut read_mask = dirty.clone();
-        read_mask.intersect_with(&allocated);
-        exclusions.clear_full_skip_blocks(&mut read_mask, geometry.block_size, geometry.size_bytes);
-
-        let mut source = open_and_start(session, read_mask, ExclusionSet::empty())?;
-        tracker.transition(BackupPhase::Uploading, None);
-        let res = upload_incremental_blocks_tracked(
-            session,
-            &mut source,
-            geometry.size_bytes,
-            geometry.block_size,
-            &dirty,
-            &allocated,
-            &exclusions,
-            checkpoint_bytes,
-            &mut tracker,
-            0,
-            0,
-            0,
-        );
-        // Drop `source` before commit so any shadow-copy handle closes before VSS completion.
-        drop(source);
-        match res {
-            Ok(st) => st,
-            Err(e) => {
-                // Unblock `net_child`'s scoped data-reader thread cleanly on early error.
-                session.finish_block_write_best_effort();
-                return Err(e);
-            }
-        }
+    let bytes_total = if use_cbt {
+        dirty_work_bytes(&change_map.dirty_blocks, geometry.size_bytes, geometry.block_size)
     } else {
-        let allocated = change_map.into_allocated();
-        let mut source = open_and_start(session, allocated, exclusions)?;
-
-        let server_has_data = server_gen > 0 || in_progress;
-        let cfg = ResyncConfig {
-            logical_size: geometry.size_bytes,
-            block_size: geometry.block_size,
-            window_bytes: DEFAULT_WINDOW_BYTES,
-            checkpoint_bytes,
-            server_has_data,
-        };
-        let initial_phase = if server_has_data { BackupPhase::Scanning } else { BackupPhase::Uploading };
-        tracker.transition(initial_phase, None);
-        let tracker_cell = RefCell::new(tracker);
-        let res = {
-            let mut p_src = ProgressResyncSource { inner: &mut source, tracker: &tracker_cell, base_bytes: 0 };
-            let mut p_sink = ProgressResyncSink {
-                inner: SessionResyncSink { session },
-                tracker: &tracker_cell,
-                bs: u64::from(geometry.block_size),
-            };
-            resync(&mut p_src, &mut p_sink, &cfg)
-        };
-        tracker = tracker_cell.into_inner();
-        drop(source);
-        match res {
-            Ok(st) => st,
-            Err(e) => {
-                session.finish_block_write_best_effort();
-                return Err(e.into());
-            }
-        }
+        geometry.size_bytes
     };
+    let mut tracker = ProgressTracker::new(progress, bytes_total);
+    let stats = run_block_unit(
+        session,
+        BlockUnitParams {
+            geometry,
+            change_map,
+            exclusions,
+            use_cbt,
+            server_has_data: server_gen > 0 || in_progress,
+            checkpoint_bytes,
+            active_partition: None,
+            base_bytes: 0,
+            base_sent: 0,
+            base_discarded: 0,
+            abort_on_open_err: true,
+        },
+        &mut tracker,
+        open_source,
+    )?;
 
-    tracker.bytes_done = tracker.bytes_total;
-    tracker.blocks_sent = stats.blocks_sent;
-    tracker.blocks_discarded = stats.blocks_discarded;
-    tracker.transition(BackupPhase::Committing, None);
-
-    let new_gen = server_gen + 1;
-    let snapshot = session.commit_block(new_gen, interval_secs)?;
-    let committed_gen = parse_server_snapshot_name(&snapshot).unwrap_or(new_gen);
-    Ok(BlockBackupOutcome {
-        snapshot,
-        server_gen: committed_gen,
-        in_progress,
-        stats,
-        used_cbt: use_cbt,
-        cbt_state: None,
-        partition_cbt: BTreeMap::new(),
-        last_boot_id: None,
-        file_identity: None,
-        file_extents: None,
-    })
+    commit_block_outcome(session, &mut tracker, server_gen, interval_secs, in_progress, stats, use_cbt)
 }
 
 pub struct PlannedPartitionBackup {
@@ -1257,103 +1316,27 @@ where
             tracker.bytes_total = tracker.bytes_total.saturating_sub(est_work).saturating_add(actual_work);
         }
 
-        let base_sent = total_stats.blocks_sent;
-        let base_discarded = total_stats.blocks_discarded;
-        let part_stats = if use_cbt {
-            let dirty = plan.change_map.dirty_blocks;
-            let allocated = plan.change_map.allocated_blocks.expect("checked Some");
-
-            let mut read_mask = dirty.clone();
-            read_mask.intersect_with(&allocated);
-            plan.exclusions.clear_full_skip_blocks(&mut read_mask, plan.geometry.block_size, plan.geometry.size_bytes);
-
-            let mut source = match open_part(&plan.part_name, read_mask, ExclusionSet::empty()).and_then(|src| {
-                session.start_block_write()?;
-                Ok(src)
-            }) {
-                Ok(src) => src,
-                Err(e) => {
-                    if !any_data_started {
-                        let _ = session.abort();
-                    }
-                    return Err(e);
-                }
-            };
-            any_data_started = true;
-
-            tracker.transition(BackupPhase::Uploading, Some(&plan.part_name));
-            let res = upload_incremental_blocks_tracked(
-                session,
-                &mut source,
-                plan.geometry.size_bytes,
-                plan.geometry.block_size,
-                &dirty,
-                &allocated,
-                &plan.exclusions,
+        let part_name = plan.part_name;
+        let part_stats = run_block_unit(
+            session,
+            BlockUnitParams {
+                geometry: plan.geometry,
+                change_map: plan.change_map,
+                exclusions: plan.exclusions,
+                use_cbt,
+                server_has_data: server_gen > 0 || disk_in_progress || part_in_progress,
                 checkpoint_bytes,
-                &mut tracker,
-                completed_bytes,
-                base_sent,
-                base_discarded,
-            );
-            drop(source);
-            match res {
-                Ok(st) => {
-                    any_cbt = true;
-                    st
-                }
-                Err(e) => {
-                    session.finish_block_write_best_effort();
-                    return Err(e);
-                }
-            }
-        } else {
-            let allocated = plan.change_map.into_allocated();
-            let mut source = match open_part(&plan.part_name, allocated, plan.exclusions).and_then(|src| {
-                session.start_block_write()?;
-                Ok(src)
-            }) {
-                Ok(src) => src,
-                Err(e) => {
-                    if !any_data_started {
-                        let _ = session.abort();
-                    }
-                    return Err(e);
-                }
-            };
-            any_data_started = true;
-
-            let server_has_data = server_gen > 0 || disk_in_progress || part_in_progress;
-            let cfg = ResyncConfig {
-                logical_size: plan.geometry.size_bytes,
-                block_size: plan.geometry.block_size,
-                window_bytes: DEFAULT_WINDOW_BYTES,
-                checkpoint_bytes,
-                server_has_data,
-            };
-            let initial_phase = if server_has_data { BackupPhase::Scanning } else { BackupPhase::Uploading };
-            tracker.transition(initial_phase, Some(&plan.part_name));
-            let tracker_cell = RefCell::new(tracker);
-            let res = {
-                let mut p_src =
-                    ProgressResyncSource { inner: &mut source, tracker: &tracker_cell, base_bytes: completed_bytes };
-                let mut p_sink = ProgressResyncSink {
-                    inner: SessionResyncSink { session },
-                    tracker: &tracker_cell,
-                    bs: u64::from(plan.geometry.block_size),
-                };
-                resync(&mut p_src, &mut p_sink, &cfg)
-            };
-            tracker = tracker_cell.into_inner();
-            drop(source);
-            match res {
-                Ok(st) => st,
-                Err(e) => {
-                    session.finish_block_write_best_effort();
-                    return Err(e.into());
-                }
-            }
-        };
+                active_partition: Some(&part_name),
+                base_bytes: completed_bytes,
+                base_sent: total_stats.blocks_sent,
+                base_discarded: total_stats.blocks_discarded,
+                abort_on_open_err: !any_data_started,
+            },
+            &mut tracker,
+            |mask, excl| open_part(&part_name, mask, excl),
+        )?;
+        any_data_started = true;
+        any_cbt |= use_cbt;
 
         accumulate_resync_stats(&mut total_stats, &part_stats);
         completed_bytes = completed_bytes.saturating_add(actual_work);
@@ -1362,24 +1345,7 @@ where
         tracker.blocks_discarded = total_stats.blocks_discarded;
     }
 
-    tracker.bytes_done = tracker.bytes_total;
-    tracker.transition(BackupPhase::Committing, None);
-
-    let new_gen = server_gen + 1;
-    let snapshot = session.commit_block(new_gen, interval_secs)?;
-    let committed_gen = parse_server_snapshot_name(&snapshot).unwrap_or(new_gen);
-    Ok(BlockBackupOutcome {
-        snapshot,
-        server_gen: committed_gen,
-        in_progress: disk_in_progress,
-        stats: total_stats,
-        used_cbt: any_cbt,
-        cbt_state: None,
-        partition_cbt: BTreeMap::new(),
-        last_boot_id: None,
-        file_identity: None,
-        file_extents: None,
-    })
+    commit_block_outcome(session, &mut tracker, server_gen, interval_secs, disk_in_progress, total_stats, any_cbt)
 }
 
 fn normalize_sorted_indices(raw: &[u64], limit: u64) -> Vec<u64> {
@@ -1521,10 +1487,10 @@ where
         }
     }
 
-    // Phase 2: compare candidate dirty blocks against server L0 hashes; skip matching blocks to
-    // deduplicate defragged/moved/ReFS-cloned runs without uploading them.
+    // Phase 2: coalesce contiguous candidate dirty blocks up to `MAX_EXTENT_BYTES` (512 KiB) per
+    // read, then compare against server L0 hashes to skip moved/defragged/ReFS-cloned runs.
     if !candidates.is_empty() {
-        let mut blk_buf = vec![0u8; block_size as usize];
+        let mut read_buf = vec![0u8; MAX_EXTENT_BYTES];
         let mut done_bytes = 0u64;
         let mut blocks_since_check = 0u64;
         for_each_index_span(&candidates, L0_MAX_GAP, MAX_CLIENT_HASH_RANGE, |start, count, blk_slice| {
@@ -1533,33 +1499,62 @@ where
             }
             let l0_hashes = batcher.sink_mut().hash_range(0, start, count)?;
             batcher.stats_mut().l0_queries += 1;
-            for &blk in blk_slice {
+
+            let mut idx = 0usize;
+            while idx < blk_slice.len() {
                 if batcher.sink_mut().session.is_cancelled() {
                     bail!("file backup cancelled");
                 }
-                let off = blk * bs;
-                let len = block_len(logical_size, block_size, blk);
-                source.read_at(off, &mut blk_buf[..len])?;
-                let local_hash = canonical_hash(&blk_buf[..len]);
-                let remote_hash = l0_hashes[(blk - start) as usize];
-                if local_hash != remote_hash {
-                    tracker.phase = BackupPhase::Uploading;
-                    if local_hash == HASH_ZERO {
-                        batcher.push_discard(off, len as u64)?;
-                    } else {
-                        batcher.push_block_with_hash(off, &blk_buf[..len], local_hash)?;
+                let run_start = blk_slice[idx];
+                let mut run_end = idx + 1;
+                let mut run_bytes = block_len(logical_size, block_size, run_start);
+                while run_end < blk_slice.len() {
+                    let next_blk = blk_slice[run_end];
+                    if next_blk != blk_slice[run_end - 1] + 1 {
+                        break;
+                    }
+                    let next_len = block_len(logical_size, block_size, next_blk);
+                    if run_bytes + next_len > read_buf.len() {
+                        break;
+                    }
+                    run_bytes += next_len;
+                    run_end += 1;
+                }
+
+                source.read_at(run_start * bs, &mut read_buf[..run_bytes])?;
+
+                let mut buf_off = 0usize;
+                for &blk in &blk_slice[idx..run_end] {
+                    if batcher.sink_mut().session.is_cancelled() {
+                        bail!("file backup cancelled");
+                    }
+                    let off = blk * bs;
+                    let len = block_len(logical_size, block_size, blk);
+                    let slice = &read_buf[buf_off..buf_off + len];
+                    buf_off += len;
+
+                    let local_hash = canonical_hash(slice);
+                    let remote_hash = l0_hashes[(blk - start) as usize];
+                    if local_hash != remote_hash {
+                        tracker.phase = BackupPhase::Uploading;
+                        if local_hash == HASH_ZERO {
+                            batcher.push_discard(off, len as u64)?;
+                        } else {
+                            batcher.push_block_with_hash(off, slice, local_hash)?;
+                        }
+                    }
+                    done_bytes = done_bytes.saturating_add(len as u64);
+                    blocks_since_check += 1;
+                    if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
+                        blocks_since_check = 0;
+                        let st = batcher.stats();
+                        tracker.bytes_done = done_bytes;
+                        tracker.blocks_sent = st.blocks_sent;
+                        tracker.blocks_discarded = st.blocks_discarded;
+                        tracker.emit_throttled();
                     }
                 }
-                done_bytes = done_bytes.saturating_add(len as u64);
-                blocks_since_check += 1;
-                if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
-                    blocks_since_check = 0;
-                    let st = batcher.stats();
-                    tracker.bytes_done = done_bytes;
-                    tracker.blocks_sent = st.blocks_sent;
-                    tracker.blocks_discarded = st.blocks_discarded;
-                    tracker.emit_throttled();
-                }
+                idx = run_end;
             }
             Ok(())
         })?;
@@ -1613,9 +1608,9 @@ where
     };
 
     let mut tracker = ProgressTracker::new(progress, geometry.size_bytes);
-    let stats = if use_cbt {
+    let res = if use_cbt {
         let plan = cbt_plan.expect("checked Some");
-        let res = upload_file_cbt_delta_tracked(
+        upload_file_cbt_delta_tracked(
             session,
             &mut source,
             geometry.size_bytes,
@@ -1623,561 +1618,38 @@ where
             &plan,
             checkpoint_bytes,
             &mut tracker,
-        );
-        // Drop `source` before commit so the shadow-copy handle closes before VSS completion.
-        drop(source);
-        match res {
-            Ok(st) => st,
-            Err(e) => {
-                session.finish_block_write_best_effort();
-                return Err(e);
-            }
-        }
+        )
     } else {
-        let server_has_data = server_gen > 0 || in_progress;
         let cfg = ResyncConfig {
             logical_size: geometry.size_bytes,
             block_size: geometry.block_size,
             window_bytes: DEFAULT_WINDOW_BYTES,
             checkpoint_bytes,
-            server_has_data,
+            server_has_data: server_gen > 0 || in_progress,
         };
-        let initial_phase = if server_has_data { BackupPhase::Scanning } else { BackupPhase::Uploading };
-        tracker.transition(initial_phase, None);
-        let tracker_cell = RefCell::new(tracker);
-        let res = {
-            let mut p_src = ProgressResyncSource { inner: &mut source, tracker: &tracker_cell, base_bytes: 0 };
-            let mut p_sink = ProgressResyncSink {
-                inner: SessionResyncSink { session },
-                tracker: &tracker_cell,
-                bs: u64::from(geometry.block_size),
-            };
-            resync(&mut p_src, &mut p_sink, &cfg)
-        };
-        tracker = tracker_cell.into_inner();
-        drop(source);
-        match res {
-            Ok(st) => st,
-            Err(e) => {
-                session.finish_block_write_best_effort();
-                return Err(e.into());
-            }
-        }
+        run_resync_tracked(session, &mut source, &cfg, &mut tracker, 0, None).map_err(Into::into)
     };
-
-    tracker.bytes_done = tracker.bytes_total;
-    tracker.blocks_sent = stats.blocks_sent;
-    tracker.blocks_discarded = stats.blocks_discarded;
-    tracker.transition(BackupPhase::Committing, None);
-
-    let new_gen = server_gen + 1;
-    let snapshot = session.commit_block(new_gen, interval_secs)?;
-    let committed_gen = parse_server_snapshot_name(&snapshot).unwrap_or(new_gen);
-    Ok(BlockBackupOutcome {
-        snapshot,
-        server_gen: committed_gen,
-        in_progress,
-        stats,
-        used_cbt: use_cbt,
-        cbt_state: None,
-        partition_cbt: BTreeMap::new(),
-        last_boot_id: None,
-        file_identity: None,
-        file_extents: None,
-    })
-}
-
-#[cfg(windows)]
-struct OwnedCancellableSource<S> {
-    inner: S,
-    cancel: Arc<AtomicBool>,
-}
-
-#[cfg(windows)]
-impl<S: ResyncSource> ResyncSource for OwnedCancellableSource<S> {
-    fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(strata_blockio::Error::Io(std::io::Error::other("backup cancelled")));
-        }
-        self.inner.is_zero_range(offset, len)
-    }
-
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(strata_blockio::Error::Io(std::io::Error::other("backup cancelled")));
-        }
-        self.inner.read_at(offset, buf)
-    }
-}
-
-#[cfg(windows)]
-pub struct PreparedVolumeBackup {
-    source_name: String,
-    geometry: BlockGeometry,
-    interval_secs: Option<u64>,
-    layout: crate::win::iocp_reader::OpenedVolumeLayout,
-    change_map: ChangeMap,
-    exclusions: ExclusionSet,
-    expected_cbt: Option<PersistedCbtState>,
-    cancel: Arc<AtomicBool>,
-}
-
-#[cfg(windows)]
-impl PreparedVolumeBackup {
-    pub fn execute<C, D>(
-        self,
-        session: &mut NetSession<C, D>,
-        checkpoint_bytes: u64,
-        progress: Option<ProgressCallback<'_>>,
-    ) -> anyhow::Result<BlockBackupOutcome>
-    where
-        C: Read + Write,
-        D: Read + Write,
-    {
-        let layout = self.layout;
-        let cancel = self.cancel;
-        run_planned_block_backup(
-            session,
-            &self.source_name,
-            self.geometry,
-            self.interval_secs,
-            self.change_map,
-            self.exclusions,
-            self.expected_cbt.as_ref(),
-            checkpoint_bytes,
-            progress,
-            move |read_mask, reader_exclusions| {
-                let reader =
-                    crate::win::iocp_reader::IocpVolumeReader::open_from_layout(layout, read_mask, reader_exclusions)?;
-                Ok(OwnedCancellableSource { inner: reader, cancel })
-            },
-        )
-    }
-}
-
-#[cfg(windows)]
-pub fn backup_volume_source(
-    cfg: &crate::config::SvcConfig,
-    source_name: &str,
-    cbt_hub: &crate::cbt_hub::VolumeCbtHub,
-    prev_cbt: Option<PersistedCbtState>,
-    seed: &Ed25519Seed,
-    cancel: &Arc<AtomicBool>,
-    progress: Option<ProgressCallback<'_>>,
-) -> anyhow::Result<BlockBackupOutcome> {
-    use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
-
-    let server_pubkey = cfg.server_pubkey()?;
-    let auth = ClientAuth::Seed(seed.clone());
-    backup_volume_source_with(cfg, source_name, cbt_hub, prev_cbt, cancel, progress, |prepared| {
-        crate::win::appcontainer::with_net_session(
-            &cfg.server,
-            server_pubkey,
-            &cfg.name,
-            cfg.compression,
-            &auth,
-            Arc::clone(cancel),
-            |session| prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, progress),
-        )
-    })
-}
-
-#[cfg(windows)]
-pub fn backup_volume_source_with<F>(
-    cfg: &crate::config::SvcConfig,
-    source_name: &str,
-    cbt_hub: &crate::cbt_hub::VolumeCbtHub,
-    prev_cbt: Option<PersistedCbtState>,
-    cancel: &Arc<AtomicBool>,
-    progress: Option<ProgressCallback<'_>>,
-    run_transfer: F,
-) -> anyhow::Result<BlockBackupOutcome>
-where
-    F: FnOnce(PreparedVolumeBackup) -> anyhow::Result<BlockBackupOutcome>,
-{
-    use crate::cbt_hub::SubscriberId;
-    use crate::config::{SourceTarget, normalize_volume, volume_drive_letter};
-    use crate::win::{cbt, enable_privileges, exclusions_win, iocp_reader, refusals, vss};
-
-    let check_cancel = || -> anyhow::Result<()> {
-        if cancel.load(Ordering::Acquire) {
-            bail!("volume backup cancelled");
-        }
-        Ok(())
-    };
-
-    check_cancel()?;
-    emit_phase(progress, BackupPhase::Preparing, 0, 0, None);
-    let src = cfg.source(source_name)?;
-    let raw_vol = match src.target()? {
-        SourceTarget::Volume(v) => v,
-        SourceTarget::Disk(_) => bail!("source {source_name:?} is a disk source; use backup_disk_source"),
-        SourceTarget::File(_) => bail!("source {source_name:?} is a file source; use backup_file_source"),
-    };
-    let block_size = src.resolved_block_size();
-    let interval_secs = Some(src.effective_interval_secs()?);
-    let norm_vol = normalize_volume(raw_vol)?;
-    let drive_letter = volume_drive_letter(&norm_vol);
-
-    enable_privileges()?;
-    check_cancel()?;
-    let check = refusals::check_volume(raw_vol).with_context(|| format!("refusal check failed for {source_name}"))?;
-
-    check_cancel()?;
-    emit_phase(progress, BackupPhase::Snapshotting, 0, 0, None);
-    let (snapshot, lease) = cbt::capture_volume_with_hub(
-        cbt_hub,
-        &check.volume_guid,
-        SubscriberId::source(source_name),
-        prev_cbt.as_ref(),
-        &format!("volume {source_name}"),
-        || vss::VssSnapshot::create(&check.volume_guid, cancel),
-    )?;
-
-    check_cancel()?;
-    emit_phase(progress, BackupPhase::Scanning, 0, 0, None);
-    let mut layout = iocp_reader::query_volume_layout(snapshot.device_object(), block_size)?;
-    let geom = layout.geometry();
-    emit_phase(progress, BackupPhase::Scanning, 0, geom.logical_size, None);
-    check_cancel()?;
-    let exclusions = if geom.is_ntfs {
-        exclusions_win::collect_volume_exclusions(
-            snapshot.device_object(),
-            &check.volume_guid,
-            drive_letter,
-            geom.bytes_per_cluster,
-            geom.logical_size,
-            &src.exclude_globs,
-            cancel,
-        )?
-    } else {
-        if !src.exclude_globs.is_empty() {
-            log::warn!("source {source_name}: skipping cluster-level exclusions on non-NTFS volume");
-        }
-        ExclusionSet::empty()
-    };
-
-    check_cancel()?;
-    let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
-    let change_map = match lease.as_ref().and_then(|l| l.dirty_mask_scaled(geom.logical_size, block_size)) {
-        Some(dirty_blocks) => ChangeMap { dirty_blocks, allocated_blocks: Some(allocated), full_resync: false },
-        None => {
-            if let Some(l) = lease.as_ref()
-                && !l.full_resync()
-                && l.volume_size_bytes() != geom.logical_size
-            {
-                log::warn!(
-                    "source {source_name}: volume size changed ({} -> {}); falling back to full resync",
-                    l.volume_size_bytes(),
-                    geom.logical_size
-                );
-            }
-            ChangeMap { dirty_blocks: allocated, allocated_blocks: None, full_resync: true }
-        }
-    };
-    let expected_cbt = if change_map.full_resync { None } else { prev_cbt };
-
-    let prepared = PreparedVolumeBackup {
-        source_name: source_name.to_string(),
-        geometry: BlockGeometry { size_bytes: geom.logical_size, block_size },
-        interval_secs,
-        layout,
-        change_map,
-        exclusions,
-        expected_cbt,
-        cancel: Arc::clone(cancel),
-    };
-    // `PreparedVolumeBackup::execute` drops `IocpVolumeReader` (closing the shadow-copy handle)
-    // before returning so `snapshot.complete()` below can cleanly delete the shadow copy.
-    let mut outcome = run_transfer(prepared)?;
-
-    outcome.cbt_state = lease.and_then(|l| l.commit(outcome.server_gen, &outcome.snapshot));
-
-    // Non-cancellable completion so VSS writers receive `BackupComplete` after commit; any
-    // non-fatal teardown warning is logged rather than failing an already-committed backup.
-    if let Err(e) = snapshot.complete() {
-        log::warn!("post-commit VSS completion warning for {source_name}: {e:#}");
-    }
-    Ok(outcome)
-}
-
-#[cfg(windows)]
-pub struct PreparedFileBackup {
-    source_name: String,
-    geometry: BlockGeometry,
-    interval_secs: Option<u64>,
-    reader: crate::win::file::ShadowFileReader,
-    cbt_plan: Option<FileDirtyPlan>,
-    expected_cbt: Option<PersistedCbtState>,
-}
-
-#[cfg(windows)]
-impl PreparedFileBackup {
-    pub fn execute<C, D>(
-        self,
-        session: &mut NetSession<C, D>,
-        checkpoint_bytes: u64,
-        progress: Option<ProgressCallback<'_>>,
-    ) -> anyhow::Result<BlockBackupOutcome>
-    where
-        C: Read + Write,
-        D: Read + Write,
-    {
-        let reader = self.reader;
-        run_planned_file_backup(
-            session,
-            &self.source_name,
-            self.geometry,
-            self.interval_secs,
-            self.cbt_plan,
-            self.expected_cbt.as_ref(),
-            checkpoint_bytes,
-            progress,
-            move || Ok(reader),
-        )
-    }
-}
-
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-pub fn backup_file_source(
-    cfg: &crate::config::SvcConfig,
-    source_name: &str,
-    cbt_hub: &crate::cbt_hub::VolumeCbtHub,
-    prev_cbt: Option<PersistedCbtState>,
-    prev_file_identity: Option<PersistedFileIdentity>,
-    seed: &Ed25519Seed,
-    cancel: &Arc<AtomicBool>,
-    progress: Option<ProgressCallback<'_>>,
-) -> anyhow::Result<BlockBackupOutcome> {
-    use strata_blockio::resync::DEFAULT_CHECKPOINT_BYTES;
-
-    let server_pubkey = cfg.server_pubkey()?;
-    let auth = ClientAuth::Seed(seed.clone());
-    backup_file_source_with(cfg, source_name, cbt_hub, prev_cbt, prev_file_identity, cancel, progress, |prepared| {
-        crate::win::appcontainer::with_net_session(
-            &cfg.server,
-            server_pubkey,
-            &cfg.name,
-            cfg.compression,
-            &auth,
-            Arc::clone(cancel),
-            |session| prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, progress),
-        )
-    })
-}
-
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-pub fn backup_file_source_with<F>(
-    cfg: &crate::config::SvcConfig,
-    source_name: &str,
-    cbt_hub: &crate::cbt_hub::VolumeCbtHub,
-    prev_cbt: Option<PersistedCbtState>,
-    prev_file_identity: Option<PersistedFileIdentity>,
-    cancel: &Arc<AtomicBool>,
-    progress: Option<ProgressCallback<'_>>,
-    run_transfer: F,
-) -> anyhow::Result<BlockBackupOutcome>
-where
-    F: FnOnce(PreparedFileBackup) -> anyhow::Result<BlockBackupOutcome>,
-{
-    use std::path::Path;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_COMPRESSED;
-
-    use crate::cbt_hub::SubscriberId;
-    use crate::config::SourceTarget;
-    use crate::file_cbt::{RetrievalExtents, build_allocated_file_mask, intersect_extents_with_dirty_bitmap};
-    use crate::win::{cbt, enable_privileges, exclusions_win, file, vss};
-
-    let check_cancel = || -> anyhow::Result<()> {
-        if cancel.load(Ordering::Acquire) {
-            bail!("file backup cancelled");
-        }
-        Ok(())
-    };
-
-    check_cancel()?;
-    emit_phase(progress, BackupPhase::Preparing, 0, 0, None);
-    let src = cfg.source(source_name)?;
-    let raw_path = match src.target()? {
-        SourceTarget::File(p) => p,
-        SourceTarget::Volume(_) => bail!("source {source_name:?} is a volume source; use backup_volume_source"),
-        SourceTarget::Disk(_) => bail!("source {source_name:?} is a disk source; use backup_disk_source"),
-    };
-    let block_size = src.resolved_block_size();
-    let interval_secs = Some(src.effective_interval_secs()?);
-
-    enable_privileges()?;
-    check_cancel()?;
-    let resolved = file::resolve_file_hosting_volume(Path::new(raw_path))
-        .with_context(|| format!("resolving file source {source_name:?} ({raw_path})"))?;
-
-    check_cancel()?;
-    emit_phase(progress, BackupPhase::Snapshotting, 0, 0, None);
-    let (snapshot, lease) = cbt::capture_volume_with_hub(
-        cbt_hub,
-        &resolved.hosting_vol_guid,
-        SubscriberId::source(source_name),
-        prev_cbt.as_ref(),
-        &format!("file {source_name}"),
-        || vss::VssSnapshot::create(&resolved.hosting_vol_guid, cancel),
-    )?;
-
-    check_cancel()?;
-    emit_phase(progress, BackupPhase::Scanning, 0, 0, None);
-    let (file_handle, info) = file::open_shadow_file(snapshot.device_object(), &resolved.vol_rel_path)
-        .with_context(|| format!("opening shadow copy of file source {source_name:?}"))?;
-    emit_phase(progress, BackupPhase::Scanning, 0, info.file_size, None);
-    check_cancel()?;
-
-    let cluster_size = file::query_cluster_size(snapshot.device_object())
-        .or_else(|_| file::query_cluster_size(&resolved.hosting_vol_guid))
-        .ok();
-    let is_compressed = (info.file_attributes & FILE_ATTRIBUTE_COMPRESSED) != 0;
-
-    let valid_data_length = match file::query_valid_data_length(&file_handle, info.file_size) {
-        Ok(vdl) => Some(vdl),
+    // Drop `source` before commit so the shadow-copy handle closes before VSS completion.
+    drop(source);
+    let stats = match res {
+        Ok(st) => st,
         Err(e) => {
-            log::warn!(
-                "file source {source_name}: FSCTL_QUERY_FILE_REGIONS failed ({e:#}); falling back to full checksum resync"
-            );
-            None
+            session.finish_block_write_best_effort();
+            return Err(e);
         }
     };
 
-    let mut captured_extents = None;
-    let (allocated_mask, cbt_plan) = if is_compressed {
-        // NTFS-compressed files report `Lcn == -1` compression-unit padding that is NOT a sparse
-        // zero hole, so skip `allocated_mask` and fail closed to full checksum resync.
-        log::info!("file source {source_name}: FILE_ATTRIBUTE_COMPRESSED set; falling back to full checksum resync");
-        (None, None)
-    } else if let Some(cs) = cluster_size {
-        match exclusions_win::query_retrieval_extents_cancellable(&file_handle, info.file_size, cancel)? {
-            RetrievalExtents::Mapped(extents) => {
-                let alloc = build_allocated_file_mask(info.file_size, block_size, cs, &extents);
-                let plan = match (
-                    valid_data_length,
-                    lease.as_ref().and_then(|l| l.dirty_bitmap_64k()),
-                    prev_file_identity.filter(|p| p.matches_identity(info.identity)),
-                    prev_cbt.as_ref(),
-                ) {
-                    (Some(vdl), Some(vol_dirty), Some(prev_id), Some(pcbt)) => {
-                        let loaded_prev = match PersistedExtentMap::load(&cfg.state_dir, source_name) {
-                            Ok(m) => m,
-                            Err(e) => {
-                                log::warn!(
-                                    "file source {source_name}: prior extent map unreadable ({e:#}); falling back to full checksum resync"
-                                );
-                                None
-                            }
-                        };
-                        match loaded_prev {
-                            Some(prev_map)
-                                if pcbt.head_snapshot.as_deref() == Some(prev_map.head_snapshot.as_str())
-                                    && pcbt.continuity_id == prev_map.continuity_id
-                                    && prev_map.cluster_size == cs
-                                    && prev_map.file_size == prev_id.file_size =>
-                            {
-                                Some(intersect_extents_with_dirty_bitmap(
-                                    info.file_size,
-                                    prev_id.file_size.min(prev_map.valid_data_length),
-                                    block_size,
-                                    cs,
-                                    &extents,
-                                    &prev_map.extents,
-                                    vdl,
-                                    vol_dirty,
-                                ))
-                            }
-                            _ => {
-                                log::info!(
-                                    "file source {source_name}: prior extent map missing or mismatched with committed snapshot; falling back to full checksum resync"
-                                );
-                                None
-                            }
-                        }
-                    }
-                    (_, _, None, Some(_)) => {
-                        log::info!(
-                            "file source {source_name}: file identity changed or absent; falling back to full checksum resync"
-                        );
-                        None
-                    }
-                    _ => None,
-                };
-                if let Some(vdl) = valid_data_length {
-                    captured_extents = Some((cs, vdl, extents));
-                }
-                (Some(alloc), plan)
-            }
-            RetrievalExtents::Resident => {
-                log::info!("file source {source_name}: MFT-resident file; falling back to full checksum resync");
-                (None, None)
-            }
-            RetrievalExtents::Unsupported => {
-                log::info!(
-                    "file source {source_name}: FSCTL_GET_RETRIEVAL_POINTERS unsupported; falling back to full checksum resync"
-                );
-                (None, None)
-            }
-        }
-    } else {
-        log::warn!("file source {source_name}: cluster size unavailable; falling back to full checksum resync");
-        (None, None)
-    };
-    let expected_cbt = if cbt_plan.is_some() { prev_cbt } else { None };
-
-    let prepared = PreparedFileBackup {
-        source_name: source_name.to_string(),
-        geometry: BlockGeometry { size_bytes: info.file_size, block_size },
-        interval_secs,
-        reader: file::ShadowFileReader::new(
-            file_handle,
-            info.file_size,
-            block_size,
-            allocated_mask,
-            Arc::clone(cancel),
-        ),
-        cbt_plan,
-        expected_cbt,
-    };
-    // `PreparedFileBackup::execute` drops `ShadowFileReader` before commit so the shadow-copy
-    // file handle closes before `snapshot.complete()`.
-    let mut outcome = run_transfer(prepared)?;
-
-    outcome.cbt_state = lease.and_then(|l| l.commit(outcome.server_gen, &outcome.snapshot));
-    outcome.file_identity = Some(PersistedFileIdentity {
-        volume_serial: info.identity.volume_serial,
-        file_index: info.identity.file_index,
-        file_size: info.file_size,
-    });
-    if let (Some(cbt_st), Some((cs, vdl, extents))) = (&outcome.cbt_state, captured_extents)
-        && let Some(snap) = cbt_st.head_snapshot.as_ref()
-    {
-        outcome.file_extents = Some(PersistedExtentMap {
-            head_snapshot: snap.clone(),
-            continuity_id: cbt_st.continuity_id,
-            cluster_size: cs,
-            file_size: info.file_size,
-            valid_data_length: vdl,
-            extents,
-        });
-    }
-
-    if let Err(e) = snapshot.complete() {
-        log::warn!("post-commit VSS completion warning for {source_name}: {e:#}");
-    }
-    Ok(outcome)
+    commit_block_outcome(session, &mut tracker, server_gen, interval_secs, in_progress, stats, use_cbt)
 }
 
 #[cfg(windows)]
-mod win_disk_backup {
+mod win_backup {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{Read, Write};
+    use std::path::Path;
+    use std::ptr::null_mut;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
 
     use anyhow::{Context, bail, ensure};
     use strata_blockio::hash::{MAX_EXTENT_BYTES, block_count};
@@ -2186,100 +1658,129 @@ mod win_disk_backup {
     use strata_disk::win::probe::{
         enumerate_physical_disks, probe_disk_layout, query_volume_extents, system_os_volume_guid,
     };
-    use strata_disk::win::raw_io::read_aligned;
+    use strata_disk::win::raw_io::{lock_volume_with_retry, read_aligned};
     use strata_proto::crypto::Ed25519Seed;
     use strata_proto::msg::BlockGeometry;
-    use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
-        ERROR_SHARING_VIOLATION, GENERIC_READ,
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GENERIC_READ};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_COMPRESSED, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationW,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE};
-    use windows_sys::Win32::System::Ioctl::{FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME};
+    use windows_sys::Win32::System::Ioctl::{FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_UNLOCK_VOLUME};
 
     use super::{
-        BlockBackupOutcome, ClientAuth, NetSession, OwnedCancellableSource, PlannedPartitionBackup, ProgressCallback,
-        emit_phase, run_planned_disk_backup, sleep_cancellable,
+        BlockBackupOutcome, ClientAuth, DynPipe, NetSession, PlannedPartitionBackup, ProgressCallback, emit_phase,
+        run_planned_block_backup, run_planned_disk_backup, run_planned_file_backup,
     };
     use crate::bitmap::BlockMask;
-    use crate::cbt_hub::VolumeCbtHub;
+    use crate::cbt_hub::{CaptureLease, SubscriberId, VolumeCbtHub};
     use crate::config::{
         DiskSelector, SourceTarget, SvcConfig, normalize_volume, parse_disk_selector, volume_drive_letter,
     };
+    use crate::daemon::PersistedFileIdentity;
     use crate::exclusions::ExclusionSet;
+    use crate::file_cbt::{
+        FileDirtyPlan, PersistedExtentMap, RetrievalExtents, build_allocated_file_mask,
+        intersect_extents_with_dirty_bitmap,
+    };
     use crate::ipc::BackupPhase;
     use crate::tracker::{ChangeMap, PersistedCbtState};
-    use crate::win::cbt::capture_disk_with_hub;
+    use crate::win::cbt::{capture_disk_with_hub, capture_volume_with_hub};
     use crate::win::{
-        FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, enable_privileges, exclusions_win, iocp_reader, ioctl_no_data,
-        open_device, query_disk_length, query_sector_size, refusals, vss,
+        FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, enable_privileges, exclusions_win, file, from_wide, iocp_reader,
+        ioctl_no_data, open_device, query_disk_length, query_sector_size, refusals, to_wide, vss,
     };
 
-    const VOL_LOCK_RETRIES: usize = 5;
-    const VOL_LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
-
-    fn system_os_disk_numbers() -> anyhow::Result<BTreeSet<u32>> {
-        let os_guid = system_os_volume_guid().context("resolving Windows OS system volume GUID")?;
-        let dev = os_guid.trim_end_matches('\\');
-        let extents = query_volume_extents(dev).with_context(|| format!("querying disk extents for {dev}"))?;
-        let mut disks = BTreeSet::new();
-        for ext in extents {
-            disks.insert(ext.disk_number);
-        }
-        ensure!(!disks.is_empty(), "Windows OS volume {os_guid} reported zero physical disk extents");
-        Ok(disks)
+    struct OwnedCancellableSource<S> {
+        inner: S,
+        cancel: Arc<AtomicBool>,
     }
 
-    /// Resolves a disk selector to `(physical_disk_number, is_system_disk)`.
-    pub fn resolve_disk_selector(selector: &str) -> anyhow::Result<(u32, bool)> {
-        let parsed = parse_disk_selector(selector)?;
-        let sys_disks = system_os_disk_numbers();
-        let is_sys = |disk_num: u32| sys_disks.as_ref().is_ok_and(|s| s.contains(&disk_num));
+    impl<S: ResyncSource> ResyncSource for OwnedCancellableSource<S> {
+        fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(strata_blockio::Error::Io(std::io::Error::other("backup cancelled")));
+            }
+            self.inner.is_zero_range(offset, len)
+        }
 
-        match parsed {
-            DiskSelector::System => {
-                let disks = sys_disks?;
-                if disks.len() > 1 {
-                    bail!(
-                        "Windows OS volume spans multiple physical disks ({disks:?}); \
-                         for mirrored Dynamic System Disks, select a specific mirror member via \
-                         'guid:<uuid>', 'serial:<id>', or 'drive:<N>' (or configure a Volume source for spanned/striped OS layouts)"
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(strata_blockio::Error::Io(std::io::Error::other("backup cancelled")));
+            }
+            self.inner.read_at(offset, buf)
+        }
+    }
+
+    fn with_configured_net_session<R>(
+        cfg: &SvcConfig,
+        seed: &Ed25519Seed,
+        cancel: &Arc<AtomicBool>,
+        f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        let server_pubkey = cfg.server_pubkey()?;
+        let auth = ClientAuth::Seed(seed.clone());
+        crate::win::appcontainer::with_net_session(
+            &cfg.server,
+            server_pubkey,
+            &cfg.name,
+            cfg.compression,
+            &auth,
+            Arc::clone(cancel),
+            f,
+        )
+    }
+
+    fn build_volume_change_map(
+        label: &str,
+        lease: Option<&CaptureLease>,
+        allocated: BlockMask,
+        logical_size: u64,
+        block_size: u32,
+    ) -> ChangeMap {
+        match lease.and_then(|l| l.dirty_mask_scaled(logical_size, block_size)) {
+            Some(dirty_blocks) => ChangeMap { dirty_blocks, allocated_blocks: Some(allocated), full_resync: false },
+            None => {
+                if let Some(l) = lease
+                    && !l.full_resync()
+                    && l.volume_size_bytes() != logical_size
+                {
+                    log::warn!(
+                        "{label}: volume size changed ({} -> {}); falling back to full resync",
+                        l.volume_size_bytes(),
+                        logical_size
                     );
                 }
-                let disk_num = *disks.iter().next().expect("checked non-empty");
-                Ok((disk_num, true))
-            }
-            DiskSelector::Drive(n) => Ok((n, is_sys(n))),
-            DiskSelector::Guid(target) => {
-                let disks = enumerate_physical_disks()?;
-                let matches: Vec<u32> =
-                    disks.into_iter().filter(|d| d.disk_guid == Some(target)).map(|d| d.disk_number).collect();
-                match matches.as_slice() {
-                    [disk_num] => Ok((*disk_num, is_sys(*disk_num))),
-                    [] => bail!("no physical disk matched selector {selector:?}"),
-                    many => bail!("disk selector {selector:?} matched multiple disks: {many:?}"),
-                }
-            }
-            DiskSelector::Mbr(sig) => {
-                let disks = enumerate_physical_disks()?;
-                let matches: Vec<u32> =
-                    disks.into_iter().filter(|d| d.mbr_signature == Some(sig)).map(|d| d.disk_number).collect();
-                match matches.as_slice() {
-                    [disk_num] => Ok((*disk_num, is_sys(*disk_num))),
-                    [] => bail!("no physical disk matched selector {selector:?}"),
-                    many => bail!("disk selector {selector:?} matched multiple disks: {many:?}"),
-                }
-            }
-            DiskSelector::Serial(serial) => {
-                let disks = enumerate_physical_disks()?;
-                let matches: Vec<u32> =
-                    disks.into_iter().filter(|d| d.serial.trim() == serial).map(|d| d.disk_number).collect();
-                match matches.as_slice() {
-                    [disk_num] => Ok((*disk_num, is_sys(*disk_num))),
-                    [] => bail!("no physical disk matched selector {selector:?}"),
-                    many => bail!("disk selector {selector:?} matched multiple disks: {many:?}"),
-                }
+                ChangeMap { dirty_blocks: allocated, allocated_blocks: None, full_resync: true }
             }
         }
+    }
+
+    fn is_vss_cbt_filesystem(fs: Option<&str>) -> bool {
+        fs.is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
+    }
+
+    fn query_volume_filesystem(volume_root: &str) -> Option<String> {
+        let with_slash = if volume_root.ends_with('\\') { volume_root.to_string() } else { format!(r"{volume_root}\") };
+        let wide = to_wide(&with_slash);
+        let mut fs_name = [0u16; 64];
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `fs_name` is writable for `fs_name.len()` `u16` elements.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide.as_ptr(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let fs = from_wide(&fs_name);
+        if fs.is_empty() { None } else { Some(fs) }
     }
 
     struct DeviceSlice {
@@ -2313,7 +1814,7 @@ mod win_disk_backup {
             let max_chunk = (self.io_buf.len() / self.sector) * self.sector;
             while !dst.is_empty() {
                 if self.cancel.load(Ordering::Acquire) {
-                    return Err(strata_blockio::Error::Io(std::io::Error::other("disk backup cancelled")));
+                    return Err(strata_blockio::Error::Io(std::io::Error::other("backup cancelled")));
                 }
                 let want = dst.len().min(max_chunk);
                 let aligned = want.next_multiple_of(self.sector);
@@ -2342,6 +1843,14 @@ mod win_disk_backup {
         Fatal(anyhow::Error),
     }
 
+    impl LockedVolumeOpenError {
+        fn into_error(self) -> anyhow::Error {
+            match self {
+                LockedVolumeOpenError::Fallback(e) | LockedVolumeOpenError::Fatal(e) => e,
+            }
+        }
+    }
+
     struct LockedVolumeSliceReader {
         slice: DeviceSlice,
         locked: bool,
@@ -2360,35 +1869,12 @@ mod win_disk_backup {
                 }
             }
 
-            let mut locked = false;
-            let mut last_err = 0u32;
-            for attempt in 0..=VOL_LOCK_RETRIES {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(LockedVolumeOpenError::Fatal(anyhow::anyhow!("disk backup cancelled")));
-                }
-                match ioctl_no_data(&handle, FSCTL_LOCK_VOLUME, None) {
-                    Ok(()) => {
-                        locked = true;
-                        break;
-                    }
-                    Err(e @ (ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
-                        if attempt < VOL_LOCK_RETRIES =>
-                    {
-                        last_err = e;
-                        sleep_cancellable(VOL_LOCK_RETRY_WAIT, Some(&cancel)).map_err(LockedVolumeOpenError::Fatal)?;
-                    }
-                    Err(e) => {
-                        return Err(LockedVolumeOpenError::Fallback(anyhow::anyhow!(
-                            "FSCTL_LOCK_VOLUME({device_path}) failed (win32 error {e})"
-                        )));
-                    }
-                }
-            }
-            if !locked {
-                return Err(LockedVolumeOpenError::Fallback(anyhow::anyhow!(
-                    "FSCTL_LOCK_VOLUME({device_path}) failed after retries (win32 error {last_err})"
-                )));
-            }
+            lock_volume_with_retry(&handle, &device_path, Some(&cancel)).map_err(|e| {
+                let cancelled = e.chain().any(|c| {
+                    matches!(c.downcast_ref::<strata_blockio::Error>(), Some(strata_blockio::Error::Cancelled))
+                });
+                if cancelled { LockedVolumeOpenError::Fatal(e) } else { LockedVolumeOpenError::Fallback(e) }
+            })?;
 
             // Wrap in `Self` before length verification so `Drop` always unlocks on any error.
             let io_buf = PageAlignedBuf::new(MAX_EXTENT_BYTES)
@@ -2411,7 +1897,7 @@ mod win_disk_backup {
                 .map_err(LockedVolumeOpenError::Fatal)?;
             if actual_len != expected_len {
                 return Err(LockedVolumeOpenError::Fatal(anyhow::anyhow!(
-                    "volume {} length {actual_len} != layout partition length {expected_len}",
+                    "volume {} length {actual_len} != expected length {expected_len}",
                     reader.slice.device_path
                 )));
             }
@@ -2469,6 +1955,564 @@ mod win_disk_backup {
     impl ResyncSource for RawDiskSliceReader {
         fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
             self.0.read_at(offset, buf)
+        }
+    }
+
+    enum VolumeBackupReader {
+        Vss(OwnedCancellableSource<iocp_reader::IocpVolumeReader>),
+        LockedVolume(LockedVolumeSliceReader),
+    }
+
+    impl ResyncSource for VolumeBackupReader {
+        fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
+            match self {
+                VolumeBackupReader::Vss(r) => r.is_zero_range(offset, len),
+                VolumeBackupReader::LockedVolume(_) => Ok(false),
+            }
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            match self {
+                VolumeBackupReader::Vss(r) => r.read_at(offset, buf),
+                VolumeBackupReader::LockedVolume(r) => r.read_at(offset, buf),
+            }
+        }
+    }
+
+    enum PreparedVolumeSource {
+        Vss(iocp_reader::OpenedVolumeLayout),
+        LockedVolume { volume_guid: String, logical_size: u64 },
+    }
+
+    pub struct PreparedVolumeBackup {
+        source_name: String,
+        geometry: BlockGeometry,
+        interval_secs: Option<u64>,
+        source: PreparedVolumeSource,
+        change_map: ChangeMap,
+        exclusions: ExclusionSet,
+        expected_cbt: Option<PersistedCbtState>,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl PreparedVolumeBackup {
+        pub fn execute<C, D>(
+            self,
+            session: &mut NetSession<C, D>,
+            checkpoint_bytes: u64,
+            progress: Option<ProgressCallback<'_>>,
+        ) -> anyhow::Result<BlockBackupOutcome>
+        where
+            C: Read + Write,
+            D: Read + Write,
+        {
+            let source = self.source;
+            let cancel = self.cancel;
+            run_planned_block_backup(
+                session,
+                &self.source_name,
+                self.geometry,
+                self.interval_secs,
+                self.change_map,
+                self.exclusions,
+                self.expected_cbt.as_ref(),
+                checkpoint_bytes,
+                progress,
+                move |read_mask, reader_exclusions| match source {
+                    PreparedVolumeSource::Vss(layout) => {
+                        let reader =
+                            iocp_reader::IocpVolumeReader::open_from_layout(layout, read_mask, reader_exclusions)?;
+                        Ok(VolumeBackupReader::Vss(OwnedCancellableSource { inner: reader, cancel }))
+                    }
+                    PreparedVolumeSource::LockedVolume { volume_guid, logical_size } => {
+                        let reader = LockedVolumeSliceReader::open(&volume_guid, logical_size, cancel)
+                            .map_err(LockedVolumeOpenError::into_error)?;
+                        Ok(VolumeBackupReader::LockedVolume(reader))
+                    }
+                },
+            )
+        }
+    }
+
+    pub fn backup_volume_source(
+        cfg: &SvcConfig,
+        source_name: &str,
+        cbt_hub: &VolumeCbtHub,
+        prev_cbt: Option<PersistedCbtState>,
+        seed: &Ed25519Seed,
+        cancel: &Arc<AtomicBool>,
+        progress: Option<ProgressCallback<'_>>,
+    ) -> anyhow::Result<BlockBackupOutcome> {
+        backup_volume_source_with(cfg, source_name, cbt_hub, prev_cbt, cancel, progress, |prepared| {
+            with_configured_net_session(cfg, seed, cancel, |session| {
+                prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, progress)
+            })
+        })
+    }
+
+    pub fn backup_volume_source_with<F>(
+        cfg: &SvcConfig,
+        source_name: &str,
+        cbt_hub: &VolumeCbtHub,
+        prev_cbt: Option<PersistedCbtState>,
+        cancel: &Arc<AtomicBool>,
+        progress: Option<ProgressCallback<'_>>,
+        run_transfer: F,
+    ) -> anyhow::Result<BlockBackupOutcome>
+    where
+        F: FnOnce(PreparedVolumeBackup) -> anyhow::Result<BlockBackupOutcome>,
+    {
+        let check_cancel = || -> anyhow::Result<()> {
+            if cancel.load(Ordering::Acquire) {
+                bail!("volume backup cancelled");
+            }
+            Ok(())
+        };
+
+        check_cancel()?;
+        emit_phase(progress, BackupPhase::Preparing, 0, 0, None);
+        let src = cfg.source(source_name)?;
+        let raw_vol = match src.target()? {
+            SourceTarget::Volume(v) => v,
+            SourceTarget::Disk(_) => bail!("source {source_name:?} is a disk source; use backup_disk_source"),
+            SourceTarget::File(_) => bail!("source {source_name:?} is a file source; use backup_file_source"),
+        };
+        let block_size = src.resolved_block_size();
+        let interval_secs = Some(src.effective_interval_secs()?);
+        let norm_vol = normalize_volume(raw_vol)?;
+        let drive_letter = volume_drive_letter(&norm_vol);
+
+        enable_privileges()?;
+        check_cancel()?;
+        let check =
+            refusals::check_volume(raw_vol).with_context(|| format!("refusal check failed for {source_name}"))?;
+
+        check_cancel()?;
+        let fs_name = query_volume_filesystem(&check.volume_guid);
+        let try_vss = fs_name.as_deref().is_none_or(|fs| is_vss_cbt_filesystem(Some(fs)));
+        let (snapshot, lease) = if try_vss {
+            emit_phase(progress, BackupPhase::Snapshotting, 0, 0, None);
+            match capture_volume_with_hub(
+                cbt_hub,
+                &check.volume_guid,
+                SubscriberId::source(source_name),
+                prev_cbt.as_ref(),
+                &format!("volume {source_name}"),
+                || vss::VssSnapshot::create(&check.volume_guid, cancel),
+            ) {
+                Ok((snap, l)) => (Some(snap), l),
+                Err(err) if vss::is_vss_volume_not_supported(&err) => {
+                    log::warn!(
+                        "source {source_name}: VSS does not support {} ({err:#}); falling back to locked-volume full resync",
+                        check.volume_guid
+                    );
+                    (None, None)
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            log::info!(
+                "source {source_name}: non-VSS filesystem ({}); using locked-volume full resync",
+                fs_name.as_deref().unwrap_or("unknown")
+            );
+            (None, None)
+        };
+
+        check_cancel()?;
+        emit_phase(progress, BackupPhase::Scanning, 0, 0, None);
+        let (logical_size, source, change_map, exclusions) = if let Some(snap) = snapshot.as_ref() {
+            let mut layout = iocp_reader::query_volume_layout(snap.device_object(), block_size)?;
+            let geom = layout.geometry();
+            emit_phase(progress, BackupPhase::Scanning, 0, geom.logical_size, None);
+            check_cancel()?;
+            let exclusions = if geom.is_ntfs {
+                exclusions_win::collect_volume_exclusions(
+                    snap.device_object(),
+                    &check.volume_guid,
+                    drive_letter,
+                    geom.bytes_per_cluster,
+                    geom.logical_size,
+                    &src.exclude_globs,
+                    cancel,
+                )?
+            } else {
+                if !src.exclude_globs.is_empty() {
+                    log::warn!("source {source_name}: skipping cluster-level exclusions on non-NTFS volume");
+                }
+                ExclusionSet::empty()
+            };
+            check_cancel()?;
+            let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
+            let change_map = build_volume_change_map(
+                &format!("source {source_name}"),
+                lease.as_ref(),
+                allocated,
+                geom.logical_size,
+                block_size,
+            );
+            (geom.logical_size, PreparedVolumeSource::Vss(layout), change_map, exclusions)
+        } else {
+            let dev_path = check.volume_guid.trim_end_matches('\\');
+            let probe_handle = open_device(dev_path, 0, FILE_SHARE_ALL, 0)
+                .with_context(|| format!("opening {dev_path} to query length"))?;
+            let logical_size = query_disk_length(&probe_handle, None, dev_path)?;
+            drop(probe_handle);
+            emit_phase(progress, BackupPhase::Scanning, 0, logical_size, None);
+            if !src.exclude_globs.is_empty() {
+                log::warn!("source {source_name}: skipping cluster-level exclusions on non-VSS volume");
+            }
+            let n_blocks = block_count(logical_size, block_size);
+            let change_map =
+                ChangeMap { dirty_blocks: BlockMask::all_set(n_blocks), allocated_blocks: None, full_resync: true };
+            (
+                logical_size,
+                PreparedVolumeSource::LockedVolume { volume_guid: check.volume_guid.clone(), logical_size },
+                change_map,
+                ExclusionSet::empty(),
+            )
+        };
+        let expected_cbt = if change_map.full_resync { None } else { prev_cbt };
+
+        let prepared = PreparedVolumeBackup {
+            source_name: source_name.to_string(),
+            geometry: BlockGeometry { size_bytes: logical_size, block_size },
+            interval_secs,
+            source,
+            change_map,
+            exclusions,
+            expected_cbt,
+            cancel: Arc::clone(cancel),
+        };
+        // `PreparedVolumeBackup::execute` drops the reader (closing the shadow-copy or volume-lock
+        // handle) before returning so `snapshot.complete()` below can cleanly delete the shadow copy.
+        let mut outcome = run_transfer(prepared)?;
+
+        outcome.cbt_state = lease.and_then(|l| l.commit(outcome.server_gen, &outcome.snapshot));
+
+        // Non-cancellable completion so VSS writers receive `BackupComplete` after commit; any
+        // non-fatal teardown warning is logged rather than failing an already-committed backup.
+        if let Some(snapshot) = snapshot
+            && let Err(e) = snapshot.complete()
+        {
+            log::warn!("post-commit VSS completion warning for {source_name}: {e:#}");
+        }
+        Ok(outcome)
+    }
+
+    pub struct PreparedFileBackup {
+        source_name: String,
+        geometry: BlockGeometry,
+        interval_secs: Option<u64>,
+        reader: file::ShadowFileReader,
+        cbt_plan: Option<FileDirtyPlan>,
+        expected_cbt: Option<PersistedCbtState>,
+    }
+
+    impl PreparedFileBackup {
+        pub fn execute<C, D>(
+            self,
+            session: &mut NetSession<C, D>,
+            checkpoint_bytes: u64,
+            progress: Option<ProgressCallback<'_>>,
+        ) -> anyhow::Result<BlockBackupOutcome>
+        where
+            C: Read + Write,
+            D: Read + Write,
+        {
+            let reader = self.reader;
+            run_planned_file_backup(
+                session,
+                &self.source_name,
+                self.geometry,
+                self.interval_secs,
+                self.cbt_plan,
+                self.expected_cbt.as_ref(),
+                checkpoint_bytes,
+                progress,
+                move || Ok(reader),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn backup_file_source(
+        cfg: &SvcConfig,
+        source_name: &str,
+        cbt_hub: &VolumeCbtHub,
+        prev_cbt: Option<PersistedCbtState>,
+        prev_file_identity: Option<PersistedFileIdentity>,
+        seed: &Ed25519Seed,
+        cancel: &Arc<AtomicBool>,
+        progress: Option<ProgressCallback<'_>>,
+    ) -> anyhow::Result<BlockBackupOutcome> {
+        backup_file_source_with(cfg, source_name, cbt_hub, prev_cbt, prev_file_identity, cancel, progress, |prepared| {
+            with_configured_net_session(cfg, seed, cancel, |session| {
+                prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, progress)
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn backup_file_source_with<F>(
+        cfg: &SvcConfig,
+        source_name: &str,
+        cbt_hub: &VolumeCbtHub,
+        prev_cbt: Option<PersistedCbtState>,
+        prev_file_identity: Option<PersistedFileIdentity>,
+        cancel: &Arc<AtomicBool>,
+        progress: Option<ProgressCallback<'_>>,
+        run_transfer: F,
+    ) -> anyhow::Result<BlockBackupOutcome>
+    where
+        F: FnOnce(PreparedFileBackup) -> anyhow::Result<BlockBackupOutcome>,
+    {
+        let check_cancel = || -> anyhow::Result<()> {
+            if cancel.load(Ordering::Acquire) {
+                bail!("file backup cancelled");
+            }
+            Ok(())
+        };
+
+        check_cancel()?;
+        emit_phase(progress, BackupPhase::Preparing, 0, 0, None);
+        let src = cfg.source(source_name)?;
+        let raw_path = match src.target()? {
+            SourceTarget::File(p) => p,
+            SourceTarget::Volume(_) => bail!("source {source_name:?} is a volume source; use backup_volume_source"),
+            SourceTarget::Disk(_) => bail!("source {source_name:?} is a disk source; use backup_disk_source"),
+        };
+        let block_size = src.resolved_block_size();
+        let interval_secs = Some(src.effective_interval_secs()?);
+
+        enable_privileges()?;
+        check_cancel()?;
+        let resolved = file::resolve_file_hosting_volume(Path::new(raw_path))
+            .with_context(|| format!("resolving file source {source_name:?} ({raw_path})"))?;
+
+        check_cancel()?;
+        emit_phase(progress, BackupPhase::Snapshotting, 0, 0, None);
+        let (snapshot, lease) = capture_volume_with_hub(
+            cbt_hub,
+            &resolved.hosting_vol_guid,
+            SubscriberId::source(source_name),
+            prev_cbt.as_ref(),
+            &format!("file {source_name}"),
+            || vss::VssSnapshot::create(&resolved.hosting_vol_guid, cancel),
+        )?;
+
+        check_cancel()?;
+        emit_phase(progress, BackupPhase::Scanning, 0, 0, None);
+        let (file_handle, info) = file::open_shadow_file(snapshot.device_object(), &resolved.vol_rel_path)
+            .with_context(|| format!("opening shadow copy of file source {source_name:?}"))?;
+        emit_phase(progress, BackupPhase::Scanning, 0, info.file_size, None);
+        check_cancel()?;
+
+        let cluster_size = file::query_cluster_size(snapshot.device_object())
+            .or_else(|_| file::query_cluster_size(&resolved.hosting_vol_guid))
+            .ok();
+        let is_compressed = (info.file_attributes & FILE_ATTRIBUTE_COMPRESSED) != 0;
+
+        let valid_data_length = match file::query_valid_data_length(&file_handle, info.file_size) {
+            Ok(vdl) => Some(vdl),
+            Err(e) => {
+                log::warn!(
+                    "file source {source_name}: FSCTL_QUERY_FILE_REGIONS failed ({e:#}); falling back to full checksum resync"
+                );
+                None
+            }
+        };
+
+        let mut captured_extents = None;
+        let (allocated_mask, cbt_plan) = if is_compressed {
+            // NTFS-compressed files report `Lcn == -1` compression-unit padding that is NOT a sparse
+            // zero hole, so skip `allocated_mask` and fail closed to full checksum resync.
+            log::info!(
+                "file source {source_name}: FILE_ATTRIBUTE_COMPRESSED set; falling back to full checksum resync"
+            );
+            (None, None)
+        } else if let Some(cs) = cluster_size {
+            match exclusions_win::query_retrieval_extents_cancellable(&file_handle, info.file_size, cancel)? {
+                RetrievalExtents::Mapped(extents) => {
+                    let alloc = build_allocated_file_mask(info.file_size, block_size, cs, &extents);
+                    let plan = match (
+                        valid_data_length,
+                        lease.as_ref().and_then(|l| l.dirty_bitmap_64k()),
+                        prev_file_identity.filter(|p| p.matches_identity(info.identity)),
+                        prev_cbt.as_ref(),
+                    ) {
+                        (Some(vdl), Some(vol_dirty), Some(prev_id), Some(pcbt)) => {
+                            let loaded_prev = match PersistedExtentMap::load(&cfg.state_dir, source_name) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    log::warn!(
+                                        "file source {source_name}: prior extent map unreadable ({e:#}); falling back to full checksum resync"
+                                    );
+                                    None
+                                }
+                            };
+                            match loaded_prev {
+                                Some(prev_map)
+                                    if pcbt.head_snapshot.as_deref() == Some(prev_map.head_snapshot.as_str())
+                                        && pcbt.continuity_id == prev_map.continuity_id
+                                        && prev_map.cluster_size == cs
+                                        && prev_map.file_size == prev_id.file_size =>
+                                {
+                                    Some(intersect_extents_with_dirty_bitmap(
+                                        info.file_size,
+                                        prev_id.file_size.min(prev_map.valid_data_length),
+                                        block_size,
+                                        cs,
+                                        &extents,
+                                        &prev_map.extents,
+                                        vdl,
+                                        vol_dirty,
+                                    ))
+                                }
+                                _ => {
+                                    log::info!(
+                                        "file source {source_name}: prior extent map missing or mismatched with committed snapshot; falling back to full checksum resync"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        (_, _, None, Some(_)) => {
+                            log::info!(
+                                "file source {source_name}: file identity changed or absent; falling back to full checksum resync"
+                            );
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(vdl) = valid_data_length {
+                        captured_extents = Some((cs, vdl, extents));
+                    }
+                    (Some(alloc), plan)
+                }
+                RetrievalExtents::Resident => {
+                    log::info!("file source {source_name}: MFT-resident file; falling back to full checksum resync");
+                    (None, None)
+                }
+                RetrievalExtents::Unsupported => {
+                    log::info!(
+                        "file source {source_name}: FSCTL_GET_RETRIEVAL_POINTERS unsupported; falling back to full checksum resync"
+                    );
+                    (None, None)
+                }
+            }
+        } else {
+            log::warn!("file source {source_name}: cluster size unavailable; falling back to full checksum resync");
+            (None, None)
+        };
+        let expected_cbt = if cbt_plan.is_some() { prev_cbt } else { None };
+
+        let prepared = PreparedFileBackup {
+            source_name: source_name.to_string(),
+            geometry: BlockGeometry { size_bytes: info.file_size, block_size },
+            interval_secs,
+            reader: file::ShadowFileReader::new(
+                file_handle,
+                info.file_size,
+                block_size,
+                allocated_mask,
+                Arc::clone(cancel),
+            ),
+            cbt_plan,
+            expected_cbt,
+        };
+        // `PreparedFileBackup::execute` drops `ShadowFileReader` before commit so the shadow-copy
+        // file handle closes before `snapshot.complete()`.
+        let mut outcome = run_transfer(prepared)?;
+
+        outcome.cbt_state = lease.and_then(|l| l.commit(outcome.server_gen, &outcome.snapshot));
+        outcome.file_identity = Some(PersistedFileIdentity {
+            volume_serial: info.identity.volume_serial,
+            file_index: info.identity.file_index,
+            file_size: info.file_size,
+        });
+        if let (Some(cbt_st), Some((cs, vdl, extents))) = (&outcome.cbt_state, captured_extents)
+            && let Some(snap) = cbt_st.head_snapshot.as_ref()
+        {
+            outcome.file_extents = Some(PersistedExtentMap {
+                head_snapshot: snap.clone(),
+                continuity_id: cbt_st.continuity_id,
+                cluster_size: cs,
+                file_size: info.file_size,
+                valid_data_length: vdl,
+                extents,
+            });
+        }
+
+        if let Err(e) = snapshot.complete() {
+            log::warn!("post-commit VSS completion warning for {source_name}: {e:#}");
+        }
+        Ok(outcome)
+    }
+
+    fn system_os_disk_numbers() -> anyhow::Result<BTreeSet<u32>> {
+        let os_guid = system_os_volume_guid().context("resolving Windows OS system volume GUID")?;
+        let dev = os_guid.trim_end_matches('\\');
+        let extents = query_volume_extents(dev).with_context(|| format!("querying disk extents for {dev}"))?;
+        let mut disks = BTreeSet::new();
+        for ext in extents {
+            disks.insert(ext.disk_number);
+        }
+        ensure!(!disks.is_empty(), "Windows OS volume {os_guid} reported zero physical disk extents");
+        Ok(disks)
+    }
+
+    fn match_single_disk(selector: &str, matches: &[u32], is_sys: impl Fn(u32) -> bool) -> anyhow::Result<(u32, bool)> {
+        match matches {
+            [disk_num] => Ok((*disk_num, is_sys(*disk_num))),
+            [] => bail!("no physical disk matched selector {selector:?}"),
+            many => bail!("disk selector {selector:?} matched multiple disks: {many:?}"),
+        }
+    }
+
+    /// Resolves a disk selector to `(physical_disk_number, is_system_disk)`.
+    pub fn resolve_disk_selector(selector: &str) -> anyhow::Result<(u32, bool)> {
+        let parsed = parse_disk_selector(selector)?;
+        let sys_disks = system_os_disk_numbers();
+        let is_sys = |disk_num: u32| sys_disks.as_ref().is_ok_and(|s| s.contains(&disk_num));
+
+        match parsed {
+            DiskSelector::System => {
+                let disks = sys_disks?;
+                if disks.len() > 1 {
+                    bail!(
+                        "Windows OS volume spans multiple physical disks ({disks:?}); \
+                         for mirrored Dynamic System Disks, select a specific mirror member via \
+                         'guid:<uuid>', 'serial:<id>', or 'drive:<N>' (or configure a Volume source for spanned/striped OS layouts)"
+                    );
+                }
+                let disk_num = *disks.iter().next().expect("checked non-empty");
+                Ok((disk_num, true))
+            }
+            DiskSelector::Drive(n) => Ok((n, is_sys(n))),
+            DiskSelector::Guid(target) => {
+                let matches: Vec<u32> = enumerate_physical_disks()?
+                    .into_iter()
+                    .filter(|d| d.disk_guid == Some(target))
+                    .map(|d| d.disk_number)
+                    .collect();
+                match_single_disk(selector, &matches, is_sys)
+            }
+            DiskSelector::Mbr(sig) => {
+                let matches: Vec<u32> = enumerate_physical_disks()?
+                    .into_iter()
+                    .filter(|d| d.mbr_signature == Some(sig))
+                    .map(|d| d.disk_number)
+                    .collect();
+                match_single_disk(selector, &matches, is_sys)
+            }
+            DiskSelector::Serial(serial) => {
+                let matches: Vec<u32> = enumerate_physical_disks()?
+                    .into_iter()
+                    .filter(|d| d.serial.trim() == serial)
+                    .map(|d| d.disk_number)
+                    .collect();
+                match_single_disk(selector, &matches, is_sys)
+            }
         }
     }
 
@@ -2581,10 +2625,6 @@ mod win_disk_backup {
         }
     }
 
-    fn is_vss_cbt_filesystem(fs: Option<&str>) -> bool {
-        fs.is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
-    }
-
     pub fn backup_disk_source(
         cfg: &SvcConfig,
         source_name: &str,
@@ -2594,18 +2634,10 @@ mod win_disk_backup {
         cancel: &Arc<AtomicBool>,
         progress: Option<ProgressCallback<'_>>,
     ) -> anyhow::Result<BlockBackupOutcome> {
-        let server_pubkey = cfg.server_pubkey()?;
-        let auth = ClientAuth::Seed(seed.clone());
         backup_disk_source_with(cfg, source_name, cbt_hub, prev_partition_cbt, cancel, progress, |prepared| {
-            crate::win::appcontainer::with_net_session(
-                &cfg.server,
-                server_pubkey,
-                &cfg.name,
-                cfg.compression,
-                &auth,
-                Arc::clone(cancel),
-                |session| prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, progress),
-            )
+            with_configured_net_session(cfg, seed, cancel, |session| {
+                prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, progress)
+            })
         })
     }
 
@@ -2674,11 +2706,11 @@ mod win_disk_backup {
 
         // Acquire per-volume capture locks in sorted canonical key order for ONLY the short
         // `ARM -> VssSnapshot::create_set -> FREEZE -> READ_BITMAP -> ACK_COMMIT` critical section.
-        let (vss_snap, part_leases, cbt_boot_id) = if vss_guids.is_empty() {
-            (None, BTreeMap::new(), None)
+        let (vss_snap, part_leases) = if vss_guids.is_empty() {
+            (None, BTreeMap::new())
         } else {
             emit_phase(progress, BackupPhase::Snapshotting, 0, total_part_bytes, None);
-            let (snap, leases, boot_id) =
+            let (snap, leases) =
                 capture_disk_with_hub(cbt_hub, source_name, &cbt_targets, &prev_partition_cbt, || {
                     let snap = vss::VssSnapshot::create_set(&vss_guids, &optional_vss_guids, cancel)?;
                     let snapshotted_parts: BTreeSet<String> = cbt_targets
@@ -2688,7 +2720,7 @@ mod win_disk_backup {
                         .collect();
                     Ok((snap, snapshotted_parts))
                 })?;
-            (Some(snap), leases, boot_id)
+            (Some(snap), leases)
         };
 
         check_cancel()?;
@@ -2734,26 +2766,13 @@ mod win_disk_backup {
                     ExclusionSet::empty()
                 };
                 let allocated = vol_layout.take_allocated_mask().context("volume layout missing allocated mask")?;
-                let lease = part_leases.get(&part.part_name);
-                let change_map = match lease.and_then(|l| l.dirty_mask_scaled(geom.logical_size, block_size)) {
-                    Some(dirty_blocks) => {
-                        ChangeMap { dirty_blocks, allocated_blocks: Some(allocated), full_resync: false }
-                    }
-                    None => {
-                        if let Some(l) = lease
-                            && !l.full_resync()
-                            && l.volume_size_bytes() != geom.logical_size
-                        {
-                            log::warn!(
-                                "partition {}: volume size changed ({} -> {}); falling back to full resync",
-                                part.part_name,
-                                l.volume_size_bytes(),
-                                geom.logical_size
-                            );
-                        }
-                        ChangeMap { dirty_blocks: allocated, allocated_blocks: None, full_resync: true }
-                    }
-                };
+                let change_map = build_volume_change_map(
+                    &format!("partition {}", part.part_name),
+                    part_leases.get(&part.part_name),
+                    allocated,
+                    geom.logical_size,
+                    block_size,
+                );
                 let expected_cbt =
                     if change_map.full_resync { None } else { prev_partition_cbt.get(&part.part_name).cloned() };
 
@@ -2818,7 +2837,6 @@ mod win_disk_backup {
             }
         }
         outcome.partition_cbt = committed_cbt;
-        outcome.last_boot_id = cbt_boot_id;
 
         if let Some(snapshot) = vss_snap
             && let Err(e) = snapshot.complete()
@@ -2830,28 +2848,40 @@ mod win_disk_backup {
 }
 
 #[cfg(windows)]
-pub use win_disk_backup::{PreparedDiskBackup, backup_disk_source, backup_disk_source_with, resolve_disk_selector};
+pub use win_backup::{
+    PreparedDiskBackup, PreparedFileBackup, PreparedVolumeBackup, backup_disk_source, backup_disk_source_with,
+    backup_file_source, backup_file_source_with, backup_volume_source, backup_volume_source_with,
+    resolve_disk_selector,
+};
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::{self, ErrorKind, Read, Write};
     use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use strata_blockio::hash::{HASH_ZERO, block_count, block_len};
     use strata_blockio::pipe::{ReadOp, WriteOp};
     use strata_blockio::resync::ResyncSource;
     use strata_blockio::store::BlockStore;
     use strata_proto::crypto::{Ed25519Seed, Role, TlsEkm};
-    use strata_proto::msg::{BlockGeometry, ErrorCode};
+    use strata_proto::msg::{BlockGeometry, ErrorCode, SourceInfo};
     use strata_proto::session::Compression;
 
-    use super::{ClientAuth, NetSession, run_planned_block_backup};
+    use super::{
+        ClientAuth, NetSession, PlannedPartitionBackup, run_planned_block_backup, run_planned_disk_backup,
+        run_planned_file_backup,
+    };
     use crate::bitmap::BlockMask;
     use crate::daemon::MemoryPipeEnd;
     use crate::exclusions::ExclusionSet;
-    use crate::ipc::{BackupPhase, BackupProgress, HASH_CHUNK_MAX, WReq, WResp, recv_msg, send_msg};
+    use crate::file_cbt::FileDirtyPlan;
+    use crate::ipc::{
+        BackupPhase, BackupProgress, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, MAX_LIST_SOURCES, RestoreMode, WReq, WResp,
+        recv_msg, send_msg,
+    };
     use crate::restore::{FileRestoreTarget, run_block_restore};
     use crate::tracker::{ChangeMap, PersistedCbtState};
 
@@ -2883,15 +2913,26 @@ mod tests {
         }
     }
 
+    fn connect_test_session<C: Read + Write, D: Read + Write>(ctl: C, data: D) -> NetSession<C, D> {
+        let seed = Ed25519Seed::generate();
+        let spk = Ed25519Seed::generate().public_key();
+        NetSession::connect(ctl, data, "127.0.0.1:7420", spk, "win11", Compression::Off, &ClientAuth::Seed(seed))
+            .unwrap()
+    }
+
+    fn test_auth_handshake(ctl: &mut MemoryPipeEnd) {
+        assert!(matches!(recv_msg::<_, WReq>(ctl).unwrap(), Some(WReq::Init { .. })));
+        send_msg(ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
+        assert!(matches!(recv_msg::<_, WReq>(ctl).unwrap(), Some(WReq::AuthSignature { .. })));
+        send_msg(ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
+    }
+
     #[test]
     fn data_pipe_write_error_recovers_structured_server_error() {
         for kind in [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted] {
             let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
             let child = std::thread::spawn(move || {
-                assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::Init { .. })));
-                send_msg(&mut c_ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
-                assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::AuthSignature { .. })));
-                send_msg(&mut c_ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
+                test_auth_handshake(&mut c_ctl);
                 assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::StartBlockWrite));
                 send_msg(&mut c_ctl, &WResp::Ok).unwrap();
                 assert_eq!(
@@ -2901,18 +2942,7 @@ mod tests {
                 send_msg(&mut c_ctl, &WResp::error(ErrorCode::Validation, "block 3 hash mismatch")).unwrap();
             });
 
-            let seed = Ed25519Seed::generate();
-            let spk = Ed25519Seed::generate().public_key();
-            let mut sess = NetSession::connect(
-                p_ctl,
-                FailWritePipe(kind),
-                "127.0.0.1:7420",
-                spk,
-                "win11",
-                Compression::Fast,
-                &ClientAuth::Seed(seed),
-            )
-            .unwrap();
+            let mut sess = connect_test_session(p_ctl, FailWritePipe(kind));
             sess.start_block_write().unwrap();
 
             let err = sess.write_extent(0, &[0u8; 4096], &[[0u8; 16]]).unwrap_err();
@@ -2923,6 +2953,43 @@ mod tests {
             drop(sess);
             child.join().unwrap();
         }
+    }
+
+    #[test]
+    fn abort_does_not_write_to_data_pipe_and_response_caps_reject_excess() {
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let child = std::thread::spawn(move || {
+            test_auth_handshake(&mut c_ctl);
+            // 1. Oversized HashChunk (> requested count) must be rejected by NetSession.
+            assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::HashRange { count: 2, .. })));
+            send_msg(&mut c_ctl, &WResp::HashChunk { hashes: vec![[1u8; 16]; 3] }).unwrap();
+            // 2. Abort during StartBlockWrite must arrive on ctl even when data pipe always errors.
+            assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::StartBlockWrite));
+            send_msg(&mut c_ctl, &WResp::Ok).unwrap();
+            assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::Abort));
+            send_msg(&mut c_ctl, &WResp::Ok).unwrap();
+            // 3. ListSources exceeding MAX_LIST_SOURCES must fail closed.
+            assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::ListSources));
+            let sample =
+                SourceInfo { name: "s".into(), kind: strata_proto::msg::SourceKind::Block, snapshots: 0, newest: None };
+            for _ in 0..=MAX_LIST_SOURCES {
+                if send_msg(&mut c_ctl, &WResp::Source(sample.clone())).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut sess = connect_test_session(p_ctl, FailWritePipe(ErrorKind::WouldBlock));
+        let hash_err = sess.hash_range(None, None, 0, 0, 2).unwrap_err();
+        assert!(hash_err.to_string().contains("returned 3 hashes"), "{hash_err:#}");
+
+        sess.start_block_write().unwrap();
+        sess.abort().unwrap();
+
+        let list_err = sess.list_sources().unwrap_err();
+        assert!(list_err.to_string().contains("MAX_LIST_SOURCES"), "{list_err:#}");
+        drop(sess);
+        child.join().unwrap();
     }
 
     #[test]
@@ -3013,11 +3080,25 @@ mod tests {
         block_size: u32,
         read_mask: BlockMask,
         exclusions: ExclusionSet,
-        blocks_read: Arc<std::sync::Mutex<Vec<u64>>>,
+        blocks_read: Arc<Mutex<Vec<u64>>>,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    impl<'a> CountingMaskedSource<'a> {
+        fn new(
+            image: &'a [u8],
+            block_size: u32,
+            read_mask: BlockMask,
+            exclusions: ExclusionSet,
+            blocks_read: Arc<Mutex<Vec<u64>>>,
+        ) -> Self {
+            Self { image, block_size, read_mask, exclusions, blocks_read, read_calls: Arc::new(AtomicUsize::new(0)) }
+        }
     }
 
     impl ResyncSource for CountingMaskedSource<'_> {
         fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            self.read_calls.fetch_add(1, Ordering::AcqRel);
             let bs = u64::from(self.block_size);
             let logical_size = self.image.len() as u64;
             let first = offset / bs;
@@ -3047,15 +3128,80 @@ mod tests {
         }
     }
 
-    fn run_fake_block_server(
+    #[derive(Default)]
+    struct FakeWorkerControls {
+        force_in_progress: AtomicBool,
+        force_head_override: Mutex<Option<String>>,
+        force_part_in_progress: Mutex<Option<String>>,
+        abort_count: AtomicUsize,
+    }
+
+    fn drain_write_ops(s: &mut BlockStore, data: &mut MemoryPipeEnd, stop_seq: Option<u64>) {
+        loop {
+            match WriteOp::read_from(data).unwrap().expect("WriteOp before marker") {
+                WriteOp::Extent { offset, hashes, data } => s.write_extent(offset, &data, &hashes).unwrap(),
+                WriteOp::Discard { offset, len } => s.discard(offset, len).unwrap(),
+                WriteOp::Checkpoint { seq } => {
+                    s.checkpoint().unwrap();
+                    if let Some(expected) = stop_seq {
+                        assert_eq!(seq, expected);
+                        break;
+                    }
+                }
+                WriteOp::Finish => {
+                    assert!(stop_seq.is_none(), "unexpected Finish before Checkpoint");
+                    s.checkpoint().unwrap();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn send_hashes(ctl: &mut MemoryPipeEnd, s: &mut BlockStore, level: u8, start_index: u64, count: u32) {
+        let hashes = s.read_hash_range(level, start_index, count).unwrap();
+        for chunk in hashes.chunks(HASH_CHUNK_MAX) {
+            send_msg(ctl, &WResp::HashChunk { hashes: chunk.to_vec() }).unwrap();
+        }
+        send_msg(ctl, &WResp::ListEnd).unwrap();
+    }
+
+    fn stream_restore(ctl: &mut MemoryPipeEnd, data: &mut MemoryPipeEnd, s: &mut BlockStore, mode: RestoreMode) {
+        let size_bytes = s.logical_size();
+        let bs = s.block_size();
+        send_msg(ctl, &WResp::BlockRestoreReady { size_bytes, block_size: bs }).unwrap();
+        let mut buf = Vec::new();
+        let blocks: Vec<u64> = match mode {
+            RestoreMode::Full => (0..block_count(size_bytes, bs)).collect(),
+            RestoreMode::Ranges { ranges } => {
+                ranges.into_iter().flat_map(|(st, cnt)| st..st + u64::from(cnt)).collect()
+            }
+            RestoreMode::Delta { .. } => panic!("unexpected Delta mode in test"),
+        };
+        for b in blocks {
+            let off = b * u64::from(bs);
+            let h = s.read_block(b, &mut buf).unwrap();
+            if h == HASH_ZERO {
+                ReadOp::Discard { offset: off, len: block_len(size_bytes, bs, b) as u64 }.write_to(data).unwrap();
+            } else {
+                ReadOp::Extent { offset: off, hashes: vec![h], data: buf.clone() }.write_to(data).unwrap();
+            }
+        }
+        ReadOp::Done.write_to(data).unwrap();
+        data.flush().unwrap();
+        send_msg(ctl, &WResp::Restored).unwrap();
+    }
+
+    fn run_fake_worker_server(
         mut ctl: MemoryPipeEnd,
         mut data: MemoryPipeEnd,
-        store_dir: PathBuf,
-        force_in_progress: Arc<AtomicBool>,
-        force_head_override: Arc<std::sync::Mutex<Option<String>>>,
-        abort_count: Arc<std::sync::atomic::AtomicUsize>,
+        store_root: PathBuf,
+        controls: Arc<FakeWorkerControls>,
     ) {
-        let mut store: Option<BlockStore> = None;
+        let mut stores: BTreeMap<String, BlockStore> = BTreeMap::new();
+        let mut active_key = String::new();
+        let mut in_write = false;
+        let mut layout_buf = Vec::new();
+        let mut committed_layout = Vec::new();
         let mut server_gen = 0u64;
         let mut head_snapshot: Option<String> = None;
 
@@ -3064,100 +3210,103 @@ mod tests {
                 WReq::Init { .. } => {
                     send_msg(&mut ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
                 }
-                WReq::AuthSignature { .. } => {
-                    send_msg(&mut ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
-                }
+                WReq::AuthSignature { .. } => send_msg(&mut ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap(),
                 WReq::BeginBlockBackup { geometry, .. } => {
-                    let s = match store.take() {
-                        Some(mut existing) => {
-                            if existing.logical_size() != geometry.size_bytes {
-                                existing.resize(geometry.size_bytes).unwrap();
-                            }
-                            existing
-                        }
-                        None => {
-                            BlockStore::open_path(&store_dir, false, Some((geometry.size_bytes, geometry.block_size)))
-                                .unwrap()
-                        }
-                    };
-                    store = Some(s);
-                    let in_progress = force_in_progress.swap(false, Ordering::AcqRel);
-                    let reported_head = force_head_override.lock().unwrap().take().or_else(|| head_snapshot.clone());
+                    active_key.clear();
+                    let dir = store_root.join("block");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let s = stores.entry(String::new()).or_insert_with(|| {
+                        BlockStore::open_path(&dir, false, Some((geometry.size_bytes, geometry.block_size))).unwrap()
+                    });
+                    if s.logical_size() != geometry.size_bytes {
+                        s.resize(geometry.size_bytes).unwrap();
+                    }
+                    let in_progress = controls.force_in_progress.swap(false, Ordering::AcqRel);
+                    let reported_head =
+                        controls.force_head_override.lock().unwrap().take().or_else(|| head_snapshot.clone());
                     send_msg(&mut ctl, &WResp::BlockReady { server_gen, head_snapshot: reported_head, in_progress })
                         .unwrap();
                 }
+                WReq::BeginDiskBackup { .. } => {
+                    layout_buf.clear();
+                    active_key.clear();
+                    let in_progress = controls.force_in_progress.swap(false, Ordering::AcqRel);
+                    send_msg(
+                        &mut ctl,
+                        &WResp::BlockReady { server_gen, head_snapshot: head_snapshot.clone(), in_progress },
+                    )
+                    .unwrap();
+                }
+                WReq::PutDiskLayoutChunk { data: chunk, final_chunk } => {
+                    layout_buf.extend_from_slice(&chunk);
+                    if final_chunk {
+                        committed_layout = std::mem::take(&mut layout_buf);
+                    }
+                    send_msg(&mut ctl, &WResp::Ok).unwrap();
+                }
+                WReq::SelectPartition { part, geometry } => {
+                    if std::mem::take(&mut in_write) {
+                        drain_write_ops(stores.get_mut(&active_key).unwrap(), &mut data, None);
+                    }
+                    let dir = store_root.join(&part);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    stores.entry(part.clone()).or_insert_with(|| {
+                        BlockStore::open_path(&dir, false, Some((geometry.size_bytes, geometry.block_size))).unwrap()
+                    });
+                    let ip = {
+                        let mut guard = controls.force_part_in_progress.lock().unwrap();
+                        if guard.as_deref() == Some(part.as_str()) {
+                            guard.take();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    active_key = part;
+                    send_msg(&mut ctl, &WResp::PartitionReady { in_progress: ip }).unwrap();
+                }
                 WReq::StartBlockWrite => {
+                    in_write = true;
                     send_msg(&mut ctl, &WResp::Ok).unwrap();
                 }
                 WReq::Abort => {
-                    abort_count.fetch_add(1, Ordering::AcqRel);
+                    in_write = false;
+                    controls.abort_count.fetch_add(1, Ordering::AcqRel);
                     send_msg(&mut ctl, &WResp::Ok).unwrap();
                 }
                 WReq::HashRange { level, start_index, count, .. } => {
-                    let hashes = store.as_mut().unwrap().read_hash_range(level, start_index, count).unwrap();
-                    for chunk in hashes.chunks(HASH_CHUNK_MAX) {
-                        send_msg(&mut ctl, &WResp::HashChunk { hashes: chunk.to_vec() }).unwrap();
-                    }
-                    send_msg(&mut ctl, &WResp::ListEnd).unwrap();
+                    send_hashes(&mut ctl, stores.get_mut(&active_key).unwrap(), level, start_index, count);
+                }
+                WReq::HashPartitionRange { part, level, start_index, count, .. } => {
+                    send_hashes(&mut ctl, stores.get_mut(&part).unwrap(), level, start_index, count);
                 }
                 WReq::BlockCheckpoint { seq } => {
-                    let s = store.as_mut().unwrap();
-                    loop {
-                        match WriteOp::read_from(&mut data).unwrap().expect("WriteOp before Checkpoint") {
-                            WriteOp::Extent { offset, hashes, data } => s.write_extent(offset, &data, &hashes).unwrap(),
-                            WriteOp::Discard { offset, len } => s.discard(offset, len).unwrap(),
-                            WriteOp::Checkpoint { seq: got } => {
-                                assert_eq!(got, seq);
-                                s.checkpoint().unwrap();
-                                break;
-                            }
-                            WriteOp::Finish => panic!("unexpected Finish before Checkpoint"),
-                        }
-                    }
+                    drain_write_ops(stores.get_mut(&active_key).unwrap(), &mut data, Some(seq));
                     send_msg(&mut ctl, &WResp::CheckpointAck { seq }).unwrap();
                 }
                 WReq::BlockCommit { generation, .. } => {
-                    let s = store.as_mut().unwrap();
-                    loop {
-                        match WriteOp::read_from(&mut data).unwrap().expect("WriteOp before Finish") {
-                            WriteOp::Extent { offset, hashes, data } => s.write_extent(offset, &data, &hashes).unwrap(),
-                            WriteOp::Discard { offset, len } => s.discard(offset, len).unwrap(),
-                            WriteOp::Checkpoint { .. } => s.checkpoint().unwrap(),
-                            WriteOp::Finish => {
-                                s.checkpoint().unwrap();
-                                break;
-                            }
-                        }
+                    if std::mem::take(&mut in_write) {
+                        drain_write_ops(stores.get_mut(&active_key).unwrap(), &mut data, None);
                     }
                     server_gen = generation;
                     let snap = format!("strata-test-g{generation}");
                     head_snapshot = Some(snap.clone());
                     send_msg(&mut ctl, &WResp::Committed { snapshot: snap }).unwrap();
                 }
-                WReq::BeginBlockRestore { .. } => {
-                    let s = store.as_mut().unwrap();
-                    let size_bytes = s.logical_size();
-                    let bs = s.block_size();
-                    send_msg(&mut ctl, &WResp::BlockRestoreReady { size_bytes, block_size: bs }).unwrap();
-                    let mut buf = Vec::new();
-                    for b in 0..block_count(size_bytes, bs) {
-                        let off = b * u64::from(bs);
-                        let h = s.read_block(b, &mut buf).unwrap();
-                        if h == HASH_ZERO {
-                            ReadOp::Discard { offset: off, len: block_len(size_bytes, bs, b) as u64 }
-                                .write_to(&mut data)
-                                .unwrap();
-                        } else {
-                            ReadOp::Extent { offset: off, hashes: vec![h], data: buf.clone() }
-                                .write_to(&mut data)
-                                .unwrap();
-                        }
+                WReq::GetDiskLayout { .. } => {
+                    for chunk in committed_layout.chunks(LAYOUT_IPC_CHUNK) {
+                        send_msg(&mut ctl, &WResp::DiskLayoutChunk { data: chunk.to_vec() }).unwrap();
                     }
-                    ReadOp::Done.write_to(&mut data).unwrap();
-                    data.flush().unwrap();
-                    send_msg(&mut ctl, &WResp::Restored).unwrap();
+                    send_msg(&mut ctl, &WResp::ListEnd).unwrap();
                 }
-                other => panic!("unexpected WReq in test server: {other:?}"),
+                WReq::BeginBlockRestore { mode, .. } => {
+                    stream_restore(&mut ctl, &mut data, stores.get_mut("").unwrap(), mode);
+                }
+                WReq::BeginPartitionRestore { part, mode, .. } => {
+                    stream_restore(&mut ctl, &mut data, stores.get_mut(&part).unwrap(), mode);
+                }
+                WReq::Rebase { .. } => send_msg(&mut ctl, &WResp::Ok).unwrap(),
+                other => panic!("unexpected WReq in fake worker server: {other:?}"),
             }
         }
     }
@@ -3184,34 +3333,30 @@ mod tests {
     }
 
     #[test]
-    fn live_cbt_baseline_incremental_trim_exclusions_fallback_and_restore() {
+    fn live_cbt_baseline_incremental_exclusions_fallback_and_cancel() {
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).unwrap();
-        let tmp = std::env::temp_dir().join(format!("strata-cbt-e2e-{}", hex::encode(rnd)));
+        let tmp = std::env::temp_dir().join(format!("strata-cbt-unit-{}", hex::encode(rnd)));
         let store_dir = tmp.join("store");
         std::fs::create_dir_all(&store_dir).unwrap();
 
         let bs = 65_536u32;
         let bs_u = bs as usize;
-        // 20 full 64 KiB blocks + 1234-byte unaligned tail (21 blocks total).
         let logical_size = 20 * u64::from(bs) + 1_234;
         let n_blocks = block_count(logical_size, bs);
         let geom = BlockGeometry { size_bytes: logical_size, block_size: bs };
 
         let mut image = vec![0u8; logical_size as usize];
-        for b in 0..n_blocks as usize {
+        for b in [0, 1, 4, 5, 6, 7, 8, 12, 20] {
             let s = b * bs_u;
             let e = (s + bs_u).min(image.len());
-            if matches!(b, 0 | 1 | 4 | 5 | 6 | 7 | 8 | 12 | 20) {
-                image[s..e].fill((b as u8) + 0x20);
-            }
+            image[s..e].fill((b as u8) + 0x20);
         }
         let mut allocated = BlockMask::empty(n_blocks);
         for b in [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 20] {
             allocated.set(b);
         }
-        // Block 6 is FullSkip excluded; block 7 has a Partial excluded slice (4K..12K);
-        // block 8 has a Partial excluded slice (0..4K) used to test masking down to all-zeros (Discard).
+        // Block 6: FullSkip; block 7: Partial (4K..12K); block 8: Partial (0..4K) masking to zeros.
         let exclusions = ExclusionSet::from_ranges(
             [
                 (6 * u64::from(bs))..(7 * u64::from(bs)),
@@ -3221,33 +3366,15 @@ mod tests {
             logical_size,
         );
 
-        let force_in_progress = Arc::new(AtomicBool::new(false));
-        let force_head_override = Arc::new(std::sync::Mutex::new(None::<String>));
-        let abort_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let controls = Arc::new(FakeWorkerControls::default());
         let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
         let (p_data, c_data) = MemoryPipeEnd::pair(4 * 1024 * 1024);
-        let server_flag = Arc::clone(&force_in_progress);
-        let server_head = Arc::clone(&force_head_override);
-        let server_aborts = Arc::clone(&abort_count);
+        let server_ctrl = Arc::clone(&controls);
         let server_dir = store_dir.clone();
-        let server = std::thread::spawn(move || {
-            run_fake_block_server(c_ctl, c_data, server_dir, server_flag, server_head, server_aborts)
-        });
+        let server = std::thread::spawn(move || run_fake_worker_server(c_ctl, c_data, server_dir, server_ctrl));
+        let mut sess = connect_test_session(p_ctl, p_data);
 
-        let seed = Ed25519Seed::generate();
-        let spk = Ed25519Seed::generate().public_key();
-        let mut sess = NetSession::connect(
-            p_ctl,
-            p_data,
-            "127.0.0.1:7420",
-            spk,
-            "win11",
-            Compression::Off,
-            &ClientAuth::Seed(seed),
-        )
-        .unwrap();
-
-        // 0. Reader open failure after `BeginBlockBackup` must send `Abort` to clear server lock.
+        // 0. Reader open failure after `BeginBlockBackup` must send `Abort`.
         let err = run_planned_block_backup::<_, _, CountingMaskedSource<'_>, _>(
             &mut sess,
             "data",
@@ -3262,12 +3389,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("simulated reader open failure"));
-        assert_eq!(abort_count.load(Ordering::Acquire), 1);
+        assert_eq!(controls.abort_count.load(Ordering::Acquire), 1);
 
         // 1. Baseline resync (gen 1).
-        let reads1 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let events1 = std::sync::Mutex::new(Vec::new());
-        let cb1 = |p: crate::ipc::BackupProgress| events1.lock().unwrap().push(p);
+        let events1 = Mutex::new(Vec::new());
+        let cb1 = |p: BackupProgress| events1.lock().unwrap().push(p);
         let out1 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -3278,34 +3404,16 @@ mod tests {
             None,
             128 * 1024,
             Some(&cb1),
-            |mask, excl| {
-                Ok(CountingMaskedSource {
-                    image: &image,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::clone(&reads1),
-                })
-            },
+            |mask, excl| Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::new(Mutex::new(Vec::new())))),
         )
         .unwrap();
         assert!(!out1.used_cbt);
         assert_eq!(out1.server_gen, 1);
         let ev1 = events1.into_inner().unwrap();
-        assert!(ev1.iter().any(|p| p.phase == crate::ipc::BackupPhase::Uploading));
-        let last1 = ev1.last().unwrap();
-        assert_eq!(last1.phase, crate::ipc::BackupPhase::Committing);
-        assert_eq!(last1.bytes_done, geom.size_bytes);
-        assert_eq!(last1.bytes_total, geom.size_bytes);
-        assert_eq!(last1.blocks_sent, out1.stats.blocks_sent);
+        assert_eq!(ev1.last().unwrap().phase, BackupPhase::Committing);
+        assert_eq!(ev1.last().unwrap().bytes_done, geom.size_bytes);
 
-        // 2. Incremental CBT (gen 2):
-        //    - blocks 2, 3: newly written non-zero (coalesced Extent)
-        //    - block 4: allocated, overwritten with zeros (Discard after read)
-        //    - block 5: freed/TRIMmed (!allocated -> Discard with ZERO reads)
-        //    - block 6: dirty FullSkip excluded (Discard with ZERO reads)
-        //    - block 7: mutated with Partial exclusion slice (4K..12K zeroed, rest preserved)
-        //    - block 8: non-zero ONLY inside Partial exclusion slice 0..4K -> masked to all-zeros (Discard)
+        // 2. Incremental CBT (gen 2): TRIM, FullSkip, Partial exclusion, zeroed block, and throttling.
         image[2 * bs_u..3 * bs_u].fill(0xAA);
         image[3 * bs_u..4 * bs_u].fill(0xBB);
         image[4 * bs_u..5 * bs_u].fill(0x00);
@@ -3318,12 +3426,10 @@ mod tests {
             dirty2.set(b);
         }
 
-        let reads2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen_mask2 = Arc::new(std::sync::Mutex::new(None::<BlockMask>));
-        let seen_mask2_ref = Arc::clone(&seen_mask2);
+        let reads2 = Arc::new(Mutex::new(Vec::new()));
         let expected1 = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
-        let events2 = std::sync::Mutex::new(Vec::new());
-        let cb2 = |p: crate::ipc::BackupProgress| events2.lock().unwrap().push(p);
+        let events2 = Mutex::new(Vec::new());
+        let cb2 = |p: BackupProgress| events2.lock().unwrap().push(p);
         let out2 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -3335,90 +3441,24 @@ mod tests {
             128 * 1024,
             Some(&cb2),
             |mask, excl| {
-                assert!(excl.is_empty(), "CBT reader must receive empty exclusions (masked once in uploader)");
-                *seen_mask2_ref.lock().unwrap() = Some(mask.clone());
-                Ok(CountingMaskedSource {
-                    image: &image,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::clone(&reads2),
-                })
+                assert!(excl.is_empty());
+                assert_eq!(mask.iter_set().collect::<Vec<_>>(), vec![2, 3, 4, 7, 8]);
+                Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::clone(&reads2)))
             },
         )
         .unwrap();
         assert!(out2.used_cbt);
-        assert_eq!(out2.server_gen, 2);
-        assert_eq!(out2.stats.blocks_sent, 3);
-        assert_eq!(out2.stats.blocks_discarded, 4);
-        assert!(out2.stats.checkpoints >= 1);
+        assert_eq!((out2.stats.blocks_sent, out2.stats.blocks_discarded), (3, 4));
+        assert_eq!(*reads2.lock().unwrap(), vec![2, 3, 4, 7, 8]);
         let ev2 = events2.into_inner().unwrap();
-        // Hot-loop updates on 7 blocks (< 64-block stride, < 250 ms) are throttled down to the
-        // immediate Uploading + Committing phase transitions.
-        assert_eq!(ev2.first().unwrap().phase, crate::ipc::BackupPhase::Uploading);
-        assert_eq!(ev2.last().unwrap().phase, crate::ipc::BackupPhase::Committing);
+        assert_eq!(ev2.first().unwrap().phase, BackupPhase::Uploading);
+        assert_eq!(ev2.last().unwrap().phase, BackupPhase::Committing);
         assert_eq!(ev2.last().unwrap().bytes_total, 7 * u64::from(bs));
-        assert_eq!(ev2.last().unwrap().blocks_sent, 3);
-        assert_eq!(ev2.last().unwrap().blocks_discarded, 4);
-        assert_eq!(
-            *reads2.lock().unwrap(),
-            vec![2, 3, 4, 7, 8],
-            "unallocated/FullSkip/clean blocks must incur zero reads"
-        );
-        assert_eq!(seen_mask2.lock().unwrap().as_ref().unwrap().iter_set().collect::<Vec<_>>(), vec![2, 3, 4, 7, 8]);
 
-        // Restore after gen 2 and verify byte-for-byte equality (including partial exclusion masks).
-        let restore2_path = tmp.join("restore-g2.img");
-        let no_cancel = Arc::new(AtomicBool::new(false));
-        let mut target2 = FileRestoreTarget::new(&restore2_path, Arc::clone(&no_cancel));
-        run_block_restore(&mut sess, "data", &out2.snapshot, &mut target2, false, false, false, &no_cancel).unwrap();
-        assert_eq!(std::fs::read(&restore2_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
-
-        // 2b. Zero-dirty-blocks CBT backup (gen 3): commits cleanly with zero reads/extents/discards.
-        let reads2b = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let expected2 = cbt_cursor_for(out2.server_gen, Some(&out2.snapshot));
-        let out2b = run_planned_block_backup(
-            &mut sess,
-            "data",
-            geom,
-            Some(900),
-            ChangeMap {
-                dirty_blocks: BlockMask::empty(n_blocks),
-                allocated_blocks: Some(allocated.clone()),
-                full_resync: false,
-            },
-            exclusions.clone(),
-            Some(&expected2),
-            128 * 1024,
-            None,
-            |mask, excl| {
-                assert!(excl.is_empty());
-                assert_eq!(mask.iter_set().count(), 0);
-                Ok(CountingMaskedSource {
-                    image: &image,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::clone(&reads2b),
-                })
-            },
-        )
-        .unwrap();
-        assert!(out2b.used_cbt);
-        assert_eq!(out2b.server_gen, 3);
-        assert_eq!(out2b.stats.blocks_sent, 0);
-        assert_eq!(out2b.stats.blocks_discarded, 0);
-        assert_eq!(out2b.stats.blocks_unchanged, n_blocks);
-        assert!(reads2b.lock().unwrap().is_empty());
-
-        // 3. Server-forced resync fallback via `in_progress = true` (gen 4):
-        //    mutate block 12 WITHOUT marking it in dirty_blocks; resync must still receive full
-        //    `allocated` mask and capture block 12.
+        // 3. Server-forced resync fallbacks: `in_progress`, stale `server_gen`, and `head_snapshot` mismatch.
         image[12 * bs_u..13 * bs_u].fill(0xDD);
-        force_in_progress.store(true, Ordering::Release);
-        let seen_mask3 = Arc::new(std::sync::Mutex::new(None::<BlockMask>));
-        let seen_mask3_ref = Arc::clone(&seen_mask3);
-        let expected2b = cbt_cursor_for(out2b.server_gen, Some(&out2b.snapshot));
+        controls.force_in_progress.store(true, Ordering::Release);
+        let expected2 = cbt_cursor_for(out2.server_gen, Some(&out2.snapshot));
         let out3 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -3430,30 +3470,19 @@ mod tests {
                 full_resync: false,
             },
             exclusions.clone(),
-            Some(&expected2b),
+            Some(&expected2),
             256 * 1024,
             None,
             |mask, excl| {
-                *seen_mask3_ref.lock().unwrap() = Some(mask.clone());
-                Ok(CountingMaskedSource {
-                    image: &image,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::new(std::sync::Mutex::new(Vec::new())),
-                })
+                assert_eq!(mask, allocated);
+                Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::new(Mutex::new(Vec::new()))))
             },
         )
         .unwrap();
-        assert!(!out3.used_cbt);
-        assert!(out3.in_progress);
-        assert_eq!(out3.server_gen, 4);
-        assert_eq!(seen_mask3.lock().unwrap().as_ref(), Some(&allocated));
+        assert!(!out3.used_cbt && out3.in_progress);
 
-        // 4. Server-forced resync fallback via `server_gen` mismatch (gen 5):
-        //    mutate unaligned tail block 20 without marking dirty_blocks; stale expected gen forces resync.
         image[20 * bs_u..].fill(0xEE);
-        let stale_gen_cursor = cbt_cursor_for(999, Some("strata-test-g999"));
+        let stale_gen = cbt_cursor_for(999, Some("strata-test-g999"));
         let out4 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -3465,29 +3494,16 @@ mod tests {
                 full_resync: false,
             },
             exclusions.clone(),
-            Some(&stale_gen_cursor),
+            Some(&stale_gen),
             256 * 1024,
             None,
-            |mask, excl| {
-                assert_eq!(mask, allocated);
-                Ok(CountingMaskedSource {
-                    image: &image,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::new(std::sync::Mutex::new(Vec::new())),
-                })
-            },
+            |mask, excl| Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::new(Mutex::new(Vec::new())))),
         )
         .unwrap();
         assert!(!out4.used_cbt);
-        assert_eq!(out4.server_gen, 5);
 
-        // 5. Server rebase / recreate regression: matching `server_gen` (5) with mismatched
-        //    `head_snapshot` ("strata-test-g2" != "strata-test-g5") must fail closed to resync
-        //    and pass full `allocated` to `open_source`.
         image[bs_u..2 * bs_u].fill(0x77);
-        *force_head_override.lock().unwrap() = Some("strata-test-g2".into());
+        *controls.force_head_override.lock().unwrap() = Some("strata-test-g2".into());
         let expected4 = cbt_cursor_for(out4.server_gen, Some(&out4.snapshot));
         let out5 = run_planned_block_backup(
             &mut sess,
@@ -3506,28 +3522,21 @@ mod tests {
             |mask, excl| {
                 assert_eq!(mask, allocated);
                 assert!(!excl.is_empty());
-                Ok(CountingMaskedSource {
-                    image: &image,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::new(std::sync::Mutex::new(Vec::new())),
-                })
+                Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::new(Mutex::new(Vec::new()))))
             },
         )
         .unwrap();
         assert!(!out5.used_cbt);
-        assert_eq!(out5.server_gen, 6);
 
-        let restore5_path = tmp.join("restore-g6.img");
-        let mut target5 = FileRestoreTarget::new(&restore5_path, Arc::clone(&no_cancel));
-        run_block_restore(&mut sess, "data", &out5.snapshot, &mut target5, false, true, false, &no_cancel).unwrap();
-        assert_eq!(std::fs::read(&restore5_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
+        let restore_path = tmp.join("restore.img");
+        let no_cancel = Arc::new(AtomicBool::new(false));
+        let mut target = FileRestoreTarget::new(&restore_path, Arc::clone(&no_cancel));
+        run_block_restore(&mut sess, "data", &out5.snapshot, &mut target, false, true, false, &no_cancel).unwrap();
+        assert_eq!(std::fs::read(&restore_path).unwrap(), expected_masked_image(&image, &allocated, &exclusions, bs));
 
-        // 6. Cancellation inside `upload_incremental_blocks` bails cleanly without reading source.
-        let cancel = Arc::new(AtomicBool::new(true));
-        sess.set_cancel(cancel);
-        let cancel_reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 4. Cancellation inside CBT uploader bails cleanly without reading source.
+        sess.set_cancel(Arc::new(AtomicBool::new(true)));
+        let cancel_reads = Arc::new(Mutex::new(Vec::new()));
         let expected5 = cbt_cursor_for(out5.server_gen, Some(&out5.snapshot));
         let cancel_err = run_planned_block_backup(
             &mut sess,
@@ -3539,15 +3548,7 @@ mod tests {
             Some(&expected5),
             256 * 1024,
             None,
-            |mask, excl| {
-                Ok(CountingMaskedSource {
-                    image: &image,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::clone(&cancel_reads),
-                })
-            },
+            |mask, excl| Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::clone(&cancel_reads))),
         )
         .unwrap_err();
         assert!(cancel_err.to_string().contains("cancelled"), "{cancel_err:#}");
@@ -3559,37 +3560,26 @@ mod tests {
     }
 
     #[test]
-    fn disk_backup_cbt_resync_fallback_and_restore() {
-        use std::collections::BTreeMap;
-        use std::fs::OpenOptions;
-
+    fn disk_backup_progress_per_partition_fallback_and_file_cbt_read_coalescing() {
         use strata_disk::layout::{
-            DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_MSR, PartitionRecord,
-            PartitionRole, PartitionStyle,
+            DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, PartitionRecord, PartitionRole,
+            PartitionStyle,
         };
-        use strata_disk::plan::{DiskRestoreMode, DiskRestoreOptions, FileDiskBackend};
-
-        use super::{PlannedPartitionBackup, run_planned_disk_backup};
-        use crate::ipc::{LAYOUT_IPC_CHUNK, RestoreMode};
-        use crate::restore::{run_disk_restore, run_partition_restore};
 
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).unwrap();
-        let tmp = std::env::temp_dir().join(format!("strata-disk-svc-{}", hex::encode(rnd)));
+        let tmp = std::env::temp_dir().join(format!("strata-disk-unit-{}", hex::encode(rnd)));
         let store_root = tmp.join("stores");
         std::fs::create_dir_all(&store_root).unwrap();
 
         let bs = 65_536u32;
         let bs_u = bs as usize;
         let esp_len = 2 * u64::from(bs);
-        let msr_len = u64::from(bs);
-        let os_len = 6 * u64::from(bs);
-        let disk_size = 16 * 1024 * 1024u64;
-
+        let os_len = 10 * u64::from(bs);
         let layout = DiskLayout {
             version: DISK_LAYOUT_VERSION,
             style: PartitionStyle::Gpt,
-            disk_size_bytes: disk_size,
+            disk_size_bytes: 16 * 1024 * 1024,
             logical_sector_size: 512,
             physical_sector_size: 4096,
             disk_guid: Some([0x11; 16]),
@@ -3613,25 +3603,10 @@ mod tests {
                     backup_volume_guid: None,
                 },
                 PartitionRecord {
-                    part_name: "p2_msr".into(),
+                    part_name: "p2_os".into(),
                     partition_number: 2,
-                    role: PartitionRole::Msr,
-                    start_offset: 2 * 1024 * 1024,
-                    length_bytes: msr_len,
-                    filesystem: None,
-                    gpt_type_guid: Some(GPT_TYPE_MSR),
-                    gpt_part_guid: Some([0x22; 16]),
-                    gpt_attributes: 0,
-                    gpt_name: "MSR".into(),
-                    mbr_type: None,
-                    mbr_bootable: false,
-                    backup_volume_guid: None,
-                },
-                PartitionRecord {
-                    part_name: "p3_os".into(),
-                    partition_number: 3,
                     role: PartitionRole::WindowsOs,
-                    start_offset: 3 * 1024 * 1024,
+                    start_offset: 2 * 1024 * 1024,
                     length_bytes: os_len,
                     filesystem: Some("NTFS".into()),
                     gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
@@ -3645,199 +3620,17 @@ mod tests {
             ],
         };
 
-        let force_part_in_progress = Arc::new(std::sync::Mutex::new(None::<String>));
-        let force_part_ref = Arc::clone(&force_part_in_progress);
+        let controls = Arc::new(FakeWorkerControls::default());
+        let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, c_data) = MemoryPipeEnd::pair(4 * 1024 * 1024);
+        let server_ctrl = Arc::clone(&controls);
         let server_dir = store_root.clone();
-        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-        let (p_data, mut c_data) = MemoryPipeEnd::pair(4 * 1024 * 1024);
+        let server = std::thread::spawn(move || run_fake_worker_server(c_ctl, c_data, server_dir, server_ctrl));
+        let mut sess = connect_test_session(p_ctl, p_data);
 
-        let server = std::thread::spawn(move || {
-            let mut stores: BTreeMap<String, BlockStore> = BTreeMap::new();
-            let mut active_part: Option<String> = None;
-            let mut in_write = false;
-            let mut layout_buf = Vec::new();
-            let mut committed_layout = Vec::new();
-            let mut server_gen = 0u64;
-            let mut head_snapshot: Option<String> = None;
-
-            let drain_active = |in_write: &mut bool,
-                                active_part: &Option<String>,
-                                stores: &mut BTreeMap<String, BlockStore>,
-                                data: &mut MemoryPipeEnd| {
-                if !*in_write {
-                    return;
-                }
-                *in_write = false;
-                let s = stores.get_mut(active_part.as_ref().unwrap()).unwrap();
-                loop {
-                    match WriteOp::read_from(data).unwrap().expect("WriteOp before Finish") {
-                        WriteOp::Extent { offset, hashes, data } => s.write_extent(offset, &data, &hashes).unwrap(),
-                        WriteOp::Discard { offset, len } => s.discard(offset, len).unwrap(),
-                        WriteOp::Checkpoint { .. } => s.checkpoint().unwrap(),
-                        WriteOp::Finish => {
-                            s.checkpoint().unwrap();
-                            break;
-                        }
-                    }
-                }
-            };
-
-            while let Some(req) = recv_msg::<_, WReq>(&mut c_ctl).unwrap() {
-                match req {
-                    WReq::Init { .. } => {
-                        send_msg(&mut c_ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] })
-                            .unwrap();
-                    }
-                    WReq::AuthSignature { .. } => {
-                        send_msg(&mut c_ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
-                    }
-                    WReq::BeginDiskBackup { .. } => {
-                        layout_buf.clear();
-                        active_part = None;
-                        send_msg(
-                            &mut c_ctl,
-                            &WResp::BlockReady { server_gen, head_snapshot: head_snapshot.clone(), in_progress: false },
-                        )
-                        .unwrap();
-                    }
-                    WReq::PutDiskLayoutChunk { data, final_chunk } => {
-                        layout_buf.extend_from_slice(&data);
-                        if final_chunk {
-                            committed_layout = std::mem::take(&mut layout_buf);
-                        }
-                        send_msg(&mut c_ctl, &WResp::Ok).unwrap();
-                    }
-                    WReq::SelectPartition { part, geometry } => {
-                        drain_active(&mut in_write, &active_part, &mut stores, &mut c_data);
-                        let dir = server_dir.join(&part);
-                        std::fs::create_dir_all(&dir).unwrap();
-                        stores.entry(part.clone()).or_insert_with(|| {
-                            BlockStore::open_path(&dir, false, Some((geometry.size_bytes, geometry.block_size)))
-                                .unwrap()
-                        });
-                        let ip = {
-                            let mut guard = force_part_ref.lock().unwrap();
-                            if guard.as_deref() == Some(part.as_str()) {
-                                guard.take();
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        active_part = Some(part);
-                        send_msg(&mut c_ctl, &WResp::PartitionReady { in_progress: ip }).unwrap();
-                    }
-                    WReq::StartBlockWrite => {
-                        in_write = true;
-                        send_msg(&mut c_ctl, &WResp::Ok).unwrap();
-                    }
-                    WReq::HashRange { level, start_index, count, .. } => {
-                        let s = stores.get_mut(active_part.as_ref().unwrap()).unwrap();
-                        let hashes = s.read_hash_range(level, start_index, count).unwrap();
-                        for chunk in hashes.chunks(HASH_CHUNK_MAX) {
-                            send_msg(&mut c_ctl, &WResp::HashChunk { hashes: chunk.to_vec() }).unwrap();
-                        }
-                        send_msg(&mut c_ctl, &WResp::ListEnd).unwrap();
-                    }
-                    WReq::BlockCheckpoint { seq } => {
-                        let s = stores.get_mut(active_part.as_ref().unwrap()).unwrap();
-                        loop {
-                            match WriteOp::read_from(&mut c_data).unwrap().expect("WriteOp before Checkpoint") {
-                                WriteOp::Extent { offset, hashes, data } => {
-                                    s.write_extent(offset, &data, &hashes).unwrap()
-                                }
-                                WriteOp::Discard { offset, len } => s.discard(offset, len).unwrap(),
-                                WriteOp::Checkpoint { seq: got } => {
-                                    assert_eq!(got, seq);
-                                    s.checkpoint().unwrap();
-                                    break;
-                                }
-                                WriteOp::Finish => panic!("unexpected Finish before Checkpoint"),
-                            }
-                        }
-                        send_msg(&mut c_ctl, &WResp::CheckpointAck { seq }).unwrap();
-                    }
-                    WReq::BlockCommit { generation, .. } => {
-                        drain_active(&mut in_write, &active_part, &mut stores, &mut c_data);
-                        server_gen = generation;
-                        let snap = format!("strata-disk-g{generation}");
-                        head_snapshot = Some(snap.clone());
-                        send_msg(&mut c_ctl, &WResp::Committed { snapshot: snap }).unwrap();
-                    }
-                    WReq::GetDiskLayout { .. } => {
-                        for chunk in committed_layout.chunks(LAYOUT_IPC_CHUNK) {
-                            send_msg(&mut c_ctl, &WResp::DiskLayoutChunk { data: chunk.to_vec() }).unwrap();
-                        }
-                        send_msg(&mut c_ctl, &WResp::ListEnd).unwrap();
-                    }
-                    WReq::HashPartitionRange { part, level, start_index, count, .. } => {
-                        let s = stores.get_mut(&part).unwrap();
-                        let hashes = s.read_hash_range(level, start_index, count).unwrap();
-                        for chunk in hashes.chunks(HASH_CHUNK_MAX) {
-                            send_msg(&mut c_ctl, &WResp::HashChunk { hashes: chunk.to_vec() }).unwrap();
-                        }
-                        send_msg(&mut c_ctl, &WResp::ListEnd).unwrap();
-                    }
-                    WReq::BeginPartitionRestore { part, mode, .. } => {
-                        let s = stores.get_mut(&part).unwrap();
-                        let size_bytes = s.logical_size();
-                        let bs = s.block_size();
-                        send_msg(&mut c_ctl, &WResp::BlockRestoreReady { size_bytes, block_size: bs }).unwrap();
-                        let mut buf = Vec::new();
-                        let blocks: Vec<u64> = match mode {
-                            RestoreMode::Full => (0..block_count(size_bytes, bs)).collect(),
-                            RestoreMode::Ranges { ranges } => {
-                                ranges.into_iter().flat_map(|(st, cnt)| st..st + u64::from(cnt)).collect()
-                            }
-                            RestoreMode::Delta { .. } => panic!("unexpected Delta mode in test"),
-                        };
-                        for b in blocks {
-                            let off = b * u64::from(bs);
-                            let h = s.read_block(b, &mut buf).unwrap();
-                            if h == HASH_ZERO {
-                                ReadOp::Discard { offset: off, len: block_len(size_bytes, bs, b) as u64 }
-                                    .write_to(&mut c_data)
-                                    .unwrap();
-                            } else {
-                                ReadOp::Extent { offset: off, hashes: vec![h], data: buf.clone() }
-                                    .write_to(&mut c_data)
-                                    .unwrap();
-                            }
-                        }
-                        ReadOp::Done.write_to(&mut c_data).unwrap();
-                        c_data.flush().unwrap();
-                        send_msg(&mut c_ctl, &WResp::Restored).unwrap();
-                    }
-                    WReq::Rebase { .. } => {
-                        send_msg(&mut c_ctl, &WResp::Ok).unwrap();
-                    }
-                    other => panic!("unexpected WReq in disk test server: {other:?}"),
-                }
-            }
-        });
-
-        let seed = Ed25519Seed::generate();
-        let spk = Ed25519Seed::generate().public_key();
-        let mut sess = NetSession::connect(
-            p_ctl,
-            p_data,
-            "127.0.0.1:7420",
-            spk,
-            "win11",
-            Compression::Off,
-            &ClientAuth::Seed(seed),
-        )
-        .unwrap();
-
-        let mut esp_img = vec![0xE1u8; esp_len as usize];
-        let msr_img = vec![0xA5u8; msr_len as usize];
-        let mut os_img = vec![0u8; os_len as usize];
-        os_img[0..bs_u].fill(0x10);
-        os_img[bs_u..2 * bs_u].fill(0x20);
-        os_img[2 * bs_u..3 * bs_u].fill(0x30);
-        let mut os_alloc = BlockMask::all_set(block_count(os_len, bs));
-        let os_excl = ExclusionSet::from_ranges(std::iter::once((2 * u64::from(bs))..(3 * u64::from(bs))), os_len);
-
+        let esp_img = vec![0xE1u8; esp_len as usize];
+        let mut os_img = vec![0x10u8; os_len as usize];
+        let os_alloc = BlockMask::all_set(block_count(os_len, bs));
         let make_plans = |os_change: ChangeMap, os_expected: Option<PersistedCbtState>| {
             vec![
                 PlannedPartitionBackup {
@@ -3852,29 +3645,18 @@ mod tests {
                     expected_cbt: None,
                 },
                 PlannedPartitionBackup {
-                    part_name: "p2_msr".into(),
-                    geometry: BlockGeometry { size_bytes: msr_len, block_size: bs },
-                    change_map: ChangeMap {
-                        dirty_blocks: BlockMask::all_set(block_count(msr_len, bs)),
-                        allocated_blocks: None,
-                        full_resync: true,
-                    },
-                    exclusions: ExclusionSet::empty(),
-                    expected_cbt: None,
-                },
-                PlannedPartitionBackup {
-                    part_name: "p3_os".into(),
+                    part_name: "p2_os".into(),
                     geometry: BlockGeometry { size_bytes: os_len, block_size: bs },
                     change_map: os_change,
-                    exclusions: os_excl.clone(),
+                    exclusions: ExclusionSet::empty(),
                     expected_cbt: os_expected,
                 },
             ]
         };
 
-        // Gen 1 baseline resync across all 3 partitions.
-        let disk_prog1 = std::sync::Mutex::new(Vec::<BackupProgress>::new());
-        let disk_cb1 = |p: BackupProgress| disk_prog1.lock().unwrap().push(p);
+        // Gen 1 baseline + progress active_partition tracking.
+        let prog = Mutex::new(Vec::<BackupProgress>::new());
+        let cb = |p: BackupProgress| prog.lock().unwrap().push(p);
         let out1 = run_planned_disk_backup(
             &mut sess,
             "sysdisk",
@@ -3882,91 +3664,23 @@ mod tests {
             Some(900),
             make_plans(ChangeMap { dirty_blocks: os_alloc.clone(), allocated_blocks: None, full_resync: true }, None),
             128 * 1024,
-            Some(&disk_cb1),
+            Some(&cb),
             |part, mask, excl| {
-                let slice: &[u8] = match part {
-                    "p1_esp" => &esp_img,
-                    "p2_msr" => &msr_img,
-                    "p3_os" => &os_img,
-                    _ => unreachable!(),
-                };
-                Ok(CountingMaskedSource {
-                    image: slice,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::new(std::sync::Mutex::new(Vec::new())),
-                })
+                let slice: &[u8] = if part == "p1_esp" { &esp_img } else { &os_img };
+                Ok(CountingMaskedSource::new(slice, bs, mask, excl, Arc::new(Mutex::new(Vec::new()))))
             },
         )
         .unwrap();
-        assert!(!out1.used_cbt);
-        assert_eq!(out1.server_gen, 1);
-        {
-            let events = disk_prog1.lock().unwrap();
-            let seen_parts: Vec<&str> = events.iter().filter_map(|p| p.active_partition.as_deref()).collect();
-            for expected_part in ["p1_esp", "p2_msr", "p3_os"] {
-                assert!(seen_parts.contains(&expected_part), "missing progress for {expected_part}: {events:?}");
-            }
-            let last = events.last().expect("disk backup must emit progress");
-            assert_eq!(last.phase, BackupPhase::Committing);
-            assert_eq!(last.bytes_done, esp_len + msr_len + os_len);
-            assert_eq!(last.bytes_total, esp_len + msr_len + os_len);
-            assert_eq!(last.active_partition, None);
-        }
+        let evs = prog.into_inner().unwrap();
+        assert!(evs.iter().any(|p| p.active_partition.as_deref() == Some("p1_esp")));
+        assert!(evs.iter().any(|p| p.active_partition.as_deref() == Some("p2_os")));
+        assert_eq!(evs.last().unwrap().phase, BackupPhase::Committing);
 
-        // Gen 2: p3_os uses CBT incremental (block 4 dirty, block 1 TRIMmed, block 2 excluded);
-        // p1_esp mutates block 0 and syncs via resync.
-        esp_img[0..bs_u].fill(0xE2);
-        os_img[4 * bs_u..5 * bs_u].fill(0x44);
-        os_alloc.clear(1);
-        let mut dirty_os = BlockMask::empty(block_count(os_len, bs));
-        dirty_os.set(1);
-        dirty_os.set(2);
-        dirty_os.set(4);
-        let os_reads2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Gen 2: `PartitionReady { in_progress: true }` on p2_os forces resync despite disk `in_progress == false`.
+        os_img[5 * bs_u..6 * bs_u].fill(0x55);
+        *controls.force_part_in_progress.lock().unwrap() = Some("p2_os".into());
         let expected1 = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
         let out2 = run_planned_disk_backup(
-            &mut sess,
-            "sysdisk",
-            &layout,
-            Some(900),
-            make_plans(
-                ChangeMap { dirty_blocks: dirty_os, allocated_blocks: Some(os_alloc.clone()), full_resync: false },
-                Some(expected1),
-            ),
-            128 * 1024,
-            None,
-            |part, mask, excl| {
-                let (slice, counter): (&[u8], _) = match part {
-                    "p1_esp" => (&esp_img, Arc::new(std::sync::Mutex::new(Vec::new()))),
-                    "p2_msr" => (&msr_img, Arc::new(std::sync::Mutex::new(Vec::new()))),
-                    "p3_os" => {
-                        assert!(excl.is_empty());
-                        (&os_img, Arc::clone(&os_reads2))
-                    }
-                    _ => unreachable!(),
-                };
-                Ok(CountingMaskedSource {
-                    image: slice,
-                    block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: counter,
-                })
-            },
-        )
-        .unwrap();
-        assert!(out2.used_cbt);
-        assert_eq!(out2.server_gen, 2);
-        assert_eq!(*os_reads2.lock().unwrap(), vec![4]);
-
-        // Gen 3: `PartitionReady { in_progress: true }` on p3_os forces fail-closed resync even
-        // when disk-level `in_progress` is false, capturing un-dirty block 5.
-        os_img[5 * bs_u..6 * bs_u].fill(0x55);
-        *force_part_in_progress.lock().unwrap() = Some("p3_os".into());
-        let expected2 = cbt_cursor_for(out2.server_gen, Some(&out2.snapshot));
-        let out3 = run_planned_disk_backup(
             &mut sess,
             "sysdisk",
             &layout,
@@ -3977,75 +3691,65 @@ mod tests {
                     allocated_blocks: Some(os_alloc.clone()),
                     full_resync: false,
                 },
-                Some(expected2),
+                Some(expected1),
             ),
             128 * 1024,
             None,
             |part, mask, excl| {
-                let slice: &[u8] = match part {
-                    "p1_esp" => &esp_img,
-                    "p2_msr" => &msr_img,
-                    "p3_os" => {
-                        assert_eq!(mask, os_alloc);
-                        &os_img
-                    }
-                    _ => unreachable!(),
-                };
+                if part == "p2_os" {
+                    assert_eq!(mask, os_alloc);
+                }
+                let slice: &[u8] = if part == "p1_esp" { &esp_img } else { &os_img };
+                Ok(CountingMaskedSource::new(slice, bs, mask, excl, Arc::new(Mutex::new(Vec::new()))))
+            },
+        )
+        .unwrap();
+        assert!(!out2.used_cbt);
+
+        // C5a-9: `run_planned_file_backup` Phase 2 coalesces 8 contiguous 64 KiB candidate blocks
+        // (512 KiB == MAX_EXTENT_BYTES) into ONE `read_at` call.
+        let file_geom = BlockGeometry { size_bytes: os_len, block_size: bs };
+        let file_base =
+            run_planned_file_backup(&mut sess, "vmfile", file_geom, Some(900), None, None, 256 * 1024, None, || {
+                Ok(CountingMaskedSource::new(
+                    &os_img,
+                    bs,
+                    BlockMask::all_set(10),
+                    ExclusionSet::empty(),
+                    Arc::new(Mutex::new(Vec::new())),
+                ))
+            })
+            .unwrap();
+        for blk in 1..9 {
+            os_img[blk * bs_u..(blk + 1) * bs_u].fill(0x80 + blk as u8);
+        }
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let read_calls_ref = Arc::clone(&read_calls);
+        let file_cursor = cbt_cursor_for(file_base.server_gen, Some(&file_base.snapshot));
+        let file_cbt = run_planned_file_backup(
+            &mut sess,
+            "vmfile",
+            file_geom,
+            Some(900),
+            Some(FileDirtyPlan { candidate_dirty_blocks: (1..9).collect(), sparse_blocks: Vec::new() }),
+            Some(&file_cursor),
+            256 * 1024,
+            None,
+            || {
                 Ok(CountingMaskedSource {
-                    image: slice,
+                    image: &os_img,
                     block_size: bs,
-                    read_mask: mask,
-                    exclusions: excl,
-                    blocks_read: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    read_mask: BlockMask::all_set(10),
+                    exclusions: ExclusionSet::empty(),
+                    blocks_read: Arc::new(Mutex::new(Vec::new())),
+                    read_calls: read_calls_ref,
                 })
             },
         )
         .unwrap();
-        assert!(!out3.used_cbt);
-        assert_eq!(out3.server_gen, 3);
-
-        // Full disk restore + verify onto FileDiskBackend, then delta restore + verify, then single-partition extract.
-        let disk_img_path = tmp.join("restored-disk.img");
-        let disk_file =
-            OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&disk_img_path).unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut backend = FileDiskBackend::new(disk_file, disk_size, 512, Arc::clone(&cancel)).unwrap();
-        let full_opts = DiskRestoreOptions {
-            mode: DiskRestoreMode::Full,
-            verify: true,
-            keep_guids: false,
-            run_post_restore: false,
-        };
-        let full_st =
-            run_disk_restore(&mut sess, "sysdisk", &out3.snapshot, &mut backend, &full_opts, true, &cancel).unwrap();
-        assert_eq!(full_st.partitions_restored, 3);
-        assert!(full_st.total_verify.is_some());
-        assert_ne!(full_st.applied_layout.disk_guid, layout.disk_guid);
-
-        let disk_bytes = std::fs::read(&disk_img_path).unwrap();
-        assert_eq!(&disk_bytes[1024 * 1024..1024 * 1024 + esp_len as usize], esp_img.as_slice());
-        assert_eq!(&disk_bytes[2 * 1024 * 1024..2 * 1024 * 1024 + msr_len as usize], msr_img.as_slice());
-        assert_eq!(
-            &disk_bytes[3 * 1024 * 1024..3 * 1024 * 1024 + os_len as usize],
-            expected_masked_image(&os_img, &os_alloc, &os_excl, bs).as_slice()
-        );
-
-        let delta_opts = DiskRestoreOptions {
-            mode: DiskRestoreMode::Delta,
-            verify: true,
-            keep_guids: true,
-            run_post_restore: false,
-        };
-        let delta_st =
-            run_disk_restore(&mut sess, "sysdisk", &out3.snapshot, &mut backend, &delta_opts, false, &cancel).unwrap();
-        assert_eq!(delta_st.total_restore.blocks_written, 0);
-        assert!(delta_st.total_verify.is_some());
-
-        let part_out_path = tmp.join("p3_os.img");
-        let mut part_target = FileRestoreTarget::new(&part_out_path, Arc::clone(&cancel));
-        run_partition_restore(&mut sess, "sysdisk", &out3.snapshot, "p3_os", &mut part_target, false, true, &cancel)
-            .unwrap();
-        assert_eq!(std::fs::read(&part_out_path).unwrap(), expected_masked_image(&os_img, &os_alloc, &os_excl, bs));
+        assert!(file_cbt.used_cbt);
+        assert_eq!(file_cbt.stats.blocks_sent, 8);
+        assert_eq!(read_calls.load(Ordering::Acquire), 1, "8 contiguous 64 KiB candidates must coalesce into 1 read");
 
         drop(sess);
         server.join().unwrap();

@@ -10,14 +10,12 @@ use std::ptr::{null, null_mut};
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_IO_DEVICE, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
-    FVE_E_LOCKED_VOLUME, GENERIC_READ, GENERIC_WRITE,
+    ERROR_INVALID_FUNCTION, ERROR_IO_DEVICE, ERROR_NOT_SUPPORTED, FVE_E_LOCKED_VOLUME, GENERIC_READ, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
     BusTypeRAID, BusTypeSCM, BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUfs, BusTypeUsb,
-    BusTypeVirtual, BusTypeiScsi, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, GetVolumeNameForVolumeMountPointW,
-    PARTITION_LDM_DATA_GUID, PARTITION_LDM_METADATA_GUID, ReadFile, STORAGE_BUS_TYPE, SetFilePointerEx,
+    BusTypeVirtual, BusTypeiScsi, FILE_FLAG_NO_BUFFERING, STORAGE_BUS_TYPE,
 };
 use windows_sys::Win32::Storage::IscsiDisc::{
     ATA_FLAGS_DATA_IN, ATA_FLAGS_USE_DMA, ATA_PASS_THROUGH_DIRECT, IOCTL_ATA_PASS_THROUGH_DIRECT,
@@ -28,17 +26,15 @@ use windows_sys::Win32::System::Com::{
     RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows_sys::Win32::System::Ioctl::{
-    DRIVE_LAYOUT_INFORMATION_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_STORAGE_QUERY_PROPERTY,
-    PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
-    PARTITION_LDM, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PropertyStandardQuery, STORAGE_ADAPTER_DESCRIPTOR,
-    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageAdapterProperty, StorageDeviceProperty,
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_ADAPTER_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    StorageAdapterProperty,
 };
 use windows_sys::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows_sys::Win32::System::Variant::{
     VARIANT, VT_BSTR, VT_I2, VT_I4, VT_INT, VT_UI1, VT_UI2, VT_UI4, VT_UINT, VariantClear, VariantInit,
 };
 use windows_sys::Win32::System::Wmi::{
-    WBEM_E_INVALID_NAMESPACE, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WBEM_S_FALSE,
+    WBEM_E_INVALID_NAMESPACE, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_FALSE, WBEM_S_TIMEDOUT,
     WbemLocator,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
@@ -46,13 +42,14 @@ use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
 use strata_disk::PartitionRole;
 use strata_disk::win::ProbedDisk;
 pub use strata_disk::win::probe::DiskExtent;
-use strata_disk::win::probe::query_volume_extents;
+use strata_disk::win::probe::{is_dynamic_disk, query_storage_bus, query_volume_extents, volume_guid_for_mount_point};
+use strata_disk::win::raw_io::read_aligned;
 
 use crate::config::normalize_volume;
 use crate::opal_parse::parse_level0_discovery;
 use crate::win::{
-    BStr, ComGuard, ComPtr, FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, device_io_control, format_hresult, from_wide,
-    last_os_error, open_device, to_wide, win32_io_error,
+    BStr, ComGuard, ComPtr, FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, device_io_control, format_hresult,
+    open_device, win32_io_error,
 };
 
 const FVE_SIGNATURE: &[u8; 8] = b"-FVE-FS-";
@@ -60,12 +57,14 @@ const OPAL_DISCOVERY_BYTES: usize = 2048;
 const SCSI_STATUS_GOOD: u8 = 0x00;
 const SCSI_STATUS_CHECK_CONDITION: u8 = 0x02;
 const SCSI_SENSE_ILLEGAL_REQUEST: u8 = 0x05;
+const SCSI_SENSE_UNIT_ATTENTION: u8 = 0x06;
 const ATA_STATUS_ERR: u8 = 0x01;
 const ATA_ERROR_ABRT: u8 = 0x04;
 const ATA_CMD_TRUSTED_RECEIVE_PIO: u8 = 0x5C;
 const ATA_CMD_TRUSTED_RECEIVE_DMA: u8 = 0x5D;
 const SCSI_OP_SECURITY_PROTOCOL_IN: u8 = 0xA2;
 const TCG_SECURITY_PROTOCOL: u8 = 0x01;
+const WMI_NEXT_TIMEOUT_MS: i32 = 30_000;
 
 // Verified against MinGW-w64 `wbemcli.h`.
 const IID_IWBEM_LOCATOR: GUID = GUID::from_u128(0xdc12a687_737f_11cf_884d_00aa004b2e24);
@@ -269,20 +268,9 @@ pub struct VolumeCheck {
     pub is_dynamic: bool,
 }
 
-fn guid_eq(a: GUID, b: GUID) -> bool {
-    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
-}
-
 fn resolve_canonical_volume_guid(volume: &str) -> anyhow::Result<(String, String)> {
     let mount_root = normalize_volume(volume)?;
-    let wide_mount = to_wide(&mount_root);
-    let mut out = [0u16; 128];
-    // SAFETY: `wide_mount` is NUL-terminated UTF-16 and `out` has capacity `out.len()` code units.
-    let ok = unsafe { GetVolumeNameForVolumeMountPointW(wide_mount.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
-    if ok == 0 {
-        return Err(last_os_error()).with_context(|| format!("GetVolumeNameForVolumeMountPointW({mount_root})"));
-    }
-    let resolved = from_wide(&out);
+    let resolved = volume_guid_for_mount_point(&mount_root)?;
     let canon = normalize_volume(&resolved)
         .with_context(|| format!("unexpected canonical volume path {resolved:?} for {mount_root}"))?;
     if !canon.starts_with(r"\\?\Volume{") || !canon.ends_with(r"}\") {
@@ -294,40 +282,6 @@ fn resolve_canonical_volume_guid(volume: &str) -> anyhow::Result<(String, String
 
 pub fn resolve_volume_guid(volume: &str) -> anyhow::Result<String> {
     resolve_canonical_volume_guid(volume).map(|(guid, _)| guid)
-}
-
-fn query_storage_device_bus(disk_handle: &OwnedHandle, disk_number: u32) -> anyhow::Result<(STORAGE_BUS_TYPE, bool)> {
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-    let mut buf = vec![0u8; 1024];
-    // SAFETY: `query` is initialized and `buf` is writable for `buf.len()` bytes.
-    let returned = unsafe {
-        device_io_control(
-            disk_handle,
-            None,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            buf.as_mut_ptr().cast(),
-            buf.len() as u32,
-        )
-    }
-    .map_err(|(err, _)| {
-        anyhow::Error::new(win32_io_error(err))
-            .context(format!("IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty, PhysicalDrive{disk_number})"))
-    })?;
-    let min_len = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType) + size_of::<STORAGE_BUS_TYPE>();
-    if (returned as usize) < min_len {
-        bail!("PhysicalDrive{disk_number}: truncated STORAGE_DEVICE_DESCRIPTOR ({returned} bytes)");
-    }
-    // Read raw byte rather than transmuting to Rust `bool` in case a driver sets non-0/1 bits.
-    let removable = buf[offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia)] != 0;
-    let bus_off = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
-    let bus_type = i32::from_ne_bytes(buf[bus_off..bus_off + 4].try_into().expect("4 bytes"));
-    Ok((bus_type, removable))
 }
 
 #[allow(non_upper_case_globals)]
@@ -393,81 +347,6 @@ fn query_adapter_alignment(disk_handle: &OwnedHandle) -> usize {
     }
 }
 
-fn detect_dynamic_disk(disk_handle: &OwnedHandle, disk_number: u32) -> anyhow::Result<bool> {
-    let header_len = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-    let elem_len = size_of::<PARTITION_INFORMATION_EX>();
-    let mut cap_parts = 16usize;
-
-    loop {
-        let buf_len = header_len + cap_parts * elem_len;
-        let mut words = vec![0u64; buf_len.div_ceil(8)];
-        // SAFETY: `words` is 8-byte aligned and writable for `buf_len` bytes.
-        let returned = match unsafe {
-            device_io_control(
-                disk_handle,
-                None,
-                IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-                null(),
-                0,
-                words.as_mut_ptr().cast(),
-                buf_len as u32,
-            )
-        } {
-            Ok(n) => n,
-            Err((ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA, _)) if cap_parts < 512 => {
-                cap_parts *= 2;
-                continue;
-            }
-            Err((err, _)) => {
-                return Err(win32_io_error(err))
-                    .with_context(|| format!("IOCTL_DISK_GET_DRIVE_LAYOUT_EX(PhysicalDrive{disk_number})"));
-            }
-        };
-
-        if (returned as usize) < header_len {
-            bail!("IOCTL_DISK_GET_DRIVE_LAYOUT_EX(PhysicalDrive{disk_number}) returned truncated buffer");
-        }
-        let base = words.as_ptr().cast::<u8>();
-        // SAFETY: `returned >= header_len >= 8`, covering `PartitionStyle` and `PartitionCount`.
-        let style = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) } as i32;
-        // SAFETY: Offset 4 holds `PartitionCount: u32`.
-        let count = unsafe { std::ptr::read_unaligned(base.add(4).cast::<u32>()) } as usize;
-        let max_fit = (returned as usize - header_len) / elem_len;
-        let n = count.min(max_fit);
-
-        let union_off = offset_of!(PARTITION_INFORMATION_EX, Anonymous);
-        let mbr_type_off = union_off
-            + offset_of!(PARTITION_INFORMATION_EX_0, Mbr)
-            + offset_of!(PARTITION_INFORMATION_MBR, PartitionType);
-        let gpt_type_off = union_off
-            + offset_of!(PARTITION_INFORMATION_EX_0, Gpt)
-            + offset_of!(PARTITION_INFORMATION_GPT, PartitionType);
-
-        for i in 0..n {
-            // SAFETY: `header_len + (i + 1) * elem_len <= returned <= buf_len`.
-            let entry = unsafe { base.add(header_len + i * elem_len) };
-            match style {
-                PARTITION_STYLE_MBR => {
-                    // SAFETY: `mbr_type_off < elem_len`, reading a single `u8` avoids touching `bool` fields.
-                    let part_type = unsafe { *entry.add(mbr_type_off) };
-                    if part_type == PARTITION_LDM as u8 {
-                        return Ok(true);
-                    }
-                }
-                PARTITION_STYLE_GPT => {
-                    // SAFETY: `gpt_type_off + size_of::<GUID>() <= elem_len`.
-                    let part_guid = unsafe { std::ptr::read_unaligned(entry.add(gpt_type_off).cast::<GUID>()) };
-                    if guid_eq(part_guid, PARTITION_LDM_METADATA_GUID) || guid_eq(part_guid, PARTITION_LDM_DATA_GUID) {
-                        return Ok(true);
-                    }
-                }
-                _ => {}
-            }
-        }
-        return Ok(false);
-    }
-}
-
 /// # Safety
 ///
 /// `proxy` must be a valid non-null COM `IUnknown`-derived proxy pointer.
@@ -491,142 +370,166 @@ unsafe fn set_wmi_proxy_blanket(proxy: *mut c_void, label: &str) -> anyhow::Resu
     Ok(())
 }
 
-fn check_bitlocker_wmi(volume_guid: &str) -> anyhow::Result<bool> {
-    let _com = ComGuard::init()?;
+struct WmiBitLockerSession {
+    // Field order is load-bearing: release `IWbemServices` before `ComGuard` uninitializes COM.
+    services: Option<ComPtr<IWbemServices>>,
+    _com: ComGuard,
+}
 
-    let mut raw_locator: *mut c_void = null_mut();
-    // SAFETY: COM is initialized on this thread; `WbemLocator` and `IID_IWBEM_LOCATOR` are valid GUIDs.
-    let hr = unsafe {
-        CoCreateInstance(&WbemLocator, null_mut(), CLSCTX_INPROC_SERVER, &IID_IWBEM_LOCATOR, &mut raw_locator)
-    };
-    if hr < 0 {
-        bail!("CoCreateInstance(CLSID_WbemLocator) failed: {}", format_hresult(hr));
-    }
-    // SAFETY: `CoCreateInstance` succeeded and transferred one `IWbemLocator` reference.
-    let locator = unsafe { ComPtr::from_raw(raw_locator.cast::<IWbemLocator>()) }
-        .context("CoCreateInstance(CLSID_WbemLocator) returned null")?;
+impl WmiBitLockerSession {
+    fn connect() -> anyhow::Result<Self> {
+        let com = ComGuard::init()?;
 
-    let ns = BStr::new(r"ROOT\CIMV2\Security\MicrosoftVolumeEncryption")?;
-    let mut raw_services: *mut IWbemServices = null_mut();
-    // SAFETY: `locator` is a valid `IWbemLocator` pointer and `ns` is a valid `BSTR`.
-    let hr = unsafe {
-        let vtbl = (*locator.as_raw()).vtbl;
-        ((*vtbl).connect_server)(
-            locator.as_raw(),
-            ns.as_raw(),
-            null(),
-            null(),
-            null(),
-            0,
-            null(),
-            null_mut(),
-            &mut raw_services,
-        )
-    };
-    if hr == WBEM_E_INVALID_NAMESPACE {
-        log::info!(
-            "WMI namespace ROOT\\CIMV2\\Security\\MicrosoftVolumeEncryption unavailable (WBEM_E_INVALID_NAMESPACE); falling through to raw boot-sector check"
-        );
-        return Ok(false);
-    }
-    if hr < 0 {
-        bail!("IWbemLocator::ConnectServer(MicrosoftVolumeEncryption) failed: {}", format_hresult(hr));
-    }
-    // SAFETY: `ConnectServer` succeeded and transferred one `IWbemServices` reference.
-    let services = unsafe { ComPtr::from_raw(raw_services) }.context("ConnectServer returned null IWbemServices")?;
-    // SAFETY: `services` is a valid `IWbemServices` COM proxy.
-    unsafe { set_wmi_proxy_blanket(services.as_raw().cast(), "IWbemServices") }?;
-
-    // `volume_guid` is strictly validated as `\\?\Volume{36-hex-uuid}\` before formatting WQL.
-    let wql_escaped = volume_guid.replace('\\', r"\\");
-    let wql = BStr::new(&format!("SELECT * FROM Win32_EncryptableVolume WHERE DeviceID = '{wql_escaped}'"))?;
-    let lang = BStr::new("WQL")?;
-    let mut raw_enum: *mut IEnumWbemClassObject = null_mut();
-    // SAFETY: `services` is valid with proxy blanket set; `lang` and `wql` are valid `BSTR`s.
-    let hr = unsafe {
-        let vtbl = (*services.as_raw()).vtbl;
-        ((*vtbl).exec_query)(
-            services.as_raw(),
-            lang.as_raw(),
-            wql.as_raw(),
-            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-            null_mut(),
-            &mut raw_enum,
-        )
-    };
-    if hr < 0 {
-        bail!("WMI ExecQuery(Win32_EncryptableVolume) failed: {}", format_hresult(hr));
-    }
-    // SAFETY: `ExecQuery` succeeded and transferred one `IEnumWbemClassObject` reference.
-    let enumerator = unsafe { ComPtr::from_raw(raw_enum) }.context("ExecQuery returned null enumerator")?;
-    // SAFETY: `enumerator` is a separate WMI COM proxy requiring its own security blanket before `Next`.
-    unsafe { set_wmi_proxy_blanket(enumerator.as_raw().cast(), "IEnumWbemClassObject") }?;
-
-    let m_conversion = BStr::new("GetConversionStatus")?;
-    let m_protection = BStr::new("GetProtectionStatus")?;
-    let mut matched_any_row = false;
-
-    loop {
-        let mut raw_obj: *mut IWbemClassObject = null_mut();
-        let mut returned = 0u32;
-        // SAFETY: `enumerator` is a valid `IEnumWbemClassObject` pointer.
+        let mut raw_locator: *mut c_void = null_mut();
+        // SAFETY: COM is initialized on this thread; `WbemLocator` and `IID_IWBEM_LOCATOR` are valid GUIDs.
         let hr = unsafe {
-            let vtbl = (*enumerator.as_raw()).vtbl;
-            ((*vtbl).next)(enumerator.as_raw(), WBEM_INFINITE, 1, &mut raw_obj, &mut returned)
+            CoCreateInstance(&WbemLocator, null_mut(), CLSCTX_INPROC_SERVER, &IID_IWBEM_LOCATOR, &mut raw_locator)
         };
-        if hr == WBEM_S_FALSE || returned == 0 {
-            break;
+        if hr < 0 {
+            bail!("CoCreateInstance(CLSID_WbemLocator) failed: {}", format_hresult(hr));
+        }
+        // SAFETY: `CoCreateInstance` succeeded and transferred one `IWbemLocator` reference.
+        let locator = unsafe { ComPtr::from_raw(raw_locator.cast::<IWbemLocator>()) }
+            .context("CoCreateInstance(CLSID_WbemLocator) returned null")?;
+
+        let ns = BStr::new(r"ROOT\CIMV2\Security\MicrosoftVolumeEncryption")?;
+        let mut raw_services: *mut IWbemServices = null_mut();
+        // SAFETY: `locator` is a valid `IWbemLocator` pointer and `ns` is a valid `BSTR`.
+        let hr = unsafe {
+            let vtbl = (*locator.as_raw()).vtbl;
+            ((*vtbl).connect_server)(
+                locator.as_raw(),
+                ns.as_raw(),
+                null(),
+                null(),
+                null(),
+                0,
+                null(),
+                null_mut(),
+                &mut raw_services,
+            )
+        };
+        if hr == WBEM_E_INVALID_NAMESPACE {
+            log::info!(
+                "WMI namespace ROOT\\CIMV2\\Security\\MicrosoftVolumeEncryption unavailable (WBEM_E_INVALID_NAMESPACE); falling through to raw boot-sector check"
+            );
+            return Ok(Self { services: None, _com: com });
         }
         if hr < 0 {
-            bail!("IEnumWbemClassObject::Next failed: {}", format_hresult(hr));
+            bail!("IWbemLocator::ConnectServer(MicrosoftVolumeEncryption) failed: {}", format_hresult(hr));
         }
-        // SAFETY: `Next` returned `returned == 1` and transferred one `IWbemClassObject` reference.
-        let obj = unsafe { ComPtr::from_raw(raw_obj) }.context("WMI enumerator returned null object")?;
+        // SAFETY: `ConnectServer` succeeded and transferred one `IWbemServices` reference.
+        let services =
+            unsafe { ComPtr::from_raw(raw_services) }.context("ConnectServer returned null IWbemServices")?;
+        // SAFETY: `services` is a valid `IWbemServices` COM proxy.
+        unsafe { set_wmi_proxy_blanket(services.as_raw().cast(), "IWbemServices") }?;
+        Ok(Self { services: Some(services), _com: com })
+    }
 
-        // SAFETY: `w!("__PATH")` is a static NUL-terminated UTF-16 literal.
-        let path_var = unsafe { wmi_get(&obj, w!("__PATH"), "__PATH") }?;
-        let obj_path = path_var.as_bstr().context("Win32_EncryptableVolume.__PATH is not a non-null BSTR")?;
+    fn check_volume(&self, volume_guid: &str) -> anyhow::Result<bool> {
+        let Some(services) = &self.services else {
+            return Ok(false);
+        };
 
-        // SAFETY: `obj_path` points into live `path_var` and `w!("ConversionStatus")` is static UTF-16.
-        let conv = unsafe {
-            exec_wmi_u32_method(
-                &services,
-                obj_path,
-                &m_conversion,
-                "GetConversionStatus",
-                w!("ConversionStatus"),
-                volume_guid,
+        // `volume_guid` is strictly validated as `\\?\Volume{36-hex-uuid}\` before formatting WQL.
+        let wql_escaped = volume_guid.replace('\\', r"\\");
+        let wql = BStr::new(&format!("SELECT * FROM Win32_EncryptableVolume WHERE DeviceID = '{wql_escaped}'"))?;
+        let lang = BStr::new("WQL")?;
+        let mut raw_enum: *mut IEnumWbemClassObject = null_mut();
+        // SAFETY: `services` is valid with proxy blanket set; `lang` and `wql` are valid `BSTR`s.
+        let hr = unsafe {
+            let vtbl = (*services.as_raw()).vtbl;
+            ((*vtbl).exec_query)(
+                services.as_raw(),
+                lang.as_raw(),
+                wql.as_raw(),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                null_mut(),
+                &mut raw_enum,
             )
-        }?;
-        if conv != 0 {
-            bail!(
-                "refusing volume {volume_guid}: BitLocker encryption active or pending (ConversionStatus={conv}; includes Win11 clear-key Auto-DE)"
+        };
+        if hr < 0 {
+            bail!("WMI ExecQuery(Win32_EncryptableVolume) failed: {}", format_hresult(hr));
+        }
+        // SAFETY: `ExecQuery` succeeded and transferred one `IEnumWbemClassObject` reference.
+        let enumerator = unsafe { ComPtr::from_raw(raw_enum) }.context("ExecQuery returned null enumerator")?;
+        // SAFETY: `enumerator` is a separate WMI COM proxy requiring its own security blanket before `Next`.
+        unsafe { set_wmi_proxy_blanket(enumerator.as_raw().cast(), "IEnumWbemClassObject") }?;
+
+        let m_conversion = BStr::new("GetConversionStatus")?;
+        let m_protection = BStr::new("GetProtectionStatus")?;
+        let mut matched_any_row = false;
+
+        loop {
+            let mut raw_obj: *mut IWbemClassObject = null_mut();
+            let mut returned = 0u32;
+            // SAFETY: `enumerator` is a valid `IEnumWbemClassObject` pointer.
+            let hr = unsafe {
+                let vtbl = (*enumerator.as_raw()).vtbl;
+                ((*vtbl).next)(enumerator.as_raw(), WMI_NEXT_TIMEOUT_MS, 1, &mut raw_obj, &mut returned)
+            };
+            // Check `WBEM_S_TIMEDOUT` before `returned == 0` because it is a positive `S_*` status with 0 rows.
+            if hr == WBEM_S_TIMEDOUT {
+                bail!(
+                    "IEnumWbemClassObject::Next timed out after {WMI_NEXT_TIMEOUT_MS}ms querying BitLocker status for {volume_guid}"
+                );
+            }
+            if hr < 0 {
+                bail!("IEnumWbemClassObject::Next failed: {}", format_hresult(hr));
+            }
+            if hr == WBEM_S_FALSE || returned == 0 {
+                break;
+            }
+            // SAFETY: `Next` returned `returned == 1` and transferred one `IWbemClassObject` reference.
+            let obj = unsafe { ComPtr::from_raw(raw_obj) }.context("WMI enumerator returned null object")?;
+
+            // SAFETY: `w!("__PATH")` is a static NUL-terminated UTF-16 literal.
+            let path_var = unsafe { wmi_get(&obj, w!("__PATH"), "__PATH") }?;
+            let obj_path = path_var.as_bstr().context("Win32_EncryptableVolume.__PATH is not a non-null BSTR")?;
+
+            // SAFETY: `obj_path` points into live `path_var` and `w!("ConversionStatus")` is static UTF-16.
+            let conv = unsafe {
+                exec_wmi_u32_method(
+                    services,
+                    obj_path,
+                    &m_conversion,
+                    "GetConversionStatus",
+                    w!("ConversionStatus"),
+                    volume_guid,
+                )
+            }?;
+            if conv != 0 {
+                bail!(
+                    "refusing volume {volume_guid}: BitLocker encryption active or pending (ConversionStatus={conv}; includes Win11 clear-key Auto-DE)"
+                );
+            }
+
+            // SAFETY: `obj_path` points into live `path_var` and `w!("ProtectionStatus")` is static UTF-16.
+            let prot = unsafe {
+                exec_wmi_u32_method(
+                    services,
+                    obj_path,
+                    &m_protection,
+                    "GetProtectionStatus",
+                    w!("ProtectionStatus"),
+                    volume_guid,
+                )
+            }?;
+            if prot != 0 {
+                bail!(
+                    "refusing volume {volume_guid}: BitLocker protection is enabled or locked (ProtectionStatus={prot})"
+                );
+            }
+            matched_any_row = true;
+        }
+
+        if !matched_any_row {
+            log::warn!(
+                "WMI Win32_EncryptableVolume returned 0 rows for {volume_guid}; requiring raw boot-sector verification"
             );
         }
-
-        // SAFETY: `obj_path` points into live `path_var` and `w!("ProtectionStatus")` is static UTF-16.
-        let prot = unsafe {
-            exec_wmi_u32_method(
-                &services,
-                obj_path,
-                &m_protection,
-                "GetProtectionStatus",
-                w!("ProtectionStatus"),
-                volume_guid,
-            )
-        }?;
-        if prot != 0 {
-            bail!("refusing volume {volume_guid}: BitLocker protection is enabled or locked (ProtectionStatus={prot})");
-        }
-        matched_any_row = true;
+        Ok(matched_any_row)
     }
-
-    if !matched_any_row {
-        log::warn!(
-            "WMI Win32_EncryptableVolume returned 0 rows for {volume_guid}; requiring raw boot-sector verification"
-        );
-    }
-    Ok(matched_any_row)
 }
 
 /// # Safety
@@ -709,21 +612,9 @@ fn check_bitlocker_raw_boot_sector(volume_guid: &str, extent: DiskExtent) -> any
     let delta = (extent.starting_offset - aligned_off) as usize;
     let read_len = if delta == 0 { 4096usize } else { 8192usize };
 
-    let seek_pos = i64::try_from(aligned_off).context("partition offset overflows i64")?;
-    // SAFETY: `handle` is a valid synchronous disk handle.
-    let ok = unsafe { SetFilePointerEx(handle.as_raw(), seek_pos, null_mut(), FILE_BEGIN) };
-    if ok == 0 {
-        return Err(last_os_error()).with_context(|| format!("SetFilePointerEx({drive_path}, {aligned_off})"));
-    }
-
     let mut buf = PageAlignedBuf::new(read_len).context("allocating aligned boot-sector buffer")?;
-    let mut read_bytes = 0u32;
-    // SAFETY: `buf` is 64 KiB-aligned (`VirtualAlloc`) and `read_len` is a 4 KiB multiple.
-    let ok = unsafe { ReadFile(handle.as_raw(), buf.as_mut_ptr(), read_len as u32, &mut read_bytes, null_mut()) };
-    if ok == 0 {
-        return Err(last_os_error()).with_context(|| format!("ReadFile({drive_path} @ {aligned_off})"));
-    }
-    if (read_bytes as usize) < delta + 11 {
+    let read_bytes = read_aligned(&handle, &drive_path, aligned_off, &mut buf, read_len)?;
+    if read_bytes < delta + 11 {
         bail!("{drive_path}: short boot-sector read ({read_bytes} bytes at offset {aligned_off})");
     }
     if &buf.as_slice()[delta + 3..delta + 11] == FVE_SIGNATURE {
@@ -806,64 +697,71 @@ fn send_scsi_security_protocol_in(
     handle: &OwnedHandle,
     dma_buf: &mut PageAlignedBuf,
 ) -> anyhow::Result<PassthroughOutcome> {
-    dma_buf.as_mut_slice().fill(0);
-    let mut req = SptdWithSense {
-        sptd: SCSI_PASS_THROUGH_DIRECT {
-            Length: size_of::<SCSI_PASS_THROUGH_DIRECT>() as u16,
-            CdbLength: 12,
-            SenseInfoLength: 64,
-            DataIn: SCSI_IOCTL_DATA_IN as u8,
-            DataTransferLength: OPAL_DISCOVERY_BYTES as u32,
-            TimeOutValue: 10,
-            DataBuffer: dma_buf.as_mut_ptr().cast(),
-            SenseInfoOffset: offset_of!(SptdWithSense, sense) as u32,
-            ..Default::default()
-        },
-        sense: [0u8; 64],
-    };
-    // SPC-4 SECURITY PROTOCOL IN (0xA2), protocol 0x01 (TCG), ComID 0x0001, INC_512=0, len=2048 BE.
-    req.sptd.Cdb[0] = SCSI_OP_SECURITY_PROTOCOL_IN;
-    req.sptd.Cdb[1] = TCG_SECURITY_PROTOCOL;
-    req.sptd.Cdb[2] = 0x00;
-    req.sptd.Cdb[3] = 0x01;
-    let alloc_be = (OPAL_DISCOVERY_BYTES as u32).to_be_bytes();
-    req.sptd.Cdb[6..10].copy_from_slice(&alloc_be);
+    for attempt in 0..2 {
+        dma_buf.as_mut_slice().fill(0);
+        let mut req = SptdWithSense {
+            sptd: SCSI_PASS_THROUGH_DIRECT {
+                Length: size_of::<SCSI_PASS_THROUGH_DIRECT>() as u16,
+                CdbLength: 12,
+                SenseInfoLength: 64,
+                DataIn: SCSI_IOCTL_DATA_IN as u8,
+                DataTransferLength: OPAL_DISCOVERY_BYTES as u32,
+                TimeOutValue: 10,
+                DataBuffer: dma_buf.as_mut_ptr().cast(),
+                SenseInfoOffset: offset_of!(SptdWithSense, sense) as u32,
+                ..Default::default()
+            },
+            sense: [0u8; 64],
+        };
+        // SPC-4 SECURITY PROTOCOL IN (0xA2), protocol 0x01 (TCG), ComID 0x0001, INC_512=0, len=2048 BE.
+        req.sptd.Cdb[0] = SCSI_OP_SECURITY_PROTOCOL_IN;
+        req.sptd.Cdb[1] = TCG_SECURITY_PROTOCOL;
+        req.sptd.Cdb[2] = 0x00;
+        req.sptd.Cdb[3] = 0x01;
+        let alloc_be = (OPAL_DISCOVERY_BYTES as u32).to_be_bytes();
+        req.sptd.Cdb[6..10].copy_from_slice(&alloc_be);
 
-    // SAFETY: `req` contains `SCSI_PASS_THROUGH_DIRECT` followed by its 64-byte sense buffer at `SenseInfoOffset`,
-    // and `DataBuffer` points to `dma_buf` aligned to the adapter's `AlignmentMask` (>= 4 KiB).
-    if let Err((err, _)) = unsafe {
-        device_io_control(
-            handle,
-            None,
-            IOCTL_SCSI_PASS_THROUGH_DIRECT,
-            (&raw const req).cast(),
-            size_of::<SptdWithSense>() as u32,
-            (&raw mut req).cast(),
-            size_of::<SptdWithSense>() as u32,
-        )
-    } {
-        if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_IO_DEVICE) {
-            return Ok(PassthroughOutcome::Unsupported);
-        }
-        return Err(win32_io_error(err)).context("IOCTL_SCSI_PASS_THROUGH_DIRECT(SECURITY PROTOCOL IN)");
-    }
-
-    match req.sptd.ScsiStatus {
-        SCSI_STATUS_GOOD => {
-            Ok(PassthroughOutcome::Data((req.sptd.DataTransferLength as usize).min(OPAL_DISCOVERY_BYTES)))
-        }
-        SCSI_STATUS_CHECK_CONDITION => {
-            let sk = scsi_sense_key(&req.sense);
-            if sk == Some(SCSI_SENSE_ILLEGAL_REQUEST) {
+        // SAFETY: `req` contains `SCSI_PASS_THROUGH_DIRECT` followed by its 64-byte sense buffer at `SenseInfoOffset`,
+        // and `DataBuffer` points to `dma_buf` aligned to the adapter's `AlignmentMask` (>= 4 KiB).
+        if let Err((err, _)) = unsafe {
+            device_io_control(
+                handle,
+                None,
+                IOCTL_SCSI_PASS_THROUGH_DIRECT,
+                (&raw const req).cast(),
+                size_of::<SptdWithSense>() as u32,
+                (&raw mut req).cast(),
+                size_of::<SptdWithSense>() as u32,
+            )
+        } {
+            if matches!(err, ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_IO_DEVICE) {
                 return Ok(PassthroughOutcome::Unsupported);
             }
-            bail!(
-                "SCSI SECURITY PROTOCOL IN returned CHECK CONDITION (sense_key={sk:?}, sense[0..4]={:02X?})",
-                &req.sense[..4]
-            );
+            return Err(win32_io_error(err)).context("IOCTL_SCSI_PASS_THROUGH_DIRECT(SECURITY PROTOCOL IN)");
         }
-        other => bail!("SCSI SECURITY PROTOCOL IN returned unexpected SCSI status 0x{other:02X}"),
+
+        match req.sptd.ScsiStatus {
+            SCSI_STATUS_GOOD => {
+                return Ok(PassthroughOutcome::Data((req.sptd.DataTransferLength as usize).min(OPAL_DISCOVERY_BYTES)));
+            }
+            SCSI_STATUS_CHECK_CONDITION => {
+                let sk = scsi_sense_key(&req.sense);
+                if sk == Some(SCSI_SENSE_ILLEGAL_REQUEST) {
+                    return Ok(PassthroughOutcome::Unsupported);
+                }
+                // Transient UNIT ATTENTION (e.g. bus reset / power-on) clears on retry per SPC-4.
+                if sk == Some(SCSI_SENSE_UNIT_ATTENTION) && attempt == 0 {
+                    continue;
+                }
+                bail!(
+                    "SCSI SECURITY PROTOCOL IN returned CHECK CONDITION (sense_key={sk:?}, sense[0..4]={:02X?})",
+                    &req.sense[..4]
+                );
+            }
+            other => bail!("SCSI SECURITY PROTOCOL IN returned unexpected SCSI status 0x{other:02X}"),
+        }
     }
+    unreachable!("loop always returns on attempt 1")
 }
 
 #[allow(non_upper_case_globals)]
@@ -922,10 +820,11 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
     for &disk_number in &unique_disks {
         let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
         let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
-        let (bus_type, removable) = query_storage_device_bus(&ro_handle, disk_number)?;
+        let (bus_type, removable) =
+            query_storage_bus(&ro_handle).with_context(|| format!("querying storage bus for {drive_path}"))?;
         check_bus_type(disk_number, bus_type, removable)?;
         let alignment = query_adapter_alignment(&ro_handle);
-        if detect_dynamic_disk(&ro_handle, disk_number)? {
+        if is_dynamic_disk(&ro_handle, disk_number)? {
             is_dynamic = true;
         }
         disk_info.push((disk_number, bus_type, alignment));
@@ -933,7 +832,8 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
 
     // Layer 1 (WMI COM) + Layer 2 (raw boot sector below `fvevol` for single-extent basic volumes).
     // Fail closed if WMI could not verify a dynamic or multi-extent volume.
-    let wmi_checked = check_bitlocker_wmi(&volume_guid)?;
+    let wmi = WmiBitLockerSession::connect()?;
+    let wmi_checked = wmi.check_volume(&volume_guid)?;
     if !is_dynamic && extents.len() == 1 {
         check_bitlocker_raw_boot_sector(&volume_guid, extents[0])?;
     } else if !wmi_checked {
@@ -953,18 +853,20 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
 pub fn check_disk_bus_non_removable(disk_number: u32) -> anyhow::Result<()> {
     let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
     let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
-    let (bus_type, removable) = query_storage_device_bus(&ro_handle, disk_number)?;
+    let (bus_type, removable) =
+        query_storage_bus(&ro_handle).with_context(|| format!("querying storage bus for {drive_path}"))?;
     check_bus_type(disk_number, bus_type, removable)
 }
 
 pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -> anyhow::Result<()> {
     let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
     let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
-    let (bus_type, removable) = query_storage_device_bus(&ro_handle, disk_number)?;
+    let (bus_type, removable) =
+        query_storage_bus(&ro_handle).with_context(|| format!("querying storage bus for {drive_path}"))?;
     check_bus_type(disk_number, bus_type, removable)?;
     let alignment = query_adapter_alignment(&ro_handle);
 
-    let is_dynamic = probed.info.is_dynamic || detect_dynamic_disk(&ro_handle, disk_number)?;
+    let is_dynamic = probed.info.is_dynamic;
     if is_dynamic && !is_system_disk {
         bail!(
             "refusing {drive_path}: Windows Dynamic Disks (LDM) cannot be backed up as Disk sources \
@@ -980,13 +882,18 @@ pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -
         }
     }
 
+    let mut wmi: Option<WmiBitLockerSession> = None;
     for vol in &probed.volumes {
         if skip_vol_offsets.contains(&vol.starting_offset) {
             continue;
         }
         let canon = normalize_volume(&vol.volume_guid)?;
         if checked_wmi_guids.insert(canon.clone()) {
-            let wmi_checked = check_bitlocker_wmi(&canon)?;
+            let session = match &wmi {
+                Some(s) => s,
+                None => wmi.insert(WmiBitLockerSession::connect()?),
+            };
+            let wmi_checked = session.check_volume(&canon)?;
             if vol.multi_extent && !wmi_checked {
                 bail!(
                     "refusing {drive_path}: BitLocker WMI could not verify multi-extent volume {canon} and raw boot-sector fallback is only valid for single-extent volumes"

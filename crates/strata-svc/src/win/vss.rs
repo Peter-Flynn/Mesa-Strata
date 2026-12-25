@@ -4,11 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::fmt;
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows_sys::core::{BSTR, GUID, HRESULT, w};
@@ -22,7 +25,14 @@ const VSS_OBJECT_SNAPSHOT_SET: i32 = 2;
 const VSS_S_ASYNC_PENDING: HRESULT = 0x0004_2309_u32 as HRESULT;
 const VSS_S_ASYNC_FINISHED: HRESULT = 0x0004_230A_u32 as HRESULT;
 const VSS_S_ASYNC_CANCELLED: HRESULT = 0x0004_230B_u32 as HRESULT;
+const VSS_E_OBJECT_NOT_FOUND: HRESULT = 0x8004_2308_u32 as HRESULT;
+const VSS_E_VOLUME_NOT_SUPPORTED: HRESULT = 0x8004_230C_u32 as HRESULT;
+const VSS_E_VOLUME_NOT_SUPPORTED_BY_PROVIDER: HRESULT = 0x8004_230E_u32 as HRESULT;
 const VSS_ASYNC_POLL_MS: u32 = 1_000;
+const VSS_PHASE_TIMEOUT: Duration = Duration::from_secs(600);
+const VSS_COMPLETE_TIMEOUT: Duration = Duration::from_secs(60);
+const VSS_CANCEL_DRAIN_POLL_MS: u32 = 500;
+const VSS_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const GUID_NULL: GUID = GUID::from_u128(0);
 
@@ -156,13 +166,12 @@ const _: () = {
 type CreateVssBackupComponentsFn = unsafe extern "system" fn(*mut *mut IVssBackupComponents) -> HRESULT;
 type VssFreeSnapshotPropertiesFn = unsafe extern "system" fn(*mut VSS_SNAPSHOT_PROP);
 
-struct RawModule(HMODULE);
+struct TempModule(HMODULE);
 
-impl Drop for RawModule {
+impl Drop for TempModule {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` is a valid module handle from `LoadLibraryExW`, freed once after
-            // all VSS COM objects drop (enforced by `VssSnapshot` field declaration order).
+            // SAFETY: Only reached on export-lookup failure before pinning `vssapi.dll` for the process.
             unsafe {
                 FreeLibrary(self.0);
             }
@@ -170,13 +179,28 @@ impl Drop for RawModule {
     }
 }
 
+#[derive(Clone, Copy)]
 struct VssApiLib {
-    _module: RawModule,
     create_bc: CreateVssBackupComponentsFn,
     free_props: VssFreeSnapshotPropertiesFn,
 }
 
+// SAFETY: `VssApiLib` stores function pointers into `vssapi.dll`, which is loaded once for the
+// lifetime of the process and never unloaded.
+unsafe impl Send for VssApiLib {}
+// SAFETY: Same as `Send`: `vssapi.dll` stays mapped for the lifetime of the process.
+unsafe impl Sync for VssApiLib {}
+
+static VSS_API_LIB: OnceLock<Result<VssApiLib, String>> = OnceLock::new();
+
 impl VssApiLib {
+    fn get() -> anyhow::Result<Self> {
+        match VSS_API_LIB.get_or_init(|| Self::load().map_err(|e| format!("{e:#}"))) {
+            Ok(lib) => Ok(*lib),
+            Err(msg) => bail!("{msg}"),
+        }
+    }
+
     fn load() -> anyhow::Result<Self> {
         // SAFETY: `w!("vssapi.dll")` is a static NUL-terminated UTF-16 string and `hFile` is null
         // as required by `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
@@ -184,7 +208,7 @@ impl VssApiLib {
         if module.is_null() {
             return Err(last_os_error()).context("LoadLibraryExW(vssapi.dll)");
         }
-        let guard = RawModule(module);
+        let guard = TempModule(module);
 
         // SAFETY: `guard.0` is a loaded `vssapi.dll` handle and the symbol name is NUL-terminated ASCII.
         let create_raw = unsafe { GetProcAddress(guard.0, c"CreateVssBackupComponentsInternal".as_ptr().cast()) }
@@ -200,8 +224,34 @@ impl VssApiLib {
         // signature matching `VssFreeSnapshotPropertiesFn`.
         let free_props: VssFreeSnapshotPropertiesFn = unsafe { std::mem::transmute(free_raw) };
 
-        Ok(Self { _module: guard, create_bc, free_props })
+        // Pin `vssapi.dll` for the lifetime of the process so COM proxies never outlive the DLL.
+        std::mem::forget(guard);
+        Ok(Self { create_bc, free_props })
     }
+}
+
+#[derive(Debug)]
+struct VssHrError {
+    label: String,
+    hr: HRESULT,
+}
+
+impl fmt::Display for VssHrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VSS {} failed with HRESULT {}", self.label, format_hresult(self.hr))
+    }
+}
+
+impl std::error::Error for VssHrError {}
+
+pub fn is_vss_volume_not_supported(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<VssHrError>())
+        .is_some_and(|e| matches!(e.hr, VSS_E_VOLUME_NOT_SUPPORTED | VSS_E_VOLUME_NOT_SUPPORTED_BY_PROVIDER))
+}
+
+fn is_vss_object_not_found(err: &anyhow::Error) -> bool {
+    err.chain().find_map(|c| c.downcast_ref::<VssHrError>()).is_some_and(|e| e.hr == VSS_E_OBJECT_NOT_FOUND)
 }
 
 struct SnapshotPropGuard {
@@ -212,7 +262,7 @@ struct SnapshotPropGuard {
 impl Drop for SnapshotPropGuard {
     fn drop(&mut self) {
         // SAFETY: `self.prop` was initialized by `GetSnapshotProperties`, and `self.free_fn` points
-        // into the still-loaded `vssapi.dll` owned by `VssSnapshot._lib`.
+        // into the permanently loaded `vssapi.dll`.
         unsafe {
             (self.free_fn)(&mut self.prop);
         }
@@ -221,12 +271,17 @@ impl Drop for SnapshotPropGuard {
 
 struct WriterMetadataGuard<'a> {
     bc: &'a ComPtr<IVssBackupComponents>,
+    settled: bool,
 }
 
 impl Drop for WriterMetadataGuard<'_> {
     fn drop(&mut self) {
+        if !self.settled {
+            log::warn!("skipping VSS FreeWriterMetadata because GatherWriterMetadata did not settle");
+            return;
+        }
         // SAFETY: `self.bc` is a live `IVssBackupComponents` COM pointer whose vtable slot layout
-        // is compile-time asserted against `vsbackup.h`.
+        // is compile-time asserted against `vsbackup.h`, and `GatherWriterMetadata` has settled.
         unsafe {
             let vtbl = (*self.bc.as_raw()).vtbl;
             ((*vtbl).free_writer_metadata)(self.bc.as_raw());
@@ -236,28 +291,66 @@ impl Drop for WriterMetadataGuard<'_> {
 
 fn check_hr(hr: HRESULT, label: &str) -> anyhow::Result<()> {
     if hr < 0 {
-        bail!("VSS {label} failed with HRESULT {}", format_hresult(hr));
+        return Err(anyhow::Error::new(VssHrError { label: label.to_string(), hr }));
     }
     Ok(())
 }
 
-fn wait_vss_async(async_obj: ComPtr<IVssAsync>, cancel: &AtomicBool, step: &str) -> anyhow::Result<()> {
+fn cancel_and_drain_async(async_obj: &ComPtr<IVssAsync>) -> bool {
+    // SAFETY: `async_obj` is a live `IVssAsync` COM pointer with compile-time asserted `cancel` slot.
+    unsafe {
+        let vtbl = (*async_obj.as_raw()).vtbl;
+        ((*vtbl).cancel)(async_obj.as_raw());
+    }
+    let deadline = Instant::now() + VSS_CANCEL_DRAIN_TIMEOUT;
+    loop {
+        // SAFETY: `async_obj` is a live `IVssAsync` COM pointer with compile-time asserted `wait` slot.
+        let wait_hr = unsafe {
+            let vtbl = (*async_obj.as_raw()).vtbl;
+            ((*vtbl).wait)(async_obj.as_raw(), VSS_CANCEL_DRAIN_POLL_MS)
+        };
+        let mut status_hr: HRESULT = 0;
+        // SAFETY: `async_obj` is a live `IVssAsync` COM pointer and `status_hr` is a writable stack local.
+        let query_hr = unsafe {
+            let vtbl = (*async_obj.as_raw()).vtbl;
+            ((*vtbl).query_status)(async_obj.as_raw(), &mut status_hr, null_mut())
+        };
+        if wait_hr >= 0 && query_hr >= 0 && status_hr != VSS_S_ASYNC_PENDING {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
+fn wait_vss_async(
+    async_obj: ComPtr<IVssAsync>,
+    cancel: &AtomicBool,
+    step: &str,
+    timeout: Duration,
+) -> Result<(), (anyhow::Error, bool)> {
+    let deadline = Instant::now() + timeout;
     loop {
         if cancel.load(Ordering::Acquire) {
-            // SAFETY: `async_obj` is a live `IVssAsync` COM pointer with compile-time asserted `cancel` slot.
-            unsafe {
-                let vtbl = (*async_obj.as_raw()).vtbl;
-                ((*vtbl).cancel)(async_obj.as_raw());
-            }
-            bail!("VSS {step} cancelled");
+            let settled = cancel_and_drain_async(&async_obj);
+            return Err((anyhow!("VSS {step} cancelled"), settled));
         }
+        let now = Instant::now();
+        if now >= deadline {
+            let settled = cancel_and_drain_async(&async_obj);
+            return Err((anyhow!("VSS {step} timed out after {}s", timeout.as_secs()), settled));
+        }
+        let wait_ms = (deadline - now).as_millis().clamp(1, u128::from(VSS_ASYNC_POLL_MS)) as u32;
 
         // SAFETY: `async_obj` is a live `IVssAsync` COM pointer with compile-time asserted `wait` slot.
         let wait_hr = unsafe {
             let vtbl = (*async_obj.as_raw()).vtbl;
-            ((*vtbl).wait)(async_obj.as_raw(), VSS_ASYNC_POLL_MS)
+            ((*vtbl).wait)(async_obj.as_raw(), wait_ms)
         };
-        check_hr(wait_hr, &format!("{step}::Wait"))?;
+        if let Err(err) = check_hr(wait_hr, &format!("{step}::Wait")) {
+            return Err((err, false));
+        }
 
         let mut status_hr: HRESULT = 0;
         // SAFETY: `async_obj` is a live `IVssAsync` COM pointer, `status_hr` is a writable stack
@@ -266,7 +359,9 @@ fn wait_vss_async(async_obj: ComPtr<IVssAsync>, cancel: &AtomicBool, step: &str)
             let vtbl = (*async_obj.as_raw()).vtbl;
             ((*vtbl).query_status)(async_obj.as_raw(), &mut status_hr, null_mut())
         };
-        check_hr(query_hr, &format!("{step}::QueryStatus"))?;
+        if let Err(err) = check_hr(query_hr, &format!("{step}::QueryStatus")) {
+            return Err((err, false));
+        }
 
         if status_hr == VSS_S_ASYNC_PENDING {
             continue;
@@ -275,10 +370,37 @@ fn wait_vss_async(async_obj: ComPtr<IVssAsync>, cancel: &AtomicBool, step: &str)
             return Ok(());
         }
         if status_hr == VSS_S_ASYNC_CANCELLED {
-            bail!("VSS {step} reported VSS_S_ASYNC_CANCELLED");
+            return Err((anyhow!("VSS {step} reported VSS_S_ASYNC_CANCELLED"), true));
         }
-        bail!("VSS {step} failed asynchronously with HRESULT {}", format_hresult(status_hr));
+        return Err((anyhow::Error::new(VssHrError { label: format!("{step} (async)"), hr: status_hr }), true));
     }
+}
+
+fn run_vss_async_settled(
+    bc: &ComPtr<IVssBackupComponents>,
+    method: fn(
+        &IVssBackupComponentsVtbl,
+    ) -> unsafe extern "system" fn(*mut IVssBackupComponents, *mut *mut IVssAsync) -> HRESULT,
+    cancel: &AtomicBool,
+    step: &str,
+    timeout: Duration,
+) -> Result<(), (anyhow::Error, bool)> {
+    let mut raw_async: *mut IVssAsync = null_mut();
+    // SAFETY: `bc` is a live `IVssBackupComponents` COM pointer, `method` selects a compile-time
+    // asserted vtable slot, and `raw_async` is a writable out-pointer.
+    let hr = unsafe {
+        let vtbl = &*(*bc.as_raw()).vtbl;
+        (method(vtbl))(bc.as_raw(), &mut raw_async)
+    };
+    if let Err(err) = check_hr(hr, step) {
+        return Err((err, true));
+    }
+    // SAFETY: `step` succeeded and transferred one owned `IVssAsync` COM reference (inherits `IUnknown`).
+    let async_obj = match unsafe { ComPtr::from_raw(raw_async) } {
+        Some(obj) => obj,
+        None => return Err((anyhow!("{step} returned null IVssAsync"), true)),
+    };
+    wait_vss_async(async_obj, cancel, step, timeout)
 }
 
 fn run_vss_async(
@@ -288,33 +410,23 @@ fn run_vss_async(
     ) -> unsafe extern "system" fn(*mut IVssBackupComponents, *mut *mut IVssAsync) -> HRESULT,
     cancel: &AtomicBool,
     step: &str,
+    timeout: Duration,
 ) -> anyhow::Result<()> {
-    let mut raw_async: *mut IVssAsync = null_mut();
-    // SAFETY: `bc` is a live `IVssBackupComponents` COM pointer, `method` selects a compile-time
-    // asserted vtable slot, and `raw_async` is a writable out-pointer.
-    let hr = unsafe {
-        let vtbl = &*(*bc.as_raw()).vtbl;
-        (method(vtbl))(bc.as_raw(), &mut raw_async)
-    };
-    check_hr(hr, step)?;
-    // SAFETY: `step` succeeded and transferred one owned `IVssAsync` COM reference (inherits `IUnknown`).
-    let async_obj =
-        unsafe { ComPtr::from_raw(raw_async) }.with_context(|| format!("{step} returned null IVssAsync"))?;
-    wait_vss_async(async_obj, cancel, step)
+    run_vss_async_settled(bc, method, cancel, step, timeout).map_err(|(err, _)| err)
 }
 
 /// RAII VSS snapshot guard.
 ///
 /// Field declaration order is load-bearing: `Drop::drop` runs `AbortBackup` and `DeleteSnapshots`
-/// while `bc`, `_com`, and `_lib` are all live, then Rust drops `bc` before `_com` and `_lib` so
-/// `vssapi.dll` is never unloaded while `IVssBackupComponents` is still referenced.
+/// while `bc` and `_com` are live, then Rust drops `bc` before `_com` releases the COM apartment.
 pub struct VssSnapshot {
     bc: ComPtr<IVssBackupComponents>,
     snapshot_set_id: Option<GUID>,
+    do_snapshot_started: bool,
     device_objects: BTreeMap<String, String>,
     completed: bool,
+    free_props: VssFreeSnapshotPropertiesFn,
     _com: ComGuard,
-    _lib: VssApiLib,
 }
 
 impl VssSnapshot {
@@ -348,7 +460,7 @@ impl VssSnapshot {
         let opt_lower: BTreeSet<String> = optional_guids.iter().map(|s| s.to_ascii_lowercase()).collect();
 
         let com = ComGuard::init()?;
-        let lib = VssApiLib::load()?;
+        let lib = VssApiLib::get()?;
 
         let mut raw_bc: *mut IVssBackupComponents = null_mut();
         // SAFETY: COM MTA is initialized by `com`, `lib.create_bc` is `CreateVssBackupComponentsInternal`,
@@ -383,8 +495,20 @@ impl VssSnapshot {
         check_hr(hr, "SetBackupState(VSS_BT_COPY)")?;
 
         {
-            let _free_guard = WriterMetadataGuard { bc: &bc };
-            run_vss_async(&bc, |v| v.gather_writer_metadata, cancel, "GatherWriterMetadata")?;
+            let mut free_guard = WriterMetadataGuard { bc: &bc, settled: false };
+            match run_vss_async_settled(
+                &bc,
+                |v| v.gather_writer_metadata,
+                cancel,
+                "GatherWriterMetadata",
+                VSS_PHASE_TIMEOUT,
+            ) {
+                Ok(()) => free_guard.settled = true,
+                Err((err, settled)) => {
+                    free_guard.settled = settled;
+                    return Err(err);
+                }
+            }
         }
 
         let mut snap_set_id = GUID_NULL;
@@ -396,14 +520,16 @@ impl VssSnapshot {
         check_hr(hr, "StartSnapshotSet")?;
 
         // Construct RAII guard immediately after `StartSnapshotSet` so any error or cancellation
-        // during Add/Prepare/Do/GetProperties still invokes `AbortBackup` and `DeleteSnapshots`.
+        // during Add/Prepare/Do/GetProperties invokes `AbortBackup` (and `DeleteSnapshots` once
+        // `DoSnapshotSet` has started).
         let mut snap = Self {
             bc,
             snapshot_set_id: Some(snap_set_id),
+            do_snapshot_started: false,
             device_objects: BTreeMap::new(),
             completed: false,
+            free_props: lib.free_props,
             _com: com,
-            _lib: lib,
         };
 
         let mut added: Vec<(String, GUID)> = Vec::with_capacity(deduped.len());
@@ -445,12 +571,12 @@ impl VssSnapshot {
             return Ok(snap);
         }
 
-        run_vss_async(&snap.bc, |v| v.prepare_for_backup, cancel, "PrepareForBackup")?;
-        run_vss_async(&snap.bc, |v| v.do_snapshot_set, cancel, "DoSnapshotSet")?;
+        run_vss_async(&snap.bc, |v| v.prepare_for_backup, cancel, "PrepareForBackup", VSS_PHASE_TIMEOUT)?;
+        snap.do_snapshot_started = true;
+        run_vss_async(&snap.bc, |v| v.do_snapshot_set, cancel, "DoSnapshotSet", VSS_PHASE_TIMEOUT)?;
 
         for (canon_key, snap_id) in added {
-            let mut prop_guard =
-                SnapshotPropGuard { prop: VSS_SNAPSHOT_PROP::default(), free_fn: snap._lib.free_props };
+            let mut prop_guard = SnapshotPropGuard { prop: VSS_SNAPSHOT_PROP::default(), free_fn: snap.free_props };
             // SAFETY: `snap.bc` is live, `VssId(snap_id)` enforces Win64 16-byte stack alignment, and
             // `prop_guard.prop` is a writable `VSS_SNAPSHOT_PROP` freed on drop.
             let hr = unsafe {
@@ -479,27 +605,33 @@ impl VssSnapshot {
         self.device_objects.get(&vol_guid_trailing_slash.to_ascii_lowercase()).map(String::as_str)
     }
 
-    pub fn device_objects(&self) -> &BTreeMap<String, String> {
-        &self.device_objects
-    }
-
     pub fn complete(mut self) -> anyhow::Result<()> {
         if self.completed {
             return Ok(());
         }
         let never_cancel = AtomicBool::new(false);
-        let res = run_vss_async(&self.bc, |v| v.backup_complete, &never_cancel, "BackupComplete");
+        let res = run_vss_async(&self.bc, |v| v.backup_complete, &never_cancel, "BackupComplete", VSS_COMPLETE_TIMEOUT);
         self.completed = true;
+        self.cleanup_snapshot_set("post-BackupComplete");
+        res
+    }
 
+    fn cleanup_snapshot_set(&mut self, context: &str) {
+        if !self.do_snapshot_started {
+            self.snapshot_set_id = None;
+            return;
+        }
         if let Some(set_id) = self.snapshot_set_id.take()
             && let Err(e) = self.delete_snapshot_set(set_id)
         {
             // Auto-release `VSS_CTX_BACKUP` snapshots may already be released after `BackupComplete`
-            // (`VSS_E_OBJECT_NOT_FOUND`), so log cleanup errors without failing a committed backup.
-            log::warn!("post-BackupComplete VSS DeleteSnapshots warning: {e}");
+            // or `AbortBackup` (`VSS_E_OBJECT_NOT_FOUND`).
+            if is_vss_object_not_found(&e) {
+                log::debug!("{context} VSS DeleteSnapshots: snapshot set already released ({e})");
+            } else {
+                log::warn!("{context} VSS DeleteSnapshots warning: {e}");
+            }
         }
-
-        res
     }
 
     fn delete_snapshot_set(&self, set_id: GUID) -> anyhow::Result<()> {
@@ -526,7 +658,7 @@ impl Drop for VssSnapshot {
     fn drop(&mut self) {
         if !self.completed {
             // SAFETY: `self.bc` is still live because `Drop::drop` runs before struct fields
-            // (`bc`, `_com`, `_lib`) are dropped.
+            // (`bc`, `_com`) are dropped.
             let hr = unsafe {
                 let vtbl = (*self.bc.as_raw()).vtbl;
                 ((*vtbl).abort_backup)(self.bc.as_raw())
@@ -536,10 +668,6 @@ impl Drop for VssSnapshot {
             }
             self.completed = true;
         }
-        if let Some(set_id) = self.snapshot_set_id.take()
-            && let Err(e) = self.delete_snapshot_set(set_id)
-        {
-            log::warn!("VSS DeleteSnapshots during Drop failed: {e}");
-        }
+        self.cleanup_snapshot_set("Drop");
     }
 }

@@ -35,65 +35,21 @@ impl BlockMask {
         if logical_size == 0 || block_size == 0 {
             return Self::empty(0);
         }
-        let n_blocks = block_count(logical_size, block_size);
-        let mut mask = Self::empty(n_blocks);
-        if bytes.is_empty() {
-            return mask;
-        }
-
-        if block_size == STRATA_CBT_BLOCK_SIZE {
-            for (word_idx, dst) in mask.words.iter_mut().enumerate() {
-                let start = word_idx * 8;
-                if start >= bytes.len() {
-                    break;
-                }
-                let end = (start + 8).min(bytes.len());
-                let mut raw = [0u8; 8];
-                raw[..end - start].copy_from_slice(&bytes[start..end]);
-                *dst = u64::from_le_bytes(raw);
-            }
-            mask.clear_tail_bits();
-            return mask;
-        }
-
-        // Clamp strictly to CBT 64 KiB blocks covering `logical_size` before scaling so trailing
-        // padding bits in the final 64-bit driver word cannot taint the final scaled block.
-        let cbt_bs = u64::from(STRATA_CBT_BLOCK_SIZE);
-        let cbt_blocks = block_count(logical_size, STRATA_CBT_BLOCK_SIZE);
-        let max_bits = (bytes.len() as u64).saturating_mul(8);
-        let limit_cbt = cbt_blocks.min(max_bits);
-        let scale_down = block_size > STRATA_CBT_BLOCK_SIZE && block_size.is_multiple_of(STRATA_CBT_BLOCK_SIZE);
-        let ratio = u64::from(block_size / STRATA_CBT_BLOCK_SIZE);
-        let bs = u64::from(block_size);
-
-        for (byte_idx, &byte) in bytes.iter().enumerate() {
-            if byte == 0 {
-                continue;
-            }
-            let base_bit = (byte_idx as u64) * 8;
-            if base_bit >= limit_cbt {
+        let mut mask64 = Self::empty(block_count(logical_size, STRATA_CBT_BLOCK_SIZE));
+        for (word_idx, dst) in mask64.words.iter_mut().enumerate() {
+            let start = word_idx * 8;
+            if start >= bytes.len() {
                 break;
             }
-            let mut rem = byte;
-            while rem != 0 {
-                let tz = u64::from(rem.trailing_zeros());
-                rem &= rem - 1;
-                let cbt_idx = base_bit + tz;
-                if cbt_idx >= limit_cbt {
-                    break;
-                }
-                if scale_down {
-                    mask.set(cbt_idx / ratio);
-                } else {
-                    let byte_start = cbt_idx * cbt_bs;
-                    let byte_end = byte_start.saturating_add(cbt_bs).min(logical_size);
-                    let first_blk = byte_start / bs;
-                    let last_blk = (byte_end - 1) / bs;
-                    mask.set_range(first_blk, last_blk.saturating_add(1));
-                }
-            }
+            let end = (start + 8).min(bytes.len());
+            let mut raw = [0u8; 8];
+            raw[..end - start].copy_from_slice(&bytes[start..end]);
+            *dst = u64::from_le_bytes(raw);
         }
-        mask
+        // Clamp strictly to CBT 64 KiB blocks covering `logical_size` before scaling so trailing
+        // padding bits in the final 64-bit driver word cannot taint the final scaled block.
+        mask64.clear_tail_bits();
+        if block_size == STRATA_CBT_BLOCK_SIZE { mask64 } else { mask64.scale_from_64k(logical_size, block_size) }
     }
 
     pub fn from_ntfs_volume_bitmap(
@@ -243,29 +199,14 @@ impl BlockMask {
     }
 
     pub fn set_range(&mut self, start_block: u64, end_block_exclusive: u64) {
-        let start = start_block.min(self.block_count);
-        let end = end_block_exclusive.min(self.block_count);
-        if start >= end {
-            return;
-        }
-        let first_word = (start / 64) as usize;
-        let last_word = ((end - 1) / 64) as usize;
-        let start_bit = (start % 64) as u32;
-        let end_bit = ((end - 1) % 64) as u32;
-
-        if first_word == last_word {
-            let low_mask = u64::MAX << start_bit;
-            let high_mask = u64::MAX >> (63 - end_bit);
-            self.words[first_word] |= low_mask & high_mask;
-            return;
-        }
-
-        self.words[first_word] |= u64::MAX << start_bit;
-        self.words[first_word + 1..last_word].fill(u64::MAX);
-        self.words[last_word] |= u64::MAX >> (63 - end_bit);
+        self.update_range(start_block, end_block_exclusive, true);
     }
 
     pub fn clear_range(&mut self, start_block: u64, end_block_exclusive: u64) {
+        self.update_range(start_block, end_block_exclusive, false);
+    }
+
+    fn update_range(&mut self, start_block: u64, end_block_exclusive: u64, set: bool) {
         let start = start_block.min(self.block_count);
         let end = end_block_exclusive.min(self.block_count);
         if start >= end {
@@ -275,17 +216,23 @@ impl BlockMask {
         let last_word = ((end - 1) / 64) as usize;
         let start_bit = (start % 64) as u32;
         let end_bit = ((end - 1) % 64) as u32;
+        let first_mask = u64::MAX << start_bit;
+        let last_mask = u64::MAX >> (63 - end_bit);
 
+        let apply = |word: &mut u64, mask: u64| {
+            if set {
+                *word |= mask;
+            } else {
+                *word &= !mask;
+            }
+        };
         if first_word == last_word {
-            let low_mask = u64::MAX << start_bit;
-            let high_mask = u64::MAX >> (63 - end_bit);
-            self.words[first_word] &= !(low_mask & high_mask);
+            apply(&mut self.words[first_word], first_mask & last_mask);
             return;
         }
-
-        self.words[first_word] &= !(u64::MAX << start_bit);
-        self.words[first_word + 1..last_word].fill(0);
-        self.words[last_word] &= !(u64::MAX >> (63 - end_bit));
+        apply(&mut self.words[first_word], first_mask);
+        self.words[first_word + 1..last_word].fill(if set { u64::MAX } else { 0 });
+        apply(&mut self.words[last_word], last_mask);
     }
 
     pub fn count_set(&self) -> u64 {
