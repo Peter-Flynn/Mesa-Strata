@@ -292,6 +292,44 @@ impl BlockMask {
         self.words.iter().map(|w| u64::from(w.count_ones())).sum()
     }
 
+    pub fn has_any_set(&self) -> bool {
+        self.words.iter().any(|&w| w != 0)
+    }
+
+    pub fn union_with(&mut self, other: &BlockMask) {
+        for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst |= src;
+        }
+        self.clear_tail_bits();
+    }
+
+    pub fn scale_from_64k(&self, logical_size: u64, block_size: u32) -> BlockMask {
+        if logical_size == 0 || block_size == 0 {
+            return BlockMask::empty(0);
+        }
+        let n_blocks = block_count(logical_size, block_size);
+        if block_size == STRATA_CBT_BLOCK_SIZE && self.block_count == n_blocks {
+            return self.clone();
+        }
+        let mut out = BlockMask::empty(n_blocks);
+        let cbt_bs = u64::from(STRATA_CBT_BLOCK_SIZE);
+        let limit_cbt = block_count(logical_size, STRATA_CBT_BLOCK_SIZE).min(self.block_count);
+        let scale_down = block_size > STRATA_CBT_BLOCK_SIZE && block_size.is_multiple_of(STRATA_CBT_BLOCK_SIZE);
+        let ratio = u64::from(block_size / STRATA_CBT_BLOCK_SIZE);
+        let bs = u64::from(block_size);
+
+        for cbt_idx in self.iter_set_in_range(0, limit_cbt) {
+            if scale_down {
+                out.set(cbt_idx / ratio);
+            } else {
+                let byte_start = cbt_idx * cbt_bs;
+                let byte_end = byte_start.saturating_add(cbt_bs).min(logical_size);
+                out.set_range(byte_start / bs, (byte_end - 1) / bs + 1);
+            }
+        }
+        out
+    }
+
     pub fn intersect_with(&mut self, other: &BlockMask) {
         let common = self.words.len().min(other.words.len());
         for i in 0..common {
@@ -310,6 +348,24 @@ impl BlockMask {
 
     pub fn iter_set(&self) -> SetBitsIter<'_> {
         SetBitsIter { words: &self.words, word_idx: 0, cur: self.words.first().copied().unwrap_or(0) }
+    }
+
+    pub fn iter_set_in_range(&self, start_block: u64, end_block_exclusive: u64) -> RangeSetBitsIter<'_> {
+        let start = start_block.min(self.block_count);
+        let end = end_block_exclusive.min(self.block_count);
+        if start >= end {
+            return RangeSetBitsIter { words: &[], word_idx: 0, last_word: 0, end_mask: 0, cur: 0 };
+        }
+        let first_word = (start / 64) as usize;
+        let last_word = ((end - 1) / 64) as usize;
+        let start_bit = (start % 64) as u32;
+        let end_bit = ((end - 1) % 64) as u32;
+        let end_mask = u64::MAX >> (63 - end_bit);
+        let mut cur = self.words[first_word] & (u64::MAX << start_bit);
+        if first_word == last_word {
+            cur &= end_mask;
+        }
+        RangeSetBitsIter { words: &self.words, word_idx: first_word, last_word, end_mask, cur }
     }
 
     fn clear_tail_bits(&mut self) {
@@ -338,6 +394,35 @@ impl Iterator for SetBitsIter<'_> {
                 return None;
             }
             self.cur = self.words[self.word_idx];
+        }
+        let tz = u64::from(self.cur.trailing_zeros());
+        self.cur &= self.cur - 1;
+        Some((self.word_idx as u64) * 64 + tz)
+    }
+}
+
+pub struct RangeSetBitsIter<'a> {
+    words: &'a [u64],
+    word_idx: usize,
+    last_word: usize,
+    end_mask: u64,
+    cur: u64,
+}
+
+impl Iterator for RangeSetBitsIter<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        while self.cur == 0 {
+            if self.word_idx >= self.last_word || self.words.is_empty() {
+                return None;
+            }
+            self.word_idx += 1;
+            let mut w = self.words[self.word_idx];
+            if self.word_idx == self.last_word {
+                w &= self.end_mask;
+            }
+            self.cur = w;
         }
         let tz = u64::from(self.cur.trailing_zeros());
         self.cur &= self.cur - 1;
@@ -485,5 +570,24 @@ mod tests {
         let mut diff = a.clone();
         diff.difference_with(&b);
         assert_eq!(diff.iter_set().collect::<Vec<_>>(), vec![1, 70]);
+
+        let mut uni = a.clone();
+        uni.union_with(&b);
+        assert!(uni.has_any_set());
+        assert_eq!(uni.iter_set().collect::<Vec<_>>(), vec![1, 5, 10, 70]);
+        assert!(!BlockMask::empty(130).has_any_set());
+
+        // Range iteration across word boundaries and empty ranges.
+        assert_eq!(uni.iter_set_in_range(2, 70).collect::<Vec<_>>(), vec![5, 10]);
+        assert_eq!(uni.iter_set_in_range(5, 71).collect::<Vec<_>>(), vec![5, 10, 70]);
+        assert_eq!(uni.iter_set_in_range(64, 130).collect::<Vec<_>>(), vec![70]);
+        assert!(uni.iter_set_in_range(71, 130).next().is_none());
+        assert!(uni.iter_set_in_range(10, 10).next().is_none());
+
+        // Scale 64 KiB mask to 128 KiB with odd tail block.
+        let mut raw_64k = BlockMask::empty(3);
+        raw_64k.set(1);
+        raw_64k.set(2);
+        assert_eq!(raw_64k.scale_from_64k(size_3x64, 131_072).iter_set().collect::<Vec<_>>(), vec![0, 1]);
     }
 }

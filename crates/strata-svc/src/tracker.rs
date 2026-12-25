@@ -1,5 +1,4 @@
-//! Change-tracking abstraction decoupling the M3 VSS allocated-cluster baseline engine from
-//! the M4 `strata-drv` kernel CBT driver (`IOCTL_STRATA_*`).
+//! Persisted CBT cursor state (`PersistedCbtState`) and per-backup block change plan (`ChangeMap`).
 
 use serde::{Deserialize, Serialize};
 
@@ -36,11 +35,6 @@ impl PersistedCbtState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArmedEpoch {
-    pub epoch_id: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeMap {
     pub dirty_blocks: BlockMask,
@@ -54,78 +48,12 @@ impl ChangeMap {
     }
 }
 
-pub trait ChangeTracker {
-    fn prepare_volume(&mut self, volume: &str, block_size: u32) -> anyhow::Result<()>;
-    fn arm_snapshot(&mut self, volume: &str) -> anyhow::Result<ArmedEpoch>;
-    fn dirty_bitmap(
-        &mut self,
-        volume: &str,
-        epoch: ArmedEpoch,
-        logical_size: u64,
-        allocated: BlockMask,
-    ) -> anyhow::Result<ChangeMap>;
-    fn ack_commit(&mut self, volume: &str, epoch: ArmedEpoch) -> anyhow::Result<()>;
-    fn abort_snapshot(&mut self, _volume: &str, _epoch: ArmedEpoch) {}
-    fn expected_cbt_state(&self) -> Option<&PersistedCbtState> {
-        None
-    }
-    fn cbt_cursor(&self, _committed_server_gen: u64, _committed_snapshot: &str) -> Option<PersistedCbtState> {
-        None
-    }
-    fn aborted_next_epoch_id(&self) -> Option<u64> {
-        None
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct FullAllocatedTracker;
-
-impl ChangeTracker for FullAllocatedTracker {
-    fn prepare_volume(&mut self, _volume: &str, _block_size: u32) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn arm_snapshot(&mut self, _volume: &str) -> anyhow::Result<ArmedEpoch> {
-        Ok(ArmedEpoch { epoch_id: 0 })
-    }
-
-    fn dirty_bitmap(
-        &mut self,
-        _volume: &str,
-        _epoch: ArmedEpoch,
-        _logical_size: u64,
-        allocated: BlockMask,
-    ) -> anyhow::Result<ChangeMap> {
-        Ok(ChangeMap { dirty_blocks: allocated, allocated_blocks: None, full_resync: true })
-    }
-
-    fn ack_commit(&mut self, _volume: &str, _epoch: ArmedEpoch) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn full_allocated_tracker_and_cbt_mismatch_checks() {
-        let mut tracker = FullAllocatedTracker;
-        let bs = 65_536u32;
-        let logical_size = 64 * 4_096 + 512;
-
-        tracker.prepare_volume(r"C:\", bs).unwrap();
-        let epoch = tracker.arm_snapshot(r"C:\").unwrap();
-        let allocated = BlockMask::from_ntfs_volume_bitmap(&[0x01], 0, 4_096, 64, logical_size, bs);
-        let map = tracker.dirty_bitmap(r"C:\", epoch, logical_size, allocated).unwrap();
-        assert!(map.full_resync);
-        assert!(map.allocated_blocks.is_none());
-        assert_eq!(map.dirty_blocks.iter_set().collect::<Vec<_>>(), vec![0, 4]);
-        tracker.ack_commit(r"C:\", epoch).unwrap();
-        assert_eq!(tracker.expected_cbt_state(), None);
-        assert_eq!(tracker.cbt_cursor(1, "strata-20261220T000000Z-g1"), None);
-        assert_eq!(tracker.aborted_next_epoch_id(), None);
-
+    fn persisted_cbt_mismatch_checks() {
         let base = PersistedCbtState {
             boot_id: [0xAA; 16],
             volume_instance_id: 3,

@@ -836,3 +836,73 @@ Expected: zero forbidden DLL imports (`strata-restore.exe` has zero `virtdisk.dl
 
 Latest result: not run yet.
 
+## Milestone 7 Pillar 2 — Windows File Sources (`FSCTL_GET_RETRIEVAL_POINTERS` + CBT) & `VolumeCbtHub` Multiplexing (Hyper-V Gen 2)
+
+Verifies Windows File sources backed by `FSCTL_GET_RETRIEVAL_POINTERS` intersected with `strata-drv` CBT and userspace per-volume `VolumeCbtHub` sharing on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because Win32 `GetFinalPathNameByHandleW`, `FSCTL_GET_RETRIEVAL_POINTERS`, NTFS sparse/compressed/MFT-resident attributes, VSS shadow copies, and `strata_drv.sys` are Windows-only):
+
+1. **Admission refusals & canonical mount-point/junction dedup:**
+   - Reject UNC paths (`\\server\share\a.vhdx`), Win32 device paths (`\\.\PhysicalDrive0`, `\\?\Pipe\...`), directories (`D:\VMs`), EFS-encrypted files (`cipher /e`), `--exclude` on `--file`, and files hosted on refused volumes (BitLocker / removable USB/SD / TCG Opal).
+   - Mount `D:\` at an NTFS directory mount point `C:\MntD` (or create a junction `C:\LinkVMs -> D:\VMs`): verify `strata add vm1 --file C:\MntD\vm.vhdx --interval 15m` resolves the true hosting volume `D:\` (inheriting `D:\`'s refusal checks and CBT tracking), and `strata add vm1dup --file D:\vm.vhdx --interval 15m` is rejected as a duplicate while co-locating `data` (`--volume D:\`) and `vm1` (`--file D:\vm.vhdx`) succeeds.
+2. **Co-located Volume + File alternating CBT backups (`VolumeCbtHub`):**
+   - Run baseline `mode=resync` on both `data` (`--volume D:\`) and `vm1` (`--file D:\vm.vhdx`), confirm `strata driver status` shows both sources in `tracking` state on the same NT volume device.
+   - Alternate writes + backups (`mutate D:\other.bin` -> `backup data` -> `mutate D:\vm.vhdx` -> `backup vm1` -> `mutate both` -> `backup data` -> `backup vm1`): verify EVERY subsequent backup of both sources completes in `mode=cbt` with zero ping-pong resyncs and exact restored SHA-256 hashes (including writes that occurred before the sibling's backup).
+3. **Moved-run dedup, sparse-hole discard & fail-closed fallbacks:**
+   - Defrag / move `D:\vm.vhdx` extents (`defrag D: /D` or copy-on-write clone on ReFS) without altering content: verify next `strata backup vm1` runs in `mode=cbt` with `blocks_sent=0`.
+   - Enable sparse (`fsutil sparse setflag D:\vm.vhdx`) and punch a 256 KiB hole (`fsutil sparse setrange D:\vm.vhdx 65536 262144`): verify next `strata backup vm1` runs in `mode=cbt` with `blocks_discarded=4` and `blocks_sent=0`.
+   - Test fail-closed `mode=resync` fallbacks: (a) NTFS-compressed file (`compact /c`), (b) MFT-resident tiny file (`< 512` bytes), and (c) atomic file replacement (`Move-Item -Force tmp.vhdx D:\vm.vhdx` changing `FileIdentity` file index); verify every case succeeds in `mode=resync` with exact restored bytes and then resumes `mode=cbt` (for non-compressed/non-resident files).
+4. **File restore (`--yes`, beside-original, `--replace`, sparse preservation):**
+   - Restore beside the original (`strata restore vm1 latest --to D:\vm-restored.vhdx --verify`) WITHOUT `--yes`: succeeds, preserves sparse holes (`fsutil file queryallocatedranges D:\vm-restored.vhdx`), and matches SHA-256.
+   - Restore over an existing file WITHOUT `--yes` (`strata restore vm1 latest --to D:\vm-restored.vhdx`): rejected; succeeds with `--yes`.
+   - Restore in place with rebase omitting `--to` (`strata restore vm1 <gen1-snap> --replace --yes`): defaults to configured `D:\vm.vhdx`, restores gen 1 bytes, and rebases server history cleanly.
+
+```powershell
+# On Windows 11 Gen 2 VM with strata_drv tracking D:\ and configured volume source 'data' (D:\):
+$bin = "C:\Program Files\Strata"
+New-Item -ItemType Directory -Force D:\VMs | Out-Null
+
+# Create a 4 MiB sparse test file with non-zero pattern + sparse hole:
+fsutil file createnew D:\VMs\dev.img 4194304
+fsutil sparse setflag D:\VMs\dev.img
+$fs = [IO.File]::OpenWrite('D:\VMs\dev.img')
+$buf = New-Object byte[] 65536
+for ($i = 0; $i -lt 16; $i++) { [Array]::Fill($buf, [byte](0x20 + $i)); $fs.Position = $i * 65536; $fs.Write($buf, 0, $buf.Length) }
+$fs.Dispose()
+fsutil sparse setrange D:\VMs\dev.img 131072 131072
+
+# 1. Admission checks + co-location with Volume source 'data':
+& "$bin\strata.exe" add bad1 --file \\server\share\x.img --interval 15m; if ($LASTEXITCODE -eq 0) { throw "UNC accepted" }
+& "$bin\strata.exe" add bad2 --file D:\VMs --interval 15m; if ($LASTEXITCODE -eq 0) { throw "Directory accepted" }
+& "$bin\strata.exe" add bad3 --file D:\VMs\dev.img --exclude '*.tmp' --interval 15m; if ($LASTEXITCODE -eq 0) { throw "--exclude accepted on file" }
+& "$bin\strata.exe" add vmfile --file D:\VMs\dev.img --interval 15m
+& "$bin\strata.exe" driver status   # Both 'data' and 'vmfile' show STATE=tracking on D:\
+
+# 2. Alternating Volume + File CBT backups (no ping-pong resyncs):
+& "$bin\strata.exe" backup data     # Baseline or CBT
+& "$bin\strata.exe" backup vmfile   # Gen 1: mode=resync
+Set-Content D:\other.txt "vol-change-1"
+$bVol = & "$bin\strata.exe" backup data; if ($bVol -notmatch 'mode=cbt') { throw "Expected mode=cbt on data: $bVol" }
+$fs = [IO.File]::OpenWrite('D:\VMs\dev.img'); [Array]::Fill($buf, [byte]0xAA); $fs.Position = 65536; $fs.Write($buf, 0, $buf.Length); $fs.Dispose()
+$bFile = & "$bin\strata.exe" backup vmfile; if ($bFile -notmatch 'mode=cbt') { throw "Expected mode=cbt on vmfile: $bFile" }
+
+# 3. Sparse-hole punch (CBT discard) + atomic replace (fail-closed resync):
+fsutil sparse setrange D:\VMs\dev.img 262144 131072
+$bHole = & "$bin\strata.exe" backup vmfile; Write-Host $bHole
+if ($bHole -notmatch 'mode=cbt' -or $bHole -notmatch 'blocks_discarded=2') { throw "Expected CBT sparse discard: $bHole" }
+Copy-Item D:\VMs\dev.img D:\VMs\dev.tmp; Move-Item -Force D:\VMs\dev.tmp D:\VMs\dev.img
+$bRep = & "$bin\strata.exe" backup vmfile; Write-Host $bRep
+if ($bRep -notmatch 'mode=resync') { throw "Expected fail-closed resync after FileIdentity change: $bRep" }
+
+# 4. File restore: beside original (no --yes), overwrite guard (--yes), sparse check, --replace omitting --to:
+& "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img --verify
+fsutil file queryallocatedranges D:\VMs\restored.img
+& "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img; if ($LASTEXITCODE -eq 0) { throw "Overwrite without --yes succeeded" }
+& "$bin\strata.exe" restore vmfile latest --to D:\VMs\restored.img --yes --verify
+$snaps = & "$bin\strata.exe" snapshots vmfile
+# & "$bin\strata.exe" restore vmfile <gen1-snap> --replace --yes
+```
+
+Expected: admission rejects UNC/device/directory/EFS/`--exclude`/duplicates across mount points while permitting Volume + File co-location; alternating Volume and File backups stay in `mode=cbt` with zero ping-pong resyncs and zero missed dirty bits; moved runs deduplicate to `blocks_sent=0`; newly punched sparse holes emit `Discard` in `mode=cbt`; compressed, MFT-resident, and atomically replaced files fail closed to `mode=resync`; and file restores preserve sparse ranges, allow beside-original without `--yes`, enforce `--yes` on overwrite, and default `--to` to the configured file path under `--replace`.
+
+Latest result: not run yet.
+
+

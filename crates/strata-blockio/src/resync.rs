@@ -255,6 +255,14 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
         if data.is_empty() {
             return Ok(());
         }
+        let hash = canonical_hash(data);
+        self.push_block_with_hash(offset, data, hash)
+    }
+
+    pub fn push_block_with_hash(&mut self, offset: u64, data: &[u8], hash: [u8; 16]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
         if data.len() > self.bs as usize || data.len() > MAX_EXTENT_BYTES {
             return Err(Error::InvalidGeometry(format!(
                 "block length {} exceeds block_size {} or MAX_EXTENT_BYTES",
@@ -262,7 +270,6 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
                 self.bs
             )));
         }
-        let hash = canonical_hash(data);
         if hash == HASH_ZERO {
             return self.push_discard(offset, data.len() as u64);
         }

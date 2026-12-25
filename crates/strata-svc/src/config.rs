@@ -32,6 +32,7 @@ fn default_state_dir() -> PathBuf {
 pub enum SourceTarget<'a> {
     Volume(&'a str),
     Disk(&'a str),
+    File(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +63,8 @@ pub struct SourceConfig {
     pub volume: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     pub interval: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_after: Option<String>,
@@ -73,11 +76,12 @@ pub struct SourceConfig {
 
 impl SourceConfig {
     pub fn target(&self) -> anyhow::Result<SourceTarget<'_>> {
-        match (self.volume.as_deref(), self.disk.as_deref()) {
-            (Some(v), None) => Ok(SourceTarget::Volume(v)),
-            (None, Some(d)) => Ok(SourceTarget::Disk(d)),
-            (Some(_), Some(_)) => bail!("source cannot specify both 'volume' and 'disk'"),
-            (None, None) => bail!("source must specify either 'volume' or 'disk'"),
+        match (self.volume.as_deref(), self.disk.as_deref(), self.file.as_deref()) {
+            (Some(v), None, None) => Ok(SourceTarget::Volume(v)),
+            (None, Some(d), None) => Ok(SourceTarget::Disk(d)),
+            (None, None, Some(f)) => Ok(SourceTarget::File(f)),
+            (None, None, None) => bail!("source must specify one of 'volume', 'disk', or 'file'"),
+            _ => bail!("source must specify only one of 'volume', 'disk', or 'file'"),
         }
     }
 
@@ -89,6 +93,7 @@ impl SourceConfig {
         match self.target()? {
             SourceTarget::Volume(v) => Ok(format!("volume:{}", normalize_volume(v)?)),
             SourceTarget::Disk(d) => Ok(format!("disk:{}", normalize_disk_selector(d)?)),
+            SourceTarget::File(f) => Ok(format!("file:{}", canonical_file_key(f)?)),
         }
     }
 
@@ -98,6 +103,7 @@ impl SourceConfig {
             Ok(SourceTarget::Disk(d)) => {
                 format!("disk:{}", normalize_disk_selector(d).unwrap_or_else(|_| d.to_string()))
             }
+            Ok(SourceTarget::File(f)) => format!("file:{f}"),
             Err(_) => "-".to_string(),
         }
     }
@@ -323,6 +329,89 @@ pub fn parse_restore_target(raw: &str) -> anyhow::Result<RestoreTargetSpec> {
     Ok(RestoreTargetSpec::File(PathBuf::from(raw)))
 }
 
+fn collapse_rel_backslashes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch == '\\' {
+            if !prev_sep && !out.is_empty() {
+                out.push('\\');
+            }
+            prev_sep = true;
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    while out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+/// Validates a Windows local file source path (rejecting UNC, Win32/NT device paths, relative
+/// paths, and bare volume roots) and normalizes separators to backslashes.
+pub fn normalize_file_path(raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() || raw.trim().is_empty() || raw.contains('\0') {
+        bail!("file path must be non-empty and contain no NUL");
+    }
+    let norm = raw.replace('/', "\\");
+    if norm.starts_with(r"\??\") {
+        bail!("refusing NT object path {raw:?}: file sources must be local filesystem paths");
+    }
+    if norm.starts_with(r"\\.\") {
+        bail!("refusing Win32 device path {raw:?}: file sources must be local filesystem paths");
+    }
+    if let Some(rest) = norm.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
+        }
+        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(r"Pipe\") {
+            bail!("refusing Win32 pipe device path {raw:?}: file sources must be local filesystem paths");
+        }
+        let rb = rest.as_bytes();
+        if rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == b'\\' {
+            let rel = collapse_rel_backslashes(&rest[3..]);
+            ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
+            let drive = (rb[0] as char).to_ascii_uppercase();
+            return Ok(format!(r"\\?\{drive}:\{rel}"));
+        }
+        if rest.len() > "Volume{".len() + 36 + 2
+            && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
+            && rest.as_bytes().get(7 + 36) == Some(&b'}')
+            && rest.as_bytes().get(7 + 37) == Some(&b'\\')
+        {
+            let uuid = &rest[7..7 + 36];
+            if is_uuid(uuid) {
+                let rel = collapse_rel_backslashes(&rest[7 + 38..]);
+                ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
+                return Ok(format!(r"\\?\Volume{{{}}}\{rel}", uuid.to_ascii_lowercase()));
+            }
+        }
+        bail!("refusing Win32 extended/device path {raw:?}: expected local drive or Volume{{uuid}} file path");
+    }
+    if norm.starts_with(r"\\") {
+        bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
+    }
+    let b = norm.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        let rel = collapse_rel_backslashes(&norm[3..]);
+        ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
+        let drive = (b[0] as char).to_ascii_uppercase();
+        return Ok(format!(r"{drive}:\{rel}"));
+    }
+    bail!("invalid Windows file path {raw:?}: expected absolute local path (e.g. D:\\vms\\disk.vhdx)")
+}
+
+pub fn canonical_file_key(raw: &str) -> anyhow::Result<String> {
+    let norm = normalize_file_path(raw)?;
+    let stripped = norm.strip_prefix(r"\\?\").filter(|r| {
+        let b = r.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    });
+    Ok(stripped.unwrap_or(&norm).to_ascii_lowercase())
+}
+
 fn validate_path(label: &str, p: &Path) -> anyhow::Result<()> {
     let raw = p.as_os_str().as_encoded_bytes();
     if raw.is_empty() || raw.contains(&0) {
@@ -389,6 +478,7 @@ impl SvcConfig {
         let mut seen_targets = BTreeSet::new();
         for (name, src) in &self.sources {
             check_name("source", name).map_err(anyhow::Error::msg)?;
+            let target = src.target().with_context(|| format!("source {name}"))?;
             let norm_key = src.normalized_target_key().with_context(|| format!("source {name}"))?;
             if !seen_targets.insert(norm_key.clone()) {
                 bail!("duplicate source target {norm_key:?} in source {name}");
@@ -400,6 +490,9 @@ impl SvcConfig {
                 && bs != MAX_BLOCK_SIZE
             {
                 bail!("source {name}: blockSize must be {DEFAULT_BLOCK_SIZE} or {MAX_BLOCK_SIZE}, got {bs}");
+            }
+            if matches!(target, SourceTarget::File(_)) && !src.exclude_globs.is_empty() {
+                bail!("source {name}: excludeGlobs is not supported on file sources");
             }
             for glob in &src.exclude_globs {
                 if glob.trim().is_empty() || glob.contains('\0') {
@@ -469,6 +562,22 @@ mod tests {
         assert!(normalize_disk_selector("drive:-1").is_err());
         assert!(normalize_disk_selector(r"//./PhysicalDrive0").is_err());
 
+        // File source paths: local drive and Volume{uuid} accepted; UNC, device, relative, and bare roots rejected.
+        assert_eq!(normalize_file_path(r"d:/VMs//win11.vhdx").unwrap(), r"D:\VMs\win11.vhdx");
+        assert_eq!(canonical_file_key(r"\\?\D:\VMs\Win11.VHDX").unwrap(), r"d:\vms\win11.vhdx");
+        assert_eq!(
+            canonical_file_key(r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\VMs\disk.vhdx").unwrap(),
+            r"\\?\volume{1234abcd-5678-90ab-cdef-1234567890ab}\vms\disk.vhdx"
+        );
+        assert!(normalize_file_path(r"\\server\share\disk.vhdx").is_err());
+        assert!(normalize_file_path(r"//server/share/disk.vhdx").is_err());
+        assert!(normalize_file_path(r"\\?\UNC\server\share\disk.vhdx").is_err());
+        assert!(normalize_file_path(r"\\.\PhysicalDrive0").is_err());
+        assert!(normalize_file_path(r"\\?\Pipe\strata-svc").is_err());
+        assert!(normalize_file_path(r"\??\C:\disk.vhdx").is_err());
+        assert!(normalize_file_path(r"D:\").is_err());
+        assert!(normalize_file_path(r"relative\disk.vhdx").is_err());
+
         // Restore targets: explicit `\\.\PhysicalDrive<N>` -> Disk(N), all other NT/Win32 paths rejected.
         assert_eq!(parse_restore_target(r"E:\").unwrap(), RestoreTargetSpec::Volume(r"E:\".into()));
         assert_eq!(parse_restore_target(r"\\.\e:").unwrap(), RestoreTargetSpec::Volume(r"E:\".into()));
@@ -489,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_disk_sources_and_rejections() {
+    fn config_defaults_disk_file_sources_and_rejections() {
         let spk = Ed25519Seed::generate().public_key().encode();
         let cfg: SvcConfig = serde_json::from_value(serde_json::json!({
             "server": "backup.lan:7420",
@@ -498,6 +607,7 @@ mod tests {
             "sources": {
                 "sysdisk": { "disk": "SYSTEM", "interval": "1h" },
                 "scratch": { "disk": r"\\.\PhysicalDrive2", "interval": "daily" },
+                "vmfile": { "file": r"D:\VMs\win11.vhdx", "interval": "15m" },
                 "data": {
                     "volume": r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
                     "interval": "daily",
@@ -515,6 +625,9 @@ mod tests {
         assert_eq!(cfg.sources["sysdisk"].target().unwrap(), SourceTarget::Disk("SYSTEM"));
         assert_eq!(cfg.sources["sysdisk"].status_target(), "disk:system");
         assert_eq!(cfg.sources["scratch"].status_target(), "disk:drive:2");
+        assert_eq!(cfg.sources["vmfile"].target().unwrap(), SourceTarget::File(r"D:\VMs\win11.vhdx"));
+        assert_eq!(cfg.sources["vmfile"].normalized_target_key().unwrap(), r"file:d:\vms\win11.vhdx");
+        assert_eq!(cfg.sources["vmfile"].status_target(), r"file:D:\VMs\win11.vhdx");
         assert_eq!(cfg.sources["data"].resolved_block_size(), 131_072);
 
         // Duplicate normalized disk target rejected (`drive:2` == `\\.\PhysicalDrive2`).
@@ -524,6 +637,7 @@ mod tests {
             SourceConfig {
                 volume: None,
                 disk: Some("drive:2".into()),
+                file: None,
                 interval: "1h".into(),
                 stale_after: None,
                 exclude_globs: vec![],
@@ -532,13 +646,35 @@ mod tests {
         );
         assert!(dup_disk.validate().is_err());
 
-        // Mutually exclusive volume + disk rejected (both present or both absent).
+        // Duplicate canonical file target rejected (`d:/vms/win11.vhdx` == `D:\VMs\win11.vhdx`).
+        let mut dup_file = cfg.clone();
+        dup_file.sources.insert(
+            "vmfile2".into(),
+            SourceConfig {
+                volume: None,
+                disk: None,
+                file: Some(r"d:/vms/WIN11.VHDX".into()),
+                interval: "1h".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
+        assert!(dup_file.validate().is_err());
+
+        // Non-empty excludeGlobs rejected on file source.
+        let mut file_excl = cfg.clone();
+        file_excl.sources.get_mut("vmfile").unwrap().exclude_globs = vec![r"*.tmp".into()];
+        assert!(file_excl.validate().is_err());
+
+        // Mutually exclusive volume / disk / file rejected (multiple present or all absent).
         let mut both = cfg.clone();
         both.sources.insert(
             "both".into(),
             SourceConfig {
                 volume: Some(r"E:\".into()),
                 disk: Some("drive:3".into()),
+                file: None,
                 interval: "1h".into(),
                 stale_after: None,
                 exclude_globs: vec![],
@@ -547,12 +683,28 @@ mod tests {
         );
         assert!(both.validate().is_err());
 
+        let mut vol_file = cfg.clone();
+        vol_file.sources.insert(
+            "vf".into(),
+            SourceConfig {
+                volume: Some(r"E:\".into()),
+                disk: None,
+                file: Some(r"E:\a.vhdx".into()),
+                interval: "1h".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
+        assert!(vol_file.validate().is_err());
+
         let mut neither = cfg.clone();
         neither.sources.insert(
             "neither".into(),
             SourceConfig {
                 volume: None,
                 disk: None,
+                file: None,
                 interval: "1h".into(),
                 stale_after: None,
                 exclude_globs: vec![],
@@ -584,6 +736,7 @@ mod tests {
             SourceConfig {
                 volume: Some(r"E:\".into()),
                 disk: None,
+                file: None,
                 interval: "1h".into(),
                 stale_after: None,
                 exclude_globs: vec![],

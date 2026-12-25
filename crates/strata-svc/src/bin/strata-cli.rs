@@ -10,7 +10,10 @@ use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::names::{check_name, utc_readable};
 use strata_proto::session::Compression;
 use strata_svc::backup::{ClientAuth, DynPipe, NetSession};
-use strata_svc::config::{DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, MAX_KEY_FILE_BYTES, SvcConfig, read_bounded_key_file};
+use strata_svc::config::{
+    DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, MAX_KEY_FILE_BYTES, RestoreTargetSpec, SourceTarget, SvcConfig,
+    read_bounded_key_file,
+};
 use strata_svc::daemon::MemoryPipeEnd;
 use strata_svc::ipc::{BackupProgress, ServiceStatusSnapshot, SourceRunState, SourceStatus};
 use strata_svc::net_child::run_net_child;
@@ -96,13 +99,15 @@ enum Cmd {
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
-    /// Validates admission refusals, adds a volume or whole-disk source, and reloads strata-svc.
+    /// Validates admission refusals, adds a volume, whole-disk, or file source, and reloads strata-svc.
     Add {
         source: String,
-        #[arg(long, conflicts_with = "disk", required_unless_present = "disk")]
+        #[arg(long, conflicts_with_all = ["disk", "file"], required_unless_present_any = ["disk", "file"])]
         volume: Option<String>,
-        #[arg(long, conflicts_with = "volume", required_unless_present = "volume")]
+        #[arg(long, conflicts_with_all = ["volume", "file"], required_unless_present_any = ["volume", "file"])]
         disk: Option<String>,
+        #[arg(long, conflicts_with_all = ["volume", "disk"], required_unless_present_any = ["volume", "disk"])]
+        file: Option<String>,
         #[arg(long)]
         interval: String,
         #[arg(long)]
@@ -136,12 +141,12 @@ enum Cmd {
         #[command(flatten)]
         conn: ConnectArgs,
     },
-    /// Restores a volume, partition, or whole-disk snapshot.
+    /// Restores a volume, file, partition, or whole-disk snapshot.
     Restore {
         source: String,
         snapshot: String,
         #[arg(long, alias = "target")]
-        to: String,
+        to: Option<String>,
         #[arg(long)]
         partition: Option<String>,
         #[arg(long)]
@@ -596,6 +601,69 @@ fn cmd_browse(
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_restore_target_arg(
+    config_path: &Path,
+    source: &str,
+    to: Option<String>,
+    replace: bool,
+) -> anyhow::Result<String> {
+    if let Some(target) = to {
+        return Ok(target);
+    }
+    if !replace {
+        bail!("missing --to <target> (can only be omitted with --replace for a configured file source)");
+    }
+    let cfg = SvcConfig::load(config_path)
+        .map_err(|e| anyhow::anyhow!("--to omitted with --replace; failed to load {}: {e:#}", config_path.display()))?;
+    let src = cfg.source(source)?;
+    match src.target()? {
+        SourceTarget::File(path) => Ok(path.to_string()),
+        SourceTarget::Volume(_) | SourceTarget::Disk(_) => {
+            bail!("--to <target> is required for non-file source {source:?} even with --replace")
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn validate_restore_guards(
+    raw_to: &str,
+    target_spec: &RestoreTargetSpec,
+    partition: Option<&str>,
+    keep_guids: bool,
+    no_bcd: bool,
+    replace: bool,
+    yes: bool,
+    has_restore_token: bool,
+) -> anyhow::Result<()> {
+    if matches!(target_spec, RestoreTargetSpec::Volume(_) | RestoreTargetSpec::Disk(_)) && !yes {
+        bail!("restoring to raw device {raw_to:?} overwrites all data on the target; pass --yes to confirm");
+    }
+    if let RestoreTargetSpec::File(path) = target_spec
+        && path.symlink_metadata().is_ok()
+        && !yes
+    {
+        bail!("restoring to existing file {raw_to:?} overwrites it in place; pass --yes to confirm");
+    }
+    if replace && !yes {
+        bail!("--replace rebases server backup history; pass --yes to confirm");
+    }
+    if replace && has_restore_token {
+        bail!("--replace requires a ReadWrite key and cannot be used with --restore-token (Role::RestoreOnly)");
+    }
+    if replace && partition.is_some() {
+        bail!("--replace cannot be used with --partition; restore the whole disk to rebase a Disk source");
+    }
+    if partition.is_some() && matches!(target_spec, RestoreTargetSpec::Disk(_)) {
+        bail!("--partition extracts a single partition into a volume or file, not a raw physical disk");
+    }
+    if (keep_guids || no_bcd) && !matches!(target_spec, RestoreTargetSpec::Disk(_)) {
+        bail!("--keep-guids and --no-bcd only apply to whole-disk restores to \\\\.\\PhysicalDrive<N>");
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod win_cli {
     use std::collections::{BTreeMap, BTreeSet};
@@ -610,11 +678,14 @@ mod win_cli {
     use strata_proto::crypto::{Ed25519Seed, Role};
     use strata_proto::msg::{SnapshotInfo, SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
     use strata_proto::names::{check_name, unix_now};
-    use strata_svc::backup::{ClientAuth, backup_disk_source_with, backup_volume_source_with, resolve_disk_selector};
+    use strata_svc::backup::{
+        ClientAuth, backup_disk_source_with, backup_file_source_with, backup_volume_source_with, resolve_disk_selector,
+    };
+    use strata_svc::cbt_hub::VolumeCbtHub;
     use strata_svc::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
     use strata_svc::config::{
-        RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, normalize_disk_selector, normalize_volume,
-        parse_restore_target,
+        RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, canonical_file_key, normalize_disk_selector,
+        normalize_volume, parse_restore_target,
     };
     use strata_svc::daemon::PersistedScheduleState;
     use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverStatusSnapshot};
@@ -623,16 +694,15 @@ mod win_cli {
         DiskRestoreMode, DiskRestoreOptions, FileRestoreTarget, VolumeRestoreTarget, run_block_restore,
         run_disk_restore, run_partition_restore,
     };
-    use strata_svc::tracker::ChangeTracker;
-    use strata_svc::win::cbt::{KernelCbtClient, KernelCbtTracker, query_driver_status_report};
+    use strata_svc::win::cbt::{KernelCbtClient, query_driver_status_report};
     use strata_svc::win::{
-        ComGuard, ConsoleCtrlGuard, dpapi, enable_privileges, eventlog, flatten_err, pipe, refusals,
+        ComGuard, ConsoleCtrlGuard, dpapi, enable_privileges, eventlog, file as win_file, flatten_err, pipe, refusals,
         resolve_svc_exe_path, scm,
     };
 
     use super::{
         CompressionArg, ConnectArgs, DriverCmd, ResolvedConn, ServiceCmd, format_service_status, load_seed_file,
-        resolve_direct_conn, with_direct_session,
+        resolve_direct_conn, resolve_restore_target_arg, validate_restore_guards, with_direct_session,
     };
 
     fn notify_service_reload() -> anyhow::Result<()> {
@@ -742,6 +812,7 @@ mod win_cli {
         source: String,
         volume: Option<String>,
         disk: Option<String>,
+        file: Option<String>,
         interval: String,
         stale_after: Option<String>,
         block_size: Option<u32>,
@@ -755,8 +826,8 @@ mod win_cli {
         let _ = enable_privileges();
         let _com = ComGuard::init()?;
 
-        match (volume, disk) {
-            (Some(vol), None) => {
+        match (volume, disk, file) {
+            (Some(vol), None, None) => {
                 let norm_vol = normalize_volume(&vol)?;
                 let existing_vols: Vec<(String, String)> = cfg
                     .sources
@@ -768,6 +839,7 @@ mod win_cli {
                     SourceConfig {
                         volume: Some(norm_vol.clone()),
                         disk: None,
+                        file: None,
                         interval,
                         stale_after,
                         exclude_globs: exclude,
@@ -797,7 +869,7 @@ mod win_cli {
                 cfg.save_atomic(config_path)?;
                 eprintln!("Added volume source {source:?} ({norm_vol}).");
             }
-            (None, Some(disk_sel)) => {
+            (None, Some(disk_sel), None) => {
                 let norm_disk = normalize_disk_selector(&disk_sel)?;
                 let existing_disks: Vec<(String, String)> =
                     cfg.sources.iter().filter_map(|(k, v)| v.disk.as_ref().map(|d| (k.clone(), d.clone()))).collect();
@@ -806,6 +878,7 @@ mod win_cli {
                     SourceConfig {
                         volume: None,
                         disk: Some(norm_disk.clone()),
+                        file: None,
                         interval,
                         stale_after,
                         exclude_globs: exclude,
@@ -838,7 +911,50 @@ mod win_cli {
                     probed.layout.partitions.len()
                 );
             }
-            _ => bail!("specify either --volume or --disk"),
+            (None, None, Some(raw_file)) => {
+                if !exclude.is_empty() {
+                    bail!("--exclude is not supported for --file sources");
+                }
+                let existing_files: Vec<(String, String)> =
+                    cfg.sources.iter().filter_map(|(k, v)| v.file.as_ref().map(|f| (k.clone(), f.clone()))).collect();
+                let resolved = win_file::resolve_file_hosting_volume(Path::new(&raw_file))
+                    .with_context(|| format!("file {raw_file:?} refused during setup for source {source:?}"))?;
+                // Deduplicate against configured file sources by canonical `(volume_guid, rel_path)`
+                // across drive letters, junctions, and NTFS directory mount points while allowing
+                // co-location with Volume/Disk sources on the same hosting volume via `VolumeCbtHub`.
+                for (existing_name, existing_file) in &existing_files {
+                    let existing_key = win_file::resolve_file_hosting_volume(Path::new(existing_file))
+                        .ok()
+                        .map(|r| r.canonical_dedup_key)
+                        .or_else(|| canonical_file_key(existing_file).ok());
+                    if existing_key.as_deref() == Some(resolved.canonical_dedup_key.as_str()) {
+                        bail!(
+                            "file {:?} ({}) is already configured under source {existing_name:?}",
+                            resolved.stored_path,
+                            resolved.canonical_dedup_key
+                        );
+                    }
+                }
+                cfg.sources.insert(
+                    source.clone(),
+                    SourceConfig {
+                        volume: None,
+                        disk: None,
+                        file: Some(resolved.stored_path.clone()),
+                        interval,
+                        stale_after,
+                        exclude_globs: exclude,
+                        block_size,
+                    },
+                );
+                cfg.validate()?;
+                if resolved.is_dynamic {
+                    eprintln!("Note: {} resides on a Windows Dynamic Disk volume (supported).", resolved.stored_path);
+                }
+                cfg.save_atomic(config_path)?;
+                eprintln!("Added file source {source:?} ({} on {}).", resolved.stored_path, resolved.hosting_vol_guid);
+            }
+            _ => bail!("specify exactly one of --volume, --disk, or --file"),
         }
 
         notify_service_reload()
@@ -885,14 +1001,14 @@ mod win_cli {
         let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
         let _com = ComGuard::init()?;
 
-        let (prev_cbt, prev_part_cbt) = match PersistedScheduleState::load(&cfg.state_dir) {
+        let (prev_cbt, prev_part_cbt, prev_file_identity) = match PersistedScheduleState::load(&cfg.state_dir) {
             Ok(st) => match st.sources.get(&source) {
-                Some(s) => (s.cbt.clone(), s.partition_cbt.clone()),
-                None => (None, BTreeMap::new()),
+                Some(s) => (s.cbt.clone(), s.partition_cbt.clone(), s.last_file_identity),
+                None => (None, BTreeMap::new(), None),
             },
             Err(e) => {
                 log::warn!("ignoring unreadable schedule state in {}: {e:#}", cfg.state_dir.display());
-                (None, BTreeMap::new())
+                (None, BTreeMap::new(), None)
             }
         };
 
@@ -908,56 +1024,43 @@ mod win_cli {
             compression: cfg.compression,
             auth: ClientAuth::Seed(seed),
         };
+        let cbt_hub = VolumeCbtHub::new();
 
-        let (backup_res, aborted_next, aborted_part_epochs) = match cfg.source(&source)?.target()? {
+        let out = match cfg.source(&source)?.target()? {
             SourceTarget::Volume(_) => {
-                let mut tracker = KernelCbtTracker::open(prev_cbt);
-                let res = backup_volume_source_with(&cfg, &source, &mut tracker, &cancel, None, |prepared| {
+                backup_volume_source_with(&cfg, &source, &cbt_hub, prev_cbt, &cancel, None, |prepared| {
                     with_direct_session(&conn, Arc::clone(&cancel), |session| {
                         prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, None)
                     })
-                });
-                (res, tracker.aborted_next_epoch_id(), BTreeMap::new())
+                })?
             }
             SourceTarget::Disk(_) => {
-                let mut tracker = KernelCbtTracker::open_disk(prev_part_cbt);
-                let res = backup_disk_source_with(&cfg, &source, &mut tracker, &cancel, None, |prepared| {
+                backup_disk_source_with(&cfg, &source, &cbt_hub, prev_part_cbt, &cancel, None, |prepared| {
                     with_direct_session(&conn, Arc::clone(&cancel), |session| {
                         prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, None)
                     })
-                });
-                (res, None, tracker.aborted_partition_epochs().clone())
+                })?
             }
+            SourceTarget::File(_) => backup_file_source_with(
+                &cfg,
+                &source,
+                &cbt_hub,
+                prev_cbt,
+                prev_file_identity,
+                &cancel,
+                None,
+                |prepared| {
+                    with_direct_session(&conn, Arc::clone(&cancel), |session| {
+                        prepared.execute(session, DEFAULT_CHECKPOINT_BYTES, None)
+                    })
+                },
+            )?,
         };
 
         // Persist updated CBT state only when strata-svc is stopped so standalone runs do not
         // clobber live in-memory daemon state, reloading schedule.json right before writing to
         // preserve concurrent standalone runs for other sources.
         let svc_stopped = !pipe::pipe_exists(ADMIN_PIPE_NAME);
-
-        let out = match backup_res {
-            Ok(out) => out,
-            Err(e) => {
-                if svc_stopped {
-                    if let Some(next_epoch_id) = aborted_next {
-                        update_standalone_schedule_state(
-                            &cfg.state_dir,
-                            "aborted standalone CBT epoch advance",
-                            |latest| latest.advance_aborted_cbt_epoch(&source, next_epoch_id),
-                        );
-                    }
-                    if !aborted_part_epochs.is_empty() {
-                        update_standalone_schedule_state(
-                            &cfg.state_dir,
-                            "aborted standalone disk CBT epoch advance",
-                            |latest| latest.advance_aborted_partition_cbt_epochs(&source, &aborted_part_epochs),
-                        );
-                    }
-                }
-                return Err(e);
-            }
-        };
-
         let mode = out.mode_str();
         if svc_stopped {
             update_standalone_schedule_state(&cfg.state_dir, "standalone schedule state", |latest| {
@@ -968,6 +1071,7 @@ mod win_cli {
                     out.cbt_state.clone(),
                     out.partition_cbt.clone(),
                     out.last_boot_id,
+                    out.file_identity,
                     unix_now(),
                 );
                 true
@@ -1017,7 +1121,7 @@ mod win_cli {
         config_path: &Path,
         source: String,
         snapshot: String,
-        to: String,
+        to: Option<String>,
         partition: Option<String>,
         delta: bool,
         verify: bool,
@@ -1031,25 +1135,18 @@ mod win_cli {
         if let Some(part) = &partition {
             check_name("partition", part).map_err(anyhow::Error::msg)?;
         }
+        let to = resolve_restore_target_arg(config_path, &source, to, replace)?;
         let target_spec = parse_restore_target(&to)?;
-        if matches!(target_spec, RestoreTargetSpec::Volume(_) | RestoreTargetSpec::Disk(_)) && !yes {
-            bail!("restoring to raw device {to:?} overwrites all data on the target; pass --yes to confirm");
-        }
-        if replace && !yes {
-            bail!("--replace rebases server backup history; pass --yes to confirm");
-        }
-        if replace && conn.restore_token.is_some() {
-            bail!("--replace requires a ReadWrite key and cannot be used with --restore-token (Role::RestoreOnly)");
-        }
-        if replace && partition.is_some() {
-            bail!("--replace cannot be used with --partition; restore the whole disk to rebase a Disk source");
-        }
-        if partition.is_some() && matches!(target_spec, RestoreTargetSpec::Disk(_)) {
-            bail!("--partition extracts a single partition into a volume or file, not a raw physical disk");
-        }
-        if (keep_guids || no_bcd) && !matches!(target_spec, RestoreTargetSpec::Disk(_)) {
-            bail!("--keep-guids and --no-bcd only apply to whole-disk restores to \\\\.\\PhysicalDrive<N>");
-        }
+        validate_restore_guards(
+            &to,
+            &target_spec,
+            partition.as_deref(),
+            keep_guids,
+            no_bcd,
+            replace,
+            yes,
+            conn.restore_token.is_some(),
+        )?;
 
         let resolved = resolve_direct_conn(config_path, conn)?;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1074,12 +1171,12 @@ mod win_cli {
                 SourceKind::Block => {
                     if matches!(target_spec, RestoreTargetSpec::Disk(_)) {
                         bail!(
-                            "refusing to restore Block volume source {source:?} onto raw physical disk {to:?}; \
-                             restore to a volume or image file instead"
+                            "refusing to restore Block source {source:?} onto raw physical disk {to:?}; \
+                             restore to a volume or file instead"
                         );
                     }
                     if partition.is_some() {
-                        bail!("--partition only applies to Disk sources, not Block volume source {source:?}");
+                        bail!("--partition only applies to Disk sources, not Block source {source:?}");
                     }
                     let stats = match &target_spec {
                         RestoreTargetSpec::Volume(vol) => {
@@ -1396,8 +1493,8 @@ fn main() -> anyhow::Result<()> {
             win_cli::cmd_init(&cli.config, server, server_pubkey, name, compression, key_file, state_dir)
         }
         #[cfg(windows)]
-        Cmd::Add { source, volume, disk, interval, stale_after, block_size, exclude } => {
-            win_cli::cmd_add(&cli.config, source, volume, disk, interval, stale_after, block_size, exclude)
+        Cmd::Add { source, volume, disk, file, interval, stale_after, block_size, exclude } => {
+            win_cli::cmd_add(&cli.config, source, volume, disk, file, interval, stale_after, block_size, exclude)
         }
         #[cfg(windows)]
         Cmd::Remove { source } => win_cli::cmd_remove(&cli.config, source),
@@ -1520,5 +1617,103 @@ mod tests {
             .is_err()
         );
         assert!(cmd_browse(cfg, "src".into(), None, None, None, None, false, false, true, false, &conn).is_err());
+    }
+
+    #[test]
+    fn file_add_cli_parsing_and_restore_target_guards() {
+        let add_ok =
+            Cli::try_parse_from(["strata", "add", "vmimg", "--file", r"D:\VMs\dev.vhdx", "--interval", "1h"]).unwrap();
+        match add_ok.cmd {
+            Cmd::Add { source, volume, disk, file, interval, .. } => {
+                assert_eq!(source, "vmimg");
+                assert!(volume.is_none() && disk.is_none());
+                assert_eq!(file.as_deref(), Some(r"D:\VMs\dev.vhdx"));
+                assert_eq!(interval, "1h");
+            }
+            _ => panic!("expected Cmd::Add"),
+        }
+        // --file conflicts with --volume and --disk, and omitting all three is rejected.
+        assert!(
+            Cli::try_parse_from([
+                "strata",
+                "add",
+                "bad",
+                "--file",
+                r"D:\a.vhdx",
+                "--volume",
+                r"D:\",
+                "--interval",
+                "1h"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "strata",
+                "add",
+                "bad",
+                "--file",
+                r"D:\a.vhdx",
+                "--disk",
+                "system",
+                "--interval",
+                "1h"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["strata", "add", "bad", "--interval", "1h"]).is_err());
+
+        // Restore CLI accepts omitting --to so --replace can default to a configured file source.
+        let restore_replace =
+            Cli::try_parse_from(["strata", "restore", "vmimg", "latest", "--replace", "--yes"]).unwrap();
+        match restore_replace.cmd {
+            Cmd::Restore { source, snapshot, to, replace, yes, .. } => {
+                assert_eq!(source, "vmimg");
+                assert_eq!(snapshot, "latest");
+                assert!(to.is_none());
+                assert!(replace && yes);
+            }
+            _ => panic!("expected Cmd::Restore"),
+        }
+
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let tmp = std::env::temp_dir().join(format!("strata-cli-file-test-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg_path = tmp.join("config.json");
+        let spk = Ed25519Seed::generate().public_key().encode();
+        let cfg_json = serde_json::json!({
+            "server": "backup.lan:7420",
+            "serverPubkey": spk,
+            "name": "win11",
+            "sources": {
+                "vol": { "volume": "D:\\", "interval": "1h" },
+                "vmimg": { "file": "D:\\VMs\\dev.vhdx", "interval": "1h" }
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+
+        // Omitting --to without --replace fails; omitting --to with --replace resolves File source
+        // and rejects Volume source.
+        assert!(resolve_restore_target_arg(&cfg_path, "vmimg", None, false).is_err());
+        assert_eq!(resolve_restore_target_arg(&cfg_path, "vmimg", None, true).unwrap(), r"D:\VMs\dev.vhdx");
+        assert!(resolve_restore_target_arg(&cfg_path, "vol", None, true).is_err());
+
+        // Existing file target requires --yes; non-existent file beside the original does not.
+        let existing_file = tmp.join("existing.vhdx");
+        std::fs::write(&existing_file, b"old").unwrap();
+        let existing_str = existing_file.to_string_lossy().into_owned();
+        let existing_spec = RestoreTargetSpec::File(existing_file.clone());
+        assert!(
+            validate_restore_guards(&existing_str, &existing_spec, None, false, false, false, false, false).is_err()
+        );
+        assert!(validate_restore_guards(&existing_str, &existing_spec, None, false, false, false, true, false).is_ok());
+
+        let beside_file = tmp.join("restored-copy.vhdx");
+        let beside_str = beside_file.to_string_lossy().into_owned();
+        let beside_spec = RestoreTargetSpec::File(beside_file);
+        assert!(validate_restore_guards(&beside_str, &beside_spec, None, false, false, false, false, false).is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

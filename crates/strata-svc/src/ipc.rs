@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 pub const ADMIN_PIPE_NAME: &str = r"\\.\pipe\strata-svc";
 pub const STATUS_PIPE_NAME: &str = r"\\.\pipe\strata-svc-status";
-pub const VOLUME_MAX: usize = 128;
+pub const VOLUME_MAX: usize = 512;
 pub const MODE_MAX: usize = 16;
 pub const SUMMARY_MAX: usize = 256;
 pub const STATE_MAX: usize = 32;
@@ -1199,8 +1199,33 @@ mod tests {
             bytes_sent: u64::MAX,
         };
 
+        let worst_snap = SnapshotInfo {
+            name: max_snap.clone(),
+            guid: u64::MAX,
+            generation: u64::MAX,
+            unix_time: i64::MAX,
+            used_bytes: u64::MAX,
+        };
         let worst_resps = [
+            CliResp::Ok,
+            CliResp::Err { message: max_text.clone() },
             CliResp::SourceStatus(worst_source_status.clone()),
+            CliResp::BackupDone {
+                source: max_name.clone(),
+                snapshot: max_snap.clone(),
+                mode: max_mode.clone(),
+                blocks_sent: u64::MAX,
+                blocks_discarded: u64::MAX,
+                bytes_sent: u64::MAX,
+            },
+            CliResp::Source(SourceInfo {
+                name: max_name.clone(),
+                kind: SourceKind::Block,
+                snapshots: u32::MAX,
+                newest: Some(worst_snap.clone()),
+            }),
+            CliResp::Snapshot(worst_snap),
+            CliResp::ListEnd,
             CliResp::ServiceState(worst_service.clone()),
             CliResp::DriverInfo(worst_driver.clone()),
             CliResp::DriverVolume(worst_volume.clone()),
@@ -1229,14 +1254,27 @@ mod tests {
         })
         .encode()
         .unwrap();
-        // Progress begins at offset: 2 + 66 + 130 + 1 + 9 + 9 + 258 + 515 + 19 = 1009;
-        // byte 1009 is present=0, byte 1010 is phase (set to 1 -> non-canonical).
-        absent_progress_wire[1010] = 1;
+        let progress_off = 2
+            + (2 + NAME_MAX)
+            + (2 + VOLUME_MAX)
+            + 1
+            + 9
+            + 9
+            + (1 + 2 + SNAP_MAX)
+            + (1 + 2 + TEXT_MAX)
+            + (1 + 2 + MODE_MAX);
+        // `progress_off` is `present=0`; `progress_off + 1` is `phase` (setting it to 1 is non-canonical).
+        absent_progress_wire[progress_off + 1] = 1;
         assert!(CliResp::decode(&absent_progress_wire).is_err());
 
         // Over-limit string bounds must be rejected on encode.
         assert!(
             CliResp::ServiceState(ServiceSummary { config_path: "x".repeat(SUMMARY_MAX + 1), ..worst_service.clone() })
+                .encode()
+                .is_err()
+        );
+        assert!(
+            CliResp::DriverVolume(DriverVolumeInfo { volume: "v".repeat(VOLUME_MAX + 1), ..worst_volume.clone() })
                 .encode()
                 .is_err()
         );

@@ -10,6 +10,7 @@ pub mod cbt;
 pub mod dpapi;
 pub mod eventlog;
 pub mod exclusions_win;
+pub mod file;
 pub mod iocp_reader;
 pub mod pipe;
 pub mod refusals;

@@ -3596,6 +3596,262 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn t_svc_file_source_cbt_delta_and_sparse_restore() -> anyhow::Result<()> {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    use strata_blockio::resync::ResyncSource;
+    use strata_proto::msg::BlockGeometry;
+    use strata_proto::session::Compression;
+    use strata_svc::backup::{ClientAuth, NetSession, run_planned_file_backup};
+    use strata_svc::bitmap::BlockMask;
+    use strata_svc::daemon::MemoryPipeEnd;
+    use strata_svc::file_cbt::{RetrievalExtent, intersect_extents_with_dirty_bitmap};
+    use strata_svc::net_child::run_net_child;
+    use strata_svc::restore::{FileRestoreTarget, run_block_restore};
+    use strata_svc::tracker::PersistedCbtState;
+
+    struct CountingFileSrc<'a> {
+        image: &'a [u8],
+        block_size: u32,
+        reads: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl ResyncSource for CountingFileSrc<'_> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+            let bs = u64::from(self.block_size);
+            let first = offset / bs;
+            let last = (offset + buf.len() as u64 - 1) / bs;
+            let mut log = self.reads.lock().unwrap();
+            for b in first..=last {
+                log.push(b);
+            }
+            drop(log);
+            let off = offset as usize;
+            buf.copy_from_slice(&self.image[off..off + buf.len()]);
+            Ok(())
+        }
+    }
+
+    let w = World::new()?;
+    let rw_seed = load_seed(&w.path("nas.key"))?;
+    let bs = 65_536u32;
+    let bs_u = bs as usize;
+    let clus = 4_096u64;
+    let clus_per_blk = u64::from(bs) / clus; // 16
+
+    let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+    let (p_data, mut c_data) = MemoryPipeEnd::pair(1024 * 1024);
+    let worker = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+
+    let res = (|| -> anyhow::Result<()> {
+        let mut sess = NetSession::connect(
+            p_ctl,
+            p_data,
+            &format!("127.0.0.1:{}", w.port),
+            w.server_pubkey,
+            "nas",
+            Compression::Fast,
+            &ClientAuth::Seed(rw_seed),
+        )?;
+        sess.set_busy_retry_scale(0.01);
+
+        let make_cursor = |server_gen: u64, snap: &str| PersistedCbtState {
+            boot_id: [0x77; 16],
+            volume_instance_id: 3,
+            server_gen,
+            head_snapshot: Some(snap.to_string()),
+            next_epoch_id: server_gen + 1,
+        };
+        let no_cancel = Arc::new(AtomicBool::new(false));
+        let verify_restore = |sess: &mut NetSession<MemoryPipeEnd, MemoryPipeEnd>,
+                              snap: &str,
+                              expected: &[u8],
+                              label: &str|
+         -> anyhow::Result<strata_svc::restore::BlockRestoreStats> {
+            let dst = w.path(&format!("file-cbt-{label}.img"));
+            let mut target = FileRestoreTarget::new(&dst, Arc::clone(&no_cancel));
+            let st = run_block_restore(sess, "vmfile", snap, &mut target, false, true, false, &no_cancel)?;
+            ensure!(std::fs::read(&dst)? == expected, "file restore mismatch for {label}");
+            Ok(st)
+        };
+
+        // Gen 1 baseline resync: 36 * 64 KiB + 1234 B (37 blocks, 3 L1 groups).
+        // Group 0 (blocks 0..16): blocks 0, 1, 2, 3, 4, 8 non-zero; rest sparse zero.
+        // Group 1 (blocks 16..32): completely sparse zero (exercises L1 == HASH_ZERO fast skip).
+        // Group 2 (blocks 32..37): block 33 + tail block 36 non-zero; rest sparse zero.
+        let size1 = 36 * u64::from(bs) + 1_234;
+        let mut img = vec![0u8; size1 as usize];
+        for (b, fill) in [(0, 0x10), (1, 0x11), (2, 0x12), (3, 0x13), (4, 0x14), (8, 0x18), (33, 0x33)] {
+            img[b * bs_u..(b + 1) * bs_u].fill(fill);
+        }
+        img[36 * bs_u..].fill(0x36);
+
+        let reads1 = Arc::new(Mutex::new(Vec::new()));
+        let out1 = run_planned_file_backup(
+            &mut sess,
+            "vmfile",
+            BlockGeometry { size_bytes: size1, block_size: bs },
+            Some(900),
+            None,
+            None,
+            256 * 1024,
+            None,
+            || Ok(CountingFileSrc { image: &img, block_size: bs, reads: Arc::clone(&reads1) }),
+        )?;
+        ensure!(!out1.used_cbt && out1.server_gen == 1);
+        let cursor1 = make_cursor(out1.server_gen, &out1.snapshot);
+
+        // Gen 2 CBT fast path:
+        //   - block 1: mutated non-zero (uploaded)
+        //   - block 2 & 8: moved to new dirty LCNs with identical content (deduped -> 0 uploaded)
+        //   - block 3: newly punched sparse hole (lcn: None, clean volume block -> Discard with 0 reads)
+        //   - block 4: allocated, overwritten with zeros (Discard after read)
+        //   - blocks 16..32: already-sparse group (L1 == HASH_ZERO -> 0 L0 queries, 0 reads, 0 discards)
+        img[bs_u..2 * bs_u].fill(0xA1);
+        img[3 * bs_u..4 * bs_u].fill(0x00);
+        img[4 * bs_u..5 * bs_u].fill(0x00);
+
+        let extents2 = vec![
+            RetrievalExtent { vcn_start: 0, cluster_count: clus_per_blk, lcn: Some(10 * clus_per_blk) },
+            RetrievalExtent { vcn_start: clus_per_blk, cluster_count: clus_per_blk, lcn: Some(11 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 2 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(50 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 3 * clus_per_blk, cluster_count: clus_per_blk, lcn: None },
+            RetrievalExtent { vcn_start: 4 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(14 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 5 * clus_per_blk, cluster_count: 3 * clus_per_blk, lcn: None },
+            RetrievalExtent { vcn_start: 8 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(51 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 9 * clus_per_blk, cluster_count: 24 * clus_per_blk, lcn: None },
+            RetrievalExtent { vcn_start: 33 * clus_per_blk, cluster_count: clus_per_blk, lcn: Some(33 * clus_per_blk) },
+            RetrievalExtent { vcn_start: 34 * clus_per_blk, cluster_count: 2 * clus_per_blk, lcn: None },
+            RetrievalExtent { vcn_start: 36 * clus_per_blk, cluster_count: 1, lcn: Some(36 * clus_per_blk) },
+        ];
+        let mut vol_dirty2 = BlockMask::empty(64);
+        for vb in [11, 14, 50, 51] {
+            vol_dirty2.set(vb);
+        }
+        let plan2 = intersect_extents_with_dirty_bitmap(size1, size1, bs, clus, &extents2, &vol_dirty2);
+        ensure!(plan2.candidate_dirty_blocks == vec![1, 2, 4, 8]);
+        ensure!(plan2.sparse_blocks.contains(&3) && plan2.sparse_blocks.contains(&16));
+
+        let reads2 = Arc::new(Mutex::new(Vec::new()));
+        let out2 = run_planned_file_backup(
+            &mut sess,
+            "vmfile",
+            BlockGeometry { size_bytes: size1, block_size: bs },
+            Some(900),
+            Some(plan2),
+            Some(&cursor1),
+            256 * 1024,
+            None,
+            || Ok(CountingFileSrc { image: &img, block_size: bs, reads: Arc::clone(&reads2) }),
+        )?;
+        ensure!(
+            out2.used_cbt
+                && out2.server_gen == 2
+                && out2.stats.blocks_sent == 1
+                && out2.stats.blocks_discarded == 2
+                && out2.stats.groups_matched >= 1,
+            "unexpected gen 2 file CBT stats: {out2:?}"
+        );
+        ensure!(
+            *reads2.lock().unwrap() == vec![1, 2, 4, 8],
+            "sparse holes must incur zero local disk reads; got {:?}",
+            *reads2.lock().unwrap()
+        );
+        let img2 = img.clone();
+        let r2 = verify_restore(&mut sess, &out2.snapshot, &img2, "g2")?;
+        ensure!(r2.blocks_discarded >= 20, "expected sparse discards on restore: {r2:?}");
+        let cursor2 = make_cursor(out2.server_gen, &out2.snapshot);
+
+        // Gen 3 file growth across partial tail block 36 (36*64K+1234 -> 40*64K+500) on a clean
+        // volume bitmap: old partial tail block 36 + newly grown allocated blocks 38 & 40 upload.
+        let size3 = 40 * u64::from(bs) + 500;
+        img.resize(size3 as usize, 0);
+        img[36 * bs_u + 1_234..37 * bs_u].fill(0xB6);
+        img[38 * bs_u..39 * bs_u].fill(0xB8);
+        img[40 * bs_u..].fill(0xBA);
+        let mut extents3 = extents2.clone();
+        extents3.pop(); // replace old 1-cluster tail at VCN 36*16 with full block + grown extents
+        extents3.push(RetrievalExtent {
+            vcn_start: 36 * clus_per_blk,
+            cluster_count: clus_per_blk,
+            lcn: Some(36 * clus_per_blk),
+        });
+        extents3.push(RetrievalExtent { vcn_start: 37 * clus_per_blk, cluster_count: clus_per_blk, lcn: None });
+        extents3.push(RetrievalExtent {
+            vcn_start: 38 * clus_per_blk,
+            cluster_count: clus_per_blk,
+            lcn: Some(38 * clus_per_blk),
+        });
+        extents3.push(RetrievalExtent { vcn_start: 39 * clus_per_blk, cluster_count: clus_per_blk, lcn: None });
+        extents3.push(RetrievalExtent { vcn_start: 40 * clus_per_blk, cluster_count: 1, lcn: Some(40 * clus_per_blk) });
+        let clean_vol = BlockMask::empty(64);
+        let plan3 = intersect_extents_with_dirty_bitmap(size3, size1, bs, clus, &extents3, &clean_vol);
+        ensure!(plan3.candidate_dirty_blocks == vec![36, 38, 40]);
+
+        let reads3 = Arc::new(Mutex::new(Vec::new()));
+        let out3 = run_planned_file_backup(
+            &mut sess,
+            "vmfile",
+            BlockGeometry { size_bytes: size3, block_size: bs },
+            Some(900),
+            Some(plan3),
+            Some(&cursor2),
+            256 * 1024,
+            None,
+            || Ok(CountingFileSrc { image: &img, block_size: bs, reads: Arc::clone(&reads3) }),
+        )?;
+        ensure!(
+            out3.used_cbt && out3.server_gen == 3 && out3.stats.blocks_sent == 3 && out3.stats.blocks_discarded == 0,
+            "unexpected gen 3 growth CBT stats: {out3:?}"
+        );
+        ensure!(*reads3.lock().unwrap() == vec![36, 38, 40]);
+        let img3 = img.clone();
+        verify_restore(&mut sess, &out3.snapshot, &img3, "g3-grow")?;
+        let cursor3 = make_cursor(out3.server_gen, &out3.snapshot);
+
+        // Gen 4 file shrink (40*64K+500 -> 12*64K+777) mutating only block 0 via CBT fast path.
+        let size4 = 12 * u64::from(bs) + 777;
+        img.truncate(size4 as usize);
+        img[0..bs_u].fill(0xD0);
+        let mut vol_dirty4 = BlockMask::empty(64);
+        vol_dirty4.set(10); // block 0 lives at LCN 10 * 16
+        let plan4 = intersect_extents_with_dirty_bitmap(size4, size3, bs, clus, &extents3, &vol_dirty4);
+        ensure!(plan4.candidate_dirty_blocks == vec![0]);
+
+        let reads4 = Arc::new(Mutex::new(Vec::new()));
+        let out4 = run_planned_file_backup(
+            &mut sess,
+            "vmfile",
+            BlockGeometry { size_bytes: size4, block_size: bs },
+            Some(900),
+            Some(plan4),
+            Some(&cursor3),
+            256 * 1024,
+            None,
+            || Ok(CountingFileSrc { image: &img, block_size: bs, reads: Arc::clone(&reads4) }),
+        )?;
+        ensure!(
+            out4.used_cbt && out4.server_gen == 4 && out4.stats.blocks_sent == 1 && out4.stats.blocks_discarded == 0,
+            "unexpected gen 4 shrink CBT stats: {out4:?}"
+        );
+        ensure!(*reads4.lock().unwrap() == vec![0]);
+        verify_restore(&mut sess, &out4.snapshot, &img, "g4-shrink")?;
+        // Older snapshots remain intact and restorable after subsequent grow + shrink.
+        verify_restore(&mut sess, &out3.snapshot, &img3, "g3-after-shrink")?;
+        Ok(())
+    })();
+
+    match worker.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => bail!("net_child exited with error: {e:#}"),
+        Err(_) => bail!("net_child panicked"),
+    }
+    res?;
+    w.reap_netds();
+    Ok(())
+}
+
 fn parse_worker_fds() -> anyhow::Result<(std::os::fd::RawFd, std::os::fd::RawFd)> {
     let mut tcp = None;
     let mut zfsd = None;
@@ -3670,6 +3926,7 @@ fn main() {
             t_disk_crash_resume_partition_removal_retention_and_forget,
         ),
         ("vhdx_browse_block_and_disk_full_and_delta", t_vhdx_browse_block_and_disk_full_and_delta),
+        ("svc_file_source_cbt_delta_and_sparse_restore", t_svc_file_source_cbt_delta_and_sparse_restore),
     ];
     let filter: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let mut failed = 0;

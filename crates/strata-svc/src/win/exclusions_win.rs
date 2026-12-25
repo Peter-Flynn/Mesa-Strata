@@ -33,9 +33,10 @@ use crate::exclusions::{
     BUILTIN_VOLUME_EXCLUSIONS, ExclusionSet, SnapshotExclusionRule, parse_files_not_to_snapshot_entry,
     wildcard_match_ci,
 };
+use crate::file_cbt::{RetrievalExtent, RetrievalExtents};
 use crate::win::{
     FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, device_io_control, from_wide, last_win32_error, open_existing_raw,
-    to_wide,
+    to_wide, win32_io_error,
 };
 
 const MAX_WALK_DEPTH: usize = 64;
@@ -274,6 +275,108 @@ enum RetrievalErr {
     Win32(u32),
 }
 
+fn query_retrieval_pointers_raw(
+    handle: &OwnedHandle,
+    scratch: &mut [u64],
+    cancel: Option<&AtomicBool>,
+    mut on_extent: impl FnMut(RetrievalExtent),
+) -> Result<bool, RetrievalErr> {
+    let header_len = offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents);
+    let elem_len = size_of::<RETRIEVAL_POINTERS_BUFFER_0>();
+    let buf_bytes = std::mem::size_of_val(scratch);
+    let mut input = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
+    let mut saw_any_page = false;
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(RetrievalErr::Cancelled);
+        }
+        // SAFETY: `input` is initialized and `scratch` is 8-byte aligned and writable for `buf_bytes`.
+        let (returned, more) = match unsafe {
+            device_io_control(
+                handle,
+                None,
+                FSCTL_GET_RETRIEVAL_POINTERS,
+                (&raw const input).cast(),
+                size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
+                scratch.as_mut_ptr().cast(),
+                buf_bytes as u32,
+            )
+        } {
+            Ok(n) => (n, false),
+            Err((ERROR_HANDLE_EOF, _)) => return Ok(!saw_any_page),
+            Err((ERROR_MORE_DATA, n)) => (n, true),
+            Err((err, _)) => return Err(RetrievalErr::Win32(err)),
+        };
+
+        saw_any_page = true;
+        let returned = (returned as usize).min(buf_bytes);
+        if returned < header_len {
+            break;
+        }
+        let base = scratch.as_ptr().cast::<u8>();
+        // SAFETY: `scratch` has length `buf_bytes >= returned >= header_len` (16 bytes on x64),
+        // covering `ExtentCount` (offset 0, `u32`).
+        let extent_count = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) } as usize;
+        // SAFETY: `offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn) + size_of::<i64>() <= header_len <= returned <= buf_bytes`.
+        let starting_vcn = unsafe {
+            std::ptr::read_unaligned(base.add(offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn)).cast::<i64>())
+        };
+        let max_fit = (returned - header_len) / elem_len;
+        let n = extent_count.min(max_fit);
+
+        let mut prev_vcn = starting_vcn;
+        for i in 0..n {
+            // SAFETY: `i < n <= max_fit` implies `header_len + (i + 1) * elem_len <= returned <= buf_bytes`.
+            let ext = unsafe {
+                std::ptr::read_unaligned(base.add(header_len + i * elem_len).cast::<RETRIEVAL_POINTERS_BUFFER_0>())
+            };
+            let run_clusters = ext.NextVcn.saturating_sub(prev_vcn);
+            if prev_vcn >= 0 && run_clusters > 0 {
+                let lcn = if ext.Lcn < 0 { None } else { Some(ext.Lcn as u64) };
+                on_extent(RetrievalExtent { vcn_start: prev_vcn as u64, cluster_count: run_clusters as u64, lcn });
+            }
+            prev_vcn = ext.NextVcn;
+        }
+
+        if !more || n == 0 || prev_vcn <= input.StartingVcn {
+            break;
+        }
+        input.StartingVcn = prev_vcn;
+    }
+    Ok(false)
+}
+
+fn query_retrieval_extents_inner(
+    handle: &OwnedHandle,
+    file_size: u64,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<RetrievalExtents> {
+    let mut scratch = vec![0u64; RETRIEVAL_BUF_WORDS];
+    let mut extents = Vec::new();
+    match query_retrieval_pointers_raw(handle, &mut scratch, cancel, |ext| extents.push(ext)) {
+        Ok(true) if file_size > 0 => Ok(RetrievalExtents::Resident),
+        Ok(_) => Ok(RetrievalExtents::Mapped(extents)),
+        Err(RetrievalErr::Cancelled) => bail!("file retrieval extent query cancelled"),
+        Err(RetrievalErr::Win32(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) => Ok(RetrievalExtents::Unsupported),
+        Err(RetrievalErr::Win32(err)) => {
+            Err(anyhow::Error::new(win32_io_error(err)).context("FSCTL_GET_RETRIEVAL_POINTERS"))
+        }
+    }
+}
+
+pub fn query_retrieval_extents(handle: &OwnedHandle, file_size: u64) -> anyhow::Result<RetrievalExtents> {
+    query_retrieval_extents_inner(handle, file_size, None)
+}
+
+pub fn query_retrieval_extents_cancellable(
+    handle: &OwnedHandle,
+    file_size: u64,
+    cancel: &AtomicBool,
+) -> anyhow::Result<RetrievalExtents> {
+    query_retrieval_extents_inner(handle, file_size, Some(cancel))
+}
+
 struct ExclusionCollector<'a> {
     shadow_root: &'a str,
     cluster_bytes: u64,
@@ -295,71 +398,18 @@ impl<'a> ExclusionCollector<'a> {
     }
 
     fn query_retrieval_pointers(&mut self, handle: &OwnedHandle) -> Result<(), RetrievalErr> {
-        let header_len = offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents);
-        let elem_len = size_of::<RETRIEVAL_POINTERS_BUFFER_0>();
-        let buf_bytes = self.scratch.len() * size_of::<u64>();
-        let mut input = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
-
-        loop {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(RetrievalErr::Cancelled);
-            }
-            // SAFETY: `input` is initialized and `self.scratch` is 8-byte aligned and writable for `buf_bytes`.
-            let (returned, more) = match unsafe {
-                device_io_control(
-                    handle,
-                    None,
-                    FSCTL_GET_RETRIEVAL_POINTERS,
-                    (&raw const input).cast(),
-                    size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
-                    self.scratch.as_mut_ptr().cast(),
-                    buf_bytes as u32,
-                )
-            } {
-                Ok(n) => (n, false),
-                Err((ERROR_HANDLE_EOF, _)) => return Ok(()),
-                Err((ERROR_MORE_DATA, n)) => (n, true),
-                Err((err, _)) => return Err(RetrievalErr::Win32(err)),
-            };
-
-            let returned = (returned as usize).min(buf_bytes);
-            if returned < header_len {
-                break;
-            }
-            let base = self.scratch.as_ptr().cast::<u8>();
-            // SAFETY: `self.scratch` has length `buf_bytes >= returned >= header_len` (16 bytes on x64),
-            // covering `ExtentCount` (offset 0, `u32`).
-            let extent_count = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) } as usize;
-            // SAFETY: `offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn) + size_of::<i64>() <= header_len <= returned <= buf_bytes`.
-            let starting_vcn = unsafe {
-                std::ptr::read_unaligned(base.add(offset_of!(RETRIEVAL_POINTERS_BUFFER, StartingVcn)).cast::<i64>())
-            };
-            let max_fit = (returned - header_len) / elem_len;
-            let n = extent_count.min(max_fit);
-
-            let mut prev_vcn = starting_vcn;
-            for i in 0..n {
-                // SAFETY: `i < n <= max_fit` implies `header_len + (i + 1) * elem_len <= returned <= buf_bytes`.
-                let ext = unsafe {
-                    std::ptr::read_unaligned(base.add(header_len + i * elem_len).cast::<RETRIEVAL_POINTERS_BUFFER_0>())
-                };
-                let run_clusters = ext.NextVcn.saturating_sub(prev_vcn);
-                if ext.Lcn >= 0 && run_clusters > 0 {
-                    let start = (ext.Lcn as u64).saturating_mul(self.cluster_bytes);
-                    let len = (run_clusters as u64).saturating_mul(self.cluster_bytes);
-                    let end = start.saturating_add(len);
-                    if end > start {
-                        self.ranges.push(start..end);
-                    }
+        let cluster_bytes = self.cluster_bytes;
+        let ranges = &mut self.ranges;
+        query_retrieval_pointers_raw(handle, &mut self.scratch, Some(self.cancel), |ext| {
+            if let Some(lcn) = ext.lcn {
+                let start = lcn.saturating_mul(cluster_bytes);
+                let len = ext.cluster_count.saturating_mul(cluster_bytes);
+                let end = start.saturating_add(len);
+                if end > start {
+                    ranges.push(start..end);
                 }
-                prev_vcn = ext.NextVcn;
             }
-
-            if !more || n == 0 || prev_vcn <= input.StartingVcn {
-                break;
-            }
-            input.StartingVcn = prev_vcn;
-        }
+        })?;
         Ok(())
     }
 
