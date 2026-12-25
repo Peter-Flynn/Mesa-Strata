@@ -16,7 +16,7 @@
                   DowngradeErrorMessage="A newer version of MesaStrata is already installed."
                   AllowSameVersionUpgrades="yes" />
 
-    <Property Id="WINDOWSBUILDNUMBER">
+    <Property Id="WINDOWSBUILDNUMBER" Secure="yes">
       <RegistrySearch Id="WinBuildSearch"
                       Root="HKLM"
                       Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
@@ -24,7 +24,7 @@
                       Type="raw" />
     </Property>
 
-    <Launch Condition="VersionNT64 >= 603 AND WINDOWSBUILDNUMBER >= 22000"
+    <Launch Condition="Installed OR (VersionNT64 >= 603 AND WINDOWSBUILDNUMBER >= 22000)"
             Message="MesaStrata requires 64-bit Windows 11." />
 
     <!-- Materializes the advertised Start Menu shortcut as a regular per-machine .lnk while

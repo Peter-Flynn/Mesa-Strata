@@ -219,6 +219,7 @@
     entry.open = true;
     entry.loading = true;
     entry.error = null;
+    entry.elevationRequired = false;
     snapshotDrawers.set(sourceName, entry);
     if (lastState) {
       renderSources(lastState.dashboard);

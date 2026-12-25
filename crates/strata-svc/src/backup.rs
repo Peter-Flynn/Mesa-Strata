@@ -58,7 +58,7 @@ fn emit_phase(
 }
 
 fn dirty_work_bytes(dirty: &BlockMask, logical_size: u64, block_size: u32) -> u64 {
-    if logical_size == 0 {
+    if logical_size == 0 || block_size == 0 {
         return 0;
     }
     let n_blocks = block_count(logical_size, block_size);

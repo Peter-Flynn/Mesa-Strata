@@ -120,9 +120,9 @@ function Get-VolumeUpperFilters {
     try {
         $raw = $key.GetValue('UpperFilters', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
         if ($null -eq $raw) {
-            return ,([string[]]@())
+            return [string[]]@()
         }
-        return ,([string[]]@($raw | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' }))
+        return [string[]]@($raw | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' })
     } finally {
         $key.Close()
     }
@@ -198,14 +198,14 @@ function Get-StrataDriverPackages {
         }
     }
 
-    return ,([string[]]$publishedNames.ToArray())
+    return [string[]]$publishedNames.ToArray()
 }
 
 if (-not $Finalize) {
     # Phase 1: strip strata_drv from Volume\UpperFilters first, verify volsnap remains, then
     # disable boot-start loading so winload.efi skips strata_drv.sys on the next boot without
     # risking INACCESSIBLE_BOOT_DEVICE. Never stop or delete the service prior to reboot.
-    $before = @(Get-VolumeUpperFilters)
+    $before = [string[]]@(Get-VolumeUpperFilters)
     Write-Host "Phase 1 — Pre-removal Volume UpperFilters: $($before -join ', ')"
 
     $remaining = New-Object System.Collections.Generic.List[string]
@@ -228,7 +228,7 @@ if (-not $Finalize) {
         Set-VolumeUpperFilters -Values $remainingArray
     }
 
-    $after = @(Get-VolumeUpperFilters)
+    $after = [string[]]@(Get-VolumeUpperFilters)
     if ((Test-ListContains -Items $after -Needle 'strata_drv') -or -not (Test-ListContains -Items $after -Needle 'volsnap')) {
         [Console]::Error.WriteLine("Post-write Volume UpperFilters verification failed: $($after -join ', ').")
         exit 1
@@ -253,7 +253,7 @@ if (-not $Finalize) {
 }
 
 # Phase 2 (-Finalize): run strictly post-reboot after strata_drv is absent from UpperFilters and unloaded.
-$filters = @(Get-VolumeUpperFilters)
+$filters = [string[]]@(Get-VolumeUpperFilters)
 if (Test-ListContains -Items $filters -Needle 'strata_drv') {
     [Console]::Error.WriteLine("Cannot finalize: strata_drv is still present in Volume UpperFilters ($($filters -join ', ')). Run Phase 1 without -Finalize and reboot first.")
     exit 1
@@ -287,7 +287,7 @@ if ($svcState -ne 'NotFound') {
 }
 
 try {
-    $publishedNames = @(Get-StrataDriverPackages)
+    $publishedNames = [string[]]@(Get-StrataDriverPackages)
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1

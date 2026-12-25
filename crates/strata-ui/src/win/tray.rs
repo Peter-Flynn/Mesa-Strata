@@ -246,6 +246,9 @@ impl TrayAppState {
     fn add_tray_icon(&self) -> anyhow::Result<()> {
         let (icons, health, tooltip) = {
             let m = self.mutable.borrow();
+            if m.shutting_down {
+                return Ok(());
+            }
             (Rc::clone(&m.icons), m.health, m.tooltip.clone())
         };
         let mut nid = self.base_nid();
@@ -259,6 +262,16 @@ impl TrayAppState {
         // and NUL-terminated `szTip`; no `RefCell` borrow is active across the Win32 call.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
             bail!("Shell_NotifyIconW(NIM_ADD) failed");
+        }
+        // `Shell_NotifyIconW` can pump re-entrant messages (for example, `WM_CLOSE`/`WM_ENDSESSION`);
+        // if shutdown began mid-call, delete the icon immediately so no orphan remains in the shell.
+        if self.mutable.borrow().shutting_down {
+            let del = self.base_nid();
+            // SAFETY: `del` matches the icon just added for this live `hwnd`; no borrow held.
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &del);
+            }
+            return Ok(());
         }
         self.mutable.borrow_mut().icon_added = true;
 
@@ -332,7 +345,7 @@ impl TrayAppState {
         };
         let next_health = compute_health(&snapshot);
         let next_tip = format_tooltip(&snapshot);
-        let (needs_update, notif) = {
+        let (need_add, needs_update, notif) = {
             let mut m = self.mutable.borrow_mut();
             if m.shutting_down {
                 return;
@@ -342,9 +355,17 @@ impl TrayAppState {
             m.health = next_health;
             m.tooltip = next_tip;
             m.sources = snapshot.sources.iter().take(MAX_MENU_SOURCES).map(|s| s.name.clone()).collect();
-            (changed || notif.is_some(), notif)
+            (!m.icon_added, changed || notif.is_some(), notif)
         };
-        if needs_update {
+        if need_add {
+            if let Err(e) = self.add_tray_icon() {
+                log::warn!("tray icon registration retry failed: {e:#}");
+                return;
+            }
+            if notif.is_some() {
+                self.update_tray_icon(notif.as_ref());
+            }
+        } else if needs_update {
             self.update_tray_icon(notif.as_ref());
         }
     }
@@ -540,7 +561,9 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 
         if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
             state.mutable.borrow_mut().icon_added = false;
-            let _ = state.add_tray_icon();
+            if let Err(e) = state.add_tray_icon() {
+                log::warn!("tray icon re-registration on TaskbarCreated failed (will retry): {e:#}");
+            }
             return 0;
         }
         if state.activate_msg != 0 && msg == state.activate_msg {
@@ -758,7 +781,11 @@ pub fn run_tray(
     }
     let window_guard = TrayWindowGuard { hwnd: owned_hwnd.into_raw(), state_ptr };
 
-    window_guard.state().add_tray_icon()?;
+    // Explorer's taskbar may still be initializing at Windows logon under `HKLM\...\Run`;
+    // continue running so `TaskbarCreated` or the next poller update registers the icon.
+    if let Err(e) = window_guard.state().add_tray_icon() {
+        log::warn!("initial tray icon registration failed (will retry): {e:#}");
+    }
     spawn_poller(SendHwnd::new(window_guard.hwnd), backend, latest_snapshot, poller_stop, poller_wake);
 
     if open_on_launch {

@@ -236,9 +236,14 @@ fn portable_parent(path: &Path) -> Option<PathBuf> {
     }
     let raw = path.to_string_lossy();
     let trimmed = raw.trim_end_matches(['/', '\\']);
-    let idx = trimmed.rfind(['/', '\\'])?;
-    let parent = &trimmed[..idx];
-    if parent.is_empty() { None } else { Some(PathBuf::from(parent)) }
+    if let Some(idx) = trimmed.rfind(['/', '\\']) {
+        let parent = &trimmed[..idx];
+        return if parent.is_empty() { None } else { Some(PathBuf::from(parent)) };
+    }
+    if !trimmed.is_empty() && path.file_name().is_some() && (cfg!(windows) || !has_windows_drive_prefix(&raw)) {
+        return Some(PathBuf::from("."));
+    }
+    None
 }
 
 fn forbidden_export_dirs(cfg: &SvcConfig, config_path: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -601,6 +606,41 @@ mod tests {
             std::os::unix::fs::symlink(cfg_dir, &link_to_cfg).unwrap();
             assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &link_to_cfg).is_err());
             assert!(export_recovery_files(&cfg, &cfg_path, &fake_restore, &link_to_cfg.join("nested")).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_export_refuses_cwd_for_bare_relative_paths() {
+        let base = temp_dir("bare-rel");
+        let (cfg, cfg_path) = sample_svc_config(&base);
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_restore = bin_dir.join(RESTORE_EXE_NAME);
+        fs::write(&fake_restore, b"MZ-original").unwrap();
+
+        assert_eq!(portable_parent(Path::new("config.json")), Some(PathBuf::from(".")));
+        #[cfg(not(windows))]
+        assert_eq!(portable_parent(Path::new("C:config.json")), None);
+
+        let cwd_sub = std::env::current_dir().unwrap().join("recovery-out");
+        let targets = [PathBuf::from("."), PathBuf::from("recovery-out"), cwd_sub];
+
+        for dest in &targets {
+            let err = export_recovery_files(&cfg, Path::new("config.json"), &fake_restore, dest)
+                .expect_err("bare relative config.json must refuse CWD target");
+            assert!(err.to_string().contains("config directory"), "unexpected error for {}: {err:#}", dest.display());
+
+            let mut cfg_bare_key = cfg.clone();
+            cfg_bare_key.key_file = PathBuf::from("client.key.dpapi");
+            let err = export_recovery_files(&cfg_bare_key, &cfg_path, &fake_restore, dest)
+                .expect_err("bare relative keyFile must refuse CWD target");
+            assert!(err.to_string().contains("key directory"), "unexpected error for {}: {err:#}", dest.display());
+
+            let err = export_recovery_files(&cfg, &cfg_path, Path::new(RESTORE_EXE_NAME), dest)
+                .expect_err("bare relative restore_exe_src must refuse CWD target");
+            assert!(err.to_string().contains(RESTORE_EXE_NAME), "unexpected error for {}: {err:#}", dest.display());
         }
 
         let _ = fs::remove_dir_all(&base);

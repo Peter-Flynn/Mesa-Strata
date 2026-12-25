@@ -187,7 +187,7 @@ function Get-StrataDriverPackages {
         }
     }
 
-    return ,([string[]]$publishedNames.ToArray())
+    return [string[]]$publishedNames.ToArray()
 }
 
 function Assert-TestSignedCertificate {
@@ -244,8 +244,10 @@ function Assert-TestSignedCertificate {
         if ($disallowedNames.Count -gt 0) {
             throw "Signer certificate chain rejected for '$FilePath' (disallowed ChainStatus: $($disallowedNames -join ', '))."
         }
-        if (-not $built -and $chainStatuses.Count -eq 0) {
-            throw "Signer certificate chain failed to build for '$FilePath' with empty ChainStatus."
+        # Waive Authenticode UnknownError only when X509Chain.Build actually failed with allowed
+        # trust/revocation chain flags; a clean chain build or empty ChainStatus means a non-chain failure.
+        if ($built -or $chainStatuses.Count -eq 0) {
+            throw "Non-chain Authenticode signature failure for '$FilePath' under UnknownError (ChainBuilt=$built, ChainStatusCount=$($chainStatuses.Count))."
         }
     } finally {
         $chain.Reset()
@@ -290,11 +292,23 @@ function Invoke-InstallRollback {
         [Parameter(Mandatory = $true)][bool]$ServiceExistedBefore,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$PreInstallPackages
     )
+    # Fail closed before touching SCM or Driver Store: deleting strata_drv while Volume\UpperFilters
+    # still references it causes 0x7B INACCESSIBLE_BOOT_DEVICE on the next boot.
     try {
         Restore-VolumeUpperFilters -Snapshot $UpperFiltersSnapshot
         Write-Host "Rollback restored pre-install Volume UpperFilters."
+        $verifiedFilters = Get-VolumeUpperFilters
     } catch {
-        [Console]::Error.WriteLine("Rollback warning: failed to restore Volume UpperFilters: $($_.Exception.Message)")
+        [Console]::Error.WriteLine("Rollback aborted before modifying SCM or Driver Store: failed to restore or verify Volume UpperFilters: $($_.Exception.Message)")
+        return
+    }
+
+    $verifiedValues = [string[]]@($verifiedFilters.Values)
+    foreach ($entry in $verifiedValues) {
+        if ($entry.Equals('strata_drv', [System.StringComparison]::OrdinalIgnoreCase)) {
+            [Console]::Error.WriteLine("Rollback aborted before modifying SCM or Driver Store: Volume UpperFilters still contains strata_drv ($($verifiedValues -join ', ')); refusing to delete service or driver package to avoid 0x7B INACCESSIBLE_BOOT_DEVICE.")
+            return
+        }
     }
 
     if (-not $ServiceExistedBefore) {
@@ -316,7 +330,7 @@ function Invoke-InstallRollback {
     }
 
     try {
-        $postPackages = @(Get-StrataDriverPackages)
+        $postPackages = [string[]]@(Get-StrataDriverPackages)
         foreach ($pkg in $postPackages) {
             $existed = $false
             foreach ($prePkg in $PreInstallPackages) {
@@ -380,7 +394,7 @@ try {
 try {
     $beforeSnapshot = Get-VolumeUpperFilters
     $preServiceExisted = ([StrataInstallNative]::QueryServiceState('strata_drv') -ne -1)
-    $prePackages = @(Get-StrataDriverPackages)
+    $prePackages = [string[]]@(Get-StrataDriverPackages)
 } catch {
     [Console]::Error.WriteLine("Failed to capture pre-install snapshot: $($_.Exception.Message)")
     exit 1
@@ -403,7 +417,7 @@ if ($pnpExit -ne 0 -and $pnpExit -ne 3010) {
 }
 
 $afterSnapshot = Get-VolumeUpperFilters
-$afterList = @($afterSnapshot.Values)
+$afterList = [string[]]@($afterSnapshot.Values)
 Write-Host "Post-install Volume UpperFilters: $($afterList -join ', ')"
 
 $volsnapIndices = New-Object System.Collections.Generic.List[int]
