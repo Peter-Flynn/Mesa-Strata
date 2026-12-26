@@ -458,6 +458,12 @@ where
                         }
                         match st.pending_cps.pop_front() {
                             Some((got_seq, ack)) if got_seq == seq => {
+                                if ack != seq {
+                                    st.failed = true;
+                                    drop(st);
+                                    send_msg(ctl, &WResp::CheckpointAck { seq: ack })?;
+                                    return Ok(BlockWriteExit::Closed);
+                                }
                                 drop(st);
                                 send_msg(ctl, &WResp::CheckpointAck { seq: ack })?;
                             }
@@ -603,7 +609,7 @@ fn handle_restore_stream<C: Read + Write, D: Read + Write>(
                 Err(e) => {
                     let _ = ReadOp::Done.write_to(data);
                     let _ = data.flush();
-                    send_msg(ctl, &write_err_wresp(s, e))?;
+                    send_msg(ctl, &proto_err_wresp(e))?;
                     Ok(false)
                 }
             }

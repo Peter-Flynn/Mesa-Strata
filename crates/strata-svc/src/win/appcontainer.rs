@@ -22,8 +22,8 @@ use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BU
 use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
     FreeSid, GetTokenInformation, ImpersonateLoggedOnUser, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
-    PSID, RevertToSelf, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_QUERY, TokenIsAppContainer,
-    WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid,
+    PSID, RevertToSelf, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY,
+    TokenIsAppContainer, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::{
@@ -354,6 +354,13 @@ fn system32_dir_wide() -> anyhow::Result<Vec<u16>> {
 }
 
 pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
+    {
+        let proc_token = strata_disk::win::raw_io::open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)
+            .context("OpenProcessToken(current) for AppContainer launch privileges")?;
+        strata_disk::win::raw_io::enable_privilege(&proc_token, "SeAssignPrimaryTokenPrivilege")?;
+        strata_disk::win::raw_io::enable_privilege(&proc_token, "SeIncreaseQuotaPrivilege")?;
+    }
+
     let (ctl_server, ctl_client) = create_session_pipe_pair(CTL_PIPE_BUF_BYTES).context("creating ctl pipe pair")?;
     let (data_server, data_client) =
         create_session_pipe_pair(DATA_PIPE_BUF_BYTES).context("creating data pipe pair")?;

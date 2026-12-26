@@ -7,7 +7,7 @@
 //! `strata-svc.exe` and `strata-cli.exe` retain zero `user32`/`gdi32`/`shell32` imports.
 
 use std::io;
-use std::mem::{offset_of, size_of};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::path::Path;
 use std::ptr::null;
 use std::sync::Arc;
@@ -166,24 +166,29 @@ pub fn query_valid_data_length(handle: &OwnedHandle, file_size: u64) -> anyhow::
     let elem_len = size_of::<FILE_REGION_INFO>();
     let min_out_bytes = size_of::<FILE_REGION_OUTPUT>();
 
-    let explicit_input = FILE_REGION_INPUT {
-        FileOffset: 0,
-        Length: i64::try_from(file_size).context("file_size overflows i64 for FSCTL_QUERY_FILE_REGIONS")?,
-        DesiredUsage: VALID_USAGE,
-    };
+    let region_len = i64::try_from(file_size).context("file_size overflows i64 for FSCTL_QUERY_FILE_REGIONS")?;
+    let mut explicit_input = MaybeUninit::<FILE_REGION_INPUT>::zeroed();
+    let p = explicit_input.as_mut_ptr();
+    // SAFETY: `explicit_input` is zero-initialized in place (including its 4-byte tail padding)
+    // so no uninitialized bytes are exposed to `DeviceIoControl(FSCTL_QUERY_FILE_REGIONS)`.
+    unsafe {
+        (&raw mut (*p).FileOffset).write(0);
+        (&raw mut (*p).Length).write(region_len);
+        (&raw mut (*p).DesiredUsage).write(VALID_USAGE);
+    }
     let mut use_explicit_input = false;
     let mut buf = vec![0u64; INIT_FILE_REGION_WORDS];
 
     for _attempt in 0..3 {
         let buf_bytes = std::mem::size_of_val(buf.as_slice());
         let (in_ptr, in_len) = if use_explicit_input {
-            ((&raw const explicit_input).cast(), size_of::<FILE_REGION_INPUT>() as u32)
+            (explicit_input.as_ptr().cast(), size_of::<FILE_REGION_INPUT>() as u32)
         } else {
             (null(), 0)
         };
         // SAFETY: `buf` is 8-byte aligned and writable for `buf_bytes >= size_of::<FILE_REGION_OUTPUT>()`;
         // `in_ptr` is either null with `in_len == 0` (per `[MS-FSA]` §2.1.5.10.24) or points to
-        // initialized `FILE_REGION_INPUT`.
+        // `explicit_input`, whose fields and 4-byte tail padding are fully initialized in place.
         let res = unsafe {
             device_io_control(
                 handle,

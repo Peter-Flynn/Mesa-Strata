@@ -526,19 +526,24 @@ impl ServiceState {
         for (name, src) in &new_cfg.sources {
             let st = match self.sources.remove(name) {
                 Some(mut prev) => {
-                    let source_changed = prev.config.normalized_target_key().ok() != src.normalized_target_key().ok()
-                        || prev.config.exclude_globs != src.exclude_globs
+                    let target_changed = prev.config.normalized_target_key().ok() != src.normalized_target_key().ok();
+                    let opts_changed = prev.config.exclude_globs != src.exclude_globs
                         || prev.config.resolved_block_size() != src.resolved_block_size();
-                    if server_changed || source_changed {
+                    if server_changed || target_changed {
+                        prev.persisted = PersistedSourceState::default();
+                        prev.added_at_unix = Some(now_unix);
+                    } else if opts_changed {
                         prev.persisted.cbt = None;
                         prev.persisted.partition_cbt.clear();
                         prev.persisted.last_file_identity = None;
+                    }
+                    if server_changed || target_changed || opts_changed {
                         prev.last_error = None;
                         prev.busy_attempts = 0;
                         prev.retry_at_unix = None;
                         prev.progress = None;
                         prev.identity = self.alloc_identity();
-                        if source_changed {
+                        if target_changed || opts_changed {
                             invalidated_sources.push(name.clone());
                         }
                     }
@@ -1738,6 +1743,8 @@ mod tests {
         assert_eq!(sys_after.last_error, None);
 
         // A fresh run on F:\ receives a new identity and persists its own state normally.
+        let file_id =
+            PersistedFileIdentity { volume_serial: 0xABCD_1234, file_index: 0x5678_9ABC, file_size: 1_048_576 };
         let (_, new_id) = st.try_begin_run("sys").unwrap();
         assert_ne!(new_id, old_id);
         st.record_success(
@@ -1747,18 +1754,25 @@ mod tests {
                 snapshot: "strata-20261220T020000Z-g1".into(),
                 mode: Some("resync".into()),
                 cbt: Some(stale_cbt.clone()),
+                last_file_identity: Some(file_id),
                 now_unix: 10_040,
                 ..Default::default()
             },
         );
         assert_eq!(st.source("sys").unwrap().persisted.cbt.as_ref(), Some(&stale_cbt));
 
-        // Changing exclude_globs or block_size also invalidates CBT state, identity, and hub.
+        // Changing exclude_globs or block_size clears CBT/file identity/backoff/identity while
+        // preserving last_run_unix, last_snapshot, and last_mode on the same server & target.
         let mut excl_reloaded = vol_reloaded.clone();
         excl_reloaded.sources.get_mut("sys").unwrap().exclude_globs = vec![r"Temp\*".into()];
         let excl_inv = st.reload_config(excl_reloaded.clone(), 10_045).unwrap();
         assert_eq!(excl_inv.invalidated_sources, vec!["sys".to_string()]);
-        assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
+        let sys_excl = st.source("sys").unwrap();
+        assert_eq!(sys_excl.persisted.cbt, None);
+        assert_eq!(sys_excl.persisted.last_file_identity, None);
+        assert_eq!(sys_excl.persisted.last_run_unix, Some(10_040));
+        assert_eq!(sys_excl.persisted.last_snapshot.as_deref(), Some("strata-20261220T020000Z-g1"));
+        assert_eq!(sys_excl.persisted.last_mode.as_deref(), Some("resync"));
 
         let (_, bs_run_id) = st.try_begin_run("sys").unwrap();
         st.record_success(
@@ -1768,6 +1782,7 @@ mod tests {
                 snapshot: "strata-20261220T020500Z-g2".into(),
                 mode: Some("resync".into()),
                 cbt: Some(stale_cbt.clone()),
+                last_file_identity: Some(file_id),
                 now_unix: 10_046,
                 ..Default::default()
             },
@@ -1782,11 +1797,15 @@ mod tests {
         assert_eq!(bs_inv.invalidated_sources, vec!["sys".to_string()]);
         let sys_bs = st.source("sys").unwrap();
         assert_eq!(sys_bs.persisted.cbt, None);
+        assert_eq!(sys_bs.persisted.last_file_identity, None);
+        assert_eq!(sys_bs.persisted.last_run_unix, Some(10_046));
+        assert_eq!(sys_bs.persisted.last_snapshot.as_deref(), Some("strata-20261220T020500Z-g2"));
+        assert_eq!(sys_bs.persisted.last_mode.as_deref(), Some("resync"));
         assert_eq!(sys_bs.last_error, None);
         assert_eq!(sys_bs.busy_attempts, 0);
         assert_eq!(sys_bs.retry_at_unix, None);
 
-        // Changing server or client name during an in-flight run also clears CBT/backoff and ignores stale error/busy updates.
+        // Changing server or client name resets persisted history & added_at_unix, clears backoff, and ignores stale updates.
         let (_, busy_data_id) = st.try_begin_run("data").unwrap();
         st.record_busy("data", busy_data_id, 5_000, 10_048);
         assert_eq!(st.source("data").unwrap().busy_attempts, 1);
@@ -1798,13 +1817,17 @@ mod tests {
         assert!(srv_inv.server_changed);
         assert_eq!(st.source("data").unwrap().busy_attempts, 0);
         assert_eq!(st.source("data").unwrap().retry_at_unix, None);
-        assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
+        assert!(st.source("data").unwrap().persisted.is_empty());
+        assert_eq!(st.source("data").unwrap().added_at_unix, Some(10_050));
+        assert!(st.source("sys").unwrap().persisted.is_empty());
+        assert_eq!(st.source("sys").unwrap().added_at_unix, Some(10_050));
+        assert!(st.due_sources(10_050).is_empty());
         assert!(st.source("sys").unwrap().running);
         st.record_error("sys", run_before_server_change, "old server error".into(), 10_060);
         assert!(!st.source("sys").unwrap().running);
         assert_eq!(st.source("sys").unwrap().last_error, None);
 
-        // Changing serverPubkey at the same host/client name also bumps identity, clears CBT, and discards stale updates.
+        // Changing serverPubkey at the same host/client name also bumps identity, resets persisted state, and discards stale updates.
         let (_, run_before_pk) = st.try_begin_run("sys").unwrap();
         st.record_success(
             "sys",
@@ -1825,7 +1848,8 @@ mod tests {
         let pk_inv = st.reload_config(pk_reloaded, 10_080).unwrap();
         assert!(pk_inv.server_changed);
         assert_ne!(st.source("sys").unwrap().identity, inflight_before_pk);
-        assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
+        assert!(st.source("sys").unwrap().persisted.is_empty());
+        assert_eq!(st.source("sys").unwrap().added_at_unix, Some(10_080));
         assert!(st.source("sys").unwrap().running);
         st.record_success(
             "sys",
@@ -1839,7 +1863,7 @@ mod tests {
             },
         );
         assert!(!st.source("sys").unwrap().running);
-        assert_eq!(st.source("sys").unwrap().persisted.cbt, None);
+        assert!(st.source("sys").unwrap().persisted.is_empty());
     }
 
     #[test]
@@ -1946,17 +1970,21 @@ mod tests {
         assert_eq!(restarted.due_sources(20_220), vec!["data"]);
         assert_eq!(restarted.due_sources(21_100), vec!["data", "sys"]);
 
-        // Reloading config with a different volume/disk/file target clears cbt, partition_cbt, and file identity.
+        // Reloading config with a different volume/disk/file target resets full persisted state
+        // and sets added_at_unix = Some(now_unix) so retargeted sources wait for interval + jitter.
         let mut changed = cfg;
         changed.sources.get_mut("sys").unwrap().volume = Some(r"F:\".into());
         changed.sources.get_mut("sysdisk").unwrap().disk = Some("drive:1".into());
         changed.sources.get_mut("vmimg").unwrap().file = Some(r"D:\VMs\other.vhdx".into());
         let inv = restarted.reload_config(changed, 20_250).unwrap();
         assert_eq!(inv.invalidated_sources, vec!["sys".to_string(), "sysdisk".to_string(), "vmimg".to_string()]);
-        assert_eq!(restarted.source("sys").unwrap().persisted.cbt, None);
-        assert!(restarted.source("sysdisk").unwrap().persisted.partition_cbt.is_empty());
-        assert_eq!(restarted.source("vmimg").unwrap().persisted.cbt, None);
-        assert_eq!(restarted.source("vmimg").unwrap().persisted.last_file_identity, None);
+        for name in ["sys", "sysdisk", "vmimg"] {
+            let s = restarted.source(name).unwrap();
+            assert!(s.persisted.is_empty(), "{name} persisted state must reset on target change");
+            assert_eq!(s.added_at_unix, Some(20_250));
+        }
+        assert!((21_150..=21_240).contains(&restarted.source("sys").unwrap().effective_next_due(20_250)));
+        assert_eq!(restarted.due_sources(20_250), vec!["data"]);
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

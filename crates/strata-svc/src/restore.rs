@@ -13,7 +13,7 @@ pub use strata_blockio::restore::{BlockRestoreStats, RestoreTarget};
 use strata_blockio::restore::{RestoreEvent, RestoreTransport, restore_delta, restore_full, verify_target};
 use strata_disk::plan::{DiskRestoreEngine, DiskRestoreTransport, RawDiskBackend};
 pub use strata_disk::plan::{DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats, FileRestoreTarget};
-use strata_disk::vhdx::{DiskVhdxBackend, VolumeVhdxTarget};
+use strata_disk::vhdx::{DiskVhdxBackend, VhdxFile, VolumeVhdxTarget};
 use strata_disk::{DiskLayout, PartitionRole};
 use strata_proto::crypto::Role;
 use strata_proto::msg::{SourceKind, select_snapshot};
@@ -267,7 +267,11 @@ where
             if partition.is_some() {
                 bail!("--partition only applies to Disk sources, not Block volume source {source:?}");
             }
-            let logical_sector_size = sector_size.unwrap_or(512);
+            let logical_sector_size = match sector_size {
+                Some(ss) => ss,
+                None if use_delta => VhdxFile::open_existing(vhdx_path)?.logical_sector_size(),
+                None => 512,
+            };
             let mut target = VolumeVhdxTarget::new(vhdx_path, logical_sector_size, Arc::clone(cancel));
             let stats = run_block_restore(session, source, &snap_name, &mut target, use_delta, verify, false, cancel)?;
             Ok(BrowseMaterializeResult {

@@ -327,8 +327,10 @@ fn query_adapter_alignment(disk_handle: &OwnedHandle) -> usize {
         (&raw mut (*qp).PropertyId).write(StorageAdapterProperty);
         (&raw mut (*qp).QueryType).write(PropertyStandardQuery);
     }
-    let mut desc = STORAGE_ADAPTER_DESCRIPTOR::default();
-    // SAFETY: `query_slot` is fully initialized (including padding) and `desc` is valid writable storage.
+    let mut desc_buf = [0u8; size_of::<STORAGE_ADAPTER_DESCRIPTOR>()];
+    // SAFETY: `query_slot` is fully initialized (including padding) and `desc_buf` is valid
+    // writable storage for buffered `IOCTL_STORAGE_QUERY_PROPERTY`; decoding raw bytes avoids
+    // Rust `bool` validity UB on `STORAGE_ADAPTER_DESCRIPTOR`'s `BOOLEAN` fields.
     let res = unsafe {
         device_io_control(
             disk_handle,
@@ -336,15 +338,17 @@ fn query_adapter_alignment(disk_handle: &OwnedHandle) -> usize {
             IOCTL_STORAGE_QUERY_PROPERTY,
             query_slot.as_ptr().cast(),
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            (&raw mut desc).cast(),
-            size_of::<STORAGE_ADAPTER_DESCRIPTOR>() as u32,
+            desc_buf.as_mut_ptr().cast(),
+            desc_buf.len() as u32,
         )
     };
     const MAX_ADAPTER_ALIGNMENT: usize = 65_536;
-    let min_len = offset_of!(STORAGE_ADAPTER_DESCRIPTOR, AlignmentMask) + size_of::<u32>();
+    const MASK_OFF: usize = offset_of!(STORAGE_ADAPTER_DESCRIPTOR, AlignmentMask);
+    const MIN_LEN: usize = MASK_OFF + size_of::<u32>();
     match res {
-        Ok(returned) if (returned as usize) >= min_len => {
-            (desc.AlignmentMask as usize).saturating_add(1).clamp(4096, MAX_ADAPTER_ALIGNMENT)
+        Ok(returned) if (returned as usize) >= MIN_LEN => {
+            let mask = u32::from_le_bytes(desc_buf[MASK_OFF..MIN_LEN].try_into().expect("4-byte AlignmentMask"));
+            (mask as usize).saturating_add(1).clamp(4096, MAX_ADAPTER_ALIGNMENT)
         }
         _ => 4096,
     }

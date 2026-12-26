@@ -442,6 +442,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
             match resp {
                 WResp::ListEnd => return Ok(out),
                 WResp::DiskLayoutChunk { data } => {
+                    ensure!(!data.is_empty(), "network child returned empty DiskLayoutChunk in GetDiskLayout");
                     ensure!(
                         out.len().saturating_add(data.len()) <= MAX_LAYOUT_BYTES,
                         "disk layout from server exceeds MAX_LAYOUT_BYTES ({MAX_LAYOUT_BYTES})"
@@ -530,6 +531,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                     match resp {
                         WResp::ListEnd => break,
                         WResp::HashChunk { hashes } => {
+                            ensure!(!hashes.is_empty(), "network child returned empty HashChunk in {label}");
                             let n = u32::try_from(hashes.len()).context("HashChunk length overflow")?;
                             let next_got = got.checked_add(n).context("HashRange chunk count overflow")?;
                             ensure!(
@@ -2923,12 +2925,18 @@ mod tests {
             // 1. Oversized HashChunk (> requested count) must be rejected by NetSession.
             assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::HashRange { count: 2, .. })));
             send_msg(&mut c_ctl, &WResp::HashChunk { hashes: vec![[1u8; 16]; 3] }).unwrap();
-            // 2. Abort during StartBlockWrite must arrive on ctl even when data pipe always errors.
+            // 2. Empty HashChunk must fail closed (prevents infinite empty-chunk IPC DoS).
+            assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::HashRange { count: 2, .. })));
+            send_msg(&mut c_ctl, &WResp::HashChunk { hashes: Vec::new() }).unwrap();
+            // 3. Empty DiskLayoutChunk must fail closed (prevents infinite empty-chunk IPC DoS).
+            assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::GetDiskLayout { .. })));
+            send_msg(&mut c_ctl, &WResp::DiskLayoutChunk { data: Vec::new() }).unwrap();
+            // 4. Abort during StartBlockWrite must arrive on ctl even when data pipe always errors.
             assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::StartBlockWrite));
             send_msg(&mut c_ctl, &WResp::Ok).unwrap();
             assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::Abort));
             send_msg(&mut c_ctl, &WResp::Ok).unwrap();
-            // 3. ListSources exceeding MAX_LIST_SOURCES must fail closed.
+            // 5. ListSources exceeding MAX_LIST_SOURCES must fail closed.
             assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::ListSources));
             let sample =
                 SourceInfo { name: "s".into(), kind: strata_proto::msg::SourceKind::Block, snapshots: 0, newest: None };
@@ -2942,6 +2950,12 @@ mod tests {
         let mut sess = connect_test_session(p_ctl, FailWritePipe(ErrorKind::WouldBlock));
         let hash_err = sess.hash_range(None, None, 0, 0, 2).unwrap_err();
         assert!(hash_err.to_string().contains("returned 3 hashes"), "{hash_err:#}");
+
+        let empty_hash_err = sess.hash_range(None, None, 0, 0, 2).unwrap_err();
+        assert!(empty_hash_err.to_string().contains("empty HashChunk"), "{empty_hash_err:#}");
+
+        let empty_layout_err = sess.get_disk_layout("disk", "snap1").unwrap_err();
+        assert!(empty_layout_err.to_string().contains("empty DiskLayoutChunk"), "{empty_layout_err:#}");
 
         sess.start_block_write().unwrap();
         sess.abort().unwrap();
