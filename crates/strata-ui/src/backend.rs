@@ -210,19 +210,39 @@ mod win_impl {
         }
     }
 
+    #[derive(Default)]
+    struct ExportJobSlot {
+        busy: bool,
+        state: ExportJobState,
+    }
+
     struct ExportJobGuard {
-        job: Arc<Mutex<ExportJobState>>,
+        slot: Arc<Mutex<ExportJobSlot>>,
         target_dir: String,
+        running: bool,
         finished: bool,
     }
 
     impl ExportJobGuard {
-        fn new(job: Arc<Mutex<ExportJobState>>, target_dir: String) -> Self {
-            Self { job, target_dir, finished: false }
+        fn new(slot: Arc<Mutex<ExportJobSlot>>, target_dir: String) -> Self {
+            Self { slot, target_dir, running: false, finished: false }
+        }
+
+        fn mark_running(&mut self) {
+            let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            slot.state = ExportJobState::Running { target_dir: self.target_dir.clone() };
+            self.running = true;
+        }
+
+        fn cancel(mut self) {
+            self.slot.lock().unwrap_or_else(|p| p.into_inner()).busy = false;
+            self.finished = true;
         }
 
         fn complete(mut self, next: ExportJobState) {
-            *self.job.lock().unwrap_or_else(|p| p.into_inner()) = next;
+            let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            slot.state = next;
+            slot.busy = false;
             self.finished = true;
         }
     }
@@ -230,36 +250,39 @@ mod win_impl {
     impl Drop for ExportJobGuard {
         fn drop(&mut self) {
             if !self.finished {
-                *self.job.lock().unwrap_or_else(|p| p.into_inner()) = ExportJobState::Failed {
-                    target_dir: self.target_dir.clone(),
-                    error: "recovery export worker terminated unexpectedly".to_string(),
-                };
+                let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+                slot.busy = false;
+                if self.running {
+                    slot.state = ExportJobState::Failed {
+                        target_dir: self.target_dir.clone(),
+                        error: "recovery export worker terminated unexpectedly".to_string(),
+                    };
+                }
             }
         }
     }
 
     pub struct WindowsBackend {
         elevated: bool,
-        export_job: Arc<Mutex<ExportJobState>>,
+        export_job: Arc<Mutex<ExportJobSlot>>,
     }
 
     impl WindowsBackend {
         pub fn new() -> Self {
-            Self { elevated: detect_process_elevation(), export_job: Arc::new(Mutex::new(ExportJobState::Idle)) }
+            Self { elevated: detect_process_elevation(), export_job: Arc::new(Mutex::new(ExportJobSlot::default())) }
         }
 
         fn current_export_job(&self) -> ExportJobState {
-            self.export_job.lock().unwrap_or_else(|p| p.into_inner()).clone()
+            self.export_job.lock().unwrap_or_else(|p| p.into_inner()).state.clone()
         }
 
-        fn begin_export_job(&self, target_dir: &str) -> Result<ExportJobState, ActionOutcome> {
-            let mut guard = self.export_job.lock().unwrap_or_else(|p| p.into_inner());
-            if matches!(*guard, ExportJobState::Running { .. }) {
+        fn begin_export_job(&self, target_dir: &str) -> Result<ExportJobGuard, ActionOutcome> {
+            let mut slot = self.export_job.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.busy {
                 return Err(ActionOutcome::Failed("a recovery media export is already in progress".to_string()));
             }
-            let prev = guard.clone();
-            *guard = ExportJobState::Running { target_dir: target_dir.to_string() };
-            Ok(prev)
+            slot.busy = true;
+            Ok(ExportJobGuard::new(Arc::clone(&self.export_job), target_dir.to_string()))
         }
     }
 
@@ -387,18 +410,17 @@ mod win_impl {
             if !validate_target_dir(target_dir) {
                 return ActionOutcome::Failed("invalid target directory".to_string());
             }
-            let prev_state = match self.begin_export_job(target_dir) {
-                Ok(prev) => prev,
+            let mut guard = match self.begin_export_job(target_dir) {
+                Ok(guard) => guard,
                 Err(outcome) => return outcome,
             };
 
             let target_owned = target_dir.to_string();
-            let job = Arc::clone(&self.export_job);
 
             if self.elevated {
                 let config_path =
                     query_status().map(|st| st.service.config_path).unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
-                let guard = ExportJobGuard::new(Arc::clone(&job), target_owned.clone());
+                guard.mark_running();
                 if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
                     let result =
                         export_recovery_bundle(Path::new(&config_path), Path::new(&target_owned), include_drivers);
@@ -428,8 +450,7 @@ mod win_impl {
                 Ok(p) => p,
                 Err(e) => {
                     let msg = format!("{e:#}");
-                    *job.lock().unwrap_or_else(|p| p.into_inner()) =
-                        ExportJobState::Failed { target_dir: target_owned, error: msg.clone() };
+                    guard.complete(ExportJobState::Failed { target_dir: target_owned, error: msg.clone() });
                     return ActionOutcome::Failed(msg);
                 }
             };
@@ -452,7 +473,7 @@ mod win_impl {
 
             match shell_execute_elevated(&cli, &args, SW_HIDE) {
                 Ok(Some(handle)) => {
-                    let guard = ExportJobGuard::new(Arc::clone(&job), target_owned.clone());
+                    guard.mark_running();
                     if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
                         let next = match wait_process_exit_code(&handle, INFINITE) {
                             ProcessWait::Exited(0) => ExportJobState::Done {
@@ -475,19 +496,18 @@ mod win_impl {
                     ActionOutcome::Accepted(format!("Elevated recovery export started for {target_dir}"))
                 }
                 Ok(None) => {
-                    *job.lock().unwrap_or_else(|p| p.into_inner()) = ExportJobState::Done {
+                    guard.complete(ExportJobState::Done {
                         target_dir: target_owned.clone(),
                         summary: format!("Launched recovery export for {target_owned}"),
-                    };
+                    });
                     ActionOutcome::Accepted(format!("Elevated recovery export started for {target_dir}"))
                 }
                 Err(ShellExecError::Cancelled) => {
-                    *job.lock().unwrap_or_else(|p| p.into_inner()) = prev_state;
+                    guard.cancel();
                     ActionOutcome::Cancelled
                 }
                 Err(ShellExecError::Failed(msg)) => {
-                    *job.lock().unwrap_or_else(|p| p.into_inner()) =
-                        ExportJobState::Failed { target_dir: target_owned, error: msg.clone() };
+                    guard.complete(ExportJobState::Failed { target_dir: target_owned, error: msg.clone() });
                     ActionOutcome::Failed(msg)
                 }
             }

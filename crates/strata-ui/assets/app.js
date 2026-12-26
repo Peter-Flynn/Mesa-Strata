@@ -921,6 +921,7 @@
     } catch (err) {
       if (err.message !== 'unauthorized') {
         showToast('error', `Recovery export failed: ${err.message}`);
+        schedulePoll(300);
       }
     } finally {
       exportSubmitInFlight = false;
