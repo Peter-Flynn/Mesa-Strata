@@ -1185,9 +1185,15 @@ enum Backup {
     Disk(DiskBackup),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RoCloneKey {
+    Block { source: String, snapshot: String },
+    DiskPart { source: String, snapshot: String, part: String },
+}
+
 enum RestoreJob {
     Zfs(Job),
-    Block { handle: BlockReaderHandle, clones: Vec<RoClone>, cached_origin: Option<String> },
+    Block { handle: BlockReaderHandle, clones: Vec<RoClone>, cached_key: Option<RoCloneKey> },
 }
 
 struct Restore {
@@ -1245,7 +1251,7 @@ struct Conn {
     authed: Option<(String, Role)>,
     backup: Option<Backup>,
     restore: Option<Restore>,
-    ro_clones: BTreeMap<String, CachedRoClone>,
+    ro_clones: BTreeMap<RoCloneKey, CachedRoClone>,
     ro_use_seq: u64,
 }
 
@@ -1426,7 +1432,7 @@ impl Conn {
     }
 
     fn expire_ro_clones(&mut self, now: Instant) {
-        let expired: Vec<String> = self
+        let expired: Vec<RoCloneKey> = self
             .ro_clones
             .iter()
             .filter(|(_, c)| now.saturating_duration_since(c.last_used_at) >= RO_CLONE_IDLE_TTL)
@@ -1440,15 +1446,21 @@ impl Conn {
         }
     }
 
-    fn ensure_ro_clone(&mut self, origin_snap: &str) -> Result<&mut CachedRoClone, String> {
+    fn ensure_ro_clone(
+        &mut self,
+        key: &RoCloneKey,
+        resolve_origin: impl FnOnce(&Self) -> HandleResult<String>,
+    ) -> HandleResult<&mut CachedRoClone> {
         let now = Instant::now();
         self.ro_use_seq += 1;
         let seq = self.ro_use_seq;
-        if let Some(c) = self.ro_clones.get_mut(origin_snap) {
+        if self.ro_clones.contains_key(key) {
+            let c = self.ro_clones.get_mut(key).unwrap();
             c.last_used = seq;
             c.last_used_at = now;
-            return Ok(self.ro_clones.get_mut(origin_snap).unwrap());
+            return Ok(c);
         }
+        let origin_snap = resolve_origin(self)?;
         while self.ro_clones.len() >= MAX_CACHED_CLONES {
             let oldest = self.ro_clones.iter().min_by_key(|(_, c)| c.last_used).map(|(k, _)| k.clone()).unwrap();
             if let Some(evicted) = self.ro_clones.remove(&oldest) {
@@ -1456,11 +1468,10 @@ impl Conn {
                 evicted.clone.close(&*self.srv.zfs, &self.srv.mount);
             }
         }
-        let clone = RoClone::create(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg.clones_root(), origin_snap)
-            .map_err(|e| e.to_string())?;
-        self.ro_clones
-            .insert(origin_snap.to_string(), CachedRoClone { clone, store: None, last_used: seq, last_used_at: now });
-        Ok(self.ro_clones.get_mut(origin_snap).unwrap())
+        let clone = RoClone::create(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg.clones_root(), &origin_snap)
+            .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
+        self.ro_clones.insert(key.clone(), CachedRoClone { clone, store: None, last_used: seq, last_used_at: now });
+        Ok(self.ro_clones.get_mut(key).unwrap())
     }
 
     fn cleanup_failed_block_backup(&self, target_ds: &str) {
@@ -1693,11 +1704,11 @@ impl Conn {
                         Ok(()) => one(ZResp::Ok),
                         Err(e) => err(ErrorCode::Internal, format!("send failed: {e}")),
                     },
-                    RestoreJob::Block { handle, clones, cached_origin } => {
+                    RestoreJob::Block { handle, clones, cached_key } => {
                         let (res, mut store) = handle.join_finish();
                         if res.is_ok()
-                            && let Some(origin) = cached_origin
-                            && let Some(cached) = self.ro_clones.get_mut(&origin)
+                            && let Some(key) = cached_key
+                            && let Some(cached) = self.ro_clones.get_mut(&key)
                         {
                             cached.last_used_at = Instant::now();
                             cached.store = store.take();
@@ -1817,7 +1828,7 @@ impl Conn {
         }
     }
 
-    fn acquire_and_locate(&self, source: &str) -> HandleResult<(Slot, LocatedSource)> {
+    fn acquire_slot(&self, source: &str) -> HandleResult<Slot> {
         let (client, _) = self.authed()?;
         if !valid_name(source) {
             return Err(fatal(format!("invalid source name {source:?}")));
@@ -1825,6 +1836,11 @@ impl Conn {
         let Some(slot) = self.srv.acquire(client, source) else {
             return Err(HandleErr::Reply(vec![(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }, None)]));
         };
+        Ok(slot)
+    }
+
+    fn acquire_and_locate(&self, source: &str) -> HandleResult<(Slot, LocatedSource)> {
+        let slot = self.acquire_slot(source)?;
         let loc = self.locate(source)?;
         Ok((slot, loc))
     }
@@ -2468,8 +2484,15 @@ impl Conn {
         one(ZResp::CheckpointAck { seq })
     }
 
-    fn read_snapshot_hash_range(&mut self, origin: &str, level: u8, start_index: u64, count: u32) -> HandleResult {
-        let cached = self.ensure_ro_clone(origin).map_err(|e| reply_err(ErrorCode::Internal, e))?;
+    fn read_snapshot_hash_range(
+        &mut self,
+        key: &RoCloneKey,
+        resolve_origin: impl FnOnce(&Self) -> HandleResult<String>,
+        level: u8,
+        start_index: u64,
+        count: u32,
+    ) -> HandleResult {
+        let cached = self.ensure_ro_clone(key, resolve_origin)?;
         let store = match cached.store.as_ref() {
             Some(s) => s,
             None => {
@@ -2514,20 +2537,32 @@ impl Conn {
             let Some(src) = source else {
                 return err(ErrorCode::BadRequest, "snapshot HashRange requires source");
             };
-            let loc = self.locate(&src)?;
-            let LocatedSource::Block(set) = loc else {
-                return match loc {
-                    LocatedSource::Disk(_) => {
-                        err(ErrorCode::BadRequest, format!("source {src} is a disk source; use HashPartitionRange"))
-                    }
-                    _ => err(ErrorCode::NotFound, format!("no block source {src}")),
-                };
-            };
-            let Some((member_ds, snap)) = set.find(&snap_name) else {
-                return err(ErrorCode::NotFound, format!("no snapshot {snap_name} of {src}"));
-            };
-            let origin = full(member_ds, &snap.name);
-            return self.read_snapshot_hash_range(&origin, level, start_index, count);
+            if !valid_name(&src) {
+                return Err(fatal(format!("invalid source name {src:?}")));
+            }
+            let key = RoCloneKey::Block { source: src.clone(), snapshot: snap_name.clone() };
+            return self.read_snapshot_hash_range(
+                &key,
+                |this| {
+                    let loc = this.locate(&src)?;
+                    let LocatedSource::Block(set) = loc else {
+                        return match loc {
+                            LocatedSource::Disk(_) => Err(reply_err(
+                                ErrorCode::BadRequest,
+                                format!("source {src} is a disk source; use HashPartitionRange"),
+                            )),
+                            _ => Err(reply_err(ErrorCode::NotFound, format!("no block source {src}"))),
+                        };
+                    };
+                    let Some((member_ds, snap)) = set.find(&snap_name) else {
+                        return Err(reply_err(ErrorCode::NotFound, format!("no snapshot {snap_name} of {src}")));
+                    };
+                    Ok(full(member_ds, &snap.name))
+                },
+                level,
+                start_index,
+                count,
+            );
         }
 
         let (active_source, _, state) = match self.active_block_write_mut() {
@@ -2866,25 +2901,6 @@ impl Conn {
         Ok(full(&part_ds, &snap.name))
     }
 
-    fn prepare_partition_restore(
-        &self,
-        source: &str,
-        snapshot: &str,
-        part: &str,
-    ) -> HandleResult<(Slot, SourceSet, String)> {
-        let _ = self.authed()?;
-        if self.backup.is_some() || self.restore.is_some() {
-            return Err(fatal("a session is already open"));
-        }
-        if !valid_name(part) {
-            return Err(reply_err(ErrorCode::BadRequest, format!("invalid partition name {part:?}")));
-        }
-        let (slot, loc) = self.acquire_and_locate(source)?;
-        let set = Self::expect_disk_source(source, loc)?;
-        let origin_to = self.resolve_disk_part_snap(&set, source, snapshot, part)?;
-        Ok((slot, set, origin_to))
-    }
-
     fn get_disk_layout(&self, source: &str, snapshot: &str) -> HandleResult {
         let _ = self.authed()?;
         if self.backup.is_some() || self.restore.is_some() {
@@ -2939,10 +2955,22 @@ impl Conn {
         if count as usize > HASH_CHUNK_MAX {
             return err(ErrorCode::BadRequest, format!("hash count {count} exceeds {HASH_CHUNK_MAX}"));
         }
-        let loc = self.locate(source)?;
-        let set = Self::expect_disk_source(source, loc)?;
-        let origin = self.resolve_disk_part_snap(&set, source, snapshot, part)?;
-        self.read_snapshot_hash_range(&origin, level, start_index, count)
+        if !valid_name(source) {
+            return Err(fatal(format!("invalid source name {source:?}")));
+        }
+        let key =
+            RoCloneKey::DiskPart { source: source.to_string(), snapshot: snapshot.to_string(), part: part.to_string() };
+        self.read_snapshot_hash_range(
+            &key,
+            |this| {
+                let loc = this.locate(source)?;
+                let set = Self::expect_disk_source(source, loc)?;
+                this.resolve_disk_part_snap(&set, source, snapshot, part)
+            },
+            level,
+            start_index,
+            count,
+        )
     }
 
     fn start_block_restore(&mut self, slot: Slot, origin_to: &str, origin_from: Option<&str>) -> HandleResult {
@@ -2978,13 +3006,19 @@ impl Conn {
         if let Some(fg) = from_guard {
             clones.push(fg.into_inner());
         }
-        self.restore = Some(Restore { _slot: slot, job: RestoreJob::Block { handle, clones, cached_origin: None } });
+        self.restore = Some(Restore { _slot: slot, job: RestoreJob::Block { handle, clones, cached_key: None } });
         Ok(vec![(ZResp::BlockRestoreReady { size_bytes, block_size }, Some(pipe_r))])
     }
 
-    fn start_block_ranges(&mut self, slot: Slot, origin_to: &str, ranges: Vec<(u64, u32)>) -> HandleResult {
+    fn start_block_ranges(
+        &mut self,
+        slot: Slot,
+        key: RoCloneKey,
+        resolve_origin: impl FnOnce(&Self) -> HandleResult<String>,
+        ranges: Vec<(u64, u32)>,
+    ) -> HandleResult {
         let to_store = {
-            let cached = self.ensure_ro_clone(origin_to).map_err(|e| reply_err(ErrorCode::Internal, e))?;
+            let cached = self.ensure_ro_clone(&key, resolve_origin)?;
             match cached.store.take() {
                 Some(s) => s,
                 None => BlockStore::open_at(cached.clone.dir_fd.as_fd(), true, None)
@@ -2994,13 +3028,13 @@ impl Conn {
         let n_blocks = to_store.block_count();
         for &(start, count) in &ranges {
             let Some(end) = start.checked_add(count as u64) else {
-                if let Some(cached) = self.ro_clones.get_mut(origin_to) {
+                if let Some(cached) = self.ro_clones.get_mut(&key) {
                     cached.store = Some(to_store);
                 }
                 return err(ErrorCode::BadRequest, "block range overflow");
             };
             if end > n_blocks {
-                if let Some(cached) = self.ro_clones.get_mut(origin_to) {
+                if let Some(cached) = self.ro_clones.get_mut(&key) {
                     cached.store = Some(to_store);
                 }
                 return err(ErrorCode::BadRequest, format!("block range {start}..{end} exceeds {n_blocks} blocks"));
@@ -3010,10 +3044,8 @@ impl Conn {
         let block_size = to_store.block_size();
         let (handle, pipe_r) = BlockReaderHandle::spawn(to_store, BlockReadPlan::Ranges(ranges))
             .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
-        self.restore = Some(Restore {
-            _slot: slot,
-            job: RestoreJob::Block { handle, clones: Vec::new(), cached_origin: Some(origin_to.to_string()) },
-        });
+        self.restore =
+            Some(Restore { _slot: slot, job: RestoreJob::Block { handle, clones: Vec::new(), cached_key: Some(key) } });
         Ok(vec![(ZResp::BlockRestoreReady { size_bytes, block_size }, Some(pipe_r))])
     }
 
@@ -3025,7 +3057,6 @@ impl Conn {
         match loc {
             LocatedSource::None => err(ErrorCode::NotFound, format!("no source {source}")),
             LocatedSource::Dataset(set, _) => {
-                let zfs = &*self.srv.zfs;
                 let Some((to_ds, to)) = set.find(snapshot) else {
                     return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
                 };
@@ -3037,6 +3068,10 @@ impl Conn {
                         None => return err(ErrorCode::NotFound, format!("no snapshot {f} of {source}")),
                     },
                 };
+                // Release any connection-cached RO clones before spawning `zfs.send`, where
+                // `has_active_pipe_transfer` disables `SO_RCVTIMEO` for the stream duration.
+                self.clear_ro_clones();
+                let zfs = &*self.srv.zfs;
                 let raw = match zfs.get_prop(to_ds, "encryption") {
                     Ok(prop) => prop.is_some_and(|e| e != "off"),
                     Err(e) => return err(ErrorCode::Internal, e.to_string()),
@@ -3079,22 +3114,33 @@ impl Conn {
         if self.backup.is_some() || self.restore.is_some() {
             return Err(fatal("a session is already open"));
         }
-        let (slot, loc) = self.acquire_and_locate(source)?;
-        let LocatedSource::Block(set) = loc else {
-            return match loc {
-                LocatedSource::Dataset(_, _) => err(ErrorCode::BadRequest, format!("{source} is not a block source")),
-                LocatedSource::Disk(_) => {
-                    err(ErrorCode::BadRequest, format!("source {source} is a disk source; use BeginPartitionRestore"))
-                }
-                LocatedSource::None => err(ErrorCode::NotFound, format!("no source {source}")),
-                _ => unreachable!(),
-            };
-        };
-        let Some((to_ds, to_snap)) = set.find(snapshot) else {
-            return err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}"));
-        };
-        let origin_to = full(to_ds, &to_snap.name);
-        self.start_block_ranges(slot, &origin_to, ranges)
+        let slot = self.acquire_slot(source)?;
+        let key = RoCloneKey::Block { source: source.to_string(), snapshot: snapshot.to_string() };
+        self.start_block_ranges(
+            slot,
+            key,
+            |this| {
+                let loc = this.locate(source)?;
+                let LocatedSource::Block(set) = loc else {
+                    return match loc {
+                        LocatedSource::Dataset(_, _) => {
+                            Err(reply_err(ErrorCode::BadRequest, format!("{source} is not a block source")))
+                        }
+                        LocatedSource::Disk(_) => Err(reply_err(
+                            ErrorCode::BadRequest,
+                            format!("source {source} is a disk source; use BeginPartitionRestore"),
+                        )),
+                        LocatedSource::None => Err(reply_err(ErrorCode::NotFound, format!("no source {source}"))),
+                        _ => unreachable!(),
+                    };
+                };
+                let Some((to_ds, to_snap)) = set.find(snapshot) else {
+                    return Err(reply_err(ErrorCode::NotFound, format!("no snapshot {snapshot} of {source}")));
+                };
+                Ok(full(to_ds, &to_snap.name))
+            },
+            ranges,
+        )
     }
 
     fn begin_partition_restore(
@@ -3104,7 +3150,16 @@ impl Conn {
         part: &str,
         from: Option<&str>,
     ) -> HandleResult {
-        let (slot, set, origin_to) = self.prepare_partition_restore(source, snapshot, part)?;
+        let _ = self.authed()?;
+        if self.backup.is_some() || self.restore.is_some() {
+            return Err(fatal("a session is already open"));
+        }
+        if !valid_name(part) {
+            return err(ErrorCode::BadRequest, format!("invalid partition name {part:?}"));
+        }
+        let (slot, loc) = self.acquire_and_locate(source)?;
+        let set = Self::expect_disk_source(source, loc)?;
+        let origin_to = self.resolve_disk_part_snap(&set, source, snapshot, part)?;
         let origin_from = match from {
             None => None,
             Some(f) => Some(self.resolve_disk_part_snap(&set, source, f, part)?),
@@ -3119,8 +3174,26 @@ impl Conn {
         part: &str,
         ranges: Vec<(u64, u32)>,
     ) -> HandleResult {
-        let (slot, _set, origin_to) = self.prepare_partition_restore(source, snapshot, part)?;
-        self.start_block_ranges(slot, &origin_to, ranges)
+        let _ = self.authed()?;
+        if self.backup.is_some() || self.restore.is_some() {
+            return Err(fatal("a session is already open"));
+        }
+        if !valid_name(part) {
+            return err(ErrorCode::BadRequest, format!("invalid partition name {part:?}"));
+        }
+        let slot = self.acquire_slot(source)?;
+        let key =
+            RoCloneKey::DiskPart { source: source.to_string(), snapshot: snapshot.to_string(), part: part.to_string() };
+        self.start_block_ranges(
+            slot,
+            key,
+            |this| {
+                let loc = this.locate(source)?;
+                let set = Self::expect_disk_source(source, loc)?;
+                this.resolve_disk_part_snap(&set, source, snapshot, part)
+            },
+            ranges,
+        )
     }
 }
 
@@ -3731,5 +3804,250 @@ mod tests {
         assert_eq!(p1_snaps, vec![snap1, snap2]);
         let p1_dir = srv.zfs.dataset_dir(p1_ds).unwrap();
         assert_eq!(std::fs::read(p1_dir.join("data")).unwrap(), b1_gen2);
+    }
+
+    #[test]
+    fn ro_clone_cache_hits_eviction_ttl_and_dataset_restore_clear() {
+        use std::io::Read;
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingZfs {
+            inner: Fake,
+            meta_calls: AtomicUsize,
+            clones_at_send: AtomicUsize,
+        }
+
+        macro_rules! fwd_zfs {
+            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
+            };
+        }
+        macro_rules! count_zfs {
+            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+                $( fn $name(&self $(, $arg: $ty)*) -> $ret {
+                    self.meta_calls.fetch_add(1, Ordering::Relaxed);
+                    self.inner.$name($($arg),*)
+                } )*
+            };
+        }
+
+        impl Zfs for CountingZfs {
+            count_zfs! {
+                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
+                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
+                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
+                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
+                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<strata_zfs::Snap>>;
+                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
+                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
+                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+            }
+            fwd_zfs! {
+                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
+                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
+                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
+                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
+                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
+                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
+                fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
+                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
+                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
+                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
+                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
+                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
+                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
+                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
+                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+            }
+            fn send(
+                &self,
+                snap: &str,
+                from: Option<&str>,
+                flags: SendFlags,
+                resume: Option<(u64, u64)>,
+                out: OwnedFd,
+            ) -> strata_zfs::Result<Job> {
+                let n = self.inner.children("tank/strata/_clones").map_or(usize::MAX, |c| c.len());
+                self.clones_at_send.store(n, Ordering::Relaxed);
+                self.inner.send(snap, from, flags, resume, out)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::open(dir.path().join("zfs")).unwrap();
+        fake.create_pool("tank").unwrap();
+        let z = Arc::new(CountingZfs {
+            inner: fake,
+            meta_calls: AtomicUsize::new(0),
+            clones_at_send: AtomicUsize::new(usize::MAX),
+        });
+        init_nas_tree(&*z);
+
+        let seed_store = |ds: &str, b0: u8, b1: u8| {
+            let (d0, d1) = (vec![b0; 4096], vec![b1; 4096]);
+            let (h0, h1) = (strata_blockio::hash::canonical_hash(&d0), strata_blockio::hash::canonical_hash(&d1));
+            let mut st = BlockStore::open_path(&z.dataset_dir(ds).unwrap(), false, Some((8192, 4096))).unwrap();
+            st.write_extent(0, &d0, &[h0]).unwrap();
+            st.write_extent(4096, &d1, &[h1]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            (h0, h1)
+        };
+
+        let snap = server_snapshot_name(1_700_000_000, 1);
+        z.create("tank/strata/nas/blk/blk1", &[]).unwrap();
+        let (hb0, hb1) = seed_store("tank/strata/nas/blk/blk1", 0x11, 0x22);
+        z.snapshot(&[format!("tank/strata/nas/blk/blk1@{snap}")], &[(PROP_GEN, "1"), (PROP_SOURCE, "blk1")]).unwrap();
+
+        z.create("tank/strata/nas/blk/sysdisk", &[(crate::ops::KIND_PROP, crate::ops::KIND_DISK)]).unwrap();
+        z.create("tank/strata/nas/blk/sysdisk/p1", &[]).unwrap();
+        z.create("tank/strata/nas/blk/sysdisk/p2", &[]).unwrap();
+        let (hp10, hp11) = seed_store("tank/strata/nas/blk/sysdisk/p1", 0x33, 0x44);
+        let (hp20, _) = seed_store("tank/strata/nas/blk/sysdisk/p2", 0x55, 0x66);
+        z.snapshot(
+            &[
+                format!("tank/strata/nas/blk/sysdisk@{snap}"),
+                format!("tank/strata/nas/blk/sysdisk/p1@{snap}"),
+                format!("tank/strata/nas/blk/sysdisk/p2@{snap}"),
+            ],
+            &[(PROP_GEN, "1"), (PROP_SOURCE, "sysdisk")],
+        )
+        .unwrap();
+
+        z.create("tank/strata/nas/ds/home", &[]).unwrap();
+        z.snapshot(&[format!("tank/strata/nas/ds/home@{snap}")], &[(PROP_GEN, "1"), (PROP_SOURCE, "home")]).unwrap();
+
+        let rw_seed = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": dir.path().join("server"),
+            "clients": { "nas": { "publicKeys": [rw_seed.public_key().encode()] } }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+        let srv = Server::new_with_ipc_cap(cfg, z.clone(), Ed25519Seed::generate(), ckeys, 8);
+        let (_peer, sock) = LocalSock::pair().unwrap();
+        let mut conn = Conn::new(srv.clone(), sock);
+        conn.authed = Some(("nas".into(), Role::ReadWrite));
+
+        let call = |conn: &mut Conn, req: ZReq| -> (ZResp, Option<OwnedFd>) {
+            let mut replies = match conn.handle(req, Vec::new()) {
+                Ok(r) | Err(HandleErr::Reply(r)) => r,
+                Err(HandleErr::Fatal(m)) => panic!("unexpected fatal: {m}"),
+            };
+            assert_eq!(replies.len(), 1);
+            replies.pop().unwrap()
+        };
+        let blk_hash = |conn: &mut Conn, start_index: u64| {
+            call(
+                conn,
+                ZReq::HashRange {
+                    source: Some("blk1".into()),
+                    snapshot: Some(snap.clone()),
+                    level: 0,
+                    start_index,
+                    count: 1,
+                },
+            )
+            .0
+        };
+        let part_hash = |conn: &mut Conn, part: &str, start_index: u64| {
+            call(
+                conn,
+                ZReq::HashPartitionRange {
+                    source: "sysdisk".into(),
+                    snapshot: snap.clone(),
+                    part: part.into(),
+                    level: 0,
+                    start_index,
+                    count: 1,
+                },
+            )
+            .0
+        };
+        let drain_ranges = |conn: &mut Conn, fd: OwnedFd| {
+            let mut r = std::fs::File::from(fd);
+            while !matches!(ReadOp::read_from(&mut r).unwrap(), Some(ReadOp::Done) | None) {}
+            drop(r);
+            assert_eq!(call(conn, ZReq::RestoreStatus).0, ZResp::Ok);
+        };
+
+        // Block miss -> populates cache; subsequent HashRange + BeginBlockRanges hit with 0 ZFS ops.
+        z.meta_calls.store(0, Ordering::Relaxed);
+        assert_eq!(blk_hash(&mut conn, 0), ZResp::HashChunk { hashes: vec![hb0] });
+        assert!(z.meta_calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(conn.ro_clones.len(), 1);
+
+        z.meta_calls.store(0, Ordering::Relaxed);
+        assert_eq!(blk_hash(&mut conn, 1), ZResp::HashChunk { hashes: vec![hb1] });
+        assert_eq!(z.meta_calls.load(Ordering::Relaxed), 0);
+
+        let busy = srv.acquire("nas", "blk1").unwrap();
+        let req = ZReq::BeginBlockRanges { source: "blk1".into(), snapshot: snap.clone(), ranges: vec![(0, 1)] };
+        assert!(matches!(call(&mut conn, req.clone()).0, ZResp::Busy { .. }));
+        drop(busy);
+        let (resp, fd) = call(&mut conn, req);
+        assert_eq!(resp, ZResp::BlockRestoreReady { size_bytes: 8192, block_size: 4096 });
+        drain_ranges(&mut conn, fd.unwrap());
+        assert_eq!(z.meta_calls.load(Ordering::Relaxed), 0);
+
+        // DiskPart miss -> populates 2nd slot; HashPartitionRange + BeginPartitionRanges hit with 0 ZFS ops.
+        z.meta_calls.store(0, Ordering::Relaxed);
+        assert_eq!(part_hash(&mut conn, "p1", 0), ZResp::HashChunk { hashes: vec![hp10] });
+        assert!(z.meta_calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(conn.ro_clones.len(), MAX_CACHED_CLONES);
+
+        z.meta_calls.store(0, Ordering::Relaxed);
+        assert_eq!(part_hash(&mut conn, "p1", 1), ZResp::HashChunk { hashes: vec![hp11] });
+        let (resp, fd) = call(
+            &mut conn,
+            ZReq::BeginPartitionRanges {
+                source: "sysdisk".into(),
+                snapshot: snap.clone(),
+                part: "p1".into(),
+                ranges: vec![(0, 1)],
+            },
+        );
+        assert_eq!(resp, ZResp::BlockRestoreReady { size_bytes: 8192, block_size: 4096 });
+        drain_ranges(&mut conn, fd.unwrap());
+        assert_eq!(z.meta_calls.load(Ordering::Relaxed), 0);
+
+        // 3rd target evicts oldest (blk1); TTL expiry & Rebase clear cached clones and force re-resolution.
+        assert_eq!(part_hash(&mut conn, "p2", 0), ZResp::HashChunk { hashes: vec![hp20] });
+        assert_eq!(conn.ro_clones.len(), MAX_CACHED_CLONES);
+        assert!(!conn.ro_clones.contains_key(&RoCloneKey::Block { source: "blk1".into(), snapshot: snap.clone() }));
+
+        conn.expire_ro_clones(Instant::now() + RO_CLONE_IDLE_TTL);
+        assert!(conn.ro_clones.is_empty() && z.inner.children("tank/strata/_clones").unwrap().is_empty());
+
+        z.meta_calls.store(0, Ordering::Relaxed);
+        assert_eq!(blk_hash(&mut conn, 0), ZResp::HashChunk { hashes: vec![hb0] });
+        assert!(z.meta_calls.load(Ordering::Relaxed) > 0);
+
+        assert_eq!(call(&mut conn, ZReq::Rebase { source: "blk1".into(), snapshot: snap.clone() }).0, ZResp::Ok);
+        assert!(conn.ro_clones.is_empty() && z.inner.children("tank/strata/_clones").unwrap().is_empty());
+
+        // Dataset BeginRestore must clear cached RO clones before spawning zfs.send.
+        assert_eq!(blk_hash(&mut conn, 0), ZResp::HashChunk { hashes: vec![hb0] });
+        assert_eq!(z.inner.children("tank/strata/_clones").unwrap().len(), 1);
+        let (resp, fd) = call(&mut conn, ZReq::BeginRestore { source: "home".into(), snapshot: snap, from: None });
+        assert_eq!(resp, ZResp::RestoreReady { raw: false });
+        assert_eq!(z.clones_at_send.load(Ordering::Relaxed), 0);
+        assert!(conn.ro_clones.is_empty());
+        let mut sink = Vec::new();
+        std::fs::File::from(fd.unwrap()).read_to_end(&mut sink).unwrap();
+        assert_eq!(call(&mut conn, ZReq::RestoreStatus).0, ZResp::Ok);
     }
 }

@@ -17,9 +17,12 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// Callers must invoke this during single-threaded process startup before spawning any
-/// threads, because clearing `LISTEN_*` via `std::env::remove_var` is UB if another thread
-/// concurrently reads or mutates the environment.
+/// - Callers must invoke this during single-threaded process startup before spawning any
+///   threads, because clearing `LISTEN_*` via `std::env::remove_var` is UB if another thread
+///   concurrently reads or mutates the environment.
+/// - No live Rust owner (`OwnedFd`, `File`, socket, etc.) or active borrow may already own or
+///   reference any descriptor in `3..3 + LISTEN_FDS`, because each open descriptor in that
+///   range is wrapped via `OwnedFd::from_raw_fd` and closed on drop.
 pub unsafe fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
     if TAKEN.swap(true, Ordering::AcqRel) {
         return Vec::new();
@@ -51,9 +54,9 @@ pub unsafe fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
             if unsafe { fcntl(raw as c_int, F_SETFD, FD_CLOEXEC) } < 0 {
                 return None;
             }
-            // SAFETY: `fcntl` just confirmed `raw` is an open descriptor, systemd hands this
-            // process sole ownership of descriptors 3..3+LISTEN_FDS, and `TAKEN` guarantees
-            // nothing else wraps them a second time.
+            // SAFETY: `fcntl` just confirmed `raw` is an open descriptor, the caller guarantees
+            // no live Rust owner or active borrow already holds descriptors in `3..3 + LISTEN_FDS`,
+            // and `TAKEN` ensures this function wraps each descriptor at most once.
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             let name = names.get(i as usize).filter(|s| !s.is_empty()).cloned();
             Some((name, fd))
@@ -63,9 +66,12 @@ pub unsafe fn listen_fds_named() -> Vec<(Option<String>, OwnedFd)> {
 
 /// # Safety
 ///
-/// Callers must invoke this during single-threaded process startup before spawning any
-/// threads, because `listen_fds_named` calls `std::env::remove_var`.
+/// - Callers must invoke this during single-threaded process startup before spawning any
+///   threads, because `listen_fds_named` clears `LISTEN_*` via `std::env::remove_var`.
+/// - No live Rust owner (`OwnedFd`, `File`, socket, etc.) or active borrow may already own or
+///   reference any descriptor in `3..3 + LISTEN_FDS`.
 pub unsafe fn listen_fds() -> Vec<OwnedFd> {
-    // SAFETY: Caller upholds the single-threaded startup precondition of `listen_fds_named`.
+    // SAFETY: Caller upholds both the single-threaded startup and descriptor-ownership
+    // preconditions of `listen_fds_named`.
     unsafe { listen_fds_named() }.into_iter().map(|(_, fd)| fd).collect()
 }

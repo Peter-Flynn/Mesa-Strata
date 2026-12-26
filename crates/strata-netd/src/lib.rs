@@ -42,8 +42,7 @@ const _: () = assert!(MAX_RESTORE_RANGES == BLOCK_RANGES_MAX);
 const COMPRESS_THREADS: usize = 2;
 /// Forwarded-byte count at which the `netd.receive.midstream` fault point fires.
 const MIDSTREAM: u64 = 1 << 20;
-// 96 * 16 = 1536 bytes fits well within LOCAL_MSG (2048 B) and HASH_CHUNK_MAX (120).
-const HASH_RANGE_IPC_CHUNK: u32 = 96;
+const HASH_RANGE_IPC_CHUNK: u32 = strata_proto::zipc::HASH_CHUNK_MAX as u32;
 const MAX_CLIENT_BLOCK_RANGES: usize = 4096;
 
 pub fn init_logging() {
