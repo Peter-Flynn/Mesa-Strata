@@ -429,9 +429,13 @@ impl DiskRestoreEngine {
             }
         };
 
-        if opts.mode == DiskRestoreMode::Full && opts.run_post_restore {
+        if opts.run_post_restore {
             check_cancel(cancel)?;
-            backend.post_restore_os(&applied_layout, cancel).context("running post-restore OS configuration")?;
+            // In Delta mode, `applied_layout` is re-parsed from raw GPT/MBR headers (which cannot
+            // distinguish `WindowsOs` from `Data`); pass the snapshot `layout` so post-restore
+            // retains partition roles while `stats.applied_layout` still reports on-disk GUIDs.
+            let post_layout = if opts.mode == DiskRestoreMode::Full { &applied_layout } else { layout };
+            backend.post_restore_os(post_layout, cancel).context("running post-restore OS configuration")?;
         }
 
         Ok(DiskRestoreStats { partitions_restored: restored_geoms.len(), total_restore, total_verify, applied_layout })
@@ -1264,5 +1268,79 @@ mod tests {
         let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &bad_layout, &delta_opts, &cancel)
             .expect_err("Delta restore must not match a target StrataCbtStore partition as backup data");
         assert!(format!("{err:#}").contains("delta restore refused"), "{err:#}");
+    }
+
+    #[test]
+    fn delta_restore_post_restore_preserves_snapshot_roles_and_on_disk_guids() {
+        struct RecordingBackend {
+            inner: FileDiskBackend,
+            post_restore_layout: Option<DiskLayout>,
+        }
+
+        impl RawDiskBackend for RecordingBackend {
+            type PartitionTarget<'a> = PartitionSliceTarget<'a, FileDiskBackend>;
+            fn disk_size_bytes(&self) -> u64 {
+                self.inner.disk_size_bytes()
+            }
+            fn logical_sector_size(&self) -> u32 {
+                self.inner.logical_sector_size()
+            }
+            fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
+                self.inner.existing_layout()
+            }
+            fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
+                self.inner.wipe_partition_tables()
+            }
+            fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
+                self.inner.partition_target(part)
+            }
+            fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
+                self.inner.write_partition_tables(layout)
+            }
+            fn flush(&mut self) -> anyhow::Result<()> {
+                self.inner.flush()
+            }
+            fn post_restore_os(&mut self, layout: &DiskLayout, _cancel: &AtomicBool) -> anyhow::Result<()> {
+                self.post_restore_layout = Some(layout.clone());
+                Ok(())
+            }
+        }
+
+        let (layout, mut transport) = make_test_disk();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inner = FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
+        let mut backend = RecordingBackend { inner, post_restore_layout: None };
+
+        // Seed target with fresh on-disk GUIDs via Full restore (no post-restore yet).
+        let full_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Full,
+            verify: false,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+        let fstats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &full_opts, &cancel).unwrap();
+        assert!(backend.post_restore_layout.is_none());
+        assert_ne!(fstats.applied_layout.disk_guid, layout.disk_guid);
+        assert!(backend.existing_layout().unwrap().partitions.iter().all(|p| p.role != PartitionRole::WindowsOs));
+
+        // Delta with run_post_restore=true passes snapshot roles to post_restore_os while
+        // reporting the preserved on-disk GUIDs in stats.applied_layout.
+        let delta_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Delta,
+            verify: false,
+            keep_guids: false,
+            run_post_restore: true,
+        };
+        let dstats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
+        let post = backend.post_restore_layout.take().expect("Delta with run_post_restore must call post_restore_os");
+        assert!(post.partitions.iter().any(|p| p.role == PartitionRole::WindowsOs));
+        assert!(post.partitions.iter().any(|p| p.role == PartitionRole::Esp));
+        assert_eq!(dstats.applied_layout.disk_guid, fstats.applied_layout.disk_guid);
+        assert_ne!(dstats.applied_layout.disk_guid, layout.disk_guid);
+
+        // Delta with run_post_restore=false skips post_restore_os.
+        let skip_opts = DiskRestoreOptions { run_post_restore: false, ..delta_opts };
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &skip_opts, &cancel).unwrap();
+        assert!(backend.post_restore_layout.is_none());
     }
 }

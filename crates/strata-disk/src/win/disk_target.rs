@@ -398,8 +398,12 @@ impl RawDiskBackend for WinRawDiskBackend {
     }
 
     fn post_restore_os(&mut self, layout: &DiskLayout, cancel: &AtomicBool) -> anyhow::Result<()> {
-        self.locked_volumes.clear();
+        // Flush raw disk writes BEFORE unlocking and closing volume handles so Windows cannot
+        // remount and touch volumes before the final disk flush lands.
         self.io.flush()?;
+        for vol in self.locked_volumes.drain(..) {
+            let _ = ioctl_no_data(&vol, FSCTL_UNLOCK_VOLUME, None);
+        }
         run_post_restore(self.disk_number, layout, cancel)
     }
 }

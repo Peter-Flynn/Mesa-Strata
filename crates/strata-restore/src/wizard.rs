@@ -647,11 +647,11 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
     writeln!(out, "  Verify:     {}", if verify { "yes" } else { "no" })?;
     if mode == DiskRestoreMode::Full {
         writeln!(out, "  Disk GUIDs: fresh CSPRNG GUIDs (untouched original disks are never modified)")?;
-        #[cfg(windows)]
-        writeln!(out, "  Boot repair: clear offline MountedDevices + run bcdboot")?;
-        #[cfg(not(windows))]
-        writeln!(out, "  Boot repair: manual WinRE bcdboot instructions printed on completion")?;
     }
+    #[cfg(windows)]
+    writeln!(out, "  Boot repair: clear offline MountedDevices + run bcdboot")?;
+    #[cfg(not(windows))]
+    writeln!(out, "  Boot repair: manual WinRE bcdboot instructions printed on completion")?;
     writeln!(out)?;
     writeln!(out, "WARNING: ALL EXISTING DATA ON {} WILL BE PERMANENTLY DESTROYED.", chosen_disk.device_display)?;
     let typed = read_line_trimmed(

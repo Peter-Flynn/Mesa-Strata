@@ -406,12 +406,27 @@ pub fn read_aligned(
     ensure!(aligned_len <= buf.len(), "aligned read length {aligned_len} exceeds buffer {} on {label}", buf.len());
     let aligned_len_u32 = u32::try_from(aligned_len)
         .with_context(|| format!("aligned read length {aligned_len} overflows u32 on {label}"))?;
-    let mut ov = sync_overlapped(offset);
+    let ov = UnsafeCell::new(sync_overlapped(offset));
     let mut got = 0u32;
-    // SAFETY: `handle` is an open synchronous handle, `buf` is 64 KiB-aligned via `VirtualAlloc`
-    // with `aligned_len <= buf.len()`, and `ov` supplies the 64-bit byte offset in one syscall.
-    if unsafe { ReadFile(handle.as_raw(), buf.as_mut_ptr(), aligned_len_u32, &mut got, &mut ov) } == 0 {
-        return Err(last_os_error()).with_context(|| format!("ReadFile({label}, offset={offset}, len={aligned_len})"));
+    // SAFETY: `handle` is an open Win32 handle, `buf` is 64 KiB-aligned via `VirtualAlloc` with
+    // `aligned_len <= buf.len()`, and `ov` stays pinned behind `UnsafeCell`; if `handle` was
+    // opened with `FILE_FLAG_OVERLAPPED` and returns `ERROR_IO_PENDING`, we block in
+    // `GetOverlappedResult(..., bWait = 1)` below before releasing `ov` or `buf`.
+    let ok = unsafe { ReadFile(handle.as_raw(), buf.as_mut_ptr(), aligned_len_u32, &mut got, ov.get()) };
+    if ok == 0 {
+        let err = last_win32_error();
+        if err == ERROR_IO_PENDING {
+            // SAFETY: `handle` and `ov.get()` are valid; `bWait = 1` blocks until the pending
+            // kernel I/O completes and no longer references `ov` or `buf`.
+            if unsafe { GetOverlappedResult(handle.as_raw(), ov.get(), &mut got, 1) } == 0 {
+                return Err(last_os_error()).with_context(|| {
+                    format!("GetOverlappedResult(ReadFile {label}, offset={offset}, len={aligned_len})")
+                });
+            }
+        } else {
+            return Err(win32_io_error(err))
+                .with_context(|| format!("ReadFile({label}, offset={offset}, len={aligned_len})"));
+        }
     }
     Ok(got as usize)
 }
@@ -426,12 +441,27 @@ pub fn write_aligned(
     ensure!(aligned_len <= buf.len(), "aligned write length {aligned_len} exceeds buffer {} on {label}", buf.len());
     let aligned_len_u32 = u32::try_from(aligned_len)
         .with_context(|| format!("aligned write length {aligned_len} overflows u32 on {label}"))?;
-    let mut ov = sync_overlapped(offset);
+    let ov = UnsafeCell::new(sync_overlapped(offset));
     let mut written = 0u32;
-    // SAFETY: `handle` is an open synchronous handle, `buf` is 64 KiB-aligned via `VirtualAlloc`
-    // with `aligned_len <= buf.len()`, and `ov` supplies the 64-bit byte offset in one syscall.
-    if unsafe { WriteFile(handle.as_raw(), buf.as_ptr(), aligned_len_u32, &mut written, &mut ov) } == 0 {
-        return Err(last_os_error()).with_context(|| format!("WriteFile({label}, offset={offset}, len={aligned_len})"));
+    // SAFETY: `handle` is an open Win32 handle, `buf` is 64 KiB-aligned via `VirtualAlloc` with
+    // `aligned_len <= buf.len()`, and `ov` stays pinned behind `UnsafeCell`; if `handle` was
+    // opened with `FILE_FLAG_OVERLAPPED` and returns `ERROR_IO_PENDING`, we block in
+    // `GetOverlappedResult(..., bWait = 1)` below before releasing `ov` or `buf`.
+    let ok = unsafe { WriteFile(handle.as_raw(), buf.as_ptr(), aligned_len_u32, &mut written, ov.get()) };
+    if ok == 0 {
+        let err = last_win32_error();
+        if err == ERROR_IO_PENDING {
+            // SAFETY: `handle` and `ov.get()` are valid; `bWait = 1` blocks until the pending
+            // kernel I/O completes and no longer references `ov` or `buf`.
+            if unsafe { GetOverlappedResult(handle.as_raw(), ov.get(), &mut written, 1) } == 0 {
+                return Err(last_os_error()).with_context(|| {
+                    format!("GetOverlappedResult(WriteFile {label}, offset={offset}, len={aligned_len})")
+                });
+            }
+        } else {
+            return Err(win32_io_error(err))
+                .with_context(|| format!("WriteFile({label}, offset={offset}, len={aligned_len})"));
+        }
     }
     ensure!(
         written as usize == aligned_len,

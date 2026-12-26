@@ -333,12 +333,7 @@ pub(crate) fn execute_raw_disk_restore(
         #[cfg(windows)]
         {
             if let Some(disk_num) = parse_physical_drive_number(target_spec) {
-                let win_opts = DiskRestoreOptions {
-                    mode,
-                    verify,
-                    keep_guids,
-                    run_post_restore: mode == DiskRestoreMode::Full && !no_bcd,
-                };
+                let win_opts = DiskRestoreOptions { mode, verify, keep_guids, run_post_restore: !no_bcd };
                 let mut backend = strata_disk::win::WinRawDiskBackend::open(disk_num, Arc::clone(&cancel))?;
                 DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &win_opts, &cancel)?
             } else if allow_file {
@@ -385,7 +380,12 @@ pub(crate) fn execute_raw_disk_restore(
 
     print!("{}", format_disk_restore_result(&stats));
     #[cfg(target_os = "linux")]
-    if linux_raw_disk && mode == DiskRestoreMode::Full {
+    if linux_raw_disk
+        && (mode == DiskRestoreMode::Full
+            || layout.was_dynamic_system_disk
+            || stats.applied_layout.disk_guid != layout.disk_guid
+            || stats.applied_layout.mbr_signature != layout.mbr_signature)
+    {
         wizard::print_linux_post_restore_hint(layout, Path::new(target_spec));
     }
     Ok(())

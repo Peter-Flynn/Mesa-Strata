@@ -178,11 +178,17 @@ fn poll_restored_volumes(
         let vols = enumerate_volumes_on_disk(target_disk_number)?;
         let os_vol = vols.iter().find(|v| v.starting_offset == os_offset).cloned();
         let boot_vol = vols.iter().find(|v| v.starting_offset == boot_offset).cloned();
-        if let (Some(o), Some(b)) = (os_vol, boot_vol) {
+        // Wait until both volumes report a mounted filesystem so `RegLoadKeyW` and `bcdboot.exe`
+        // never race against NTFS/FAT32 remount completion.
+        if let (Some(o), Some(b)) = (os_vol, boot_vol)
+            && o.filesystem.is_some()
+            && b.filesystem.is_some()
+        {
             return Ok((o, b));
         }
         if Instant::now() >= deadline {
-            let seen: Vec<String> = vols.iter().map(|v| format!("{}@{}", v.volume_guid, v.starting_offset)).collect();
+            let seen: Vec<String> =
+                vols.iter().map(|v| format!("{}@{} fs={:?}", v.volume_guid, v.starting_offset, v.filesystem)).collect();
             bail!(
                 "timed out waiting for restored volumes on PhysicalDrive{target_disk_number} \
                  (expected OS@{os_offset} and boot@{boot_offset}; saw: [{}])",
