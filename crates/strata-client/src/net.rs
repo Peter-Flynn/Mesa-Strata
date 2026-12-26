@@ -293,9 +293,7 @@ fn drain_one_pipe_op(
     match read_res {
         Ok(Some(op)) => process_write_op(op, s, pipe, pending_cp, fatal_err),
         Ok(None) => {
-            if let Err(e) = s.writer.flush() {
-                *fatal_err = Some(recover_write_err(s, e));
-            }
+            *fatal_err = Some(CResp::error(ErrorCode::Internal, "block write pipe closed before Finish"));
             *pipe = None;
         }
         Err(e) => {
@@ -625,8 +623,12 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                         fault::point("client.net.streamed");
                         match recv_stream_done(&local)? {
                             (true, interval_secs) => {
-                                let commit =
-                                    Msg::Commit { generation: server_gen + 1, meta: CommitMeta { interval_secs } };
+                                let Some(next_gen) = server_gen.checked_add(1) else {
+                                    sess = None;
+                                    reply(&local, CResp::error(ErrorCode::Validation, "server generation overflow"))?;
+                                    continue;
+                                };
+                                let commit = Msg::Commit { generation: next_gen, meta: CommitMeta { interval_secs } };
                                 call_rpc(&local, &mut sess, &commit, |r| match r {
                                     Msg::Committed { snapshot } => {
                                         reply(&local, CResp::Committed { snapshot })?;
@@ -1003,5 +1005,94 @@ mod tests {
         let err = net.list_bounded(&CReq::ListSources, 2).unwrap_err();
         assert!(err.to_string().contains("exceeded maximum of 2"), "{err}");
         peer.join().unwrap();
+    }
+
+    fn loopback_session_pair() -> (Session, Session) {
+        use std::net::{TcpListener, TcpStream};
+        use strata_proto::hs::server_handshake;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_seed = Ed25519Seed::generate();
+        let srv_pk = srv_seed.public_key();
+        let cli_seed = Ed25519Seed::generate();
+        let srv_handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            server_handshake(
+                stream,
+                srv_pk,
+                move |msg| Ok(srv_seed.sign(msg)),
+                || Ok([0x42; 32]),
+                |ver, _client, _ekm, _pk, _sig| Ok(Ok((ver, Role::ReadWrite))),
+                Compression::Off,
+                1,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .session
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let (client_sess, _) = client_handshake(stream, srv_pk, "nas", Compression::Off, 1, None, |ekm, nonce| {
+            let msg = client_auth_message(&srv_pk, ekm, nonce);
+            Ok((cli_seed.public_key().0, cli_seed.sign(msg.as_slice())))
+        })
+        .unwrap();
+        (client_sess, srv_handle.join().unwrap())
+    }
+
+    #[test]
+    fn block_write_pipe_premature_eof_fails_closed_but_allows_clean_abort() {
+        // 1. Premature pipe EOF before WriteOp::Finish rejects BlockCommit and never sends Msg::Commit.
+        let (mut cli_sess, mut srv_sess) = loopback_session_pair();
+        let (local_net, local_ctl) = LocalSock::pair().unwrap();
+        let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+        let worker = std::thread::spawn(move || {
+            let alive = serve_block_write(&local_net, &mut cli_sess, File::from(pipe_r)).unwrap();
+            drop(cli_sess);
+            alive
+        });
+        drop(pipe_w);
+        let net = NetClient::new(local_ctl);
+        let resp = net.call(&CReq::BlockCommit { generation: 1, interval_secs: None }).unwrap();
+        assert_eq!(resp, CResp::error(ErrorCode::Internal, "block write pipe closed before Finish"));
+        assert!(!worker.join().unwrap());
+        assert!(srv_sess.reader.recv().is_err(), "server must not receive Msg::Commit after premature pipe EOF");
+
+        // 2. Explicit CReq::Abort still succeeds cleanly even after premature pipe EOF.
+        let (mut cli_sess, mut srv_sess) = loopback_session_pair();
+        let (local_net, local_ctl) = LocalSock::pair().unwrap();
+        let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+        let srv_thread = std::thread::spawn(move || {
+            assert_eq!(srv_sess.reader.recv().unwrap(), Msg::Abort);
+            let _ = srv_sess.close();
+        });
+        let worker = std::thread::spawn(move || serve_block_write(&local_net, &mut cli_sess, File::from(pipe_r)));
+        drop(pipe_w);
+        let net = NetClient::new(local_ctl);
+        assert_eq!(net.call(&CReq::Abort).unwrap(), CResp::Ok);
+        assert!(!worker.join().unwrap().unwrap());
+        srv_thread.join().unwrap();
+
+        // 3. Normal WriteOp::Finish before pipe close allows BlockCommit to succeed.
+        let (mut cli_sess, mut srv_sess) = loopback_session_pair();
+        let (local_net, local_ctl) = LocalSock::pair().unwrap();
+        let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+        let srv_thread = std::thread::spawn(move || {
+            assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::Commit { generation: 1, .. }));
+            srv_sess.writer.send_now(&Msg::Committed { snapshot: "s1".into() }).unwrap();
+            let _ = srv_sess.close();
+        });
+        let worker = std::thread::spawn(move || serve_block_write(&local_net, &mut cli_sess, File::from(pipe_r)));
+        let mut wf = File::from(pipe_w);
+        WriteOp::Finish.write_to(&mut wf).unwrap();
+        drop(wf);
+        let net = NetClient::new(local_ctl);
+        assert_eq!(
+            net.call(&CReq::BlockCommit { generation: 1, interval_secs: None }).unwrap(),
+            CResp::Committed { snapshot: "s1".into() }
+        );
+        assert!(worker.join().unwrap().unwrap());
+        srv_thread.join().unwrap();
     }
 }

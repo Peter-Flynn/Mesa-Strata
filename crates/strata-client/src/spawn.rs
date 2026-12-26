@@ -94,21 +94,28 @@ pub fn spawn_net_child_for_test(
     spawn_net_child_inner(exe, args, cfg, seed, false, extra_env)
 }
 
-pub fn net_child_socket() -> anyhow::Result<LocalSock> {
+/// Relocates the inherited net-child IPC socket from stdin onto fd 3, redirects stdin to
+/// `/dev/null`, enables `PR_SET_NO_NEW_PRIVS`, and closes every descriptor `>= 4`.
+///
+/// # Safety
+///
+/// Must be called during single-threaded process startup before spawning any threads, and no
+/// live `OwnedFd`, `File`, socket, or active descriptor borrow may hold any fd `>= 3`.
+pub unsafe fn net_child_socket() -> anyhow::Result<LocalSock> {
     rustix::thread::set_no_new_privs(true)?;
     // Park stdin on a temporary fd >= 4 first so relocating onto fd 3 succeeds even if fd 3
     // was inherited open, then close every fd >= 4 after redirecting fd 0 to /dev/null.
     let tmp = dup_raw_cloexec(0, 4)?;
-    // SAFETY: `tmp` is a live `OwnedFd` >= 4 distinct from `NET_CHILD_SOCK_FD` (3), and
-    // `net_child_socket` runs single-threaded at child startup before any other code owns fd 3.
+    // SAFETY: `tmp` is a live `OwnedFd` >= 4 distinct from `NET_CHILD_SOCK_FD` (3), and the
+    // caller upholds single-threaded startup with no live descriptor owned or borrowed at fd >= 3.
     let fd = unsafe { dup2_cloexec(&tmp, NET_CHILD_SOCK_FD)? };
     drop(tmp);
 
     let null = File::open("/dev/null")?;
     rustix::stdio::dup2_stdin(&null)?;
     drop(null);
-    // SAFETY: Runs single-threaded at net-child startup after `tmp` and `null` were dropped;
-    // no live `OwnedFd` holds a descriptor >= 4 (`fd` is 3).
+    // SAFETY: Caller upholds single-threaded startup with no prior live fd >= 3, and both
+    // `tmp` and `null` were dropped above; only `fd` (3) is live.
     unsafe { close_fds_from(4)? };
     Ok(LocalSock::from_fd(fd))
 }

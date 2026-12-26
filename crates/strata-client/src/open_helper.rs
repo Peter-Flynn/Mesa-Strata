@@ -402,16 +402,42 @@ impl Drop for MountGuard {
     }
 }
 
-fn open_trusted_root_dir(path: &Path) -> anyhow::Result<OwnedFd> {
-    let dir_fd =
-        rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-            .map_err(io::Error::from)
-            .with_context(|| format!("opening directory {}", path.display()))?;
-    let st = rustix::fs::fstat(&dir_fd).map_err(io::Error::from)?;
+fn check_trusted_dir_stat(fd: BorrowedFd<'_>, path: &Path) -> anyhow::Result<()> {
+    let st = rustix::fs::fstat(fd).map_err(io::Error::from)?;
     if st.st_uid != 0 || (st.st_mode & 0o022) != 0 {
         bail!("refusing untrusted directory {} (uid={}, mode={:04o})", path.display(), st.st_uid, st.st_mode & 0o7777);
     }
-    Ok(dir_fd)
+    Ok(())
+}
+
+fn open_trusted_root_dir(path: &Path) -> anyhow::Result<OwnedFd> {
+    if !path.is_absolute() {
+        bail!("refusing non-absolute directory {}", path.display());
+    }
+    let mut segs: Vec<&OsStr> = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(s) => segs.push(s),
+            Component::ParentDir | Component::Prefix(_) => {
+                bail!("refusing non-normalized path component in {}", path.display());
+            }
+        }
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur_path = PathBuf::from("/");
+    let mut cur_fd = rustix::fs::open(&cur_path, dir_flags, Mode::empty())
+        .map_err(io::Error::from)
+        .context("opening directory /")?;
+    check_trusted_dir_stat(cur_fd.as_fd(), &cur_path)?;
+    for seg in segs {
+        cur_path.push(seg);
+        cur_fd = rustix::fs::openat(&cur_fd, seg, dir_flags, Mode::empty())
+            .map_err(io::Error::from)
+            .with_context(|| format!("opening directory {}", cur_path.display()))?;
+        check_trusted_dir_stat(cur_fd.as_fd(), &cur_path)?;
+    }
+    Ok(cur_fd)
 }
 
 fn open_trusted_btrfs_parent(subvol_mp: &Path) -> anyhow::Result<OwnedFd> {
@@ -432,6 +458,9 @@ fn verify_btrfs_snap_dir(parent_fd: BorrowedFd<'_>, name: &str) -> anyhow::Resul
         .with_context(|| format!("statat {name:?}"))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         bail!("btrfs snapshot entry {name:?} is not a directory");
+    }
+    if st.st_uid != 0 {
+        bail!("btrfs snapshot entry {name:?} is owned by uid {}, expected 0", st.st_uid);
     }
     Ok(())
 }
@@ -2024,17 +2053,33 @@ rpool/vms@strata-file-zz
             Mode::empty(),
         )
         .unwrap();
-        assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-0123abcd").is_ok());
+        if rustix::process::geteuid().is_root() {
+            assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-0123abcd").is_ok());
+        } else {
+            assert!(
+                verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-0123abcd").is_err(),
+                "non-root snapshot dir must fail"
+            );
+        }
         assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-deadbeef").is_err(), "symlink must fail");
         assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-cafebabe").is_err(), "regular file must fail");
         assert!(verify_btrfs_snap_dir(dir_fd.as_fd(), ".strata-file-snap-nothex").is_err());
         assert!(capture_file_btrfs(dir.path(), Path::new("a"), EMPTY_STAT, false).is_err());
+        assert!(open_trusted_root_dir(Path::new("etc")).is_err(), "relative path must fail");
+        assert!(open_trusted_root_dir(Path::new("/etc/../etc")).is_err(), ".. must fail");
         if !rustix::process::geteuid().is_root() {
             assert!(open_trusted_root_dir(dir.path()).is_err());
         }
         let link_root = dir.path().join("root-link");
         symlink("/", &link_root).unwrap();
         assert!(open_trusted_root_dir(&link_root).is_err());
+        assert!(open_trusted_root_dir(&link_root.join("etc")).is_err(), "intermediate symlink must fail");
+        if std::fs::symlink_metadata("/var/run").is_ok_and(|m| m.file_type().is_symlink()) {
+            assert!(open_trusted_root_dir(Path::new("/var/run/sub")).is_err());
+        }
+        if rustix::fs::stat("/").is_ok_and(|st| st.st_uid == 0 && (st.st_mode & 0o022) == 0) {
+            assert!(open_trusted_root_dir(Path::new("/")).is_ok());
+        }
 
         // Sparse 64 KiB sub-chunk copy writes non-zero blocks and leaves zero blocks as holes.
         let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;

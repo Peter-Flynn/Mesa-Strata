@@ -152,7 +152,7 @@ fn open_regular_rw(path: &Path, reset_to_size: Option<u64>) -> io::Result<File> 
     let fd = rustix::fs::open(
         path,
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::from_raw_mode(0o666),
+        Mode::from_raw_mode(0o600),
     )
     .map_err(io::Error::from)?;
     let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
@@ -197,11 +197,20 @@ struct UnixRestoreTarget {
     file: Option<File>,
     cleanup: TempCleanup,
     final_rename: Option<PathBuf>,
+    target_meta: Option<(u32, u32, u32)>,
 }
 
 impl UnixRestoreTarget {
     fn new(target_path: PathBuf, is_device: bool, atomic_sibling: bool) -> Self {
-        Self { target_path, is_device, atomic_sibling, file: None, cleanup: TempCleanup(None), final_rename: None }
+        Self {
+            target_path,
+            is_device,
+            atomic_sibling,
+            file: None,
+            cleanup: TempCleanup(None),
+            final_rename: None,
+            target_meta: None,
+        }
     }
 
     fn file(&self) -> strata_blockio::Result<&File> {
@@ -211,6 +220,7 @@ impl UnixRestoreTarget {
 
 impl RestoreTarget for UnixRestoreTarget {
     fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
+        self.target_meta = None;
         if !self.is_device
             && let Some(parent) = self.target_path.parent()
             && !parent.as_os_str().is_empty()
@@ -227,7 +237,6 @@ impl RestoreTarget for UnixRestoreTarget {
             let existing = rustix::fs::statat(rustix::fs::CWD, &self.target_path, AtFlags::SYMLINK_NOFOLLOW)
                 .ok()
                 .filter(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile);
-            let mode = existing.as_ref().map_or(0o600, |st| st.st_mode & 0o777);
             let fd = rustix::fs::open(
                 &tmp,
                 OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -245,15 +254,8 @@ impl RestoreTarget for UnixRestoreTarget {
             }
             clear_nonblock(fd.as_fd())?;
             let f = File::from(fd);
-            if rustix::process::geteuid().is_root()
-                && let Some(st) = existing
-            {
-                rustix::fs::fchown(&f, Some(Uid::from_raw(st.st_uid)), Some(Gid::from_raw(st.st_gid)))
-                    .map_err(io::Error::from)?;
-            }
-            // Apply fchmod explicitly so umask does not strip bits from the replaced file's mode.
-            rustix::fs::fchmod(&f, Mode::from_raw_mode(mode)).map_err(io::Error::from)?;
             rustix::fs::ftruncate(&f, size_bytes).map_err(io::Error::from)?;
+            self.target_meta = existing.map(|st| (st.st_uid, st.st_gid, st.st_mode & 0o777));
             f
         } else {
             open_regular_rw(&self.target_path, Some(size_bytes))?
@@ -284,6 +286,16 @@ impl RestoreTarget for UnixRestoreTarget {
             .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("UnixRestoreTarget not prepared")))?;
         if !self.is_device {
             rustix::fs::ftruncate(&file, size_bytes).map_err(io::Error::from)?;
+        }
+        if let Some((uid, gid, mode)) = self.target_meta.take() {
+            // Defer ownership and mode restoration until finish() so the staged sibling remains
+            // 0600 owned by the restoring process throughout streaming.
+            if rustix::process::geteuid().is_root() {
+                rustix::fs::fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+                    .map_err(io::Error::from)?;
+            }
+            // Apply fchmod explicitly so umask does not strip bits from the replaced file's mode.
+            rustix::fs::fchmod(&file, Mode::from_raw_mode(mode)).map_err(io::Error::from)?;
         }
         file.sync_data()?;
         drop(file);
@@ -642,5 +654,26 @@ mod tests {
         let replaced_meta = std::fs::symlink_metadata(&link).unwrap();
         assert!(replaced_meta.file_type().is_file());
         assert_eq!(replaced_meta.permissions().mode() & 0o777, 0o600);
+
+        // Newly created --to targets get mode 0600; existing --delta targets keep their mode.
+        let fresh = dir.path().join("fresh-to.img");
+        let mut t = UnixRestoreTarget::new(fresh.clone(), false, false);
+        t.prepare(4096, false).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        t.finish(4096).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let mut t = UnixRestoreTarget::new(real.clone(), false, false);
+        t.prepare(4096, true).unwrap();
+        t.finish(4096).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&real).unwrap().permissions().mode() & 0o777, 0o644);
+
+        // atomic_sibling keeps the staged sibling at 0600 during prepare() and applies 0644 only in finish().
+        let mut t = UnixRestoreTarget::new(real.clone(), false, true);
+        t.prepare(4096, false).unwrap();
+        let tmp = t.final_rename.clone().unwrap();
+        assert_eq!(std::fs::symlink_metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600);
+        t.finish(4096).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&real).unwrap().permissions().mode() & 0o777, 0o644);
     }
 }

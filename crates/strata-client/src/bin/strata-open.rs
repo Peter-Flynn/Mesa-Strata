@@ -19,7 +19,8 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    // SAFETY: First call in main() during single-threaded startup before spawning any threads.
+    strata_proto::sandbox::disable_core_dumps().context("disabling core dumps")?;
+    // SAFETY: Single-threaded startup before spawning any threads or opening any fds >= 3.
     let fds = unsafe { strata_proto::sd::listen_fds() };
     strata_client::init_logging();
     let args = Args::parse();

@@ -3617,7 +3617,9 @@ type TestFn = fn() -> anyhow::Result<()>;
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("net-child") {
         strata_client::init_logging();
-        let r = strata_client::spawn::net_child_socket().and_then(|s| strata_client::net::serve(s, None));
+        // SAFETY: Single-threaded startup in the `net-child` helper process before spawning any
+        // threads or opening any fds >= 3.
+        let r = unsafe { strata_client::spawn::net_child_socket() }.and_then(|s| strata_client::net::serve(s, None));
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
     if std::env::args().nth(1).as_deref() == Some("netd-worker") {

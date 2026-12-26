@@ -343,6 +343,7 @@ pub fn backup_block(
     let geom = BlockGeometry { size_bytes: opened.size_bytes, block_size: opts.block_size };
     let (server_gen, head_snapshot, in_progress) =
         begin_block(net, source, geom, cached.as_ref().map(|c| c.server_gen), opts.busy_retry_scale)?;
+    let next_gen = server_gen.checked_add(1).context("server generation overflow")?;
 
     // Fallback unchanged-file guard when pre-check did not run (e.g. stat_file unavailable).
     if is_file
@@ -443,7 +444,6 @@ pub fn backup_block(
     sink.finish()?;
     drop(sink);
 
-    let next_gen = server_gen + 1;
     let snapshot = match net.call(&CReq::BlockCommit { generation: next_gen, interval_secs })? {
         CResp::Committed { snapshot } => snapshot,
         CResp::Error { code, message } => bail!("commit failed: {code:?}: {message}"),
@@ -579,6 +579,34 @@ mod tests {
         let err = backup_block(&open_client, &net, "vm1", &src, None, &opts).unwrap_err();
         assert!(err.to_string().contains("transient disconnect"), "{err:#}");
         assert_eq!(load_stat_cache(&state_dir, "vm1"), Some(cache), "stat.json must be preserved on pre-check error");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn server_gen_overflow_fails_before_streaming() {
+        use strata_proto::local::LocalSock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("disk.img");
+        std::fs::write(&img, vec![0x22u8; 4096]).unwrap();
+        let src: SourceConfig = serde_json::from_value(serde_json::json!({ "file": img })).unwrap();
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let rcv = peer_sock.recv().unwrap().unwrap();
+            assert!(matches!(CReq::decode(&rcv.msg).unwrap(), CReq::BeginBlockBackup { .. }));
+            peer_sock
+                .send(
+                    &CResp::BlockReady { server_gen: u64::MAX, head_snapshot: None, in_progress: false }
+                        .encode()
+                        .unwrap(),
+                    &[],
+                )
+                .unwrap();
+        });
+        let net = NetClient::new(client_sock);
+        let opts = BlockBackupOpts { state_dir: dir.path().join("state"), ..Default::default() };
+        let err = backup_block(&OpenClient::Direct, &net, "vm1", &src, None, &opts).unwrap_err();
+        assert!(err.to_string().contains("server generation overflow"), "{err:#}");
         peer.join().unwrap();
     }
 }

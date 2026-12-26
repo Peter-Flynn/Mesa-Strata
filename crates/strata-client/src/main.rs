@@ -128,7 +128,10 @@ fn main() -> anyhow::Result<()> {
     match cmd {
         Cmd::NetChild => {
             drop(restore_token);
-            serve(spawn::net_child_socket()?, None)
+            // SAFETY: Single-threaded startup inside `Cmd::NetChild` before spawning any threads
+            // or opening any fds >= 3.
+            let sock = unsafe { spawn::net_child_socket()? };
+            serve(sock, None)
         }
         Cmd::Net => {
             drop(restore_token);
