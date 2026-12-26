@@ -61,7 +61,7 @@ if (-not $Finalize) {
     # disable boot-start loading so winload.efi skips strata_drv.sys on the next boot without
     # risking INACCESSIBLE_BOOT_DEVICE. Never stop or delete the service prior to reboot.
     $before = [string[]]@((Get-VolumeUpperFilters).Values)
-    Write-Host "Phase 1 — Pre-removal Volume UpperFilters: $($before -join ', ')"
+    Write-Host "Phase 1 - Pre-removal Volume UpperFilters: $($before -join ', ')"
 
     $remaining = New-Object System.Collections.Generic.List[string]
     $removedCount = 0
@@ -101,12 +101,14 @@ if (-not $Finalize) {
         Write-Host "Disabled boot-start service strata_drv (takes effect on reboot)."
     } elseif ($cfgRes.ExitCode -eq 1060) {
         Write-Host "Kernel service strata_drv is not registered."
+    } elseif ($cfgRes.ExitCode -eq 1072) {
+        Write-Host "Kernel service strata_drv is already marked for deletion on reboot (ERROR_SERVICE_MARKED_FOR_DELETE)."
     } else {
         [Console]::Error.WriteLine("sc.exe config strata_drv start= disabled failed ($($cfgRes.ExitCode)): $($cfgRes.Lines | Out-String)")
         exit 1
     }
 
-    Write-Host "Phase 1 complete — Volume UpperFilters: $($after -join ', ')"
+    Write-Host "Phase 1 complete - Volume UpperFilters: $($after -join ', ')"
     Write-Host "Refusing to stop or delete strata_drv service or driver store package prior to reboot."
     Write-Host "Next steps: reboot Windows, then run Uninstall-StrataDriver.ps1 -Finalize (exit 3010)."
     exit 3010
@@ -135,6 +137,7 @@ if ([StrataUninstallNative]::IsCbtDevicePresent()) {
     exit 1
 }
 
+$attemptedDelete = $false
 if ($svcState -ne 'NotFound') {
     try {
         $delRes = Invoke-NativeCapture -Command { & $scExe delete strata_drv }
@@ -142,13 +145,36 @@ if ($svcState -ne 'NotFound') {
         [Console]::Error.WriteLine("sc.exe delete strata_drv failed to execute: $($_.Exception.Message)")
         exit 1
     }
-    if ($delRes.ExitCode -ne 0 -and $delRes.ExitCode -ne 1060) {
+    if ($delRes.ExitCode -ne 0 -and $delRes.ExitCode -ne 1060 -and $delRes.ExitCode -ne 1072) {
         [Console]::Error.WriteLine("sc.exe delete strata_drv failed ($($delRes.ExitCode)): $($delRes.Lines | Out-String)")
         exit 1
     }
-    Write-Host "Deleted kernel service strata_drv."
+    if ($delRes.ExitCode -eq 1060) {
+        Write-Host "Kernel service strata_drv is already absent."
+    } else {
+        if ($delRes.ExitCode -eq 1072) {
+            Write-Host "Kernel service strata_drv is already marked for deletion (ERROR_SERVICE_MARKED_FOR_DELETE); verifying removal."
+        }
+        $attemptedDelete = $true
+    }
 } else {
     Write-Host "Kernel service strata_drv is already absent."
+}
+
+# sc.exe delete returns 0 or 1072 even when an external process holds an open SC_HANDLE
+# leaving DeleteFlag=1; confirm SCM reports NotFound before touching DIRID 13 Driver Store files.
+try {
+    $postDelState = Get-StrataKernelServiceState
+} catch {
+    [Console]::Error.WriteLine("Failed to verify strata_drv service removal before deleting Driver Store packages: $($_.Exception.Message)")
+    exit 1
+}
+if ($postDelState -ne 'NotFound') {
+    [Console]::Error.WriteLine("Cannot finalize: strata_drv service is still registered (state=$postDelState; likely pending DeleteFlag=1 due to an open SCM handle). Refusing to modify the Driver Store; close open SCM handles (or reboot Windows) and re-run Uninstall-StrataDriver.ps1 -Finalize.")
+    exit 1
+}
+if ($attemptedDelete) {
+    Write-Host "Deleted kernel service strata_drv."
 }
 
 try {
@@ -172,5 +198,5 @@ foreach ($oemInf in $publishedNames) {
     }
 }
 
-Write-Host "Phase 2 complete — strata_drv service removed and $($publishedNames.Count) driver package(s) deleted."
+Write-Host "Phase 2 complete - strata_drv service removed and $($publishedNames.Count) driver package(s) deleted."
 exit 0

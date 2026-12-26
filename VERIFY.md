@@ -9,7 +9,7 @@ nix build -L .#checks.x86_64-linux.{fmt,clippy,package,vm-backup-restore,vm-cras
 ```
 
 Devbox baseline verified in the sandbox (Linux userspace + fake ZFS + C11 CBT driver core + Windows cross-check + UI/packaging checks):
-`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz -name '*.rs')`, `cargo build --workspace`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check --target x86_64-pc-windows-gnu -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui`, `cargo clippy -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu`, `cargo build --release -p strata-restore --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/strata-restore.exe | grep -i 'DLL Name:'` (minimal WinRE DLLs: zero `user32`/`gdi32`/`shell32`/`ole32`/`oleaut32`/`userenv`/`crypt32`/`setupapi`/`vssapi`/`virtdisk`/`rpcrt4`; note GNU debug builds retain uncalled `libstd` `std::env::home_dir` -> `USERENV.dll` until section GC/LTO runs in `--release` or MSVC `+crt-static`), `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `node --check crates/strata-ui/assets/app.js`, `python3 -c 'import xml.etree.ElementTree as ET; [ET.parse(p) for p in ("packaging/windows/MesaStrata.wxs", "packaging/windows/MesaStrata.wixproj")]'`, `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
+`make -C drivers/strata-drv check`, `cargo fmt --all -- --check`, `rustfmt --check --edition 2024 $(find crates fuzz/fuzz_targets -name '*.rs')`, `cargo build --workspace`, `cargo test -p strata-netd --test worker`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --all-targets --features strata-zfs/lzc,strata-zfsd/lzc,strata-client/lzc -- -D warnings`, `cargo test --workspace`, `cargo check --target x86_64-pc-windows-gnu -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui`, `cargo clippy -p strata-proto -p strata-blockio -p strata-disk -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu -- -D warnings`, `cargo build -p strata-svc -p strata-restore -p strata-ui --target x86_64-pc-windows-gnu`, `cargo build --release -p strata-restore --target x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/strata-restore.exe | grep -i 'DLL Name:'` (minimal WinRE DLLs: zero `user32`/`gdi32`/`shell32`/`ole32`/`oleaut32`/`userenv`/`crypt32`/`setupapi`/`vssapi`/`virtdisk`/`rpcrt4`; note GNU debug builds retain uncalled `libstd` `std::env::home_dir` -> `USERENV.dll` until section GC/LTO runs in `--release` or MSVC `+crt-static`), `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/debug/{strata-svc,strata-cli}.exe | grep -i 'DLL Name:'` (zero `user32`/`gdi32`/`shell32`), `node --check crates/strata-ui/assets/app.js`, `python3 -c 'import xml.etree.ElementTree as ET; [ET.parse(p) for p in ("packaging/windows/MesaStrata.wxs", "packaging/windows/MesaStrata.wixproj")]'`, `cargo check --manifest-path fuzz/Cargo.toml`, `cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings`.
 
 ## Nix package, clippy (with `lzc`) and pure offline build
 
@@ -206,7 +206,7 @@ Verifies the hardened C KMDF 1.33+ Volume `UpperFilter` (`drivers/strata-drv`, `
    - **Live volume extend:** Ensuring ≥256 MiB unallocated space after `D:\` (via host `Resize-VHD` + guest `Update-Disk`) and extending `D:\` online (`Resize-Partition`) reallocates the `NonPagedNx` bitmap via `StrataResizeWorkItem` with zero BSOD/Verifier hits and triggers an automatic self-healing `mode=resync` capturing the grown region; the next backup returns to `mode=cbt`.
    - **Cold reboot (Model 1A):** Rebooting rotates `BootId` and sets `RESYNC_REQUIRED`; the first post-boot backup runs `mode=resync`, and the second post-boot backup runs `mode=cbt`.
    - **3-strike fail-open boot guard & `DisableTracking` kill switch:** Stopping `MesaStrata` (`Set-Service MesaStrata -StartupType Disabled`) and rebooting 3 times without `IOCTL_STRATA_CHECKIN` trips `STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED` cleanly on the 4th boot without stalling boot; re-enabling and starting `MesaStrata` resets `BootStrikeCount` to `0` so the following reboot resumes `tracking`. Setting `Parameters\DisableTracking = 1` (`REG_DWORD`) forces passthrough on next boot (`DISABLED_REG`), and clearing it to `0` restores `state: tracking` on the next boot.
-5. **Safe uninstall order:** Remove `strata_drv` from `Volume\UpperFilters` **first** (leaving `volsnap` intact), verify removal, reboot so `strata_drv.sys` detaches cleanly, then delete the service (`sc.exe delete strata_drv`) and remove the staged package (`pnputil /delete-driver <oemXX.inf>`).
+5. **Safe uninstall order:** Remove `strata_drv` from `Volume\UpperFilters` **first** (leaving `volsnap` intact), verify removal, disable boot-start loading (`sc.exe config strata_drv start= disabled`) so `winload.efi` skips `strata_drv.sys` on the next boot, reboot so `strata_drv.sys` detaches cleanly, then delete the service (`sc.exe delete strata_drv`) and remove the staged package (`pnputil /delete-driver <oemXX.inf>`).
 
 The Linux dev sandbox has no Windows WDK/MSVC toolchain, SDV/CodeQL driver rules, Windows kernel, Driver Verifier, or Hyper-V Gen 2 VM.
 
@@ -408,7 +408,7 @@ Invoke-VM {
     }
 }
 
-# B5. Safe uninstall (strict order: remove from UpperFilters FIRST, verify, reboot, then delete service & package):
+# B5. Safe uninstall (strict order: remove from UpperFilters FIRST, verify, disable boot-start, reboot, then delete service & package):
 Invoke-VM {
     $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}'
     $filters = (Get-ItemProperty $path).UpperFilters | Where-Object { $_ -ne 'strata_drv' }
@@ -417,6 +417,7 @@ Invoke-VM {
     if (($after -contains 'strata_drv') -or -not ($after -contains 'volsnap')) {
         throw "Unsafe UpperFilters state before uninstall: $($after -join ', ')"
     }
+    Invoke-Native { sc.exe config strata_drv start= disabled } | Out-Host
     Invoke-Native { verifier /reset } -OkCodes @(0, 2) | Out-Host
 }
 Restart-StrataVM
@@ -957,7 +958,7 @@ Verifies optional cross-reboot Model 1B CBT persistence via a dedicated raw 16�
 
 1. **WDK static analysis, Driver Verifier & `kdnet` gate:**
    - Build `drivers/strata-drv/strata_drv.vcxproj` (`Release|x64`) with WDK `/analyze`, Static Driver Verifier (SDV), and CodeQL (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`): require zero errors/defects across `cbt_core.c`, `cbt_store.c`, `driver.c`, `volume.c`, `control.c`, and `store.c`.
-   - Enable Driver Verifier with WDF + standard + IRQL + pool checks (`verifier /flags 0x02000000 /driver strata_drv.sys`) and attach `kdnet` over Hyper-V Gen 2 VM debugging. Confirm zero bugchecks, zero pageable-code/pool accesses, zero heap allocations, and zero file I/O during `StrataEvtControlShutdown` (`LastChanceShutdown`) and clean PnP target removal / driver unload.
+   - Enable WDF Verifier (`Wdf\VerifierOn = 1`, matching M4 B1) and Driver Verifier with standard + IRQL + pool + Code Integrity checks (`verifier /flags 0x020009BB /driver strata_drv.sys` — standard checks `0x000009BB` + Code Integrity `0x02000000`) and attach `kdnet` over Hyper-V Gen 2 VM debugging. Confirm zero bugchecks, zero pageable-code/pool accesses, zero heap allocations, and zero file I/O during `StrataEvtControlShutdown` (`LastChanceShutdown`) and clean PnP target removal / driver unload.
 2. **Create 32 MiB GPT partition & bind Model 1B store:**
    - Shrink or attach a fixed (non-removable) GPT disk and create a 32 MiB raw partition (no drive letter, unformatted) with GPT Type GUID `{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`.
    - Verify admission refusals first: binding a wrong Type GUID, a `< 16 MiB` or `> 64 MiB` partition, a removable USB/SD disk, or a formatted NTFS partition fails loudly without modifying disk sectors.
@@ -1065,6 +1066,6 @@ Invoke-VM {
 }
 ```
 
-Expected: WDK `/analyze`, SDV, CodeQL, and Driver Verifier `0x02000000` pass with zero errors/bugchecks across shutdown and boot load; clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload, recreating it zeroed with a fresh Partition GUID on Full restore and zeroing co-resident `strataCbtStore` partitions on Delta restore; and `invalidate`/`clear` leave Model 1A working cleanly.
+Expected: WDK `/analyze`, SDV, CodeQL, WDF Verifier (`Wdf\VerifierOn = 1`), and Driver Verifier `0x020009BB` pass with zero errors/bugchecks across shutdown and boot load; clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload, recreating it zeroed with a fresh Partition GUID on Full restore and zeroing co-resident `strataCbtStore` partitions on Delta restore; and `invalidate`/`clear` leave Model 1A working cleanly.
 
 Latest result: not run yet.
