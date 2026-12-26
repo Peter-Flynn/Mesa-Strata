@@ -75,6 +75,9 @@ typedef struct _STRATA_STORE_BINDING {
     HANDLE FileHandle;
     PFILE_OBJECT FileObject;
     PDEVICE_OBJECT DeviceObject;
+    /* Non-dereferenced bind-time \FileSystem\RAW VPB snapshots (pinned by FileHandle). */
+    PVPB BoundVpb;
+    PDEVICE_OBJECT BoundFsDevice;
     ULONG64 PartitionBytes;
     ULONG64 SlotBytes;
     /* Single 72 KiB NonPagedNx allocation: [0..64 KiB) BounceBuffer, [64..72 KiB) DirStage. */
@@ -237,7 +240,8 @@ StrataStoreSendIoctlRaw(_In_ PDEVICE_OBJECT DevObj, _In_ PFILE_OBJECT FileObj, _
 
 /*
  * Non-paged VPB guard safe at LastChanceShutdown (zero Ob/string/paged calls): rejects raw
- * writes if a real filesystem mounted a new VPB on the partition after bind time.
+ * writes if a filesystem mounted on the partition after bind time, allowing a mounted VPB only
+ * when it still matches the bind-time \FileSystem\RAW VPB and volume device object.
  */
 _Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL) static BOOLEAN
 StrataStoreIsBindingVpbIntact(_In_ const STRATA_STORE_BINDING *Binding)
@@ -249,10 +253,14 @@ StrataStoreIsBindingVpbIntact(_In_ const STRATA_STORE_BINDING *Binding)
     KIRQL vpbIrql = PASSIVE_LEVEL;
     IoAcquireVpbSpinLock(&vpbIrql);
     PVPB devVpb = Binding->FileObject->DeviceObject->Vpb;
-    BOOLEAN intact = (devVpb == NULL || (devVpb->Flags & VPB_MOUNTED) == 0 ||
-                      (Binding->FileObject->Vpb != NULL && devVpb == Binding->FileObject->Vpb))
-                         ? TRUE
-                         : FALSE;
+    BOOLEAN intact = FALSE;
+    if (devVpb == NULL || (devVpb->Flags & VPB_MOUNTED) == 0) {
+        intact = TRUE;
+    } else if (Binding->BoundVpb != NULL && Binding->BoundFsDevice != NULL &&
+               devVpb == Binding->BoundVpb && Binding->FileObject->Vpb == Binding->BoundVpb &&
+               devVpb->DeviceObject == Binding->BoundFsDevice) {
+        intact = TRUE;
+    }
     IoReleaseVpbSpinLock(vpbIrql);
     return intact;
 }
@@ -386,6 +394,8 @@ StrataStoreRetireBinding(_In_ _Post_invalid_ PSTRATA_STORE_BINDING Binding)
     Binding->DeviceObject = NULL;
     Binding->FileHandle = NULL;
     Binding->FileObject = NULL;
+    Binding->BoundVpb = NULL;
+    Binding->BoundFsDevice = NULL;
     StrataStoreReleaseRawHandles(dev, handle, file);
 
     if (Binding->NotifyEntry != NULL) {
@@ -868,14 +878,22 @@ FailInvalidate:
 /*
  * Verifies that neither FileObj->Vpb nor FileObj->DeviceObject->Vpb is mounted by any
  * real filesystem, permitting only unmounted VPBs or Windows' inbox \FileSystem\RAW VPB
- * attached by IopMountVolume when opening a raw partition for data I/O.
+ * attached by IopMountVolume when opening a raw partition for data I/O. Captures the
+ * non-dereferenced RAW VPB/device pointers only when FileObj->Vpb matches
+ * FileObj->DeviceObject->Vpb and is mounted as \FileSystem\RAW (pinned by FileHandle).
  */
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static BOOLEAN
-StrataStoreIsVpbUnmountedOrRaw(_In_ PFILE_OBJECT FileObj)
+StrataStoreIsVpbUnmountedOrRaw(_In_ PFILE_OBJECT FileObj, _Out_ PVPB *OutBoundVpb,
+                               _Out_ PDEVICE_OBJECT *OutBoundFsDevice)
 {
     DECLARE_CONST_UNICODE_STRING(rawFsName, L"\\FileSystem\\RAW");
 
+    *OutBoundVpb = NULL;
+    *OutBoundFsDevice = NULL;
+
     PDEVICE_OBJECT vpbDevs[2] = {NULL, NULL};
+    PVPB boundVpb = NULL;
+    PDEVICE_OBJECT boundFsDev = NULL;
     BOOLEAN mountedBad = FALSE;
     KIRQL vpbIrql = PASSIVE_LEVEL;
 
@@ -897,6 +915,10 @@ StrataStoreIsVpbUnmountedOrRaw(_In_ PFILE_OBJECT FileObj)
             }
         }
     }
+    if (vpbs[0] != NULL && vpbs[0] == vpbs[1] && vpbDevs[0] != NULL) {
+        boundVpb = vpbs[0];
+        boundFsDev = vpbDevs[0];
+    }
     IoReleaseVpbSpinLock(vpbIrql);
 
     BOOLEAN ok = !mountedBad;
@@ -911,6 +933,10 @@ StrataStoreIsVpbUnmountedOrRaw(_In_ PFILE_OBJECT FileObj)
             ObDereferenceObject(vpbDevs[i]);
         }
     }
+    if (ok) {
+        *OutBoundVpb = boundVpb;
+        *OutBoundFsDevice = boundFsDev;
+    }
     return ok;
 }
 
@@ -918,11 +944,18 @@ _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
 StrataStoreOpenRawDevice(_In_ PCUNICODE_STRING SymLink, _In_ ACCESS_MASK DesiredAccess,
                          _In_ ULONG OpenOptions, _In_ BOOLEAN CheckVpb, _Out_ PHANDLE OutFileHandle,
                          _Outptr_ PFILE_OBJECT *OutFileObject,
-                         _Outptr_ PDEVICE_OBJECT *OutDeviceObject)
+                         _Outptr_ PDEVICE_OBJECT *OutDeviceObject, _Out_opt_ PVPB *OutBoundVpb,
+                         _Out_opt_ PDEVICE_OBJECT *OutBoundFsDevice)
 {
     *OutFileHandle = NULL;
     *OutFileObject = NULL;
     *OutDeviceObject = NULL;
+    if (OutBoundVpb != NULL) {
+        *OutBoundVpb = NULL;
+    }
+    if (OutBoundFsDevice != NULL) {
+        *OutBoundFsDevice = NULL;
+    }
 
     OBJECT_ATTRIBUTES objAttr;
     InitializeObjectAttributes(&objAttr, (PUNICODE_STRING)SymLink,
@@ -950,7 +983,9 @@ StrataStoreOpenRawDevice(_In_ PCUNICODE_STRING SymLink, _In_ ACCESS_MASK Desired
         return STATUS_NO_SUCH_DEVICE;
     }
 
-    if (CheckVpb && !StrataStoreIsVpbUnmountedOrRaw(fileObj)) {
+    PVPB boundVpb = NULL;
+    PDEVICE_OBJECT boundFsDev = NULL;
+    if (CheckVpb && !StrataStoreIsVpbUnmountedOrRaw(fileObj, &boundVpb, &boundFsDev)) {
         StrataStoreReleaseRawHandles(NULL, hFile, fileObj);
         return STATUS_ACCESS_DENIED;
     }
@@ -964,6 +999,12 @@ StrataStoreOpenRawDevice(_In_ PCUNICODE_STRING SymLink, _In_ ACCESS_MASK Desired
     *OutFileHandle = hFile;
     *OutFileObject = fileObj;
     *OutDeviceObject = devObj;
+    if (OutBoundVpb != NULL) {
+        *OutBoundVpb = boundVpb;
+    }
+    if (OutBoundFsDevice != NULL) {
+        *OutBoundFsDevice = boundFsDev;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1050,12 +1091,15 @@ _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
 StrataStoreOpenAndVerify(_In_ PCUNICODE_STRING SymLink,
                          _In_reads_bytes_(16) const UCHAR ExpectedGuid[16],
                          _Out_ PHANDLE OutFileHandle, _Outptr_ PFILE_OBJECT *OutFileObject,
-                         _Outptr_ PDEVICE_OBJECT *OutDeviceObject, _Out_ PULONG64 OutPartitionBytes,
+                         _Outptr_ PDEVICE_OBJECT *OutDeviceObject, _Out_ PVPB *OutBoundVpb,
+                         _Out_ PDEVICE_OBJECT *OutBoundFsDevice, _Out_ PULONG64 OutPartitionBytes,
                          _Out_ PULONG64 OutSlotBytes, _Out_ PBOOLEAN OutGuidMatched)
 {
     *OutFileHandle = NULL;
     *OutFileObject = NULL;
     *OutDeviceObject = NULL;
+    *OutBoundVpb = NULL;
+    *OutBoundFsDevice = NULL;
     *OutPartitionBytes = 0ULL;
     *OutSlotBytes = 0ULL;
     *OutGuidMatched = FALSE;
@@ -1066,7 +1110,7 @@ StrataStoreOpenAndVerify(_In_ PCUNICODE_STRING SymLink,
     NTSTATUS status =
         StrataStoreOpenRawDevice(SymLink, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                  FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, FALSE,
-                                 &hProbe, &probeFile, &probeDev);
+                                 &hProbe, &probeFile, &probeDev, NULL, NULL);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -1083,10 +1127,12 @@ StrataStoreOpenAndVerify(_In_ PCUNICODE_STRING SymLink,
     HANDLE hFile = NULL;
     PFILE_OBJECT fileObj = NULL;
     PDEVICE_OBJECT devObj = NULL;
+    PVPB boundVpb = NULL;
+    PDEVICE_OBJECT boundFsDev = NULL;
     status = StrataStoreOpenRawDevice(SymLink, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
                                       FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT |
                                           FILE_NO_INTERMEDIATE_BUFFERING,
-                                      TRUE, &hFile, &fileObj, &devObj);
+                                      TRUE, &hFile, &fileObj, &devObj, &boundVpb, &boundFsDev);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -1101,6 +1147,8 @@ StrataStoreOpenAndVerify(_In_ PCUNICODE_STRING SymLink,
     *OutFileHandle = hFile;
     *OutFileObject = fileObj;
     *OutDeviceObject = devObj;
+    *OutBoundVpb = boundVpb;
+    *OutBoundFsDevice = boundFsDev;
     *OutPartitionBytes = partBytes;
     *OutSlotBytes = slotBytes;
     return STATUS_SUCCESS;
@@ -1133,6 +1181,8 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
     HANDLE matchedHandle = NULL;
     PFILE_OBJECT matchedFile = NULL;
     PDEVICE_OBJECT matchedDev = NULL;
+    PVPB matchedBoundVpb = NULL;
+    PDEVICE_OBJECT matchedBoundFsDev = NULL;
     ULONG64 partBytes = 0ULL;
     ULONG64 slotBytes = 0ULL;
     ULONG guidMatches = 0u;
@@ -1144,12 +1194,15 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
         HANDLE candHandle = NULL;
         PFILE_OBJECT candFile = NULL;
         PDEVICE_OBJECT candDev = NULL;
+        PVPB candBoundVpb = NULL;
+        PDEVICE_OBJECT candBoundFsDev = NULL;
         ULONG64 candPartBytes = 0ULL;
         ULONG64 candSlotBytes = 0ULL;
         BOOLEAN guidMatched = FALSE;
 
         NTSTATUS st = StrataStoreOpenAndVerify(&sym, TargetGuid, &candHandle, &candFile, &candDev,
-                                               &candPartBytes, &candSlotBytes, &guidMatched);
+                                               &candBoundVpb, &candBoundFsDev, &candPartBytes,
+                                               &candSlotBytes, &guidMatched);
         if (guidMatched) {
             guidMatches++;
             if (guidMatches > 1u) {
@@ -1160,6 +1213,8 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
                 matchedDev = NULL;
                 matchedHandle = NULL;
                 matchedFile = NULL;
+                matchedBoundVpb = NULL;
+                matchedBoundFsDev = NULL;
                 findStatus = STATUS_OBJECT_NAME_COLLISION;
                 break;
             }
@@ -1167,6 +1222,8 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
                 matchedHandle = candHandle;
                 matchedFile = candFile;
                 matchedDev = candDev;
+                matchedBoundVpb = candBoundVpb;
+                matchedBoundFsDev = candBoundFsDev;
                 partBytes = candPartBytes;
                 slotBytes = candSlotBytes;
                 findStatus = STATUS_SUCCESS;
@@ -1198,6 +1255,8 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
     binding->FileHandle = matchedHandle;
     binding->FileObject = matchedFile;
     binding->DeviceObject = matchedDev;
+    binding->BoundVpb = matchedBoundVpb;
+    binding->BoundFsDevice = matchedBoundFsDev;
     binding->PartitionBytes = partBytes;
     binding->SlotBytes = slotBytes;
 
@@ -1352,6 +1411,8 @@ StrataStoreDetachHandlesLocked(_Inout_ PSTRATA_STORE_BINDING Binding,
     Binding->FileHandle = NULL;
     *OutFileObj = Binding->FileObject;
     Binding->FileObject = NULL;
+    Binding->BoundVpb = NULL;
+    Binding->BoundFsDevice = NULL;
 
     if (Binding->State == STRATA_BINDING_ACTIVE && g_Store.ActiveBinding == Binding &&
         g_Store.ActiveBinding->BindGen == Binding->BindGen) {
@@ -1636,7 +1697,7 @@ _Use_decl_annotations_ VOID StrataStoreOnCheckin(VOID)
 _Use_decl_annotations_ VOID StrataStoreSyncInvalidatedRegistry(VOID)
 {
     if (!g_Store.Initialized) {
-        if (g_Global.PassthroughMode && g_Global.StoreConfigured) {
+        if (g_Global.StoreConfigured) {
             g_Global.StoreInvalidatedByPassthrough = TRUE;
             if (NT_SUCCESS(StrataWriteStoreInvalidatedFlag(1u))) {
                 WriteRelease(&g_Global.StoreInvalidatedRegDirty, 0);

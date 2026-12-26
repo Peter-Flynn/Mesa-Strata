@@ -55,7 +55,9 @@ _IRQL_requires_(PASSIVE_LEVEL) static VOID StrataReadBootParams(_In_ WDFDRIVER D
     }
 
     ULONG strikeVal = 0u;
-    if (NT_SUCCESS(WdfRegistryQueryULong(key, &valStrikes, &strikeVal))) {
+    ULONG queriedStrikes = 0u;
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, &valStrikes, &queriedStrikes))) {
+        strikeVal = queriedStrikes;
         InterlockedExchange(&g_Global.BootStrikeCount,
                             (strikeVal > (ULONG)MAXLONG) ? MAXLONG : (LONG)strikeVal);
         if (strikeVal >= STRATA_MAX_BOOT_STRIKES) {
@@ -76,6 +78,15 @@ _IRQL_requires_(PASSIVE_LEVEL) static VOID StrataReadBootParams(_In_ WDFDRIVER D
     ULONG invVal = 0u;
     if (NT_SUCCESS(WdfRegistryQueryULong(key, &valStoreInv, &invVal)) && invVal != 0u) {
         g_Global.StoreInvalidatedByPassthrough = TRUE;
+    }
+
+    /*
+     * A nonzero BootStrikeCount means the prior boot never reached IOCTL_STRATA_CHECKIN (e.g.
+     * Safe Mode or early crash), so any unconsumed Model 1B slot on disk may be stale.
+     */
+    if (g_Global.StoreConfigured && strikeVal > 0u && !g_Global.StoreInvalidatedByPassthrough) {
+        g_Global.StoreInvalidatedByPassthrough = TRUE;
+        WriteRelease(&g_Global.StoreInvalidatedRegDirty, 1);
     }
 
     WdfRegistryClose(key);
@@ -155,9 +166,13 @@ _Use_decl_annotations_ NTSTATUS StrataDeleteStoreParams(VOID)
     if (st1 == STATUS_OBJECT_NAME_NOT_FOUND) {
         st1 = STATUS_SUCCESS;
     }
-    NTSTATUS st2 = WdfRegistryRemoveValue(key, &valStoreInv);
-    if (st2 == STATUS_OBJECT_NAME_NOT_FOUND) {
-        st2 = STATUS_SUCCESS;
+    /* Never strip StoreInvalidatedByPassthrough while StorePartitionGuid remains persisted. */
+    NTSTATUS st2 = STATUS_SUCCESS;
+    if (NT_SUCCESS(st1)) {
+        st2 = WdfRegistryRemoveValue(key, &valStoreInv);
+        if (st2 == STATUS_OBJECT_NAME_NOT_FOUND) {
+            st2 = STATUS_SUCCESS;
+        }
     }
     WdfRegistryClose(key);
     return NT_SUCCESS(st1) ? st2 : st1;
