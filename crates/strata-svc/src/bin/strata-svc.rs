@@ -34,7 +34,10 @@ fn main() -> anyhow::Result<()> {
         if args.net_child {
             let ctl = args.ctl_handle.ok_or_else(|| anyhow::anyhow!("--net-child requires --ctl-handle"))?;
             let data = args.data_handle.ok_or_else(|| anyhow::anyhow!("--net-child requires --data-handle"))?;
-            return strata_svc::net_child::run_net_child_handles(ctl, data);
+            // SAFETY: Called once in main() during single-threaded `--net-child` startup before
+            // spawning any threads; parent `strata-svc` inherits strictly these two distinct
+            // named-pipe handles via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, with no prior owner.
+            return unsafe { strata_svc::net_child::run_net_child_handles(ctl, data) };
         }
 
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();

@@ -913,15 +913,21 @@ where
     Ok(())
 }
 
+/// # Safety
+///
+/// Must be called at most once during single-threaded `--net-child` startup before spawning any
+/// threads. `ctl_raw` and `data_raw` must be distinct, valid Win32 named-pipe handles inherited
+/// exclusively by this process with no live `OwnedHandle`, `PipeEnd`, or other handle owner/borrow
+/// aliasing either value.
 #[cfg(windows)]
-pub fn run_net_child_handles(ctl_raw: usize, data_raw: usize) -> anyhow::Result<()> {
+pub unsafe fn run_net_child_handles(ctl_raw: usize, data_raw: usize) -> anyhow::Result<()> {
     anyhow::ensure!(ctl_raw != data_raw, "--ctl-handle and --data-handle must be distinct handles");
-    // SAFETY: `strata-svc` spawns `--net-child` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` passing
-    // two distinct, valid, inherited named-pipe handles owned exclusively by this child process,
-    // and `adopt_inherited_handle` verifies `GetFileType(h) == FILE_TYPE_PIPE` before taking ownership.
+    // SAFETY: Caller guarantees startup-only exclusive ownership of the inherited named-pipe
+    // handle `ctl_raw`, and `adopt_inherited_handle` verifies it is open and `FILE_TYPE_PIPE`.
     let ctl = unsafe { crate::win::pipe::PipeEnd::adopt_inherited_handle(ctl_raw) }.context("adopting --ctl-handle")?;
     let data_cancel = Arc::new(AtomicBool::new(false));
-    // SAFETY: Same inherited-handle contract as `ctl_raw`, verified distinct above.
+    // SAFETY: Caller guarantees startup-only exclusive ownership of the inherited named-pipe
+    // handle `data_raw`, verified distinct from `ctl_raw` above.
     let data = unsafe { crate::win::pipe::PipeEnd::adopt_inherited_handle(data_raw) }
         .context("adopting --data-handle")?
         .with_cancel(Arc::clone(&data_cancel));

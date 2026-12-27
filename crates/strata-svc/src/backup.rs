@@ -367,7 +367,9 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
             match self.call(req)? {
                 WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
                     if server_gen.checked_add(1).is_none() {
-                        let _ = self.abort();
+                        if !in_progress {
+                            let _ = self.abort();
+                        }
                         bail!("server generation overflow");
                     }
                     return Ok((server_gen, head_snapshot, in_progress));
@@ -1007,7 +1009,9 @@ where
             Ok(src) => Ok(src),
             Err(e) => {
                 // Release the server's `BeginBackup` lock and `strata:in_progress` marker when
-                // local reader open or write startup fails before any data or checkpoint is sent.
+                // local reader open or write startup fails on a fresh session; callers pass
+                // `false` after prior data or when resuming (`in_progress`) so durable `@ckpt-*`
+                // checkpoints survive.
                 if params.abort_on_open_err {
                     let _ = session.abort();
                 }
@@ -1166,7 +1170,7 @@ where
             base_bytes: 0,
             base_sent: 0,
             base_discarded: 0,
-            abort_on_open_err: true,
+            abort_on_open_err: !in_progress,
         },
         &mut tracker,
         open_source,
@@ -1262,7 +1266,9 @@ where
 
     let (server_gen, head_snapshot, disk_in_progress) = session.begin_disk_backup(source_name, base_gen)?;
     if let Err(e) = session.put_disk_layout(&layout_bytes) {
-        let _ = session.abort();
+        if !disk_in_progress {
+            let _ = session.abort();
+        }
         return Err(e);
     }
 
@@ -1292,7 +1298,7 @@ where
 
     for (plan, est_work) in partitions.into_iter().zip(planned_work) {
         if session.is_cancelled() {
-            if !any_data_started {
+            if !any_data_started && !disk_in_progress {
                 let _ = session.abort();
             } else {
                 session.finish_block_write_best_effort();
@@ -1303,7 +1309,7 @@ where
         let part_in_progress = match session.select_partition(&plan.part_name, plan.geometry) {
             Ok(ip) => ip,
             Err(e) => {
-                if !any_data_started {
+                if !any_data_started && !disk_in_progress {
                     let _ = session.abort();
                 }
                 return Err(e);
@@ -1351,7 +1357,7 @@ where
                 base_bytes: completed_bytes,
                 base_sent: total_stats.blocks_sent,
                 base_discarded: total_stats.blocks_discarded,
-                abort_on_open_err: !any_data_started,
+                abort_on_open_err: !any_data_started && !disk_in_progress && !part_in_progress,
             },
             &mut tracker,
             |mask, excl| open_part(&part_name, mask, excl),
@@ -1612,7 +1618,9 @@ where
     }) {
         Ok(src) => src,
         Err(e) => {
-            let _ = session.abort();
+            if !in_progress {
+                let _ = session.abort();
+            }
             return Err(e);
         }
     };
@@ -3861,5 +3869,244 @@ mod tests {
         assert!(err.to_string().contains("server generation overflow"), "{err:#}");
         drop(sess);
         child.join().unwrap();
+    }
+
+    #[test]
+    fn pre_stream_failures_abort_only_when_not_in_progress() {
+        use strata_disk::layout::{
+            DISK_LAYOUT_VERSION, DiskLayout, GPT_TYPE_ESP, PartitionRecord, PartitionRole, PartitionStyle,
+        };
+
+        let bs = 65_536u32;
+        let geom = BlockGeometry { size_bytes: u64::from(bs), block_size: bs };
+        let layout = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: 4 * 1024 * 1024,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            disk_guid: Some([0x11; 16]),
+            mbr_signature: None,
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_esp".into(),
+                partition_number: 1,
+                role: PartitionRole::Esp,
+                start_offset: 1024 * 1024,
+                length_bytes: u64::from(bs),
+                filesystem: Some("FAT32".into()),
+                gpt_type_guid: Some(GPT_TYPE_ESP),
+                gpt_part_guid: Some([0x21; 16]),
+                gpt_attributes: 0,
+                gpt_name: "EFI".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            }],
+        };
+        let empty_change =
+            || ChangeMap { dirty_blocks: BlockMask::empty(1), allocated_blocks: None, full_resync: true };
+        let part_plans = || {
+            vec![PlannedPartitionBackup {
+                part_name: "p1_esp".into(),
+                geometry: geom,
+                change_map: empty_change(),
+                exclusions: ExclusionSet::empty(),
+                expected_cbt: None,
+            }]
+        };
+        fn recv_disk_layout(ctl: &mut MemoryPipeEnd, in_progress: bool) {
+            assert!(matches!(recv_msg::<_, WReq>(ctl).unwrap(), Some(WReq::BeginDiskBackup { .. })));
+            send_msg(ctl, &WResp::BlockReady { server_gen: 1, head_snapshot: None, in_progress }).unwrap();
+            assert!(matches!(
+                recv_msg::<_, WReq>(ctl).unwrap(),
+                Some(WReq::PutDiskLayoutChunk { final_chunk: true, .. })
+            ));
+        }
+        fn run_case(
+            label: &str,
+            expect_abort: bool,
+            server: impl FnOnce(&mut MemoryPipeEnd) + Send + 'static,
+            client: impl FnOnce(&mut NetSession<MemoryPipeEnd, FailWritePipe>) -> anyhow::Error,
+            expect_err: &str,
+        ) {
+            let label_srv = label.to_string();
+            let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+            let child = std::thread::spawn(move || {
+                test_auth_handshake(&mut c_ctl);
+                server(&mut c_ctl);
+                let next = recv_msg::<_, WReq>(&mut c_ctl).unwrap();
+                if expect_abort {
+                    assert_eq!(next, Some(WReq::Abort), "{label_srv}: expected WReq::Abort");
+                    send_msg(&mut c_ctl, &WResp::Ok).unwrap();
+                    assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), None, "{label_srv}: trailing req");
+                } else {
+                    assert_eq!(next, None, "{label_srv}: unexpected WReq::Abort on in_progress backup");
+                }
+            });
+            let mut sess = connect_test_session(p_ctl, FailWritePipe(ErrorKind::BrokenPipe));
+            let err = client(&mut sess);
+            assert!(err.to_string().contains(expect_err), "{label}: expected {expect_err:?} in {err:#}");
+            drop(sess);
+            child.join().unwrap();
+        }
+
+        for in_progress in [false, true] {
+            run_case(
+                &format!("gen_overflow(ip={in_progress})"),
+                !in_progress,
+                move |ctl| {
+                    assert!(matches!(recv_msg::<_, WReq>(ctl).unwrap(), Some(WReq::BeginBlockBackup { .. })));
+                    send_msg(ctl, &WResp::BlockReady { server_gen: u64::MAX, head_snapshot: None, in_progress })
+                        .unwrap();
+                },
+                |sess| sess.begin_block_backup("data", geom, None).unwrap_err(),
+                "server generation overflow",
+            );
+            run_case(
+                &format!("block_open(ip={in_progress})"),
+                !in_progress,
+                move |ctl| {
+                    assert!(matches!(recv_msg::<_, WReq>(ctl).unwrap(), Some(WReq::BeginBlockBackup { .. })));
+                    send_msg(ctl, &WResp::BlockReady { server_gen: 1, head_snapshot: None, in_progress }).unwrap();
+                },
+                |sess| {
+                    run_planned_block_backup::<_, _, CountingMaskedSource<'_>, _>(
+                        sess,
+                        "data",
+                        geom,
+                        None,
+                        empty_change(),
+                        ExclusionSet::empty(),
+                        None,
+                        256 * 1024,
+                        None,
+                        |_, _| anyhow::bail!("open fail"),
+                    )
+                    .unwrap_err()
+                },
+                "open fail",
+            );
+            run_case(
+                &format!("file_open(ip={in_progress})"),
+                !in_progress,
+                move |ctl| {
+                    assert!(matches!(recv_msg::<_, WReq>(ctl).unwrap(), Some(WReq::BeginBlockBackup { .. })));
+                    send_msg(ctl, &WResp::BlockReady { server_gen: 1, head_snapshot: None, in_progress }).unwrap();
+                },
+                |sess| {
+                    run_planned_file_backup::<_, _, CountingMaskedSource<'_>, _>(
+                        sess,
+                        "vmfile",
+                        geom,
+                        None,
+                        None,
+                        None,
+                        256 * 1024,
+                        None,
+                        || anyhow::bail!("file open fail"),
+                    )
+                    .unwrap_err()
+                },
+                "file open fail",
+            );
+            run_case(
+                &format!("disk_layout(ip={in_progress})"),
+                !in_progress,
+                move |ctl| {
+                    recv_disk_layout(ctl, in_progress);
+                    send_msg(ctl, &WResp::error(ErrorCode::Internal, "layout fail")).unwrap();
+                },
+                |sess| {
+                    run_planned_disk_backup::<_, _, CountingMaskedSource<'_>, _>(
+                        sess,
+                        "sysdisk",
+                        &layout,
+                        None,
+                        part_plans(),
+                        256 * 1024,
+                        None,
+                        |_, _, _| panic!("open_part must not run after layout failure"),
+                    )
+                    .unwrap_err()
+                },
+                "layout fail",
+            );
+            run_case(
+                &format!("disk_cancel(ip={in_progress})"),
+                !in_progress,
+                move |ctl| {
+                    recv_disk_layout(ctl, in_progress);
+                    send_msg(ctl, &WResp::Ok).unwrap();
+                },
+                |sess| {
+                    sess.set_cancel(Arc::new(AtomicBool::new(true)));
+                    run_planned_disk_backup::<_, _, CountingMaskedSource<'_>, _>(
+                        sess,
+                        "sysdisk",
+                        &layout,
+                        None,
+                        part_plans(),
+                        256 * 1024,
+                        None,
+                        |_, _, _| panic!("open_part must not run when cancelled"),
+                    )
+                    .unwrap_err()
+                },
+                "cancelled",
+            );
+            run_case(
+                &format!("disk_select(ip={in_progress})"),
+                !in_progress,
+                move |ctl| {
+                    recv_disk_layout(ctl, in_progress);
+                    send_msg(ctl, &WResp::Ok).unwrap();
+                    assert!(matches!(recv_msg::<_, WReq>(ctl).unwrap(), Some(WReq::SelectPartition { .. })));
+                    send_msg(ctl, &WResp::error(ErrorCode::Internal, "select fail")).unwrap();
+                },
+                |sess| {
+                    run_planned_disk_backup::<_, _, CountingMaskedSource<'_>, _>(
+                        sess,
+                        "sysdisk",
+                        &layout,
+                        None,
+                        part_plans(),
+                        256 * 1024,
+                        None,
+                        |_, _, _| panic!("open_part must not run after select_partition failure"),
+                    )
+                    .unwrap_err()
+                },
+                "select fail",
+            );
+        }
+
+        for (disk_ip, part_ip) in [(false, false), (true, false), (false, true)] {
+            run_case(
+                &format!("disk_part_open(disk_ip={disk_ip},part_ip={part_ip})"),
+                !disk_ip && !part_ip,
+                move |ctl| {
+                    recv_disk_layout(ctl, disk_ip);
+                    send_msg(ctl, &WResp::Ok).unwrap();
+                    assert!(matches!(recv_msg::<_, WReq>(ctl).unwrap(), Some(WReq::SelectPartition { .. })));
+                    send_msg(ctl, &WResp::PartitionReady { in_progress: part_ip }).unwrap();
+                },
+                |sess| {
+                    run_planned_disk_backup::<_, _, CountingMaskedSource<'_>, _>(
+                        sess,
+                        "sysdisk",
+                        &layout,
+                        None,
+                        part_plans(),
+                        256 * 1024,
+                        None,
+                        |_, _, _| anyhow::bail!("part open fail"),
+                    )
+                    .unwrap_err()
+                },
+                "part open fail",
+            );
+        }
     }
 }
