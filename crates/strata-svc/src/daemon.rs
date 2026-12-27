@@ -28,6 +28,8 @@ pub const MAX_RECENT_EVENTS: usize = 32;
 
 const MIN_ERROR_BACKOFF_SECS: u64 = 60;
 const MAX_ERROR_BACKOFF_EXP: u32 = 10;
+// Match `strata_proto::BusyBackoff`'s 60s ceiling so an untrusted server cannot stall retries.
+const MAX_BUSY_RETRY_MS: u32 = 60_000;
 
 pub fn summarize_driver_volumes(summary: &DriverSummary, volumes: &[DriverVolumeInfo]) -> (bool, u32, u32) {
     if !summary.available {
@@ -213,10 +215,11 @@ impl SourceRuntimeStatus {
     pub fn effective_next_due(&self, now_unix: i64) -> i64 {
         let (interval, jitter) = self.interval_and_jitter();
         if let Some(retry_at) = self.retry_at_unix {
-            let max_wait = interval.saturating_add(jitter).min(i64::MAX as u64) as i64;
-            // Guard against large backward clock jumps stalling a pending retry.
-            if retry_at.saturating_sub(now_unix) > max_wait {
-                return now_unix.saturating_add(MIN_ERROR_BACKOFF_SECS as i64);
+            let max_wait = interval.saturating_add(jitter).min(i64::MAX as u64);
+            // Fire immediately on large backward clock jumps so the retry executes and
+            // re-anchors `retry_at_unix` (or clears it on success) instead of chasing a moving horizon.
+            if retry_at > now_unix && retry_at.abs_diff(now_unix) > max_wait {
+                return now_unix;
             }
             return retry_at;
         }
@@ -465,10 +468,11 @@ impl ServiceState {
             st.progress = None;
             if matched {
                 st.busy_attempts = st.busy_attempts.saturating_add(1);
-                let base_secs = u64::from(retry_after_ms).div_ceil(1000).max(1);
+                let (interval, _) = st.interval_and_jitter();
+                let base_secs = u64::from(retry_after_ms.min(MAX_BUSY_RETRY_MS)).div_ceil(1000).max(1);
                 let jitter_cap = (base_secs / 2).max(1);
                 let jitter = deterministic_jitter_secs(source, u64::from(st.busy_attempts), jitter_cap);
-                let delay = base_secs.saturating_add(jitter).min(i64::MAX as u64) as i64;
+                let delay = base_secs.saturating_add(jitter).min(interval).min(i64::MAX as u64) as i64;
                 st.retry_at_unix = Some(now_unix.saturating_add(delay));
                 st.last_error = Some(format!("server busy; retry in {delay}s"));
             }
@@ -2336,5 +2340,68 @@ mod tests {
             assert!(!applied);
             assert_eq!(hub.subscriber_snapshot(vol, &sub), None, "mode={mode} leaked zombie SubscriberId");
         }
+    }
+
+    #[test]
+    fn backward_clock_jump_fires_and_record_busy_clamps_u32_max() {
+        let mut cfg = sample_config();
+        cfg.sources.insert(
+            "fast".into(),
+            SourceConfig {
+                volume: Some(r"E:\".into()),
+                disk: None,
+                file: None,
+                interval: "60".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
+        let mut st = ServiceState::new(cfg, 1_000_000).unwrap();
+
+        // Anchor "sys" (15m) with `last_run_unix = 1_000_000` and "data" (1h) with `retry_at_unix`.
+        let (_, sys_id) = st.try_begin_run("sys").unwrap();
+        st.record_success(
+            "sys",
+            sys_id,
+            SuccessRecord { snapshot: "strata-20261220T010000Z-g1".into(), now_unix: 1_000_000, ..Default::default() },
+        );
+        let (_, data_id) = st.try_begin_run("data").unwrap();
+        st.record_busy("data", data_id, u32::MAX, 1_000_000);
+        let data_due = st.source("data").unwrap().effective_next_due(1_000_000);
+        assert!(
+            (1_000_060..=1_000_090).contains(&data_due),
+            "record_busy must clamp u32::MAX to 60s + jitter, got delay {}",
+            data_due - 1_000_000
+        );
+
+        // At 60s interval, `record_busy(u32::MAX)` must cap delay at `interval` (60s <= max_wait=66s)
+        // so it does not spin-trigger immediately at `now_unix`.
+        let (_, fast_id) = st.try_begin_run("fast").unwrap();
+        st.record_busy("fast", fast_id, u32::MAX, 1_000_000);
+        assert_eq!(st.source("fast").unwrap().effective_next_due(1_000_000), 1_000_060);
+        assert!(st.due_sources(1_000_000).is_empty());
+        assert_eq!(st.due_sources(1_000_060), vec!["fast"]);
+
+        // Minor NTP step-back within `max_wait` holds fixed deadlines; 30s back exceeds `fast`'s
+        // 66s `max_wait` (60s retry + 30s = 90s) while `sys` and `data` remain un-due.
+        assert!(st.due_sources(999_995).is_empty());
+        assert_eq!(st.due_sources(999_970), vec!["fast"]);
+
+        // Large backward clock jump (to 50_000) fires all sources (both `last_run_unix` and `retry_at_unix`).
+        assert_eq!(st.due_sources(50_000), vec!["data", "fast", "sys"]);
+        assert_eq!(st.source("sys").unwrap().effective_next_due(50_000), 50_000);
+        assert_eq!(st.source("data").unwrap().effective_next_due(50_000), 50_000);
+
+        // Executing after the jump re-anchors `last_run_unix` and `retry_at_unix` to the new clock.
+        let (_, sys_id2) = st.try_begin_run("sys").unwrap();
+        st.record_success(
+            "sys",
+            sys_id2,
+            SuccessRecord { snapshot: "strata-20261220T010500Z-g2".into(), now_unix: 50_005, ..Default::default() },
+        );
+        let (_, data_id2) = st.try_begin_run("data").unwrap();
+        st.record_error("data", data_id2, "transient".into(), 50_005);
+        assert_eq!(st.due_sources(50_010), vec!["fast"]);
     }
 }

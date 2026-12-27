@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE};
-use strata_disk::{format_guid, parse_guid};
+use strata_disk::{format_guid, has_win_device_prefix, parse_guid};
 use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::names::check_name;
 use strata_proto::session::Compression;
@@ -316,13 +316,10 @@ pub fn parse_restore_target(raw: &str) -> anyhow::Result<RestoreTargetSpec> {
     if let Some(vol) = parse_volume_target(raw) {
         return Ok(RestoreTargetSpec::Volume(vol));
     }
-    let norm = raw.replace('/', "\\");
-    if norm.starts_with(r"\\?\")
-        && let Ok(file_path) = normalize_file_path(raw)
-    {
-        return Ok(RestoreTargetSpec::File(PathBuf::from(file_path)));
-    }
-    if norm.starts_with(r"\\.\") || norm.starts_with(r"\\?\") || norm.starts_with(r"\??\") {
+    if has_win_device_prefix(raw) {
+        if let Ok(file_path) = normalize_file_path(raw) {
+            return Ok(RestoreTargetSpec::File(PathBuf::from(file_path)));
+        }
         bail!(
             "unrecognized Windows device path {raw:?}: raw restore targets must be a drive root (E:\\), \\\\.\\X:, \\\\?\\Volume{{uuid}}\\, or \\\\.\\PhysicalDrive<N>"
         );
@@ -624,6 +621,7 @@ mod tests {
         assert!(parse_restore_target(r"\\?\D:\").is_err());
         assert!(parse_restore_target(r"\\?\D:\VMs\disk.vhdx:ads").is_err());
         assert!(parse_restore_target(r"\??\PhysicalDrive0").is_err());
+        assert!(parse_restore_target(r"/??/PhysicalDrive0").is_err());
     }
 
     #[test]

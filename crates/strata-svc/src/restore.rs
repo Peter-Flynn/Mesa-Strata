@@ -34,11 +34,19 @@ fn pump_restore_stream<C: Read + Write, D: Read + Write>(
     on_event(RestoreEvent::Ready { size_bytes, block_size })?;
     let mut saw_done = false;
     while let Some(op) = ReadOp::read_from(session.data_mut())? {
-        if matches!(op, ReadOp::Done) {
-            saw_done = true;
-            break;
+        match op {
+            ReadOp::Done => {
+                saw_done = true;
+                break;
+            }
+            ReadOp::Extent { ref data, ref hashes, .. } if data.is_empty() || hashes.is_empty() => {
+                return Err(strata_blockio::Error::InvalidGeometry("zero-length restore extent".into()));
+            }
+            ReadOp::Discard { len: 0, .. } => {
+                return Err(strata_blockio::Error::InvalidGeometry("zero-length restore discard".into()));
+            }
+            op => on_event(RestoreEvent::Op(op))?,
         }
-        on_event(RestoreEvent::Op(op))?;
     }
     session.finish_block_restore(saw_done).map_err(transport_err)
 }
@@ -517,5 +525,85 @@ mod tests {
 
         drop(target);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pump_restore_stream_rejects_zero_length_ops() {
+        use std::io::Write;
+        use strata_proto::crypto::{Ed25519Seed, TlsEkm};
+        use strata_proto::session::Compression;
+
+        use crate::backup::ClientAuth;
+        use crate::daemon::MemoryPipeEnd;
+        use crate::ipc::{WReq, WResp, recv_msg, send_msg};
+
+        // Raw pipe frames bypassing `ReadOp::write_to` (which also rejects zero-length frames):
+        // 1) ReadOp::Extent (tag=1, offset=0, hash_count=0, data_len=0)
+        // 2) ReadOp::Extent (tag=1, offset=0, hash_count=1, data_len=0)
+        // 3) ReadOp::Discard (tag=2, offset=0, len=0)
+        let mut ext_empty = Vec::new();
+        ext_empty.extend_from_slice(&15u32.to_le_bytes());
+        ext_empty.push(1);
+        ext_empty.extend_from_slice(&0u64.to_le_bytes());
+        ext_empty.extend_from_slice(&0u16.to_le_bytes());
+        ext_empty.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut ext_hash_only = Vec::new();
+        ext_hash_only.extend_from_slice(&31u32.to_le_bytes());
+        ext_hash_only.push(1);
+        ext_hash_only.extend_from_slice(&0u64.to_le_bytes());
+        ext_hash_only.extend_from_slice(&1u16.to_le_bytes());
+        ext_hash_only.extend_from_slice(&0u32.to_le_bytes());
+        ext_hash_only.extend_from_slice(&[0u8; 16]);
+
+        let mut discard_zero = Vec::new();
+        discard_zero.extend_from_slice(&17u32.to_le_bytes());
+        discard_zero.push(2);
+        discard_zero.extend_from_slice(&0u64.to_le_bytes());
+        discard_zero.extend_from_slice(&0u64.to_le_bytes());
+
+        for (label, frame) in
+            [("extent_empty", ext_empty), ("extent_zero_data", ext_hash_only), ("discard_zero", discard_zero)]
+        {
+            let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
+            let (p_data, mut c_data) = MemoryPipeEnd::pair(4096);
+            let peer = std::thread::spawn(move || {
+                assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::Init { .. })));
+                send_msg(&mut c_ctl, &WResp::SignAuth { tls_ekm: TlsEkm([0x11; 32]), nonce: [0x22; 32] }).unwrap();
+                assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::AuthSignature { .. })));
+                send_msg(&mut c_ctl, &WResp::AuthOk { role: Role::ReadWrite }).unwrap();
+                c_data.write_all(&frame).unwrap();
+                c_data.flush().unwrap();
+            });
+
+            let seed = Ed25519Seed::generate();
+            let spk = Ed25519Seed::generate().public_key();
+            let mut sess = NetSession::connect(
+                p_ctl,
+                p_data,
+                "127.0.0.1:7420",
+                spk,
+                "win11",
+                Compression::Off,
+                &ClientAuth::Seed(seed),
+            )
+            .unwrap();
+
+            let mut saw_op = false;
+            let err = pump_restore_stream(&mut sess, 65_536, 65_536, &mut |ev| {
+                if matches!(ev, RestoreEvent::Op(_)) {
+                    saw_op = true;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!saw_op, "{label}: zero-length op must not reach restore handler");
+            assert!(
+                matches!(&err, strata_blockio::Error::Pipe(m) | strata_blockio::Error::InvalidGeometry(m) if m.contains("zero-length")),
+                "{label}: unexpected error {err:?}"
+            );
+            drop(sess);
+            peer.join().unwrap();
+        }
     }
 }

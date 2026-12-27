@@ -366,6 +366,10 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         loop {
             match self.call(req)? {
                 WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
+                    if server_gen.checked_add(1).is_none() {
+                        let _ = self.abort();
+                        bail!("server generation overflow");
+                    }
                     return Ok((server_gen, head_snapshot, in_progress));
                 }
                 WResp::Busy { retry_after_ms } => {
@@ -658,6 +662,10 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
             match self.call(req)? {
                 WResp::BlockRestoreReady { size_bytes, block_size } => {
                     ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
+                    ensure!(
+                        size_bytes <= MAX_BLOCK_SIZE_BYTES,
+                        "server sent size_bytes {size_bytes} exceeding maximum {MAX_BLOCK_SIZE_BYTES}"
+                    );
                     return Ok((size_bytes, block_size));
                 }
                 WResp::Busy { retry_after_ms } => {
@@ -1083,7 +1091,7 @@ fn commit_block_outcome<C: Read + Write, D: Read + Write>(
     tracker.blocks_discarded = stats.blocks_discarded;
     tracker.transition(BackupPhase::Committing, None);
 
-    let new_gen = server_gen + 1;
+    let new_gen = server_gen.checked_add(1).context("server generation overflow")?;
     let snapshot = session.commit_block(new_gen, interval_secs)?;
     let committed_gen = parse_server_snapshot_name(&snapshot).unwrap_or(new_gen);
     Ok(BlockBackupOutcome {
@@ -3821,5 +3829,37 @@ mod tests {
         drop(sess);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn server_gen_overflow_fails_before_streaming() {
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
+        let child = std::thread::spawn(move || {
+            test_auth_handshake(&mut c_ctl);
+            assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::BeginBlockBackup { .. })));
+            send_msg(&mut c_ctl, &WResp::BlockReady { server_gen: u64::MAX, head_snapshot: None, in_progress: false })
+                .unwrap();
+            assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::Abort));
+            send_msg(&mut c_ctl, &WResp::Ok).unwrap();
+        });
+
+        let mut sess = connect_test_session(p_ctl, FailWritePipe(ErrorKind::BrokenPipe));
+        let geom = BlockGeometry { size_bytes: 65_536, block_size: 65_536 };
+        let err = run_planned_block_backup::<_, _, CountingMaskedSource<'_>, _>(
+            &mut sess,
+            "data",
+            geom,
+            None,
+            ChangeMap { dirty_blocks: BlockMask::empty(1), allocated_blocks: None, full_resync: true },
+            ExclusionSet::empty(),
+            None,
+            256 * 1024,
+            None,
+            |_mask, _excl| panic!("open_source must not be called on server_gen overflow"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("server generation overflow"), "{err:#}");
+        drop(sess);
+        child.join().unwrap();
     }
 }

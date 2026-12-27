@@ -94,8 +94,10 @@ pub fn compute_next_run(
     let jitter = deterministic_jitter_secs(source, cycle, max_jitter_secs);
     let step = interval_secs.saturating_add(jitter).min(i64::MAX as u64) as i64;
 
-    if now_unix < last {
-        return NextRun { run_at_unix: now_unix.saturating_add(step), missed_runs: 0, is_catchup: false };
+    if now_unix < last && last.abs_diff(now_unix) > max_jitter_secs.max(MIN_INTERVAL_SECS) {
+        // Large backward clock jump: fire once immediately so `last_run_unix` (or `retry_at_unix`)
+        // re-anchors to the corrected clock instead of chasing a moving `now_unix + step` horizon.
+        return NextRun { run_at_unix: now_unix, missed_runs: 0, is_catchup: true };
     }
 
     let scheduled = last.saturating_add(step);
@@ -160,9 +162,16 @@ mod tests {
         assert!(extreme.is_catchup);
         assert!(extreme.missed_runs > 0);
 
+        // Minor NTP step-back holds the fixed `last + step` deadline; large backward jump fires once to re-anchor.
+        let ntp_back = compute_next_run("sys", 900, 90, Some(10_000), 9_940);
+        assert!(!ntp_back.is_catchup);
+        assert_eq!(ntp_back.run_at_unix, normal.run_at_unix);
+
+        let zero_jitter_ntp = compute_next_run("sys", 900, 0, Some(10_000), 9_940);
+        assert_eq!(zero_jitter_ntp, NextRun { run_at_unix: 10_900, missed_runs: 0, is_catchup: false });
+
         let back = compute_next_run("sys", 900, 90, Some(1_000_000), 50_000);
-        assert!(!back.is_catchup);
-        assert!((50_900..=50_990).contains(&back.run_at_unix));
+        assert_eq!(back, NextRun { run_at_unix: 50_000, missed_runs: 0, is_catchup: true });
 
         assert_eq!(effective_interval_secs(3_600, 300, None), 3_900);
         assert_eq!(effective_interval_secs(3_600, 300, Some(7_200)), 3_600);
