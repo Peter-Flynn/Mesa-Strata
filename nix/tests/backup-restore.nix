@@ -433,11 +433,23 @@ in
         # hourly (3600s under TZ=UTC) + default randomizedDelaySec (5min = 300s) = 3900s.
         assert server.succeed(f"zfs get -H -o value strata:interval {snaps[-1]}").strip() == "3900"
         server.succeed(f"zfs hold other {snaps[0]}")
-        for i in range(2):
+        # Flush systemd's default StartLimitBurst=5/10s counter after the 5 starts above.
+        client.succeed("systemctl reset-failed strata-backup@home.service")
+        for i in range(4):
             client.succeed(f"echo held{i} >> /rpool/home/b", "systemctl start strata-backup@home.service")
         after = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/ds/home").split()
-        assert after[0] == snaps[0] and len(after) == 4 and after[-1].endswith("-g7"), after
+        assert snaps[0] in after and after[0] == snaps[0], after
+        assert len(after) == 4 and [s.rsplit("-g", 1)[1] for s in after] == ["3", "7", "8", "9"], after
+        held = server.succeed(f"zfs holds -H {' '.join(after)}")
+        base_holders = [ln.split()[0] for ln in held.splitlines() if ln.split()[1:2] == ["strata-base"]]
+        assert held.count("strata-base") == 1 and base_holders == [after[-1]], held
         server.succeed(f"zfs release other {snaps[0]}")
+        client.succeed("echo unheld >> /rpool/home/b", "systemctl start strata-backup@home.service")
+        pruned = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/ds/home").split()
+        assert snaps[0] not in pruned and len(pruned) == 3 and [s.rsplit("-g", 1)[1] for s in pruned] == ["8", "9", "10"], pruned
+        held = server.succeed(f"zfs holds -H {' '.join(pruned)}")
+        base_holders = [ln.split()[0] for ln in held.splitlines() if ln.split()[1:2] == ["strata-base"]]
+        assert held.count("strata-base") == 1 and base_holders == [pruned[-1]], held
 
     with subtest("zvol source: received, no device node, staleAfter wired"):
         client.succeed("systemctl start strata-backup@vol.service")
