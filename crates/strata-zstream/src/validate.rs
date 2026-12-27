@@ -57,6 +57,7 @@ struct ActiveObject {
     maxblkid: u64,
     has_spill: bool,
     can_hold_spill: bool,
+    next_write_offset: u64,
 }
 
 pub struct Validator {
@@ -374,10 +375,10 @@ impl Validator {
                 let maxblkid = u64_at(h, 56);
 
                 check_object_id(object, "DRR_OBJECT")?;
-                if drr_type == DMU_OT_NONE || !dmu_ot_is_valid(drr_type) {
+                if drr_type == DMU_OT_NONE || !dmu_ot_is_valid(drr_type) || dmu_ot_is_internal(drr_type) {
                     return invalid(format!("DRR_OBJECT invalid type {drr_type}"));
                 }
-                if !dmu_ot_is_valid(bonustype) {
+                if !dmu_ot_is_valid(bonustype) || dmu_ot_is_internal(bonustype) {
                     return invalid(format!("DRR_OBJECT invalid bonustype {bonustype}"));
                 }
                 let bonus_ok = (bonustype == DMU_OT_NONE && bonuslen == 0)
@@ -469,8 +470,14 @@ impl Validator {
                 }
                 let can_hold_spill = base_max_bonus.checked_sub(BLKPTR_SIZE).is_some_and(|cap| bonus_used <= cap);
                 self.next_min_object = object + dn_slots as u64;
-                self.active_object =
-                    Some(ActiveObject { id: object, blksz: blksz_u64, maxblkid, has_spill, can_hold_spill });
+                self.active_object = Some(ActiveObject {
+                    id: object,
+                    blksz: blksz_u64,
+                    maxblkid,
+                    has_spill,
+                    can_hold_spill,
+                    next_write_offset: 0,
+                });
                 if raw_bonuslen != 0 { raw_bonuslen as u64 } else { (bonuslen as u64).div_ceil(8) * 8 }
             }
             DRR_WRITE => {
@@ -512,33 +519,60 @@ impl Validator {
                 } else if compressed_size != 0 {
                     return invalid("uncompressed DRR_WRITE has nonzero compressed_size");
                 }
-                if (raw || comp != 0) && !offset.is_multiple_of(logical_size) {
-                    return invalid(format!("DRR_WRITE offset {offset} not aligned to logical_size {logical_size}"));
-                }
-                if offset.checked_add(logical_size).is_none() {
+                let Some(end) = offset.checked_add(logical_size) else {
                     return invalid("DRR_WRITE offset + logical_size overflows");
-                }
-                if !dmu_ot_is_valid(drr_type) {
+                };
+                if drr_type == DMU_OT_NONE || !dmu_ot_is_valid(drr_type) || dmu_ot_is_internal(drr_type) {
                     return invalid(format!("DRR_WRITE invalid type {drr_type}"));
                 }
                 if !bp_checksum_is_valid(checksumtype) {
                     return invalid(format!("DRR_WRITE invalid checksumtype {checksumtype}"));
                 }
-                if raw {
-                    // OpenZFS traverse_dnode() + dump_dnode() emit DRR_OBJECT before data blocks on
-                    // full, incremental, and resumed raw sends; flush_write_batch_impl() requires
-                    // logical_size == dn_datablksz to stay on ZIO_FLAG_RAW, and
-                    // dbuf_dirty_lightweight() asserts blkid <= dn_maxblkid.
-                    let Some(active) = self.active_object.filter(|a| a.id == object) else {
-                        return invalid(format!("raw DRR_WRITE for object {object} without preceding DRR_OBJECT"));
-                    };
-                    if logical_size != active.blksz {
+                // OpenZFS traverse_dnode() + dump_dnode() emit DRR_OBJECT before data blocks on
+                // full, incremental, raw, and resumed sends in strictly increasing offset order.
+                // Non-power-of-two objects are single-block (dn_datablkshift == 0), where nonzero
+                // offset or mismatched size trips dbuf_whichblock() ASSERT or
+                // dmu_buf_hold_array_by_dnode() -> VERIFY0 panic. Non-(-L) split writes clamp
+                // drr_blksz to 128 KiB (power of two) and emit uncompressed trailing chunks <= blksz.
+                let Some(active) = self.active_object.as_mut().filter(|a| a.id == object) else {
+                    return invalid(format!("DRR_WRITE for object {object} without preceding DRR_OBJECT"));
+                };
+                if !active.blksz.is_power_of_two() {
+                    if offset != 0 || logical_size != active.blksz {
                         return invalid(format!(
-                            "raw DRR_WRITE logical_size {logical_size} != active object blksz {}",
+                            "DRR_WRITE offset {offset} / logical_size {logical_size} invalid for non-power-of-two blksz {}",
                             active.blksz
                         ));
                     }
-                    let blkid = offset / logical_size;
+                } else {
+                    if !offset.is_multiple_of(active.blksz) {
+                        return invalid(format!(
+                            "DRR_WRITE offset {offset} not aligned to active object blksz {}",
+                            active.blksz
+                        ));
+                    }
+                    if raw || comp != 0 {
+                        if logical_size != active.blksz {
+                            return invalid(format!(
+                                "DRR_WRITE logical_size {logical_size} != active object blksz {}",
+                                active.blksz
+                            ));
+                        }
+                    } else if logical_size > active.blksz {
+                        return invalid(format!(
+                            "DRR_WRITE logical_size {logical_size} exceeds active object blksz {}",
+                            active.blksz
+                        ));
+                    }
+                }
+                if offset < active.next_write_offset {
+                    return invalid(format!(
+                        "DRR_WRITE offset {offset} out of order or overlaps previous write (expected >= {})",
+                        active.next_write_offset
+                    ));
+                }
+                if raw {
+                    let blkid = offset / active.blksz;
                     if blkid > active.maxblkid {
                         return invalid(format!(
                             "raw DRR_WRITE blkid {blkid} exceeds active object maxblkid {}",
@@ -546,6 +580,7 @@ impl Validator {
                         ));
                     }
                 }
+                active.next_write_offset = end;
                 if comp != 0 { compressed_size } else { logical_size }
             }
             DRR_WRITE_EMBEDDED => {
@@ -580,15 +615,15 @@ impl Validator {
                 if !offset.is_multiple_of(length) {
                     return invalid(format!("DRR_WRITE_EMBEDDED offset {offset} not aligned to length {length}"));
                 }
-                if offset.checked_add(length).is_none() {
+                let Some(end) = offset.checked_add(length) else {
                     return invalid("DRR_WRITE_EMBEDDED offset + length overflows");
-                }
+                };
                 if etype != 0 {
                     return invalid(format!("DRR_WRITE_EMBEDDED unsupported etype {etype}"));
                 }
                 // OpenZFS 2.4.4 dmu_write_embedded() calls VERIFY0(dmu_buf_hold_noread()), panicking
                 // if the object does not exist; send_do_embed() never splits blocks so length == blksz.
-                let Some(active) = self.active_object.filter(|a| a.id == object) else {
+                let Some(active) = self.active_object.as_mut().filter(|a| a.id == object) else {
                     return invalid(format!("DRR_WRITE_EMBEDDED for object {object} without preceding DRR_OBJECT"));
                 };
                 if length != active.blksz {
@@ -597,6 +632,19 @@ impl Validator {
                         active.blksz
                     ));
                 }
+                if !active.blksz.is_power_of_two() && offset != 0 {
+                    return invalid(format!(
+                        "DRR_WRITE_EMBEDDED nonzero offset {offset} for non-power-of-two blksz {}",
+                        active.blksz
+                    ));
+                }
+                if offset < active.next_write_offset {
+                    return invalid(format!(
+                        "DRR_WRITE_EMBEDDED offset {offset} out of order or overlaps previous write (expected >= {})",
+                        active.next_write_offset
+                    ));
+                }
+                active.next_write_offset = end;
                 (psize as u64).div_ceil(8) * 8
             }
             DRR_SPILL => {
@@ -612,7 +660,7 @@ impl Validator {
                 if flags & !allowed_flags != 0 {
                     return invalid(format!("DRR_SPILL invalid flags {flags:#x}"));
                 }
-                if !dmu_ot_is_valid(drr_type) {
+                if !dmu_ot_is_valid(drr_type) || dmu_ot_is_internal(drr_type) {
                     return invalid(format!("DRR_SPILL invalid type {drr_type}"));
                 }
                 let max_spill = if feat & FEATURE_LARGE_BLOCKS != 0 { MAX_BLOCK } else { SPA_OLD_MAXBLOCKSIZE };
@@ -1180,6 +1228,8 @@ mod tests {
             if raw_mode {
                 write_object_range(&mut w, 0);
                 write_raw_object(&mut w, 1, DMU_OT_NONE, 0, 4096, 1, 0, 3, 1);
+            } else {
+                w.object(1, 4096, &[]).unwrap();
             }
             let mut h = [0u8; HEADER];
             put_u32(&mut h, 0, DRR_WRITE);
@@ -1213,8 +1263,9 @@ mod tests {
         assert!(run(&write_rec(true, 4096, ZIO_COMPRESS_LZ4, 516), allow.clone(), 256).is_err());
         run(&write_rec(true, 4096, ZIO_COMPRESS_LZ4, 512), allow.clone(), 256).unwrap();
         run(&write_rec(true, 4096, ZIO_COMPRESS_OFF, 4096), allow.clone(), 256).unwrap();
-        // Uncompressed non-raw DRR_WRITE allows partial-tail offsets; compressed and raw require offset % lsize == 0.
-        run(&write_rec_at(false, 512, 4096, ZIO_COMPRESS_INHERIT, 0), ex(0), 256).unwrap();
+        // Both non-raw and raw DRR_WRITE require offset % active.blksz == 0.
+        run(&write_rec_at(false, 4096, 4096, ZIO_COMPRESS_INHERIT, 0), ex(0), 256).unwrap();
+        assert!(run(&write_rec_at(false, 512, 4096, ZIO_COMPRESS_INHERIT, 0), ex(0), 256).is_err());
         run(&write_rec_at(false, 4096, 4096, ZIO_COMPRESS_LZ4, 512), ex(0), 256).unwrap();
         assert!(run(&write_rec_at(false, 512, 4096, ZIO_COMPRESS_LZ4, 512), ex(0), 256).is_err());
         run(&write_rec_at(true, 4096, 4096, ZIO_COMPRESS_OFF, 4096), allow.clone(), 256).unwrap();
@@ -1627,6 +1678,234 @@ mod tests {
             put_u32(&mut h, 52, 13);
             w.raw_record(h, &[0u8; 16]).unwrap();
             assert_eq!(run(&w.end().unwrap(), ex(0), 256).is_ok(), ok, "with_obj={with_obj} blksz={obj_blksz}");
+        }
+    }
+
+    #[test]
+    fn rejects_internal_and_none_object_types() {
+        let internal_ots = [
+            DMU_OT_INTENT_LOG,
+            DMU_OT_DNODE,
+            DMU_OT_OBJSET,
+            DMU_OT_DEDUP,
+            0x80 | DMU_BSWAP_DNODE,
+            0x80 | DMU_BSWAP_OBJSET,
+            0xe0 | DMU_BSWAP_DNODE,
+            0xe0 | DMU_BSWAP_OBJSET,
+        ];
+
+        let make_obj = |drr_type: u32, bonustype: u32, bonuslen: u32| {
+            let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, drr_type);
+            put_u32(&mut o, 20, bonustype);
+            put_u32(&mut o, 24, 4096);
+            put_u32(&mut o, 28, bonuslen);
+            o[34] = 1;
+            put_u64(&mut o, 40, 77);
+            w.raw_record(o, &vec![0u8; (bonuslen as usize).div_ceil(8) * 8]).unwrap();
+            w.end().unwrap()
+        };
+
+        let make_write = |drr_type: u32| {
+            let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            w.object(1, 4096, &[]).unwrap();
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_WRITE);
+            put_u64(&mut h, 8, 1);
+            put_u32(&mut h, 16, drr_type);
+            put_u64(&mut h, 32, 4096);
+            put_u64(&mut h, 40, 77);
+            w.raw_record(h, &[0u8; 4096]).unwrap();
+            w.end().unwrap()
+        };
+
+        let make_spill = |raw_mode: bool, drr_type: u32| {
+            let mut w = if raw_mode {
+                let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+                write_object_range(&mut w, 0);
+                write_raw_object(&mut w, 1, DMU_OT_SA, 8, 4096, 1, DRR_OBJECT_SPILL, 1, 0);
+                w
+            } else {
+                let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+                w.object(1, 4096, &[1; 8]).unwrap();
+                w
+            };
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_SPILL);
+            put_u64(&mut h, 8, 1);
+            put_u64(&mut h, 16, 512);
+            put_u64(&mut h, 24, 77);
+            if raw_mode {
+                h[33] = ZIO_COMPRESS_OFF;
+                put_u64(&mut h, 40, 512);
+            }
+            put_u32(&mut h, 84, drr_type);
+            w.raw_record(h, &[0u8; 512]).unwrap();
+            w.end().unwrap()
+        };
+
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        for ot in internal_ots {
+            assert!(run(&make_obj(ot, DMU_OT_NONE, 0), ex(0), 256).is_err(), "obj type {ot:#x}");
+            assert!(run(&make_obj(DMU_OT_PLAIN_FILE_CONTENTS, ot, 8), ex(0), 256).is_err(), "obj bonustype {ot:#x}");
+            assert!(run(&make_write(ot), ex(0), 256).is_err(), "write type {ot:#x}");
+            assert!(run(&make_spill(false, ot), ex(0), 256).is_err(), "spill type {ot:#x}");
+            assert!(run(&make_spill(true, ot), allow.clone(), 256).is_err(), "raw spill type {ot:#x}");
+        }
+
+        // DMU_OT_NONE is refused on DRR_OBJECT.drr_type and DRR_WRITE.drr_type, but allowed on
+        // DRR_OBJECT.bonustype (with bonuslen == 0) and DRR_SPILL.drr_type (dump_spill leaves it 0).
+        assert!(run(&make_obj(DMU_OT_NONE, DMU_OT_NONE, 0), ex(0), 256).is_err());
+        assert!(run(&make_write(DMU_OT_NONE), ex(0), 256).is_err());
+        run(&make_obj(DMU_OT_PLAIN_FILE_CONTENTS, DMU_OT_NONE, 0), ex(0), 256).unwrap();
+        run(&make_spill(false, DMU_OT_NONE), ex(0), 256).unwrap();
+        run(&make_spill(true, DMU_OT_NONE), allow, 256).unwrap();
+    }
+
+    #[test]
+    fn non_raw_write_and_embedded_object_alignment_and_monotonicity() {
+        let embed_hdr = |obj: u64, off: u64, len: u64| {
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_WRITE_EMBEDDED);
+            put_u64(&mut h, 8, obj);
+            put_u64(&mut h, 16, off);
+            put_u64(&mut h, 24, len);
+            put_u64(&mut h, 32, 77);
+            h[40] = ZIO_COMPRESS_LZ4;
+            put_u32(&mut h, 48, len as u32);
+            put_u32(&mut h, 52, 13);
+            h
+        };
+        let mut base = Begin::new(77, 0, "p/f@s");
+        base.features |= FEATURE_LZ4;
+
+        // Non-raw DRR_WRITE without preceding DRR_OBJECT (or after DRR_FREEOBJECTS) is rejected.
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.write(1, 0, &[0u8; 4096]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.freeobjects(1, 1).unwrap();
+        w.write(1, 0, &[0u8; 4096]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        // Non-power-of-two blksz: only offset == 0 with exact blksz is valid, once.
+        for (off, lsize, ok) in [(0, 1536, true), (1536, 1536, false), (0, 512, false), (0, 4096, false)] {
+            let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+            w.object(1, 1536, &[]).unwrap();
+            w.write(1, off, &vec![0u8; lsize]).unwrap();
+            assert_eq!(run(&w.end().unwrap(), ex(0), 256).is_ok(), ok, "non-pow2 write off={off} lsize={lsize}");
+        }
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.object(1, 1536, &[]).unwrap();
+        w.write(1, 0, &[0u8; 1536]).unwrap();
+        w.write(1, 0, &[0u8; 1536]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        for (off, ok) in [(0, true), (1536, false)] {
+            let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+            w.object(1, 1536, &[]).unwrap();
+            w.raw_record(embed_hdr(1, off, 1536), &[0u8; 16]).unwrap();
+            assert_eq!(run(&w.end().unwrap(), ex(0), 256).is_ok(), ok, "non-pow2 embed off={off}");
+        }
+
+        // Power-of-two blksz: valid split-tail uncompressed write (including lsize not dividing offset),
+        // while unaligned offset, lsize > blksz, and compressed lsize != blksz are rejected.
+        for tail in [512usize, 1536] {
+            let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+            w.object(1, 131072, &[]).unwrap();
+            w.write(1, 0, &vec![0u8; 131072]).unwrap();
+            w.write(1, 131072, &vec![0u8; tail]).unwrap();
+            run(&w.end().unwrap(), ex(0), 256).unwrap();
+        }
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.object(1, 131072, &[]).unwrap();
+        w.write(1, 512, &[0u8; 512]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.write(1, 0, &[0u8; 8192]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.object(1, 131072, &[]).unwrap();
+        let mut ch = [0u8; HEADER];
+        put_u32(&mut ch, 0, DRR_WRITE);
+        put_u64(&mut ch, 8, 1);
+        put_u32(&mut ch, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+        put_u64(&mut ch, 32, 4096);
+        put_u64(&mut ch, 40, 77);
+        ch[50] = ZIO_COMPRESS_LZ4;
+        put_u64(&mut ch, 96, 512);
+        w.raw_record(ch, &[0u8; 512]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        // Overlapping / out-of-order writes rejected across DRR_WRITE and DRR_WRITE_EMBEDDED;
+        // strictly increasing interleaved DRR_WRITE_EMBEDDED / DRR_FREE / DRR_WRITE passes.
+        for (offs, ok) in
+            [(&[0u64, 4096][..], true), (&[0, 0][..], false), (&[4096, 0][..], false), (&[4096, 4096][..], false)]
+        {
+            let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+            w.object(1, 4096, &[]).unwrap();
+            for &off in offs {
+                w.write(1, off, &[0u8; 4096]).unwrap();
+            }
+            assert_eq!(run(&w.end().unwrap(), ex(0), 256).is_ok(), ok, "write offs={offs:?}");
+
+            let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+            w.object(1, 4096, &[]).unwrap();
+            for &off in offs {
+                w.raw_record(embed_hdr(1, off, 4096), &[0u8; 16]).unwrap();
+            }
+            assert_eq!(run(&w.end().unwrap(), ex(0), 256).is_ok(), ok, "embed offs={offs:?}");
+        }
+
+        // Mixed DRR_WRITE_EMBEDDED + DRR_WRITE overlap rejected; strictly increasing with DRR_FREE passes.
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.raw_record(embed_hdr(1, 0, 4096), &[0u8; 16]).unwrap();
+        w.write(1, 0, &[0u8; 4096]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.write(1, 0, &[0u8; 4096]).unwrap();
+        w.raw_record(embed_hdr(1, 0, 4096), &[0u8; 16]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &base).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.free(1, 16384, u64::MAX).unwrap();
+        w.raw_record(embed_hdr(1, 0, 4096), &[0u8; 16]).unwrap();
+        w.free(1, 4096, 4096).unwrap();
+        w.write(1, 8192, &[0u8; 4096]).unwrap();
+        w.raw_record(embed_hdr(1, 12288, 4096), &[0u8; 16]).unwrap();
+        run(&w.end().unwrap(), ex(0), 256).unwrap();
+
+        // Raw DRR_WRITE monotonicity / non-overlap.
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        for (offs, ok) in [(&[0u64, 4096][..], true), (&[0, 0][..], false), (&[4096, 0][..], false)] {
+            let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+            write_object_range(&mut w, 0);
+            write_raw_object(&mut w, 1, DMU_OT_NONE, 0, 4096, 1, 0, 3, 2);
+            for &off in offs {
+                let mut wh = [0u8; HEADER];
+                put_u32(&mut wh, 0, DRR_WRITE);
+                put_u64(&mut wh, 8, 1);
+                put_u32(&mut wh, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+                put_u64(&mut wh, 24, off);
+                put_u64(&mut wh, 32, 4096);
+                put_u64(&mut wh, 40, 77);
+                wh[50] = ZIO_COMPRESS_OFF;
+                put_u64(&mut wh, 96, 4096);
+                w.raw_record(wh, &[0u8; 4096]).unwrap();
+            }
+            assert_eq!(run(&w.end().unwrap(), allow.clone(), 256).is_ok(), ok, "raw offs={offs:?}");
         }
     }
 }

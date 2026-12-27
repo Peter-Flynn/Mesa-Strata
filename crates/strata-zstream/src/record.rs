@@ -84,9 +84,15 @@ pub const DRR_FLAG_SPILL_BLOCK: u32 = 1 << 3;
 pub const ALLOWED_BEGIN_FLAGS: u32 = DRR_FLAG_CLONE | DRR_FLAG_CI_DATA | DRR_FLAG_FREERECORDS | DRR_FLAG_SPILL_BLOCK;
 
 pub const DMU_OT_NONE: u32 = 0;
+pub const DMU_OT_INTENT_LOG: u32 = 9;
+pub const DMU_OT_DNODE: u32 = 10;
+pub const DMU_OT_OBJSET: u32 = 11;
 pub const DMU_OT_PLAIN_FILE_CONTENTS: u32 = 19;
 pub const DMU_OT_SA: u32 = 44;
+pub const DMU_OT_DEDUP: u32 = 49;
 pub const DMU_OT_NUMTYPES: u32 = 54;
+pub const DMU_BSWAP_DNODE: u32 = 5;
+pub const DMU_BSWAP_OBJSET: u32 = 6;
 pub const DMU_BSWAP_NUMFUNCS: u32 = 10;
 // DMU_OT(DMU_BSWAP_UINT64=3, metadata=1, encrypted=0) = 0x80 | 0x40 | 3.
 pub const DMU_OTN_UINT64_METADATA: u32 = 0xc3;
@@ -143,6 +149,18 @@ pub fn dmu_ot_is_valid(ot: u32) -> bool {
         return false;
     }
     if ot & 0x80 != 0 { (ot & 0x1f) < DMU_BSWAP_NUMFUNCS } else { ot < DMU_OT_NUMTYPES }
+}
+
+// Object types reserved for internal SPA/ZIL/DMU structures (never valid in ZFS/ZVOL
+// DRR_OBJECT/DRR_WRITE/DRR_SPILL records): dbuf_write_ready(), zio_encrypt(),
+// zio_crypt_init_uios(), and dnode_byteswap() cast their buffers to dnode_phys_t /
+// objset_phys_t / zil_chain_t, causing OOB access or panics on untrusted payloads.
+pub fn dmu_ot_is_internal(ot: u32) -> bool {
+    if ot & 0x80 != 0 {
+        matches!(ot & 0x1f, DMU_BSWAP_DNODE | DMU_BSWAP_OBJSET)
+    } else {
+        matches!(ot, DMU_OT_INTENT_LOG | DMU_OT_DNODE | DMU_OT_OBJSET | DMU_OT_DEDUP)
+    }
 }
 
 // Excludes ZCHECKSUM_FLAG_EMBEDDED types (LABEL/GANG_HEADER/ZILOG) which corrupt data tails
