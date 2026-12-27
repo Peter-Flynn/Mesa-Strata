@@ -990,7 +990,7 @@ StrataStoreOpenRawDevice(_In_ PCUNICODE_STRING SymLink, _In_ ACCESS_MASK Desired
         return status;
     }
 
-    if (fileObj->DeviceObject == NULL) {
+    if (fileObj == NULL || fileObj->DeviceObject == NULL) {
         StrataStoreReleaseRawHandles(NULL, hFile, fileObj);
         return STATUS_NO_SUCH_DEVICE;
     }
@@ -1298,9 +1298,9 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
     status = IoRegisterPlugPlayNotification(EventCategoryTargetDeviceChange, 0u, matchedFile,
                                             g_Store.DriverObject, StrataStoreTargetChangeCallback,
                                             binding, &notifyEntry);
-    if (!NT_SUCCESS(status)) {
+    if (!NT_SUCCESS(status) || notifyEntry == NULL) {
         StrataStoreRetireBinding(binding);
-        return status;
+        return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
     }
 
     *OutBinding = binding;
@@ -1536,8 +1536,8 @@ StrataStoreEnsureInterfaceNotify(VOID)
         EventCategoryDeviceInterfaceChange, PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
         (PVOID)&kGuidDevInterfacePartition, g_Store.DriverObject, StrataStoreInterfaceCallback,
         NULL, &notifyEntry);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (!NT_SUCCESS(status) || notifyEntry == NULL) {
+        return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
     }
 
     PVOID redundant = NULL;
@@ -1892,18 +1892,27 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
                     g_Store.ActiveBinding, STRATA_STORE_SLOT_MASK_BOTH, g_Store.SlotSeq,
                     g_Global.StorePartitionGuid);
             }
-            retireBinding = StrataStoreDetachActiveLocked();
-            StrataStoreDetachPendingRemoveListLocked(&pendingToRetire);
-            g_Global.StoreConfigured = FALSE;
-            g_Global.StoreInvalidatedByPassthrough = FALSE;
-            WriteRelease(&g_Global.StoreInvalidatedRegDirty, 0);
-            RtlZeroMemory(g_Global.StorePartitionGuid, sizeof(g_Global.StorePartitionGuid));
-            g_Store.SlotSeq = 0ULL;
-            g_Store.LastSlot = -1;
-            g_Store.LoadedOnBoot = FALSE;
-            g_Store.PersistedVolumes = 0u;
+            /* Delete registry params before mutating RAM; stay fail-closed if delete fails. */
             status = StrataDeleteStoreParams();
-            g_Store.LastStatus = NT_SUCCESS(status) ? invStatus : status;
+            if (NT_SUCCESS(status)) {
+                retireBinding = StrataStoreDetachActiveLocked();
+                StrataStoreDetachPendingRemoveListLocked(&pendingToRetire);
+                g_Global.StoreConfigured = FALSE;
+                g_Global.StoreInvalidatedByPassthrough = FALSE;
+                WriteRelease(&g_Global.StoreInvalidatedRegDirty, 0);
+                RtlZeroMemory(g_Global.StorePartitionGuid, sizeof(g_Global.StorePartitionGuid));
+                g_Store.SlotSeq = 0ULL;
+                g_Store.LastSlot = -1;
+                g_Store.LoadedOnBoot = FALSE;
+                g_Store.PersistedVolumes = 0u;
+                g_Store.LastStatus = NT_SUCCESS(invStatus) ? STATUS_SUCCESS : invStatus;
+            } else {
+                if (g_Global.PassthroughMode || g_Store.ActiveBinding == NULL ||
+                    !NT_SUCCESS(invStatus)) {
+                    StrataStoreSetInvalidatedLocked(TRUE);
+                }
+                g_Store.LastStatus = status;
+            }
         }
         StrataUnlockStore();
 
