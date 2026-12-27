@@ -300,6 +300,7 @@ struct BlockWriterHandle {
     ctrl_tx: Option<Sender<HashRangeCtrl>>,
     wake_w: Option<OwnedFd>,
     cp_rx: Receiver<(u64, Result<(), BlockError>)>,
+    cp_ack_tx: Option<SyncSender<()>>,
     thread: Option<JoinHandle<Result<(), BlockError>>>,
 }
 
@@ -313,13 +314,14 @@ impl BlockWriterHandle {
         let (wake_r, wake_w) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
         let (cp_tx, cp_rx) = mpsc::sync_channel(1);
+        let (cp_ack_tx, cp_ack_rx) = mpsc::sync_channel(1);
         let aborted = Arc::new(AtomicBool::new(false));
         let wait_gen = Arc::new(AtomicU64::new(0));
         let reader =
             CancelPipeReader { pipe_r, wake_r, aborted: aborted.clone(), ctrl_woken: false, frame_deadline: None };
         let wait_gen_t = wait_gen.clone();
         let thread = std::thread::Builder::new()
-            .spawn(move || block_writer_thread(dir_fd, store, reader, wait_gen_t, ctrl_rx, cp_tx))?;
+            .spawn(move || block_writer_thread(dir_fd, store, reader, wait_gen_t, ctrl_rx, cp_tx, cp_ack_rx))?;
         Ok((
             Self {
                 aborted,
@@ -328,6 +330,7 @@ impl BlockWriterHandle {
                 ctrl_tx: Some(ctrl_tx),
                 wake_w: Some(wake_w),
                 cp_rx,
+                cp_ack_tx: Some(cp_ack_tx),
                 thread: Some(thread),
             },
             pipe_w,
@@ -376,7 +379,18 @@ impl BlockWriterHandle {
         }
     }
 
+    fn resume_checkpoint(&self) {
+        if let Some(tx) = &self.cp_ack_tx {
+            let _ = tx.try_send(());
+        }
+        self.wake();
+    }
+
     fn join_commit(mut self) -> Result<(), BlockError> {
+        // Dropping cp_ack_tx before waiting fails any unacknowledged WriteOp::Checkpoint
+        // immediately instead of stalling for BLOCK_PIPE_STALL_TIMEOUT.
+        self.cp_ack_tx.take();
+        self.wake();
         let _guard = self.arm_wait();
         // Keep ctrl_tx/wake_w alive until the thread finishes draining pipe_r + WriteOp::Finish.
         let res = match self.thread.take() {
@@ -392,7 +406,9 @@ impl BlockWriterHandle {
 
     fn abort_and_join(mut self) -> Result<(), BlockError> {
         self.aborted.store(true, Ordering::Release);
+        self.cp_ack_tx.take();
         self.ctrl_tx.take();
+        self.wake();
         // Dropping wake_w triggers POLLHUP on wake_r immediately even if pipe_w stays open.
         self.wake_w.take();
         match self.thread.take() {
@@ -407,7 +423,9 @@ impl BlockWriterHandle {
 impl Drop for BlockWriterHandle {
     fn drop(&mut self) {
         self.aborted.store(true, Ordering::Release);
+        self.cp_ack_tx.take();
         self.ctrl_tx.take();
+        self.wake();
         self.wake_w.take();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -501,6 +519,32 @@ fn drain_ctrl_requests(store: &BlockStore, ctrl_rx: &Receiver<HashRangeCtrl>) ->
     }
 }
 
+fn poll_stall_timeout(
+    wait_gen: &AtomicU64,
+    stall: &mut Option<(u64, Instant)>,
+) -> Result<Option<Timespec>, BlockError> {
+    let wg = wait_gen.load(Ordering::Acquire);
+    if wg == 0 {
+        *stall = None;
+        return Ok(None);
+    }
+    let start = match *stall {
+        Some((g, t)) if g == wg => t,
+        _ => {
+            let t = Instant::now();
+            *stall = Some((wg, t));
+            t
+        }
+    };
+    let Some(rem) = BLOCK_PIPE_STALL_TIMEOUT.checked_sub(start.elapsed()) else {
+        return Err(BlockError { code: ErrorCode::Validation, message: "block write pipe stalled".into() });
+    };
+    if rem.is_zero() {
+        return Err(BlockError { code: ErrorCode::Validation, message: "block write pipe stalled".into() });
+    }
+    Ok(Some(duration_to_timespec(rem)))
+}
+
 fn block_writer_thread(
     _dir_fd: OwnedFd,
     mut store: BlockStore,
@@ -508,8 +552,9 @@ fn block_writer_thread(
     wait_gen: Arc<AtomicU64>,
     ctrl_rx: Receiver<HashRangeCtrl>,
     cp_tx: SyncSender<(u64, Result<(), BlockError>)>,
+    cp_ack_rx: Receiver<()>,
 ) -> Result<(), BlockError> {
-    let res = block_writer_loop(&mut store, &mut reader, &wait_gen, &ctrl_rx, &cp_tx);
+    let res = block_writer_loop(&mut store, &mut reader, &wait_gen, &ctrl_rx, &cp_tx, &cp_ack_rx);
     if res.is_err() {
         let _ = store.set_writable(false);
     }
@@ -522,40 +567,65 @@ fn block_writer_loop(
     wait_gen: &AtomicU64,
     ctrl_rx: &Receiver<HashRangeCtrl>,
     cp_tx: &SyncSender<(u64, Result<(), BlockError>)>,
+    cp_ack_rx: &Receiver<()>,
 ) -> Result<(), BlockError> {
     const ZERO_TS: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
     let mut stall: Option<(u64, Instant)> = None;
+    let mut paused_for_checkpoint = false;
     loop {
         if reader.aborted.load(Ordering::Acquire) {
             return Err(BlockError { code: ErrorCode::Validation, message: "block writer aborted".into() });
         }
+        if paused_for_checkpoint {
+            match cp_ack_rx.try_recv() {
+                Ok(()) => {
+                    paused_for_checkpoint = false;
+                    stall = None;
+                    continue;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    if reader.aborted.load(Ordering::Acquire) {
+                        return Err(BlockError { code: ErrorCode::Validation, message: "block writer aborted".into() });
+                    }
+                    return Err(BlockError {
+                        code: ErrorCode::Validation,
+                        message: "unacknowledged checkpoint".into(),
+                    });
+                }
+            }
+            reader.ctrl_woken = false;
+            drain_ctrl_requests(store, ctrl_rx)?;
+            let timeout = poll_stall_timeout(wait_gen, &mut stall)?;
+            let mut fds = [PollFd::new(&reader.wake_r, PollFlags::IN)];
+            let ready = loop {
+                match rustix::event::poll(&mut fds, timeout.as_ref()) {
+                    Ok(n) => break n,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => {
+                        return Err(BlockError { code: ErrorCode::Internal, message: format!("poll failed: {e}") });
+                    }
+                }
+            };
+            if ready > 0 {
+                let wake_revents = fds[0].revents();
+                if wake_revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                    reader.drain_wake();
+                    if reader.aborted.load(Ordering::Acquire)
+                        || wake_revents.intersects(PollFlags::HUP | PollFlags::ERR)
+                    {
+                        return Err(BlockError { code: ErrorCode::Validation, message: "block writer aborted".into() });
+                    }
+                    // Preserve ctrl_woken across a concurrent wake_r drain so any HashRange
+                    // queued alongside resume_checkpoint still gets answered if we unpause next.
+                    reader.ctrl_woken = true;
+                }
+            }
+            continue;
+        }
         // If CancelPipeReader drained a wakeup while finishing a frame, check whether pipe_r has
         // more queued writes before answering ctrl_rx so HashRange sees all prior writes.
-        let timeout = if reader.ctrl_woken {
-            Some(ZERO_TS)
-        } else {
-            let wg = wait_gen.load(Ordering::Acquire);
-            if wg == 0 {
-                stall = None;
-                None
-            } else {
-                let start = match stall {
-                    Some((g, t)) if g == wg => t,
-                    _ => {
-                        let t = Instant::now();
-                        stall = Some((wg, t));
-                        t
-                    }
-                };
-                let Some(rem) = BLOCK_PIPE_STALL_TIMEOUT.checked_sub(start.elapsed()) else {
-                    return Err(BlockError { code: ErrorCode::Validation, message: "block write pipe stalled".into() });
-                };
-                if rem.is_zero() {
-                    return Err(BlockError { code: ErrorCode::Validation, message: "block write pipe stalled".into() });
-                }
-                Some(duration_to_timespec(rem))
-            }
-        };
+        let timeout = if reader.ctrl_woken { Some(ZERO_TS) } else { poll_stall_timeout(wait_gen, &mut stall)? };
 
         let mut fds = [PollFd::new(&reader.pipe_r, PollFlags::IN), PollFd::new(&reader.wake_r, PollFlags::IN)];
         let ready = loop {
@@ -587,7 +657,12 @@ fn block_writer_loop(
                 }
                 Ok(Some(WriteOp::Checkpoint { seq })) => match store.checkpoint() {
                     Ok(()) => match cp_tx.try_send((seq, Ok(()))) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            // Pause reading pipe_r until Conn::block_checkpoint finishes
+                            // take_ckpt_snapshot so pipelined writes cannot mutate data on disk
+                            // before the snapshot captures matching hashes.
+                            paused_for_checkpoint = true;
+                        }
                         Err(mpsc::TrySendError::Full(_)) => {
                             return Err(BlockError {
                                 code: ErrorCode::Validation,
@@ -1136,6 +1211,12 @@ impl BlockWriteState {
         match self {
             Self::Running(w) => Ok(w.wait_checkpoint(seq)),
             Self::Idle { .. } => Err(fatal("block write not started")),
+        }
+    }
+
+    fn resume_checkpoint(&self) {
+        if let Self::Running(w) = self {
+            w.resume_checkpoint();
         }
     }
 
@@ -2501,6 +2582,7 @@ impl Conn {
                 message: format!("taking checkpoint snapshot on {target_ds}: {e}"),
             }));
         }
+        self.active_block_write_mut()?.2.resume_checkpoint();
         one(ZResp::CheckpointAck { seq })
     }
 
@@ -4390,5 +4472,117 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn block_checkpoint_pauses_pipelined_writes_and_fails_unacked_commit() {
+        let (_dir, srv, rw_seed, _) = test_server(8);
+        init_nas_tree(&*srv.zfs);
+
+        let geom = BlockGeometry { size_bytes: 4096, block_size: 4096 };
+        let b1 = vec![0x11u8; 4096];
+        let h1 = strata_blockio::hash::canonical_hash(&b1);
+        let b2 = vec![0x22u8; 4096];
+        let h2 = strata_blockio::hash::canonical_hash(&b2);
+
+        let start_block = |sock: &LocalSock, source: &str| -> std::fs::File {
+            assert!(matches!(
+                rpc(
+                    sock,
+                    &ZReq::BeginBackup {
+                        source: source.into(),
+                        kind: SourceKind::Block,
+                        raw: false,
+                        geometry: Some(geom),
+                        base_gen: None,
+                    },
+                ),
+                ZResp::Ready { server_gen: 0, .. }
+            ));
+            sock.send(&ZReq::StartBlockWrite.encode().unwrap(), &[]).unwrap();
+            let rcv = sock.recv().unwrap().unwrap();
+            assert_eq!(ZResp::decode(&rcv.msg).unwrap(), ZResp::BlockWriteReady);
+            std::fs::File::from(rcv.fds.into_iter().next().unwrap())
+        };
+
+        let (rw, rw_t) = connect_authed(&srv, &rw_seed, Role::ReadWrite);
+
+        // 1. Pipeline Extent(b1) -> Checkpoint(1) -> Extent(b2) before BlockCheckpoint(1).
+        let mut pipe_w = start_block(&rw, "vm1");
+        let ds = "tank/strata/nas/blk/vm1";
+        let ds_dir = srv.zfs.dataset_dir(ds).unwrap();
+        WriteOp::Extent { offset: 0, hashes: vec![h1], data: b1.clone() }.write_to(&mut pipe_w).unwrap();
+        WriteOp::Checkpoint { seq: 1 }.write_to(&mut pipe_w).unwrap();
+        WriteOp::Extent { offset: 0, hashes: vec![h2], data: b2.clone() }.write_to(&mut pipe_w).unwrap();
+
+        // HashRange works while paused and sees only pre-checkpoint hashes; b2 stays unread on pipe_r.
+        let hr = ZReq::HashRange { source: Some("vm1".into()), snapshot: None, level: 0, start_index: 0, count: 1 };
+        assert_eq!(rpc(&rw, &hr), ZResp::HashChunk { hashes: vec![h1] });
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(std::fs::read(ds_dir.join("data")).unwrap(), b1);
+
+        assert_eq!(rpc(&rw, &ZReq::BlockCheckpoint { seq: 1 }), ZResp::CheckpointAck { seq: 1 });
+
+        // Verify @ckpt-1 captured pre-Extent b1 matching its persisted hash.
+        let verify_clone = "tank/strata/_clones/verify_ckpt";
+        srv.zfs.clone_snapshot(&format!("{ds}@ckpt-1"), verify_clone, &[]).unwrap();
+        {
+            let mut ckpt_store =
+                BlockStore::open_path(&srv.zfs.dataset_dir(verify_clone).unwrap(), true, None).unwrap();
+            assert_eq!(ckpt_store.read_hash_range(0, 0, 1).unwrap(), vec![h1]);
+            assert_eq!(ckpt_store.read_extent_slice(0, &[h1]).unwrap(), b1.as_slice());
+        }
+        srv.zfs.destroy(verify_clone).unwrap();
+
+        // After resume_checkpoint(), the pipelined post-checkpoint Extent(b2) applies cleanly.
+        assert_eq!(rpc(&rw, &hr), ZResp::HashChunk { hashes: vec![h2] });
+        WriteOp::Finish.write_to(&mut pipe_w).unwrap();
+        drop(pipe_w);
+        assert!(matches!(rpc(&rw, &ZReq::Commit { generation: 1, interval_secs: None }), ZResp::Committed { .. }));
+        assert_eq!(std::fs::read(ds_dir.join("data")).unwrap(), b2);
+
+        // 2. Unacknowledged Checkpoint followed by Finish + Commit fails immediately with Validation.
+        let mut pipe_w = start_block(&rw, "vm2");
+        WriteOp::Extent { offset: 0, hashes: vec![h1], data: b1.clone() }.write_to(&mut pipe_w).unwrap();
+        WriteOp::Checkpoint { seq: 1 }.write_to(&mut pipe_w).unwrap();
+        WriteOp::Finish.write_to(&mut pipe_w).unwrap();
+        assert_eq!(
+            rpc(
+                &rw,
+                &ZReq::HashRange { source: Some("vm2".into()), snapshot: None, level: 0, start_index: 0, count: 1 }
+            ),
+            ZResp::HashChunk { hashes: vec![h1] }
+        );
+        drop(pipe_w);
+
+        let t0 = Instant::now();
+        let resp = rpc(&rw, &ZReq::Commit { generation: 1, interval_secs: None });
+        assert!(
+            matches!(
+                &resp,
+                ZResp::Error { code: ErrorCode::Validation, message } if message.contains("unacknowledged checkpoint")
+            ),
+            "expected Validation unacknowledged checkpoint error, got {resp:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "unacked checkpoint commit stalled: {:?}", t0.elapsed());
+
+        // 3. Explicit Abort while paused at an unacknowledged checkpoint completes immediately with Ok.
+        let mut pipe_w = start_block(&rw, "vm3");
+        WriteOp::Extent { offset: 0, hashes: vec![h1], data: b1 }.write_to(&mut pipe_w).unwrap();
+        WriteOp::Checkpoint { seq: 1 }.write_to(&mut pipe_w).unwrap();
+        assert_eq!(
+            rpc(
+                &rw,
+                &ZReq::HashRange { source: Some("vm3".into()), snapshot: None, level: 0, start_index: 0, count: 1 }
+            ),
+            ZResp::HashChunk { hashes: vec![h1] }
+        );
+        let t0 = Instant::now();
+        assert_eq!(rpc(&rw, &ZReq::Abort), ZResp::Ok);
+        assert!(t0.elapsed() < Duration::from_secs(2), "abort while paused stalled: {:?}", t0.elapsed());
+        drop(pipe_w);
+
+        drop(rw);
+        rw_t.join().unwrap();
     }
 }

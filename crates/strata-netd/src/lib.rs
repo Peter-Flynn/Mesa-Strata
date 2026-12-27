@@ -865,7 +865,14 @@ fn forward_ranges_restore(
             }
             (other, _) => {
                 s.writer.flush()?;
-                s.writer.send_now(&zresp_to_msg(other))?;
+                // Msg::Busy is strictly a pre-stream refusal; mid-stream Busy on chunk 2+ must
+                // surface as an error rather than breaking the restore stream framing.
+                let reply = if sent_ready && matches!(other, ZResp::Busy { .. }) {
+                    Msg::Error { code: ErrorCode::Internal, message: "server busy mid-restore".into() }
+                } else {
+                    zresp_to_msg(other)
+                };
+                s.writer.send_now(&reply)?;
                 failed = true;
                 break;
             }
@@ -1257,5 +1264,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ranges_restore_busy_before_vs_after_ready() {
+        let calls = with_authed_netd(
+            0usize,
+            |calls, req| match req {
+                ZReq::BeginBlockRanges { .. } => {
+                    *calls += 1;
+                    match *calls {
+                        1 | 3 => (ZResp::Busy { retry_after_ms: 5000 }, None),
+                        2 => {
+                            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+                            let mut wf = File::from(w);
+                            ReadOp::Discard { offset: 0, len: 4096 }.write_to(&mut wf).unwrap();
+                            ReadOp::Done.write_to(&mut wf).unwrap();
+                            drop(wf);
+                            (ZResp::BlockRestoreReady { size_bytes: 528_384, block_size: 4096 }, Some(r))
+                        }
+                        n => panic!("unexpected BeginBlockRanges call #{n}"),
+                    }
+                }
+                ZReq::RestoreStatus => (ZResp::Ok, None),
+                other => panic!("unexpected ZReq: {other:?}"),
+            },
+            |sess| {
+                // Chunk 1 Busy (!sent_ready) remains a pre-stream Msg::Busy refusal.
+                let reply = sess
+                    .call_raw(&Msg::BeginRestore {
+                        source: "vm1".into(),
+                        snapshot: "s1".into(),
+                        mode: RestoreMode::Ranges { ranges: vec![(0, 1)] },
+                    })
+                    .unwrap();
+                assert_eq!(reply, Msg::Busy { retry_after_ms: 5000 });
+
+                // Chunk 2 Busy (sent_ready == true) must map to Msg::Error(Internal), never Msg::Busy.
+                let ranges: Vec<(u64, u32)> = (0..=(BLOCK_RANGES_MAX as u64)).map(|i| (i, 1)).collect();
+                sess.writer
+                    .send_now(&Msg::BeginRestore {
+                        source: "vm1".into(),
+                        snapshot: "s1".into(),
+                        mode: RestoreMode::Ranges { ranges },
+                    })
+                    .unwrap();
+                assert_eq!(
+                    sess.reader.recv().unwrap(),
+                    Msg::BlockRestoreReady { size_bytes: 528_384, block_size: 4096 }
+                );
+                assert_eq!(sess.reader.recv().unwrap(), Msg::Discard { offset: 0, len: 4096 });
+                assert_eq!(
+                    sess.reader.recv().unwrap(),
+                    Msg::Error { code: ErrorCode::Internal, message: "server busy mid-restore".into() }
+                );
+            },
+        );
+        assert_eq!(calls, 3);
     }
 }
