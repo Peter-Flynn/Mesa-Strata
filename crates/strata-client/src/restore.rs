@@ -329,13 +329,13 @@ struct ReplaceReport {
     mount_err: Option<anyhow::Error>,
 }
 
-/// Swaps the restored `target` into `ds`'s place. Order: snapshot `ds`'s local properties and
-/// `zfs allow` delegations, unmount `ds` only if currently mounted (a busy dataset aborts
-/// here before any mutation), mark `ds` `canmount=noauto`, rename `ds` aside to `old`, rename
-/// `target` into `ds`, promote `ds` if `target` was an incremental clone of `ds` (so `ds`
-/// owns shared history and `zfs destroy -r <old>` succeeds), re-apply `zfs allow` delegations
-/// onto `ds` (rolling back cleanly on failure), hold `canmount=noauto` on filesystems across
-/// the entire property-carry loop so `zfs set mountpoint=...` never auto-mounts before
+/// Swaps the restored `target` into `ds`'s place. Order: verify matching dataset types, snapshot
+/// `ds`'s local properties and `zfs allow` delegations, unmount `ds` only if currently mounted (a
+/// busy dataset aborts here before any mutation), mark `ds` `canmount=noauto`, rename `ds` aside
+/// to `old`, rename `target` into `ds`, promote `ds` if `target` was an incremental clone of `ds`
+/// (so `ds` owns shared history and `zfs destroy -r <old>` succeeds), re-apply `zfs allow`
+/// delegations onto `ds` (rolling back cleanly on failure), hold `canmount=noauto` on filesystems
+/// across the entire property-carry loop so `zfs set mountpoint=...` never auto-mounts before
 /// `exec=off`/`setuid=off`/etc. are applied, restore `canmount`, then mount `ds` once via
 /// `mount_if_mountable` when `was_mounted && !raw` (deferring any mount error so `rebase()`
 /// always runs first).
@@ -345,6 +345,11 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyho
         let mount_err =
             if !raw && zfs.dataset_type(ds)? == DsType::Filesystem { mount_if_mountable(zfs, ds).err() } else { None };
         return Ok(ReplaceReport { not_carried: Vec::new(), mount_err });
+    }
+    let ds_type = zfs.dataset_type(ds)?;
+    let target_type = zfs.dataset_type(target)?;
+    if target_type != ds_type {
+        bail!("refusing to replace {ds} ({ds_type:?}) with {target} ({target_type:?}); nothing was changed");
     }
     let stamp = utc_compact(unix_now());
     let mut old = format!("{ds}-strata-old-{stamp}");
@@ -358,7 +363,7 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyho
     }
     let props = zfs.local_props(ds)?;
     let delegations = zfs.local_allows(ds)?;
-    let is_fs = zfs.dataset_type(ds)? == DsType::Filesystem;
+    let is_fs = ds_type == DsType::Filesystem;
     let was_mounted = is_fs && zfs.get_prop(ds, "mounted")?.as_deref() == Some("yes");
     let ds_snap_prefix = format!("{ds}@");
     let clone_of_ds = zfs.get_prop(target, "origin")?.is_some_and(|o| o.starts_with(&ds_snap_prefix));
@@ -495,5 +500,112 @@ mod tests {
         let no_src_replace =
             RestoreOpts { source: "home".into(), snapshot: None, target: None, replace: true, yes: true, full: false };
         assert!(restore(&z, &net, None, &no_src_replace).is_err());
+    }
+
+    #[test]
+    fn replace_rejects_dataset_type_mismatch_without_mutating() {
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use strata_zfs::{Bookmark, Delegation, Job, PoolScrubStatus, Receiving, SendFlags, Snap, ZfsError};
+
+        struct TypedZfs<'a> {
+            inner: &'a Fake,
+            volume_ds: &'a str,
+            unmounted: AtomicBool,
+            renamed: AtomicBool,
+        }
+
+        macro_rules! fwd_zfs {
+            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
+            };
+        }
+
+        impl Zfs for TypedZfs<'_> {
+            fwd_zfs! {
+                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
+                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
+                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>>;
+                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<Bookmark>>;
+                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
+                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
+                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
+                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
+                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
+                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
+                fn send(&self, snap: &str, from: Option<&str>, flags: SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<Job>;
+                fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<Receiving>;
+                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
+                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
+                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
+                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<Delegation>>;
+                fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> strata_zfs::Result<()>;
+                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<PoolScrubStatus>;
+            }
+
+            fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType> {
+                if ds == self.volume_ds { Ok(DsType::Volume) } else { self.inner.dataset_type(ds) }
+            }
+
+            fn unmount(&self, ds: &str) -> strata_zfs::Result<()> {
+                self.unmounted.store(true, Ordering::SeqCst);
+                self.inner.unmount(ds)
+            }
+
+            fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()> {
+                self.renamed.store(true, Ordering::SeqCst);
+                self.inner.rename(from, to)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let z = Fake::open(dir.path()).unwrap();
+        z.create_pool("rpool").unwrap();
+        z.create("rpool/data", &[]).unwrap();
+        z.mount("rpool/data").unwrap();
+        z.create("rpool/data-restore-g1", &[]).unwrap();
+
+        let fs_to_vol = TypedZfs {
+            inner: &z,
+            volume_ds: "rpool/data-restore-g1",
+            unmounted: AtomicBool::new(false),
+            renamed: AtomicBool::new(false),
+        };
+        let err = replace(&fs_to_vol, "rpool/data", "rpool/data-restore-g1", false, false).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "refusing to replace rpool/data (Filesystem) with rpool/data-restore-g1 (Volume); nothing was changed"
+        );
+        assert!(!fs_to_vol.unmounted.load(Ordering::SeqCst));
+        assert!(!fs_to_vol.renamed.load(Ordering::SeqCst));
+        assert_eq!(z.get_prop("rpool/data", "mounted").unwrap().as_deref(), Some("yes"));
+        assert_eq!(z.children("rpool").unwrap(), vec!["rpool/data", "rpool/data-restore-g1"]);
+
+        let vol_to_fs = TypedZfs {
+            inner: &z,
+            volume_ds: "rpool/data",
+            unmounted: AtomicBool::new(false),
+            renamed: AtomicBool::new(false),
+        };
+        let err = replace(&vol_to_fs, "rpool/data", "rpool/data-restore-g1", false, false).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "refusing to replace rpool/data (Volume) with rpool/data-restore-g1 (Filesystem); nothing was changed"
+        );
+        assert!(!vol_to_fs.unmounted.load(Ordering::SeqCst));
+        assert!(!vol_to_fs.renamed.load(Ordering::SeqCst));
+        assert_eq!(z.children("rpool").unwrap(), vec!["rpool/data", "rpool/data-restore-g1"]);
     }
 }
