@@ -3,7 +3,8 @@
 # server isolation properties, raw encrypted full/incremental/resumed sends, strata-zvalidate
 # stream rejection, listing, full + delta restore, incremental clone replace with promote +
 # delegation preservation, independent-sibling dataset & block rebase, non-root stale check,
-# key rotation, wrong key / wrong server pin rejection without lockout, and Role::RestoreOnly.
+# key rotation, wrong key / wrong server pin rejection without lockout, Role::RestoreOnly,
+# and encrypted server <pool>/strata (non-raw vs raw encryptionroot backup and restore).
 self:
 { lib, ... }:
 let
@@ -950,5 +951,54 @@ in
         server.fail("zfs list tank/strata/client/blk/sysdisk.g3")
         assert "sysdisk" not in server.succeed("strata-server status")
         server.succeed("rm -rf /tmp/disk-exp")
+
+    with subtest("encrypted server pool/strata: non-raw vs raw backup and restore"):
+        server.succeed("systemctl stop strata-netd.service strata-zfsd.service strata-mountd.service")
+        # Release strata-base holds before tearing down the unencrypted tree so zfs destroy -r succeeds.
+        for line in server.succeed("zfs list -H -r -t snapshot -o name,userrefs tank/strata").splitlines():
+            snap, refs = line.split()
+            if refs.isdigit() and int(refs) > 0:
+                for hline in server.succeed(f"zfs holds -H {snap}").splitlines():
+                    server.succeed(f"zfs release {hline.split()[1]} {snap}")
+        server.succeed("zfs destroy -r tank/strata")
+        server.succeed(
+            "printf 'server-root-passphrase\\n' | zfs create -o canmount=off -o encryption=on -o keyformat=passphrase -o keylocation=prompt tank/strata"
+        )
+        assert server.succeed("zfs get -H -o value encryption tank/strata").strip() != "off"
+        assert server.succeed("zfs get -H -o value keystatus tank/strata").strip() == "available"
+        server.succeed("systemctl restart strata-init.service")
+        server.succeed("systemctl start strata-mountd.service strata-zfsd.service strata-netd.service")
+        server.wait_for_unit("strata-zfsd.service")
+        server.wait_for_unit("strata-netd.service")
+
+        client.succeed("systemctl reset-failed strata-backup@home.service strata-backup@secret.service")
+        client.succeed("systemctl start strata-backup@home.service")
+        client.succeed("systemctl start strata-backup@secret.service")
+
+        assert server.succeed("zfs get -H -o value encryption tank/strata/client/ds/home").strip() != "off"
+        assert server.succeed("zfs get -H -o value encryptionroot tank/strata/client/ds/home").strip() == "tank/strata"
+        assert server.succeed("zfs get -H -o value encryption tank/strata/client/ds/secret").strip() != "off"
+        assert (
+            server.succeed("zfs get -H -o value encryptionroot tank/strata/client/ds/secret").strip()
+            == "tank/strata/client/ds/secret"
+        )
+        assert server.succeed("zfs get -H -o value keystatus tank/strata/client/ds/secret").strip() == "unavailable"
+
+        # Non-raw backup under an encrypted server root must restore as plain unencrypted (no load-key).
+        client.succeed("strata restore home latest --target rpool/home-encsrv")
+        assert client.succeed("zfs get -H -o value encryption rpool/home-encsrv").strip() == "off"
+        if client.succeed("zfs get -H -o value mounted rpool/home-encsrv").strip() != "yes":
+            client.succeed("zfs mount rpool/home-encsrv")
+        client.succeed("diff -r /rpool/home /rpool/home-encsrv")
+
+        # Client-encrypted raw backup under an encrypted server root stays raw and requires the client key.
+        client.succeed("strata restore secret latest --target rpool/secret-encsrv")
+        assert client.succeed("zfs get -H -o value encryption rpool/secret-encsrv").strip() != "off"
+        assert client.succeed("zfs get -H -o value keystatus rpool/secret-encsrv").strip() == "unavailable"
+        client.succeed(
+            "echo strata-test-passphrase | zfs load-key rpool/secret-encsrv",
+            "zfs mount rpool/secret-encsrv",
+            "diff -r /rpool/secret /rpool/secret-encsrv",
+        )
   '';
 }

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use strata_client::config::ClientConfig;
 use strata_client::ipc::{CReq, CResp};
+use strata_client::open_helper::OpenClient;
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed};
 use strata_proto::local::{LocalListener, LocalSock};
 use strata_zfs::{Fake, Zfs};
@@ -82,7 +83,11 @@ fn client_role() -> anyhow::Result<()> {
                 if let Ok(cp) = std::env::var("STRATA_E2E_CHECKPOINT_BYTES") {
                     opts.checkpoint_bytes = cp.parse()?;
                 }
-                let open_client = cfg.open_client();
+                // Avoid cfg.open_client()'s fallback to the host's live /run/strata/open.sock.
+                let open_client = match &cfg.open_helper_socket {
+                    Some(p) => OpenClient::Socket(p.clone()),
+                    None => OpenClient::Direct,
+                };
                 let out =
                     strata_client::block_backup::backup_block(&open_client, &net, &args[1], src, Some(3600), &opts)?;
                 eprintln!(
