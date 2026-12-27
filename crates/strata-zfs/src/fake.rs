@@ -214,6 +214,17 @@ impl State {
             }
         }
     }
+    fn encryption_root<'a>(&self, mut ds: &'a str) -> Option<&'a str> {
+        loop {
+            if let Some(v) = self.datasets.get(ds).and_then(|d| d.props.get("encryption")) {
+                return (v != "off").then_some(ds);
+            }
+            match ds.rsplit_once('/') {
+                Some((parent, _)) => ds = parent,
+                None => return None,
+            }
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -425,32 +436,102 @@ fn gen_stream(
     if flags.compress {
         b.features |= FEATURE_COMPRESSED;
     }
+    let mut begin_nv = strata_zstream::nvlist::NvList::default();
     if flags.raw {
         b.features |= FEATURE_RAW;
         b.flags |= DRR_FLAG_SPILL_BLOCK;
+        let mut keydata = strata_zstream::nvlist::NvList::default();
+        keydata
+            .push("DSL_CRYPTO_SUITE", strata_zstream::nvlist::Value::U64(8))
+            .push("DSL_CRYPTO_GUID", strata_zstream::nvlist::Value::U64(1))
+            .push("DSL_CRYPTO_VERSION", strata_zstream::nvlist::Value::U64(1))
+            .push("DSL_CRYPTO_MASTER_KEY_1", strata_zstream::nvlist::Value::U8Array(vec![0x11; 32]))
+            .push("DSL_CRYPTO_HMAC_KEY_1", strata_zstream::nvlist::Value::U8Array(vec![0x22; 64]))
+            .push("DSL_CRYPTO_IV", strata_zstream::nvlist::Value::U8Array(vec![0x33; 12]))
+            .push("DSL_CRYPTO_MAC", strata_zstream::nvlist::Value::U8Array(vec![0x44; 16]))
+            .push("portable_mac", strata_zstream::nvlist::Value::U8Array(vec![0x55; 32]))
+            .push("keyformat", strata_zstream::nvlist::Value::U64(3))
+            .push("pbkdf2iters", strata_zstream::nvlist::Value::U64(0))
+            .push("pbkdf2salt", strata_zstream::nvlist::Value::U64(0))
+            .push("mdn_checksum", strata_zstream::nvlist::Value::U64(7))
+            .push("mdn_compress", strata_zstream::nvlist::Value::U64(u64::from(ZIO_COMPRESS_OFF)))
+            .push("mdn_nlevels", strata_zstream::nvlist::Value::U64(2))
+            .push("mdn_blksz", strata_zstream::nvlist::Value::U64(16384))
+            .push("mdn_indblkshift", strata_zstream::nvlist::Value::U64(u64::from(DN_MAX_INDBLKSHIFT)))
+            .push("mdn_nblkptr", strata_zstream::nvlist::Value::U64(u64::from(DN_MAX_NBLKPTR)))
+            .push("mdn_maxblkid", strata_zstream::nvlist::Value::U64(10))
+            .push("to_ivset_guid", strata_zstream::nvlist::Value::U64(s.guid))
+            .push("from_ivset_guid", strata_zstream::nvlist::Value::U64(fromguid));
+        begin_nv.push("crypt_keydata", strata_zstream::nvlist::Value::List(keydata));
     }
     if let Some((o, off)) = resume {
         b.features |= FEATURE_RESUMING;
-        let mut nv = strata_zstream::nvlist::NvList::default();
-        nv.push("resume_object", strata_zstream::nvlist::Value::U64(o))
+        begin_nv
+            .push("resume_object", strata_zstream::nvlist::Value::U64(o))
             .push("resume_offset", strata_zstream::nvlist::Value::U64(off));
-        b.payload = Some(nv);
+    }
+    if !begin_nv.0.is_empty() {
+        b.payload = Some(begin_nv);
     }
     let mut w = StreamWriter::begin(Vec::new(), &b)?;
     let (ro, roff) = resume.unwrap_or((0, 0));
+    let mut last_range: Option<u64> = None;
     for (&id, o) in &s.objects {
         if o.birth <= fromtxg || id < ro {
             continue;
         }
         let data = fake.blob(&o.blob)?;
-        w.object(id, CHUNK as u32, &(data.len() as u64).to_le_bytes())?;
+        if flags.raw {
+            let range_first = (id / DNODES_PER_BLOCK) * DNODES_PER_BLOCK;
+            if last_range != Some(range_first) {
+                let mut r = [0u8; HEADER];
+                put_u32(&mut r, 0, DRR_OBJECT_RANGE);
+                put_u64(&mut r, 8, range_first);
+                put_u64(&mut r, 16, DNODES_PER_BLOCK);
+                put_u64(&mut r, 24, s.guid);
+                w.raw_record(r, &[])?;
+                last_range = Some(range_first);
+            }
+            let maxblkid = data.len().saturating_sub(1) as u64 / CHUNK as u64;
+            let mut oh = [0u8; HEADER];
+            put_u32(&mut oh, 0, DRR_OBJECT);
+            put_u64(&mut oh, 8, id);
+            put_u32(&mut oh, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut oh, 20, DMU_OT_SA);
+            put_u32(&mut oh, 24, CHUNK as u32);
+            put_u32(&mut oh, 28, 8);
+            oh[34] = 1;
+            put_u32(&mut oh, 36, 8);
+            put_u64(&mut oh, 40, s.guid);
+            oh[48] = DN_MAX_INDBLKSHIFT;
+            oh[49] = if maxblkid == 0 { 1 } else { 3 };
+            oh[50] = 1;
+            put_u64(&mut oh, 56, maxblkid);
+            w.raw_record(oh, &(data.len() as u64).to_le_bytes())?;
+        } else {
+            w.object(id, CHUNK as u32, &(data.len() as u64).to_le_bytes())?;
+        }
         let start = if id == ro { roff as usize } else { 0 };
         let mut off = start - start % CHUNK;
         while off < data.len() {
             let end = (off + CHUNK).min(data.len());
             let mut chunk = data[off..end].to_vec();
-            chunk.resize(chunk.len().div_ceil(512) * 512, 0);
-            w.write(id, off as u64, &chunk)?;
+            if flags.raw {
+                chunk.resize(CHUNK, 0);
+                let mut wh = [0u8; HEADER];
+                put_u32(&mut wh, 0, DRR_WRITE);
+                put_u64(&mut wh, 8, id);
+                put_u32(&mut wh, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+                put_u64(&mut wh, 24, off as u64);
+                put_u64(&mut wh, 32, chunk.len() as u64);
+                put_u64(&mut wh, 40, s.guid);
+                wh[50] = ZIO_COMPRESS_OFF;
+                put_u64(&mut wh, 96, chunk.len() as u64);
+                w.raw_record(wh, &chunk)?;
+            } else {
+                chunk.resize(chunk.len().div_ceil(512) * 512, 0);
+                w.write(id, off as u64, &chunk)?;
+            }
             off = end;
         }
     }
@@ -538,8 +619,22 @@ fn split_records(buf: &[u8], mut f: impl FnMut(&[u8], &[u8])) {
         let t = u32_at(h, 0);
         let plen = match t {
             DRR_BEGIN => u32_at(h, 4) as usize,
-            DRR_OBJECT => (u32_at(h, 28) as usize).div_ceil(8) * 8,
-            DRR_WRITE => u64_at(h, 32) as usize,
+            DRR_OBJECT => {
+                let raw_bonuslen = u32_at(h, 36);
+                if raw_bonuslen != 0 { raw_bonuslen as usize } else { (u32_at(h, 28) as usize).div_ceil(8) * 8 }
+            }
+            DRR_WRITE => {
+                if h[50] != 0 {
+                    u64_at(h, 96) as usize
+                } else {
+                    u64_at(h, 32) as usize
+                }
+            }
+            DRR_SPILL => {
+                let csize = u64_at(h, 40);
+                if csize != 0 { csize as usize } else { u64_at(h, 16) as usize }
+            }
+            DRR_WRITE_EMBEDDED => (u32_at(h, 52) as usize).div_ceil(8) * 8,
             _ => 0,
         };
         f(h, &buf[pos + HEADER..pos + HEADER + plen]);
@@ -565,6 +660,7 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
     let toguid = u64_at(&first, 40);
     let feat = features(u64_at(&first, 16));
     let resuming = feat & FEATURE_RESUMING != 0;
+    let raw = feat & FEATURE_RAW != 0;
     let toname =
         String::from_utf8_lossy(&first[56..56 + first[56..].iter().position(|&c| c == 0).unwrap_or(0)]).into_owned();
     let snapname = snapname.unwrap_or_else(|| toname.split_once('@').map(|x| x.1.to_string()).unwrap_or_default());
@@ -722,6 +818,9 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
         for (k, val) in &opts.props {
             d.props.insert(k.clone(), val.clone());
         }
+        if raw && fromguid == 0 {
+            d.props.entry("encryption".to_string()).or_insert_with(|| "aes-256-gcm".to_string());
+        }
         d.snaps.push(FSnap {
             name: snapname.clone(),
             guid: toguid,
@@ -764,7 +863,8 @@ fn fake_prop_value(st: &State, ds: &str, prop: &str) -> Result<Option<String>> {
         "type" => Some(if d.kind == DsType::Volume { "volume" } else { "filesystem" }.to_string()),
         "mounted" => (d.kind == DsType::Filesystem).then(|| if d.mounted { "yes" } else { "no" }.into()),
         "origin" => d.origin.clone(),
-        "encryption" => Some(d.props.get("encryption").cloned().unwrap_or_else(|| "off".into())),
+        "encryption" => Some(st.inherited_prop(ds, "encryption").unwrap_or("off").to_string()),
+        "encryptionroot" => st.encryption_root(ds).map(str::to_string),
         _ => st.inherited_prop(ds, prop).map(str::to_string),
     })
 }
@@ -1503,5 +1603,50 @@ mod tests {
                 ("tank/blk/vm1".into(), vec![None, Some("4096".into()), Some("filesystem".into())]),
             ]
         );
+    }
+
+    #[test]
+    fn encryption_inheritance_and_raw_receive_stamp() {
+        let t = tempfile::tempdir().unwrap();
+        let src = Fake::open(t.path().join("src")).unwrap();
+        let dst = Fake::open(t.path().join("dst")).unwrap();
+        src.create_pool("rpool").unwrap();
+        src.create("rpool/data", &[("encryption", "aes-256-gcm")]).unwrap();
+        src.write_object("rpool/data", 1, b"secret-payload").unwrap();
+        src.snapshot(&["rpool/data@s1".into()], &[]).unwrap();
+
+        dst.create_pool("tank").unwrap();
+        dst.create("tank/plain_root", &[]).unwrap();
+        dst.create("tank/enc_root", &[("encryption", "aes-256-gcm")]).unwrap();
+
+        let send_recv = |target: &str, raw: bool| {
+            let rx = dst.receive(target, &RecvOpts { resumable: true, no_mount: true, ..Default::default() }).unwrap();
+            let tx = src.send("rpool/data@s1", None, SendFlags::standard(raw), None, rx.stdin).unwrap();
+            tx.wait().unwrap();
+            rx.job.wait().unwrap();
+        };
+
+        send_recv("tank/plain_root/nonraw@s1", false);
+        send_recv("tank/plain_root/raw@s1", true);
+        send_recv("tank/enc_root/nonraw@s1", false);
+        send_recv("tank/enc_root/raw@s1", true);
+
+        assert_eq!(
+            dst.get_props("tank/plain_root/nonraw", &["encryption", "encryptionroot"]).unwrap(),
+            vec![Some("off".into()), None]
+        );
+        assert_eq!(
+            dst.get_props("tank/plain_root/raw", &["encryption", "encryptionroot"]).unwrap(),
+            vec![Some("aes-256-gcm".into()), Some("tank/plain_root/raw".into())]
+        );
+        assert_eq!(
+            dst.get_props("tank/enc_root/nonraw", &["encryption", "encryptionroot"]).unwrap(),
+            vec![Some("aes-256-gcm".into()), Some("tank/enc_root".into())]
+        );
+        assert_eq!(
+            dst.get_props("tank/enc_root/raw", &["encryption", "encryptionroot"]).unwrap(),
+            vec![Some("aes-256-gcm".into()), Some("tank/enc_root/raw".into())]
+        );
+        assert_eq!(dst.content("tank/enc_root/raw@s1").unwrap(), src.content("rpool/data@s1").unwrap());
     }
 }

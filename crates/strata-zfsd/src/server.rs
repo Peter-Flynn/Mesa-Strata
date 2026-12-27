@@ -1882,9 +1882,11 @@ impl Conn {
             };
             let set = match SourceSet::load_from_members(zfs, parent, &src.name, src.members) {
                 Ok(s) => s,
-                Err(ZfsError::NotFound(_)) => continue,
                 Err(e) => return err(ErrorCode::Internal, e.to_string()),
             };
+            if set.members.is_empty() {
+                continue;
+            }
             out.push((
                 ZResp::Source(SourceInfo {
                     kind: src.kind,
@@ -3099,10 +3101,13 @@ impl Conn {
                 // `has_active_pipe_transfer` disables `SO_RCVTIMEO` for the stream duration.
                 self.clear_ro_clones();
                 let zfs = &*self.srv.zfs;
-                let raw = match zfs.get_prop(to_ds, "encryption") {
-                    Ok(prop) => prop.is_some_and(|e| e != "off"),
+                // Non-raw backups under an encrypted `<pool>/strata` inherit `encryption` from
+                // the server root; only raw-received datasets are their own `encryptionroot`.
+                let props = match zfs.get_props(to_ds, &["encryption", "encryptionroot"]) {
+                    Ok(props) => props,
                     Err(e) => return err(ErrorCode::Internal, e.to_string()),
                 };
+                let raw = props[0].as_deref().is_some_and(|e| e != "off") && props[1].as_deref() == Some(to_ds);
                 let (r, w) = match strata_zfs::pipe() {
                     Ok(p) => p,
                     Err(e) => return err(ErrorCode::Internal, e.to_string()),
@@ -4321,5 +4326,69 @@ mod tests {
         ));
         drop(rw);
         rw_t.join().unwrap();
+    }
+
+    #[test]
+    fn begin_restore_raw_detection_with_server_encryption_matrix() {
+        use std::io::Read;
+        use strata_zstream::record::FEATURE_RAW;
+        use strata_zstream::{Expect, Validator};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let client_zfs = Fake::open(src_dir.path().join("client")).unwrap();
+        client_zfs.create_pool("rpool").unwrap();
+        client_zfs.create("rpool/data", &[("encryption", "aes-256-gcm")]).unwrap();
+        client_zfs.write_object("rpool/data", 1, b"dataset-payload").unwrap();
+        client_zfs.snapshot(&["rpool/data@s1".into()], &[]).unwrap();
+
+        let snap = "strata-20260101T000000Z-g1";
+        for server_encrypted in [false, true] {
+            let (_dir, srv, _rw_seed, ro_seed) = test_server(8);
+            let root_props: &[(&str, &str)] = if server_encrypted { &[("encryption", "aes-256-gcm")] } else { &[] };
+            srv.zfs.create("tank/strata", root_props).unwrap();
+            for ds in ["tank/strata/_clones", "tank/strata/nas", "tank/strata/nas/ds", "tank/strata/nas/blk"] {
+                srv.zfs.create(ds, &[]).unwrap();
+            }
+
+            for (source, expect_raw) in [("plain", false), ("enc", true)] {
+                let target = format!("tank/strata/nas/ds/{source}@{snap}");
+                let rx = srv
+                    .zfs
+                    .receive(&target, &RecvOpts { resumable: true, no_mount: true, ..Default::default() })
+                    .unwrap();
+                let tx =
+                    client_zfs.send("rpool/data@s1", None, SendFlags::standard(expect_raw), None, rx.stdin).unwrap();
+                tx.wait().unwrap();
+                rx.job.wait().unwrap();
+
+                let (ro, ro_t) = connect_authed(&srv, &ro_seed, Role::RestoreOnly);
+                ro.send(
+                    &ZReq::BeginRestore { source: source.into(), snapshot: snap.into(), from: None }.encode().unwrap(),
+                    &[],
+                )
+                .unwrap();
+                let rcv = ro.recv().unwrap().unwrap();
+                assert_eq!(
+                    ZResp::decode(&rcv.msg).unwrap(),
+                    ZResp::RestoreReady { raw: expect_raw },
+                    "server_encrypted={server_encrypted} source={source}"
+                );
+                let mut stream = Vec::new();
+                std::fs::File::from(rcv.fds.into_iter().next().unwrap()).read_to_end(&mut stream).unwrap();
+                assert_eq!(rpc(&ro, &ZReq::RestoreStatus), ZResp::Ok);
+                drop(ro);
+                ro_t.join().unwrap();
+
+                let mut v = Validator::new(Expect { fromguid: 0, toguid: None, allow_raw: expect_raw });
+                let mut validated = Vec::new();
+                v.push(&stream, &mut validated).unwrap();
+                let summary = v.finish().unwrap();
+                assert_eq!(
+                    summary.features & FEATURE_RAW != 0,
+                    expect_raw,
+                    "server_encrypted={server_encrypted} source={source}"
+                );
+            }
+        }
     }
 }

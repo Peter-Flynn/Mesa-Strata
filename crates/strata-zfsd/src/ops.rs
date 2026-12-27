@@ -156,16 +156,23 @@ impl SourceSet {
         source: &str,
         members: Vec<String>,
     ) -> Result<SourceSet, ZfsError> {
+        let mut surviving = Vec::with_capacity(members.len());
         let mut snaps = Vec::new();
-        for m in &members {
-            for s in zfs.snapshots(m, &USER_PROPS)? {
+        for m in members {
+            let member_snaps = match zfs.snapshots(&m, &USER_PROPS) {
+                Ok(s) => s,
+                Err(ZfsError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            for s in member_snaps {
                 if parse_server_snapshot_name(&s.name).is_some() {
                     snaps.push((m.clone(), s));
                 }
             }
+            surviving.push(m);
         }
         snaps.sort_by_key(|(_, s)| (parse_server_snapshot_name(&s.name), s.createtxg));
-        Ok(SourceSet { client_ds: client_ds.to_string(), source: source.to_string(), members, snaps })
+        Ok(SourceSet { client_ds: client_ds.to_string(), source: source.to_string(), members: surviving, snaps })
     }
 
     pub fn load(zfs: &dyn Zfs, client_ds: &str, source: &str) -> Result<SourceSet, ZfsError> {
@@ -355,12 +362,10 @@ pub fn locate_source(
         Err(e) => return Err(e),
     };
     let mut ds_members = Vec::new();
-    let mut ds_first_type: Option<Option<String>> = None;
+    let mut ds_types: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (ds, vals) in ds_children {
         if member_source(ds.rsplit('/').next().unwrap_or_default()) == Some(source) {
-            if ds_first_type.is_none() {
-                ds_first_type = Some(vals.into_iter().next().flatten());
-            }
+            ds_types.insert(ds.clone(), vals.into_iter().next().flatten());
             ds_members.push(ds);
         }
     }
@@ -371,28 +376,41 @@ pub fn locate_source(
         Err(e) => return Err(e),
     };
     let mut blk_members = Vec::new();
-    let mut blk_is_disk = false;
+    let mut blk_disk: BTreeSet<String> = BTreeSet::new();
     for (ds, vals) in blk_children {
         if member_source(ds.rsplit('/').next().unwrap_or_default()) == Some(source) {
-            blk_is_disk |= vals.first().and_then(|v| v.as_deref()) == Some(KIND_DISK);
+            if vals.first().and_then(|v| v.as_deref()) == Some(KIND_DISK) {
+                blk_disk.insert(ds.clone());
+            }
             blk_members.push(ds);
         }
     }
 
-    Ok(match (!ds_members.is_empty(), !blk_members.is_empty()) {
-        (true, true) => LocatedSource::Collision {
-            ds: SourceSet::load_from_members(zfs, client_ds, source, ds_members)?,
-            blk: SourceSet::load_from_members(zfs, client_blk, source, blk_members)?,
-        },
-        (true, false) => {
-            let ds_type = parse_ds_type(&ds_members[0], ds_first_type.flatten().as_deref())?;
-            LocatedSource::Dataset(SourceSet::load_from_members(zfs, client_ds, source, ds_members)?, ds_type)
+    let ds_set = if ds_members.is_empty() {
+        None
+    } else {
+        let set = SourceSet::load_from_members(zfs, client_ds, source, ds_members)?;
+        (!set.members.is_empty()).then_some(set)
+    };
+    let blk_set = if blk_members.is_empty() {
+        None
+    } else {
+        let set = SourceSet::load_from_members(zfs, client_blk, source, blk_members)?;
+        (!set.members.is_empty()).then_some(set)
+    };
+
+    Ok(match (ds_set, blk_set) {
+        (Some(ds), Some(blk)) => LocatedSource::Collision { ds, blk },
+        (Some(ds), None) => {
+            let first = &ds.members[0];
+            let ds_type = parse_ds_type(first, ds_types.get(first).and_then(|v| v.as_deref()))?;
+            LocatedSource::Dataset(ds, ds_type)
         }
-        (false, true) => {
-            let blk = SourceSet::load_from_members(zfs, client_blk, source, blk_members)?;
-            if blk_is_disk { LocatedSource::Disk(blk) } else { LocatedSource::Block(blk) }
+        (None, Some(blk)) => {
+            let is_disk = blk.members.iter().any(|m| blk_disk.contains(m));
+            if is_disk { LocatedSource::Disk(blk) } else { LocatedSource::Block(blk) }
         }
-        (false, false) => LocatedSource::None,
+        (None, None) => LocatedSource::None,
     })
 }
 
@@ -2741,6 +2759,12 @@ mod tests {
         drop((pst, pfd, d_reopen));
     }
 
+    macro_rules! fwd_zfs {
+        ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+            $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
+        };
+    }
+
     #[test]
     fn finalize_head_skips_foreign_holds_and_releases_prev_head() {
         use std::sync::Mutex;
@@ -2748,12 +2772,6 @@ mod tests {
         struct StrictReleaseZfs {
             inner: Fake,
             releases: Mutex<Vec<(String, String)>>,
-        }
-
-        macro_rules! fwd_zfs {
-            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
-                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
-            };
         }
 
         impl Zfs for StrictReleaseZfs {
@@ -2840,5 +2858,116 @@ mod tests {
         // Missing snapshot is tolerated without invoking release.
         release_base_hold_if_present(&z, &full(disk, "strata-20260101T000099Z-g99")).unwrap();
         assert_eq!(z.releases.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn load_from_members_and_locate_tolerate_vanished_members() {
+        struct VanishingZfs {
+            inner: Fake,
+            missing: BTreeSet<String>,
+            failing: Option<String>,
+        }
+
+        impl Zfs for VanishingZfs {
+            fwd_zfs! {
+                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
+                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
+                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
+                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
+                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
+                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
+                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
+                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
+                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
+                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
+                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
+                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
+                fn send(&self, snap: &str, from: Option<&str>, flags: strata_zfs::SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<strata_zfs::Job>;
+                fn receive(&self, target: &str, opts: &strata_zfs::RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
+                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
+                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
+                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
+                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
+                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
+                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
+                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
+                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+            }
+
+            fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>> {
+                if self.failing.as_deref() == Some(ds) {
+                    return Err(ZfsError::Failed(format!("injected io error on {ds}")));
+                }
+                if self.missing.contains(ds) {
+                    return Err(ZfsError::NotFound(ds.into()));
+                }
+                self.inner.snapshots(ds, user_props)
+            }
+        }
+
+        let env = TestBlkEnv::new();
+        let ds_parent = "tank/strata/nas/ds";
+        let blk_parent = "tank/strata/nas/blk";
+        let ds_old = "tank/strata/nas/ds/home";
+        let ds_cur = "tank/strata/nas/ds/home.g2";
+        let blk_vm = "tank/strata/nas/blk/vm1";
+        env.z.create(ds_old, &[]).unwrap();
+        env.z.create(ds_cur, &[]).unwrap();
+        env.z.create(blk_vm, &[]).unwrap();
+        let s2 = "strata-20260101T000002Z-g2";
+        env.z.snapshot(&[full(ds_cur, s2)], &[]).unwrap();
+
+        // Vanished sibling is dropped while surviving sibling and its snapshots remain.
+        let mut z = VanishingZfs {
+            inner: env.z.clone(),
+            missing: BTreeSet::from([ds_old.into(), blk_vm.into()]),
+            failing: None,
+        };
+        let set = SourceSet::load_from_members(&z, ds_parent, "home", vec![ds_old.into(), ds_cur.into()]).unwrap();
+        assert_eq!(set.members, vec![ds_cur]);
+        assert_eq!(set.snaps.len(), 1);
+        assert_eq!(set.snaps[0].1.name, s2);
+
+        // Fully vanished source resolves to LocatedSource::None and is skipped by admin::collect.
+        assert!(matches!(locate_source(&z, ds_parent, blk_parent, "vm1").unwrap(), LocatedSource::None));
+        let collected = crate::admin::collect(&env.cfg, &z).unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].source, "home");
+
+        // Non-NotFound errors are never swallowed.
+        z.failing = Some(ds_old.into());
+        assert!(matches!(
+            SourceSet::load_from_members(&z, ds_parent, "home", vec![ds_old.into(), ds_cur.into()]),
+            Err(ZfsError::Failed(_))
+        ));
+        z.failing = None;
+
+        // Single-sided vanished collision downgrades cleanly to the surviving tree; both-sided vanishes to None.
+        let blk_home = "tank/strata/nas/blk/home";
+        env.z.create(blk_home, &[]).unwrap();
+        z.missing = BTreeSet::from([ds_old.into(), ds_cur.into()]);
+        assert!(
+            matches!(locate_source(&z, ds_parent, blk_parent, "home").unwrap(), LocatedSource::Block(ref s) if s.members == vec![blk_home])
+        );
+        z.missing = BTreeSet::from([ds_old.into(), blk_home.into()]);
+        assert!(matches!(
+            locate_source(&z, ds_parent, blk_parent, "home").unwrap(),
+            LocatedSource::Dataset(ref s, DsType::Filesystem) if s.members == vec![ds_cur]
+        ));
+        z.missing = BTreeSet::from([ds_old.into(), ds_cur.into(), blk_home.into()]);
+        assert!(matches!(locate_source(&z, ds_parent, blk_parent, "home").unwrap(), LocatedSource::None));
     }
 }

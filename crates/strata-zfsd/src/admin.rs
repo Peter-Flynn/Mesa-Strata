@@ -76,6 +76,9 @@ pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceSt
                 SourceTree::Block => &blk_parent,
             };
             let set = SourceSet::load_from_members(zfs, parent, &src.name, src.members)?;
+            if set.members.is_empty() {
+                continue;
+            }
             let newest = set.head().map(|(_, s)| s);
             out.push(SourceStatus {
                 configured: cfg.clients.contains_key(&client),
@@ -590,6 +593,9 @@ fn verify_blk_source(
             return Some(ManifestVerifyStatus::failed(client, source, "block", "", e.to_string()));
         }
     };
+    if set.members.is_empty() {
+        return None;
+    }
     let (head_ds, head_snap) = set.head()?;
     let snap_name = head_snap.name.clone();
     let clones_root = cfg.clones_root();

@@ -105,6 +105,42 @@ fn check_payload_compress(
     Ok(())
 }
 
+fn check_raw_dnode_geometry(
+    blksz: u64,
+    nlevels: u8,
+    indblkshift: u8,
+    nblkptr: u8,
+    maxblkid: u64,
+    what: &str,
+) -> Result<(), StreamError> {
+    if !(1..=DN_MAX_LEVELS).contains(&nlevels) {
+        return invalid(format!("{what} invalid nlevels {nlevels}"));
+    }
+    if (nlevels > 1 || indblkshift != 0) && !(DN_MIN_INDBLKSHIFT..=DN_MAX_INDBLKSHIFT).contains(&indblkshift) {
+        return invalid(format!("{what} invalid indblkshift {indblkshift}"));
+    }
+    if !(1..=DN_MAX_NBLKPTR).contains(&nblkptr) {
+        return invalid(format!("{what} invalid nblkptr {nblkptr}"));
+    }
+    if (maxblkid > 0 || nlevels > 1) && !blksz.is_power_of_two() {
+        return invalid(format!("{what} non-power-of-two blksz {blksz}"));
+    }
+    if maxblkid.checked_add(1).and_then(|n| n.checked_mul(blksz)).is_none() {
+        return invalid(format!("{what} maxblkid * blksz overflows"));
+    }
+    let cap = if nlevels == 1 {
+        Some(u64::from(nblkptr))
+    } else {
+        // Each indirect block holds 2^(indblkshift - 7) 128-byte blkptrs; overflow means capacity > u64::MAX.
+        let shift = u32::from(nlevels - 1) * u32::from(indblkshift - 7);
+        1u64.checked_shl(shift).and_then(|p| p.checked_mul(u64::from(nblkptr)))
+    };
+    if cap.is_some_and(|c| maxblkid >= c) {
+        return invalid(format!("{what} maxblkid {maxblkid} exceeds tree capacity"));
+    }
+    Ok(())
+}
+
 fn validate_crypt_keydata(keys: &NvList) -> Result<(), StreamError> {
     // Exact key set emitted by OpenZFS dsl_crypto_populate_key_nvlist() (module/zfs/dsl_crypt.c):
     // MASTER_KEY_MAX_LEN=32, SHA512_HMAC_KEYLEN=64, WRAPPING_IV_LEN=12,
@@ -128,7 +164,38 @@ fn validate_crypt_keydata(keys: &NvList) -> Result<(), StreamError> {
             return invalid(format!("unexpected crypt_keydata entry {name:?}"));
         }
     }
-    Ok(())
+    let req_u64 =
+        |name: &str| keys.u64(name).ok_or_else(|| StreamError::Invalid(format!("crypt_keydata missing {name}")));
+    let mdn_checksum = req_u64("mdn_checksum")?;
+    let mdn_compress = req_u64("mdn_compress")?;
+    let mdn_nlevels = req_u64("mdn_nlevels")?;
+    let mdn_blksz = req_u64("mdn_blksz")?;
+    let mdn_indblkshift = req_u64("mdn_indblkshift")?;
+    let mdn_nblkptr = req_u64("mdn_nblkptr")?;
+    let mdn_maxblkid = req_u64("mdn_maxblkid")?;
+
+    if mdn_checksum >= u64::from(ZIO_CHECKSUM_FUNCTIONS) {
+        return invalid(format!("crypt_keydata invalid mdn_checksum {mdn_checksum}"));
+    }
+    if mdn_compress >= u64::from(ZIO_COMPRESS_FUNCTIONS) || mdn_compress == u64::from(ZIO_COMPRESS_EMPTY) {
+        return invalid(format!("crypt_keydata invalid mdn_compress {mdn_compress}"));
+    }
+    if !(SPA_MINBLOCKSIZE..=MAX_BLOCK).contains(&mdn_blksz) || !mdn_blksz.is_power_of_two() {
+        return invalid(format!("crypt_keydata invalid mdn_blksz {mdn_blksz}"));
+    }
+    let Ok(indblkshift) = u8::try_from(mdn_indblkshift) else {
+        return invalid(format!("crypt_keydata invalid mdn_indblkshift {mdn_indblkshift}"));
+    };
+    if !(DN_MIN_INDBLKSHIFT..=DN_MAX_INDBLKSHIFT).contains(&indblkshift) {
+        return invalid(format!("crypt_keydata invalid mdn_indblkshift {indblkshift}"));
+    }
+    if mdn_nblkptr != u64::from(DN_MAX_NBLKPTR) {
+        return invalid(format!("crypt_keydata invalid mdn_nblkptr {mdn_nblkptr}"));
+    }
+    let Ok(nlevels) = u8::try_from(mdn_nlevels) else {
+        return invalid(format!("crypt_keydata invalid mdn_nlevels {mdn_nlevels}"));
+    };
+    check_raw_dnode_geometry(mdn_blksz, nlevels, indblkshift, DN_MAX_NBLKPTR, mdn_maxblkid, "crypt_keydata")
 }
 
 fn toguid_offset(t: u32) -> Option<usize> {
@@ -346,22 +413,9 @@ impl Validator {
                     if !raw_bonuslen.is_multiple_of(8) {
                         return invalid(format!("DRR_OBJECT raw_bonuslen {raw_bonuslen} not a multiple of 8"));
                     }
-                    if !(1..=DN_MAX_LEVELS).contains(&nlevels) {
-                        return invalid(format!("DRR_OBJECT invalid nlevels {nlevels}"));
-                    }
-                    if (nlevels > 1 || indblkshift != 0)
-                        && !(DN_MIN_INDBLKSHIFT..=DN_MAX_INDBLKSHIFT).contains(&indblkshift)
-                    {
-                        return invalid(format!("DRR_OBJECT invalid indblkshift {indblkshift}"));
-                    }
-                    if !(1..=DN_MAX_NBLKPTR).contains(&nblkptr) {
-                        return invalid(format!("DRR_OBJECT invalid nblkptr {nblkptr}"));
-                    }
+                    check_raw_dnode_geometry(blksz_u64, nlevels, indblkshift, nblkptr, maxblkid, "DRR_OBJECT")?;
                     if nblkptr != expected_bp {
                         return invalid(format!("DRR_OBJECT nblkptr {nblkptr} != deduced {expected_bp}"));
-                    }
-                    if maxblkid == u64::MAX || (maxblkid + 1).checked_mul(blksz_u64).is_none() {
-                        return invalid("DRR_OBJECT maxblkid * blksz overflows");
                     }
                     let Some((first, num)) = self.object_range else {
                         return invalid("raw DRR_OBJECT without preceding DRR_OBJECT_RANGE");
@@ -1102,5 +1156,124 @@ mod tests {
         assert!(
             matches!(run(&reserved, ex(0), 64), Err(StreamError::Invalid(m)) if m.contains("reserved versioninfo"))
         );
+    }
+
+    #[test]
+    fn raw_object_geometry_and_capacity_checks() {
+        let make = |blksz: u32, nlevels: u8, indblkshift: u8, maxblkid: u64| {
+            let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+            let mut r = [0u8; HEADER];
+            put_u32(&mut r, 0, DRR_OBJECT_RANGE);
+            put_u64(&mut r, 8, 0);
+            put_u64(&mut r, 16, 32);
+            put_u64(&mut r, 24, 77);
+            w.raw_record(r, &[]).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, DMU_OT_NONE);
+            put_u32(&mut o, 24, blksz);
+            o[34] = 1;
+            put_u64(&mut o, 40, 77);
+            o[48] = indblkshift;
+            o[49] = nlevels;
+            o[50] = DN_MAX_NBLKPTR;
+            put_u64(&mut o, 56, maxblkid);
+            w.raw_record(o, &[]).unwrap();
+            w.end().unwrap()
+        };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+
+        // Level-1 capacity equals nblkptr (3 -> maxblkid in 0..=2); level-2 with shift 12 -> 3 * 32 = 96.
+        run(&make(4096, 1, 0, 2), allow.clone(), 128).unwrap();
+        assert!(run(&make(4096, 1, 0, 3), allow.clone(), 128).is_err());
+        run(&make(4096, 2, 12, 95), allow.clone(), 128).unwrap();
+        assert!(run(&make(4096, 2, 12, 96), allow.clone(), 128).is_err());
+
+        // Non-power-of-two blksz is valid only for single-block level-1 objects.
+        run(&make(1536, 1, 0, 0), allow.clone(), 128).unwrap();
+        assert!(run(&make(1536, 1, 0, 1), allow.clone(), 128).is_err());
+        assert!(run(&make(1536, 2, 17, 0), allow.clone(), 128).is_err());
+
+        // Deep trees (nlevels=7 shift=60, nlevels=8 shift=70 >= 64) pass without false overflow,
+        // while (maxblkid + 1) * blksz overflow is still rejected.
+        run(&make(16384, 7, 17, 1 << 40), allow.clone(), 128).unwrap();
+        run(&make(16384, 8, 17, (u64::MAX / 16384) - 1), allow.clone(), 128).unwrap();
+        assert!(run(&make(16384, 7, 17, u64::MAX / 16384), allow.clone(), 128).is_err());
+        assert!(run(&make(16384, 8, 17, u64::MAX), allow, 128).is_err());
+    }
+
+    #[test]
+    fn crypt_keydata_mdn_geometry_checks() {
+        let with_mdn = |patch: &dyn Fn(&mut NvList)| {
+            let mut k = crypt_keydata();
+            patch(&mut k);
+            let mut nv = NvList::default();
+            nv.push("crypt_keydata", Value::List(k));
+            let mut b = raw_begin(true);
+            b.payload = Some(nv);
+            StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap()
+        };
+        fn set_u64(k: &mut NvList, name: &str, val: u64) {
+            let entry = k.0.iter_mut().find(|(n, _)| n == name).unwrap();
+            entry.1 = Value::U64(val);
+        }
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+
+        // Valid baseline, deep tree (nlevels=7/8), and exact capacity boundary pass.
+        run(&with_mdn(&|_| {}), allow.clone(), 128).unwrap();
+        run(
+            &with_mdn(&|k| {
+                set_u64(k, "mdn_nlevels", 7);
+                set_u64(k, "mdn_maxblkid", 1 << 40);
+            }),
+            allow.clone(),
+            128,
+        )
+        .unwrap();
+        run(
+            &with_mdn(&|k| {
+                set_u64(k, "mdn_nlevels", 8);
+                set_u64(k, "mdn_maxblkid", 1 << 40);
+            }),
+            allow.clone(),
+            128,
+        )
+        .unwrap();
+        run(
+            &with_mdn(&|k| {
+                set_u64(k, "mdn_nlevels", 1);
+                set_u64(k, "mdn_maxblkid", 2);
+            }),
+            allow.clone(),
+            128,
+        )
+        .unwrap();
+
+        // Invalid mdn_* values and missing required fields are rejected.
+        type Patch = fn(&mut NvList);
+        let bad_cases: [(&str, Patch); 10] = [
+            ("mdn_nlevels=0", |k| set_u64(k, "mdn_nlevels", 0)),
+            ("mdn_nlevels>max", |k| set_u64(k, "mdn_nlevels", u64::from(DN_MAX_LEVELS) + 1)),
+            ("l1_cap_exceeded", |k| {
+                set_u64(k, "mdn_nlevels", 1);
+                set_u64(k, "mdn_maxblkid", 3);
+            }),
+            ("l2_cap_exceeded", |k| {
+                set_u64(k, "mdn_nlevels", 2);
+                set_u64(k, "mdn_indblkshift", 12);
+                set_u64(k, "mdn_maxblkid", 96);
+            }),
+            ("mdn_blksz_non_pow2", |k| set_u64(k, "mdn_blksz", 1536)),
+            ("mdn_indblkshift_0", |k| set_u64(k, "mdn_indblkshift", 0)),
+            ("mdn_nblkptr_2", |k| set_u64(k, "mdn_nblkptr", 2)),
+            ("mdn_checksum_oob", |k| set_u64(k, "mdn_checksum", u64::from(ZIO_CHECKSUM_FUNCTIONS))),
+            ("mdn_compress_empty", |k| set_u64(k, "mdn_compress", u64::from(ZIO_COMPRESS_EMPTY))),
+            ("mdn_missing", |k| k.0.retain(|(n, _)| n != "mdn_maxblkid")),
+        ];
+        for (label, patch) in bad_cases {
+            assert!(run(&with_mdn(&patch), allow.clone(), 128).is_err(), "{label}");
+        }
     }
 }
