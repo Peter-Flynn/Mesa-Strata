@@ -719,10 +719,21 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
     }
 
     pub fn rebase(&mut self, source: &str, snapshot: &str) -> anyhow::Result<()> {
-        match self.call(&WReq::Rebase { source: source.to_string(), snapshot: snapshot.to_string() })? {
-            WResp::Ok => Ok(()),
-            WResp::Error { code, message } => bail!("rebase failed ({code:?}): {message}"),
-            other => bail!("unexpected reply to Rebase: {other:?}"),
+        let req = WReq::Rebase { source: source.to_string(), snapshot: snapshot.to_string() };
+        let mut backoff = BusyBackoff::restore(self.busy_retry_scale);
+        loop {
+            match self.call(&req)? {
+                WResp::Ok => return Ok(()),
+                WResp::Busy { retry_after_ms } => {
+                    let Some(wait) = backoff.next_delay(retry_after_ms) else {
+                        return Err(ServerBusyError { retry_after_ms }.into());
+                    };
+                    log::info!("server busy during rebase; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
+                    sleep_opt_cancel(wait, self.cancel.as_deref())?;
+                }
+                WResp::Error { code, message } => bail!("rebase failed ({code:?}): {message}"),
+                other => bail!("unexpected reply to Rebase: {other:?}"),
+            }
         }
     }
 
@@ -4108,5 +4119,59 @@ mod tests {
                 "part open fail",
             );
         }
+    }
+
+    #[test]
+    fn rebase_retries_busy_and_honors_cancel_and_exhaustion() {
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
+        let child = std::thread::spawn(move || {
+            test_auth_handshake(&mut c_ctl);
+            for attempt in 0..3 {
+                assert_eq!(
+                    recv_msg::<_, WReq>(&mut c_ctl).unwrap(),
+                    Some(WReq::Rebase { source: "sysdisk".into(), snapshot: "s1".into() })
+                );
+                let resp = if attempt < 2 { WResp::Busy { retry_after_ms: 50 } } else { WResp::Ok };
+                send_msg(&mut c_ctl, &resp).unwrap();
+            }
+            assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), None);
+        });
+        let mut sess = connect_test_session(p_ctl, FailWritePipe(ErrorKind::BrokenPipe));
+        sess.set_busy_retry_scale(0.0);
+        sess.rebase("sysdisk", "s1").unwrap();
+        drop(sess);
+        child.join().unwrap();
+
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
+        let child = std::thread::spawn(move || {
+            test_auth_handshake(&mut c_ctl);
+            assert!(matches!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), Some(WReq::Rebase { .. })));
+            send_msg(&mut c_ctl, &WResp::Busy { retry_after_ms: 5_000 }).unwrap();
+            assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), None);
+        });
+        let mut sess = connect_test_session(p_ctl, FailWritePipe(ErrorKind::BrokenPipe));
+        sess.set_cancel(Arc::new(AtomicBool::new(true)));
+        let err = sess.rebase("sysdisk", "s1").unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<strata_blockio::Error>(), Some(strata_blockio::Error::Cancelled)),
+            "{err:#}"
+        );
+        drop(sess);
+        child.join().unwrap();
+
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
+        let child = std::thread::spawn(move || {
+            test_auth_handshake(&mut c_ctl);
+            while let Some(req) = recv_msg::<_, WReq>(&mut c_ctl).unwrap() {
+                assert!(matches!(req, WReq::Rebase { .. }));
+                send_msg(&mut c_ctl, &WResp::Busy { retry_after_ms: 75 }).unwrap();
+            }
+        });
+        let mut sess = connect_test_session(p_ctl, FailWritePipe(ErrorKind::BrokenPipe));
+        sess.set_busy_retry_scale(0.0);
+        let err = sess.rebase("sysdisk", "s1").unwrap_err();
+        assert_eq!(err.downcast_ref::<super::ServerBusyError>(), Some(&super::ServerBusyError { retry_after_ms: 75 }));
+        drop(sess);
+        child.join().unwrap();
     }
 }
