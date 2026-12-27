@@ -343,11 +343,16 @@ impl Validator {
                     if raw_bonuslen < bonuslen {
                         return invalid("DRR_OBJECT raw_bonuslen < bonuslen");
                     }
-                    if indblkshift != 0 && !(DN_MIN_INDBLKSHIFT..=DN_MAX_INDBLKSHIFT).contains(&indblkshift) {
-                        return invalid(format!("DRR_OBJECT invalid indblkshift {indblkshift}"));
+                    if !raw_bonuslen.is_multiple_of(8) {
+                        return invalid(format!("DRR_OBJECT raw_bonuslen {raw_bonuslen} not a multiple of 8"));
                     }
                     if !(1..=DN_MAX_LEVELS).contains(&nlevels) {
                         return invalid(format!("DRR_OBJECT invalid nlevels {nlevels}"));
+                    }
+                    if (nlevels > 1 || indblkshift != 0)
+                        && !(DN_MIN_INDBLKSHIFT..=DN_MAX_INDBLKSHIFT).contains(&indblkshift)
+                    {
+                        return invalid(format!("DRR_OBJECT invalid indblkshift {indblkshift}"));
                     }
                     if !(1..=DN_MAX_NBLKPTR).contains(&nblkptr) {
                         return invalid(format!("DRR_OBJECT invalid nblkptr {nblkptr}"));
@@ -365,7 +370,7 @@ impl Validator {
                         return invalid("raw DRR_OBJECT outside preceding DRR_OBJECT_RANGE");
                     }
                 } else {
-                    if raw_bonuslen != 0 || nblkptr != 0 || indblkshift != 0 || nlevels != 0 {
+                    if raw_bonuslen != 0 || nblkptr != 0 || indblkshift != 0 || nlevels != 0 || maxblkid != 0 {
                         return invalid("non-raw DRR_OBJECT carries raw-only fields");
                     }
                     if dn_slots > 1 && (object % DNODES_PER_BLOCK) + dn_slots as u64 > DNODES_PER_BLOCK {
@@ -424,6 +429,9 @@ impl Validator {
                 } else if compressed_size != 0 {
                     return invalid("uncompressed DRR_WRITE has nonzero compressed_size");
                 }
+                if (raw || comp != 0) && !offset.is_multiple_of(logical_size) {
+                    return invalid(format!("DRR_WRITE offset {offset} not aligned to logical_size {logical_size}"));
+                }
                 if offset.checked_add(logical_size).is_none() {
                     return invalid("DRR_WRITE offset + logical_size overflows");
                 }
@@ -464,6 +472,9 @@ impl Validator {
                     return invalid(format!("DRR_WRITE_EMBEDDED psize {psize} out of range"));
                 }
                 check_payload_compress(comp, false, u64::from(lsize), u64::from(psize), feat, "DRR_WRITE_EMBEDDED")?;
+                if !offset.is_multiple_of(length) {
+                    return invalid(format!("DRR_WRITE_EMBEDDED offset {offset} not aligned to length {length}"));
+                }
                 if offset.checked_add(length).is_none() {
                     return invalid("DRR_WRITE_EMBEDDED offset + length overflows");
                 }
@@ -879,7 +890,14 @@ mod tests {
 
     #[test]
     fn raw_object_nblkptr_bonus_and_range_checks() {
-        let make = |object: u64, dn_slots: u8, nblkptr: u8, flags: u8, raw_bonuslen: u32, with_range: bool| {
+        let make_raw = |object: u64,
+                        dn_slots: u8,
+                        nblkptr: u8,
+                        flags: u8,
+                        raw_bonuslen: u32,
+                        with_range: bool,
+                        indblkshift: u8,
+                        nlevels: u8| {
             let mut b = raw_begin(true);
             b.features |= FEATURE_LARGE_DNODE;
             let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
@@ -902,12 +920,13 @@ mod tests {
             o[35] = flags;
             put_u32(&mut o, 36, raw_bonuslen);
             put_u64(&mut o, 40, 77);
-            o[48] = 17;
-            o[49] = 1;
+            o[48] = indblkshift;
+            o[49] = nlevels;
             o[50] = nblkptr;
             w.raw_record(o, &vec![0u8; raw_bonuslen as usize]).unwrap();
             w.end().unwrap()
         };
+        let make = |o, s, nb, fl, rb, wr| make_raw(o, s, nb, fl, rb, wr, 17, 1);
         let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
         // bonustype=NONE, bonuslen=0, 1 slot -> deduced nblkptr=3, max_raw_bonus=64.
         run(&make(1, 1, 3, 0, 64, true), allow.clone(), 128).unwrap();
@@ -915,12 +934,17 @@ mod tests {
         assert!(run(&make(1, 1, 2, 0, 64, true), allow.clone(), 128).is_err());
         assert!(run(&make(1, 1, 3, DRR_OBJECT_SPILL, 0, true), allow.clone(), 128).is_err());
         assert!(run(&make(1, 1, 3, 0, 72, true), allow.clone(), 128).is_err());
+        assert!(run(&make(1, 1, 3, 0, 4, true), allow.clone(), 128).is_err());
+        run(&make_raw(1, 1, 3, 0, 0, true, 0, 1), allow.clone(), 128).unwrap();
+        assert!(run(&make_raw(1, 1, 3, 0, 0, true, 0, 2), allow.clone(), 128).is_err());
+        run(&make_raw(1, 1, 3, 0, 0, true, 17, 2), allow.clone(), 128).unwrap();
+        assert!(run(&make_raw(1, 1, 3, 0, 0, true, 11, 1), allow.clone(), 128).is_err());
         // Multi-slot dnode crossing DRR_OBJECT_RANGE end (31 + 2 > 32) is rejected; 30 + 2 <= 32 passes.
         run(&make(30, 2, 3, 0, 0, true), allow.clone(), 128).unwrap();
         assert!(run(&make(31, 2, 3, 0, 0, true), allow, 128).is_err());
 
-        // Non-raw multi-slot dnode crossing DNODES_PER_BLOCK boundary is rejected.
-        let make_non_raw_multi = |object: u64, dn_slots: u8| {
+        // Non-raw multi-slot dnode crossing DNODES_PER_BLOCK boundary or carrying maxblkid is rejected.
+        let make_non_raw_multi = |object: u64, dn_slots: u8, maxblkid: u64| {
             let mut b = Begin::new(77, 0, "p/f@s");
             b.features |= FEATURE_LARGE_DNODE;
             let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
@@ -932,11 +956,13 @@ mod tests {
             put_u32(&mut o, 24, 4096);
             o[34] = dn_slots;
             put_u64(&mut o, 40, 77);
+            put_u64(&mut o, 56, maxblkid);
             w.raw_record(o, &[]).unwrap();
             w.end().unwrap()
         };
-        run(&make_non_raw_multi(30, 2), ex(0), 128).unwrap();
-        assert!(run(&make_non_raw_multi(31, 2), ex(0), 128).is_err());
+        run(&make_non_raw_multi(30, 2, 0), ex(0), 128).unwrap();
+        assert!(run(&make_non_raw_multi(31, 2, 0), ex(0), 128).is_err());
+        assert!(run(&make_non_raw_multi(1, 1, 1), ex(0), 128).is_err());
 
         // Non-raw DRR_OBJECT_SPILL deducts BLKPTR_SIZE alongside deduced nblkptr.
         let make_non_raw_spill = |bonustype: u32, bonuslen: u32| {
@@ -965,7 +991,7 @@ mod tests {
 
     #[test]
     fn rejects_write_zero_compressed_and_bad_embedded() {
-        let write_rec = |raw_mode: bool, lsize: u64, comp: u8, csize: u64| {
+        let write_rec_at = |raw_mode: bool, offset: u64, lsize: u64, comp: u8, csize: u64| {
             let mut b = if raw_mode { raw_begin(true) } else { Begin::new(77, 0, "p/f@s") };
             b.features |= FEATURE_LZ4;
             let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
@@ -973,6 +999,7 @@ mod tests {
             put_u32(&mut h, 0, DRR_WRITE);
             put_u64(&mut h, 8, 1);
             put_u32(&mut h, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u64(&mut h, 24, offset);
             put_u64(&mut h, 32, lsize);
             put_u64(&mut h, 40, 77);
             h[50] = comp;
@@ -981,6 +1008,7 @@ mod tests {
             w.raw_record(h, &vec![0u8; payload_len]).unwrap();
             w.end().unwrap()
         };
+        let write_rec = |raw_mode, lsize, comp, csize| write_rec_at(raw_mode, 0, lsize, comp, csize);
         let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
         assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_OFF, 0), ex(0), 256).is_err());
         assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_OFF, 2048), ex(0), 256).is_err());
@@ -998,7 +1026,15 @@ mod tests {
         assert!(run(&write_rec(true, 4096, ZIO_COMPRESS_LZ4, 256), allow.clone(), 256).is_err());
         assert!(run(&write_rec(true, 4096, ZIO_COMPRESS_LZ4, 516), allow.clone(), 256).is_err());
         run(&write_rec(true, 4096, ZIO_COMPRESS_LZ4, 512), allow.clone(), 256).unwrap();
-        run(&write_rec(true, 4096, ZIO_COMPRESS_OFF, 4096), allow, 256).unwrap();
+        run(&write_rec(true, 4096, ZIO_COMPRESS_OFF, 4096), allow.clone(), 256).unwrap();
+        // Uncompressed non-raw DRR_WRITE allows partial-tail offsets; compressed and raw require offset % lsize == 0.
+        run(&write_rec_at(false, 512, 4096, ZIO_COMPRESS_INHERIT, 0), ex(0), 256).unwrap();
+        run(&write_rec_at(false, 4096, 4096, ZIO_COMPRESS_LZ4, 512), ex(0), 256).unwrap();
+        assert!(run(&write_rec_at(false, 512, 4096, ZIO_COMPRESS_LZ4, 512), ex(0), 256).is_err());
+        run(&write_rec_at(true, 4096, 4096, ZIO_COMPRESS_OFF, 4096), allow.clone(), 256).unwrap();
+        assert!(run(&write_rec_at(true, 512, 4096, ZIO_COMPRESS_OFF, 4096), allow.clone(), 256).is_err());
+        run(&write_rec_at(true, 4096, 4096, ZIO_COMPRESS_LZ4, 512), allow.clone(), 256).unwrap();
+        assert!(run(&write_rec_at(true, 512, 4096, ZIO_COMPRESS_LZ4, 512), allow, 256).is_err());
 
         let obj_empty = {
             let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
@@ -1015,13 +1051,14 @@ mod tests {
         };
         assert!(run(&obj_empty, ex(0), 256).is_err());
 
-        let embedded = |length: u64, comp: u8, lsize: u32, psize: u32| {
+        let embedded_at = |offset: u64, length: u64, comp: u8, lsize: u32, psize: u32| {
             let mut b = Begin::new(77, 0, "p/f@s");
             b.features |= FEATURE_LZ4;
             let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
             let mut h = [0u8; HEADER];
             put_u32(&mut h, 0, DRR_WRITE_EMBEDDED);
             put_u64(&mut h, 8, 1);
+            put_u64(&mut h, 16, offset);
             put_u64(&mut h, 24, length);
             put_u64(&mut h, 32, 77);
             h[40] = comp;
@@ -1030,6 +1067,7 @@ mod tests {
             w.raw_record(h, &vec![0u8; (psize as usize).div_ceil(8) * 8]).unwrap();
             w.end().unwrap()
         };
+        let embedded = |length, comp, lsize, psize| embedded_at(0, length, comp, lsize, psize);
         assert!(run(&embedded(512, ZIO_COMPRESS_INHERIT, 512, 8), ex(0), 256).is_err());
         assert!(run(&embedded(512, ZIO_COMPRESS_ON, 512, 8), ex(0), 256).is_err());
         assert!(run(&embedded(512, ZIO_COMPRESS_EMPTY, 512, 8), ex(0), 256).is_err());
@@ -1040,6 +1078,9 @@ mod tests {
         assert!(run(&embedded(516, ZIO_COMPRESS_LZ4, 516, 13), ex(0), 256).is_err());
         assert!(run(&embedded(512, ZIO_COMPRESS_LZ4, 20, 13), ex(0), 256).is_err());
         run(&embedded(512, ZIO_COMPRESS_LZ4, 512, 13), ex(0), 256).unwrap();
+        run(&embedded_at(1024, 512, ZIO_COMPRESS_LZ4, 512, 13), ex(0), 256).unwrap();
+        assert!(run(&embedded_at(256, 512, ZIO_COMPRESS_LZ4, 512, 13), ex(0), 256).is_err());
+        assert!(run(&embedded_at(512, 1024, ZIO_COMPRESS_LZ4, 1024, 13), ex(0), 256).is_err());
     }
 
     #[test]

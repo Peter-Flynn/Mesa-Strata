@@ -479,9 +479,6 @@ impl BlockStore {
                 expected_hashes.len()
             )));
         }
-        if n_blocks == 0 {
-            return Ok(());
-        }
         let bs_usize = self.block_size as usize;
 
         if verify_hashes {
@@ -533,9 +530,6 @@ impl BlockStore {
             return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
         }
         let (first_block, n_blocks) = validate_block_range(offset, len, self.logical_size, self.block_size, "discard")?;
-        if n_blocks == 0 {
-            return Ok(());
-        }
         self.punch_or_zero(offset, len)?;
         for i in 0..n_blocks {
             self.dirty_l0.insert(first_block + i, HASH_ZERO);
@@ -1605,6 +1599,10 @@ mod tests {
         let mut st = BlockStore::open_path(dir.path(), false, Some((size, bs))).unwrap();
         assert!(matches!(st.resize(MAX_BLOCK_SIZE_BYTES + 1), Err(Error::InvalidGeometry(_))));
         assert!(matches!(st.discard(0, MAX_DISCARD_BYTES + bs as u64), Err(Error::InvalidGeometry(_))));
+        assert!(
+            matches!(st.write_extent(0, &[], &[]), Err(Error::InvalidGeometry(ref m)) if m.contains("zero-length"))
+        );
+        assert!(matches!(st.discard(0, 0), Err(Error::InvalidGeometry(ref m)) if m.contains("zero-length")));
 
         let b0 = vec![0x11u8; bs as usize];
         let b1 = vec![0x22u8; bs as usize];

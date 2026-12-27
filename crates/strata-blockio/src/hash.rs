@@ -92,6 +92,9 @@ pub(crate) fn validate_block_range(
     if !valid_block_size(block_size) {
         return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
     }
+    if len == 0 {
+        return Err(Error::InvalidGeometry(format!("zero-length {what}")));
+    }
     let bs = u64::from(block_size);
     if !offset.is_multiple_of(bs) {
         return Err(Error::InvalidGeometry(format!("unaligned {what} offset {offset} (block_size {bs})")));
@@ -99,9 +102,6 @@ pub(crate) fn validate_block_range(
     let end = offset.checked_add(len).ok_or_else(|| Error::InvalidGeometry(format!("{what} offset overflow")))?;
     if end > logical_size {
         return Err(Error::InvalidGeometry(format!("{what} end {end} exceeds logical_size {logical_size}")));
-    }
-    if len == 0 {
-        return Ok((offset / bs, 0));
     }
     if !len.is_multiple_of(bs) && end != logical_size {
         return Err(Error::InvalidGeometry(format!(

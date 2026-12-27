@@ -83,7 +83,7 @@ pub fn apply_extent<T: RestoreTarget + ?Sized>(
     hashes: &[[u8; 16]],
     mut expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
-    if data.is_empty() || hashes.is_empty() {
+    if hashes.is_empty() {
         return Err(Error::InvalidGeometry("zero-length restore extent".into()));
     }
     let (first_block, n_blocks) = validate_block_range(offset, data.len() as u64, size_bytes, block_size, "extent")?;
@@ -143,9 +143,6 @@ pub fn apply_discard<T: RestoreTarget + ?Sized>(
     len: u64,
     expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
-    if len == 0 {
-        return Err(Error::InvalidGeometry("zero-length restore discard".into()));
-    }
     let (first_block, n_blocks) = validate_block_range(offset, len, size_bytes, block_size, "discard")?;
     if let Some(exp) = expected_blocks {
         for i in 0..n_blocks {
