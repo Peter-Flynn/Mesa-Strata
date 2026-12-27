@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
+use strata_blockio::hash::{MAX_BLOCK_SIZE_BYTES, valid_block_size};
 use strata_blockio::pipe::ReadOp;
 use strata_blockio::restore::{RestoreEvent, RestoreTransport};
 use strata_disk::DiskLayout;
@@ -360,7 +361,19 @@ impl DirectBlockTransport<'_> {
             };
             let reply = self.client.call_cancellable(&req)?;
             match reply {
-                Msg::BlockRestoreReady { size_bytes, block_size } => break (size_bytes, block_size),
+                Msg::BlockRestoreReady { size_bytes, block_size } => {
+                    if !valid_block_size(block_size) {
+                        return Err(strata_blockio::Error::Transport(format!(
+                            "server sent invalid block_size {block_size}"
+                        )));
+                    }
+                    if size_bytes > MAX_BLOCK_SIZE_BYTES {
+                        return Err(strata_blockio::Error::Transport(format!(
+                            "server sent size_bytes {size_bytes} exceeding maximum {MAX_BLOCK_SIZE_BYTES}"
+                        )));
+                    }
+                    break (size_bytes, block_size);
+                }
                 Msg::Busy { retry_after_ms } => {
                     let Some(wait) = backoff.next_delay(retry_after_ms) else {
                         return Err(strata_blockio::Error::Transport("server stayed busy during restore".into()));
@@ -382,9 +395,15 @@ impl DirectBlockTransport<'_> {
             let msg = self.client.recv_cancellable()?;
             match msg {
                 Msg::Extent { offset, data, hashes } => {
+                    if data.is_empty() || hashes.is_empty() {
+                        return Err(strata_blockio::Error::Transport("zero-length restore extent".into()));
+                    }
                     on_event(RestoreEvent::Op(ReadOp::Extent { offset, hashes, data }))?;
                 }
                 Msg::Discard { offset, len } => {
+                    if len == 0 {
+                        return Err(strata_blockio::Error::Transport("zero-length restore discard".into()));
+                    }
                     on_event(RestoreEvent::Op(ReadOp::Discard { offset, len }))?;
                 }
                 Msg::RestoreDone => return Ok(()),
@@ -546,5 +565,80 @@ mod tests {
         flipper.join().unwrap();
         drop(client);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn direct_block_transport_rejects_bad_geometry_and_zero_length_chunks() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (mut client, mut server) = loopback_pair(Arc::clone(&cancel));
+
+        let srv = std::thread::spawn(move || {
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 0 }).unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server
+                .writer
+                .send_now(&Msg::BlockRestoreReady { size_bytes: MAX_BLOCK_SIZE_BYTES + 1, block_size: 65_536 })
+                .unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
+            server.writer.send_now(&Msg::Extent { offset: 0, data: vec![], hashes: vec![[1; 16]] }).unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
+            server.writer.send_now(&Msg::Extent { offset: 0, data: vec![0xAA; 4], hashes: vec![] }).unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
+            server.writer.send_now(&Msg::Discard { offset: 0, len: 0 }).unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
+            server.writer.send_now(&Msg::Extent { offset: 0, data: vec![0xBB; 4], hashes: vec![[2; 16]] }).unwrap();
+            server.writer.send_now(&Msg::RestoreDone).unwrap();
+            server
+        });
+
+        let mut tx = client.block_transport("s1", "snap1", None);
+        for want in ["block_size", "size_bytes"] {
+            let mut events = 0usize;
+            let err = tx
+                .stream_full(&mut |_| {
+                    events += 1;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(matches!(err, strata_blockio::Error::Transport(ref m) if m.contains(want)), "{err:?}");
+            assert_eq!(events, 0, "invalid BlockRestoreReady must fail before on_event");
+        }
+
+        for want in ["zero-length restore extent", "zero-length restore extent", "zero-length restore discard"] {
+            let mut ops = 0usize;
+            let err = tx
+                .stream_full(&mut |ev| {
+                    if matches!(ev, RestoreEvent::Op(_)) {
+                        ops += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(matches!(err, strata_blockio::Error::Transport(ref m) if m.contains(want)), "{err:?}");
+            assert_eq!(ops, 0, "zero-length chunk must fail before reaching on_event");
+        }
+
+        let mut ops = 0usize;
+        tx.stream_full(&mut |ev| {
+            if matches!(ev, RestoreEvent::Op(_)) {
+                ops += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ops, 1);
+
+        drop(client);
+        drop(srv.join().unwrap());
     }
 }

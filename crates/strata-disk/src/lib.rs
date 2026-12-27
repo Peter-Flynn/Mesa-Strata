@@ -24,7 +24,8 @@ pub use layout::{
 };
 pub use plan::{
     DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats, DiskRestoreTransport, FileDiskBackend,
-    FileRestoreTarget, PartitionSliceTarget, RawDiskBackend, normalize_win_volume_device, parse_physical_drive_number,
+    FileRestoreTarget, PartitionSliceTarget, RawDiskBackend, has_win_device_prefix, normalize_win_volume_device,
+    parse_physical_drive_number,
 };
 pub use recovery::{RECOVERY_JSON_NAME, RecoveryConfig};
 pub use vhdx::{

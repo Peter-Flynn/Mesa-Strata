@@ -765,7 +765,14 @@ impl RestoreTarget for FileRestoreTarget {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let f = OpenOptions::new().read(true).write(true).create(true).truncate(!delta).open(&self.path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(!delta);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts.open(&self.path)?;
         self.sparse = enable_file_sparse(&f)?;
         if !delta {
             f.set_len(size_bytes)?;
@@ -845,6 +852,19 @@ pub fn normalize_win_volume_device(spec: &str) -> Option<String> {
         return Some(format!(r"\\.\{letter}:"));
     }
     None
+}
+
+// Win32 `CreateFileW` normalizes `/` to `\` in device namespace prefixes; checking `\\.\`, `\\?\`,
+// and `\??\` after separator normalization stops forward-slash or NT device paths from falling
+// through into regular file I/O.
+pub fn has_win_device_prefix(spec: &str) -> bool {
+    let b = spec.trim().as_bytes();
+    if b.len() < 4 {
+        return false;
+    }
+    let sep = |c: u8| matches!(c, b'\\' | b'/');
+    (sep(b[0]) && sep(b[1]) && matches!(b[2], b'.' | b'?') && sep(b[3]))
+        || (sep(b[0]) && b[1] == b'?' && b[2] == b'?' && sep(b[3]))
 }
 
 #[cfg(test)]
@@ -1342,5 +1362,61 @@ mod tests {
         let skip_opts = DiskRestoreOptions { run_post_restore: false, ..delta_opts };
         DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &skip_opts, &cancel).unwrap();
         assert!(backend.post_restore_layout.is_none());
+    }
+
+    #[test]
+    fn has_win_device_prefix_matches_win32_nt_and_forward_slash_forms() {
+        for dev in [
+            r"\\.\PhysicalDrive0",
+            r"\\?\Volume{11111111-2222-3333-4444-555555555555}\",
+            "//./PhysicalDrive0",
+            "//./C:",
+            "//?/Volume{11111111-2222-3333-4444-555555555555}",
+            "//?/GLOBALROOT/Device/Harddisk0/DR0",
+            r"\??\PhysicalDrive0",
+            "/??/PhysicalDrive0",
+            r"  \/.\PhysicalDrive1  ",
+            r"\\.\GLOBALROOT\Device\HarddiskVolume1",
+        ] {
+            assert!(has_win_device_prefix(dev), "expected device prefix for {dev:?}");
+        }
+
+        for non_dev in [
+            "",
+            "//.",
+            r"\\.",
+            "/?/disk.img",
+            "C:\\backups\\disk.img",
+            "D:/images/vol.img",
+            "/tmp/disk.img",
+            "//server/share/disk.img",
+            "./disk.img",
+            "PhysicalDrive0",
+        ] {
+            assert!(!has_win_device_prefix(non_dev), "unexpected device prefix for {non_dev:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_restore_target_creates_0600_and_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let fresh = dir.path().join("fresh.img");
+        let mut target = FileRestoreTarget::new(&fresh, Arc::clone(&cancel));
+        target.prepare(65_536, false).unwrap();
+        target.finish(65_536).unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let existing = dir.path().join("existing.img");
+        std::fs::write(&existing, [0u8; 65_536]).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut target2 = FileRestoreTarget::new(&existing, cancel);
+        target2.prepare(65_536, false).unwrap();
+        target2.finish(65_536).unwrap();
+        assert_eq!(std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777, 0o640);
     }
 }

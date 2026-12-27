@@ -544,13 +544,14 @@ impl VhdxFile {
         {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .with_context(|| format!("creating VHDX {}", path.display()))?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path).with_context(|| format!("creating VHDX {}", path.display()))?;
 
         let file_write_guid = new_guid_v4()?;
         let data_write_guid = new_guid_v4()?;
@@ -1424,6 +1425,16 @@ mod tests {
         let one_gib = 1024 * ONE_MIB;
 
         let mut vhdx = VhdxFile::create(&path, one_gib, 4096).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            let existing = dir.path().join("existing_mode.vhdx");
+            std::fs::write(&existing, []).unwrap();
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let _ = VhdxFile::create(&existing, 8 * ONE_MIB, 512).unwrap();
+            assert_eq!(std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777, 0o640);
+        }
         let init_guid = vhdx.data_write_guid();
         let init_seq = vhdx.sequence_number();
 

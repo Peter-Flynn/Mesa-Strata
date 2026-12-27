@@ -13,9 +13,9 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use strata_blockio::restore::{RestoreTarget, restore_delta, restore_full, verify_target};
-#[cfg(any(windows, test))]
-use strata_disk::plan::parse_physical_drive_number;
 use strata_disk::plan::{DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, FileDiskBackend, FileRestoreTarget};
+#[cfg(any(windows, test))]
+use strata_disk::plan::{has_win_device_prefix, parse_physical_drive_number};
 use strata_disk::recovery::{RECOVERY_JSON_NAME, RecoveryConfig};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::msg::{SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
@@ -233,20 +233,58 @@ fn is_linux_block_target(path: &Path) -> bool {
     path.starts_with("/dev")
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WinVolumeTargetKind {
+    RawVolume(String),
+    File,
+}
+
+#[cfg(any(windows, test))]
+fn classify_win_volume_target(spec: &str) -> anyhow::Result<WinVolumeTargetKind> {
+    if parse_physical_drive_number(spec).is_some() {
+        bail!("refusing {spec:?} for volume restore; use `strata-restore disk` for PhysicalDrive targets");
+    }
+    if let Some(dev) = strata_disk::normalize_win_volume_device(spec) {
+        return Ok(WinVolumeTargetKind::RawVolume(dev));
+    }
+    if has_win_device_prefix(spec) {
+        bail!("unrecognized Windows device path {spec:?}");
+    }
+    Ok(WinVolumeTargetKind::File)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinDiskTargetKind {
+    PhysicalDrive(u32),
+    File,
+}
+
+#[cfg(any(windows, test))]
+fn classify_win_disk_target(spec: &str, allow_file: bool) -> anyhow::Result<WinDiskTargetKind> {
+    if let Some(disk_num) = parse_physical_drive_number(spec) {
+        return Ok(WinDiskTargetKind::PhysicalDrive(disk_num));
+    }
+    if allow_file {
+        if has_win_device_prefix(spec) || strata_disk::normalize_win_volume_device(spec).is_some() {
+            bail!("unrecognized Windows disk target {spec:?} (expected \\\\.\\PhysicalDriveN or a file path)");
+        }
+        return Ok(WinDiskTargetKind::File);
+    }
+    bail!("invalid Windows physical disk target {spec:?}")
+}
+
 fn open_volume_target(spec: &str, cancel: Arc<AtomicBool>) -> anyhow::Result<Box<dyn RestoreTarget>> {
     #[cfg(windows)]
     {
-        if parse_physical_drive_number(spec).is_some() {
-            bail!("refusing {spec:?} for volume restore; use `strata-restore disk` for PhysicalDrive targets");
+        match classify_win_volume_target(spec)? {
+            WinVolumeTargetKind::RawVolume(dev) => {
+                let t = strata_disk::win::WinVolumeRestoreTarget::open_with_device(dev, cancel)?;
+                Ok(Box::new(t))
+            }
+            WinVolumeTargetKind::File => Ok(Box::new(FileRestoreTarget::new(spec, cancel))),
         }
-        if strata_disk::normalize_win_volume_device(spec).is_some() {
-            let t = strata_disk::win::WinVolumeRestoreTarget::open(spec, cancel)?;
-            return Ok(Box::new(t));
-        }
-        if spec.trim().starts_with(r"\\.\") || spec.trim().starts_with(r"\\?\") {
-            bail!("unrecognized Windows device path {spec:?}");
-        }
-        Ok(Box::new(FileRestoreTarget::new(spec, cancel)))
     }
     #[cfg(target_os = "linux")]
     {
@@ -277,13 +315,14 @@ fn open_file_disk_backend(
             {
                 std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
             }
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)
-                .with_context(|| format!("opening target image {}", path.display()))?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let f = opts.open(path).with_context(|| format!("opening target image {}", path.display()))?;
             let existing_len = f.metadata().with_context(|| format!("stat {}", path.display()))?.len();
             let sector = u64::from(layout.logical_sector_size);
             let aligned_existing = existing_len.checked_next_multiple_of(sector).ok_or_else(|| {
@@ -332,22 +371,17 @@ pub(crate) fn execute_raw_disk_restore(
     let stats = {
         #[cfg(windows)]
         {
-            if let Some(disk_num) = parse_physical_drive_number(target_spec) {
-                let win_opts = DiskRestoreOptions { mode, verify, keep_guids, run_post_restore: !no_bcd };
-                let mut backend = strata_disk::win::WinRawDiskBackend::open(disk_num, Arc::clone(&cancel))?;
-                DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &win_opts, &cancel)?
-            } else if allow_file {
-                let _ = no_bcd;
-                if target_spec.trim().starts_with(r"\\.\") || target_spec.trim().starts_with(r"\\?\") {
-                    bail!(
-                        "unrecognized Windows disk target {target_spec:?} (expected \\\\.\\PhysicalDriveN or a file path)"
-                    );
+            match classify_win_disk_target(target_spec, allow_file)? {
+                WinDiskTargetKind::PhysicalDrive(disk_num) => {
+                    let win_opts = DiskRestoreOptions { mode, verify, keep_guids, run_post_restore: !no_bcd };
+                    let mut backend = strata_disk::win::WinRawDiskBackend::open(disk_num, Arc::clone(&cancel))?;
+                    DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &win_opts, &cancel)?
                 }
-                let mut backend = open_file_disk_backend(Path::new(target_spec), layout, mode, Arc::clone(&cancel))?;
-                DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &opts, &cancel)?
-            } else {
-                let _ = (no_bcd, opts);
-                bail!("invalid Windows physical disk target {target_spec:?}");
+                WinDiskTargetKind::File => {
+                    let mut backend =
+                        open_file_disk_backend(Path::new(target_spec), layout, mode, Arc::clone(&cancel))?;
+                    DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &opts, &cancel)?
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -781,11 +815,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
 
-        // Small non-zero existing file must be grown to layout.disk_size_bytes (8 MiB), not min_bytes (~3 MiB).
+        // Newly created image receives mode 0o600 on Unix.
+        let fresh = tmp.path().join("fresh.img");
+        let b0 = open_file_disk_backend(&fresh, &layout, DiskRestoreMode::Full, Arc::clone(&cancel)).unwrap();
+        assert_eq!(b0.disk_size_bytes(), 8 * ONE_MIB);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Small non-zero existing file must be grown to layout.disk_size_bytes (8 MiB), not min_bytes (~3 MiB),
+        // while preserving its existing Unix permissions.
         let small = tmp.path().join("small.img");
         std::fs::write(&small, [0u8; 123]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&small, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
         let b1 = open_file_disk_backend(&small, &layout, DiskRestoreMode::Full, Arc::clone(&cancel)).unwrap();
         assert_eq!(b1.disk_size_bytes(), 8 * ONE_MIB);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&small).unwrap().permissions().mode() & 0o777, 0o640);
+        }
 
         // Larger unaligned existing file must be aligned up to logical_sector_size (4096).
         let unaligned = tmp.path().join("unaligned.img");
@@ -809,5 +864,36 @@ mod tests {
         );
         assert_eq!(strata_disk::normalize_win_volume_device(r"\\.\PhysicalDrive1"), None);
         assert_eq!(strata_disk::normalize_win_volume_device("/tmp/vol.img"), None);
+
+        assert_eq!(classify_win_volume_target(r"E:\").unwrap(), WinVolumeTargetKind::RawVolume(r"\\.\E:".into()));
+        assert_eq!(
+            classify_win_volume_target(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\").unwrap(),
+            WinVolumeTargetKind::RawVolume(r"\\?\Volume{11111111-2222-3333-4444-555555555555}".into())
+        );
+        assert_eq!(classify_win_volume_target(r"C:\backups\vol.img").unwrap(), WinVolumeTargetKind::File);
+        assert!(classify_win_volume_target(r"\\.\PhysicalDrive0").is_err());
+
+        assert_eq!(classify_win_disk_target(r"\\.\PhysicalDrive0", true).unwrap(), WinDiskTargetKind::PhysicalDrive(0));
+        assert_eq!(classify_win_disk_target(r"C:\backups\disk.img", true).unwrap(), WinDiskTargetKind::File);
+        assert!(classify_win_disk_target(r"C:\backups\disk.img", false).is_err());
+        assert!(classify_win_disk_target(r"E:\", true).is_err());
+
+        for bypass in [
+            "//./PhysicalDrive0",
+            "//./C:",
+            "//?/Volume{11111111-2222-3333-4444-555555555555}",
+            "//?/GLOBALROOT/Device/Harddisk0/DR0",
+            r"\??\PhysicalDrive0",
+            "/??/PhysicalDrive0",
+        ] {
+            assert!(
+                classify_win_volume_target(bypass).is_err(),
+                "volume target must reject device-prefix path {bypass:?}"
+            );
+            assert!(
+                classify_win_disk_target(bypass, true).is_err(),
+                "disk target must reject device-prefix path {bypass:?}"
+            );
+        }
     }
 }
