@@ -139,7 +139,7 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
     // Keep target unmounted during --replace so it never mounts before local_props (canmount,
     // mountpoint) are re-applied onto `ds`; raw streams also arrive with keys unloaded.
     let no_mount = o.replace || allow_raw;
-    retry_busy(BusyBackoff::restore(1.0), "restore", || {
+    retry_busy(BusyBackoff::restore(net.retry_scale()), "restore", || {
         loop {
             let base_ref = base.as_ref().map(|(srv, loc)| (*srv, loc.as_str()));
             match receive(zfs, net, &o.source, allow_raw, &target, s, base_ref, no_mount)? {
@@ -275,14 +275,12 @@ fn receive(
 /// still a local snapshot with the GUID the server reports, and the next backup bookmarks
 /// it itself. The local copy of `s` goes last, because the client keeps no snapshots.
 fn rebase(zfs: &dyn Zfs, net: &NetClient, source: &str, ds: &str, s: &SnapshotInfo) -> anyhow::Result<()> {
-    match net.call(&CReq::Rebase { source: source.to_string(), snapshot: s.name.clone() })? {
-        CResp::Ok => {}
-        CResp::Error { code, message } => bail!(
-            "{ds} was replaced, but the server didn't record the rebase ({code:?}: {message}); the next backup of {source} \
+    net.rebase(source, &s.name).map_err(|e| {
+        anyhow::anyhow!(
+            "{ds} was replaced, but the server didn't record the rebase ({e:#}); the next backup of {source} \
              fails until a restore with --replace succeeds",
-        ),
-        other => bail!("unexpected reply to Rebase: {other:?}"),
-    }
+        )
+    })?;
     strata_proto::fault::point("client.rebase.recorded");
     let local = zfs.snapshots(ds, &[])?.into_iter().find(|l| l.guid == s.guid).context("restored snapshot vanished")?;
     let full = format!("{ds}@{}", local.name);

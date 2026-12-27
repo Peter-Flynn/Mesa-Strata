@@ -358,7 +358,7 @@ fn start_restore_stream(
     mode: RestoreMode,
 ) -> anyhow::Result<(u64, u32, OwnedFd)> {
     let req = CReq::StartBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
-    retry_busy(BusyBackoff::restore(1.0), "restore", || match net.call_with_fd(&req, None)? {
+    retry_busy(BusyBackoff::restore(net.retry_scale()), "restore", || match net.call_with_fd(&req, None)? {
         (CResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
             ensure!(
                 valid_block_size(block_size) && size_bytes <= MAX_BLOCK_SIZE_BYTES,
@@ -590,14 +590,9 @@ pub fn restore_block(
     );
 
     if o.replace {
-        match net.call(&CReq::Rebase { source: o.source.clone(), snapshot: snap.name.clone() })? {
-            CResp::Ok => {}
-            CResp::Error { code, message } => bail!(
-                "{} was replaced, but the server did not record the rebase ({code:?}: {message})",
-                target_path.display()
-            ),
-            other => bail!("unexpected reply to Rebase: {other:?}"),
-        }
+        net.rebase(&o.source, &snap.name).map_err(|e| {
+            anyhow::anyhow!("{} was replaced, but the server did not record the rebase ({e:#})", target_path.display())
+        })?;
     }
 
     Ok((target_path, stats))

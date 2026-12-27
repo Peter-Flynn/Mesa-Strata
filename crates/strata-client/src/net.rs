@@ -184,6 +184,20 @@ fn reply_block_ready(local: &LocalSock, server_gen: &mut u64, r: Msg) -> anyhow:
     }
 }
 
+fn reply_rebase(local: &LocalSock, r: Msg) -> anyhow::Result<Result<bool, Msg>> {
+    match r {
+        Msg::Rebased => {
+            reply(local, CResp::Ok)?;
+            Ok(Ok(true))
+        }
+        m @ Msg::Busy { .. } => {
+            reply(local, msg_to_resp(m))?;
+            Ok(Ok(true))
+        }
+        other => Ok(Err(other)),
+    }
+}
+
 fn send_hash_range_reply(local: &LocalSock, count: u32, r: Msg) -> anyhow::Result<bool> {
     match r {
         Msg::HashRangeReply { hashes } => {
@@ -657,13 +671,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                     }
                     CReq::StreamDone { .. } => bail!("StreamDone without Stream"),
                     CReq::Rebase { source, snapshot } => {
-                        call_rpc(&local, &mut sess, &Msg::Rebase { source, snapshot }, |r| match r {
-                            Msg::Rebased => {
-                                reply(&local, CResp::Ok)?;
-                                Ok(Ok(true))
-                            }
-                            other => Ok(Err(other)),
-                        })?
+                        call_rpc(&local, &mut sess, &Msg::Rebase { source, snapshot }, |r| reply_rebase(&local, r))?
                     }
                     CReq::Abort => {
                         let resp = abort_resp(sess.as_mut().unwrap().abort_and_wait(ABORT_WAIT_TIMEOUT));
@@ -826,11 +834,21 @@ fn block_restore(
 pub struct NetClient {
     sock: LocalSock,
     role: OnceLock<Role>,
+    retry_scale: f64,
 }
 
 impl NetClient {
     pub fn new(sock: LocalSock) -> NetClient {
-        NetClient { sock, role: OnceLock::new() }
+        NetClient { sock, role: OnceLock::new(), retry_scale: 1.0 }
+    }
+
+    pub fn with_retry_scale(mut self, retry_scale: f64) -> Self {
+        self.retry_scale = retry_scale;
+        self
+    }
+
+    pub fn retry_scale(&self) -> f64 {
+        self.retry_scale
     }
 
     pub fn role(&self) -> Option<Role> {
@@ -976,6 +994,16 @@ impl NetClient {
             }
         }
         Ok(out)
+    }
+
+    pub fn rebase(&self, source: &str, snapshot: &str) -> anyhow::Result<()> {
+        let req = CReq::Rebase { source: source.to_string(), snapshot: snapshot.to_string() };
+        retry_busy(BusyBackoff::restore(self.retry_scale), "rebase", || match self.call(&req)? {
+            CResp::Ok => Ok(Ok(())),
+            CResp::Busy { retry_after_ms } => Ok(Err(retry_after_ms)),
+            CResp::Error { code, message } => bail!("{code:?}: {message}"),
+            other => bail!("unexpected reply to Rebase: {other:?}"),
+        })
     }
 }
 
@@ -1221,5 +1249,41 @@ mod tests {
             assert_eq!(resp, CResp::error(ErrorCode::Validation, "server generation overflow"));
             srv_thread.join().unwrap();
         }
+    }
+
+    #[test]
+    fn rebase_retries_busy_on_same_session() {
+        let (cli_sess, mut srv_sess) = loopback_session_pair();
+        let (local_net, local_ctl) = LocalSock::pair().unwrap();
+
+        let srv_thread = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                assert_eq!(
+                    srv_sess.reader.recv().unwrap(),
+                    Msg::Rebase { source: "home".into(), snapshot: "s1".into() }
+                );
+                let reply = if attempt < 2 { Msg::Busy { retry_after_ms: 50 } } else { Msg::Rebased };
+                srv_sess.writer.send_now(&reply).unwrap();
+            }
+            let _ = srv_sess.close();
+        });
+
+        let worker = std::thread::spawn(move || {
+            let mut sess = Some(cli_sess);
+            while let Some(rcv) = local_net.recv().unwrap() {
+                let CReq::Rebase { source, snapshot } = CReq::decode(&rcv.msg).unwrap() else {
+                    panic!("unexpected request");
+                };
+                call_rpc(&local_net, &mut sess, &Msg::Rebase { source, snapshot }, |r| reply_rebase(&local_net, r))
+                    .unwrap();
+                assert!(sess.is_some(), "Msg::Busy and Msg::Rebased must preserve session");
+            }
+        });
+
+        let net = NetClient::new(local_ctl).with_retry_scale(0.0);
+        net.rebase("home", "s1").unwrap();
+        drop(net);
+        worker.join().unwrap();
+        srv_thread.join().unwrap();
     }
 }
