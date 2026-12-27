@@ -92,21 +92,12 @@ if (-not $Finalize) {
     # Run unconditionally after UpperFilters verification (even when $removedCount -eq 0) so a
     # StartType=0 boot-start driver does not reload on reboot and deadlock -Finalize.
     try {
-        $cfgRes = Invoke-NativeCapture -Command { & $scExe config strata_drv start= disabled }
+        $disableRes = Disable-StrataBootService
     } catch {
-        [Console]::Error.WriteLine("sc.exe config strata_drv start= disabled failed to execute: $($_.Exception.Message)")
+        [Console]::Error.WriteLine("Failed to disable boot-start service strata_drv: $($_.Exception.Message)")
         exit 1
     }
-    if ($cfgRes.ExitCode -eq 0) {
-        Write-Host "Disabled boot-start service strata_drv (takes effect on reboot)."
-    } elseif ($cfgRes.ExitCode -eq 1060) {
-        Write-Host "Kernel service strata_drv is not registered."
-    } elseif ($cfgRes.ExitCode -eq 1072) {
-        Write-Host "Kernel service strata_drv is already marked for deletion on reboot (ERROR_SERVICE_MARKED_FOR_DELETE)."
-    } else {
-        [Console]::Error.WriteLine("sc.exe config strata_drv start= disabled failed ($($cfgRes.ExitCode)): $($cfgRes.Lines | Out-String)")
-        exit 1
-    }
+    Write-Host $disableRes.Detail
 
     Write-Host "Phase 1 complete - Volume UpperFilters: $($after -join ', ')"
     Write-Host "Refusing to stop or delete strata_drv service or driver store package prior to reboot."

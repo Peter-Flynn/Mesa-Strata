@@ -281,14 +281,8 @@ function Invoke-InstallRollback {
 
     if ($serviceRemainsPresent) {
         try {
-            $cfgRes = Invoke-NativeCapture -Command { & $scExe config strata_drv start= disabled }
-            if ($cfgRes.ExitCode -eq 0) {
-                Write-Host "Rollback disabled boot-start service strata_drv (takes effect on reboot)."
-            } elseif ($cfgRes.ExitCode -eq 1072) {
-                Write-Host "Rollback note: strata_drv service is already marked for deletion on reboot (ERROR_SERVICE_MARKED_FOR_DELETE)."
-            } elseif ($cfgRes.ExitCode -ne 1060) {
-                [Console]::Error.WriteLine("Rollback warning: sc.exe config strata_drv start= disabled failed ($($cfgRes.ExitCode)): $($cfgRes.Lines | Out-String)")
-            }
+            $disableRes = Disable-StrataBootService
+            Write-Host "Rollback: $($disableRes.Detail)"
         } catch {
             [Console]::Error.WriteLine("Rollback warning: failed disabling strata_drv service: $($_.Exception.Message)")
         }

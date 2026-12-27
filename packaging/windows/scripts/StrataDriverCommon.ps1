@@ -6,6 +6,7 @@ if (-not [Environment]::Is64BitProcess) {
 }
 
 $volumeClassSubKey = 'SYSTEM\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}'
+$strataServiceSubKey = 'SYSTEM\CurrentControlSet\Services\strata_drv'
 $scExe = Join-Path (Join-Path $env:SystemRoot 'System32') 'sc.exe'
 $pnputilExe = Join-Path (Join-Path $env:SystemRoot 'System32') 'pnputil.exe'
 
@@ -188,4 +189,107 @@ function Get-StrataDriverPackages {
     }
 
     return ,([string[]]$publishedNames.ToArray())
+}
+
+function Test-IsRegistryKeyDeletedError {
+    param([Parameter(Mandatory = $true)][System.Exception]$Exception)
+    # PowerShell wraps .NET method throws in MethodInvocationException; walk InnerException for
+    # ERROR_KEY_DELETED (raw Win32 1018 on .NET Framework 4.x or HRESULT 0x800703FA = -2147023878 on .NET 8+).
+    $cur = $Exception
+    while ($null -ne $cur) {
+        if ($cur -is [System.IO.IOException] -and ($cur.HResult -eq 1018 -or $cur.HResult -eq -2147023878)) {
+            return $true
+        }
+        $cur = $cur.InnerException
+    }
+    return $false
+}
+
+function Disable-StrataBootService {
+    $cfgRes = Invoke-NativeCapture -Command { & $scExe config strata_drv start= disabled }
+    if ($cfgRes.ExitCode -eq 0) {
+        return [pscustomobject]@{
+            Outcome = 'Disabled'
+            Detail  = 'Disabled boot-start service strata_drv (Start=4; takes effect on reboot).'
+        }
+    }
+    if ($cfgRes.ExitCode -eq 1060) {
+        return [pscustomobject]@{
+            Outcome = 'Absent'
+            Detail  = 'Kernel service strata_drv is not registered.'
+        }
+    }
+    if ($cfgRes.ExitCode -ne 1072) {
+        $output = ($cfgRes.Lines | Out-String).Trim()
+        throw "sc.exe config strata_drv start= disabled failed ($($cfgRes.ExitCode)): $output"
+    }
+
+    # ERROR_SERVICE_MARKED_FOR_DELETE (1072): SCM refuses ChangeServiceConfig when DeleteFlag=1,
+    # leaving Start=0 (SERVICE_BOOT_START). winload.efi ignores DeleteFlag and still loads Start=0
+    # drivers before SCM starts, so write Start=4 (SERVICE_DISABLED) directly to the service key.
+    $keyVanished = $false
+    $svcKey = $null
+    try {
+        $svcKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($strataServiceSubKey, $true)
+        if ($null -eq $svcKey) {
+            $keyVanished = $true
+        } else {
+            $svcKey.SetValue('Start', [int]4, [Microsoft.Win32.RegistryValueKind]::DWord)
+        }
+    } catch {
+        if (Test-IsRegistryKeyDeletedError -Exception $_.Exception) {
+            $keyVanished = $true
+        } else {
+            throw
+        }
+    } finally {
+        if ($null -ne $svcKey) {
+            $svcKey.Close()
+        }
+    }
+
+    if (-not $keyVanished) {
+        $verifyKey = $null
+        try {
+            $verifyKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($strataServiceSubKey, $false)
+            if ($null -eq $verifyKey) {
+                $keyVanished = $true
+            } else {
+                $verifiedStart = $verifyKey.GetValue('Start', $null)
+                if ($null -eq $verifiedStart) {
+                    throw "Post-write verification of HKLM:\$strataServiceSubKey\Start failed: value is missing."
+                }
+                $verifiedKind = $verifyKey.GetValueKind('Start')
+                if ($verifiedKind -ne [Microsoft.Win32.RegistryValueKind]::DWord -or -not ($verifiedStart -is [int]) -or $verifiedStart -ne 4) {
+                    throw "Post-write verification of HKLM:\$strataServiceSubKey\Start failed: expected DWORD 4 (SERVICE_DISABLED), found kind='$verifiedKind' value='$verifiedStart'."
+                }
+            }
+        } catch {
+            if (Test-IsRegistryKeyDeletedError -Exception $_.Exception) {
+                $keyVanished = $true
+            } else {
+                throw
+            }
+        } finally {
+            if ($null -ne $verifyKey) {
+                $verifyKey.Close()
+            }
+        }
+    }
+
+    if ($keyVanished) {
+        $state = [StrataDriverNative]::QueryServiceState('strata_drv')
+        if ($state -ne -1) {
+            throw "HKLM:\$strataServiceSubKey vanished while SCM still reports strata_drv present (state=$state); unable to confirm Start=4 (SERVICE_DISABLED)."
+        }
+        return [pscustomobject]@{
+            Outcome = 'Absent'
+            Detail  = 'Kernel service strata_drv completed pending deletion and is now absent.'
+        }
+    }
+
+    return [pscustomobject]@{
+        Outcome = 'DisabledPendingDelete'
+        Detail  = "Kernel service strata_drv is marked for deletion (ERROR_SERVICE_MARKED_FOR_DELETE); verified HKLM:\$strataServiceSubKey\Start=4 (SERVICE_DISABLED) so winload.efi skips strata_drv.sys on reboot."
+    }
 }
