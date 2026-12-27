@@ -28,7 +28,7 @@ msbuild strata_drv.vcxproj /t:sdv /p:Inputs="/check:*" /p:Configuration=Release 
 
 # 4. CodeQL Windows Driver queries (must-fix + recommended suites)
 codeql database create strata_drv_db --language=cpp --command="msbuild strata_drv.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=false"
-codeql database analyze strata_drv_db windows_driver_recommended.qls --format=sarif-latest --output=strata_drv.sarif
+codeql database analyze strata_drv_db microsoft/windows-drivers:windows-driver-suites/recommended.qls --format=sarif-latest --output=strata_drv.sarif
 ```
 
 ## Signing (External)
@@ -68,7 +68,7 @@ strata.exe driver status
 - **3-strike boot guard:** Three consecutive boots without a healthy `strata-svc` `IOCTL_STRATA_CHECKIN` automatically trip pure passthrough mode (`ErrorControl = 0`, never halting Windows boot). Starting `strata-svc` clears `BootStrikeCount = 0` for the next boot.
 
 ### Safe Uninstall (Strict Order)
-Never delete the `strata_drv` service or binary while `strata_drv` is still listed in `Volume\UpperFilters`:
+Never delete the `strata_drv` service or binary while `strata_drv` is still listed in `Volume\UpperFilters`. For scripted 2-phase removal, use `Uninstall-StrataDriver.ps1` (in `packaging\windows\scripts\` or `%ProgramFiles%\Strata\scripts\`): run without flags before reboot, then rerun with `-Finalize` after reboot. Manual equivalent:
 
 ```powershell
 # 1. Remove ONLY strata_drv from Volume\UpperFilters first (leaving volsnap intact)
@@ -79,10 +79,13 @@ Set-ItemProperty $path -Name UpperFilters -Value ([string[]]$filters)
 # 2. Verify strata_drv is gone and volsnap remains
 (Get-ItemProperty $path).UpperFilters
 
-# 3. Reboot so strata_drv.sys detaches cleanly before deleting the service and Driver Store package
+# 3. Disable boot-start loading so winload.efi skips strata_drv.sys on the next boot
+sc.exe config strata_drv start= disabled
+
+# 4. Reboot so strata_drv.sys detaches cleanly before deleting the service and Driver Store package
 Restart-Computer
 
-# 4. After reboot, delete the service and remove the staged package from the Driver Store
+# 5. After reboot, delete the service and remove the staged package from the Driver Store
 sc.exe delete strata_drv
 pnputil /delete-driver <oemXX.inf>
 ```
