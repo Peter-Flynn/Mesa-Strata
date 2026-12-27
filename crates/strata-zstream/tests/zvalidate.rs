@@ -68,7 +68,12 @@ fn exit_codes_under_seccomp() {
     let make_spill_stream = |objs: &[u64]| {
         use strata_zstream::record::{DRR_SPILL, HEADER, put_u32, put_u64};
         let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "pool/fs@s")).unwrap();
+        let mut last_obj = None;
         for &obj in objs {
+            if last_obj != Some(obj) {
+                w.object(obj, 4096, &[1; 8]).unwrap();
+                last_obj = Some(obj);
+            }
             let mut h = [0u8; HEADER];
             put_u32(&mut h, 0, DRR_SPILL);
             put_u64(&mut h, 8, obj);

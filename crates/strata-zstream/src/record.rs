@@ -96,13 +96,22 @@ pub const DMU_OST_ZVOL: u32 = 3;
 
 pub const DRR_RAW_BYTESWAP: u8 = 1 << 1;
 pub const DRR_OBJECT_SPILL: u8 = 1 << 2;
+pub const DRR_SPILL_UNMODIFIED: u8 = 1 << 2;
 
+pub const ZIO_CHECKSUM_LABEL: u8 = 3;
+pub const ZIO_CHECKSUM_GANG_HEADER: u8 = 4;
+pub const ZIO_CHECKSUM_ZILOG: u8 = 5;
+pub const ZIO_CHECKSUM_ZILOG2: u8 = 9;
+// OpenZFS include/sys/zio.h: per-dnode algorithms are bounded by ZIO_CHECKSUM_LEGACY_FUNCTIONS
+// (ZIO_CHECKSUM_ZILOG2 = 9) and ZIO_COMPRESS_LEGACY_FUNCTIONS (ZIO_COMPRESS_LZ4 = 15).
+pub const ZIO_CHECKSUM_LEGACY_FUNCTIONS: u8 = ZIO_CHECKSUM_ZILOG2;
 pub const ZIO_CHECKSUM_FUNCTIONS: u8 = 15;
 pub const ZIO_COMPRESS_INHERIT: u8 = 0;
 pub const ZIO_COMPRESS_ON: u8 = 1;
 pub const ZIO_COMPRESS_OFF: u8 = 2;
 pub const ZIO_COMPRESS_EMPTY: u8 = 4;
 pub const ZIO_COMPRESS_LZ4: u8 = 15;
+pub const ZIO_COMPRESS_LEGACY_FUNCTIONS: u8 = ZIO_COMPRESS_LZ4;
 pub const ZIO_COMPRESS_ZSTD: u8 = 16;
 pub const ZIO_COMPRESS_FUNCTIONS: u8 = 17;
 
@@ -111,8 +120,9 @@ pub const MAXNAMELEN: usize = 256;
 pub const SPA_MINBLOCKSIZE: u64 = 512;
 pub const SPA_OLD_MAXBLOCKSIZE: u64 = 128 << 10;
 pub const MAX_BLOCK: u64 = 16 << 20;
-// OpenZFS dnode geometry (include/sys/dnode.h): 16 KiB max dnode = 32 x 512 B slots,
+// OpenZFS dnode geometry (include/sys/dnode.h): 16 KiB dnode block = 32 x 512 B slots,
 // 64 B core + 128 B blkptr leaves 16192 B max bonus; object IDs are 48-bit.
+pub const DNODE_BLOCK_SIZE: u64 = 16 << 10;
 pub const DN_MAX_OBJECT: u64 = 1 << 48;
 pub const DN_MIN_SLOTS: u8 = 1;
 pub const DN_MAX_SLOTS: u8 = 32;
@@ -133,6 +143,23 @@ pub fn dmu_ot_is_valid(ot: u32) -> bool {
         return false;
     }
     if ot & 0x80 != 0 { (ot & 0x1f) < DMU_BSWAP_NUMFUNCS } else { ot < DMU_OT_NUMTYPES }
+}
+
+// Excludes ZCHECKSUM_FLAG_EMBEDDED types (LABEL/GANG_HEADER/ZILOG) which corrupt data tails
+// or trip ASSERT(BP_IS_GANG) in zio_checksum_compute(), and >= LEGACY which trips ASSERTs in
+// dmu_object_set_checksum() and EINVAL in dsl_crypto_recv_raw_objset_check().
+pub fn dnode_checksum_is_valid(c: u8) -> bool {
+    c < ZIO_CHECKSUM_LEGACY_FUNCTIONS
+        && !matches!(c, ZIO_CHECKSUM_LABEL | ZIO_CHECKSUM_GANG_HEADER | ZIO_CHECKSUM_ZILOG)
+}
+
+pub fn dnode_compress_is_valid(c: u8) -> bool {
+    c < ZIO_COMPRESS_LEGACY_FUNCTIONS && c != ZIO_COMPRESS_EMPTY
+}
+
+pub fn bp_checksum_is_valid(c: u8) -> bool {
+    c < ZIO_CHECKSUM_FUNCTIONS
+        && !matches!(c, ZIO_CHECKSUM_LABEL | ZIO_CHECKSUM_GANG_HEADER | ZIO_CHECKSUM_ZILOG | ZIO_CHECKSUM_ZILOG2)
 }
 
 /// Mirrors `deduce_nblkptr()` in OpenZFS `dmu_recv.c`: derives the blkptr count

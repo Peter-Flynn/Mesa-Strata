@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hash::{
-    GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
-    block_count, block_len, canonical_hash, group_count, group_hash, valid_block_size, validate_block_range,
+    GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE,
+    MAX_RESTORE_RANGES, block_count, block_len, canonical_hash, group_count, group_hash, valid_block_size,
+    validate_block_range,
 };
 use crate::pipe::ReadOp;
 use crate::{Error, Result};
@@ -86,6 +87,9 @@ pub fn apply_extent<T: RestoreTarget + ?Sized>(
     if hashes.is_empty() {
         return Err(Error::InvalidGeometry("zero-length restore extent".into()));
     }
+    if data.len() > MAX_EXTENT_BYTES {
+        return Err(Error::InvalidGeometry(format!("extent length {} exceeds {MAX_EXTENT_BYTES}", data.len())));
+    }
     let (first_block, n_blocks) = validate_block_range(offset, data.len() as u64, size_bytes, block_size, "extent")?;
     let n_blocks = n_blocks as usize;
     if hashes.len() != n_blocks {
@@ -143,6 +147,9 @@ pub fn apply_discard<T: RestoreTarget + ?Sized>(
     len: u64,
     expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
+    if len > MAX_DISCARD_BYTES {
+        return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
+    }
     let (first_block, n_blocks) = validate_block_range(offset, len, size_bytes, block_size, "discard")?;
     if let Some(exp) = expected_blocks {
         for i in 0..n_blocks {
@@ -629,7 +636,7 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::{MAX_EXTENT_BYTES, MIN_BLOCK_SIZE};
+    use crate::hash::MIN_BLOCK_SIZE;
     use crate::store::BlockStore;
 
     struct MemTarget(Vec<u8>);
@@ -1079,5 +1086,52 @@ mod tests {
             let err = restore_delta(&mut delta_x, &mut dst2).unwrap_err();
             assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("zero-length")), "{err:?}");
         }
+    }
+
+    #[test]
+    fn rejects_oversized_extent_and_discard() {
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        let size = MAX_DISCARD_BYTES + u64::from(bs) * 2;
+
+        struct NoopTarget;
+        impl RestoreTarget for NoopTarget {
+            fn prepare(&mut self, _: u64, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn read_padded(&mut self, _: u64, buf: &mut [u8]) -> Result<()> {
+                buf.fill(0);
+                Ok(())
+            }
+            fn write_at(&mut self, _: u64, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn zero_range(&mut self, _: u64, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn finish(&mut self, _: u64) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut target = NoopTarget;
+        let max_blocks = MAX_EXTENT_BYTES / bs_u;
+        let ok_data = vec![0x55u8; MAX_EXTENT_BYTES];
+        let ok_hash = canonical_hash(&ok_data[..bs_u]);
+        assert_eq!(
+            apply_extent(&mut target, size, bs, 0, &ok_data, &vec![ok_hash; max_blocks], None).unwrap(),
+            max_blocks as u64
+        );
+
+        let over_data = vec![0x55u8; MAX_EXTENT_BYTES + bs_u];
+        let err = apply_extent(&mut target, size, bs, 0, &over_data, &vec![ok_hash; max_blocks + 1], None).unwrap_err();
+        assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("exceeds")), "{err:?}");
+
+        assert_eq!(
+            apply_discard(&mut target, size, bs, 0, MAX_DISCARD_BYTES, None).unwrap(),
+            MAX_DISCARD_BYTES / u64::from(bs)
+        );
+        let err = apply_discard(&mut target, size, bs, 0, MAX_DISCARD_BYTES + u64::from(bs), None).unwrap_err();
+        assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("exceeds")), "{err:?}");
     }
 }

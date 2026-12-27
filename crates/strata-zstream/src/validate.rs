@@ -50,6 +50,15 @@ enum State {
     Done,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActiveObject {
+    id: u64,
+    blksz: u64,
+    maxblkid: u64,
+    has_spill: bool,
+    can_hold_spill: bool,
+}
+
 pub struct Validator {
     expect: Expect,
     state: State,
@@ -59,6 +68,8 @@ pub struct Validator {
     summary: Option<Summary>,
     spill_flag: bool,
     object_range: Option<(u64, u64)>,
+    next_min_object: u64,
+    active_object: Option<ActiveObject>,
     last_spill_object: Option<u64>,
     offset: u64,
 }
@@ -174,13 +185,15 @@ fn validate_crypt_keydata(keys: &NvList) -> Result<(), StreamError> {
     let mdn_nblkptr = req_u64("mdn_nblkptr")?;
     let mdn_maxblkid = req_u64("mdn_maxblkid")?;
 
-    if mdn_checksum >= u64::from(ZIO_CHECKSUM_FUNCTIONS) {
+    if !u8::try_from(mdn_checksum).is_ok_and(dnode_checksum_is_valid) {
         return invalid(format!("crypt_keydata invalid mdn_checksum {mdn_checksum}"));
     }
-    if mdn_compress >= u64::from(ZIO_COMPRESS_FUNCTIONS) || mdn_compress == u64::from(ZIO_COMPRESS_EMPTY) {
+    if !u8::try_from(mdn_compress).is_ok_and(dnode_compress_is_valid) {
         return invalid(format!("crypt_keydata invalid mdn_compress {mdn_compress}"));
     }
-    if !(SPA_MINBLOCKSIZE..=MAX_BLOCK).contains(&mdn_blksz) || !mdn_blksz.is_power_of_two() {
+    // OpenZFS meta-dnode blocks are always DNODE_BLOCK_SIZE (16 KiB); smaller values
+    // cause dnode_hold_impl() to allocate fewer dnc_children than DNODES_PER_BLOCK.
+    if mdn_blksz != DNODE_BLOCK_SIZE {
         return invalid(format!("crypt_keydata invalid mdn_blksz {mdn_blksz}"));
     }
     let Ok(indblkshift) = u8::try_from(mdn_indblkshift) else {
@@ -218,6 +231,8 @@ impl Validator {
             summary: None,
             spill_flag: false,
             object_range: None,
+            next_min_object: 1,
+            active_object: None,
             last_spill_object: None,
             offset: 0,
         }
@@ -388,10 +403,10 @@ impl Validator {
                 if blksz_u64 > SPA_OLD_MAXBLOCKSIZE && feat & FEATURE_LARGE_BLOCKS == 0 {
                     return invalid("DRR_OBJECT block size > 128 KiB requires FEATURE_LARGE_BLOCKS");
                 }
-                if checksumtype >= ZIO_CHECKSUM_FUNCTIONS {
+                if !dnode_checksum_is_valid(checksumtype) {
                     return invalid(format!("DRR_OBJECT invalid checksum type {checksumtype}"));
                 }
-                if compress >= ZIO_COMPRESS_FUNCTIONS || compress == ZIO_COMPRESS_EMPTY {
+                if !dnode_compress_is_valid(compress) {
                     return invalid(format!("DRR_OBJECT invalid compression type {compress}"));
                 }
                 if bonuslen > DN_MAX_BONUSLEN {
@@ -431,17 +446,31 @@ impl Validator {
                         return invalid("DRR_OBJECT multi-slot dnode crosses dnode block boundary");
                     }
                 }
-                let mut max_bonus = slots_bonus
+                let base_max_bonus = slots_bonus
                     .checked_sub((expected_bp - 1) as u32 * BLKPTR_SIZE)
                     .ok_or_else(|| StreamError::Invalid("DRR_OBJECT nblkptr overflows bonus capacity".into()))?;
-                if flags & DRR_OBJECT_SPILL != 0 {
-                    max_bonus = max_bonus
+                let has_spill = flags & DRR_OBJECT_SPILL != 0;
+                let max_bonus = if has_spill {
+                    base_max_bonus
                         .checked_sub(BLKPTR_SIZE)
-                        .ok_or_else(|| StreamError::Invalid("DRR_OBJECT spill incompatible with nblkptr".into()))?;
-                }
-                if (if raw { raw_bonuslen } else { bonuslen }) > max_bonus {
+                        .ok_or_else(|| StreamError::Invalid("DRR_OBJECT spill incompatible with nblkptr".into()))?
+                } else {
+                    base_max_bonus
+                };
+                let bonus_used = if raw { raw_bonuslen } else { bonuslen };
+                if bonus_used > max_bonus {
                     return invalid("DRR_OBJECT bonuslen exceeds dnode bonus capacity");
                 }
+                if object < self.next_min_object {
+                    return invalid(format!(
+                        "DRR_OBJECT {object} out of order or overlaps previous dnode (expected >= {})",
+                        self.next_min_object
+                    ));
+                }
+                let can_hold_spill = base_max_bonus.checked_sub(BLKPTR_SIZE).is_some_and(|cap| bonus_used <= cap);
+                self.next_min_object = object + dn_slots as u64;
+                self.active_object =
+                    Some(ActiveObject { id: object, blksz: blksz_u64, maxblkid, has_spill, can_hold_spill });
                 if raw_bonuslen != 0 { raw_bonuslen as u64 } else { (bonuslen as u64).div_ceil(8) * 8 }
             }
             DRR_WRITE => {
@@ -492,8 +521,30 @@ impl Validator {
                 if !dmu_ot_is_valid(drr_type) {
                     return invalid(format!("DRR_WRITE invalid type {drr_type}"));
                 }
-                if checksumtype >= ZIO_CHECKSUM_FUNCTIONS {
+                if !bp_checksum_is_valid(checksumtype) {
                     return invalid(format!("DRR_WRITE invalid checksumtype {checksumtype}"));
+                }
+                if raw {
+                    // OpenZFS traverse_dnode() + dump_dnode() emit DRR_OBJECT before data blocks on
+                    // full, incremental, and resumed raw sends; flush_write_batch_impl() requires
+                    // logical_size == dn_datablksz to stay on ZIO_FLAG_RAW, and
+                    // dbuf_dirty_lightweight() asserts blkid <= dn_maxblkid.
+                    let Some(active) = self.active_object.filter(|a| a.id == object) else {
+                        return invalid(format!("raw DRR_WRITE for object {object} without preceding DRR_OBJECT"));
+                    };
+                    if logical_size != active.blksz {
+                        return invalid(format!(
+                            "raw DRR_WRITE logical_size {logical_size} != active object blksz {}",
+                            active.blksz
+                        ));
+                    }
+                    let blkid = offset / logical_size;
+                    if blkid > active.maxblkid {
+                        return invalid(format!(
+                            "raw DRR_WRITE blkid {blkid} exceeds active object maxblkid {}",
+                            active.maxblkid
+                        ));
+                    }
                 }
                 if comp != 0 { compressed_size } else { logical_size }
             }
@@ -535,16 +586,32 @@ impl Validator {
                 if etype != 0 {
                     return invalid(format!("DRR_WRITE_EMBEDDED unsupported etype {etype}"));
                 }
+                // OpenZFS 2.4.4 dmu_write_embedded() calls VERIFY0(dmu_buf_hold_noread()), panicking
+                // if the object does not exist; send_do_embed() never splits blocks so length == blksz.
+                let Some(active) = self.active_object.filter(|a| a.id == object) else {
+                    return invalid(format!("DRR_WRITE_EMBEDDED for object {object} without preceding DRR_OBJECT"));
+                };
+                if length != active.blksz {
+                    return invalid(format!(
+                        "DRR_WRITE_EMBEDDED length {length} != active object blksz {}",
+                        active.blksz
+                    ));
+                }
                 (psize as u64).div_ceil(8) * 8
             }
             DRR_SPILL => {
                 let object = u64_at(h, 8);
                 let length = u64_at(h, 16);
+                let flags = h[32];
                 let comp = h[33];
                 let compressed_size = u64_at(h, 40);
                 let drr_type = u32_at(h, 84);
 
                 check_object_id(object, "DRR_SPILL")?;
+                let allowed_flags = if raw { DRR_SPILL_UNMODIFIED | DRR_RAW_BYTESWAP } else { DRR_SPILL_UNMODIFIED };
+                if flags & !allowed_flags != 0 {
+                    return invalid(format!("DRR_SPILL invalid flags {flags:#x}"));
+                }
                 if !dmu_ot_is_valid(drr_type) {
                     return invalid(format!("DRR_SPILL invalid type {drr_type}"));
                 }
@@ -569,6 +636,18 @@ impl Validator {
                     if comp != 0 {
                         return invalid("uncompressed DRR_SPILL has nonzero compressiontype");
                     }
+                }
+                // OpenZFS emits DRR_SPILL only for the active DRR_OBJECT (immediately after via
+                // piggyback_unmodified_spill() or at the end of traverse_dnode()); keep active_object
+                // intact so piggybacked unmodified spills can precede DRR_WRITE records for that object.
+                let Some(active) = self.active_object.filter(|a| a.id == object) else {
+                    return invalid(format!("DRR_SPILL for object {object} without preceding DRR_OBJECT"));
+                };
+                if self.spill_flag && !active.has_spill {
+                    return invalid(format!("DRR_SPILL for object {object} whose DRR_OBJECT lacks DRR_OBJECT_SPILL"));
+                }
+                if !active.can_hold_spill {
+                    return invalid(format!("DRR_SPILL for object {object} whose dnode lacks spill capacity"));
                 }
                 // OpenZFS emits spill records in strictly increasing object order; rejecting
                 // non-increasing object IDs closes the single-stream PR #18861 duplicate-spill
@@ -595,6 +674,7 @@ impl Validator {
                 if firstobj.checked_add(numobjs).is_none() {
                     return invalid("DRR_FREEOBJECTS firstobj + numobjs overflows");
                 }
+                self.active_object = None;
                 0
             }
             DRR_OBJECT_RANGE => {
@@ -612,7 +692,11 @@ impl Validator {
                 if firstobj.checked_add(DNODES_PER_BLOCK).is_none_or(|end| end > DN_MAX_OBJECT) {
                     return invalid("DRR_OBJECT_RANGE exceeds DN_MAX_OBJECT");
                 }
+                if self.object_range.is_some_and(|(prev_first, prev_num)| firstobj < prev_first + prev_num) {
+                    return invalid(format!("DRR_OBJECT_RANGE firstobj {firstobj} out of order or duplicate"));
+                }
                 self.object_range = Some((firstobj, numslots));
+                self.active_object = None;
                 0
             }
             _ => 0,
@@ -771,9 +855,9 @@ mod tests {
             .push("pbkdf2iters", Value::U64(350_000))
             .push("pbkdf2salt", Value::U64(99))
             .push("mdn_checksum", Value::U64(7))
-            .push("mdn_compress", Value::U64(15))
+            .push("mdn_compress", Value::U64(u64::from(ZIO_COMPRESS_OFF)))
             .push("mdn_nlevels", Value::U64(2))
-            .push("mdn_blksz", Value::U64(16384))
+            .push("mdn_blksz", Value::U64(DNODE_BLOCK_SIZE))
             .push("mdn_indblkshift", Value::U64(17))
             .push("mdn_nblkptr", Value::U64(3))
             .push("mdn_maxblkid", Value::U64(10))
@@ -791,6 +875,46 @@ mod tests {
         b.payload = Some(nv);
         b.native_payload = native;
         b
+    }
+
+    fn write_object_range(w: &mut StreamWriter<Vec<u8>>, firstobj: u64) {
+        let mut r = [0u8; HEADER];
+        put_u32(&mut r, 0, DRR_OBJECT_RANGE);
+        put_u64(&mut r, 8, firstobj);
+        put_u64(&mut r, 16, DNODES_PER_BLOCK);
+        put_u64(&mut r, 24, 77);
+        w.raw_record(r, &[]).unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_raw_object(
+        w: &mut StreamWriter<Vec<u8>>,
+        object: u64,
+        bonustype: u32,
+        bonuslen: u32,
+        blksz: u32,
+        dn_slots: u8,
+        flags: u8,
+        nblkptr: u8,
+        maxblkid: u64,
+    ) {
+        let raw_bonuslen = bonuslen.div_ceil(8) * 8;
+        let mut o = [0u8; HEADER];
+        put_u32(&mut o, 0, DRR_OBJECT);
+        put_u64(&mut o, 8, object);
+        put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+        put_u32(&mut o, 20, bonustype);
+        put_u32(&mut o, 24, blksz);
+        put_u32(&mut o, 28, bonuslen);
+        o[34] = dn_slots;
+        o[35] = flags;
+        put_u32(&mut o, 36, raw_bonuslen);
+        put_u64(&mut o, 40, 77);
+        o[48] = DN_MAX_INDBLKSHIFT;
+        o[49] = if maxblkid < u64::from(nblkptr) { 1 } else { 2 };
+        o[50] = nblkptr;
+        put_u64(&mut o, 56, maxblkid);
+        w.raw_record(o, &vec![0u8; raw_bonuslen as usize]).unwrap();
     }
 
     fn run(bytes: &[u8], expect: Expect, chunk: usize) -> Result<(Vec<u8>, Summary), StreamError> {
@@ -881,6 +1005,7 @@ mod tests {
     #[test]
     fn rejects_non_raw_spill_overflow_and_duplicate_spill() {
         let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.object(1, 4096, &[1; 8]).unwrap();
         let mut h = [0u8; HEADER];
         put_u32(&mut h, 0, DRR_SPILL);
         put_u64(&mut h, 8, 1);
@@ -893,7 +1018,12 @@ mod tests {
 
         let make_spills = |objs: &[u64]| {
             let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            let mut last = None;
             for &obj in objs {
+                if last.is_none_or(|p| obj > p) {
+                    w.object(obj, 4096, &[1; 8]).unwrap();
+                    last = Some(obj);
+                }
                 let mut h = [0u8; HEADER];
                 put_u32(&mut h, 0, DRR_SPILL);
                 put_u64(&mut h, 8, obj);
@@ -922,6 +1052,8 @@ mod tests {
             (516, ZIO_COMPRESS_OFF, 516, false),
         ] {
             let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+            write_object_range(&mut w, 0);
+            write_raw_object(&mut w, 1, DMU_OT_SA, 8, 4096, 1, DRR_OBJECT_SPILL, 1, 0);
             let mut h = [0u8; HEADER];
             put_u32(&mut h, 0, DRR_SPILL);
             put_u64(&mut h, 8, 1);
@@ -933,6 +1065,7 @@ mod tests {
             assert_eq!(run(&w.end().unwrap(), allow.clone(), 256).is_ok(), ok, "len={len} comp={comp} csize={csize}");
         }
         let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.object(1, 4096, &[1; 8]).unwrap();
         let mut h = [0u8; HEADER];
         put_u32(&mut h, 0, DRR_SPILL);
         put_u64(&mut h, 8, 1);
@@ -956,12 +1089,7 @@ mod tests {
             b.features |= FEATURE_LARGE_DNODE;
             let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
             if with_range {
-                let mut r = [0u8; HEADER];
-                put_u32(&mut r, 0, DRR_OBJECT_RANGE);
-                put_u64(&mut r, 8, 0);
-                put_u64(&mut r, 16, 32);
-                put_u64(&mut r, 24, 77);
-                w.raw_record(r, &[]).unwrap();
+                write_object_range(&mut w, 0);
             }
             let mut o = [0u8; HEADER];
             put_u32(&mut o, 0, DRR_OBJECT);
@@ -1049,6 +1177,10 @@ mod tests {
             let mut b = if raw_mode { raw_begin(true) } else { Begin::new(77, 0, "p/f@s") };
             b.features |= FEATURE_LZ4;
             let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            if raw_mode {
+                write_object_range(&mut w, 0);
+                write_raw_object(&mut w, 1, DMU_OT_NONE, 0, 4096, 1, 0, 3, 1);
+            }
             let mut h = [0u8; HEADER];
             put_u32(&mut h, 0, DRR_WRITE);
             put_u64(&mut h, 8, 1);
@@ -1109,6 +1241,9 @@ mod tests {
             let mut b = Begin::new(77, 0, "p/f@s");
             b.features |= FEATURE_LZ4;
             let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            if length >= SPA_MINBLOCKSIZE && length.is_multiple_of(SPA_MINBLOCKSIZE) {
+                w.object(1, length as u32, &[1; 8]).unwrap();
+            }
             let mut h = [0u8; HEADER];
             put_u32(&mut h, 0, DRR_WRITE_EMBEDDED);
             put_u64(&mut h, 8, 1);
@@ -1162,12 +1297,7 @@ mod tests {
     fn raw_object_geometry_and_capacity_checks() {
         let make = |blksz: u32, nlevels: u8, indblkshift: u8, maxblkid: u64| {
             let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
-            let mut r = [0u8; HEADER];
-            put_u32(&mut r, 0, DRR_OBJECT_RANGE);
-            put_u64(&mut r, 8, 0);
-            put_u64(&mut r, 16, 32);
-            put_u64(&mut r, 24, 77);
-            w.raw_record(r, &[]).unwrap();
+            write_object_range(&mut w, 0);
             let mut o = [0u8; HEADER];
             put_u32(&mut o, 0, DRR_OBJECT);
             put_u64(&mut o, 8, 1);
@@ -1221,7 +1351,7 @@ mod tests {
         }
         let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
 
-        // Valid baseline, deep tree (nlevels=7/8), and exact capacity boundary pass.
+        // Valid baseline, deep tree (nlevels=7/8), exact capacity boundary, and legacy algorithms pass.
         run(&with_mdn(&|_| {}), allow.clone(), 128).unwrap();
         run(
             &with_mdn(&|k| {
@@ -1245,15 +1375,17 @@ mod tests {
             &with_mdn(&|k| {
                 set_u64(k, "mdn_nlevels", 1);
                 set_u64(k, "mdn_maxblkid", 2);
+                set_u64(k, "mdn_checksum", 8);
+                set_u64(k, "mdn_compress", 14);
             }),
             allow.clone(),
             128,
         )
         .unwrap();
 
-        // Invalid mdn_* values and missing required fields are rejected.
+        // Invalid mdn_* values (non-16K mdn_blksz, embedded/non-legacy algorithms, geometry) are rejected.
         type Patch = fn(&mut NvList);
-        let bad_cases: [(&str, Patch); 10] = [
+        let bad_cases: [(&str, Patch); 19] = [
             ("mdn_nlevels=0", |k| set_u64(k, "mdn_nlevels", 0)),
             ("mdn_nlevels>max", |k| set_u64(k, "mdn_nlevels", u64::from(DN_MAX_LEVELS) + 1)),
             ("l1_cap_exceeded", |k| {
@@ -1265,15 +1397,236 @@ mod tests {
                 set_u64(k, "mdn_indblkshift", 12);
                 set_u64(k, "mdn_maxblkid", 96);
             }),
+            ("mdn_blksz_512", |k| set_u64(k, "mdn_blksz", 512)),
+            ("mdn_blksz_4096", |k| set_u64(k, "mdn_blksz", 4096)),
+            ("mdn_blksz_32768", |k| set_u64(k, "mdn_blksz", 32768)),
             ("mdn_blksz_non_pow2", |k| set_u64(k, "mdn_blksz", 1536)),
             ("mdn_indblkshift_0", |k| set_u64(k, "mdn_indblkshift", 0)),
             ("mdn_nblkptr_2", |k| set_u64(k, "mdn_nblkptr", 2)),
-            ("mdn_checksum_oob", |k| set_u64(k, "mdn_checksum", u64::from(ZIO_CHECKSUM_FUNCTIONS))),
+            ("mdn_checksum_label", |k| set_u64(k, "mdn_checksum", u64::from(ZIO_CHECKSUM_LABEL))),
+            ("mdn_checksum_gang", |k| set_u64(k, "mdn_checksum", u64::from(ZIO_CHECKSUM_GANG_HEADER))),
+            ("mdn_checksum_zilog", |k| set_u64(k, "mdn_checksum", u64::from(ZIO_CHECKSUM_ZILOG))),
+            ("mdn_checksum_zilog2", |k| set_u64(k, "mdn_checksum", u64::from(ZIO_CHECKSUM_ZILOG2))),
+            ("mdn_checksum_blake3", |k| set_u64(k, "mdn_checksum", 14)),
             ("mdn_compress_empty", |k| set_u64(k, "mdn_compress", u64::from(ZIO_COMPRESS_EMPTY))),
+            ("mdn_compress_lz4", |k| set_u64(k, "mdn_compress", u64::from(ZIO_COMPRESS_LZ4))),
+            ("mdn_compress_zstd", |k| set_u64(k, "mdn_compress", u64::from(ZIO_COMPRESS_ZSTD))),
             ("mdn_missing", |k| k.0.retain(|(n, _)| n != "mdn_maxblkid")),
         ];
         for (label, patch) in bad_cases {
             assert!(run(&with_mdn(&patch), allow.clone(), 128).is_err(), "{label}");
+        }
+    }
+
+    #[test]
+    fn dnode_algorithm_and_object_ordering_checks() {
+        let make_obj_alg = |cksum: u8, comp: u8| {
+            let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, DMU_OT_NONE);
+            put_u32(&mut o, 24, 4096);
+            o[32] = cksum;
+            o[33] = comp;
+            o[34] = 1;
+            put_u64(&mut o, 40, 77);
+            w.raw_record(o, &[]).unwrap();
+            w.end().unwrap()
+        };
+        for c in [0, 1, 2, 6, 7, 8] {
+            run(&make_obj_alg(c, 0), ex(0), 128).unwrap();
+        }
+        for c in [ZIO_CHECKSUM_LABEL, ZIO_CHECKSUM_GANG_HEADER, ZIO_CHECKSUM_ZILOG, ZIO_CHECKSUM_ZILOG2, 10, 11, 14] {
+            assert!(run(&make_obj_alg(c, 0), ex(0), 128).is_err(), "obj checksum {c}");
+        }
+        for c in [0, 1, 2, 3, 14] {
+            run(&make_obj_alg(0, c), ex(0), 128).unwrap();
+        }
+        for c in [ZIO_COMPRESS_EMPTY, ZIO_COMPRESS_LZ4, ZIO_COMPRESS_ZSTD] {
+            assert!(run(&make_obj_alg(0, c), ex(0), 128).is_err(), "obj compress {c}");
+        }
+
+        // DRR_WRITE still accepts non-legacy dataset checksums (e.g. BLAKE3=14) while rejecting embedded ones.
+        let make_write_cksum = |cksum: u8| {
+            let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            w.object(1, 4096, &[]).unwrap();
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_WRITE);
+            put_u64(&mut h, 8, 1);
+            put_u32(&mut h, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u64(&mut h, 32, 4096);
+            put_u64(&mut h, 40, 77);
+            h[48] = cksum;
+            w.raw_record(h, &[0u8; 4096]).unwrap();
+            w.end().unwrap()
+        };
+        run(&make_write_cksum(14), ex(0), 256).unwrap();
+        for c in [ZIO_CHECKSUM_LABEL, ZIO_CHECKSUM_GANG_HEADER, ZIO_CHECKSUM_ZILOG, ZIO_CHECKSUM_ZILOG2] {
+            assert!(run(&make_write_cksum(c), ex(0), 256).is_err(), "write checksum {c}");
+        }
+
+        // Monotonic non-overlapping DRR_OBJECT ordering (including multi-slot spans).
+        let make_objs = |pairs: &[(u64, u8)]| {
+            let mut b = Begin::new(77, 0, "p/f@s");
+            b.features |= FEATURE_LARGE_DNODE;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            for &(obj, slots) in pairs {
+                let mut o = [0u8; HEADER];
+                put_u32(&mut o, 0, DRR_OBJECT);
+                put_u64(&mut o, 8, obj);
+                put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+                put_u32(&mut o, 20, DMU_OT_NONE);
+                put_u32(&mut o, 24, 4096);
+                o[34] = slots;
+                put_u64(&mut o, 40, 77);
+                w.raw_record(o, &[]).unwrap();
+            }
+            w.end().unwrap()
+        };
+        run(&make_objs(&[(4, 3), (7, 1)]), ex(0), 128).unwrap();
+        assert!(run(&make_objs(&[(5, 1), (5, 1)]), ex(0), 128).is_err());
+        assert!(run(&make_objs(&[(5, 1), (4, 1)]), ex(0), 128).is_err());
+        assert!(run(&make_objs(&[(4, 3), (6, 1)]), ex(0), 128).is_err());
+
+        // Monotonic non-duplicate DRR_OBJECT_RANGE ordering.
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        for ranges in [(&[0u64, 32][..], true), (&[0, 0][..], false), (&[32, 0][..], false)] {
+            let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+            for &first in ranges.0 {
+                write_object_range(&mut w, first);
+            }
+            assert_eq!(run(&w.end().unwrap(), allow.clone(), 128).is_ok(), ranges.1, "ranges={:?}", ranges.0);
+        }
+    }
+
+    #[test]
+    fn spill_raw_write_and_embedded_object_binding() {
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+
+        // Valid resumed raw stream with DRR_OBJECT re-emitted before piggybacked unmodified DRR_SPILL and DRR_WRITEs.
+        {
+            let mut b = raw_begin(true);
+            b.features |= FEATURE_RESUMING;
+            b.payload.as_mut().unwrap().push("resume_object", Value::U64(40)).push("resume_offset", Value::U64(4096));
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            write_object_range(&mut w, 32);
+            write_raw_object(&mut w, 40, DMU_OT_SA, 8, 4096, 1, DRR_OBJECT_SPILL, 1, 2);
+            let mut sp = [0u8; HEADER];
+            put_u32(&mut sp, 0, DRR_SPILL);
+            put_u64(&mut sp, 8, 40);
+            put_u64(&mut sp, 16, 512);
+            put_u64(&mut sp, 24, 77);
+            sp[32] = DRR_SPILL_UNMODIFIED;
+            sp[33] = ZIO_COMPRESS_OFF;
+            put_u64(&mut sp, 40, 512);
+            w.raw_record(sp, &[0u8; 512]).unwrap();
+            for off in [4096u64, 8192] {
+                let mut wh = [0u8; HEADER];
+                put_u32(&mut wh, 0, DRR_WRITE);
+                put_u64(&mut wh, 8, 40);
+                put_u32(&mut wh, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+                put_u64(&mut wh, 24, off);
+                put_u64(&mut wh, 32, 4096);
+                put_u64(&mut wh, 40, 77);
+                wh[50] = ZIO_COMPRESS_OFF;
+                put_u64(&mut wh, 96, 4096);
+                w.raw_record(wh, &[0u8; 4096]).unwrap();
+            }
+            let (_, sum) = run(&w.end().unwrap(), allow.clone(), 256).unwrap();
+            assert_eq!(sum.resume, Some((40, 4096)));
+        }
+
+        // DRR_SPILL without preceding DRR_OBJECT, after FREEOBJECTS, missing DRR_OBJECT_SPILL, or lacking capacity.
+        let spill_hdr = |obj: u64, raw_mode: bool| {
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_SPILL);
+            put_u64(&mut h, 8, obj);
+            put_u64(&mut h, 16, 512);
+            put_u64(&mut h, 24, 77);
+            if raw_mode {
+                h[33] = ZIO_COMPRESS_OFF;
+                put_u64(&mut h, 40, 512);
+            }
+            h
+        };
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.raw_record(spill_hdr(1, false), &[0u8; 512]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.object(1, 4096, &[1; 8]).unwrap();
+        w.freeobjects(1, 1).unwrap();
+        w.raw_record(spill_hdr(1, false), &[0u8; 512]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        // BEGIN has DRR_FLAG_SPILL_BLOCK, but DRR_OBJECT omits DRR_OBJECT_SPILL.
+        let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+        write_object_range(&mut w, 0);
+        write_raw_object(&mut w, 1, DMU_OT_SA, 8, 4096, 1, 0, 1, 0);
+        w.raw_record(spill_hdr(1, true), &[0u8; 512]).unwrap();
+        assert!(run(&w.end().unwrap(), allow.clone(), 256).is_err());
+
+        // BEGIN omits DRR_FLAG_SPILL_BLOCK, but dnode has no spill room (NONE/0 -> nblkptr=3, or SA/200).
+        for (bonustype, bonuslen) in [(DMU_OT_NONE, 0u32), (DMU_OT_SA, 200)] {
+            let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, bonustype);
+            put_u32(&mut o, 24, 4096);
+            put_u32(&mut o, 28, bonuslen);
+            o[34] = 1;
+            put_u64(&mut o, 40, 77);
+            w.raw_record(o, &vec![0u8; (bonuslen as usize).div_ceil(8) * 8]).unwrap();
+            w.raw_record(spill_hdr(1, false), &[0u8; 512]).unwrap();
+            assert!(run(&w.end().unwrap(), ex(0), 256).is_err(), "bt={bonustype} bl={bonuslen}");
+        }
+
+        // Raw DRR_WRITE rejects missing DRR_OBJECT, mismatched logical_size, and blkid > maxblkid.
+        let make_raw_write = |with_obj: bool, obj_blksz: u32, maxblkid: u64, off: u64, lsize: u64| {
+            let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+            if with_obj {
+                write_object_range(&mut w, 0);
+                write_raw_object(&mut w, 1, DMU_OT_NONE, 0, obj_blksz, 1, 0, 3, maxblkid);
+            }
+            let mut wh = [0u8; HEADER];
+            put_u32(&mut wh, 0, DRR_WRITE);
+            put_u64(&mut wh, 8, 1);
+            put_u32(&mut wh, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u64(&mut wh, 24, off);
+            put_u64(&mut wh, 32, lsize);
+            put_u64(&mut wh, 40, 77);
+            wh[50] = ZIO_COMPRESS_OFF;
+            put_u64(&mut wh, 96, lsize);
+            w.raw_record(wh, &vec![0u8; lsize as usize]).unwrap();
+            w.end().unwrap()
+        };
+        assert!(run(&make_raw_write(false, 4096, 1, 0, 4096), allow.clone(), 256).is_err());
+        assert!(run(&make_raw_write(true, 16384, 1, 0, 4096), allow.clone(), 256).is_err());
+        assert!(run(&make_raw_write(true, 4096, 1, 8192, 4096), allow.clone(), 256).is_err());
+        run(&make_raw_write(true, 4096, 1, 4096, 4096), allow, 256).unwrap();
+
+        // DRR_WRITE_EMBEDDED rejects missing DRR_OBJECT and length != active.blksz.
+        for (with_obj, obj_blksz, ok) in [(false, 512, false), (true, 4096, false), (true, 512, true)] {
+            let mut b = Begin::new(77, 0, "p/f@s");
+            b.features |= FEATURE_LZ4;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            if with_obj {
+                w.object(1, obj_blksz, &[1; 8]).unwrap();
+            }
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_WRITE_EMBEDDED);
+            put_u64(&mut h, 8, 1);
+            put_u64(&mut h, 24, 512);
+            put_u64(&mut h, 32, 77);
+            h[40] = ZIO_COMPRESS_LZ4;
+            put_u32(&mut h, 48, 512);
+            put_u32(&mut h, 52, 13);
+            w.raw_record(h, &[0u8; 16]).unwrap();
+            assert_eq!(run(&w.end().unwrap(), ex(0), 256).is_ok(), ok, "with_obj={with_obj} blksz={obj_blksz}");
         }
     }
 }
