@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use strata_blockio::hash::canonical_hash;
 use strata_proto::local::{sanitize_bounded, sanitize_text};
 use strata_proto::msg::{SnapshotInfo, SourceInfo};
 use strata_proto::names::check_name;
@@ -72,6 +73,52 @@ impl PersistedFileIdentity {
     }
 }
 
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+// Separates server/target identity (`target_hash`) from per-source capture options (`opts_hash`)
+// so offline option edits clear incremental CBT while preserving schedule history, whereas target,
+// server, or missing-stamp changes fail closed and reset full persisted state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceConfigStamp {
+    pub target_hash: [u8; 16],
+    pub opts_hash: [u8; 16],
+}
+
+impl SourceConfigStamp {
+    pub fn compute(cfg: &SvcConfig, src: &SourceConfig) -> anyhow::Result<Self> {
+        let spk = cfg.server_pubkey()?;
+        let target_key = src.normalized_target_key()?;
+
+        let mut target_buf = Vec::new();
+        target_buf.extend_from_slice(b"strata-src-target-v1\0");
+        push_len_prefixed(&mut target_buf, cfg.server.as_bytes());
+        push_len_prefixed(&mut target_buf, &spk.0);
+        push_len_prefixed(&mut target_buf, cfg.name.as_bytes());
+        push_len_prefixed(&mut target_buf, target_key.as_bytes());
+
+        let mut opts_buf = Vec::new();
+        opts_buf.extend_from_slice(b"strata-src-opts-v1\0");
+        opts_buf.extend_from_slice(&src.resolved_block_size().to_le_bytes());
+        opts_buf.extend_from_slice(&(src.exclude_globs.len() as u64).to_le_bytes());
+        for glob in &src.exclude_globs {
+            push_len_prefixed(&mut opts_buf, glob.as_bytes());
+        }
+
+        Ok(Self { target_hash: canonical_hash(&target_buf), opts_hash: canonical_hash(&opts_buf) })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    Unchanged,
+    ClearOpts,
+    ResetTarget,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SuccessRecord {
     pub snapshot: String,
@@ -79,6 +126,7 @@ pub struct SuccessRecord {
     pub cbt: Option<PersistedCbtState>,
     pub partition_cbt: BTreeMap<String, PersistedCbtState>,
     pub last_file_identity: Option<PersistedFileIdentity>,
+    pub config_stamp: Option<SourceConfigStamp>,
     pub now_unix: i64,
 }
 
@@ -97,6 +145,8 @@ pub struct PersistedSourceState {
     pub partition_cbt: BTreeMap<String, PersistedCbtState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_file_identity: Option<PersistedFileIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_stamp: Option<SourceConfigStamp>,
 }
 
 impl PersistedSourceState {
@@ -107,6 +157,7 @@ impl PersistedSourceState {
             && self.cbt.is_none()
             && self.partition_cbt.is_empty()
             && self.last_file_identity.is_none()
+            && self.config_stamp.is_none()
     }
 
     pub fn record_success(&mut self, rec: SuccessRecord) {
@@ -116,6 +167,37 @@ impl PersistedSourceState {
         self.cbt = rec.cbt;
         self.partition_cbt = rec.partition_cbt;
         self.last_file_identity = rec.last_file_identity;
+        self.config_stamp = rec.config_stamp;
+    }
+
+    fn clear_incremental_state(&mut self, new_stamp: SourceConfigStamp) {
+        self.cbt = None;
+        self.partition_cbt.clear();
+        self.last_file_identity = None;
+        if self.last_run_unix.is_none() && self.last_snapshot.is_none() && self.last_mode.is_none() {
+            self.config_stamp = None;
+        } else {
+            self.config_stamp = Some(new_stamp);
+        }
+    }
+
+    pub fn reconcile_with_config(&mut self, cfg: &SvcConfig, src: &SourceConfig) -> anyhow::Result<ReconcileOutcome> {
+        let expected = SourceConfigStamp::compute(cfg, src)?;
+        if self.is_empty() {
+            return Ok(ReconcileOutcome::Unchanged);
+        }
+        match self.config_stamp {
+            Some(stamp) if stamp == expected => Ok(ReconcileOutcome::Unchanged),
+            Some(stamp) if stamp.target_hash == expected.target_hash => {
+                self.clear_incremental_state(expected);
+                Ok(ReconcileOutcome::ClearOpts)
+            }
+            // Absent `config_stamp` or changed `target_hash` fails closed to a full reset.
+            None | Some(_) => {
+                *self = Self::default();
+                Ok(ReconcileOutcome::ResetTarget)
+            }
+        }
     }
 }
 
@@ -283,25 +365,45 @@ impl ServiceState {
         Self::with_persisted(cfg, &PersistedScheduleState::default(), now_unix)
     }
 
-    pub fn with_persisted(cfg: SvcConfig, persisted: &PersistedScheduleState, _now_unix: i64) -> anyhow::Result<Self> {
+    pub fn with_persisted(cfg: SvcConfig, persisted: &PersistedScheduleState, now_unix: i64) -> anyhow::Result<Self> {
+        Ok(Self::with_persisted_reconciled(cfg, persisted, now_unix)?.0)
+    }
+
+    pub fn with_persisted_reconciled(
+        cfg: SvcConfig,
+        persisted: &PersistedScheduleState,
+        _now_unix: i64,
+    ) -> anyhow::Result<(Self, Vec<String>)> {
         cfg.validate()?;
         let mut next_identity = 1u64;
         let mut sources = BTreeMap::new();
+        let mut invalidated = Vec::new();
         for (name, src) in &cfg.sources {
-            let prev = persisted.sources.get(name).cloned().unwrap_or_default();
+            let mut prev = persisted.sources.get(name).cloned().unwrap_or_default();
+            if prev.reconcile_with_config(&cfg, src)? != ReconcileOutcome::Unchanged {
+                invalidated.push(name.clone());
+            }
             let id = next_identity;
             next_identity = next_identity.wrapping_add(1);
             let st = SourceRuntimeStatus::new(name.clone(), src.clone(), prev, id, None);
             sources.insert(name.clone(), st);
         }
-        Ok(Self {
-            cfg: Some(cfg),
-            sources,
-            running_sources: BTreeSet::new(),
-            next_identity,
-            recent_events: VecDeque::new(),
-            cbt_hub: Arc::new(VolumeCbtHub::new()),
-        })
+        for name in persisted.sources.keys() {
+            if !cfg.sources.contains_key(name) {
+                invalidated.push(name.clone());
+            }
+        }
+        Ok((
+            Self {
+                cfg: Some(cfg),
+                sources,
+                running_sources: BTreeSet::new(),
+                next_identity,
+                recent_events: VecDeque::new(),
+                cbt_hub: Arc::new(VolumeCbtHub::new()),
+            },
+            invalidated,
+        ))
     }
 
     pub fn cbt_hub(&self) -> Arc<VolumeCbtHub> {
@@ -445,12 +547,14 @@ impl ServiceState {
         matched
     }
 
-    pub fn record_success(&mut self, source: &str, run_identity: u64, rec: SuccessRecord) -> bool {
+    pub fn record_success(&mut self, source: &str, run_identity: u64, mut rec: SuccessRecord) -> bool {
         let matched = self.finish_run_prefix(source, run_identity);
+        let cfg = self.cfg.as_ref();
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
             st.progress = None;
             if matched {
+                rec.config_stamp = cfg.and_then(|c| SourceConfigStamp::compute(c, &st.config).ok());
                 st.persisted.record_success(rec);
                 st.last_error = None;
                 st.busy_attempts = 0;
@@ -537,9 +641,7 @@ impl ServiceState {
                         prev.persisted = PersistedSourceState::default();
                         prev.added_at_unix = Some(now_unix);
                     } else if opts_changed {
-                        prev.persisted.cbt = None;
-                        prev.persisted.partition_cbt.clear();
-                        prev.persisted.last_file_identity = None;
+                        prev.persisted.clear_incremental_state(SourceConfigStamp::compute(&new_cfg, src)?);
                     }
                     if server_changed || target_changed || opts_changed {
                         prev.last_error = None;
@@ -557,7 +659,10 @@ impl ServiceState {
                 }
                 None => {
                     let id = self.alloc_identity();
-                    let prev_persisted = persisted.and_then(|p| p.sources.get(name)).cloned().unwrap_or_default();
+                    let mut prev_persisted = persisted.and_then(|p| p.sources.get(name)).cloned().unwrap_or_default();
+                    if prev_persisted.reconcile_with_config(&new_cfg, src)? != ReconcileOutcome::Unchanged {
+                        invalidated_sources.push(name.clone());
+                    }
                     let added_at = if prev_persisted.last_run_unix.is_some() { None } else { Some(now_unix) };
                     let mut fresh = SourceRuntimeStatus::new(name.clone(), src.clone(), prev_persisted, id, added_at);
                     fresh.running = self.running_sources.contains(name);
@@ -567,6 +672,13 @@ impl ServiceState {
             next_sources.insert(name.clone(), st);
         }
         invalidated_sources.extend(self.sources.keys().cloned());
+        if let Some(p) = persisted {
+            for name in p.sources.keys() {
+                if !new_cfg.sources.contains_key(name) && !self.sources.contains_key(name) {
+                    invalidated_sources.push(name.clone());
+                }
+            }
+        }
         if server_changed {
             self.cbt_hub.clear_all();
         } else {
@@ -1084,6 +1196,7 @@ mod win_daemon {
                                     cbt: out.cbt_state.clone(),
                                     partition_cbt: out.partition_cbt.clone(),
                                     last_file_identity: out.file_identity,
+                                    config_stamp: None,
                                     now_unix: now,
                                 },
                             );
@@ -1475,8 +1588,17 @@ mod win_daemon {
                         (PersistedScheduleState::default(), true)
                     }
                 };
+                let state_dir = cfg.state_dir.clone();
                 let src_count = cfg.sources.len();
-                let mut st = ServiceState::with_persisted(cfg, &persisted, now)?;
+                let (mut st, invalidated) = ServiceState::with_persisted_reconciled(cfg, &persisted, now)?;
+                if !unreadable && !invalidated.is_empty() {
+                    for src in &invalidated {
+                        delete_extent_map(&state_dir, src);
+                    }
+                    if let Err(e) = st.persisted_state().save_atomic(&state_dir) {
+                        logger.warn(&format!("failed to persist reconciled schedule state on startup: {e:#}"));
+                    }
+                }
                 st.record_event(
                     now,
                     None,
@@ -2016,6 +2138,7 @@ mod tests {
             SuccessRecord {
                 snapshot: "strata-20261220T010000Z-g1".into(),
                 mode: Some("cbt".into()),
+                config_stamp: Some(SourceConfigStamp::compute(&cfg, &cfg.sources["sys"]).unwrap()),
                 now_unix: 9_000,
                 ..Default::default()
             },
@@ -2403,5 +2526,208 @@ mod tests {
         let (_, data_id2) = st.try_begin_run("data").unwrap();
         st.record_error("data", data_id2, "transient".into(), 50_005);
         assert_eq!(st.due_sources(50_010), vec!["fast"]);
+    }
+
+    #[test]
+    fn offline_config_changes_reconcile_across_restart_and_standby() {
+        let mut cfg = sample_config();
+        cfg.sources.insert(
+            "sysdisk".into(),
+            SourceConfig {
+                volume: None,
+                disk: Some("system".into()),
+                file: None,
+                interval: "1h".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
+        cfg.sources.insert(
+            "vmimg".into(),
+            SourceConfig {
+                volume: None,
+                disk: None,
+                file: Some(r"D:\VMs\dev.vhdx".into()),
+                interval: "1h".into(),
+                stale_after: None,
+                exclude_globs: vec![],
+                block_size: None,
+            },
+        );
+
+        let cbt = PersistedCbtState {
+            continuity_id: [0x55; 16],
+            server_gen: 7,
+            head_snapshot: Some("strata-20261220T050000Z-g7".into()),
+            next_epoch_id: 8,
+        };
+        let part_cbt = BTreeMap::from([("p3_os".to_string(), cbt.clone())]);
+        let file_id =
+            PersistedFileIdentity { volume_serial: 0x1122_3344, file_index: 0x5566_7788, file_size: 8_388_608 };
+
+        let mut st = ServiceState::new(cfg.clone(), 30_000).unwrap();
+        let (_, sys_id) = st.try_begin_run("sys").unwrap();
+        st.record_success(
+            "sys",
+            sys_id,
+            SuccessRecord {
+                snapshot: "strata-20261220T050000Z-g7".into(),
+                mode: Some("cbt".into()),
+                cbt: Some(cbt.clone()),
+                now_unix: 30_100,
+                ..Default::default()
+            },
+        );
+        let (_, disk_id) = st.try_begin_run("sysdisk").unwrap();
+        st.record_success(
+            "sysdisk",
+            disk_id,
+            SuccessRecord {
+                snapshot: "strata-20261220T050000Z-g7".into(),
+                mode: Some("cbt".into()),
+                partition_cbt: part_cbt.clone(),
+                now_unix: 30_100,
+                ..Default::default()
+            },
+        );
+        let (_, vm_id) = st.try_begin_run("vmimg").unwrap();
+        st.record_success(
+            "vmimg",
+            vm_id,
+            SuccessRecord {
+                snapshot: "strata-20261220T050000Z-g7".into(),
+                mode: Some("cbt".into()),
+                cbt: Some(cbt.clone()),
+                last_file_identity: Some(file_id),
+                now_unix: 30_100,
+                ..Default::default()
+            },
+        );
+        let persisted = st.persisted_state();
+        assert_eq!(
+            persisted.sources["sys"].config_stamp,
+            Some(SourceConfigStamp::compute(&cfg, &cfg.sources["sys"]).unwrap())
+        );
+
+        // Canonical-equivalent config formatting and interval changes keep stamps identical.
+        let mut equiv_cfg = cfg.clone();
+        let hex_part = equiv_cfg.server_pubkey.strip_prefix("ed25519:").unwrap().to_ascii_uppercase();
+        equiv_cfg.server_pubkey = format!("  ed25519:{hex_part}  ");
+        equiv_cfg.sources.get_mut("sys").unwrap().volume = Some("c:".into());
+        equiv_cfg.sources.get_mut("sys").unwrap().interval = "30m".into();
+        equiv_cfg.sources.get_mut("sys").unwrap().block_size = Some(65_536);
+        equiv_cfg.sources.get_mut("vmimg").unwrap().file = Some(r"\\?\d:/vms/DEV.VHDX".into());
+        let (restarted_equiv, inv_equiv) =
+            ServiceState::with_persisted_reconciled(equiv_cfg, &persisted, 30_200).unwrap();
+        assert!(inv_equiv.is_empty());
+        assert_eq!(restarted_equiv.source("sys").unwrap().persisted.cbt.as_ref(), Some(&cbt));
+        assert_eq!(restarted_equiv.source("vmimg").unwrap().persisted.last_file_identity, Some(file_id));
+
+        // Length-prefixing separates glob boundaries (`["a", "bc"]` != `["ab", "c"]`).
+        let mut g1 = cfg.sources["sys"].clone();
+        g1.exclude_globs = vec!["a".into(), "bc".into()];
+        let mut g2 = cfg.sources["sys"].clone();
+        g2.exclude_globs = vec!["ab".into(), "c".into()];
+        assert_ne!(
+            SourceConfigStamp::compute(&cfg, &g1).unwrap().opts_hash,
+            SourceConfigStamp::compute(&cfg, &g2).unwrap().opts_hash
+        );
+
+        // Offline exclude_globs / block_size edits clear CBT & file identity while preserving schedule
+        // history across both service restart and Standby activation.
+        let mut opts_cfg = cfg.clone();
+        opts_cfg.sources.get_mut("sys").unwrap().exclude_globs = vec![r"Temp\*".into()];
+        opts_cfg.sources.get_mut("sysdisk").unwrap().exclude_globs = vec![r"Cache\*".into()];
+        opts_cfg.sources.get_mut("vmimg").unwrap().block_size = Some(131_072);
+
+        let (restarted_opts, inv_opts) =
+            ServiceState::with_persisted_reconciled(opts_cfg.clone(), &persisted, 30_200).unwrap();
+        assert_eq!(inv_opts, vec!["sys".to_string(), "sysdisk".to_string(), "vmimg".to_string()]);
+        let mut standby_opts = ServiceState::standby();
+        let sb_inv_opts =
+            standby_opts.reload_config_with_persisted(opts_cfg.clone(), Some(&persisted), 30_200).unwrap();
+        assert_eq!(
+            sb_inv_opts.invalidated_sources,
+            vec!["sys".to_string(), "sysdisk".to_string(), "vmimg".to_string()]
+        );
+
+        for svc in [&restarted_opts, &standby_opts] {
+            for name in ["sys", "sysdisk", "vmimg"] {
+                let p = &svc.source(name).unwrap().persisted;
+                assert_eq!(p.cbt, None);
+                assert!(p.partition_cbt.is_empty());
+                assert_eq!(p.last_file_identity, None);
+                assert_eq!(p.last_run_unix, Some(30_100));
+                assert_eq!(p.last_snapshot.as_deref(), Some("strata-20261220T050000Z-g7"));
+                assert_eq!(p.last_mode.as_deref(), Some("cbt"));
+                assert_eq!(
+                    p.config_stamp,
+                    Some(SourceConfigStamp::compute(&opts_cfg, &opts_cfg.sources[name]).unwrap())
+                );
+            }
+        }
+
+        // Offline target change resets full persisted state across both restart and Standby activation.
+        let mut retarget_cfg = cfg.clone();
+        retarget_cfg.sources.get_mut("sys").unwrap().volume = Some(r"F:\".into());
+        retarget_cfg.sources.get_mut("vmimg").unwrap().file = Some(r"D:\VMs\other.vhdx".into());
+        let (restarted_target, inv_target) =
+            ServiceState::with_persisted_reconciled(retarget_cfg.clone(), &persisted, 30_200).unwrap();
+        assert_eq!(inv_target, vec!["sys".to_string(), "vmimg".to_string()]);
+        assert!(restarted_target.source("sys").unwrap().persisted.is_empty());
+        assert!(restarted_target.source("vmimg").unwrap().persisted.is_empty());
+        assert_eq!(restarted_target.source("sysdisk").unwrap().persisted.partition_cbt, part_cbt);
+
+        let mut standby_target = ServiceState::standby();
+        let sb_inv_target =
+            standby_target.reload_config_with_persisted(retarget_cfg, Some(&persisted), 30_200).unwrap();
+        assert_eq!(sb_inv_target.invalidated_sources, vec!["sys".to_string(), "vmimg".to_string()]);
+        assert!(standby_target.source("sys").unwrap().persisted.is_empty());
+        assert_eq!(standby_target.source("sys").unwrap().added_at_unix, Some(30_200));
+        assert!(standby_target.source("vmimg").unwrap().persisted.is_empty());
+        assert_eq!(standby_target.source("sysdisk").unwrap().persisted.partition_cbt, part_cbt);
+
+        // Offline server / pubkey / client-name change resets every source's persisted state.
+        let mut srv_cfg = cfg.clone();
+        srv_cfg.server = "backup2.lan:7420".into();
+        let (restarted_srv, inv_srv) =
+            ServiceState::with_persisted_reconciled(srv_cfg.clone(), &persisted, 30_200).unwrap();
+        assert_eq!(inv_srv, vec!["sys".to_string(), "sysdisk".to_string(), "vmimg".to_string()]);
+        let mut standby_srv = ServiceState::standby();
+        let sb_inv_srv = standby_srv.reload_config_with_persisted(srv_cfg, Some(&persisted), 30_200).unwrap();
+        assert_eq!(sb_inv_srv.invalidated_sources, vec!["sys".to_string(), "sysdisk".to_string(), "vmimg".to_string()]);
+        for svc in [&restarted_srv, &standby_srv] {
+            for name in ["sys", "sysdisk", "vmimg"] {
+                assert!(svc.source(name).unwrap().persisted.is_empty());
+            }
+        }
+
+        // Missing `config_stamp` on non-empty persisted state fails closed to ResetTarget,
+        // while empty persisted state stays Unchanged.
+        assert_eq!(
+            PersistedSourceState::default().reconcile_with_config(&cfg, &cfg.sources["sys"]).unwrap(),
+            ReconcileOutcome::Unchanged
+        );
+        let mut unstamped = persisted;
+        unstamped.sources.get_mut("sys").unwrap().config_stamp = None;
+        let mut direct_unstamped = unstamped.sources["sys"].clone();
+        assert_eq!(
+            direct_unstamped.reconcile_with_config(&cfg, &cfg.sources["sys"]).unwrap(),
+            ReconcileOutcome::ResetTarget
+        );
+        assert!(direct_unstamped.is_empty());
+
+        let (restarted_unstamped, inv_unstamped) =
+            ServiceState::with_persisted_reconciled(cfg.clone(), &unstamped, 30_200).unwrap();
+        assert_eq!(inv_unstamped, vec!["sys".to_string()]);
+        assert!(restarted_unstamped.source("sys").unwrap().persisted.is_empty());
+        assert_eq!(restarted_unstamped.source("vmimg").unwrap().persisted.last_file_identity, Some(file_id));
+
+        let mut standby_unstamped = ServiceState::standby();
+        let sb_inv_unstamped = standby_unstamped.reload_config_with_persisted(cfg, Some(&unstamped), 30_200).unwrap();
+        assert_eq!(sb_inv_unstamped.invalidated_sources, vec!["sys".to_string()]);
+        assert!(standby_unstamped.source("sys").unwrap().persisted.is_empty());
+        assert_eq!(standby_unstamped.source("vmimg").unwrap().persisted.last_file_identity, Some(file_id));
     }
 }

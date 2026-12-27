@@ -758,7 +758,7 @@ mod win_cli {
         RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, canonical_file_key, normalize_disk_selector,
         normalize_volume, parse_restore_target,
     };
-    use strata_svc::daemon::{PersistedScheduleState, SuccessRecord};
+    use strata_svc::daemon::{PersistedScheduleState, ReconcileOutcome, SourceConfigStamp, SuccessRecord};
     use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverStatusSnapshot};
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::restore::{
@@ -937,7 +937,9 @@ mod win_cli {
         dpapi::ensure_protected_dir(&cfg.state_dir)?;
 
         let seed = if cfg.key_file.exists() {
-            load_seed_file(&cfg.key_file)?
+            dpapi::load_key_file(&cfg.key_file).context(
+                "loading existing DPAPI key file (strata-svc requires machine-DPAPI keys, not plaintext ed25519-priv files)",
+            )?
         } else {
             let fresh = Ed25519Seed::generate();
             dpapi::save_key_file(&cfg.key_file, &fresh)?;
@@ -1153,14 +1155,29 @@ mod win_cli {
         }
 
         let cfg = SvcConfig::load(config_path)?;
+        let src_cfg = cfg.source(&source)?;
+        let config_stamp = SourceConfigStamp::compute(&cfg, src_cfg)?;
         let seed = load_seed_file(&cfg.key_file)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
         let _com = ComGuard::init()?;
 
+        let svc_stopped_before = !pipe::pipe_exists(ADMIN_PIPE_NAME);
         let (prev_cbt, prev_part_cbt, prev_file_identity) = match PersistedScheduleState::load(&cfg.state_dir) {
             Ok(st) => match st.sources.get(&source) {
-                Some(s) => (s.cbt.clone(), s.partition_cbt.clone(), s.last_file_identity),
+                Some(s) => {
+                    let mut reconciled = s.clone();
+                    let outcome = reconciled.reconcile_with_config(&cfg, src_cfg)?;
+                    if outcome != ReconcileOutcome::Unchanged {
+                        log::info!(
+                            "standalone backup for {source}: persisted state invalidated ({outcome:?}); forcing full resync"
+                        );
+                        if svc_stopped_before {
+                            strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
+                        }
+                    }
+                    (reconciled.cbt, reconciled.partition_cbt, reconciled.last_file_identity)
+                }
                 None => (None, BTreeMap::new(), None),
             },
             Err(e) => {
@@ -1183,7 +1200,7 @@ mod win_cli {
         };
         let cbt_hub = VolumeCbtHub::new();
 
-        let out = match cfg.source(&source)?.target()? {
+        let out = match src_cfg.target()? {
             SourceTarget::Volume(_) => {
                 backup_volume_source_with(&cfg, &source, &cbt_hub, prev_cbt, &cancel, None, |prepared| {
                     with_direct_session(&conn, Arc::clone(&cancel), |session| {
@@ -1237,6 +1254,7 @@ mod win_cli {
                         cbt: out.cbt_state.clone(),
                         partition_cbt: out.partition_cbt.clone(),
                         last_file_identity: out.file_identity,
+                        config_stamp: Some(config_stamp),
                         now_unix: unix_now(),
                     },
                 );
