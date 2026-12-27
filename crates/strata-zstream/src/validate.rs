@@ -429,9 +429,9 @@ impl Validator {
                 if !dmu_ot_is_valid(bonustype) || dmu_ot_is_internal(bonustype) {
                     return invalid(format!("DRR_OBJECT invalid bonustype {bonustype}"));
                 }
+                // Matches dnode_reallocate(): omits MOS-only (DMU_OTN_UINT64_METADATA, 0).
                 let bonus_ok = (bonustype == DMU_OT_NONE && bonuslen == 0)
                     || (bonustype == DMU_OT_SA && bonuslen == 0)
-                    || (bonustype == DMU_OTN_UINT64_METADATA && bonuslen == 0)
                     || (bonustype != DMU_OT_NONE && bonuslen != 0);
                 if !bonus_ok {
                     return invalid(format!("DRR_OBJECT bonustype {bonustype} incompatible with bonuslen {bonuslen}"));
@@ -471,8 +471,15 @@ impl Validator {
                 if flags & !allowed_flags != 0 {
                     return invalid(format!("DRR_OBJECT invalid flags {flags:#x}"));
                 }
-                if flags & DRR_OBJECT_SPILL != 0 && !self.spill_flag {
+                let has_spill = flags & DRR_OBJECT_SPILL != 0;
+                if has_spill && !self.spill_flag {
                     return invalid("DRR_OBJECT spill flag without BEGIN DRR_FLAG_SPILL_BLOCK");
+                }
+                // Only DMU_OT_SA objects hold spill blocks in ZFS/ZVOL datasets (MOS redaction lists
+                // are never sent). dmu_write_policy() uses dn_bonustype as the spill BP type, so a
+                // non-SA unencrypted bonustype with a compressed raw DRR_SPILL trips arc_write_ready().
+                if has_spill && bonustype != DMU_OT_SA {
+                    return invalid(format!("DRR_OBJECT spill requires DMU_OT_SA bonustype (got {bonustype})"));
                 }
                 if raw {
                     if raw_bonuslen < bonuslen {
@@ -502,7 +509,6 @@ impl Validator {
                 let base_max_bonus = slots_bonus
                     .checked_sub((expected_bp - 1) as u32 * BLKPTR_SIZE)
                     .ok_or_else(|| StreamError::Invalid("DRR_OBJECT nblkptr overflows bonus capacity".into()))?;
-                let has_spill = flags & DRR_OBJECT_SPILL != 0;
                 let max_bonus = if has_spill {
                     base_max_bonus
                         .checked_sub(BLKPTR_SIZE)
@@ -520,7 +526,8 @@ impl Validator {
                         self.next_min_object
                     ));
                 }
-                let can_hold_spill = base_max_bonus.checked_sub(BLKPTR_SIZE).is_some_and(|cap| bonus_used <= cap);
+                let can_hold_spill = bonustype == DMU_OT_SA
+                    && base_max_bonus.checked_sub(BLKPTR_SIZE).is_some_and(|cap| bonus_used <= cap);
                 self.next_min_object = object + dn_slots as u64;
                 self.active_object = Some(ActiveObject {
                     id: object,
@@ -753,7 +760,7 @@ impl Validator {
                     return invalid(format!("DRR_SPILL for object {object} whose DRR_OBJECT lacks DRR_OBJECT_SPILL"));
                 }
                 if !active.can_hold_spill {
-                    return invalid(format!("DRR_SPILL for object {object} whose dnode lacks spill capacity"));
+                    return invalid(format!("DRR_SPILL for object {object} whose dnode cannot hold a spill block"));
                 }
                 // OpenZFS emits spill records in strictly increasing object order; rejecting
                 // non-increasing object IDs closes the single-stream PR #18861 duplicate-spill
@@ -1329,7 +1336,7 @@ mod tests {
         // bonustype=SA -> deduced nblkptr=1, max_bonus = 320 - 128 = 192.
         run(&make_non_raw_spill(DMU_OT_SA, 192), ex(0), 128).unwrap();
         assert!(run(&make_non_raw_spill(DMU_OT_SA, 200), ex(0), 128).is_err());
-        // bonustype=NONE, bonuslen=0 -> deduced nblkptr=3 (64 B left < 128 B spill ptr).
+        // Non-SA bonustype is refused for DRR_OBJECT_SPILL.
         assert!(run(&make_non_raw_spill(DMU_OT_NONE, 0), ex(0), 128).is_err());
     }
 
@@ -1733,7 +1740,7 @@ mod tests {
         w.raw_record(spill_hdr(1, true), &[0u8; 512]).unwrap();
         assert!(run(&w.end().unwrap(), allow.clone(), 256).is_err());
 
-        // BEGIN omits DRR_FLAG_SPILL_BLOCK, but dnode has no spill room (NONE/0 -> nblkptr=3, or SA/200).
+        // BEGIN omits DRR_FLAG_SPILL_BLOCK, but dnode cannot hold a spill (non-SA or SA/200).
         for (bonustype, bonuslen) in [(DMU_OT_NONE, 0u32), (DMU_OT_SA, 200)] {
             let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
             let mut o = [0u8; HEADER];
@@ -2309,5 +2316,130 @@ mod tests {
         put_u32(&mut sp, 84, DMU_OT_SA);
         w.raw_record(sp, &make_sa_buf(512, 504, ZFS_PROJID, false)).unwrap();
         run(&w.end().unwrap(), allow, 64).unwrap();
+    }
+
+    #[test]
+    fn rejects_non_sa_spill_and_mos_uint64_metadata_zero_bonus() {
+        const DMU_OTN_UINT64_METADATA: u32 = 0xc3;
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+
+        let make_non_raw = |ost: u32,
+                            begin_spill: bool,
+                            bonustype: u32,
+                            bonuslen: u32,
+                            dn_slots: u8,
+                            obj_flags: u8,
+                            with_spill: bool| {
+            let mut b = Begin::new(77, 0, "p/f@s");
+            b.objset_type = ost;
+            b.features |= FEATURE_LARGE_DNODE;
+            if begin_spill {
+                b.flags |= DRR_FLAG_SPILL_BLOCK;
+            }
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, bonustype);
+            put_u32(&mut o, 24, 4096);
+            put_u32(&mut o, 28, bonuslen);
+            o[34] = dn_slots;
+            o[35] = obj_flags;
+            put_u64(&mut o, 40, 77);
+            w.raw_record(o, &vec![0u8; (bonuslen as usize).div_ceil(8) * 8]).unwrap();
+            if with_spill {
+                let mut sp = [0u8; HEADER];
+                put_u32(&mut sp, 0, DRR_SPILL);
+                put_u64(&mut sp, 8, 1);
+                put_u64(&mut sp, 16, 512);
+                put_u64(&mut sp, 24, 77);
+                put_u32(&mut sp, 84, DMU_OT_SA);
+                w.raw_record(sp, &[0u8; 512]).unwrap();
+            }
+            w.end().unwrap()
+        };
+
+        // Non-SA DRR_OBJECT_SPILL rejected even with 2-slot dnodes (ample bonus room).
+        for (ost, bt, bl) in [
+            (DMU_OST_ZFS, DMU_OT_NONE, 0u32),
+            (DMU_OST_ZVOL, DMU_OT_ZNODE, 192),
+            (DMU_OST_ZFS, DMU_OT_ZNODE, ZFS_OLD_ZNODE_PHYS_SIZE),
+        ] {
+            let s = make_non_raw(ost, true, bt, bl, 2, DRR_OBJECT_SPILL, false);
+            assert!(
+                matches!(run(&s, ex(0), 128), Err(StreamError::Invalid(m)) if m.contains("DMU_OT_SA")),
+                "DRR_OBJECT_SPILL ost={ost} bt={bt} bl={bl}"
+            );
+        }
+        run(&make_non_raw(DMU_OST_ZFS, true, DMU_OT_SA, 192, 2, DRR_OBJECT_SPILL, false), ex(0), 128).unwrap();
+
+        // Non-SA DRR_SPILL without BEGIN DRR_FLAG_SPILL_BLOCK rejected even with 2-slot dnodes.
+        for (ost, bt, bl) in [
+            (DMU_OST_ZFS, DMU_OT_NONE, 0u32),
+            (DMU_OST_ZVOL, DMU_OT_ZNODE, 192),
+            (DMU_OST_ZFS, DMU_OT_ZNODE, ZFS_OLD_ZNODE_PHYS_SIZE),
+        ] {
+            run(&make_non_raw(ost, false, bt, bl, 2, 0, false), ex(0), 128).unwrap();
+            let s = make_non_raw(ost, false, bt, bl, 2, 0, true);
+            assert!(
+                matches!(run(&s, ex(0), 128), Err(StreamError::Invalid(m)) if m.contains("cannot hold a spill block")),
+                "DRR_SPILL without flag ost={ost} bt={bt} bl={bl}"
+            );
+        }
+        run(&make_non_raw(DMU_OST_ZFS, false, DMU_OT_SA, 192, 2, 0, true), ex(0), 128).unwrap();
+
+        // Compressed raw DRR_SPILL on non-SA bonustype rejected (with or without DRR_OBJECT_SPILL).
+        let make_raw_comp_spill = |bonustype: u32, bonuslen: u32, obj_flags: u8| {
+            let mut b = raw_begin(true);
+            b.features |= FEATURE_LARGE_DNODE;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            write_object_range(&mut w, 0);
+            let nb = deduce_nblkptr(bonustype, bonuslen, 2);
+            write_raw_object(&mut w, 1, bonustype, bonuslen, 4096, 2, obj_flags, nb, 0);
+            let mut sp = [0u8; HEADER];
+            put_u32(&mut sp, 0, DRR_SPILL);
+            put_u64(&mut sp, 8, 1);
+            put_u64(&mut sp, 16, 1024);
+            put_u64(&mut sp, 24, 77);
+            sp[33] = ZIO_COMPRESS_LZ4;
+            put_u64(&mut sp, 40, 512);
+            put_u32(&mut sp, 84, DMU_OT_SA);
+            w.raw_record(sp, &[0u8; 512]).unwrap();
+            w.end().unwrap()
+        };
+        for (bt, bl) in [(DMU_OT_NONE, 0u32), (DMU_OT_ZNODE, 192)] {
+            assert!(
+                matches!(
+                    run(&make_raw_comp_spill(bt, bl, DRR_OBJECT_SPILL), allow.clone(), 128),
+                    Err(StreamError::Invalid(m)) if m.contains("DMU_OT_SA")
+                ),
+                "raw spill flag bt={bt} bl={bl}"
+            );
+            assert!(run(&make_raw_comp_spill(bt, bl, 0), allow.clone(), 128).is_err(), "raw spill bt={bt} bl={bl}");
+        }
+        run(&make_raw_comp_spill(DMU_OT_SA, 8, DRR_OBJECT_SPILL), allow.clone(), 128).unwrap();
+
+        // MOS-only (DMU_OTN_UINT64_METADATA, 0) rejected on both non-raw and raw streams.
+        assert!(matches!(
+            run(&make_non_raw(DMU_OST_ZFS, false, DMU_OTN_UINT64_METADATA, 0, 1, 0, false), ex(0), 128),
+            Err(StreamError::Invalid(m)) if m.contains("incompatible with bonuslen")
+        ));
+        run(&make_non_raw(DMU_OST_ZFS, false, DMU_OT_SA, 0, 1, 0, false), ex(0), 128).unwrap();
+        run(&make_non_raw(DMU_OST_ZFS, false, DMU_OTN_UINT64_METADATA, 8, 1, 0, false), ex(0), 128).unwrap();
+
+        let make_raw_bonus = |bonustype: u32, bonuslen: u32| {
+            let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+            write_object_range(&mut w, 0);
+            let nb = deduce_nblkptr(bonustype, bonuslen, 1);
+            write_raw_object(&mut w, 1, bonustype, bonuslen, 4096, 1, 0, nb, 0);
+            w.end().unwrap()
+        };
+        assert!(matches!(
+            run(&make_raw_bonus(DMU_OTN_UINT64_METADATA, 0), allow.clone(), 128),
+            Err(StreamError::Invalid(m)) if m.contains("incompatible with bonuslen")
+        ));
+        run(&make_raw_bonus(DMU_OT_SA, 0), allow.clone(), 128).unwrap();
+        run(&make_raw_bonus(DMU_OTN_UINT64_METADATA, 8), allow, 128).unwrap();
     }
 }

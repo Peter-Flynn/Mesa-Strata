@@ -95,8 +95,6 @@ pub const DMU_OT_NUMTYPES: u32 = 54;
 pub const DMU_BSWAP_DNODE: u32 = 5;
 pub const DMU_BSWAP_OBJSET: u32 = 6;
 pub const DMU_BSWAP_NUMFUNCS: u32 = 10;
-// DMU_OT(DMU_BSWAP_UINT64=3, metadata=1, encrypted=0) = 0x80 | 0x40 | 3.
-pub const DMU_OTN_UINT64_METADATA: u32 = 0xc3;
 
 // OpenZFS include/sys/zfs_sa.h, zfs_znode.h, sa_impl.h: zpl_get_file_info() reads
 // znode_phys_t (264 B) for DMU_OT_ZNODE and sa_hdr_phys_t (8 B, SA_MAGIC, hdrsize <= 504 B)
