@@ -26,9 +26,8 @@ use crate::ipc::{
     write_local_frame,
 };
 
-fn msg_to_wresp(m: Msg) -> WResp {
+fn unexpected_reply_wresp(m: Msg) -> WResp {
     match m {
-        Msg::Busy { retry_after_ms } => WResp::Busy { retry_after_ms },
         Msg::Error { code, message } => WResp::error(code, message),
         other => WResp::error(ErrorCode::Internal, format!("unexpected reply from server: {other:?}")),
     }
@@ -54,35 +53,65 @@ fn abort_wresp(res: strata_proto::Result<()>) -> WResp {
     }
 }
 
-fn call_server<C: Read + Write>(ctl: &mut C, s: &mut Session, msg: &Msg) -> anyhow::Result<Option<Msg>> {
+enum CallOutcome {
+    Reply(Msg),
+    RemoteErr,
+    Closed,
+}
+
+fn call_server<C: Read + Write>(ctl: &mut C, s: &mut Session, msg: &Msg) -> anyhow::Result<CallOutcome> {
     match s.call_or_recover(msg) {
-        Ok(reply) => Ok(Some(reply)),
+        Ok(reply) => Ok(CallOutcome::Reply(reply)),
         Err(e) => {
+            let remote = matches!(e, strata_proto::Error::Remote { .. });
             send_msg(ctl, &proto_err_wresp(e))?;
-            Ok(None)
+            Ok(if remote { CallOutcome::RemoteErr } else { CallOutcome::Closed })
         }
     }
 }
 
-fn send_block_ready<C: Read + Write>(ctl: &mut C, reply: Msg) -> anyhow::Result<bool> {
+fn call_rpc<C: Read + Write>(
+    ctl: &mut C,
+    sess: &mut Option<Session>,
+    msg: &Msg,
+    on_reply: impl FnOnce(&mut C, Msg) -> anyhow::Result<Result<bool, Msg>>,
+) -> anyhow::Result<()> {
+    let s = sess.as_mut().expect("caller checked sess.is_some()");
+    match call_server(ctl, s, msg)? {
+        CallOutcome::Reply(reply) => match on_reply(ctl, reply)? {
+            Ok(true) => {}
+            Ok(false) => *sess = None,
+            Err(unexpected) => {
+                *sess = None;
+                send_msg(ctl, &unexpected_reply_wresp(unexpected))?;
+            }
+        },
+        CallOutcome::RemoteErr => {}
+        CallOutcome::Closed => *sess = None,
+    }
+    Ok(())
+}
+
+fn send_block_ready<C: Read + Write>(ctl: &mut C, reply: Msg) -> anyhow::Result<Result<bool, Msg>> {
     match reply {
         Msg::Ready { server_gen, head, in_progress, .. } => {
             let resp = WResp::BlockReady { server_gen, head_snapshot: head.map(|h| h.name), in_progress };
             match resp.encode() {
                 Ok(buf) => {
                     write_local_frame(ctl, &buf)?;
-                    Ok(true)
+                    Ok(Ok(true))
                 }
                 Err(e) => {
                     send_msg(ctl, &WResp::error(ErrorCode::Internal, format!("invalid Ready from server: {e}")))?;
-                    Ok(false)
+                    Ok(Ok(false))
                 }
             }
         }
-        other => {
-            send_msg(ctl, &msg_to_wresp(other))?;
-            Ok(true)
+        Msg::Busy { retry_after_ms } => {
+            send_msg(ctl, &WResp::Busy { retry_after_ms })?;
+            Ok(Ok(true))
         }
+        other => Ok(Err(other)),
     }
 }
 
@@ -112,13 +141,19 @@ fn connect_and_auth<C: Read + Write>(
     .map_err(|e| (e.error_code(), format!("handshake with {server}: {e:#}")))
 }
 
+enum HashRangeOutcome {
+    Ok,
+    RemoteErr,
+    Closed,
+}
+
 fn forward_hash_range<C: Read + Write>(
     ctl: &mut C,
     s: &mut Session,
     start_index: u64,
     count: u32,
     mut build_msg: impl FnMut(u64, u32) -> Msg,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<HashRangeOutcome> {
     let mut cur = start_index;
     let mut rem = count;
     // Always forward `count == 0` probes so async server write errors surface via `recover_pipe_err`.
@@ -127,8 +162,10 @@ fn forward_hash_range<C: Read + Write>(
         first = false;
         let chunk = rem.min(MAX_CLIENT_HASH_RANGE);
         let msg = build_msg(cur, chunk);
-        let Some(reply) = call_server(ctl, s, &msg)? else {
-            return Ok(false);
+        let reply = match call_server(ctl, s, &msg)? {
+            CallOutcome::Reply(reply) => reply,
+            CallOutcome::RemoteErr => return Ok(HashRangeOutcome::RemoteErr),
+            CallOutcome::Closed => return Ok(HashRangeOutcome::Closed),
         };
         match reply {
             Msg::HashRangeReply { hashes } => {
@@ -140,7 +177,7 @@ fn forward_hash_range<C: Read + Write>(
                             format!("server returned {} hashes for request of {chunk}", hashes.len()),
                         ),
                     )?;
-                    return Ok(false);
+                    return Ok(HashRangeOutcome::Closed);
                 }
                 let got = hashes.len() as u32;
                 for piece in hashes.chunks(HASH_CHUNK_MAX) {
@@ -153,13 +190,13 @@ fn forward_hash_range<C: Read + Write>(
                 }
             }
             other => {
-                send_msg(ctl, &msg_to_wresp(other))?;
-                return Ok(false);
+                send_msg(ctl, &unexpected_reply_wresp(other))?;
+                return Ok(HashRangeOutcome::Closed);
             }
         }
     }
     send_msg(ctl, &WResp::ListEnd)?;
-    Ok(true)
+    Ok(HashRangeOutcome::Ok)
 }
 
 fn handle_hash_range<C: Read + Write>(
@@ -170,7 +207,7 @@ fn handle_hash_range<C: Read + Write>(
     level: u8,
     start_index: u64,
     count: u32,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<HashRangeOutcome> {
     forward_hash_range(ctl, s, start_index, count, |cur, chunk| Msg::HashRange {
         source: source.clone(),
         snapshot: snapshot.clone(),
@@ -190,7 +227,7 @@ fn handle_hash_partition_range<C: Read + Write>(
     level: u8,
     start_index: u64,
     count: u32,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<HashRangeOutcome> {
     forward_hash_range(ctl, s, start_index, count, |cur, chunk| Msg::HashPartitionRange {
         source: source.clone(),
         snapshot: snapshot.clone(),
@@ -203,21 +240,17 @@ fn handle_hash_partition_range<C: Read + Write>(
 
 fn handle_select_partition<C: Read + Write>(
     ctl: &mut C,
-    s: &mut Session,
+    sess: &mut Option<Session>,
     part: String,
     geometry: BlockGeometry,
-) -> anyhow::Result<bool> {
-    match call_server(ctl, s, &Msg::SelectPartition { part, geometry })? {
-        Some(Msg::PartitionReady { in_progress }) => {
+) -> anyhow::Result<()> {
+    call_rpc(ctl, sess, &Msg::SelectPartition { part, geometry }, |ctl, reply| match reply {
+        Msg::PartitionReady { in_progress } => {
             send_msg(ctl, &WResp::PartitionReady { in_progress })?;
-            Ok(true)
+            Ok(Ok(true))
         }
-        Some(other) => {
-            send_msg(ctl, &msg_to_wresp(other))?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+        other => Ok(Err(other)),
+    })
 }
 
 enum DataChannel<'a, D> {
@@ -382,7 +415,7 @@ where
                                     cv.notify_all();
                                 }
                                 Ok(other) => {
-                                    st.set_fatal(msg_to_wresp(other));
+                                    st.set_fatal(unexpected_reply_wresp(other));
                                     fatal_now = true;
                                 }
                                 Err(e) => {
@@ -434,8 +467,9 @@ where
                             return Ok(BlockWriteExit::Closed);
                         }
                         match handle_hash_range(ctl, st.sess, source, snapshot, level, start_index, count) {
-                            Ok(true) => {}
-                            Ok(false) => {
+                            Ok(HashRangeOutcome::Ok) => {}
+                            // Mid-stream HashRange errors abort the server block writer and clear parent `in_block_write`.
+                            Ok(HashRangeOutcome::RemoteErr | HashRangeOutcome::Closed) => {
                                 st.failed = true;
                                 return Ok(BlockWriteExit::Closed);
                             }
@@ -525,7 +559,7 @@ where
                             Ok(other) => {
                                 st.failed = true;
                                 drop(st);
-                                send_msg(ctl, &msg_to_wresp(other))?;
+                                send_msg(ctl, &unexpected_reply_wresp(other))?;
                                 return Ok(BlockWriteExit::Closed);
                             }
                             Err(e) => {
@@ -576,8 +610,10 @@ fn handle_restore_stream<C: Read + Write, D: Read + Write>(
     s: &mut Session,
     begin_msg: &Msg,
 ) -> anyhow::Result<bool> {
-    let Some(reply) = call_server(ctl, s, begin_msg)? else {
-        return Ok(false);
+    let reply = match call_server(ctl, s, begin_msg)? {
+        CallOutcome::Reply(reply) => reply,
+        CallOutcome::RemoteErr => return Ok(true),
+        CallOutcome::Closed => return Ok(false),
     };
     match reply {
         Msg::BlockRestoreReady { size_bytes, block_size } => {
@@ -621,7 +657,7 @@ fn handle_restore_stream<C: Read + Write, D: Read + Write>(
                     // because the long-lived `data` pipe stays open across requests.
                     let _ = ReadOp::Done.write_to(data);
                     let _ = data.flush();
-                    send_msg(ctl, &msg_to_wresp(other))?;
+                    send_msg(ctl, &unexpected_reply_wresp(other))?;
                     Ok(false)
                 }
                 Err(e) => {
@@ -632,9 +668,13 @@ fn handle_restore_stream<C: Read + Write, D: Read + Write>(
                 }
             }
         }
-        other => {
-            send_msg(ctl, &msg_to_wresp(other))?;
+        Msg::Busy { retry_after_ms } => {
+            send_msg(ctl, &WResp::Busy { retry_after_ms })?;
             Ok(true)
+        }
+        other => {
+            send_msg(ctl, &unexpected_reply_wresp(other))?;
+            Ok(false)
         }
     }
 }
@@ -693,14 +733,14 @@ where
                 break;
             }
             other => {
-                let Some(s) = sess.as_mut() else {
+                if sess.is_none() {
                     send_msg(ctl, &WResp::error(ErrorCode::Internal, "network session already closed"))?;
                     break;
-                };
+                }
                 match other {
                     WReq::Init { .. } | WReq::AuthSignature { .. } => unreachable!(),
-                    WReq::ListSources => match call_server(ctl, s, &Msg::ListSources)? {
-                        Some(Msg::Sources(v)) => {
+                    WReq::ListSources => call_rpc(ctl, &mut sess, &Msg::ListSources, |ctl, reply| match reply {
+                        Msg::Sources(v) => {
                             if v.len() > MAX_LIST_SOURCES {
                                 send_msg(
                                     ctl,
@@ -709,41 +749,43 @@ where
                                         format!("server returned {} sources (max {MAX_LIST_SOURCES})", v.len()),
                                     ),
                                 )?;
-                                sess = None;
+                                Ok(Ok(false))
                             } else {
                                 for i in v {
                                     send_msg(ctl, &WResp::Source(i))?;
                                 }
                                 send_msg(ctl, &WResp::ListEnd)?;
+                                Ok(Ok(true))
                             }
                         }
-                        Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
-                        None => sess = None,
-                    },
-                    WReq::ListSnapshots { source } => match call_server(ctl, s, &Msg::ListSnapshots { source })? {
-                        Some(Msg::Snapshots(v)) => {
-                            if v.len() > MAX_LIST_SNAPSHOTS {
-                                send_msg(
-                                    ctl,
-                                    &WResp::error(
-                                        ErrorCode::Internal,
-                                        format!("server returned {} snapshots (max {MAX_LIST_SNAPSHOTS})", v.len()),
-                                    ),
-                                )?;
-                                sess = None;
-                            } else {
-                                for i in v {
-                                    send_msg(ctl, &WResp::Snapshot(i))?;
+                        other => Ok(Err(other)),
+                    })?,
+                    WReq::ListSnapshots { source } => {
+                        call_rpc(ctl, &mut sess, &Msg::ListSnapshots { source }, |ctl, reply| match reply {
+                            Msg::Snapshots(v) => {
+                                if v.len() > MAX_LIST_SNAPSHOTS {
+                                    send_msg(
+                                        ctl,
+                                        &WResp::error(
+                                            ErrorCode::Internal,
+                                            format!("server returned {} snapshots (max {MAX_LIST_SNAPSHOTS})", v.len()),
+                                        ),
+                                    )?;
+                                    Ok(Ok(false))
+                                } else {
+                                    for i in v {
+                                        send_msg(ctl, &WResp::Snapshot(i))?;
+                                    }
+                                    send_msg(ctl, &WResp::ListEnd)?;
+                                    Ok(Ok(true))
                                 }
-                                send_msg(ctl, &WResp::ListEnd)?;
                             }
-                        }
-                        Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
-                        None => sess = None,
-                    },
+                            other => Ok(Err(other)),
+                        })?
+                    }
                     WReq::BeginBlockBackup { source, geometry, base_gen } => {
                         layout_buf = None;
-                        s.writer.set_compression(compression);
+                        sess.as_mut().unwrap().writer.set_compression(compression);
                         let msg = Msg::BeginBackup {
                             source,
                             kind: SourceKind::Block,
@@ -751,28 +793,14 @@ where
                             geometry: Some(geometry),
                             base_gen,
                         };
-                        match call_server(ctl, s, &msg)? {
-                            Some(reply) => {
-                                if !send_block_ready(ctl, reply)? {
-                                    sess = None;
-                                }
-                            }
-                            None => sess = None,
-                        }
+                        call_rpc(ctl, &mut sess, &msg, send_block_ready)?;
                     }
                     WReq::BeginDiskBackup { source, base_gen } => {
                         layout_buf = None;
-                        s.writer.set_compression(compression);
+                        sess.as_mut().unwrap().writer.set_compression(compression);
                         let msg =
                             Msg::BeginBackup { source, kind: SourceKind::Disk, raw: false, geometry: None, base_gen };
-                        match call_server(ctl, s, &msg)? {
-                            Some(reply) => {
-                                if !send_block_ready(ctl, reply)? {
-                                    sess = None;
-                                }
-                            }
-                            None => sess = None,
-                        }
+                        call_rpc(ctl, &mut sess, &msg, send_block_ready)?;
                     }
                     WReq::PutDiskLayoutChunk { data: chunk, final_chunk } => {
                         let buf = layout_buf.get_or_insert_with(Vec::new);
@@ -791,33 +819,56 @@ where
                                 send_msg(ctl, &WResp::Ok)?;
                             } else {
                                 let layout = layout_buf.take().unwrap_or_default();
-                                match call_server(ctl, s, &Msg::PutDiskLayout { layout })? {
-                                    Some(Msg::DiskLayoutAck) => send_msg(ctl, &WResp::Ok)?,
-                                    Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
-                                    None => sess = None,
-                                }
+                                call_rpc(ctl, &mut sess, &Msg::PutDiskLayout { layout }, |ctl, reply| match reply {
+                                    Msg::DiskLayoutAck => {
+                                        send_msg(ctl, &WResp::Ok)?;
+                                        Ok(Ok(true))
+                                    }
+                                    other => Ok(Err(other)),
+                                })?;
                             }
                         }
                     }
                     WReq::SelectPartition { part, geometry } => {
                         layout_buf = None;
-                        if !handle_select_partition(ctl, s, part, geometry)? {
-                            sess = None;
-                        }
+                        handle_select_partition(ctl, &mut sess, part, geometry)?;
                     }
                     WReq::HashRange { source, snapshot, level, start_index, count } => {
-                        if !handle_hash_range(ctl, s, source, snapshot, level, start_index, count)? {
+                        if matches!(
+                            handle_hash_range(
+                                ctl,
+                                sess.as_mut().unwrap(),
+                                source,
+                                snapshot,
+                                level,
+                                start_index,
+                                count
+                            )?,
+                            HashRangeOutcome::Closed
+                        ) {
                             sess = None;
                         }
                     }
                     WReq::HashPartitionRange { source, snapshot, part, level, start_index, count } => {
-                        if !handle_hash_partition_range(ctl, s, source, snapshot, part, level, start_index, count)? {
+                        if matches!(
+                            handle_hash_partition_range(
+                                ctl,
+                                sess.as_mut().unwrap(),
+                                source,
+                                snapshot,
+                                part,
+                                level,
+                                start_index,
+                                count,
+                            )?,
+                            HashRangeOutcome::Closed
+                        ) {
                             sess = None;
                         }
                     }
                     WReq::GetDiskLayout { source, snapshot } => {
-                        match call_server(ctl, s, &Msg::GetDiskLayout { source, snapshot })? {
-                            Some(Msg::DiskLayout { layout }) => {
+                        call_rpc(ctl, &mut sess, &Msg::GetDiskLayout { source, snapshot }, |ctl, reply| match reply {
+                            Msg::DiskLayout { layout } => {
                                 if layout.len() > MAX_LAYOUT_BYTES {
                                     send_msg(
                                         ctl,
@@ -826,26 +877,24 @@ where
                                             format!("server disk layout exceeds {MAX_LAYOUT_BYTES} bytes"),
                                         ),
                                     )?;
-                                    sess = None;
+                                    Ok(Ok(false))
                                 } else {
                                     for piece in layout.chunks(LAYOUT_IPC_CHUNK) {
                                         send_msg(ctl, &WResp::DiskLayoutChunk { data: piece.to_vec() })?;
                                     }
                                     send_msg(ctl, &WResp::ListEnd)?;
+                                    Ok(Ok(true))
                                 }
                             }
-                            Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
-                            None => sess = None,
-                        }
+                            other => Ok(Err(other)),
+                        })?
                     }
                     WReq::StartBlockWrite => {
                         send_msg(ctl, &WResp::Ok)?;
-                        match serve_block_write(ctl, data, cancel_data, s)? {
+                        match serve_block_write(ctl, data, cancel_data, sess.as_mut().unwrap())? {
                             BlockWriteExit::Committed => {}
                             BlockWriteExit::SelectPartition { part, geometry } => {
-                                if !handle_select_partition(ctl, s, part, geometry)? {
-                                    sess = None;
-                                }
+                                handle_select_partition(ctl, &mut sess, part, geometry)?;
                             }
                             BlockWriteExit::Closed => sess = None,
                         }
@@ -855,14 +904,18 @@ where
                     }
                     WReq::BlockCommit { generation, interval_secs } => {
                         layout_buf = None;
-                        match call_server(ctl, s, &Msg::Commit { generation, meta: CommitMeta { interval_secs } })? {
-                            Some(Msg::Committed { snapshot }) => send_msg(ctl, &WResp::Committed { snapshot })?,
-                            Some(other) => {
-                                sess = None;
-                                send_msg(ctl, &msg_to_wresp(other))?;
-                            }
-                            None => sess = None,
-                        }
+                        call_rpc(
+                            ctl,
+                            &mut sess,
+                            &Msg::Commit { generation, meta: CommitMeta { interval_secs } },
+                            |ctl, reply| match reply {
+                                Msg::Committed { snapshot } => {
+                                    send_msg(ctl, &WResp::Committed { snapshot })?;
+                                    Ok(Ok(true))
+                                }
+                                other => Ok(Err(other)),
+                            },
+                        )?;
                     }
                     WReq::BeginBlockRestore { source, snapshot, mode } => {
                         let Some(d) = data.as_mut() else {
@@ -870,7 +923,12 @@ where
                             sess = None;
                             continue;
                         };
-                        if !handle_restore_stream(ctl, d, s, &Msg::BeginRestore { source, snapshot, mode })? {
+                        if !handle_restore_stream(
+                            ctl,
+                            d,
+                            sess.as_mut().unwrap(),
+                            &Msg::BeginRestore { source, snapshot, mode },
+                        )? {
                             sess = None;
                         }
                     }
@@ -883,22 +941,28 @@ where
                         if !handle_restore_stream(
                             ctl,
                             d,
-                            s,
+                            sess.as_mut().unwrap(),
                             &Msg::BeginPartitionRestore { source, snapshot, part, mode },
                         )? {
                             sess = None;
                         }
                     }
                     WReq::Rebase { source, snapshot } => {
-                        match call_server(ctl, s, &Msg::Rebase { source, snapshot })? {
-                            Some(Msg::Rebased) => send_msg(ctl, &WResp::Ok)?,
-                            Some(other) => send_msg(ctl, &msg_to_wresp(other))?,
-                            None => sess = None,
-                        }
+                        call_rpc(ctl, &mut sess, &Msg::Rebase { source, snapshot }, |ctl, reply| match reply {
+                            Msg::Rebased => {
+                                send_msg(ctl, &WResp::Ok)?;
+                                Ok(Ok(true))
+                            }
+                            Msg::Busy { retry_after_ms } => {
+                                send_msg(ctl, &WResp::Busy { retry_after_ms })?;
+                                Ok(Ok(true))
+                            }
+                            other => Ok(Err(other)),
+                        })?
                     }
                     WReq::Abort => {
                         layout_buf = None;
-                        let resp = abort_wresp(s.abort_and_wait(ABORT_WAIT_TIMEOUT));
+                        let resp = abort_wresp(sess.as_mut().unwrap().abort_and_wait(ABORT_WAIT_TIMEOUT));
                         sess = None;
                         send_msg(ctl, &resp)?;
                     }
@@ -943,7 +1007,7 @@ mod tests {
     use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE_BYTES};
     use strata_proto::crypto::{Ed25519Seed, Role, client_auth_message, random32};
     use strata_proto::hs::server_handshake;
-    use strata_proto::msg::{ErrorCode, Msg, PROTOCOL_VERSION};
+    use strata_proto::msg::{BlockGeometry, ErrorCode, Msg, PROTOCOL_VERSION, SourceKind};
     use strata_proto::session::Compression;
 
     use super::run_net_child;
@@ -952,8 +1016,8 @@ mod tests {
     use crate::ipc::RestoreMode;
     use crate::restore::{FileRestoreTarget, run_block_restore};
 
-    fn spawn_restore_test_server(
-        respond: impl FnOnce(&mut strata_proto::session::Session) + Send + 'static,
+    fn spawn_test_server(
+        serve: impl FnOnce(&mut strata_proto::session::Session) + Send + 'static,
     ) -> (String, strata_proto::crypto::Ed25519PublicKey, Ed25519Seed, std::thread::JoinHandle<()>) {
         let srv_seed = Ed25519Seed::generate();
         let srv_pk = srv_seed.public_key();
@@ -983,12 +1047,38 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert!(matches!(authed.session.reader.recv().unwrap(), Msg::BeginRestore { .. }));
-            respond(&mut authed.session);
+            serve(&mut authed.session);
             let _ = authed.session.close();
         });
 
         (addr, srv_pk, cli_seed, handle)
+    }
+
+    fn spawn_restore_test_server(
+        respond: impl FnOnce(&mut strata_proto::session::Session) + Send + 'static,
+    ) -> (String, strata_proto::crypto::Ed25519PublicKey, Ed25519Seed, std::thread::JoinHandle<()>) {
+        spawn_test_server(move |sess| {
+            assert!(matches!(sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            respond(sess);
+        })
+    }
+
+    fn with_test_net_child(
+        serve: impl FnOnce(&mut strata_proto::session::Session) + Send + 'static,
+        client: impl FnOnce(&mut NetSession<MemoryPipeEnd, MemoryPipeEnd>),
+    ) {
+        let (addr, srv_pk, cli_seed, server) = spawn_test_server(serve);
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, mut c_data) = MemoryPipeEnd::pair(64 * 1024);
+        let child = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+
+        let mut sess =
+            NetSession::connect(p_ctl, p_data, &addr, srv_pk, "win11", Compression::Off, &ClientAuth::Seed(cli_seed))
+                .unwrap();
+        client(&mut sess);
+        drop(sess);
+        child.join().unwrap().unwrap();
+        server.join().unwrap();
     }
 
     #[test]
@@ -1069,5 +1159,109 @@ mod tests {
             server.join().unwrap();
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remote_error_on_disk_setup_preserves_session_for_abort() {
+        let geom = BlockGeometry { size_bytes: 65_536, block_size: DEFAULT_BLOCK_SIZE };
+        for fail_at_select in [false, true] {
+            with_test_net_child(
+                move |srv| {
+                    assert!(matches!(srv.reader.recv().unwrap(), Msg::BeginBackup { kind: SourceKind::Disk, .. }));
+                    srv.writer
+                        .send_now(&Msg::Ready { server_gen: 1, head: None, in_progress: false, resume: None })
+                        .unwrap();
+                    assert!(matches!(srv.reader.recv().unwrap(), Msg::PutDiskLayout { .. }));
+                    if !fail_at_select {
+                        srv.writer
+                            .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: "bad layout".into() })
+                            .unwrap();
+                    } else {
+                        srv.writer.send_now(&Msg::DiskLayoutAck).unwrap();
+                        assert!(matches!(srv.reader.recv().unwrap(), Msg::SelectPartition { .. }));
+                        srv.writer
+                            .send_now(&Msg::Error { code: ErrorCode::BadRequest, message: "unknown part".into() })
+                            .unwrap();
+                    }
+                    assert_eq!(srv.reader.recv().unwrap(), Msg::Abort);
+                },
+                |sess| {
+                    assert_eq!(sess.begin_disk_backup("sysdisk", None).unwrap(), (1, None, false));
+                    if !fail_at_select {
+                        let err = sess.put_disk_layout(b"{}").unwrap_err();
+                        assert!(
+                            err.to_string().contains("BadRequest") && err.to_string().contains("bad layout"),
+                            "{err:#}"
+                        );
+                    } else {
+                        sess.put_disk_layout(b"{}").unwrap();
+                        let err = sess.select_partition("p1", geom).unwrap_err();
+                        assert!(
+                            err.to_string().contains("BadRequest") && err.to_string().contains("unknown part"),
+                            "{err:#}"
+                        );
+                    }
+                    sess.abort().unwrap();
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_reply_drops_session_while_retryable_busy_keeps_it() {
+        let geom = BlockGeometry { size_bytes: 65_536, block_size: DEFAULT_BLOCK_SIZE };
+        let drop_cases: [(&str, Msg); 5] = [
+            ("list_sources_unexpected", Msg::Rebased),
+            ("list_sources_busy", Msg::Busy { retry_after_ms: 50 }),
+            ("begin_disk_unexpected", Msg::Rebased),
+            ("select_partition_unexpected", Msg::Rebased),
+            ("begin_restore_unexpected", Msg::Rebased),
+        ];
+        for (label, bad_reply) in drop_cases {
+            with_test_net_child(
+                move |srv| {
+                    let _ = srv.reader.recv().unwrap();
+                    srv.writer.send_now(&bad_reply).unwrap();
+                    assert!(srv.reader.recv().is_err(), "{label}: server must see EOF after session drop");
+                },
+                |sess| {
+                    let err = match label {
+                        "list_sources_unexpected" | "list_sources_busy" => sess.list_sources().unwrap_err(),
+                        "begin_disk_unexpected" => sess.begin_disk_backup("sysdisk", None).unwrap_err(),
+                        "select_partition_unexpected" => sess.select_partition("p1", geom).unwrap_err(),
+                        "begin_restore_unexpected" => {
+                            sess.begin_block_restore("data", "snap1", RestoreMode::Full).unwrap_err()
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        err.to_string().contains("unexpected reply from server"),
+                        "{label}: expected unexpected-reply error, got {err:#}"
+                    );
+                    let followup = sess.abort().unwrap_err();
+                    assert!(
+                        followup.to_string().contains("network session already closed"),
+                        "{label}: expected closed session on follow-up, got {followup:#}"
+                    );
+                },
+            );
+        }
+
+        with_test_net_child(
+            |srv| {
+                for attempt in 0..2 {
+                    assert_eq!(
+                        srv.reader.recv().unwrap(),
+                        Msg::Rebase { source: "sysdisk".into(), snapshot: "s1".into() }
+                    );
+                    let reply = if attempt == 0 { Msg::Busy { retry_after_ms: 50 } } else { Msg::Rebased };
+                    srv.writer.send_now(&reply).unwrap();
+                }
+            },
+            |sess| {
+                sess.set_busy_retry_scale(0.0);
+                sess.rebase("sysdisk", "s1").unwrap();
+            },
+        );
     }
 }
