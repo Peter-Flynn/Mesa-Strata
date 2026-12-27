@@ -1505,10 +1505,22 @@ impl Conn {
                 }
             },
             Ok(ZValidateStatus::Invalid(msg)) => {
-                r.job.kill();
-                let _ = r.job.wait();
+                let recv_err = if msg.strip_prefix("strata-zvalidate: ").unwrap_or(&msg).starts_with("stdout:") {
+                    // `strata-zvalidate` exited on a stdout write error (typically EPIPE because
+                    // `zfs receive` exited mid-stream); reap `zfs receive` gracefully to preserve
+                    // its stderr instead of masking it as a broken pipe.
+                    r.job.wait_graceful(GRACEFUL_WAIT).err()
+                } else {
+                    r.job.kill();
+                    let _ = r.job.wait();
+                    None
+                };
                 if !r.had_resume {
                     self.abort_fresh_partial(&r.target_ds);
+                }
+                if let Some(e) = recv_err {
+                    log::warn!("{}: receive failed: {e}", r.target_snap);
+                    return ReapOutcome::Rejected(ErrorCode::Validation, format!("zfs receive failed: {e}"));
                 }
                 log::warn!("{source}: backup stream into {} rejected: {msg}", r.target_snap);
                 ReapOutcome::Rejected(ErrorCode::Validation, msg)
@@ -4049,5 +4061,181 @@ mod tests {
         let mut sink = Vec::new();
         std::fs::File::from(fd.unwrap()).read_to_end(&mut sink).unwrap();
         assert_eq!(call(&mut conn, ZReq::RestoreStatus).0, ZResp::Ok);
+    }
+
+    #[test]
+    fn reap_dataset_recv_preserves_midstream_receive_error_behind_zvalidate() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use strata_zstream::writer::{Begin, StreamWriter};
+
+        struct FailingRecvZfs {
+            inner: Fake,
+            recv_finished: Arc<AtomicBool>,
+            abort_saw_finished: Arc<AtomicBool>,
+            abort_calls: AtomicUsize,
+        }
+
+        macro_rules! fwd_zfs {
+            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
+            };
+        }
+
+        impl Zfs for FailingRecvZfs {
+            fwd_zfs! {
+                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
+                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
+                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
+                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
+                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<strata_zfs::Snap>>;
+                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
+                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
+                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
+                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
+                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
+                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
+                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
+                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
+                fn send(&self, snap: &str, from: Option<&str>, flags: SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<Job>;
+                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
+                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
+                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
+                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
+                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
+                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
+                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
+                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+            }
+
+            fn receive(&self, _target: &str, _opts: &RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving> {
+                let (r, w) = strata_zfs::pipe()?;
+                self.recv_finished.store(false, Ordering::SeqCst);
+                let finished = Arc::clone(&self.recv_finished);
+                let handle = std::thread::spawn(move || {
+                    let mut f = std::fs::File::from(r);
+                    let mut buf = [0u8; 512];
+                    let n = f.read(&mut buf).unwrap_or(0);
+                    drop(f);
+                    std::thread::sleep(Duration::from_millis(20));
+                    finished.store(true, Ordering::SeqCst);
+                    if n > 0 {
+                        Err(ZfsError::Failed("cannot receive: out of space".into()))
+                    } else {
+                        Err(ZfsError::Failed("should not mask validator error".into()))
+                    }
+                });
+                Ok(strata_zfs::Receiving { stdin: w, job: Job::Thread(Some(handle)) })
+            }
+
+            fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()> {
+                self.abort_saw_finished.store(self.recv_finished.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.abort_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.receive_abort(ds)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::open(dir.path().join("zfs")).unwrap();
+        fake.create_pool("tank").unwrap();
+        let z = Arc::new(FailingRecvZfs {
+            inner: fake,
+            recv_finished: Arc::new(AtomicBool::new(false)),
+            abort_saw_finished: Arc::new(AtomicBool::new(false)),
+            abort_calls: AtomicUsize::new(0),
+        });
+        init_nas_tree(&*z);
+
+        let rw_seed = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": dir.path().join("server"),
+            "clients": { "nas": { "publicKeys": [rw_seed.public_key().encode()] } }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+        let srv = Server::new_with_ipc_cap(cfg, z.clone(), Ed25519Seed::generate(), ckeys, 8);
+        let (_peer, sock) = LocalSock::pair().unwrap();
+        let mut conn = Conn::new(srv, sock);
+        conn.authed = Some(("nas".into(), Role::ReadWrite));
+
+        let call = |conn: &mut Conn, req: ZReq| -> (ZResp, Option<OwnedFd>) {
+            let mut replies = match conn.handle(req, Vec::new()) {
+                Ok(r) | Err(HandleErr::Reply(r)) => r,
+                Err(HandleErr::Fatal(m)) => panic!("unexpected fatal: {m}"),
+            };
+            assert_eq!(replies.len(), 1);
+            replies.pop().unwrap()
+        };
+
+        // Valid 2 MiB stream forces strata-zvalidate's 256 KiB stdout BufWriter to flush into
+        // pipe2 so the failing receiver's drop triggers `strata-zvalidate: stdout: Broken pipe`.
+        let mut sw = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "rpool/home@s1")).unwrap();
+        sw.object(1, 131_072, &[1, 2, 3]).unwrap();
+        let blk = vec![0xABu8; 131_072];
+        for i in 0..16u64 {
+            sw.write(1, i * 131_072, &blk).unwrap();
+        }
+        let valid_stream = sw.end().unwrap();
+
+        let begin = ZReq::BeginBackup {
+            source: "home".into(),
+            kind: SourceKind::Dataset,
+            raw: false,
+            geometry: None,
+            base_gen: None,
+        };
+        assert!(matches!(call(&mut conn, begin.clone()).0, ZResp::Ready { .. }));
+        let (resp, fd) = call(&mut conn, ZReq::StartReceive);
+        assert_eq!(resp, ZResp::ReceiveReady);
+        let mut pipe1_w = std::fs::File::from(fd.unwrap());
+        let _ = pipe1_w.write_all(&valid_stream);
+        drop(pipe1_w);
+
+        let (abort_resp, _) = call(&mut conn, ZReq::Abort);
+        assert!(
+            matches!(
+                &abort_resp,
+                ZResp::Error { code: ErrorCode::Validation, message }
+                    if message.contains("zfs receive failed:") && message.contains("cannot receive: out of space")
+            ),
+            "expected preserved receive error, got {abort_resp:?}"
+        );
+        assert_eq!(z.abort_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            z.abort_saw_finished.load(Ordering::SeqCst),
+            "r.job.wait_graceful must finish before abort_fresh_partial"
+        );
+
+        // Genuine stream-validation rejection still returns the validator error, not receive's.
+        assert!(matches!(call(&mut conn, begin).0, ZResp::Ready { .. }));
+        let (resp, fd) = call(&mut conn, ZReq::StartReceive);
+        assert_eq!(resp, ZResp::ReceiveReady);
+        let mut pipe1_w = std::fs::File::from(fd.unwrap());
+        let _ = pipe1_w.write_all(b"not a zfs stream");
+        drop(pipe1_w);
+
+        let (abort_resp, _) = call(&mut conn, ZReq::Abort);
+        assert!(
+            matches!(
+                &abort_resp,
+                ZResp::Error { code: ErrorCode::Validation, message }
+                    if !message.contains("zfs receive failed:") && message.contains("BEGIN")
+            ),
+            "expected validator rejection, got {abort_resp:?}"
+        );
+        assert_eq!(z.abort_calls.load(Ordering::SeqCst), 2);
     }
 }

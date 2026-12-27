@@ -331,13 +331,15 @@ impl Validator {
                     return invalid("DRR_OBJECT bonuslen exceeds maximum");
                 }
                 let slots_bonus = (dn_slots as u32) * 512 - DN_CORE_PLUS_BP;
+                let expected_bp = deduce_nblkptr(bonustype, bonuslen, dn_slots);
+                let allowed_flags = if raw { DRR_OBJECT_SPILL | DRR_RAW_BYTESWAP } else { DRR_OBJECT_SPILL };
+                if flags & !allowed_flags != 0 {
+                    return invalid(format!("DRR_OBJECT invalid flags {flags:#x}"));
+                }
+                if flags & DRR_OBJECT_SPILL != 0 && !self.spill_flag {
+                    return invalid("DRR_OBJECT spill flag without BEGIN DRR_FLAG_SPILL_BLOCK");
+                }
                 if raw {
-                    if flags & !(DRR_OBJECT_SPILL | DRR_RAW_BYTESWAP) != 0 {
-                        return invalid(format!("DRR_OBJECT invalid raw flags {flags:#x}"));
-                    }
-                    if flags & DRR_OBJECT_SPILL != 0 && !self.spill_flag {
-                        return invalid("DRR_OBJECT spill flag without BEGIN DRR_FLAG_SPILL_BLOCK");
-                    }
                     if raw_bonuslen < bonuslen {
                         return invalid("DRR_OBJECT raw_bonuslen < bonuslen");
                     }
@@ -350,20 +352,8 @@ impl Validator {
                     if !(1..=DN_MAX_NBLKPTR).contains(&nblkptr) {
                         return invalid(format!("DRR_OBJECT invalid nblkptr {nblkptr}"));
                     }
-                    let expected_bp = deduce_nblkptr(bonustype, bonuslen, dn_slots);
                     if nblkptr != expected_bp {
                         return invalid(format!("DRR_OBJECT nblkptr {nblkptr} != deduced {expected_bp}"));
-                    }
-                    let mut max_raw_bonus = slots_bonus
-                        .checked_sub((nblkptr - 1) as u32 * BLKPTR_SIZE)
-                        .ok_or_else(|| StreamError::Invalid("DRR_OBJECT nblkptr overflows bonus capacity".into()))?;
-                    if flags & DRR_OBJECT_SPILL != 0 {
-                        max_raw_bonus = max_raw_bonus
-                            .checked_sub(BLKPTR_SIZE)
-                            .ok_or_else(|| StreamError::Invalid("DRR_OBJECT spill incompatible with nblkptr".into()))?;
-                    }
-                    if raw_bonuslen > max_raw_bonus {
-                        return invalid("DRR_OBJECT raw_bonuslen exceeds dnode bonus capacity");
                     }
                     if maxblkid == u64::MAX || (maxblkid + 1).checked_mul(blksz_u64).is_none() {
                         return invalid("DRR_OBJECT maxblkid * blksz overflows");
@@ -375,21 +365,23 @@ impl Validator {
                         return invalid("raw DRR_OBJECT outside preceding DRR_OBJECT_RANGE");
                     }
                 } else {
-                    if flags & !DRR_OBJECT_SPILL != 0 {
-                        return invalid(format!("DRR_OBJECT invalid flags {flags:#x}"));
-                    }
-                    if flags & DRR_OBJECT_SPILL != 0 && !self.spill_flag {
-                        return invalid("DRR_OBJECT spill flag without BEGIN DRR_FLAG_SPILL_BLOCK");
-                    }
                     if raw_bonuslen != 0 || nblkptr != 0 || indblkshift != 0 || nlevels != 0 {
                         return invalid("non-raw DRR_OBJECT carries raw-only fields");
                     }
                     if dn_slots > 1 && (object % DNODES_PER_BLOCK) + dn_slots as u64 > DNODES_PER_BLOCK {
                         return invalid("DRR_OBJECT multi-slot dnode crosses dnode block boundary");
                     }
-                    if bonuslen > slots_bonus {
-                        return invalid("DRR_OBJECT bonuslen exceeds dnode slot capacity");
-                    }
+                }
+                let mut max_bonus = slots_bonus
+                    .checked_sub((expected_bp - 1) as u32 * BLKPTR_SIZE)
+                    .ok_or_else(|| StreamError::Invalid("DRR_OBJECT nblkptr overflows bonus capacity".into()))?;
+                if flags & DRR_OBJECT_SPILL != 0 {
+                    max_bonus = max_bonus
+                        .checked_sub(BLKPTR_SIZE)
+                        .ok_or_else(|| StreamError::Invalid("DRR_OBJECT spill incompatible with nblkptr".into()))?;
+                }
+                if (if raw { raw_bonuslen } else { bonuslen }) > max_bonus {
+                    return invalid("DRR_OBJECT bonuslen exceeds dnode bonus capacity");
                 }
                 if raw_bonuslen != 0 { raw_bonuslen as u64 } else { (bonuslen as u64).div_ceil(8) * 8 }
             }
@@ -459,8 +451,8 @@ impl Validator {
                 let psize = u32_at(h, 52);
 
                 check_object_id(object, "DRR_WRITE_EMBEDDED")?;
-                if !(SPA_MINBLOCKSIZE..=MAX_BLOCK).contains(&length) {
-                    return invalid(format!("DRR_WRITE_EMBEDDED length {length} out of range"));
+                if !(SPA_MINBLOCKSIZE..=MAX_BLOCK).contains(&length) || !length.is_multiple_of(SPA_MINBLOCKSIZE) {
+                    return invalid(format!("DRR_WRITE_EMBEDDED length {length} out of range or unaligned"));
                 }
                 if length > SPA_OLD_MAXBLOCKSIZE && feat & FEATURE_LARGE_BLOCKS == 0 {
                     return invalid("DRR_WRITE_EMBEDDED > 128 KiB requires FEATURE_LARGE_BLOCKS");
@@ -945,6 +937,30 @@ mod tests {
         };
         run(&make_non_raw_multi(30, 2), ex(0), 128).unwrap();
         assert!(run(&make_non_raw_multi(31, 2), ex(0), 128).is_err());
+
+        // Non-raw DRR_OBJECT_SPILL deducts BLKPTR_SIZE alongside deduced nblkptr.
+        let make_non_raw_spill = |bonustype: u32, bonuslen: u32| {
+            let mut b = Begin::new(77, 0, "p/f@s");
+            b.flags |= DRR_FLAG_SPILL_BLOCK;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, bonustype);
+            put_u32(&mut o, 24, 4096);
+            put_u32(&mut o, 28, bonuslen);
+            o[34] = 1;
+            o[35] = DRR_OBJECT_SPILL;
+            put_u64(&mut o, 40, 77);
+            w.raw_record(o, &vec![0u8; (bonuslen as usize).div_ceil(8) * 8]).unwrap();
+            w.end().unwrap()
+        };
+        // bonustype=SA -> deduced nblkptr=1, max_bonus = 320 - 128 = 192.
+        run(&make_non_raw_spill(DMU_OT_SA, 192), ex(0), 128).unwrap();
+        assert!(run(&make_non_raw_spill(DMU_OT_SA, 200), ex(0), 128).is_err());
+        // bonustype=NONE, bonuslen=0 -> deduced nblkptr=3 (64 B left < 128 B spill ptr).
+        assert!(run(&make_non_raw_spill(DMU_OT_NONE, 0), ex(0), 128).is_err());
     }
 
     #[test]
@@ -1021,6 +1037,7 @@ mod tests {
         assert!(run(&embedded(512, ZIO_COMPRESS_OFF, 13, 13), ex(0), 256).is_err());
         assert!(run(&embedded(13, ZIO_COMPRESS_OFF, 13, 13), ex(0), 256).is_err());
         assert!(run(&embedded(256, ZIO_COMPRESS_LZ4, 256, 13), ex(0), 256).is_err());
+        assert!(run(&embedded(516, ZIO_COMPRESS_LZ4, 516, 13), ex(0), 256).is_err());
         assert!(run(&embedded(512, ZIO_COMPRESS_LZ4, 20, 13), ex(0), 256).is_err());
         run(&embedded(512, ZIO_COMPRESS_LZ4, 512, 13), ex(0), 256).unwrap();
     }

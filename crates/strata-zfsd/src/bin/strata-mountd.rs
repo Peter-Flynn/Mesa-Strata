@@ -21,6 +21,8 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     // SAFETY: First call in main() during single-threaded startup before spawning any threads.
     let sd_fd = unsafe { strata_proto::sd::listen_fds() }.into_iter().next();
+    #[cfg(target_os = "linux")]
+    strata_proto::sandbox::disable_core_dumps().context("disabling core dumps")?;
     strata_zfsd::init_logging();
     let args = Args::parse();
     let (zfs_uid, zfs_gid) =
