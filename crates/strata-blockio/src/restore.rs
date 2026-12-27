@@ -83,13 +83,13 @@ pub fn apply_extent<T: RestoreTarget + ?Sized>(
     hashes: &[[u8; 16]],
     mut expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
+    if data.is_empty() || hashes.is_empty() {
+        return Err(Error::InvalidGeometry("zero-length restore extent".into()));
+    }
     let (first_block, n_blocks) = validate_block_range(offset, data.len() as u64, size_bytes, block_size, "extent")?;
     let n_blocks = n_blocks as usize;
     if hashes.len() != n_blocks {
         return Err(Error::InvalidGeometry(format!("extent hash count {} != block count {n_blocks}", hashes.len())));
-    }
-    if n_blocks == 0 {
-        return Ok(0);
     }
     let bs_u = block_size as usize;
 
@@ -143,10 +143,10 @@ pub fn apply_discard<T: RestoreTarget + ?Sized>(
     len: u64,
     expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
-    let (first_block, n_blocks) = validate_block_range(offset, len, size_bytes, block_size, "discard")?;
-    if n_blocks == 0 {
-        return Ok(0);
+    if len == 0 {
+        return Err(Error::InvalidGeometry("zero-length restore discard".into()));
     }
+    let (first_block, n_blocks) = validate_block_range(offset, len, size_bytes, block_size, "discard")?;
     if let Some(exp) = expected_blocks {
         for i in 0..n_blocks {
             let b = first_block + i;
@@ -1022,5 +1022,65 @@ mod tests {
         let err = verify_target(&mut transport, &mut ok_target, size as u64, bs, &cancel).unwrap_err();
         assert!(matches!(err, Error::Cancelled), "got {err:?}");
         assert_eq!(transport.l1_calls, 0);
+    }
+
+    #[test]
+    fn rejects_zero_length_extent_and_discard() {
+        let bs = MIN_BLOCK_SIZE;
+        let size = u64::from(bs);
+        let mut target = MemTarget(vec![0u8; bs as usize]);
+        let blk = vec![0xAA; bs as usize];
+
+        for (data, hashes) in [(&[][..], &[][..]), (&[][..], &[[1; 16]][..]), (&blk[..], &[][..])] {
+            let err = apply_extent(&mut target, size, bs, 0, data, hashes, None).unwrap_err();
+            assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("zero-length")), "{err:?}");
+        }
+        let err = apply_discard(&mut target, size, bs, 0, 0, None).unwrap_err();
+        assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("zero-length")), "{err:?}");
+
+        struct ZeroOpTransport {
+            size: u64,
+            bs: u32,
+            op: Option<ReadOp>,
+        }
+        impl RestoreTransport for ZeroOpTransport {
+            fn hash_range(&mut self, level: u8, _: u64, count: u32) -> Result<Vec<[u8; 16]>> {
+                assert!(level <= 1);
+                Ok(vec![[0xAB; 16]; count as usize])
+            }
+            fn stream_full(&mut self, on_event: &mut dyn FnMut(RestoreEvent) -> Result<()>) -> Result<()> {
+                on_event(RestoreEvent::Ready { size_bytes: self.size, block_size: self.bs })?;
+                if let Some(op) = self.op.take() {
+                    on_event(RestoreEvent::Op(op))?;
+                }
+                Ok(())
+            }
+            fn stream_ranges(
+                &mut self,
+                ranges: &[(u64, u32)],
+                on_event: &mut dyn FnMut(RestoreEvent) -> Result<()>,
+            ) -> Result<()> {
+                on_event(RestoreEvent::Ready { size_bytes: self.size, block_size: self.bs })?;
+                if ranges.is_empty() {
+                    return on_event(RestoreEvent::Op(ReadOp::Done));
+                }
+                if let Some(op) = self.op.take() {
+                    on_event(RestoreEvent::Op(op))?;
+                }
+                Ok(())
+            }
+        }
+
+        for op in [ReadOp::Extent { offset: 0, hashes: vec![], data: vec![] }, ReadOp::Discard { offset: 0, len: 0 }] {
+            let mut full_x = ZeroOpTransport { size, bs, op: Some(op.clone()) };
+            let mut dst = MemTarget(Vec::new());
+            let err = restore_full(&mut full_x, &mut dst).unwrap_err();
+            assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("zero-length")), "{err:?}");
+
+            let mut delta_x = ZeroOpTransport { size, bs, op: Some(op) };
+            let mut dst2 = MemTarget(vec![0u8; bs as usize]);
+            let err = restore_delta(&mut delta_x, &mut dst2).unwrap_err();
+            assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("zero-length")), "{err:?}");
+        }
     }
 }

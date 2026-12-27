@@ -46,7 +46,10 @@ pub enum ReadOp {
     Done,
 }
 
-fn check_extent_bounds(hashes_len: usize, data_len: usize) -> Result<()> {
+fn check_extent_bounds(hashes_len: usize, data_len: usize, allow_empty: bool) -> Result<()> {
+    if !allow_empty && (data_len == 0 || hashes_len == 0) {
+        return Err(Error::Pipe(format!("zero-length extent (data_len={data_len}, hash_count={hashes_len})")));
+    }
     if data_len > MAX_EXTENT_BYTES {
         return Err(Error::Pipe(format!("extent data length {data_len} exceeds {MAX_EXTENT_BYTES}")));
     }
@@ -58,8 +61,15 @@ fn check_extent_bounds(hashes_len: usize, data_len: usize) -> Result<()> {
 
 const EXTENT_HDR_MAX: usize = 4 + 1 + EXTENT_BODY_FIXED + MAX_EXTENT_HASHES * HASH_LEN;
 
-fn write_extent_frame(tag: u8, offset: u64, hashes: &[[u8; 16]], data: &[u8], w: &mut impl Write) -> Result<()> {
-    check_extent_bounds(hashes.len(), data.len())?;
+fn write_extent_frame(
+    tag: u8,
+    offset: u64,
+    hashes: &[[u8; 16]],
+    data: &[u8],
+    allow_empty: bool,
+    w: &mut impl Write,
+) -> Result<()> {
+    check_extent_bounds(hashes.len(), data.len(), allow_empty)?;
     let hashes_bytes = hashes.as_flattened();
     let frame_len = 1 + EXTENT_BODY_FIXED + hashes_bytes.len() + data.len();
     let mut hdr = [0u8; EXTENT_HDR_MAX];
@@ -77,7 +87,10 @@ fn write_extent_frame(tag: u8, offset: u64, hashes: &[[u8; 16]], data: &[u8], w:
     Ok(())
 }
 
-fn write_discard_frame(tag: u8, offset: u64, len: u64, w: &mut impl Write) -> Result<()> {
+fn write_discard_frame(tag: u8, offset: u64, len: u64, allow_empty: bool, w: &mut impl Write) -> Result<()> {
+    if !allow_empty && len == 0 {
+        return Err(Error::Pipe("zero-length discard".into()));
+    }
     if len > MAX_DISCARD_BYTES {
         return Err(Error::Pipe(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
     }
@@ -128,11 +141,15 @@ fn read_frame_header(r: &mut impl Read) -> Result<Option<(u8, usize)>> {
     Ok(Some((hdr[4], frame_len - 1)))
 }
 
-fn parse_extent_header(hdr: &[u8; EXTENT_BODY_FIXED], body_len: usize) -> Result<(u64, usize, usize)> {
+fn parse_extent_header(
+    hdr: &[u8; EXTENT_BODY_FIXED],
+    body_len: usize,
+    allow_empty: bool,
+) -> Result<(u64, usize, usize)> {
     let offset = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
     let hash_count = u16::from_le_bytes(hdr[8..10].try_into().unwrap()) as usize;
     let data_len = u32::from_le_bytes(hdr[10..14].try_into().unwrap()) as usize;
-    check_extent_bounds(hash_count, data_len)?;
+    check_extent_bounds(hash_count, data_len, allow_empty)?;
     let expected = EXTENT_BODY_FIXED + hash_count * HASH_LEN + data_len;
     if body_len != expected {
         return Err(Error::Pipe(format!("extent body length {body_len} != expected {expected}")));
@@ -140,13 +157,13 @@ fn parse_extent_header(hdr: &[u8; EXTENT_BODY_FIXED], body_len: usize) -> Result
     Ok((offset, hash_count, data_len))
 }
 
-fn read_extent_body(r: &mut impl Read, body_len: usize) -> Result<(u64, Vec<[u8; 16]>, Vec<u8>)> {
+fn read_extent_body(r: &mut impl Read, body_len: usize, allow_empty: bool) -> Result<(u64, Vec<[u8; 16]>, Vec<u8>)> {
     if body_len < EXTENT_BODY_FIXED {
         return Err(Error::Pipe("truncated extent header".into()));
     }
     let mut hdr = [0u8; EXTENT_BODY_FIXED];
     read_exact_body(r, &mut hdr)?;
-    let (offset, hash_count, data_len) = parse_extent_header(&hdr, body_len)?;
+    let (offset, hash_count, data_len) = parse_extent_header(&hdr, body_len, allow_empty)?;
     let mut hashes = vec![[0u8; HASH_LEN]; hash_count];
     if hash_count > 0 {
         read_exact_body(r, hashes.as_flattened_mut())?;
@@ -158,33 +175,36 @@ fn read_extent_body(r: &mut impl Read, body_len: usize) -> Result<(u64, Vec<[u8;
     Ok((offset, hashes, data))
 }
 
-fn parse_discard_body(buf: &[u8; DISCARD_BODY_LEN]) -> Result<(u64, u64)> {
+fn parse_discard_body(buf: &[u8; DISCARD_BODY_LEN], allow_empty: bool) -> Result<(u64, u64)> {
     let offset = u64::from_le_bytes(buf[0..8].try_into().unwrap());
     let len = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    if !allow_empty && len == 0 {
+        return Err(Error::Pipe("zero-length discard".into()));
+    }
     if len > MAX_DISCARD_BYTES {
         return Err(Error::Pipe(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
     }
     Ok((offset, len))
 }
 
-fn read_discard_body(r: &mut impl Read, body_len: usize) -> Result<(u64, u64)> {
+fn read_discard_body(r: &mut impl Read, body_len: usize, allow_empty: bool) -> Result<(u64, u64)> {
     if body_len != DISCARD_BODY_LEN {
         return Err(Error::Pipe("invalid discard body length".into()));
     }
     let mut buf = [0u8; DISCARD_BODY_LEN];
     read_exact_body(r, &mut buf)?;
-    parse_discard_body(&buf)
+    parse_discard_body(&buf, allow_empty)
 }
 
 impl WriteOp {
     pub fn write_extent_to(offset: u64, hashes: &[[u8; 16]], data: &[u8], w: &mut impl Write) -> Result<()> {
-        write_extent_frame(TAG_WRITE_EXTENT, offset, hashes, data, w)
+        write_extent_frame(TAG_WRITE_EXTENT, offset, hashes, data, true, w)
     }
 
     pub fn write_to(&self, w: &mut impl Write) -> Result<()> {
         match self {
             WriteOp::Extent { offset, hashes, data } => Self::write_extent_to(*offset, hashes, data, w),
-            WriteOp::Discard { offset, len } => write_discard_frame(TAG_WRITE_DISCARD, *offset, *len, w),
+            WriteOp::Discard { offset, len } => write_discard_frame(TAG_WRITE_DISCARD, *offset, *len, true, w),
             WriteOp::Checkpoint { seq } => {
                 let mut hdr = [0u8; 4 + 1 + CHECKPOINT_BODY_LEN];
                 hdr[0..4].copy_from_slice(&((1 + CHECKPOINT_BODY_LEN) as u32).to_le_bytes());
@@ -203,11 +223,11 @@ impl WriteOp {
         };
         let op = match tag {
             TAG_WRITE_EXTENT => {
-                let (offset, hashes, data) = read_extent_body(r, body_len)?;
+                let (offset, hashes, data) = read_extent_body(r, body_len, true)?;
                 WriteOp::Extent { offset, hashes, data }
             }
             TAG_WRITE_DISCARD => {
-                let (offset, len) = read_discard_body(r, body_len)?;
+                let (offset, len) = read_discard_body(r, body_len, true)?;
                 WriteOp::Discard { offset, len }
             }
             TAG_WRITE_CHECKPOINT => {
@@ -232,13 +252,13 @@ impl WriteOp {
 
 impl ReadOp {
     pub fn write_extent_to(offset: u64, hashes: &[[u8; 16]], data: &[u8], w: &mut impl Write) -> Result<()> {
-        write_extent_frame(TAG_READ_EXTENT, offset, hashes, data, w)
+        write_extent_frame(TAG_READ_EXTENT, offset, hashes, data, false, w)
     }
 
     pub fn write_to(&self, w: &mut impl Write) -> Result<()> {
         match self {
             ReadOp::Extent { offset, hashes, data } => Self::write_extent_to(*offset, hashes, data, w),
-            ReadOp::Discard { offset, len } => write_discard_frame(TAG_READ_DISCARD, *offset, *len, w),
+            ReadOp::Discard { offset, len } => write_discard_frame(TAG_READ_DISCARD, *offset, *len, false, w),
             ReadOp::Done => write_empty_frame(TAG_READ_DONE, w),
         }
     }
@@ -249,11 +269,11 @@ impl ReadOp {
         };
         let op = match tag {
             TAG_READ_EXTENT => {
-                let (offset, hashes, data) = read_extent_body(r, body_len)?;
+                let (offset, hashes, data) = read_extent_body(r, body_len, false)?;
                 ReadOp::Extent { offset, hashes, data }
             }
             TAG_READ_DISCARD => {
-                let (offset, len) = read_discard_body(r, body_len)?;
+                let (offset, len) = read_discard_body(r, body_len, false)?;
                 ReadOp::Discard { offset, len }
             }
             TAG_READ_DONE => {
@@ -352,7 +372,7 @@ mod tests {
         mismatch.extend_from_slice(&((1 + EXTENT_BODY_FIXED + 4) as u32).to_le_bytes());
         mismatch.push(TAG_READ_EXTENT);
         mismatch.extend_from_slice(&0u64.to_le_bytes());
-        mismatch.extend_from_slice(&0u16.to_le_bytes());
+        mismatch.extend_from_slice(&1u16.to_le_bytes());
         mismatch.extend_from_slice(&8u32.to_le_bytes());
         assert!(matches!(ReadOp::read_from(&mut Cursor::new(&mismatch)), Err(Error::Pipe(_))));
 
@@ -368,5 +388,32 @@ mod tests {
         WriteOp::write_extent_to(0, &[[9; 16]], &[1, 2, 3, 4], &mut trunc_body).unwrap();
         trunc_body.truncate(trunc_body.len() - 2);
         assert!(matches!(WriteOp::read_from(&mut Cursor::new(&trunc_body)), Err(Error::Pipe(_))));
+    }
+
+    #[test]
+    fn read_op_rejects_zero_length_extent_and_discard() {
+        let mut out = Vec::new();
+        for bad in [
+            ReadOp::Extent { offset: 0, hashes: vec![], data: vec![] },
+            ReadOp::Extent { offset: 0, hashes: vec![[1; 16]], data: vec![] },
+            ReadOp::Extent { offset: 0, hashes: vec![], data: vec![0xAA; 4] },
+            ReadOp::Discard { offset: 0, len: 0 },
+        ] {
+            assert!(matches!(bad.write_to(&mut out), Err(Error::Pipe(_))), "write_to accepted {bad:?}");
+        }
+
+        // Encode via WriteOp wire layout, then rewrite the tag to TAG_READ_* to test ReadOp::read_from.
+        for (op, read_tag) in [
+            (WriteOp::Extent { offset: 0, hashes: vec![], data: vec![] }, TAG_READ_EXTENT),
+            (WriteOp::Extent { offset: 0, hashes: vec![[1; 16]], data: vec![] }, TAG_READ_EXTENT),
+            (WriteOp::Extent { offset: 0, hashes: vec![], data: vec![0xAA; 4] }, TAG_READ_EXTENT),
+            (WriteOp::Discard { offset: 0, len: 0 }, TAG_READ_DISCARD),
+        ] {
+            let mut raw = Vec::new();
+            op.write_to(&mut raw).unwrap();
+            raw[4] = read_tag;
+            let err = ReadOp::read_from(&mut Cursor::new(&raw)).unwrap_err();
+            assert!(matches!(err, Error::Pipe(ref m) if m.contains("zero-length")), "read_from: {err:?}");
+        }
     }
 }

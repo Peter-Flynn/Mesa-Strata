@@ -914,8 +914,18 @@ pub fn serve_connected(tcp: TcpStream, zfsd_sock: LocalSock, notify_stdout: bool
     session(authed.session, &z, &authed.client)
 }
 
-pub fn run_worker(tcp_fd: std::os::fd::RawFd, zfsd_fd: std::os::fd::RawFd) -> anyhow::Result<()> {
-    let (tcp, zfsd_sock) = sandbox::take_worker_fds_and_sandbox(tcp_fd, zfsd_fd).context("worker sandbox setup")?;
+/// Adopts the inherited worker TCP and `zfsd` IPC descriptors, installs the seccomp-BPF sandbox,
+/// and serves the connection until EOF or error.
+///
+/// # Safety
+///
+/// Must be called at most once during single-threaded process startup before spawning any
+/// threads, with no live `OwnedFd`, `File`, socket, or active descriptor borrow owning or
+/// borrowing any fd `>= 3` other than the raw inherited descriptors being adopted.
+pub unsafe fn run_worker(tcp_fd: std::os::fd::RawFd, zfsd_fd: std::os::fd::RawFd) -> anyhow::Result<()> {
+    // SAFETY: Caller upholds single-threaded startup with no live Rust owner/borrow for fds >= 3.
+    let (tcp, zfsd_sock) =
+        unsafe { sandbox::take_worker_fds_and_sandbox(tcp_fd, zfsd_fd) }.context("worker sandbox setup")?;
     serve_connected(tcp, zfsd_sock, true)
 }
 

@@ -33,7 +33,15 @@ pub unsafe fn clear_cloexec(fds: &[RawFd]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Result<(TcpStream, LocalSock)> {
+/// Relocates the inherited `tcp_raw` and `zfsd_raw` descriptors onto fds 3 and 4 (`FD_CLOEXEC`),
+/// closes every descriptor `>= 5`, and installs the net-worker seccomp-BPF sandbox.
+///
+/// # Safety
+///
+/// Must be called at most once during single-threaded process startup before spawning any
+/// threads, with no live `OwnedFd`, `File`, socket, or active descriptor borrow owning or
+/// borrowing any fd `>= 3` other than the raw inherited descriptors being adopted.
+pub unsafe fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Result<(TcpStream, LocalSock)> {
     if tcp_raw < 3 || zfsd_raw < 3 || tcp_raw == zfsd_raw {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -45,16 +53,16 @@ pub fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Resul
     let tcp_tmp = dup_raw_cloexec(tcp_raw, 5)?;
     let zfsd_tmp = dup_raw_cloexec(zfsd_raw, 5)?;
 
-    // SAFETY: Runs single-threaded at worker startup; `tcp_tmp` is a live `OwnedFd` >= 5 distinct
-    // from slot 3, and no live `OwnedFd` owns slot 3.
+    // SAFETY: `tcp_tmp` is a live `OwnedFd` >= 5 distinct from slot 3, and the caller upholds
+    // single-threaded startup with no live Rust descriptor owned or borrowed at fd >= 3.
     let tcp_fd = unsafe { dup2_cloexec(&tcp_tmp, WORKER_TCP_FD)? };
-    // SAFETY: Runs single-threaded at worker startup; `zfsd_tmp` is a live `OwnedFd` >= 5 distinct
-    // from slot 4, and no live `OwnedFd` owns slot 4.
+    // SAFETY: `zfsd_tmp` is a live `OwnedFd` >= 5 distinct from slot 4, and the caller upholds
+    // single-threaded startup with no live Rust descriptor owned or borrowed at fd >= 3.
     let zfsd_fd = unsafe { dup2_cloexec(&zfsd_tmp, WORKER_ZFSD_FD)? };
     drop(tcp_tmp);
     drop(zfsd_tmp);
-    // SAFETY: Runs single-threaded at worker startup after `tcp_tmp` and `zfsd_tmp` were dropped;
-    // no live `OwnedFd` holds a descriptor >= 5 (`tcp_fd` is 3, `zfsd_fd` is 4).
+    // SAFETY: Caller upholds single-threaded startup with no prior live Rust fd >= 3, and both
+    // `tcp_tmp` and `zfsd_tmp` were dropped above; only `tcp_fd` (3) and `zfsd_fd` (4) are live.
     unsafe { close_fds_from(5)? };
 
     install_net_worker_seccomp(cfg!(feature = "fault-injection"))?;

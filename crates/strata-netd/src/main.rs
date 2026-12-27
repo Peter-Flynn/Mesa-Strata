@@ -30,7 +30,9 @@ fn main() -> anyhow::Result<()> {
     if args.worker {
         let tcp_fd = args.tcp_fd.context("--worker requires --tcp-fd")?;
         let zfsd_fd = args.zfsd_fd.context("--worker requires --zfsd-fd")?;
-        return strata_netd::run_worker(tcp_fd, zfsd_fd);
+        // SAFETY: Called once in main() during single-threaded startup before spawning any
+        // threads; `args.worker` skipped `listen_fds()`, so no live Rust owner holds any fd >= 3.
+        return unsafe { strata_netd::run_worker(tcp_fd, zfsd_fd) };
     }
     let listener = match (fds.into_iter().next(), args.listen) {
         (Some(fd), _) => TcpListener::from(fd),

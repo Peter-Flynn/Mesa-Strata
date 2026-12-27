@@ -3624,7 +3624,9 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("netd-worker") {
         strata_netd::init_logging();
-        let r = parse_worker_fds().and_then(|(tcp_fd, zfsd_fd)| strata_netd::run_worker(tcp_fd, zfsd_fd));
+        // SAFETY: Called once during single-threaded startup in the `netd-worker` helper process
+        // before spawning any threads or owning/borrowing any fds >= 3.
+        let r = parse_worker_fds().and_then(|(tcp_fd, zfsd_fd)| unsafe { strata_netd::run_worker(tcp_fd, zfsd_fd) });
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
     if let Ok(role) = std::env::var(ROLE) {

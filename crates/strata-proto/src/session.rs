@@ -1474,11 +1474,17 @@ impl Session {
         loop {
             match self.reader.recv()? {
                 Msg::Extent { offset, data, hashes } => {
+                    if data.is_empty() || hashes.is_empty() {
+                        return Err(Error::Protocol("zero-length restore extent".into()));
+                    }
                     if let Err(e) = on_chunk(RestoreChunk::Extent { offset, data, hashes }) {
                         return Ok(RestoreStreamOutcome::SinkError(e));
                     }
                 }
                 Msg::Discard { offset, len } => {
+                    if len == 0 {
+                        return Err(Error::Protocol("zero-length restore discard".into()));
+                    }
                     if let Err(e) = on_chunk(RestoreChunk::Discard { offset, len }) {
                         return Ok(RestoreStreamOutcome::SinkError(e));
                     }
@@ -1892,5 +1898,40 @@ mod tests {
         let err = reader.recv().unwrap_err();
         assert!(matches!(err, Error::Protocol(ref m) if m.starts_with("zstd:")), "unexpected error: {err:?}");
         assert_eq!(reader.batch.len(), 0);
+    }
+
+    #[test]
+    fn forward_restore_stream_rejects_zero_length_chunks() {
+        let (mut c, mut s) = tls_pair(Compression::Off, Compression::Off);
+        let peer = std::thread::spawn(move || {
+            s.writer.send_now(&Msg::Extent { offset: 0, data: vec![], hashes: vec![[1; 16]] }).unwrap();
+            s.writer.send_now(&Msg::Extent { offset: 0, data: vec![0xAA; 4], hashes: vec![] }).unwrap();
+            s.writer.send_now(&Msg::Discard { offset: 0, len: 0 }).unwrap();
+            s.writer.send_now(&Msg::Extent { offset: 0, data: vec![0xBB; 4], hashes: vec![[2; 16]] }).unwrap();
+            s.writer.send_now(&Msg::RestoreDone).unwrap();
+            s
+        });
+
+        let mut forwarded = 0usize;
+        for _ in 0..3 {
+            let err = c
+                .forward_restore_stream(|_| -> std::result::Result<(), ()> {
+                    forwarded += 1;
+                    Ok(())
+                })
+                .err()
+                .expect("zero-length restore chunk must fail");
+            assert!(matches!(err, Error::Protocol(ref m) if m.contains("zero-length")), "{err:?}");
+            assert_eq!(forwarded, 0, "zero-length chunk must not reach sink");
+        }
+        let out = c
+            .forward_restore_stream(|_| -> std::result::Result<(), ()> {
+                forwarded += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(out, RestoreStreamOutcome::Done));
+        assert_eq!(forwarded, 1);
+        drop(peer.join().unwrap());
     }
 }
