@@ -633,9 +633,13 @@ pub struct BlockHeadInfo {
 pub fn check_block_head_of(zfs: &dyn Zfs, client_blk: &str, set: &SourceSet) -> Result<BlockHeadInfo, ZfsError> {
     let mut in_progress = false;
     for m in &set.members {
-        if zfs.get_prop(m, IN_PROGRESS_PROP)?.is_some() {
-            in_progress = true;
-            break;
+        match zfs.get_prop(m, IN_PROGRESS_PROP) {
+            Ok(Some(_)) => {
+                in_progress = true;
+                break;
+            }
+            Ok(None) | Err(ZfsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
         }
     }
     let head = match inspect_block_rebase(zfs, client_blk, set)? {
@@ -2969,5 +2973,83 @@ mod tests {
         ));
         z.missing = BTreeSet::from([ds_old.into(), ds_cur.into(), blk_home.into()]);
         assert!(matches!(locate_source(&z, ds_parent, blk_parent, "home").unwrap(), LocatedSource::None));
+    }
+
+    #[test]
+    fn check_block_head_tolerates_vanished_sibling_and_propagates_errors() {
+        struct PropFaultZfs {
+            inner: Fake,
+            fail_ds: String,
+        }
+
+        impl Zfs for PropFaultZfs {
+            fwd_zfs! {
+                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
+                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
+                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
+                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
+                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>>;
+                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
+                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
+                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
+                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
+                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
+                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
+                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
+                fn send(&self, snap: &str, from: Option<&str>, flags: strata_zfs::SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<strata_zfs::Job>;
+                fn receive(&self, target: &str, opts: &strata_zfs::RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
+                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
+                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
+                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
+                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
+                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
+                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
+                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
+                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+            }
+
+            fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>> {
+                if ds == self.fail_ds && prop == IN_PROGRESS_PROP {
+                    return Err(ZfsError::Failed(format!("injected get_prop error on {ds}")));
+                }
+                self.inner.get_prop(ds, prop)
+            }
+        }
+
+        let env = TestBlkEnv::new();
+        let blk_parent = "tank/strata/nas/blk";
+        let old = "tank/strata/nas/blk/vm1";
+        let cur = "tank/strata/nas/blk/vm1.g2";
+        let s2 = "strata-20260101T000002Z-g2";
+        env.z.create(old, &[]).unwrap();
+        env.z.create(cur, &[]).unwrap();
+        env.z.snapshot(&[full(cur, s2)], &[]).unwrap();
+
+        let set = SourceSet::load(&env.z, blk_parent, "vm1").unwrap();
+        assert_eq!(set.members, vec![old, cur]);
+
+        env.z.destroy(old).unwrap();
+        let info = check_block_head_of(&env.z, blk_parent, &set).unwrap();
+        assert_eq!((info.server_gen, info.head.as_deref(), info.in_progress), (2, Some(s2), false));
+
+        env.z.set_props(cur, &[(IN_PROGRESS_PROP, "3")]).unwrap();
+        let info = check_block_head_of(&env.z, blk_parent, &set).unwrap();
+        assert_eq!((info.server_gen, info.head.as_deref(), info.in_progress), (2, Some(s2), true));
+
+        let faulty = PropFaultZfs { inner: env.z.clone(), fail_ds: cur.into() };
+        assert!(matches!(check_block_head_of(&faulty, blk_parent, &set), Err(ZfsError::Failed(_))));
     }
 }
