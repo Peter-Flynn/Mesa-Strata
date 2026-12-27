@@ -146,35 +146,77 @@ _IRQL_requires_max_(DISPATCH_LEVEL) static VOID StrataEnqueueResize(_Inout_ PSTR
     }
 }
 
-_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
+_Success_(NT_SUCCESS(return) || return == STATUS_BUFFER_OVERFLOW) _Must_inspect_result_
+_IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
 StrataSendSyncIoctl(_In_ WDFDEVICE Device, _In_ ULONG IoctlCode,
                     _In_reads_bytes_opt_(InLen) PVOID InBuf, _In_ ULONG InLen,
                     _Out_writes_bytes_all_(OutLen) PVOID OutBuf, _In_ ULONG OutLen,
                     _Out_ PULONG_PTR OutBytes)
 {
-    RtlZeroMemory(OutBuf, OutLen);
     *OutBytes = 0u;
+    if (OutLen == 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(OutBuf, OutLen);
 
     WDFIOTARGET target = WdfDeviceGetIoTarget(Device);
     if (target == NULL) {
         return STATUS_DEVICE_REMOVED;
     }
 
-    WDF_MEMORY_DESCRIPTOR inDesc;
-    WDF_MEMORY_DESCRIPTOR outDesc;
-    PWDF_MEMORY_DESCRIPTOR pIn = NULL;
-    if (InBuf != NULL) {
-        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, InBuf, InLen);
-        pIn = &inDesc;
+    WDFREQUEST req = NULL;
+    NTSTATUS status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES, target, &req);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&outDesc, OutBuf, OutLen);
+
+    WDF_OBJECT_ATTRIBUTES memAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&memAttrs);
+    memAttrs.ParentObject = req;
+
+    WDFMEMORY inMem = NULL;
+    if (InBuf != NULL && InLen > 0u) {
+        status = WdfMemoryCreatePreallocated(&memAttrs, InBuf, InLen, &inMem);
+        if (!NT_SUCCESS(status)) {
+            WdfObjectDelete(req);
+            return status;
+        }
+    }
+
+    WDFMEMORY outMem = NULL;
+    status = WdfMemoryCreatePreallocated(&memAttrs, OutBuf, OutLen, &outMem);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(req);
+        return status;
+    }
+
+    status = WdfIoTargetFormatRequestForIoctl(target, req, IoctlCode, inMem, NULL, outMem, NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(req);
+        return status;
+    }
+
+    status = WdfRequestAllocateTimer(req);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(req);
+        return status;
+    }
 
     WDF_REQUEST_SEND_OPTIONS opts;
     WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opts, WDF_REL_TIMEOUT_IN_SEC(STRATA_IOCTL_TIMEOUT_SEC));
 
-    return WdfIoTargetSendIoctlSynchronously(target, NULL, IoctlCode, pIn, &outDesc, &opts,
-                                             OutBytes);
+    BOOLEAN sent = WdfRequestSend(req, target, &opts);
+    status = WdfRequestGetStatus(req);
+    if (!sent && NT_SUCCESS(status)) {
+        status = STATUS_UNSUCCESSFUL;
+    }
+    if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
+        *OutBytes = WdfRequestGetInformation(req);
+    }
+
+    WdfObjectDelete(req);
+    return status;
 }
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS

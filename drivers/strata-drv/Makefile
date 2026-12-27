@@ -31,7 +31,7 @@ CPPCHECK_WDK_DEFS := -D_KERNEL_MODE \
                      -D'_Analysis_assume_lock_acquired_(x)=' \
                      -D'_Analysis_assume_lock_released_(x)=' \
                      -D'_Must_inspect_result_=' -D'_Use_decl_annotations_=' \
-                     -D'_Success_(x)=' \
+                     -D'_Success_(x)=' -D'_Always_(x)=' \
                      -D'_In_=' -D'_In_opt_=' -D'_Out_=' -D'_Out_opt_=' -D'_Inout_=' \
                      -D'_Outptr_=' -D'_Post_invalid_=' -D'_In_reads_(x)=' \
                      -D'_In_reads_bytes_(x)=' -D'_In_reads_bytes_opt_(x)=' \

@@ -190,7 +190,10 @@ _Use_decl_annotations_ VOID StrataBootReinit(PDRIVER_OBJECT DriverObject, PVOID 
          * Record passthrough invalidation strictly in registry under StoreLock (zero raw disk I/O);
          * the next tracking boot invalidates both A/B slot headers before clearing this flag.
          */
-        StrataStoreSyncInvalidatedRegistry();
+        NTSTATUS syncSt = StrataStoreSyncInvalidatedRegistry();
+        if (!NT_SUCCESS(syncSt)) {
+            WriteRelease(&g_Global.StoreInvalidatedRegDirty, 1);
+        }
         return;
     }
 
@@ -205,21 +208,30 @@ _Use_decl_annotations_ VOID StrataBootReinit(PDRIVER_OBJECT DriverObject, PVOID 
     WdfWaitLockRelease(g_Global.BootGuardLock);
 
     /* Never nest StoreLock inside BootGuardLock. */
-    StrataStoreSyncInvalidatedRegistry();
+    NTSTATUS syncSt = StrataStoreSyncInvalidatedRegistry();
+    if (!NT_SUCCESS(syncSt)) {
+        WriteRelease(&g_Global.StoreInvalidatedRegDirty, 1);
+    }
 }
 
 _Use_decl_annotations_ NTSTATUS StrataResetBootStrikes(VOID)
 {
+    /*
+     * Sync StoreInvalidatedByPassthrough BEFORE clearing BootStrikeCount to 0 (StoreLock
+     * released before BootGuardLock; never nested).
+     */
+    NTSTATUS status = StrataStoreSyncInvalidatedRegistry();
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     WdfWaitLockAcquire(g_Global.BootGuardLock, NULL);
-    NTSTATUS status = StrataWriteBootStrikeCount(0u);
+    status = StrataWriteBootStrikeCount(0u);
     if (NT_SUCCESS(status)) {
         InterlockedExchange(&g_Global.BootStrikeCount, 0);
         WriteRelease(&g_Global.CheckedIn, 1);
     }
     WdfWaitLockRelease(g_Global.BootGuardLock);
-
-    /* Never nest StoreLock inside BootGuardLock. */
-    StrataStoreSyncInvalidatedRegistry();
     return status;
 }
 

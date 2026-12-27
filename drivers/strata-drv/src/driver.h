@@ -209,9 +209,11 @@ _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreFillInfo(_Inout_ STRATA_DRIVER_IN
 
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreTryMergeVolume(_Inout_ PSTRATA_VOLUME_CTX Vol);
 
-_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreOnCheckin(VOID);
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS StrataStoreOnCheckin(VOID);
 
-_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreSyncInvalidatedRegistry(VOID);
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS StrataStoreSyncInvalidatedRegistry(VOID);
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS

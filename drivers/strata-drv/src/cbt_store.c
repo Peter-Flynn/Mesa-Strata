@@ -152,6 +152,9 @@ _Use_decl_annotations_ void StrataSha256Init(STRATA_SHA256_CTX *Ctx)
 _Use_decl_annotations_ void StrataSha256Update(STRATA_SHA256_CTX *Ctx, const void *Data,
                                                STRATA_U64 Len)
 {
+    if (Ctx->BlockLen >= 64u) {
+        Ctx->BlockLen = 0u;
+    }
     if (Len == 0ULL || Data == NULL) {
         return;
     }
@@ -188,6 +191,10 @@ _Use_decl_annotations_ void StrataSha256Update(STRATA_SHA256_CTX *Ctx, const voi
 _Use_decl_annotations_ void StrataSha256Final(STRATA_SHA256_CTX *Ctx,
                                               STRATA_U8 OutDigest[STRATA_STORE_SHA256_LEN])
 {
+    if (Ctx->BlockLen >= 64u) {
+        Ctx->BlockLen = 0u;
+    }
+
     STRATA_U64 bitLen = Ctx->ByteCount << 3u;
 
     Ctx->Block[Ctx->BlockLen++] = 0x80u;

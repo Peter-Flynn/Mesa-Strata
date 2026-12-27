@@ -21,6 +21,7 @@ AttributeMacros:
   - _Use_decl_annotations_
   - _Check_return_
   - _Success_
+  - _Always_
   - _In_
   - _In_opt_
   - _In_z_

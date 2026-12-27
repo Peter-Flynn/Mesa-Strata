@@ -547,9 +547,13 @@ _Use_decl_annotations_ VOID StrataEvtControlIoDeviceControl(WDFQUEUE Queue, WDFR
         STRATA_DRIVER_INFO_OUT *out = NULL;
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
         if (NT_SUCCESS(status) && IoControlCode == IOCTL_STRATA_CHECKIN) {
-            status = StrataResetBootStrikes();
+            /*
+             * Consume on-disk Model 1B slot or durably persist StoreInvalidatedByPassthrough=1
+             * BEFORE clearing BootStrikeCount to 0.
+             */
+            status = StrataStoreOnCheckin();
             if (NT_SUCCESS(status)) {
-                StrataStoreOnCheckin();
+                status = StrataResetBootStrikes();
             }
         }
         if (NT_SUCCESS(status)) {
