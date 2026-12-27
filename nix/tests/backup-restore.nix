@@ -337,6 +337,8 @@ in
     start_all()
     for m in (server, client):
         m.wait_for_unit("multi-user.target")
+    server.succeed("systemctl stop strata-stale.timer strata-scrub-report.timer")
+    client.succeed("systemctl stop 'strata-backup@*.timer'")
 
     server.succeed("zpool create -o feature@blake3=enabled tank /dev/vdb")
     server.succeed(
@@ -561,6 +563,7 @@ in
         assert "user strata" in client.succeed("zfs allow rpool/home")
         client.succeed(f"zfs destroy -r {old}")
         # Subsequent unprivileged timer backup succeeds without re-running strata-client-init.
+        client.succeed("systemctl reset-failed strata-backup@home.service strata-backup@snaps.service")
         client.succeed("echo after-replace >> /rpool/home/b", "systemctl start strata-backup@home.service")
         # Incremental local clone replace: promote lets `zfs destroy -r <old>` succeed and preserves `zfs allow`.
         client.succeed(
@@ -696,6 +699,7 @@ in
         client.succeed(f"strata restore vmimg {g1} --replace --yes")
         client.succeed("cmp /rpool/files/vm.img /tmp/vmimg-g1.img")
         assert server.succeed("zfs get -H -o value strata:rebase:vmimg tank/strata/client/blk").strip() != "-"
+        client.succeed("systemctl reset-failed strata-backup@vmimg.service")
         client.succeed(
             "dd if=/dev/urandom of=/rpool/files/vm.img bs=64K count=1 conv=notrunc status=none",
             "systemctl start strata-backup@vmimg.service",
@@ -735,6 +739,7 @@ in
         s = names[-2]
         client.succeed(f"strata restore home {s} --target rpool/home-rb --replace --yes")
         assert server.succeed("zfs get -H -o value strata:rebase:home tank/strata/client/ds").strip() != "-"
+        client.succeed("systemctl reset-failed strata-backup@home.service")
         client.succeed("echo rebased > /rpool/home/c", "systemctl start strata-backup@home.service")
         head = client.succeed("strata snapshots home | awk 'END {print $1}'").strip()
         sib = "tank/strata/client/ds/home.g" + head.rsplit("-g", 1)[1]
@@ -953,7 +958,10 @@ in
         server.succeed("rm -rf /tmp/disk-exp")
 
     with subtest("encrypted server pool/strata: non-raw vs raw backup and restore"):
-        server.succeed("systemctl stop strata-netd.service strata-zfsd.service strata-mountd.service")
+        server.succeed(
+            "systemctl stop strata-netd.socket strata-zfsd.socket strata-admin.socket strata-mountd.socket "
+            "strata-netd.service strata-zfsd.service strata-mountd.service"
+        )
         # Release strata-base holds before tearing down the unencrypted tree so zfs destroy -r succeeds.
         for line in server.succeed("zfs list -H -r -t snapshot -o name,userrefs tank/strata").splitlines():
             snap, refs = line.split()
@@ -967,7 +975,10 @@ in
         assert server.succeed("zfs get -H -o value encryption tank/strata").strip() != "off"
         assert server.succeed("zfs get -H -o value keystatus tank/strata").strip() == "available"
         server.succeed("systemctl restart strata-init.service")
-        server.succeed("systemctl start strata-mountd.service strata-zfsd.service strata-netd.service")
+        server.succeed(
+            "systemctl start strata-mountd.socket strata-zfsd.socket strata-admin.socket strata-netd.socket "
+            "strata-mountd.service strata-zfsd.service strata-netd.service"
+        )
         server.wait_for_unit("strata-zfsd.service")
         server.wait_for_unit("strata-netd.service")
 

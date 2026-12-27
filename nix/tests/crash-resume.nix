@@ -112,6 +112,8 @@ in
     start_all()
     server.wait_for_unit("multi-user.target")
     client.wait_for_unit("multi-user.target")
+    server.succeed("systemctl stop strata-stale.timer strata-scrub-report.timer")
+    client.succeed("systemctl stop 'strata-backup@*.timer'")
 
     server.succeed(
         "zpool create tank /dev/vdb",
@@ -139,6 +141,7 @@ in
         server.start()
         server.wait_for_unit("multi-user.target")
         server.succeed(
+            "systemctl stop strata-stale.timer strata-scrub-report.timer",
             "udevadm settle",
             "zpool import -d /dev/disk/by-uuid tank",
             "systemctl restart strata-init",
@@ -163,6 +166,7 @@ in
         client.start()
         client.wait_for_unit("multi-user.target")
         client.succeed(
+            "systemctl stop 'strata-backup@*.timer'",
             "udevadm settle",
             "zpool import -d /dev/disk/by-uuid rpool",
             "systemctl restart strata-client-init",
@@ -204,6 +208,7 @@ in
         client.start()
         client.wait_for_unit("multi-user.target")
         client.succeed(
+            "systemctl stop 'strata-backup@*.timer'",
             "udevadm settle",
             "zpool import -d /dev/disk/by-uuid rpool",
             "systemctl restart strata-client-init",
