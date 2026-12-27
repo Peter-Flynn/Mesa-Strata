@@ -46,7 +46,9 @@ _Use_decl_annotations_ NTSTATUS StrataCreateControlDevice(WDFDRIVER Driver)
     WDF_FILEOBJECT_CONFIG_INIT(&fileCfg, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK,
                                StrataEvtControlFileCleanup);
     fileCfg.AutoForwardCleanupClose = WdfFalse;
-    WdfDeviceInitSetFileObjectConfig(devInit, &fileCfg, WDF_NO_OBJECT_ATTRIBUTES);
+    WDF_OBJECT_ATTRIBUTES fileAttr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttr, STRATA_CONTROL_FILE_CTX);
+    WdfDeviceInitSetFileObjectConfig(devInit, &fileCfg, &fileAttr);
     WdfControlDeviceInitSetShutdownNotification(devInit, StrataEvtControlShutdown,
                                                 WdfDeviceShutdownLastChance);
 
@@ -158,6 +160,15 @@ StrataFindVolumeByName(_In_ STRATA_U32 AbiVersion, _In_ STRATA_U32 NameChars,
 
 _Use_decl_annotations_ VOID StrataEvtControlFileCleanup(WDFFILEOBJECT FileObject)
 {
+    /*
+     * Publish CleanedUp before walking VolumeList so concurrent parallel IOCTLs observing
+     * vol->StateLock (or hot-plugged volumes added after this walk) fail closed.
+     */
+    PSTRATA_CONTROL_FILE_CTX fileCtx = StrataGetControlFileCtx(FileObject);
+    if (fileCtx != NULL) {
+        WriteRelease(&fileCtx->CleanedUp, 1);
+    }
+
     /* Walk VolumeList in stack batches via monotonic InstanceId (zero alloc, strict lock order). */
     ULONG64 lastId = 0ULL;
     for (;;) {
@@ -196,8 +207,15 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
     *OutBytes = 0u;
 
     WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
-    if (IoControlCode != IOCTL_STRATA_QUERY_VOLUME && reqFile == NULL) {
-        return STATUS_INVALID_HANDLE;
+    PSTRATA_CONTROL_FILE_CTX fileCtx = NULL;
+    if (IoControlCode != IOCTL_STRATA_QUERY_VOLUME) {
+        if (reqFile == NULL) {
+            return STATUS_INVALID_HANDLE;
+        }
+        fileCtx = StrataGetControlFileCtx(reqFile);
+        if (fileCtx == NULL) {
+            return STATUS_INVALID_HANDLE;
+        }
     }
 
     /* Snapshot all input fields and consume PdoName before any METHOD_BUFFERED output writes. */
@@ -335,7 +353,9 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
 
     StrataLockVolumeState(vol);
     STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-    if (state == NULL) {
+    if (fileCtx != NULL && ReadAcquire(&fileCtx->CleanedUp) != 0) {
+        status = STATUS_FILE_CLOSED;
+    } else if (state == NULL) {
         status = STATUS_DEVICE_REMOVED;
     } else if (IoControlCode != IOCTL_STRATA_QUERY_VOLUME &&
                IoControlCode != IOCTL_STRATA_READ_BITMAP &&
