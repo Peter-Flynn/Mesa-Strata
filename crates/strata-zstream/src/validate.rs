@@ -181,8 +181,10 @@ fn check_raw_dnode_geometry(
     if !(1..=DN_MAX_NBLKPTR).contains(&nblkptr) {
         return invalid(format!("{what} invalid nblkptr {nblkptr}"));
     }
-    if (maxblkid > 0 || nlevels > 1) && !blksz.is_power_of_two() {
-        return invalid(format!("{what} non-power-of-two blksz {blksz}"));
+    // OpenZFS dnode_reallocate() and dnode_set_blksz() never decrease dn_nlevels, so a
+    // single-block (maxblkid == 0) non-power-of-two object may legitimately have nlevels > 1.
+    if maxblkid > 0 && !blksz.is_power_of_two() {
+        return invalid(format!("{what} non-power-of-two blksz {blksz} with maxblkid {maxblkid}"));
     }
     if maxblkid.checked_add(1).and_then(|n| n.checked_mul(blksz)).is_none() {
         return invalid(format!("{what} maxblkid * blksz overflows"));
@@ -1506,10 +1508,11 @@ mod tests {
         run(&make(4096, 2, 12, 95), allow.clone(), 128).unwrap();
         assert!(run(&make(4096, 2, 12, 96), allow.clone(), 128).is_err());
 
-        // Non-power-of-two blksz is valid only for single-block level-1 objects.
+        // Non-power-of-two blksz is valid for single-block objects (maxblkid == 0), including nlevels > 1.
         run(&make(1536, 1, 0, 0), allow.clone(), 128).unwrap();
+        run(&make(1536, 2, 17, 0), allow.clone(), 128).unwrap();
         assert!(run(&make(1536, 1, 0, 1), allow.clone(), 128).is_err());
-        assert!(run(&make(1536, 2, 17, 0), allow.clone(), 128).is_err());
+        assert!(run(&make(1536, 2, 17, 1), allow.clone(), 128).is_err());
 
         // Valid deep trees pass while (maxblkid + 1) * blksz overflow is rejected.
         run(&make(16384, 7, 17, 1 << 40), allow.clone(), 128).unwrap();
