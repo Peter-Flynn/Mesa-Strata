@@ -20,8 +20,9 @@ use crate::auth::MAX_RESTORE_TOKEN_TTL_SECS;
 use crate::config::ServerConfig;
 use crate::mountd::MountClient;
 use crate::ops::{
-    BASE_HOLD, ClientSource, ListSourcesError, LocatedSource, PROP_INTERVAL, RoCloneGuard, SourceSet, SourceTree, full,
+    ClientSource, ListSourcesError, LocatedSource, PROP_INTERVAL, RoCloneGuard, SourceSet, SourceTree, full,
     list_client_sources, locate_source, parse_and_validate_layout, read_layout_at, rebase_prop,
+    release_base_hold_if_present,
 };
 
 pub struct SourceStatus {
@@ -287,7 +288,7 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
     }
     for (ds, s) in &set.snaps {
         if s.userrefs > 0 {
-            zfs.release(&full(ds, &s.name), BASE_HOLD)?;
+            release_base_hold_if_present(zfs, &full(ds, &s.name))?;
         }
     }
     let mut member_children = Vec::new();
@@ -298,7 +299,7 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
             for child in &children {
                 for s in zfs.snapshots(child, &[])? {
                     if s.userrefs > 0 {
-                        zfs.release(&full(child, &s.name), BASE_HOLD)?;
+                        release_base_hold_if_present(zfs, &full(child, &s.name))?;
                     }
                 }
             }

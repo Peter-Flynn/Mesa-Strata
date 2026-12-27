@@ -476,6 +476,12 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
                     bail!("Extent outside a block or disk backup");
                 }
+                if data.is_empty() || hashes.is_empty() {
+                    drop(backup.take());
+                    let _ = z.call(&ZReq::Abort)?;
+                    bad_request(&mut s, "empty Extent")?;
+                    return Ok(());
+                }
                 if data.len() > MAX_EXTENT_BYTES || hashes.len() > MAX_EXTENT_HASHES {
                     drop(backup.take());
                     let _ = z.call(&ZReq::Abort)?;
@@ -499,6 +505,12 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
             Msg::Discard { offset, len } => {
                 if !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
                     bail!("Discard outside a block or disk backup");
+                }
+                if len == 0 {
+                    drop(backup.take());
+                    let _ = z.call(&ZReq::Abort)?;
+                    bad_request(&mut s, "empty Discard")?;
+                    return Ok(());
                 }
                 if len > MAX_DISCARD_BYTES {
                     drop(backup.take());
@@ -1047,120 +1059,202 @@ mod tests {
     use super::*;
     use strata_proto::crypto::{Ed25519Seed, Role, client_auth_message, is_valid_tls13_server_verify, random32};
     use strata_proto::hs::client_handshake;
-    use strata_proto::msg::{PROTOCOL_VERSION, RejectReason};
+    use strata_proto::msg::{BlockGeometry, PROTOCOL_VERSION, RejectReason};
+
+    fn with_authed_netd<S: Send + 'static>(
+        mut state: S,
+        mut on_req: impl FnMut(&mut S, ZReq) -> (ZResp, Option<OwnedFd>) + Send + 'static,
+        client_fn: impl FnOnce(&mut Session),
+    ) -> S {
+        let srv_seed = Ed25519Seed::generate();
+        let srv_pk = srv_seed.public_key();
+        let cli_seed = Ed25519Seed::generate();
+        let cli_pk = cli_seed.public_key();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (zfsd_end, worker_zfsd_end) = LocalSock::pair().unwrap();
+
+        let zfsd_t = std::thread::spawn(move || {
+            let mut nonce = [0u8; 32];
+            while let Some(rcv) = zfsd_end.recv().unwrap() {
+                let (resp, fd): (ZResp, Option<OwnedFd>) = match ZReq::decode(&rcv.msg).unwrap() {
+                    ZReq::GetServerKey => (ZResp::ServerKey { pubkey: srv_pk.0 }, None),
+                    ZReq::SignTlsServerVerify { payload } => {
+                        assert!(is_valid_tls13_server_verify(&payload));
+                        (ZResp::Signed { sig: srv_seed.sign(&payload) }, None)
+                    }
+                    ZReq::Challenge => {
+                        nonce = random32();
+                        (ZResp::Challenge { nonce }, None)
+                    }
+                    ZReq::VerifyClient { version, client, tls_ekm, pubkey, sig } => {
+                        let msg = client_auth_message(&srv_pk, &tls_ekm, &nonce);
+                        if version == PROTOCOL_VERSION
+                            && client == "nas"
+                            && pubkey == cli_pk.0
+                            && cli_pk.verify(msg.as_slice(), &sig).is_ok()
+                        {
+                            (ZResp::Authenticated { version: PROTOCOL_VERSION, role: Role::ReadWrite }, None)
+                        } else {
+                            (ZResp::Reject { reason: RejectReason::AuthFailed }, None)
+                        }
+                    }
+                    req => on_req(&mut state, req),
+                };
+                let buf = resp.encode().unwrap();
+                match &fd {
+                    Some(f) => zfsd_end.send(&buf, &[f.as_fd()]).unwrap(),
+                    None => zfsd_end.send(&buf, &[]).unwrap(),
+                }
+            }
+            state
+        });
+
+        let c_tcp = TcpStream::connect(addr).unwrap();
+        let (s_tcp, _) = listener.accept().unwrap();
+        let srv_t = std::thread::spawn(move || serve_connected(s_tcp, worker_zfsd_end, false));
+
+        let (mut sess, role) = client_handshake(c_tcp, srv_pk, "nas", Compression::Off, 1, None, |ekm, nonce| {
+            let msg = client_auth_message(&srv_pk, ekm, nonce);
+            Ok((cli_pk.0, cli_seed.sign(msg.as_slice())))
+        })
+        .unwrap();
+        assert_eq!(role, Role::ReadWrite);
+        client_fn(&mut sess);
+        drop(sess);
+        srv_t.join().unwrap().unwrap();
+        zfsd_t.join().unwrap()
+    }
 
     #[test]
     fn rejects_empty_zfs_chunk_initial_and_midstream() {
         for midstream in [false, true] {
-            let srv_seed = Ed25519Seed::generate();
-            let srv_pk = srv_seed.public_key();
-            let cli_seed = Ed25519Seed::generate();
-            let cli_pk = cli_seed.public_key();
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let (zfsd_end, worker_zfsd_end) = LocalSock::pair().unwrap();
-
-            let zfsd_t = std::thread::spawn(move || {
-                let mut nonce = [0u8; 32];
-                let mut start_receives = 0usize;
-                let mut aborts = 0usize;
-                let mut pipe_r: Option<File> = None;
-                let mut received = Vec::new();
-                while let Some(rcv) = zfsd_end.recv().unwrap() {
-                    let (resp, fd): (ZResp, Option<OwnedFd>) = match ZReq::decode(&rcv.msg).unwrap() {
-                        ZReq::GetServerKey => (ZResp::ServerKey { pubkey: srv_pk.0 }, None),
-                        ZReq::SignTlsServerVerify { payload } => {
-                            assert!(is_valid_tls13_server_verify(&payload));
-                            (ZResp::Signed { sig: srv_seed.sign(&payload) }, None)
-                        }
-                        ZReq::Challenge => {
-                            nonce = random32();
-                            (ZResp::Challenge { nonce }, None)
-                        }
-                        ZReq::VerifyClient { version, client, tls_ekm, pubkey, sig } => {
-                            let msg = client_auth_message(&srv_pk, &tls_ekm, &nonce);
-                            if version == PROTOCOL_VERSION
-                                && client == "nas"
-                                && pubkey == cli_pk.0
-                                && cli_pk.verify(msg.as_slice(), &sig).is_ok()
-                            {
-                                (ZResp::Authenticated { version: PROTOCOL_VERSION, role: Role::ReadWrite }, None)
-                            } else {
-                                (ZResp::Reject { reason: RejectReason::AuthFailed }, None)
-                            }
-                        }
-                        ZReq::BeginBackup { .. } => {
-                            (ZResp::Ready { server_gen: 0, head: None, resume: None, in_progress: false }, None)
-                        }
-                        ZReq::StartReceive => {
-                            start_receives += 1;
-                            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
-                            pipe_r = Some(File::from(r));
-                            (ZResp::ReceiveReady, Some(w))
-                        }
-                        ZReq::Abort => {
-                            aborts += 1;
-                            // Reading to EOF here verifies netd closed pipe1.w strictly before Abort.
-                            if let Some(mut r) = pipe_r.take() {
-                                r.read_to_end(&mut received).unwrap();
-                            }
-                            (ZResp::Ok, None)
-                        }
-                        other => panic!("unexpected ZReq: {other:?}"),
-                    };
-                    let buf = resp.encode().unwrap();
-                    match &fd {
-                        Some(f) => zfsd_end.send(&buf, &[f.as_fd()]).unwrap(),
-                        None => zfsd_end.send(&buf, &[]).unwrap(),
+            let (start_receives, aborts, _, received) = with_authed_netd(
+                (0usize, 0usize, Option::<File>::None, Vec::<u8>::new()),
+                |(starts, aborts, pipe_r, received), req| match req {
+                    ZReq::BeginBackup { .. } => {
+                        (ZResp::Ready { server_gen: 0, head: None, resume: None, in_progress: false }, None)
                     }
-                }
-                (start_receives, aborts, received)
-            });
-
-            let c_tcp = TcpStream::connect(addr).unwrap();
-            let (s_tcp, _) = listener.accept().unwrap();
-            let srv_t = std::thread::spawn(move || serve_connected(s_tcp, worker_zfsd_end, false));
-
-            let (mut sess, role) = client_handshake(c_tcp, srv_pk, "nas", Compression::Off, 1, None, |ekm, nonce| {
-                let msg = client_auth_message(&srv_pk, ekm, nonce);
-                Ok((cli_pk.0, cli_seed.sign(msg.as_slice())))
-            })
-            .unwrap();
-            assert_eq!(role, Role::ReadWrite);
-
-            let ready = sess
-                .call(&Msg::BeginBackup {
-                    source: "home".into(),
-                    kind: SourceKind::Dataset,
-                    raw: false,
-                    geometry: None,
-                    base_gen: None,
-                })
-                .unwrap();
-            assert!(matches!(ready, Msg::Ready { .. }), "{ready:?}");
-
-            if midstream {
-                sess.writer.send_now(&Msg::ZfsChunk(b"abcd".to_vec())).unwrap();
-            }
-            let reply = sess.call(&Msg::ZfsChunk(Vec::new()));
-            assert!(
-                matches!(
-                    reply,
-                    Err(strata_proto::Error::Remote { code: ErrorCode::BadRequest, ref message })
-                        if message.contains("empty ZfsChunk")
-                ),
-                "midstream={midstream}: unexpected reply {reply:?}"
+                    ZReq::StartReceive => {
+                        *starts += 1;
+                        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+                        *pipe_r = Some(File::from(r));
+                        (ZResp::ReceiveReady, Some(w))
+                    }
+                    ZReq::Abort => {
+                        *aborts += 1;
+                        // Reading to EOF here verifies netd closed pipe1.w strictly before Abort.
+                        if let Some(mut r) = pipe_r.take() {
+                            r.read_to_end(received).unwrap();
+                        }
+                        (ZResp::Ok, None)
+                    }
+                    other => panic!("unexpected ZReq: {other:?}"),
+                },
+                |sess| {
+                    let ready = sess
+                        .call(&Msg::BeginBackup {
+                            source: "home".into(),
+                            kind: SourceKind::Dataset,
+                            raw: false,
+                            geometry: None,
+                            base_gen: None,
+                        })
+                        .unwrap();
+                    assert!(matches!(ready, Msg::Ready { .. }), "{ready:?}");
+                    if midstream {
+                        sess.writer.send_now(&Msg::ZfsChunk(b"abcd".to_vec())).unwrap();
+                    }
+                    let reply = sess.call(&Msg::ZfsChunk(Vec::new()));
+                    assert!(
+                        matches!(
+                            reply,
+                            Err(strata_proto::Error::Remote { code: ErrorCode::BadRequest, ref message })
+                                if message.contains("empty ZfsChunk")
+                        ),
+                        "midstream={midstream}: unexpected reply {reply:?}"
+                    );
+                },
             );
-            drop(sess);
-            srv_t.join().unwrap().unwrap();
-            let (start_receives, aborts, received) = zfsd_t.join().unwrap();
             assert_eq!(aborts, 1);
             if midstream {
                 assert_eq!(start_receives, 1);
                 assert_eq!(received, b"abcd");
             } else {
                 assert_eq!(start_receives, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_empty_block_extent_and_discard_initial_and_midstream() {
+        let cases = [
+            ("empty_data", Msg::Extent { offset: 0, data: Vec::new(), hashes: vec![[1u8; 16]] }, "empty Extent"),
+            ("empty_hashes", Msg::Extent { offset: 0, data: vec![0xAA; 4096], hashes: Vec::new() }, "empty Extent"),
+            ("zero_discard", Msg::Discard { offset: 0, len: 0 }, "empty Discard"),
+        ];
+        for (label, bad_msg, expected_err) in cases {
+            for midstream in [false, true] {
+                let (start_writes, aborts, _, ops) = with_authed_netd(
+                    (0usize, 0usize, Option::<File>::None, Vec::<WriteOp>::new()),
+                    |(starts, aborts, pipe_r, ops), req| match req {
+                        ZReq::BeginBackup { .. } => {
+                            (ZResp::Ready { server_gen: 0, head: None, resume: None, in_progress: false }, None)
+                        }
+                        ZReq::StartBlockWrite => {
+                            *starts += 1;
+                            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+                            *pipe_r = Some(File::from(r));
+                            (ZResp::BlockWriteReady, Some(w))
+                        }
+                        ZReq::Abort => {
+                            *aborts += 1;
+                            // Reading to EOF here verifies netd closed the block write pipe strictly before Abort.
+                            if let Some(mut r) = pipe_r.take() {
+                                while let Some(op) = WriteOp::read_from(&mut r).unwrap() {
+                                    ops.push(op);
+                                }
+                            }
+                            (ZResp::Ok, None)
+                        }
+                        other => panic!("unexpected ZReq: {other:?}"),
+                    },
+                    |sess| {
+                        let ready = sess
+                            .call(&Msg::BeginBackup {
+                                source: "vm1".into(),
+                                kind: SourceKind::Block,
+                                raw: false,
+                                geometry: Some(BlockGeometry { size_bytes: 8192, block_size: 4096 }),
+                                base_gen: None,
+                            })
+                            .unwrap();
+                        assert!(matches!(ready, Msg::Ready { .. }), "{ready:?}");
+                        if midstream {
+                            sess.writer
+                                .send_now(&Msg::Extent { offset: 0, data: vec![0x55; 4096], hashes: vec![[7u8; 16]] })
+                                .unwrap();
+                        }
+                        let reply = sess.call(&bad_msg);
+                        assert!(
+                            matches!(
+                                reply,
+                                Err(strata_proto::Error::Remote { code: ErrorCode::BadRequest, ref message })
+                                    if message.contains(expected_err)
+                            ),
+                            "{label} (midstream={midstream}): unexpected reply {reply:?}"
+                        );
+                    },
+                );
+                assert_eq!(aborts, 1, "{label} (midstream={midstream})");
+                if midstream {
+                    assert_eq!(start_writes, 1, "{label}");
+                    assert_eq!(ops.len(), 1, "{label}");
+                } else {
+                    assert_eq!(start_writes, 0, "{label}");
+                    assert!(ops.is_empty(), "{label}");
+                }
             }
         }
     }

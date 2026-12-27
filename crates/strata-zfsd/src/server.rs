@@ -1949,11 +1949,15 @@ impl Conn {
                 Some(s) => s,
                 None => SourceSet::load(zfs, &client_ds, &b.source)?,
             };
+            let server_gen = set.generation();
+            if server_gen.checked_add(1).is_none() {
+                anyhow::bail!("{client_ds}/{}: generation overflow", b.source);
+            }
             let rebase_pending = finalize_rebase_of(zfs, &set)?;
             let resume = set.resume(zfs)?;
-            Ok((rebase_pending, set, resume))
+            Ok((rebase_pending, set, server_gen, resume))
         })();
-        let (rebase_pending, set, resume) = match loaded {
+        let (rebase_pending, set, server_gen, resume) = match loaded {
             Ok(x) => x,
             Err(e) => {
                 self.backup = None;
@@ -1967,13 +1971,13 @@ impl Conn {
         // While a rebase is pending, report `head: None` so the client performs one full send
         // into the new independent sibling `<source>.g<N>`.
         let shown = if rebase_pending { None } else { head };
-        b.generation = set.generation();
+        b.generation = server_gen;
         b.base_guid = shown.map_or(0, |(_, s)| s.guid);
         b.rebase_pending = rebase_pending;
         b.head_ds = head.map(|(ds, _)| ds.clone());
         b.resume = resume;
         one(ZResp::Ready {
-            server_gen: set.generation(),
+            server_gen,
             head: shown.map(|(_, s)| (s.name.clone(), s.guid)),
             resume: b.resume.as_ref().map(|(_, r)| *r),
             in_progress: false,
@@ -2398,7 +2402,9 @@ impl Conn {
         // Take self.backup before transitioning so any non-fatal error drops the session and
         // stays in sync with netd, which clears its backup state on any non-ReceiveReady reply.
         let Some(Backup::Dataset(mut b)) = self.backup.take() else { unreachable!() };
-        let generation = b.generation + 1;
+        let Some(generation) = b.generation.checked_add(1) else {
+            return err(ErrorCode::Internal, format!("{client_ds}/{}: generation overflow", b.source));
+        };
         let snap = server_snapshot_name(now(), generation);
         let opts =
             RecvOpts { resumable: true, no_mount: true, props: vec![("readonly".into(), "on".into())], origin: None };
@@ -2627,12 +2633,15 @@ impl Conn {
             ReapOutcome::Aborted => unreachable!(),
         };
         fault::point("zfsd.commit.received");
-        if generation != b.generation + 1 {
-            log::warn!("{target}: client committed generation {generation}, server assigned {}", b.generation + 1);
-        }
         let client_ds = self.srv.cfg.client_ds(client);
+        let Some(next_gen) = b.generation.checked_add(1) else {
+            return err(ErrorCode::Internal, format!("{client_ds}/{}: generation overflow", b.source));
+        };
+        if generation != next_gen {
+            log::warn!("{target}: client committed generation {generation}, server assigned {next_gen}");
+        }
         let zfs = &*self.srv.zfs;
-        let cprops = CommitProps::new(b.generation + 1, now(), &b.source, interval);
+        let cprops = CommitProps::new(next_gen, now(), &b.source, interval);
         if let Err(e) = zfs.set_props(&target, &cprops.as_pairs()) {
             log::warn!("{target}: setting properties: {e}");
         }
@@ -2654,7 +2663,10 @@ impl Conn {
 
         let zfs = &*self.srv.zfs;
         let client_blk = self.srv.cfg.client_blk(client);
-        let next_gen = bb.generation + 1;
+        let Some(next_gen) = bb.generation.checked_add(1) else {
+            self.cleanup_failed_block_backup(&bb.target_ds);
+            return err(ErrorCode::Internal, format!("{client_blk}/{}: generation overflow", bb.source));
+        };
         if generation != next_gen {
             log::warn!("{}: client committed generation {generation}, server assigned {next_gen}", bb.target_ds);
         }
@@ -2747,7 +2759,10 @@ impl Conn {
 
         let zfs = &*self.srv.zfs;
         let client_blk = self.srv.cfg.client_blk(client);
-        let next_gen = db.generation + 1;
+        let Some(next_gen) = db.generation.checked_add(1) else {
+            self.cleanup_failed_disk_backup(&db.target_ds);
+            return err(ErrorCode::Internal, format!("{client_blk}/{}: generation overflow", db.source));
+        };
         if generation != next_gen {
             log::warn!("{}: client committed generation {generation}, server assigned {next_gen}", db.target_ds);
         }
@@ -4237,5 +4252,74 @@ mod tests {
             "expected validator rejection, got {abort_resp:?}"
         );
         assert_eq!(z.abort_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn begin_backup_refuses_u64_max_generation_overflow() {
+        let (_dir, srv, rw_seed, _) = test_server(8);
+        init_nas_tree(&*srv.zfs);
+
+        let max_snap = "strata-20260101T000000Z-g18446744073709551615";
+        let ds_max = "tank/strata/nas/ds/dsmax";
+        let blk_max = "tank/strata/nas/blk/blkmax";
+        let disk_max = "tank/strata/nas/blk/diskmax";
+
+        srv.zfs.create(ds_max, &[]).unwrap();
+        srv.zfs.snapshot(&[full(ds_max, max_snap)], &[]).unwrap();
+        srv.zfs.set_props("tank/strata/nas/ds", &[("strata:rebase:dsmax", "1")]).unwrap();
+
+        srv.zfs.create(blk_max, &[]).unwrap();
+        srv.zfs.snapshot(&[full(blk_max, max_snap)], &[]).unwrap();
+        let blk_marker = format!("1 {}", full(blk_max, max_snap));
+        srv.zfs.set_props("tank/strata/nas/blk", &[("strata:rebase:blkmax", blk_marker.as_str())]).unwrap();
+
+        srv.zfs.create(disk_max, &[(crate::ops::KIND_PROP, crate::ops::KIND_DISK)]).unwrap();
+        srv.zfs.snapshot(&[full(disk_max, max_snap)], &[]).unwrap();
+
+        let (rw, rw_t) = connect_authed(&srv, &rw_seed, Role::ReadWrite);
+        let geom = BlockGeometry { size_bytes: 8192, block_size: 4096 };
+        for (source, kind, geometry) in [
+            ("dsmax", SourceKind::Dataset, None),
+            ("blkmax", SourceKind::Block, Some(geom)),
+            ("diskmax", SourceKind::Disk, None),
+        ] {
+            let resp =
+                rpc(&rw, &ZReq::BeginBackup { source: source.into(), kind, raw: false, geometry, base_gen: None });
+            assert!(
+                matches!(
+                    &resp,
+                    ZResp::Error { code: ErrorCode::Internal, message } if message.contains("generation overflow")
+                ),
+                "{source} ({kind:?}): expected generation overflow error, got {resp:?}"
+            );
+        }
+
+        // Refusal must happen strictly before mutating rebase markers, holds, or strata:in_progress.
+        assert_eq!(srv.zfs.get_prop("tank/strata/nas/ds", "strata:rebase:dsmax").unwrap().as_deref(), Some("1"));
+        assert_eq!(
+            srv.zfs.get_prop("tank/strata/nas/blk", "strata:rebase:blkmax").unwrap().as_deref(),
+            Some(blk_marker.as_str())
+        );
+        for ds in [ds_max, blk_max, disk_max] {
+            assert!(srv.zfs.holds(&full(ds, max_snap)).unwrap().is_empty(), "{ds} hold mutated");
+            assert!(srv.zfs.get_prop(ds, IN_PROGRESS_PROP).unwrap().is_none(), "{ds} in_progress mutated");
+        }
+
+        // Session and slot were cleanly released after refusal.
+        assert!(matches!(
+            rpc(
+                &rw,
+                &ZReq::BeginBackup {
+                    source: "okds".into(),
+                    kind: SourceKind::Dataset,
+                    raw: false,
+                    geometry: None,
+                    base_gen: None,
+                },
+            ),
+            ZResp::Ready { server_gen: 0, .. }
+        ));
+        drop(rw);
+        rw_t.join().unwrap();
     }
 }

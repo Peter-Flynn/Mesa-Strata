@@ -21,6 +21,8 @@ mod ffi {
         pub fn fnvlist_free(nvl: *mut nvlist_t);
         pub fn nvlist_free(nvl: *mut nvlist_t);
         pub fn fnvlist_add_boolean(nvl: *mut nvlist_t, name: *const c_char);
+        #[cfg(test)]
+        pub fn fnvlist_add_int32(nvl: *mut nvlist_t, name: *const c_char, val: i32);
         pub fn fnvlist_add_string(nvl: *mut nvlist_t, name: *const c_char, val: *const c_char);
         pub fn fnvlist_add_nvlist(nvl: *mut nvlist_t, name: *const c_char, val: *mut nvlist_t);
         pub fn nvlist_next_nvpair(nvl: *mut nvlist_t, nvp: *mut nvpair_t) -> *mut nvpair_t;
@@ -179,8 +181,17 @@ mod imp {
         }
     }
 
-    fn with_errlist(
+    fn release_errno_err(what: &str, rc: c_int) -> ZfsError {
+        // OpenZFS `lzc_release` reports ESRCH when the snapshot exists without the requested hold tag.
+        if rustix::io::Errno::from_raw_os_error(rc) == rustix::io::Errno::SRCH {
+            return ZfsError::NotFound(what.into());
+        }
+        errno_err(what, rc)
+    }
+
+    fn with_errlist_with(
         what: &str,
+        map_err: fn(&str, c_int) -> ZfsError,
         f: impl FnOnce(*mut *mut nvlist_t) -> c_int,
     ) -> Result<Vec<(String, ZfsError)>, ZfsError> {
         let mut raw: *mut nvlist_t = std::ptr::null_mut();
@@ -192,18 +203,25 @@ mod imp {
             // SAFETY: `p` is a live pair of `errlist`; `v` is a valid out-pointer.
             let pv_rc = unsafe { nvpair_value_int32(p, &mut v) };
             let err = if pv_rc == 0 && v != 0 {
-                errno_err(&name, v)
+                map_err(&name, v)
             } else if rc != 0 {
-                errno_err(&name, rc)
+                map_err(&name, rc)
             } else {
                 ZfsError::Failed(format!("{name}: unexpected errlist entry (nvpair_value_int32 rc={pv_rc}, val={v})"))
             };
             errs.push((name, err));
         }
         if rc != 0 && errs.is_empty() {
-            return Err(errno_err(what, rc));
+            return Err(map_err(what, rc));
         }
         Ok(errs)
+    }
+
+    fn with_errlist(
+        what: &str,
+        f: impl FnOnce(*mut *mut nvlist_t) -> c_int,
+    ) -> Result<Vec<(String, ZfsError)>, ZfsError> {
+        with_errlist_with(what, errno_err, f)
     }
 
     fn first_error(r: Result<Vec<(String, ZfsError)>, ZfsError>) -> Result<(), ZfsError> {
@@ -211,6 +229,20 @@ mod imp {
             Some((_, e)) => Err(e),
             None => Ok(()),
         }
+    }
+
+    fn finish_release(snap: &str, f: impl FnOnce(*mut *mut nvlist_t) -> c_int) -> Result<(), ZfsError> {
+        let errs = match with_errlist_with(snap, release_errno_err, f) {
+            Ok(errs) => errs,
+            Err(ZfsError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for (_, e) in errs {
+            if !matches!(e, ZfsError::NotFound(_)) {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     pub fn snapshot(snaps: &[String], props: &[(&str, &str)]) -> Result<(), ZfsError> {
@@ -250,10 +282,7 @@ mod imp {
         let mut h = Nv::new();
         h.add_list(snap, &tags)?;
         // SAFETY: h is live for the call.
-        match first_error(with_errlist(snap, |e| unsafe { lzc_release(h.0, e) })) {
-            Ok(()) | Err(ZfsError::NotFound(_)) => Ok(()),
-            Err(e) => Err(e),
-        }
+        finish_release(snap, |e| unsafe { lzc_release(h.0, e) })
     }
 
     pub fn get_holds(snap: &str) -> Result<Vec<String>, ZfsError> {
@@ -382,6 +411,76 @@ mod imp {
             return Err(errno_err(&format!("send {snap}"), rc));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use rustix::io::Errno;
+
+        fn make_errlist(entries: &[(&str, i32)]) -> *mut nvlist_t {
+            // SAFETY: fnvlist_alloc aborts on OOM and returns a fresh nvlist owned by the caller
+            // (adopted and freed by OwnedNv inside with_errlist_with).
+            let nvl = unsafe { fnvlist_alloc() };
+            for &(name, err) in entries {
+                let c = CString::new(name).unwrap();
+                // SAFETY: `nvl` is a live nvlist and `c` is NUL-terminated for the call duration.
+                unsafe { fnvlist_add_int32(nvl, c.as_ptr(), err) };
+            }
+            nvl
+        }
+
+        #[test]
+        fn release_treats_esrch_and_enoent_as_ok_without_altering_other_callers() {
+            let esrch = Errno::SRCH.raw_os_error();
+            let enoent = Errno::NOENT.raw_os_error();
+            let eacces = Errno::ACCESS.raw_os_error();
+            let snap = "tank/ds@s1";
+
+            // Top-level rc without errlist.
+            assert!(finish_release(snap, |_| esrch).is_ok());
+            assert!(finish_release(snap, |_| enoent).is_ok());
+            assert!(matches!(finish_release(snap, |_| eacces), Err(ZfsError::Failed(_))));
+
+            // Per-entry errlist (with matching top-level rc and with rc=0).
+            for top_rc in [esrch, 0] {
+                assert!(
+                    finish_release(snap, |e| {
+                        // SAFETY: `e` is the valid out-pointer passed by `with_errlist_with`.
+                        unsafe { *e = make_errlist(&[(snap, esrch)]) };
+                        top_rc
+                    })
+                    .is_ok()
+                );
+            }
+            assert!(
+                finish_release(snap, |e| {
+                    // SAFETY: `e` is the valid out-pointer passed by `with_errlist_with`.
+                    unsafe { *e = make_errlist(&[(snap, enoent)]) };
+                    enoent
+                })
+                .is_ok()
+            );
+            assert!(matches!(
+                finish_release(snap, |e| {
+                    // SAFETY: `e` is the valid out-pointer passed by `with_errlist_with`.
+                    unsafe { *e = make_errlist(&[(snap, esrch), ("tank/ds@s2", eacces)]) };
+                    eacces
+                }),
+                Err(ZfsError::Failed(_))
+            ));
+
+            // Non-release callers keep treating ESRCH as ZfsError::Failed (not NotFound).
+            assert!(matches!(first_error(with_errlist(snap, |_| esrch)), Err(ZfsError::Failed(_))));
+            assert!(matches!(
+                first_error(with_errlist(snap, |e| {
+                    // SAFETY: `e` is the valid out-pointer passed by `with_errlist_with`.
+                    unsafe { *e = make_errlist(&[(snap, esrch)]) };
+                    esrch
+                })),
+                Err(ZfsError::Failed(_))
+            ));
+        }
     }
 }
 

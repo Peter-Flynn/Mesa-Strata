@@ -994,6 +994,11 @@ fn prepare_blk_write_ctx(
             SourceSet::load_from_members(zfs, &client_blk, source, members)?
         }
     };
+    let server_gen = set.generation();
+    let next_gen = server_gen
+        .checked_add(1)
+        .ok_or_else(|| BlockOpenError::Internal(anyhow::anyhow!("{client_blk}/{source}: generation overflow")))?;
+    let next_gen_s = next_gen.to_string();
     let pending_rebase = match inspect_block_rebase(zfs, &client_blk, &set)? {
         BlockRebaseState::None => None,
         BlockRebaseState::Stale => {
@@ -1005,9 +1010,6 @@ fn prepare_blk_write_ctx(
     if let Err(e) = finalize_head(zfs, &set, is_disk, None) {
         log::warn!("{client_blk}/{source}: repairing holds: {e}");
     }
-    let server_gen = set.generation();
-    let next_gen = server_gen + 1;
-    let next_gen_s = next_gen.to_string();
     let head_ref = set.head().map(|(_, s)| (s.name.clone(), s.guid));
 
     let mut in_progress_ds = None;
@@ -1552,6 +1554,23 @@ pub fn load_member_children(zfs: &dyn Zfs, set: &SourceSet) -> Result<MemberChil
     Ok(out)
 }
 
+/// Queries read-only holds before calling `zfs.release` so foreign-held snapshots
+/// (`userrefs > 0` without `BASE_HOLD`) never trigger unnecessary TXG syncs.
+pub(crate) fn release_base_hold_if_present(zfs: &dyn Zfs, snap: &str) -> Result<(), ZfsError> {
+    let holds = match zfs.holds(snap) {
+        Ok(h) => h,
+        Err(ZfsError::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if holds.iter().any(|h| h == BASE_HOLD) {
+        match zfs.release(snap, BASE_HOLD) {
+            Ok(()) | Err(ZfsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Puts the `strata-base` hold on the newest snapshot and takes it off every other one.
 /// For Disk sources, mirrors the hold across all snapshotted child partitions of head and
 /// releases previous holds across all children of all members. The new holds go on first, so
@@ -1584,7 +1603,7 @@ pub fn finalize_head(
     fault::point("zfsd.finalize.held");
     for (ds, s) in &set.snaps[..set.snaps.len() - 1] {
         if s.userrefs > 0 {
-            zfs.release(&full(ds, &s.name), BASE_HOLD)?;
+            release_base_hold_if_present(zfs, &full(ds, &s.name))?;
         }
     }
     if let Some(member_children) = member_children {
@@ -1593,7 +1612,7 @@ pub fn finalize_head(
                 for s in snaps {
                     let is_current_head = m == head_ds && s.name == head.name;
                     if !is_current_head && s.userrefs > 0 {
-                        zfs.release(&full(child, &s.name), BASE_HOLD)?;
+                        release_base_hold_if_present(zfs, &full(child, &s.name))?;
                     }
                 }
             }
@@ -2720,5 +2739,106 @@ mod tests {
         assert_eq!(pst.read_block(0, &mut out).unwrap(), h0, "uncommitted g2 write must roll back to g1");
         assert_eq!(out, b0);
         drop((pst, pfd, d_reopen));
+    }
+
+    #[test]
+    fn finalize_head_skips_foreign_holds_and_releases_prev_head() {
+        use std::sync::Mutex;
+
+        struct StrictReleaseZfs {
+            inner: Fake,
+            releases: Mutex<Vec<(String, String)>>,
+        }
+
+        macro_rules! fwd_zfs {
+            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
+            };
+        }
+
+        impl Zfs for StrictReleaseZfs {
+            fwd_zfs! {
+                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
+                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
+                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
+                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
+                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>>;
+                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
+                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
+                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
+                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
+                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
+                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
+                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
+                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
+                fn send(&self, snap: &str, from: Option<&str>, flags: strata_zfs::SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<strata_zfs::Job>;
+                fn receive(&self, target: &str, opts: &strata_zfs::RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
+                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
+                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
+                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
+                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
+                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
+                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
+                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
+                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+            }
+
+            fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()> {
+                self.releases.lock().unwrap().push((snap.to_string(), tag.to_string()));
+                if !self.inner.holds(snap)?.iter().any(|h| h == tag) {
+                    return Err(ZfsError::Failed(format!("{snap}: simulated ESRCH for missing tag {tag}")));
+                }
+                self.inner.release(snap, tag)
+            }
+        }
+
+        let env = TestBlkEnv::new();
+        let disk = "tank/strata/nas/blk/sysdisk";
+        let part = "tank/strata/nas/blk/sysdisk/p1";
+        env.z.create(disk, &[(KIND_PROP, KIND_DISK)]).unwrap();
+        env.z.create(part, &[]).unwrap();
+
+        let s1 = "strata-20260101T000000Z-g1";
+        let s2 = "strata-20260101T000001Z-g2";
+        let s3 = "strata-20260101T000002Z-g3";
+        for s in [s1, s2, s3] {
+            env.z.snapshot(&[full(disk, s), full(part, s)], &[]).unwrap();
+        }
+        // Older snapshot carries only a foreign hold; previous head carries BASE_HOLD.
+        env.z.hold(&full(disk, s1), "other").unwrap();
+        env.z.hold(&full(part, s1), "other").unwrap();
+        env.z.hold(&full(disk, s2), BASE_HOLD).unwrap();
+        env.z.hold(&full(part, s2), BASE_HOLD).unwrap();
+
+        let z = StrictReleaseZfs { inner: env.z.clone(), releases: Mutex::new(Vec::new()) };
+        let set = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&z, &set, true, None).unwrap();
+
+        assert_eq!(
+            *z.releases.lock().unwrap(),
+            vec![(full(disk, s2), BASE_HOLD.into()), (full(part, s2), BASE_HOLD.into())]
+        );
+        assert_eq!(env.z.holds(&full(disk, s1)).unwrap(), vec!["other"]);
+        assert_eq!(env.z.holds(&full(part, s1)).unwrap(), vec!["other"]);
+        assert!(env.z.holds(&full(disk, s2)).unwrap().is_empty());
+        assert!(env.z.holds(&full(part, s2)).unwrap().is_empty());
+        assert_eq!(env.z.holds(&full(disk, s3)).unwrap(), vec![BASE_HOLD]);
+        assert_eq!(env.z.holds(&full(part, s3)).unwrap(), vec![BASE_HOLD]);
+
+        // Missing snapshot is tolerated without invoking release.
+        release_base_hold_if_present(&z, &full(disk, "strata-20260101T000099Z-g99")).unwrap();
+        assert_eq!(z.releases.lock().unwrap().len(), 2);
     }
 }
