@@ -150,11 +150,34 @@ fn reply_list<T>(
 
 fn reply_ready(local: &LocalSock, server_gen: &mut u64, r: Msg) -> anyhow::Result<Result<bool, Msg>> {
     match r {
+        Msg::Ready { server_gen: u64::MAX, .. } => {
+            reply(local, CResp::error(ErrorCode::Validation, "server generation overflow"))?;
+            Ok(Ok(false))
+        }
         r @ (Msg::Ready { .. } | Msg::Busy { .. }) => {
             if let Msg::Ready { server_gen: g, .. } = &r {
                 *server_gen = *g;
             }
             reply(local, ready(r))?;
+            Ok(Ok(true))
+        }
+        other => Ok(Err(other)),
+    }
+}
+
+fn reply_block_ready(local: &LocalSock, server_gen: &mut u64, r: Msg) -> anyhow::Result<Result<bool, Msg>> {
+    match r {
+        Msg::Ready { server_gen: u64::MAX, .. } => {
+            reply(local, CResp::error(ErrorCode::Validation, "server generation overflow"))?;
+            Ok(Ok(false))
+        }
+        Msg::Ready { server_gen: g, head, in_progress, .. } => {
+            *server_gen = g;
+            reply(local, CResp::BlockReady { server_gen: g, head_snapshot: head.map(|h| h.name), in_progress })?;
+            Ok(Ok(true))
+        }
+        m @ Msg::Busy { .. } => {
+            reply(local, msg_to_resp(m))?;
             Ok(Ok(true))
         }
         other => Ok(Err(other)),
@@ -506,25 +529,7 @@ pub fn serve(local: LocalSock, settings: Option<Settings>) -> anyhow::Result<()>
                                 geometry: Some(geometry),
                                 base_gen,
                             },
-                            |r| match r {
-                                Msg::Ready { server_gen: g, head, in_progress, .. } => {
-                                    server_gen = g;
-                                    reply(
-                                        &local,
-                                        CResp::BlockReady {
-                                            server_gen: g,
-                                            head_snapshot: head.map(|h| h.name),
-                                            in_progress,
-                                        },
-                                    )?;
-                                    Ok(Ok(true))
-                                }
-                                m @ Msg::Busy { .. } => {
-                                    reply(&local, msg_to_resp(m))?;
-                                    Ok(Ok(true))
-                                }
-                                other => Ok(Err(other)),
-                            },
+                            |r| reply_block_ready(&local, &mut server_gen, r),
                         )?;
                     }
                     CReq::HashRange { source, snapshot, level, start_index, count } => {
@@ -711,6 +716,10 @@ fn restore(s: &mut Session, fd: OwnedFd, source: String, snapshot: String, from:
     loop {
         match s.reader.recv() {
             Ok(Msg::ZfsChunk(d)) => {
+                if d.is_empty() {
+                    drop(pipe);
+                    return (CResp::error(ErrorCode::Validation, "zero-length ZfsChunk in restore stream"), false);
+                }
                 if let Err(e) = pipe.write_all(&d) {
                     drop(pipe);
                     return (CResp::error(ErrorCode::Internal, format!("validator pipe closed: {e}")), false);
@@ -1136,6 +1145,80 @@ mod tests {
                 "case ({size_bytes}, {block_size}) got {resp:?}"
             );
             assert!(!worker.join().unwrap(), "invalid geometry must clear session");
+            srv_thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_rejects_empty_zfs_chunk() {
+        for midstream in [false, true] {
+            let (mut cli_sess, mut srv_sess) = loopback_session_pair();
+            let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+            let srv_thread = std::thread::spawn(move || {
+                assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+                if midstream {
+                    srv_sess.writer.send_now(&Msg::ZfsChunk(b"abcd".to_vec())).unwrap();
+                }
+                srv_sess.writer.send_now(&Msg::ZfsChunk(Vec::new())).unwrap();
+                let _ = srv_sess.close();
+            });
+            let (resp, alive) = restore(&mut cli_sess, pipe_w, "home".into(), "s1".into(), None);
+            assert_eq!(resp, CResp::error(ErrorCode::Validation, "zero-length ZfsChunk in restore stream"));
+            assert!(!alive, "midstream={midstream}: empty ZfsChunk must close session");
+            let mut got = Vec::new();
+            File::from(pipe_r).read_to_end(&mut got).unwrap();
+            assert_eq!(got, if midstream { b"abcd".as_slice() } else { b"".as_slice() });
+            drop(cli_sess);
+            srv_thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ready_rejects_max_server_gen_and_clears_session() {
+        use strata_proto::msg::BlockGeometry;
+
+        for is_block in [false, true] {
+            let (cli_sess, mut srv_sess) = loopback_session_pair();
+            let (local_net, local_ctl) = LocalSock::pair().unwrap();
+            let srv_thread = std::thread::spawn(move || {
+                assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::BeginBackup { .. }));
+                srv_sess
+                    .writer
+                    .send_now(&Msg::Ready { server_gen: u64::MAX, head: None, in_progress: false, resume: None })
+                    .unwrap();
+                let _ = srv_sess.close();
+            });
+            let mut sess = Some(cli_sess);
+            let mut server_gen = 7u64;
+            let req = if is_block {
+                Msg::BeginBackup {
+                    source: "vm1".into(),
+                    kind: SourceKind::Block,
+                    raw: false,
+                    geometry: Some(BlockGeometry { size_bytes: 65536, block_size: 65536 }),
+                    base_gen: None,
+                }
+            } else {
+                Msg::BeginBackup {
+                    source: "home".into(),
+                    kind: SourceKind::Dataset,
+                    raw: false,
+                    geometry: None,
+                    base_gen: None,
+                }
+            };
+            call_rpc(&local_net, &mut sess, &req, |r| {
+                if is_block {
+                    reply_block_ready(&local_net, &mut server_gen, r)
+                } else {
+                    reply_ready(&local_net, &mut server_gen, r)
+                }
+            })
+            .unwrap();
+            assert!(sess.is_none(), "is_block={is_block}: server_gen == u64::MAX must clear session");
+            assert_eq!(server_gen, 7, "server_gen must remain unchanged on overflow rejection");
+            let resp = NetClient::new(local_ctl).recv().unwrap();
+            assert_eq!(resp, CResp::error(ErrorCode::Validation, "server generation overflow"));
             srv_thread.join().unwrap();
         }
     }

@@ -787,6 +787,8 @@ fn create_anon_buffer() -> io::Result<File> {
 }
 
 fn copy_frozen_device(
+    parent_fd: BorrowedFd<'_>,
+    leaf: &OsStr,
     dev_path: &Path,
     rdev: u64,
     mount_point: &Path,
@@ -814,14 +816,11 @@ fn copy_frozen_device(
     // Open dev (O_DIRECT to bypass stale bdev page cache), verify it still points to `rdev`,
     // size the anonymous buffer (verifying it is not backed by `rdev`), and allocate the read
     // buffer before FIFREEZE so nothing blocks on a frozen filesystem.
-    let (dev, mut direct_io) = match rustix::fs::open(
-        dev_path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::DIRECT,
-        Mode::empty(),
-    ) {
+    let base_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let (dev, mut direct_io) = match rustix::fs::openat(parent_fd, leaf, base_flags | OFlags::DIRECT, Mode::empty()) {
         Ok(fd) => (File::from(fd), true),
         Err(Errno::INVAL) => {
-            let fd = rustix::fs::open(dev_path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())
+            let fd = rustix::fs::openat(parent_fd, leaf, base_flags, Mode::empty())
                 .map_err(io::Error::from)
                 .with_context(|| format!("opening {}", dev_path.display()))?;
             (File::from(fd), false)
@@ -1080,10 +1079,19 @@ struct Captured {
     guard: CaptureGuard,
 }
 
-fn open_checked_block_device(path: &Path, flush: bool) -> anyhow::Result<(OwnedFd, u64, u64)> {
-    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())
-        .map_err(io::Error::from)
-        .with_context(|| format!("opening {}", path.display()))?;
+fn open_checked_block_device(path: &Path, flush: bool) -> anyhow::Result<(OwnedFd, u64, u64, ResolvedPath)> {
+    let resolved = resolve_path_nofollow(
+        path,
+        WalkOpts { allow_relative: false, create_parents: false, follow_trusted_leaf_symlink: true },
+    )?;
+    let fd = rustix::fs::openat(
+        &resolved.parent_fd,
+        &resolved.leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+    .with_context(|| format!("opening {}", path.display()))?;
     let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::BlockDevice {
         bail!("{} is not a block device", path.display());
@@ -1094,7 +1102,7 @@ fn open_checked_block_device(path: &Path, flush: bool) -> anyhow::Result<(OwnedF
         flush_bdev_cache(fd.as_fd(), path);
     }
     let size_bytes = block_device_size(fd.as_fd())?;
-    Ok((fd, st.st_rdev, size_bytes))
+    Ok((fd, st.st_rdev, size_bytes, resolved))
 }
 
 fn capture_device_lvm(canon_dev: &Path, maj: u32, min: u32) -> anyhow::Result<Captured> {
@@ -1105,17 +1113,16 @@ fn capture_device_lvm(canon_dev: &Path, maj: u32, min: u32) -> anyhow::Result<Ca
     create_lvm_snapshot(&origin, &snap_name).map_err(|e| anyhow::anyhow!("creating LVM snapshot of {origin}: {e}"))?;
     let guard = CaptureGuard::LvmSnap { snap_lv: snap_lv.clone(), mount_dir: None };
     let snap_dev = format!("/dev/{snap_lv}");
-    let (fd, _rdev, size_bytes) = open_checked_block_device(Path::new(&snap_dev), true)?;
+    let (fd, _rdev, size_bytes, _resolved) = open_checked_block_device(Path::new(&snap_dev), true)?;
     Ok(Captured { fd, size_bytes, snapshot_consistent: true, force_resync: true, stat_meta: None, guard })
 }
 
 fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
-    let (fd, rdev, size_bytes) = open_checked_block_device(dev_path, false)?;
+    let (fd, rdev, size_bytes, resolved) = open_checked_block_device(dev_path, false)?;
     let maj = rustix::fs::major(rdev);
     let min = rustix::fs::minor(rdev);
-    let canon_dev = std::fs::canonicalize(dev_path).unwrap_or_else(|_| dev_path.to_path_buf());
     let mounts = read_mountinfo();
-    let dev_mounts = find_mounts_for_device(&mounts, maj, min, &canon_dev);
+    let dev_mounts = find_mounts_for_device(&mounts, maj, min, &resolved.resolved);
 
     let Some(&mount) = dev_mounts.first() else {
         flush_bdev_cache(fd.as_fd(), dev_path);
@@ -1130,7 +1137,7 @@ fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
     };
 
     if is_lvm_device(maj, min) {
-        match capture_device_lvm(&canon_dev, maj, min) {
+        match capture_device_lvm(&resolved.resolved, maj, min) {
             Ok(c) => return Ok(c),
             Err(e) => {
                 log::warn!(
@@ -1145,7 +1152,14 @@ fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
     let freeze_allowed =
         matches!(mount.fs_type.as_str(), "ext4" | "xfs") && size_bytes <= MAX_FIFREEZE_SIZE && !any_forbidden;
     if freeze_allowed {
-        if let Some(buf_fd) = copy_frozen_device(dev_path, rdev, &mount.mount_point, size_bytes)? {
+        if let Some(buf_fd) = copy_frozen_device(
+            resolved.parent_fd.as_fd(),
+            &resolved.leaf,
+            &resolved.resolved,
+            rdev,
+            &mount.mount_point,
+            size_bytes,
+        )? {
             return Ok(Captured {
                 fd: buf_fd,
                 size_bytes,
@@ -1954,7 +1968,7 @@ impl OpenClient {
                     })
                 }
                 SourceTarget::Device(path) => {
-                    let (fd, _rdev, size_bytes) = open_checked_block_device(path, true)?;
+                    let (fd, _rdev, size_bytes, _resolved) = open_checked_block_device(path, true)?;
                     Ok(OpenedSource {
                         file: File::from(fd),
                         size_bytes,
@@ -2369,5 +2383,33 @@ rpool/vms@strata-file-zz
         assert_eq!(got, src_buf);
         assert_eq!(rustix::fs::seek(&out, rustix::fs::SeekFrom::Data(bs as u64)).unwrap(), (bs * 2) as u64);
         assert_eq!(rustix::fs::seek(&out, rustix::fs::SeekFrom::Data((bs * 3) as u64)), Err(Errno::NXIO));
+    }
+
+    #[test]
+    fn open_checked_block_device_blocks_untrusted_symlinks_and_non_absolute_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let untrusted = dir.path().join("untrusted");
+        std::fs::create_dir(&untrusted).unwrap();
+        std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"x").unwrap();
+
+        let leaf_link = untrusted.join("dev-link");
+        symlink(&target, &leaf_link).unwrap();
+        let err = open_checked_block_device(&leaf_link, false).err().expect("leaf symlink must fail");
+        assert!(format!("{err:#}").contains("refusing symlink leaf"), "{err:#}");
+
+        let dir_link = untrusted.join("dir-link");
+        symlink(dir.path(), &dir_link).unwrap();
+        let err = open_checked_block_device(&dir_link.join("target"), false).err().expect("dir symlink must fail");
+        assert!(format!("{err:#}").contains("refusing symlink component"), "{err:#}");
+
+        let err = open_checked_block_device(Path::new("dev/sda"), false).err().expect("relative path must fail");
+        assert!(format!("{err:#}").contains("must be absolute"), "{err:#}");
+
+        let err = open_checked_block_device(&untrusted.join("../target"), false).err().expect(".. path must fail");
+        assert!(format!("{err:#}").contains("refusing non-normalized"), "{err:#}");
     }
 }

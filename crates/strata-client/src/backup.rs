@@ -72,6 +72,7 @@ struct Ready {
 
 fn expect_ready(r: CResp) -> anyhow::Result<Result<Ready, u32>> {
     match r {
+        CResp::Ready { server_gen: u64::MAX, .. } => bail!("server generation overflow"),
         CResp::Ready { head, resume, .. } => Ok(Ok(Ready { head, resume })),
         CResp::Busy { retry_after_ms } => Ok(Err(retry_after_ms)),
         CResp::Error { code, message } => bail!("server: {code:?}: {message}"),
@@ -539,5 +540,22 @@ mod tests {
 
         *race.release_err.lock().unwrap() = ErrKind::Failed;
         assert!(cx.tidy(None, None).is_err());
+    }
+
+    #[test]
+    fn server_gen_overflow_fails_before_taking_snapshot() {
+        let (_t, z, src) = setup();
+        let (a, b) = LocalSock::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let m = b.recv().unwrap().unwrap();
+            assert!(matches!(CReq::decode(&m.msg).unwrap(), CReq::Backup { .. }));
+            b.send(&CResp::Ready { server_gen: u64::MAX, head: None, resume: None }.encode().unwrap(), &[]).unwrap();
+        });
+        let net = NetClient::new(a);
+        let err = backup(&z, &net, "home", &src, None, 0.0).unwrap_err();
+        assert!(err.to_string().contains("server generation overflow"), "{err:#}");
+        assert!(z.snapshots("rpool/home", &[]).unwrap().is_empty(), "must not snapshot on server_gen overflow");
+        drop(net);
+        peer.join().unwrap();
     }
 }
