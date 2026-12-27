@@ -186,10 +186,53 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
     Ok(target)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Refused {
     NotAncestor,
     Busy(u32),
     Other(String),
+}
+
+fn classify_receive(
+    zstatus: strata_zfs::ZValidateStatus,
+    reply: CResp,
+    recv: strata_zfs::Result<()>,
+    has_base: bool,
+) -> anyhow::Result<Result<(), Refused>> {
+    match zstatus {
+        strata_zfs::ZValidateStatus::Ok => match reply {
+            CResp::Restored => {
+                recv.context("zfs receive")?;
+                Ok(Ok(()))
+            }
+            CResp::Error { code, message } => Ok(Err(Refused::Other(format!("{code:?}: {message}")))),
+            other => bail!("unexpected reply {other:?}"),
+        },
+        strata_zfs::ZValidateStatus::Invalid(msg) => {
+            if msg.strip_prefix("strata-zvalidate: ").unwrap_or(&msg).starts_with("stdout:")
+                && let Err(e) = recv
+            {
+                return Err(anyhow::Error::from(e).context("zfs receive"));
+            }
+            Ok(Err(Refused::Other(format!("Validation: restore stream refused: {msg}"))))
+        }
+        // A pre-stream refusal (Busy/Conflict) writes 0 bytes to `strata-zvalidate`, yielding
+        // `Truncated`; never honor it on `Ok` (target already created) or `Invalid`.
+        strata_zfs::ZValidateStatus::Truncated => match reply {
+            CResp::Busy { retry_after_ms } => Ok(Err(Refused::Busy(retry_after_ms))),
+            CResp::Error { code: ErrorCode::Conflict, .. } if has_base => Ok(Err(Refused::NotAncestor)),
+            CResp::Error { code, message } => {
+                if message.starts_with("validator pipe closed:")
+                    && let Err(e) = recv
+                {
+                    return Err(anyhow::Error::from(e).context("zfs receive"));
+                }
+                Ok(Err(Refused::Other(format!("{code:?}: {message}"))))
+            }
+            CResp::Restored => Ok(Err(Refused::Other("Validation: restore stream ended before DRR_END".into()))),
+            other => bail!("unexpected reply {other:?}"),
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,41 +276,7 @@ fn receive(
     // exited mid-stream (e.g. ENOSPC) rather than masked as a `strata-zvalidate` broken-pipe error.
     let recv =
         if zstatus == strata_zfs::ZValidateStatus::Ok { job.wait() } else { job.wait_graceful(Duration::from_secs(5)) };
-    if let CResp::Busy { retry_after_ms } = reply {
-        return Ok(Err(Refused::Busy(retry_after_ms)));
-    }
-    if matches!(reply, CResp::Error { code: ErrorCode::Conflict, .. }) && base.is_some() {
-        return Ok(Err(Refused::NotAncestor));
-    }
-    match zstatus {
-        strata_zfs::ZValidateStatus::Ok => {}
-        strata_zfs::ZValidateStatus::Invalid(msg) => {
-            if msg.strip_prefix("strata-zvalidate: ").unwrap_or(&msg).starts_with("stdout:")
-                && let Err(e) = recv
-            {
-                return Err(anyhow::Error::from(e).context("zfs receive"));
-            }
-            return Ok(Err(Refused::Other(format!("Validation: restore stream refused: {msg}"))));
-        }
-        strata_zfs::ZValidateStatus::Truncated => {
-            if let CResp::Error { code, message } = reply {
-                if message.starts_with("validator pipe closed:")
-                    && let Err(e) = recv
-                {
-                    return Err(anyhow::Error::from(e).context("zfs receive"));
-                }
-                return Ok(Err(Refused::Other(format!("{code:?}: {message}"))));
-            }
-            return Ok(Err(Refused::Other("Validation: restore stream ended before DRR_END".into())));
-        }
-    }
-    match reply {
-        CResp::Restored => {}
-        CResp::Error { code, message } => return Ok(Err(Refused::Other(format!("{code:?}: {message}")))),
-        other => bail!("unexpected reply {other:?}"),
-    }
-    recv.context("zfs receive")?;
-    Ok(Ok(()))
+    classify_receive(zstatus, reply, recv, base.is_some())
 }
 
 /// After `--replace`, the source's data is snapshot `s`. The server records the rebase
@@ -605,5 +614,83 @@ mod tests {
         assert!(!vol_to_fs.unmounted.load(Ordering::SeqCst));
         assert!(!vol_to_fs.renamed.load(Ordering::SeqCst));
         assert_eq!(z.children("rpool").unwrap(), vec!["rpool/data", "rpool/data-restore-g1"]);
+    }
+
+    #[test]
+    fn classify_receive_enforces_zstatus_precedence() {
+        use strata_zfs::{ZValidateStatus, ZfsError};
+
+        let conflict = || CResp::error(ErrorCode::Conflict, "not an ancestor");
+
+        assert_eq!(classify_receive(ZValidateStatus::Ok, CResp::Restored, Ok(()), false).unwrap(), Ok(()));
+        assert!(
+            classify_receive(ZValidateStatus::Ok, CResp::Restored, Err(ZfsError::Failed("disk full".into())), false)
+                .is_err()
+        );
+        assert!(classify_receive(ZValidateStatus::Ok, CResp::Busy { retry_after_ms: 100 }, Ok(()), true).is_err());
+        assert_eq!(
+            classify_receive(ZValidateStatus::Ok, conflict(), Ok(()), true).unwrap(),
+            Err(Refused::Other("Conflict: not an ancestor".into()))
+        );
+        assert!(classify_receive(ZValidateStatus::Ok, CResp::Ok, Ok(()), false).is_err());
+
+        assert_eq!(
+            classify_receive(
+                ZValidateStatus::Invalid("bad header".into()),
+                CResp::Busy { retry_after_ms: 100 },
+                Ok(()),
+                true
+            )
+            .unwrap(),
+            Err(Refused::Other("Validation: restore stream refused: bad header".into()))
+        );
+        assert_eq!(
+            classify_receive(ZValidateStatus::Invalid("bad header".into()), conflict(), Ok(()), true).unwrap(),
+            Err(Refused::Other("Validation: restore stream refused: bad header".into()))
+        );
+        let recv_err = classify_receive(
+            ZValidateStatus::Invalid("strata-zvalidate: stdout: broken pipe".into()),
+            CResp::error(ErrorCode::Internal, "validator pipe closed: broken pipe"),
+            Err(ZfsError::Failed("out of space".into())),
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{recv_err:#}").contains("out of space"), "{recv_err:#}");
+
+        assert_eq!(
+            classify_receive(ZValidateStatus::Truncated, CResp::Busy { retry_after_ms: 250 }, Ok(()), true).unwrap(),
+            Err(Refused::Busy(250))
+        );
+        assert_eq!(
+            classify_receive(ZValidateStatus::Truncated, conflict(), Ok(()), true).unwrap(),
+            Err(Refused::NotAncestor)
+        );
+        assert_eq!(
+            classify_receive(ZValidateStatus::Truncated, conflict(), Ok(()), false).unwrap(),
+            Err(Refused::Other("Conflict: not an ancestor".into()))
+        );
+        assert_eq!(
+            classify_receive(
+                ZValidateStatus::Truncated,
+                CResp::error(ErrorCode::Validation, "unexpected Busy mid-restore"),
+                Ok(()),
+                true,
+            )
+            .unwrap(),
+            Err(Refused::Other("Validation: unexpected Busy mid-restore".into()))
+        );
+        let pipe_err = classify_receive(
+            ZValidateStatus::Truncated,
+            CResp::error(ErrorCode::Internal, "validator pipe closed: broken pipe"),
+            Err(ZfsError::Failed("no space left".into())),
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{pipe_err:#}").contains("no space left"), "{pipe_err:#}");
+        assert_eq!(
+            classify_receive(ZValidateStatus::Truncated, CResp::Restored, Ok(()), false).unwrap(),
+            Err(Refused::Other("Validation: restore stream ended before DRR_END".into()))
+        );
+        assert!(classify_receive(ZValidateStatus::Truncated, CResp::Ok, Ok(()), false).is_err());
     }
 }

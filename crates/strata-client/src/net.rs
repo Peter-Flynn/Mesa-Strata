@@ -721,6 +721,7 @@ fn restore(s: &mut Session, fd: OwnedFd, source: String, snapshot: String, from:
         drop(pipe);
         return (recover_write_err(s, e), false);
     }
+    let mut saw_chunk = false;
     loop {
         match s.reader.recv() {
             Ok(Msg::ZfsChunk(d)) => {
@@ -728,6 +729,7 @@ fn restore(s: &mut Session, fd: OwnedFd, source: String, snapshot: String, from:
                     drop(pipe);
                     return (CResp::error(ErrorCode::Validation, "zero-length ZfsChunk in restore stream"), false);
                 }
+                saw_chunk = true;
                 if let Err(e) = pipe.write_all(&d) {
                     drop(pipe);
                     return (CResp::error(ErrorCode::Internal, format!("validator pipe closed: {e}")), false);
@@ -738,7 +740,14 @@ fn restore(s: &mut Session, fd: OwnedFd, source: String, snapshot: String, from:
                 drop(pipe);
                 return (CResp::Restored, true);
             }
-            Ok(m @ (Msg::Error { .. } | Msg::Busy { .. })) => {
+            Ok(m @ Msg::Busy { .. }) => {
+                drop(pipe);
+                if saw_chunk {
+                    return (CResp::error(ErrorCode::Validation, "unexpected Busy mid-restore"), false);
+                }
+                return (msg_to_resp(m), true);
+            }
+            Ok(m @ Msg::Error { .. }) => {
                 drop(pipe);
                 return (msg_to_resp(m), true);
             }
@@ -1199,6 +1208,38 @@ mod tests {
             drop(cli_sess);
             srv_thread.join().unwrap();
         }
+    }
+
+    #[test]
+    fn restore_allows_pre_chunk_busy_and_rejects_midstream_busy() {
+        let (mut cli_sess, mut srv_sess) = loopback_session_pair();
+        let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+        let srv_thread = std::thread::spawn(move || {
+            assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            srv_sess.writer.send_now(&Msg::Busy { retry_after_ms: 250 }).unwrap();
+            assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            srv_sess.writer.send_now(&Msg::ZfsChunk(b"abcd".to_vec())).unwrap();
+            srv_sess.writer.send_now(&Msg::Busy { retry_after_ms: 250 }).unwrap();
+            let _ = srv_sess.close();
+        });
+
+        let (resp, keep) = restore(&mut cli_sess, pipe_w, "home".into(), "s1".into(), None);
+        assert_eq!(resp, CResp::Busy { retry_after_ms: 250 });
+        assert!(keep, "pre-chunk Busy must preserve session");
+        let mut got = Vec::new();
+        File::from(pipe_r).read_to_end(&mut got).unwrap();
+        assert!(got.is_empty());
+
+        let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+        let (resp, keep) = restore(&mut cli_sess, pipe_w, "home".into(), "s1".into(), None);
+        assert_eq!(resp, CResp::error(ErrorCode::Validation, "unexpected Busy mid-restore"));
+        assert!(!keep, "mid-stream Busy must clear session");
+        let mut got = Vec::new();
+        File::from(pipe_r).read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"abcd");
+
+        drop(cli_sess);
+        srv_thread.join().unwrap();
     }
 
     #[test]
