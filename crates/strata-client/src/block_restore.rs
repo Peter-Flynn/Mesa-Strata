@@ -1,6 +1,7 @@
 //! Client-side Unix block restore target (`fallocate`/`BLKZEROOUT`/atomic sibling for `--replace`),
 //! `NetClient` transport adapter, and CLI orchestration over `strata_blockio::restore`.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail, ensure};
 use rustix::fs::{AtFlags, FallocateFlags, FileType, Mode, OFlags};
 use rustix::process::{Gid, Uid};
-use strata_blockio::hash::valid_block_size;
+use strata_blockio::hash::{MAX_BLOCK_SIZE_BYTES, valid_block_size};
 use strata_blockio::pipe::ReadOp;
 pub use strata_blockio::restore::BlockRestoreStats;
 use strata_blockio::restore::{RestoreEvent, RestoreTarget, RestoreTransport, restore_delta, restore_full};
@@ -21,7 +22,8 @@ use crate::config::{SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp, RestoreMode};
 use crate::net::{NetClient, retry_busy};
 use crate::open_helper::{
-    block_device_size, clear_nonblock, find_mounts_for_device, flush_bdev_cache, pwrite_all, random_hex, read_mountinfo,
+    ResolvedPath, WalkOpts, block_device_size, clear_nonblock, find_mounts_for_device, flush_bdev_cache,
+    probe_path_nofollow, pwrite_all, random_hex, read_mountinfo, resolve_path_nofollow,
 };
 use crate::restore::{confirm, list_snapshots, select_snapshot};
 
@@ -102,39 +104,55 @@ fn punch_or_zero(file: &File, is_device: bool, offset: u64, len: u64) -> io::Res
     Ok(())
 }
 
-fn mounted_at(path: &Path, rdev: u64) -> Option<PathBuf> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn mounted_at(resolved: &Path, rdev: u64) -> Option<PathBuf> {
     let mounts = read_mountinfo();
-    find_mounts_for_device(&mounts, rustix::fs::major(rdev), rustix::fs::minor(rdev), &canon)
+    find_mounts_for_device(&mounts, rustix::fs::major(rdev), rustix::fs::minor(rdev), resolved)
         .first()
         .map(|m| m.mount_point.clone())
 }
 
-fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
-    let fd =
-        match rustix::fs::open(path, OFlags::RDWR | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::BUSY) => {
-                if let Some(mp) = rustix::fs::stat(path).ok().and_then(|st| mounted_at(path, st.st_rdev)) {
-                    bail!(
-                        "refusing to overwrite mounted block device {} (mounted at {}); unmount it first",
-                        path.display(),
-                        mp.display()
-                    );
-                }
-                bail!("refusing to overwrite busy block device {} (mounted or held exclusively)", path.display());
+fn open_device_rw_at(
+    parent_fd: BorrowedFd<'_>,
+    leaf: &OsStr,
+    display_path: &Path,
+    resolved_path: &Path,
+    required_size: u64,
+) -> anyhow::Result<File> {
+    let fd = match rustix::fs::openat(
+        parent_fd,
+        leaf,
+        OFlags::RDWR | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::BUSY) => {
+            if let Some(mp) = rustix::fs::statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .ok()
+                .and_then(|st| mounted_at(resolved_path, st.st_rdev))
+            {
+                bail!(
+                    "refusing to overwrite mounted block device {} (mounted at {}); unmount it first",
+                    display_path.display(),
+                    mp.display()
+                );
             }
-            Err(e) => {
-                return Err(io::Error::from(e)).with_context(|| format!("opening block device {}", path.display()));
-            }
-        };
+            bail!("refusing to overwrite busy block device {} (mounted or held exclusively)", display_path.display());
+        }
+        Err(e) => {
+            return Err(io::Error::from(e)).with_context(|| format!("opening block device {}", display_path.display()));
+        }
+    };
     let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
-    ensure!(FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice, "{} is not a block device", path.display());
+    ensure!(
+        FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice,
+        "{} is not a block device",
+        display_path.display()
+    );
     clear_nonblock(fd.as_fd())?;
-    if let Some(mp) = mounted_at(path, st.st_rdev) {
+    if let Some(mp) = mounted_at(resolved_path, st.st_rdev) {
         bail!(
             "refusing to overwrite mounted block device {} (mounted at {}); unmount it first",
-            path.display(),
+            display_path.display(),
             mp.display()
         );
     }
@@ -142,22 +160,40 @@ fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
     ensure!(
         dev_size >= required_size,
         "target block device {} ({dev_size} bytes) is smaller than snapshot ({required_size} bytes)",
-        path.display()
+        display_path.display()
     );
-    flush_bdev_cache(fd.as_fd(), path);
+    flush_bdev_cache(fd.as_fd(), display_path);
     Ok(File::from(fd))
 }
 
-fn open_regular_rw(path: &Path, reset_to_size: Option<u64>) -> io::Result<File> {
-    let fd = rustix::fs::open(
+#[cfg(test)]
+fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
+    let resolved = resolve_path_nofollow(
         path,
+        WalkOpts { allow_relative: true, create_parents: false, follow_trusted_leaf_symlink: true },
+    )?;
+    open_device_rw_at(resolved.parent_fd.as_fd(), &resolved.leaf, path, &resolved.resolved, required_size)
+}
+
+fn open_regular_rw_at(
+    parent_fd: BorrowedFd<'_>,
+    leaf: &OsStr,
+    display_path: &Path,
+    reset_to_size: Option<u64>,
+) -> io::Result<File> {
+    let fd = rustix::fs::openat(
+        parent_fd,
+        leaf,
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::from_raw_mode(0o600),
     )
     .map_err(io::Error::from)?;
     let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", display_path.display()),
+        ));
     }
     clear_nonblock(fd.as_fd())?;
     if let Some(size_bytes) = reset_to_size {
@@ -168,49 +204,45 @@ fn open_regular_rw(path: &Path, reset_to_size: Option<u64>) -> io::Result<File> 
     Ok(File::from(fd))
 }
 
-fn temp_sibling_path(target: &Path) -> PathBuf {
-    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+fn temp_sibling_name(leaf: &OsStr) -> OsString {
     let suffix = format!(".strata-restore-{}.tmp", random_hex(4));
-    let raw_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
+    let raw_name = leaf.to_str().unwrap_or("strata");
     let max_name = LINUX_NAME_MAX.saturating_sub(1 + suffix.len());
     let mut cut = raw_name.len().min(max_name);
     while cut > 0 && !raw_name.is_char_boundary(cut) {
         cut -= 1;
     }
     let name = if cut == 0 { "strata" } else { &raw_name[..cut] };
-    parent.join(format!(".{name}{suffix}"))
-}
-
-struct TempCleanup(Option<PathBuf>);
-impl Drop for TempCleanup {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
+    OsString::from(format!(".{name}{suffix}"))
 }
 
 struct UnixRestoreTarget {
     target_path: PathBuf,
     is_device: bool,
     atomic_sibling: bool,
+    pinned: Option<ResolvedPath>,
     file: Option<File>,
-    cleanup: TempCleanup,
-    final_rename: Option<PathBuf>,
+    pending_tmp: Option<OsString>,
     target_meta: Option<(u32, u32, u32)>,
 }
 
-impl UnixRestoreTarget {
-    fn new(target_path: PathBuf, is_device: bool, atomic_sibling: bool) -> Self {
-        Self {
-            target_path,
-            is_device,
-            atomic_sibling,
-            file: None,
-            cleanup: TempCleanup(None),
-            final_rename: None,
-            target_meta: None,
+impl Drop for UnixRestoreTarget {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if let (Some(tmp), Some(pinned)) = (self.pending_tmp.take(), self.pinned.as_ref()) {
+            let _ = rustix::fs::unlinkat(&pinned.parent_fd, &tmp, AtFlags::empty());
         }
+    }
+}
+
+impl UnixRestoreTarget {
+    #[cfg(test)]
+    fn new(target_path: PathBuf, is_device: bool, atomic_sibling: bool) -> Self {
+        Self::with_pinned(target_path, is_device, atomic_sibling, None)
+    }
+
+    fn with_pinned(target_path: PathBuf, is_device: bool, atomic_sibling: bool, pinned: Option<ResolvedPath>) -> Self {
+        Self { target_path, is_device, atomic_sibling, pinned, file: None, pending_tmp: None, target_meta: None }
     }
 
     fn file(&self) -> strata_blockio::Result<&File> {
@@ -221,30 +253,37 @@ impl UnixRestoreTarget {
 impl RestoreTarget for UnixRestoreTarget {
     fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
         self.target_meta = None;
-        if !self.is_device
-            && let Some(parent) = self.target_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
+        if self.pinned.is_none() {
+            let resolved = resolve_path_nofollow(
+                &self.target_path,
+                WalkOpts {
+                    allow_relative: true,
+                    create_parents: !self.is_device,
+                    follow_trusted_leaf_symlink: self.is_device,
+                },
+            )
+            .map_err(|e| strata_blockio::Error::Io(io::Error::other(format!("{e:#}"))))?;
+            self.pinned = Some(resolved);
         }
+        let pinned = self.pinned.as_ref().unwrap();
         let file = if self.is_device {
-            open_device_rw(&self.target_path, size_bytes)
+            open_device_rw_at(pinned.parent_fd.as_fd(), &pinned.leaf, &self.target_path, &pinned.resolved, size_bytes)
                 .map_err(|e| strata_blockio::Error::Io(io::Error::other(format!("{e:#}"))))?
         } else if delta {
-            open_regular_rw(&self.target_path, None)?
+            open_regular_rw_at(pinned.parent_fd.as_fd(), &pinned.leaf, &self.target_path, None)?
         } else if self.atomic_sibling {
-            let tmp = temp_sibling_path(&self.target_path);
-            let existing = rustix::fs::statat(rustix::fs::CWD, &self.target_path, AtFlags::SYMLINK_NOFOLLOW)
+            let tmp_name = temp_sibling_name(&pinned.leaf);
+            let existing = rustix::fs::statat(&pinned.parent_fd, &pinned.leaf, AtFlags::SYMLINK_NOFOLLOW)
                 .ok()
                 .filter(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile);
-            let fd = rustix::fs::open(
-                &tmp,
+            let fd = rustix::fs::openat(
+                &pinned.parent_fd,
+                &tmp_name,
                 OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
                 Mode::from_raw_mode(0o600),
             )
             .map_err(io::Error::from)?;
-            self.cleanup = TempCleanup(Some(tmp.clone()));
-            self.final_rename = Some(tmp);
+            self.pending_tmp = Some(tmp_name);
             let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
                 return Err(strata_blockio::Error::Io(io::Error::new(
@@ -258,7 +297,7 @@ impl RestoreTarget for UnixRestoreTarget {
             self.target_meta = existing.map(|st| (st.st_uid, st.st_gid, st.st_mode & 0o777));
             f
         } else {
-            open_regular_rw(&self.target_path, Some(size_bytes))?
+            open_regular_rw_at(pinned.parent_fd.as_fd(), &pinned.leaf, &self.target_path, Some(size_bytes))?
         };
         self.file = Some(file);
         Ok(())
@@ -299,14 +338,14 @@ impl RestoreTarget for UnixRestoreTarget {
         }
         file.sync_data()?;
         drop(file);
-        if let Some(tmp) = self.final_rename.take() {
-            std::fs::rename(&tmp, &self.target_path)?;
-            self.cleanup.0 = None;
-            let parent =
-                self.target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let dir = rustix::fs::open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-                .map_err(io::Error::from)?;
-            rustix::fs::fsync(&dir).map_err(io::Error::from)?;
+        if let Some(tmp) = self.pending_tmp.as_ref() {
+            let pinned = self
+                .pinned
+                .as_ref()
+                .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("UnixRestoreTarget missing pinned dir")))?;
+            rustix::fs::renameat(&pinned.parent_fd, tmp, &pinned.parent_fd, &pinned.leaf).map_err(io::Error::from)?;
+            self.pending_tmp = None;
+            rustix::fs::fsync(&pinned.parent_fd).map_err(io::Error::from)?;
         }
         Ok(())
     }
@@ -321,7 +360,10 @@ fn start_restore_stream(
     let req = CReq::StartBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
     retry_busy(BusyBackoff::restore(1.0), "restore", || match net.call_with_fd(&req, None)? {
         (CResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
-            ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
+            ensure!(
+                valid_block_size(block_size) && size_bytes <= MAX_BLOCK_SIZE_BYTES,
+                "server sent invalid block restore geometry (size_bytes={size_bytes}, block_size={block_size})"
+            );
             Ok(Ok((size_bytes, block_size, fd)))
         }
         (CResp::BlockRestoreReady { .. }, None) => {
@@ -424,6 +466,47 @@ impl RestoreTransport for NetRestoreTransport<'_> {
     }
 }
 
+fn detect_to_target(path: &Path) -> anyhow::Result<(bool, Option<ResolvedPath>, bool)> {
+    let Some(res) = probe_path_nofollow(
+        path,
+        WalkOpts { allow_relative: true, create_parents: false, follow_trusted_leaf_symlink: true },
+    )?
+    else {
+        return Ok((false, None, false));
+    };
+    match rustix::fs::statat(&res.parent_fd, &res.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice => Ok((true, Some(res), true)),
+        Ok(_) => {
+            if res.followed_leaf_symlink {
+                bail!("refusing symlink target {} (not a block device)", path.display());
+            }
+            Ok((false, Some(res), true))
+        }
+        Err(rustix::io::Errno::NOENT) => {
+            if res.followed_leaf_symlink {
+                bail!("refusing symlink target {} (target does not exist)", path.display());
+            }
+            Ok((false, Some(res), false))
+        }
+        Err(e) => Err(io::Error::from(e)).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+fn probe_target(path: &Path, is_device: bool) -> anyhow::Result<(Option<ResolvedPath>, bool)> {
+    let Some(res) = probe_path_nofollow(
+        path,
+        WalkOpts { allow_relative: false, create_parents: false, follow_trusted_leaf_symlink: is_device },
+    )?
+    else {
+        return Ok((None, false));
+    };
+    match rustix::fs::statat(&res.parent_fd, &res.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok((Some(res), true)),
+        Err(rustix::io::Errno::NOENT) => Ok((Some(res), false)),
+        Err(e) => Err(io::Error::from(e)).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
 pub fn restore_block(
     net: &NetClient,
     src: Option<&SourceConfig>,
@@ -439,12 +522,12 @@ pub fn restore_block(
     let snaps = list_snapshots(net, &o.source)?;
     let snap = select_snapshot(&snaps, &o.source, o.snapshot.as_deref())?;
 
-    let (target_path, is_device) = if o.replace {
+    let (target_path, is_device, pre_pinned, target_exists) = if o.replace {
         if o.target.is_some() {
             bail!("cannot combine --replace with --to/--target on a block source");
         }
         let src = src.with_context(|| format!("--replace requires source {:?} in client.json", o.source))?;
-        match src.target()? {
+        let (p, is_dev) = match src.target()? {
             SourceTarget::File(p) => {
                 if !o.yes {
                     confirm(
@@ -464,12 +547,13 @@ pub fn restore_block(
                 (p.to_path_buf(), true)
             }
             SourceTarget::Dataset(_) => bail!("source {:?} is configured as a dataset, not a block source", o.source),
-        }
+        };
+        let (pinned, exists) = probe_target(&p, is_dev)?;
+        (p, is_dev, pinned, exists)
     } else {
         let p = o.target.clone().context("block restore requires --to <path> (or --replace)")?;
-        let is_blk =
-            rustix::fs::stat(&p).ok().is_some_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice);
-        (p, is_blk)
+        let (is_blk, pinned, exists) = detect_to_target(&p)?;
+        (p, is_blk, pinned, exists)
     };
 
     // Invalidate stat cache strictly before mutating the target so a crash mid-restore can never
@@ -480,9 +564,14 @@ pub fn restore_block(
         remove_stat_cache(state_dir, &o.source);
     }
 
-    let use_delta = !o.full && (o.delta || o.replace) && target_path.exists();
+    let use_delta = !o.full && (o.delta || o.replace) && target_exists;
     let mut transport = NetRestoreTransport { net, source: &o.source, snapshot: &snap.name };
-    let mut target = UnixRestoreTarget::new(target_path.clone(), is_device, !use_delta && o.replace && !is_device);
+    let mut target = UnixRestoreTarget::with_pinned(
+        target_path.clone(),
+        is_device,
+        !use_delta && o.replace && !is_device,
+        pre_pinned,
+    );
     let stats = if use_delta {
         restore_delta(&mut transport, &mut target)?
     } else {
@@ -616,10 +705,10 @@ mod tests {
         assert_eq!(net.call(&CReq::Abort).unwrap(), CResp::Ok);
         peer.join().unwrap();
 
-        // 3. temp_sibling_path clamps long filenames to LINUX_NAME_MAX.
-        let long = PathBuf::from(format!("/tmp/{}", "a".repeat(250)));
-        let sib = temp_sibling_path(&long);
-        assert!(sib.file_name().unwrap().len() <= LINUX_NAME_MAX);
+        // 3. temp_sibling_name clamps long filenames to LINUX_NAME_MAX.
+        let long = OsString::from("a".repeat(250));
+        let sib = temp_sibling_name(&long);
+        assert!(sib.len() <= LINUX_NAME_MAX);
     }
 
     #[test]
@@ -647,7 +736,7 @@ mod tests {
         // atomic_sibling uses SYMLINK_NOFOLLOW: replacing a symlink must not inherit 0644 from target.
         let mut t = UnixRestoreTarget::new(link.clone(), false, true);
         t.prepare(4096, false).unwrap();
-        let tmp = t.final_rename.clone().unwrap();
+        let tmp = dir.path().join(t.pending_tmp.as_ref().unwrap());
         let mode = std::fs::symlink_metadata(&tmp).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         t.finish(4096).unwrap();
@@ -671,9 +760,116 @@ mod tests {
         // atomic_sibling keeps the staged sibling at 0600 during prepare() and applies 0644 only in finish().
         let mut t = UnixRestoreTarget::new(real.clone(), false, true);
         t.prepare(4096, false).unwrap();
-        let tmp = t.final_rename.clone().unwrap();
+        let tmp = dir.path().join(t.pending_tmp.as_ref().unwrap());
         assert_eq!(std::fs::symlink_metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600);
         t.finish(4096).unwrap();
         assert_eq!(std::fs::symlink_metadata(&real).unwrap().permissions().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn intermediate_symlinks_untrusted_device_symlinks_and_parent_swap_toctou() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("secret.img");
+        std::fs::write(&secret, b"secret").unwrap();
+
+        let linkdir = dir.path().join("linkdir");
+        symlink(&outside, &linkdir).unwrap();
+
+        // 1. Intermediate untrusted symlinks must be rejected across full, delta, and atomic_sibling.
+        for (delta, atomic_sibling) in [(false, false), (true, false), (false, true)] {
+            let mut t = UnixRestoreTarget::new(linkdir.join("secret.img"), false, atomic_sibling);
+            let err = t.prepare(4096, delta).unwrap_err();
+            assert!(
+                err.to_string().contains("refusing symlink"),
+                "delta={delta} atomic_sibling={atomic_sibling} got {err}"
+            );
+        }
+        // Missing child under an untrusted symlink must fail without creating directories in `outside`.
+        let mut t = UnixRestoreTarget::new(linkdir.join("newsub/out.img"), false, false);
+        assert!(t.prepare(4096, false).is_err());
+        assert!(!outside.join("newsub").exists());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"secret");
+
+        // `..` and NUL paths must be rejected.
+        let mut dotdot = UnixRestoreTarget::new(dir.path().join("a/../b.img"), false, false);
+        assert!(dotdot.prepare(4096, false).is_err());
+        let mut nul = UnixRestoreTarget::new(PathBuf::from(OsStr::from_bytes(b"/tmp/bad\0name")), false, false);
+        assert!(nul.prepare(4096, false).is_err());
+
+        // Safe mkdirat creates missing `--to` parents cleanly when no untrusted symlink is present.
+        let nested = dir.path().join("new1/new2/out.img");
+        let mut t = UnixRestoreTarget::new(nested.clone(), false, false);
+        t.prepare(4096, false).unwrap();
+        t.write_at(0, b"data").unwrap();
+        t.finish(4).unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"data");
+
+        // 2. Untrusted user symlink to a block device (or /dev/null fallback) must be rejected before open.
+        let trusted_dev_link = ["/dev/disk/by-id", "/dev/disk/by-uuid"].iter().find_map(|d| {
+            std::fs::read_dir(d).ok()?.flatten().find_map(|e| {
+                let p = e.path();
+                let is_link = std::fs::symlink_metadata(&p).ok()?.file_type().is_symlink();
+                let is_blk = rustix::fs::stat(&p)
+                    .ok()
+                    .is_some_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice);
+                (is_link && is_blk).then_some(p)
+            })
+        });
+        let dev_target = trusted_dev_link
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .unwrap_or_else(|| PathBuf::from("/dev/null"));
+        let evil_dev_link = dir.path().join("out.img");
+        symlink(&dev_target, &evil_dev_link).unwrap();
+
+        let err =
+            detect_to_target(&evil_dev_link).err().expect("untrusted symlink-to-device must fail detect_to_target");
+        assert!(format!("{err:#}").contains("refusing symlink"), "{err:#}");
+        let err = open_device_rw(&evil_dev_link, 4096).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing symlink"), "{err:#}");
+
+        if let Some(trusted_link) = trusted_dev_link
+            && rustix::fs::stat("/").is_ok_and(|st| st.st_uid == 0 && (st.st_mode & 0o022) == 0)
+        {
+            let (is_blk, pinned, exists) = detect_to_target(&trusted_link).unwrap();
+            assert!(is_blk && exists && pinned.is_some_and(|p| p.followed_leaf_symlink));
+        }
+
+        // 3. Mid-stream parent-swap TOCTOU: finish() renames and Drop unlinks strictly through pinned parent_fd.
+        let victim = dir.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("disk.img"), b"victim").unwrap();
+
+        let work = dir.path().join("work");
+        let work_moved = dir.path().join("work-moved");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("disk.img"), b"old").unwrap();
+        let mut t = UnixRestoreTarget::new(work.join("disk.img"), false, true);
+        t.prepare(3, false).unwrap();
+        t.write_at(0, b"new").unwrap();
+        std::fs::rename(&work, &work_moved).unwrap();
+        symlink(&victim, &work).unwrap();
+        t.finish(3).unwrap();
+        assert_eq!(std::fs::read(work_moved.join("disk.img")).unwrap(), b"new");
+        assert_eq!(std::fs::read(victim.join("disk.img")).unwrap(), b"victim");
+
+        let work2 = dir.path().join("work2");
+        let work2_moved = dir.path().join("work2-moved");
+        std::fs::create_dir(&work2).unwrap();
+        let mut t = UnixRestoreTarget::new(work2.join("disk.img"), false, true);
+        t.prepare(4096, false).unwrap();
+        let tmp_name = t.pending_tmp.clone().unwrap();
+        assert!(work2.join(&tmp_name).exists());
+        std::fs::write(victim.join(&tmp_name), b"decoy").unwrap();
+        std::fs::rename(&work2, &work2_moved).unwrap();
+        symlink(&victim, &work2).unwrap();
+        drop(t);
+        assert!(!work2_moved.join(&tmp_name).exists(), "Drop must unlink staged sibling via pinned parent_fd");
+        assert_eq!(std::fs::read(victim.join(&tmp_name)).unwrap(), b"decoy");
     }
 }

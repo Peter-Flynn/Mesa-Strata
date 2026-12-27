@@ -123,7 +123,7 @@ impl Ctx<'_> {
             let bm = cursor_name(self.source, s.guid);
             log::info!("{}: the server already has {}@{}; recording it as the cursor", self.source, self.ds, s.name);
             self.zfs.bookmark(&format!("{}@{}", self.ds, s.name), &format!("{}#{bm}", self.ds))?;
-            return Ok(self.cursors()?.into_iter().find(|b| b.guid == *hguid));
+            return self.cursors()?.into_iter().find(|b| b.guid == *hguid).context("new cursor vanished").map(Some);
         }
         bail!(
             "{}: the server's newest snapshot {hname} (guid {hguid:016x}) has no cursor bookmark or snapshot on {}; \
@@ -157,8 +157,18 @@ impl Ctx<'_> {
                 && (base.is_none() || Some(s.guid) == base.map(|b| b.guid));
             if restored || (self.src.create_snapshots && is_own_snapshot(self.source, &s.name)) {
                 doomed.push(full);
-            } else if s.userrefs > 0 && self.zfs.holds(&full)?.contains(&tag) {
-                self.zfs.release(&full, &tag)?;
+            } else if s.userrefs > 0 {
+                let holds = match self.zfs.holds(&full) {
+                    Ok(h) => h,
+                    Err(ZfsError::NotFound(_)) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if holds.contains(&tag) {
+                    match self.zfs.release(&full, &tag) {
+                        Ok(()) | Err(ZfsError::NotFound(_)) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
             }
         }
         for (n, e) in self.zfs.destroy_snapshots(&doomed)? {
@@ -406,5 +416,128 @@ mod tests {
         assert!(is_own_snapshot("home_x", &own_snapshot_name("home_x", 0)));
         assert!(!is_own_snapshot("home", "strata_home_abcdefghT123456Z"));
         assert!(!is_own_snapshot("home", "strata_home_20260101TabcdefZ"));
+    }
+
+    #[test]
+    fn tidy_ignores_not_found_holds_and_base_fails_when_new_cursor_vanishes() {
+        use std::os::fd::OwnedFd;
+        use std::sync::Mutex;
+        use strata_zfs::{Delegation, Job, PoolScrubStatus, RecvOpts};
+
+        enum ErrKind {
+            None,
+            NotFound,
+            Failed,
+        }
+
+        struct RaceZfs<'a> {
+            inner: &'a Fake,
+            holds_err: Mutex<ErrKind>,
+            release_err: Mutex<ErrKind>,
+            hide_bookmarks: bool,
+        }
+
+        macro_rules! fwd_zfs {
+            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
+            };
+        }
+
+        impl Zfs for RaceZfs<'_> {
+            fwd_zfs! {
+                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
+                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType>;
+                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
+                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>>;
+                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
+                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
+                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
+                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
+                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
+                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
+                fn send(&self, snap: &str, from: Option<&str>, flags: SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<Job>;
+                fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
+                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
+                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
+                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
+                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
+                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<Delegation>>;
+                fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> strata_zfs::Result<()>;
+                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
+                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
+                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<PoolScrubStatus>;
+            }
+
+            fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<Bookmark>> {
+                if self.hide_bookmarks { Ok(Vec::new()) } else { self.inner.bookmarks(ds) }
+            }
+
+            fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>> {
+                match *self.holds_err.lock().unwrap() {
+                    ErrKind::None => self.inner.holds(snap),
+                    ErrKind::NotFound => Err(ZfsError::NotFound(snap.into())),
+                    ErrKind::Failed => Err(ZfsError::Failed("io error".into())),
+                }
+            }
+
+            fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()> {
+                match *self.release_err.lock().unwrap() {
+                    ErrKind::None => self.inner.release(snap, tag),
+                    ErrKind::NotFound => Err(ZfsError::NotFound(snap.into())),
+                    ErrKind::Failed => Err(ZfsError::Failed("permission denied".into())),
+                }
+            }
+        }
+
+        let (_t, z, mut src) = setup();
+        src.create_snapshots = false;
+        src.snapshot_pattern = Some("auto-*".into());
+        z.snapshot(&["rpool/home@auto-1".into()], &[]).unwrap();
+        z.hold("rpool/home@auto-1", &hold_tag("home")).unwrap();
+        let snap_guid = z.snapshots("rpool/home", &[]).unwrap()[0].guid;
+
+        let (a, _b) = LocalSock::pair().unwrap();
+        let net = NetClient::new(a);
+        let race = RaceZfs {
+            inner: &z,
+            holds_err: Mutex::new(ErrKind::NotFound),
+            release_err: Mutex::new(ErrKind::None),
+            hide_bookmarks: true,
+        };
+        let cx = Ctx {
+            zfs: &race,
+            net: &net,
+            source: "home",
+            src: &src,
+            ds: "rpool/home",
+            flags: SendFlags::standard(false),
+            interval_secs: None,
+        };
+
+        // 1. Ctx::base must fail if the newly created cursor bookmark vanishes before re-list.
+        let err = cx.base(&Some(("strata-20260101T000000Z-g1".into(), snap_guid))).unwrap_err();
+        assert!(err.to_string().contains("new cursor vanished"), "{err}");
+
+        // 2. Ctx::tidy ignores NotFound from holds() and release(), but propagates other errors.
+        cx.tidy(None, None).unwrap();
+
+        *race.holds_err.lock().unwrap() = ErrKind::Failed;
+        assert!(cx.tidy(None, None).is_err());
+
+        *race.holds_err.lock().unwrap() = ErrKind::None;
+        *race.release_err.lock().unwrap() = ErrKind::NotFound;
+        cx.tidy(None, None).unwrap();
+
+        *race.release_err.lock().unwrap() = ErrKind::Failed;
+        assert!(cx.tidy(None, None).is_err());
     }
 }

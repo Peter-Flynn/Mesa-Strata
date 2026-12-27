@@ -746,6 +746,20 @@ fn block_restore(
 ) -> anyhow::Result<bool> {
     match s.call_or_recover(&Msg::BeginRestore { source, snapshot, mode }) {
         Ok(Msg::BlockRestoreReady { size_bytes, block_size }) => {
+            if !strata_blockio::hash::valid_block_size(block_size)
+                || size_bytes > strata_blockio::hash::MAX_BLOCK_SIZE_BYTES
+            {
+                reply(
+                    local,
+                    CResp::error(
+                        ErrorCode::Validation,
+                        format!(
+                            "server sent invalid block restore geometry (size_bytes={size_bytes}, block_size={block_size})"
+                        ),
+                    ),
+                )?;
+                return Ok(false);
+            }
             let (pipe_r, pipe_w) = strata_zfs::pipe()?;
             let ready_buf = CResp::BlockRestoreReady { size_bytes, block_size }.encode()?;
             local.send(&ready_buf, &[pipe_r.as_fd()])?;
@@ -1094,5 +1108,35 @@ mod tests {
         );
         assert!(worker.join().unwrap().unwrap());
         srv_thread.join().unwrap();
+    }
+
+    #[test]
+    fn block_restore_rejects_invalid_geometry() {
+        let cases = [
+            (4096u64, 0u32),
+            (4096u64, 3000u32),
+            (strata_blockio::hash::MAX_BLOCK_SIZE_BYTES + 1, strata_blockio::hash::DEFAULT_BLOCK_SIZE),
+        ];
+        for (size_bytes, block_size) in cases {
+            let (mut cli_sess, mut srv_sess) = loopback_session_pair();
+            let (local_net, local_ctl) = LocalSock::pair().unwrap();
+            let srv_thread = std::thread::spawn(move || {
+                assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+                srv_sess.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size }).unwrap();
+                let _ = srv_sess.close();
+            });
+            let worker = std::thread::spawn(move || {
+                block_restore(&local_net, &mut cli_sess, "vm1".into(), "s1".into(), RestoreMode::Full).unwrap()
+            });
+            let net = NetClient::new(local_ctl);
+            let (resp, fd) = net.recv_with_fd().unwrap();
+            assert!(fd.is_none(), "invalid geometry must not pass a pipe fd");
+            assert!(
+                matches!(resp, CResp::Error { code: ErrorCode::Validation, .. }),
+                "case ({size_bytes}, {block_size}) got {resp:?}"
+            );
+            assert!(!worker.join().unwrap(), "invalid geometry must clear session");
+            srv_thread.join().unwrap();
+        }
     }
 }
