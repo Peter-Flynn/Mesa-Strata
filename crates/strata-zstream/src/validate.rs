@@ -60,6 +60,12 @@ struct ActiveObject {
     next_write_offset: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SaCheck {
+    logical_len: usize,
+    what: &'static str,
+}
+
 pub struct Validator {
     expect: Expect,
     state: State,
@@ -72,12 +78,53 @@ pub struct Validator {
     next_min_object: u64,
     active_object: Option<ActiveObject>,
     last_spill_object: Option<u64>,
+    pending_sa: Option<SaCheck>,
     offset: u64,
 }
 
 fn check_object_id(object: u64, what: &str) -> Result<(), StreamError> {
     if object == 0 || object >= DN_MAX_OBJECT {
         return invalid(format!("{what} object {object} outside valid range"));
+    }
+    Ok(())
+}
+
+// Mirrors OpenZFS zpl_get_file_info() (module/zfs/zfs_quota.c): when sa_magic matches
+// SA_MAGIC (native or byteswapped), zpl_get_file_info() dereferences hdrsize + 16..56 and
+// (when ZFS_PROJID is set) hdrsize + 128..136 without checking bonus/spill buffer length.
+fn check_sa_payload(prefix: &[u8], logical_len: usize, what: &str) -> Result<(), StreamError> {
+    if prefix.len() < SA_HDR_MIN_SIZE {
+        return invalid(format!("{what} SA payload shorter than sa_hdr_phys_t"));
+    }
+    let magic = u32_at(prefix, 0);
+    let swap = if magic == SA_MAGIC {
+        false
+    } else if magic == SA_MAGIC.swap_bytes() {
+        true
+    } else {
+        return Ok(());
+    };
+    let mut layout_info = u16::from_le_bytes(prefix[4..6].try_into().unwrap());
+    if swap {
+        layout_info = layout_info.swap_bytes();
+    }
+    let hdrsize = usize::from(layout_info >> 10) * 8;
+    if hdrsize < SA_HDR_MIN_SIZE {
+        return invalid(format!("{what} SA hdrsize {hdrsize} < {SA_HDR_MIN_SIZE}"));
+    }
+    let flags_end = hdrsize + SA_FLAGS_OFFSET + 8;
+    if flags_end > logical_len {
+        return invalid(format!("{what} SA payload truncated before flags (len {logical_len} < {flags_end})"));
+    }
+    let mut flags = u64_at(prefix, hdrsize + SA_FLAGS_OFFSET);
+    if swap {
+        flags = flags.swap_bytes();
+    }
+    if flags & ZFS_PROJID != 0 {
+        let proj_end = hdrsize + SA_PROJID_OFFSET + 8;
+        if proj_end > logical_len {
+            return invalid(format!("{what} SA payload truncated before projid (len {logical_len} < {proj_end})"));
+        }
     }
     Ok(())
 }
@@ -235,6 +282,7 @@ impl Validator {
             next_min_object: 1,
             active_object: None,
             last_spill_object: None,
+            pending_sa: None,
             offset: 0,
         }
     }
@@ -354,7 +402,7 @@ impl Validator {
         Ok(())
     }
 
-    fn check_record(&mut self, t: u32, feat: u64) -> Result<usize, StreamError> {
+    fn check_record(&mut self, t: u32, feat: u64, objset_type: u32) -> Result<usize, StreamError> {
         let h = &self.cur[..HEADER];
         let raw = feat & FEATURE_RAW != 0;
         let len: u64 = match t {
@@ -387,6 +435,10 @@ impl Validator {
                     || (bonustype != DMU_OT_NONE && bonuslen != 0);
                 if !bonus_ok {
                     return invalid(format!("DRR_OBJECT bonustype {bonustype} incompatible with bonuslen {bonuslen}"));
+                }
+                if !raw && objset_type == DMU_OST_ZFS && bonustype == DMU_OT_ZNODE && bonuslen < ZFS_OLD_ZNODE_PHYS_SIZE
+                {
+                    return invalid(format!("DRR_OBJECT DMU_OT_ZNODE bonuslen {bonuslen} < {ZFS_OLD_ZNODE_PHYS_SIZE}"));
                 }
                 if dn_slots > DN_MIN_SLOTS && feat & FEATURE_LARGE_DNODE == 0 {
                     return invalid("DRR_OBJECT multi-slot dnode requires FEATURE_LARGE_DNODE");
@@ -478,6 +530,9 @@ impl Validator {
                     can_hold_spill,
                     next_write_offset: 0,
                 });
+                if !raw && objset_type == DMU_OST_ZFS && bonustype == DMU_OT_SA && bonuslen > 0 {
+                    self.pending_sa = Some(SaCheck { logical_len: bonuslen as usize, what: "DRR_OBJECT" });
+                }
                 if raw_bonuslen != 0 { raw_bonuslen as u64 } else { (bonuslen as u64).div_ceil(8) * 8 }
             }
             DRR_WRITE => {
@@ -660,7 +715,10 @@ impl Validator {
                 if flags & !allowed_flags != 0 {
                     return invalid(format!("DRR_SPILL invalid flags {flags:#x}"));
                 }
-                if !dmu_ot_is_valid(drr_type) || dmu_ot_is_internal(drr_type) {
+                // OpenZFS dump_spill() leaves drr_type == 0 (DMU_OT_NONE) while spill BPs are always
+                // DMU_OT_SA; receive_spill() passes DMU_OT_IS_METADATA(drr_type) to arc_loan_[raw_]buf()
+                // and dbuf_assign_arcbuf() asserts dbuf_is_metadata(db_spill) == arc_is_metadata(buf).
+                if drr_type != DMU_OT_NONE && drr_type != DMU_OT_SA {
                     return invalid(format!("DRR_SPILL invalid type {drr_type}"));
                 }
                 let max_spill = if feat & FEATURE_LARGE_BLOCKS != 0 { MAX_BLOCK } else { SPA_OLD_MAXBLOCKSIZE };
@@ -704,6 +762,9 @@ impl Validator {
                     return invalid(format!("duplicate or out-of-order DRR_SPILL for object {object}"));
                 }
                 self.last_spill_object = Some(object);
+                if !raw && objset_type == DMU_OST_ZFS {
+                    self.pending_sa = Some(SaCheck { logical_len: length as usize, what: "DRR_SPILL" });
+                }
                 if raw { compressed_size } else { length }
             }
             DRR_FREE => {
@@ -711,8 +772,57 @@ impl Validator {
                 let offset = u64_at(h, 16);
                 let length = u64_at(h, 24);
                 check_object_id(object, "DRR_FREE")?;
-                if length != u64::MAX && offset.checked_add(length).is_none() {
-                    return invalid("DRR_FREE offset + length overflows");
+                if length == 0 {
+                    return invalid("DRR_FREE length is zero");
+                }
+                let end = if length == u64::MAX {
+                    None
+                } else {
+                    let Some(e) = offset.checked_add(length) else {
+                        return invalid("DRR_FREE offset + length overflows");
+                    };
+                    Some(e)
+                };
+                // OpenZFS always emits DRR_OBJECT before any DRR_FREE for that object (dump_dnode()
+                // tail truncate with length == DMU_OBJECT_END, or do_dump(HOLE) in increasing offset
+                // order). Rejecting partial-block frees prevents dnode_partial_zero() ->
+                // dmu_buf_will_dirty() from reading encrypted blocks without DMU_READ_NO_DECRYPT.
+                let Some(active) = self.active_object.as_mut().filter(|a| a.id == object) else {
+                    return invalid(format!("DRR_FREE for object {object} without preceding DRR_OBJECT"));
+                };
+                let len_ok = |align: u64| length == u64::MAX || length.is_multiple_of(align) || end == Some(u64::MAX);
+                let aligned = if !active.blksz.is_power_of_two() {
+                    (offset == 0 && length >= active.blksz && len_ok(SPA_MINBLOCKSIZE))
+                        || (offset >= active.blksz
+                            && offset.is_multiple_of(SPA_MINBLOCKSIZE)
+                            && len_ok(SPA_MINBLOCKSIZE))
+                } else {
+                    let blk_aligned = offset.is_multiple_of(active.blksz) && len_ok(active.blksz);
+                    // Non-(-L) sends clamp drr_blksz to 128 KiB while dump_dnode()/do_dump(HOLE)
+                    // still compute offsets from the source's true >128 KiB non-pow2 single-block size.
+                    let split_single = !raw && feat & FEATURE_LARGE_BLOCKS == 0 && active.blksz == SPA_OLD_MAXBLOCKSIZE;
+                    let split_ok = split_single
+                        && ((offset == 0 && length > SPA_OLD_MAXBLOCKSIZE) || offset > SPA_OLD_MAXBLOCKSIZE)
+                        && offset.is_multiple_of(SPA_MINBLOCKSIZE)
+                        && len_ok(SPA_MINBLOCKSIZE);
+                    blk_aligned || split_ok
+                };
+                if !aligned {
+                    return invalid(format!(
+                        "DRR_FREE offset {offset} / length {length} unaligned for active object blksz {}",
+                        active.blksz
+                    ));
+                }
+                if offset < active.next_write_offset {
+                    return invalid(format!(
+                        "DRR_FREE offset {offset} out of order or overlaps previous record (expected >= {})",
+                        active.next_write_offset
+                    ));
+                }
+                // Tail truncates (length == DMU_OBJECT_END) precede data blocks in dump_dnode(), so
+                // only finite hole ranges advance next_write_offset.
+                if let Some(end) = end {
+                    active.next_write_offset = end;
                 }
                 0
             }
@@ -758,7 +868,7 @@ impl Validator {
     fn header<E>(&mut self, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), PushError<E>> {
         let t = u32_at(&self.cur, 0);
         let len = if let Some(summary) = &self.summary {
-            let (toguid, feat) = (summary.toguid, summary.features);
+            let (toguid, feat, objset_type) = (summary.toguid, summary.features, summary.objset_type);
             match t {
                 DRR_OBJECT | DRR_FREEOBJECTS | DRR_WRITE | DRR_FREE | DRR_END | DRR_SPILL | DRR_WRITE_EMBEDDED
                 | DRR_OBJECT_RANGE => {}
@@ -781,7 +891,7 @@ impl Validator {
             if t == DRR_END && self.cur[8..40] != before.to_bytes() {
                 return Err(StreamError::Checksum(self.offset).into());
             }
-            let len = if t == DRR_END { 0 } else { self.check_record(t, feat)? };
+            let len = if t == DRR_END { 0 } else { self.check_record(t, feat, objset_type)? };
             if !self.prev.is_empty() {
                 emit(&self.prev).map_err(PushError::Sink)?;
                 self.prev.clear();
@@ -844,6 +954,10 @@ impl Validator {
                         self.offset += payload.len() as u64;
                         if u32_at(&self.cur, 0) == DRR_BEGIN {
                             self.begin_payload()?;
+                        }
+                        if let Some(sa) = self.pending_sa.take() {
+                            let prefix_len = (self.cur.len() - HEADER).min(SA_MAX_PREFIX);
+                            check_sa_payload(&self.cur[HEADER..HEADER + prefix_len], sa.logical_len, sa.what)?;
                         }
                         self.complete();
                     } else {
@@ -1758,11 +1872,18 @@ mod tests {
 
         // DMU_OT_NONE is refused on DRR_OBJECT.drr_type and DRR_WRITE.drr_type, but allowed on
         // DRR_OBJECT.bonustype (with bonuslen == 0) and DRR_SPILL.drr_type (dump_spill leaves it 0).
+        // DRR_SPILL accepts only DMU_OT_NONE or DMU_OT_SA; non-metadata types trip dbuf_assign_arcbuf().
         assert!(run(&make_obj(DMU_OT_NONE, DMU_OT_NONE, 0), ex(0), 256).is_err());
         assert!(run(&make_write(DMU_OT_NONE), ex(0), 256).is_err());
         run(&make_obj(DMU_OT_PLAIN_FILE_CONTENTS, DMU_OT_NONE, 0), ex(0), 256).unwrap();
-        run(&make_spill(false, DMU_OT_NONE), ex(0), 256).unwrap();
-        run(&make_spill(true, DMU_OT_NONE), allow, 256).unwrap();
+        for ot in [DMU_OT_NONE, DMU_OT_SA] {
+            run(&make_spill(false, ot), ex(0), 256).unwrap();
+            run(&make_spill(true, ot), allow.clone(), 256).unwrap();
+        }
+        for ot in [DMU_OT_PLAIN_FILE_CONTENTS, 0x80] {
+            assert!(run(&make_spill(false, ot), ex(0), 256).is_err(), "spill type {ot:#x}");
+            assert!(run(&make_spill(true, ot), allow.clone(), 256).is_err(), "raw spill type {ot:#x}");
+        }
     }
 
     #[test]
@@ -1907,5 +2028,286 @@ mod tests {
             }
             assert_eq!(run(&w.end().unwrap(), allow.clone(), 256).is_ok(), ok, "raw offs={offs:?}");
         }
+    }
+
+    #[test]
+    fn free_binding_alignment_and_ordering() {
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+
+        // Unbound DRR_FREE (no preceding DRR_OBJECT, wrong object, or after DRR_FREEOBJECTS) rejected.
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.free(1, 0, u64::MAX).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.free(2, 0, u64::MAX).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.freeobjects(1, 1).unwrap();
+        w.free(1, 0, u64::MAX).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        // Zero-length and unaligned DRR_FREE rejected on both non-raw and raw streams.
+        let make_free = |raw_mode: bool, large: bool, blksz: u32, off: u64, len: u64| {
+            let mut b = if raw_mode { raw_begin(true) } else { Begin::new(77, 0, "p/f@s") };
+            if !large {
+                b.features &= !FEATURE_LARGE_BLOCKS;
+            }
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            if raw_mode {
+                write_object_range(&mut w, 0);
+                write_raw_object(&mut w, 1, DMU_OT_NONE, 0, blksz, 1, 0, 3, 0);
+            } else {
+                w.object(1, blksz, &[]).unwrap();
+            }
+            w.free(1, off, len).unwrap();
+            w.end().unwrap()
+        };
+        for (off, len, ok) in [
+            (0, 0, false),
+            (512, 4096, false),
+            (0, 512, false),
+            (4096, 512, false),
+            (4096, u64::MAX, true),
+            (0, 4096, true),
+            (4096, 8192, true),
+        ] {
+            assert_eq!(run(&make_free(false, true, 4096, off, len), ex(0), 256).is_ok(), ok, "non-raw {off}/{len}");
+            assert_eq!(run(&make_free(true, true, 4096, off, len), allow.clone(), 256).is_ok(), ok, "raw {off}/{len}");
+        }
+
+        // Non-pow2 single-block object: partial frees rejected; whole-object and 512-aligned past-EOF accepted.
+        for (off, len, ok) in [
+            (0, 512, false),
+            (512, 1024, false),
+            (512, u64::MAX, false),
+            (1536, 513, false),
+            (2000, u64::MAX, false),
+            (0, 1536, true),
+            (0, u64::MAX, true),
+            (1536, u64::MAX, true),
+            (2048, 512, true),
+        ] {
+            assert_eq!(run(&make_free(false, true, 1536, off, len), ex(0), 256).is_ok(), ok, "np2 non-raw {off}/{len}");
+            assert_eq!(
+                run(&make_free(true, true, 1536, off, len), allow.clone(), 256).is_ok(),
+                ok,
+                "np2 raw {off}/{len}"
+            );
+        }
+
+        // Non-(-L) split-single-block exception (blksz == 128 KiB, !raw, !FEATURE_LARGE_BLOCKS).
+        for (off, len, ok) in
+            [(196_608, u64::MAX, true), (0, 196_608, true), (512, 512, false), (0, 512, false), (131_072, 512, false)]
+        {
+            assert_eq!(
+                run(&make_free(false, false, SPA_OLD_MAXBLOCKSIZE as u32, off, len), ex(0), 256).is_ok(),
+                ok,
+                "split non-L {off}/{len}"
+            );
+        }
+        assert!(run(&make_free(false, true, SPA_OLD_MAXBLOCKSIZE as u32, 196_608, u64::MAX), ex(0), 256).is_err());
+        assert!(
+            run(&make_free(true, false, SPA_OLD_MAXBLOCKSIZE as u32, 196_608, u64::MAX), allow.clone(), 256).is_err()
+        );
+        assert!(run(&make_free(true, false, SPA_OLD_MAXBLOCKSIZE as u32, 0, 196_608), allow, 256).is_err());
+
+        // dump_dnode() tail truncate (u64::MAX) does not advance next_write_offset, while finite holes do.
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.free(1, 8192, u64::MAX).unwrap();
+        w.write(1, 0, &[0u8; 4096]).unwrap();
+        w.free(1, 4096, 4096).unwrap();
+        w.write(1, 8192, &[0u8; 4096]).unwrap();
+        run(&w.end().unwrap(), ex(0), 256).unwrap();
+
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.free(1, 4096, 4096).unwrap();
+        w.write(1, 4096, &[0u8; 4096]).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+
+        let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+        w.object(1, 4096, &[]).unwrap();
+        w.write(1, 0, &[0u8; 4096]).unwrap();
+        w.free(1, 0, u64::MAX).unwrap();
+        assert!(run(&w.end().unwrap(), ex(0), 256).is_err());
+    }
+
+    #[test]
+    fn znode_and_sa_payload_bounds() {
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+
+        let make_sa_buf = |len: usize, hdrsize: usize, flags: u64, swap: bool| {
+            let mut buf = vec![0u8; len];
+            let magic = if swap { SA_MAGIC.swap_bytes() } else { SA_MAGIC };
+            put_u32(&mut buf, 0, magic);
+            let mut info = ((hdrsize / 8) as u16) << 10;
+            if swap {
+                info = info.swap_bytes();
+            }
+            buf[4..6].copy_from_slice(&info.to_le_bytes());
+            if hdrsize >= SA_HDR_MIN_SIZE && hdrsize + SA_FLAGS_OFFSET + 8 <= len {
+                let f = if swap { flags.swap_bytes() } else { flags };
+                put_u64(&mut buf, hdrsize + SA_FLAGS_OFFSET, f);
+            }
+            buf
+        };
+
+        let make_znode_obj = |raw_mode: bool, ost: u32, bonuslen: u32| {
+            let mut b = if raw_mode { raw_begin(true) } else { Begin::new(77, 0, "p/f@s") };
+            b.objset_type = ost;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            if raw_mode {
+                write_object_range(&mut w, 0);
+                let nb = deduce_nblkptr(DMU_OT_ZNODE, bonuslen, 1);
+                write_raw_object(&mut w, 1, DMU_OT_ZNODE, bonuslen, 4096, 1, 0, nb, 0);
+            } else {
+                let mut o = [0u8; HEADER];
+                put_u32(&mut o, 0, DRR_OBJECT);
+                put_u64(&mut o, 8, 1);
+                put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+                put_u32(&mut o, 20, DMU_OT_ZNODE);
+                put_u32(&mut o, 24, 4096);
+                put_u32(&mut o, 28, bonuslen);
+                o[34] = 1;
+                put_u64(&mut o, 40, 77);
+                w.raw_record(o, &vec![0u8; (bonuslen as usize).div_ceil(8) * 8]).unwrap();
+            }
+            w.end().unwrap()
+        };
+
+        // DMU_OT_ZNODE requires bonuslen >= 264 on non-raw DMU_OST_ZFS, while raw and ZVOL are unaffected.
+        assert!(run(&make_znode_obj(false, DMU_OST_ZFS, 8), ex(0), 64).is_err());
+        assert!(run(&make_znode_obj(false, DMU_OST_ZFS, ZFS_OLD_ZNODE_PHYS_SIZE - 8), ex(0), 64).is_err());
+        run(&make_znode_obj(false, DMU_OST_ZFS, ZFS_OLD_ZNODE_PHYS_SIZE), ex(0), 64).unwrap();
+        run(&make_znode_obj(false, DMU_OST_ZVOL, 8), ex(0), 64).unwrap();
+        run(&make_znode_obj(true, DMU_OST_ZFS, 8), allow.clone(), 64).unwrap();
+
+        let make_sa_obj = |ost: u32, bonuslen: usize, payload: &[u8]| {
+            let mut b = Begin::new(77, 0, "p/f@s");
+            b.objset_type = ost;
+            b.features |= FEATURE_LARGE_DNODE;
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            let slots = if bonuslen <= 320 { 1 } else { 2 };
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, DMU_OT_SA);
+            put_u32(&mut o, 24, 4096);
+            put_u32(&mut o, 28, bonuslen as u32);
+            o[34] = slots;
+            put_u64(&mut o, 40, 77);
+            let mut wire = payload.to_vec();
+            wire.resize(bonuslen.div_ceil(8) * 8, 0);
+            w.raw_record(o, &wire).unwrap();
+            w.end().unwrap()
+        };
+
+        let make_sa_spill = |payload: &[u8]| {
+            let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+            put_u32(&mut o, 20, DMU_OT_SA);
+            put_u32(&mut o, 24, 4096);
+            o[34] = 1;
+            put_u64(&mut o, 40, 77);
+            w.raw_record(o, &[]).unwrap();
+            let mut h = [0u8; HEADER];
+            put_u32(&mut h, 0, DRR_SPILL);
+            put_u64(&mut h, 8, 1);
+            put_u64(&mut h, 16, payload.len() as u64);
+            put_u64(&mut h, 24, 77);
+            put_u32(&mut h, 84, DMU_OT_SA);
+            w.raw_record(h, payload).unwrap();
+            w.end().unwrap()
+        };
+
+        // DMU_OT_SA bonus payloads: native & byteswapped magic, hdrsize < 8, hdrsize + 56, and ZFS_PROJID + 136,
+        // exercised 1 byte at a time so no bytes of an invalid record can leak before validation.
+        for swap in [false, true] {
+            for (bonuslen, hdrsize, flags, ok) in [
+                (64usize, 0, 0, false),
+                (60, 8, 0, false),
+                (64, 16, 0, false),
+                (64, 8, 0, true),
+                (64, 8, ZFS_PROJID, false),
+                (136, 8, ZFS_PROJID, false),
+                (144, 8, ZFS_PROJID, true),
+                (632, 504, ZFS_PROJID, false),
+                (640, 504, ZFS_PROJID, true),
+            ] {
+                let buf = make_sa_buf(bonuslen.div_ceil(8) * 8, hdrsize, flags, swap);
+                let s = make_sa_obj(DMU_OST_ZFS, bonuslen, &buf);
+                let mut v = Validator::new(ex(0));
+                let mut out = Vec::new();
+                let res = s.chunks(1).try_for_each(|c| v.push(c, &mut out)).and_then(|()| v.finish());
+                assert_eq!(res.is_ok(), ok, "obj swap={swap} len={bonuslen} hdr={hdrsize} flags={flags:#x}");
+                if !ok {
+                    // Only DRR_BEGIN (HEADER bytes) was emitted when DRR_OBJECT header passed;
+                    // DRR_OBJECT itself must never reach stdout.
+                    assert_eq!(out.len(), HEADER);
+                }
+            }
+
+            // DMU_OT_SA spill payloads (512 B and 1024 B): truncated hdrsize + 56 and ZFS_PROJID + 136 rejected
+            // 1 byte at a time before complete() releases the spill record.
+            for (len, hdrsize, flags, ok) in [
+                (512, 0, 0, false),
+                (512, 504, 0, false),
+                (512, 456, 0, true),
+                (512, 456, ZFS_PROJID, false),
+                (512, 376, ZFS_PROJID, true),
+                (1024, 504, ZFS_PROJID, true),
+            ] {
+                let buf = make_sa_buf(len, hdrsize, flags, swap);
+                let s = make_sa_spill(&buf);
+                let mut v = Validator::new(ex(0));
+                let mut out = Vec::new();
+                let res = s.chunks(1).try_for_each(|c| v.push(c, &mut out)).and_then(|()| v.finish());
+                assert_eq!(res.is_ok(), ok, "spill swap={swap} len={len} hdr={hdrsize} flags={flags:#x}");
+                if !ok {
+                    // DRR_BEGIN + DRR_OBJECT (2 * HEADER) emitted; invalid DRR_SPILL never emitted.
+                    assert_eq!(out.len(), HEADER * 2);
+                }
+            }
+        }
+
+        // ZVOL and raw encrypted streams do not invoke zpl_get_file_info().
+        let bad_sa = make_sa_buf(64, 504, ZFS_PROJID, false);
+        run(&make_sa_obj(DMU_OST_ZVOL, 64, &bad_sa), ex(0), 64).unwrap();
+        let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
+        write_object_range(&mut w, 0);
+        let mut o = [0u8; HEADER];
+        put_u32(&mut o, 0, DRR_OBJECT);
+        put_u64(&mut o, 8, 1);
+        put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
+        put_u32(&mut o, 20, DMU_OT_SA);
+        put_u32(&mut o, 24, 4096);
+        put_u32(&mut o, 28, 64);
+        o[34] = 1;
+        o[35] = DRR_OBJECT_SPILL;
+        put_u32(&mut o, 36, 64);
+        put_u64(&mut o, 40, 77);
+        o[48] = DN_MAX_INDBLKSHIFT;
+        o[49] = 1;
+        o[50] = 1;
+        w.raw_record(o, &bad_sa).unwrap();
+        let mut sp = [0u8; HEADER];
+        put_u32(&mut sp, 0, DRR_SPILL);
+        put_u64(&mut sp, 8, 1);
+        put_u64(&mut sp, 16, 512);
+        put_u64(&mut sp, 24, 77);
+        sp[33] = ZIO_COMPRESS_OFF;
+        put_u64(&mut sp, 40, 512);
+        put_u32(&mut sp, 84, DMU_OT_SA);
+        w.raw_record(sp, &make_sa_buf(512, 504, ZFS_PROJID, false)).unwrap();
+        run(&w.end().unwrap(), allow, 64).unwrap();
     }
 }

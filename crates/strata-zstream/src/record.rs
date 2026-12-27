@@ -87,6 +87,7 @@ pub const DMU_OT_NONE: u32 = 0;
 pub const DMU_OT_INTENT_LOG: u32 = 9;
 pub const DMU_OT_DNODE: u32 = 10;
 pub const DMU_OT_OBJSET: u32 = 11;
+pub const DMU_OT_ZNODE: u32 = 17;
 pub const DMU_OT_PLAIN_FILE_CONTENTS: u32 = 19;
 pub const DMU_OT_SA: u32 = 44;
 pub const DMU_OT_DEDUP: u32 = 49;
@@ -96,6 +97,17 @@ pub const DMU_BSWAP_OBJSET: u32 = 6;
 pub const DMU_BSWAP_NUMFUNCS: u32 = 10;
 // DMU_OT(DMU_BSWAP_UINT64=3, metadata=1, encrypted=0) = 0x80 | 0x40 | 3.
 pub const DMU_OTN_UINT64_METADATA: u32 = 0xc3;
+
+// OpenZFS include/sys/zfs_sa.h, zfs_znode.h, sa_impl.h: zpl_get_file_info() reads
+// znode_phys_t (264 B) for DMU_OT_ZNODE and sa_hdr_phys_t (8 B, SA_MAGIC, hdrsize <= 504 B)
+// plus fixed ZPL offsets (+16..56, and +128..136 when ZFS_PROJID is set) for DMU_OT_SA.
+pub const ZFS_OLD_ZNODE_PHYS_SIZE: u32 = 264;
+pub const SA_MAGIC: u32 = 0x002f_505a;
+pub const SA_HDR_MIN_SIZE: usize = 8;
+pub const SA_FLAGS_OFFSET: usize = 48;
+pub const SA_PROJID_OFFSET: usize = 128;
+pub const ZFS_PROJID: u64 = 1 << 47;
+pub const SA_MAX_PREFIX: usize = 63 * 8 + SA_PROJID_OFFSET + 8;
 
 pub const DMU_OST_ZFS: u32 = 2;
 pub const DMU_OST_ZVOL: u32 = 3;
