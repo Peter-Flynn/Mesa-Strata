@@ -747,9 +747,13 @@ fn restore(s: &mut Session, fd: OwnedFd, source: String, snapshot: String, from:
                 }
                 return (msg_to_resp(m), true);
             }
+            Ok(Msg::Error { code: ErrorCode::Conflict, .. }) if saw_chunk => {
+                drop(pipe);
+                return (CResp::error(ErrorCode::Validation, "unexpected Conflict mid-restore"), false);
+            }
             Ok(m @ Msg::Error { .. }) => {
                 drop(pipe);
-                return (msg_to_resp(m), true);
+                return (msg_to_resp(m), !saw_chunk);
             }
             Ok(other) => {
                 drop(pipe);
@@ -1237,6 +1241,63 @@ mod tests {
         let mut got = Vec::new();
         File::from(pipe_r).read_to_end(&mut got).unwrap();
         assert_eq!(got, b"abcd");
+
+        drop(cli_sess);
+        srv_thread.join().unwrap();
+    }
+
+    #[test]
+    fn restore_guards_midstream_errors() {
+        let (mut cli_sess, mut srv_sess) = loopback_session_pair();
+        let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+        let srv_thread = std::thread::spawn(move || {
+            assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            srv_sess
+                .writer
+                .send_now(&Msg::Error { code: ErrorCode::Conflict, message: "not an ancestor".into() })
+                .unwrap();
+            assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            srv_sess.writer.send_now(&Msg::ZfsChunk(b"abcd".to_vec())).unwrap();
+            srv_sess
+                .writer
+                .send_now(&Msg::Error { code: ErrorCode::Conflict, message: "not an ancestor".into() })
+                .unwrap();
+            let _ = srv_sess.close();
+        });
+
+        let (resp, keep) = restore(&mut cli_sess, pipe_w, "home".into(), "s1".into(), Some("s0".into()));
+        assert_eq!(resp, CResp::error(ErrorCode::Conflict, "not an ancestor"));
+        assert!(keep, "pre-chunk Conflict must preserve session");
+        let mut got = Vec::new();
+        File::from(pipe_r).read_to_end(&mut got).unwrap();
+        assert!(got.is_empty());
+
+        let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+        let (resp, keep) = restore(&mut cli_sess, pipe_w, "home".into(), "s1".into(), Some("s0".into()));
+        assert_eq!(resp, CResp::error(ErrorCode::Validation, "unexpected Conflict mid-restore"));
+        assert!(!keep, "mid-stream Conflict must clear session");
+        let mut got = Vec::new();
+        File::from(pipe_r).read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"abcd");
+
+        drop(cli_sess);
+        srv_thread.join().unwrap();
+
+        let (mut cli_sess, mut srv_sess) = loopback_session_pair();
+        let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
+        let srv_thread = std::thread::spawn(move || {
+            assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            srv_sess.writer.send_now(&Msg::ZfsChunk(b"efgh".to_vec())).unwrap();
+            srv_sess.writer.send_now(&Msg::Error { code: ErrorCode::Internal, message: "send failed".into() }).unwrap();
+            let _ = srv_sess.close();
+        });
+
+        let (resp, keep) = restore(&mut cli_sess, pipe_w, "home".into(), "s1".into(), None);
+        assert_eq!(resp, CResp::error(ErrorCode::Internal, "send failed"));
+        assert!(!keep, "mid-stream Internal must clear session");
+        let mut got = Vec::new();
+        File::from(pipe_r).read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"efgh");
 
         drop(cli_sess);
         srv_thread.join().unwrap();
