@@ -190,11 +190,15 @@ fn check_raw_dnode_geometry(
     let cap = if nlevels == 1 {
         Some(u64::from(nblkptr))
     } else {
-        // Each indirect block holds 2^(indblkshift - 7) 128-byte blkptrs; overflow means capacity > u64::MAX.
+        // OpenZFS dbuf_findbp() asserts ((nlevels - 1) * epbs) + highbit64(nblkptr) <= 64 and
+        // dnode_sync_free_range_impl() shifts by (nlevels - 1) * epbs (UB/OOB bp access if >= 64).
         let shift = u32::from(nlevels - 1) * u32::from(indblkshift - 7);
         1u64.checked_shl(shift).and_then(|p| p.checked_mul(u64::from(nblkptr)))
     };
-    if cap.is_some_and(|c| maxblkid >= c) {
+    let Some(cap) = cap else {
+        return invalid(format!("{what} tree geometry overflows 64-bit block address space"));
+    };
+    if maxblkid >= cap {
         return invalid(format!("{what} maxblkid {maxblkid} exceeds tree capacity"));
     }
     Ok(())
@@ -1467,24 +1471,33 @@ mod tests {
 
     #[test]
     fn raw_object_geometry_and_capacity_checks() {
-        let make = |blksz: u32, nlevels: u8, indblkshift: u8, maxblkid: u64| {
+        let make_nb = |blksz: u32, nlevels: u8, indblkshift: u8, nblkptr: u8, maxblkid: u64| {
+            let (bonustype, bonuslen) = match nblkptr {
+                1 => (DMU_OT_SA, 0u32),
+                2 => (DMU_OT_ZNODE, 128),
+                _ => (DMU_OT_NONE, 0),
+            };
             let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
             write_object_range(&mut w, 0);
             let mut o = [0u8; HEADER];
             put_u32(&mut o, 0, DRR_OBJECT);
             put_u64(&mut o, 8, 1);
             put_u32(&mut o, 16, DMU_OT_PLAIN_FILE_CONTENTS);
-            put_u32(&mut o, 20, DMU_OT_NONE);
+            put_u32(&mut o, 20, bonustype);
             put_u32(&mut o, 24, blksz);
+            put_u32(&mut o, 28, bonuslen);
             o[34] = 1;
+            put_u32(&mut o, 36, bonuslen);
             put_u64(&mut o, 40, 77);
             o[48] = indblkshift;
             o[49] = nlevels;
-            o[50] = DN_MAX_NBLKPTR;
+            o[50] = nblkptr;
             put_u64(&mut o, 56, maxblkid);
-            w.raw_record(o, &[]).unwrap();
+            w.raw_record(o, &vec![0u8; bonuslen as usize]).unwrap();
             w.end().unwrap()
         };
+        let make =
+            |blksz, nlevels, indblkshift, maxblkid| make_nb(blksz, nlevels, indblkshift, DN_MAX_NBLKPTR, maxblkid);
         let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
 
         // Level-1 capacity equals nblkptr (3 -> maxblkid in 0..=2); level-2 with shift 12 -> 3 * 32 = 96.
@@ -1498,11 +1511,21 @@ mod tests {
         assert!(run(&make(1536, 1, 0, 1), allow.clone(), 128).is_err());
         assert!(run(&make(1536, 2, 17, 0), allow.clone(), 128).is_err());
 
-        // Deep trees (nlevels=7 shift=60, nlevels=8 shift=70 >= 64) pass without false overflow,
-        // while (maxblkid + 1) * blksz overflow is still rejected.
+        // Valid deep trees pass while (maxblkid + 1) * blksz overflow is rejected.
         run(&make(16384, 7, 17, 1 << 40), allow.clone(), 128).unwrap();
-        run(&make(16384, 8, 17, (u64::MAX / 16384) - 1), allow.clone(), 128).unwrap();
+        run(&make(16384, 7, 17, (u64::MAX / 16384) - 1), allow.clone(), 128).unwrap();
+        run(&make(16384, 12, 12, 1 << 40), allow.clone(), 128).unwrap();
+        run(&make_nb(16384, 8, 16, 1, 1 << 40), allow.clone(), 128).unwrap();
         assert!(run(&make(16384, 7, 17, u64::MAX / 16384), allow.clone(), 128).is_err());
+
+        // Geometries overflowing ((nlevels - 1) * epbs) + highbit64(nblkptr) <= 64 are rejected.
+        for (nlevels, indblkshift, nblkptr) in [(8, 17, 1), (8, 17, 2), (8, 17, 3), (8, 16, 2), (8, 16, 3)] {
+            let s = make_nb(16384, nlevels, indblkshift, nblkptr, 0);
+            assert!(
+                matches!(run(&s, allow.clone(), 128), Err(StreamError::Invalid(m)) if m.contains("overflows 64-bit")),
+                "nlevels={nlevels} indblkshift={indblkshift} nblkptr={nblkptr}"
+            );
+        }
         assert!(run(&make(16384, 8, 17, u64::MAX), allow, 128).is_err());
     }
 
@@ -1523,7 +1546,7 @@ mod tests {
         }
         let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
 
-        // Valid baseline, deep tree (nlevels=7/8), exact capacity boundary, and legacy algorithms pass.
+        // Valid baseline, deep trees (7/17 and 12/12), exact capacity boundary, and legacy algorithms pass.
         run(&with_mdn(&|_| {}), allow.clone(), 128).unwrap();
         run(
             &with_mdn(&|k| {
@@ -1536,7 +1559,8 @@ mod tests {
         .unwrap();
         run(
             &with_mdn(&|k| {
-                set_u64(k, "mdn_nlevels", 8);
+                set_u64(k, "mdn_nlevels", 12);
+                set_u64(k, "mdn_indblkshift", 12);
                 set_u64(k, "mdn_maxblkid", 1 << 40);
             }),
             allow.clone(),
@@ -1555,9 +1579,22 @@ mod tests {
         )
         .unwrap();
 
+        // Overflowing tree geometries are rejected on mdn_* as well.
+        for (label, nlevels, indblkshift) in [("l8_s17", 8u64, 17u64), ("l8_s16", 8, 16)] {
+            let s = with_mdn(&|k| {
+                set_u64(k, "mdn_nlevels", nlevels);
+                set_u64(k, "mdn_indblkshift", indblkshift);
+                set_u64(k, "mdn_maxblkid", 1 << 40);
+            });
+            assert!(
+                matches!(run(&s, allow.clone(), 128), Err(StreamError::Invalid(m)) if m.contains("overflows 64-bit")),
+                "{label}"
+            );
+        }
+
         // Invalid mdn_* values (non-16K mdn_blksz, embedded/non-legacy algorithms, geometry) are rejected.
         type Patch = fn(&mut NvList);
-        let bad_cases: [(&str, Patch); 19] = [
+        let bad_cases: [(&str, Patch); 20] = [
             ("mdn_nlevels=0", |k| set_u64(k, "mdn_nlevels", 0)),
             ("mdn_nlevels>max", |k| set_u64(k, "mdn_nlevels", u64::from(DN_MAX_LEVELS) + 1)),
             ("l1_cap_exceeded", |k| {
@@ -1568,6 +1605,11 @@ mod tests {
                 set_u64(k, "mdn_nlevels", 2);
                 set_u64(k, "mdn_indblkshift", 12);
                 set_u64(k, "mdn_maxblkid", 96);
+            }),
+            ("l8_s16_nb2", |k| {
+                set_u64(k, "mdn_nlevels", 8);
+                set_u64(k, "mdn_indblkshift", 16);
+                set_u64(k, "mdn_nblkptr", 2);
             }),
             ("mdn_blksz_512", |k| set_u64(k, "mdn_blksz", 512)),
             ("mdn_blksz_4096", |k| set_u64(k, "mdn_blksz", 4096)),
