@@ -272,6 +272,7 @@ in
         networking.hostId = "5e1f0002";
         boot.kernelModules = [ "loop" ];
         environment.systemPackages = [
+          pkgs.attr
           pkgs.dosfstools
           pkgs.e2fsprogs
         ];
@@ -382,15 +383,20 @@ in
 
     client.succeed(
         "zpool create rpool /dev/vdb",
-        "zfs create rpool/home",
+        "zfs create -o xattr=sa rpool/home",
         "zfs create rpool/snaps",
         "zfs create rpool/files",
         "zfs create -V 64M rpool/vol",
-        "echo strata-test-passphrase | zfs create -o encryption=on -o keyformat=passphrase -o keylocation=prompt rpool/secret",
+        "echo strata-test-passphrase | zfs create -o encryption=on -o keyformat=passphrase -o keylocation=prompt -o xattr=sa -o compression=lz4 rpool/secret",
         "echo classified > /rpool/secret/f",
+        "dd if=/dev/urandom of=/rpool/secret/trunc bs=1M count=1 status=none",
+        # 5000 B compressible xattr forces a 5120 B SA spill block so LZ4 compresses psize < lsize on both ashift=9 and ashift=12.
+        'setfattr -n user.strata_spill -v "$(printf "%*s" 5000 "" | tr " " a)" /rpool/secret/f',
         "udevadm settle",
         "dd if=/dev/urandom of=/rpool/home/a bs=1M count=20",
         "echo hello > /rpool/home/b",
+        "dd if=/dev/urandom of=/rpool/home/trunc bs=1M count=1 status=none",
+        'setfattr -n user.strata_spill -v "$(printf "%*s" 5000 "" | tr " " a)" /rpool/home/b',
         "dd if=/dev/urandom of=/dev/zvol/rpool/vol bs=1M count=16 conv=fsync",
         "dd if=/dev/urandom of=/rpool/files/vm.img bs=1M count=2 status=none",
         "dd if=/dev/urandom of=/rpool/files/vm.img bs=1M seek=4 count=4 conv=notrunc status=none",
@@ -426,6 +432,14 @@ in
     with subtest("incrementals, holds and retention"):
         for i in range(4):
             client.succeed(f"echo {i} >> /rpool/home/b")
+            if i == 0:
+                # Single incremental exercises finite hole DRR_FREE, tail DRR_FREE(DMU_OBJECT_END) + DRR_WRITE,
+                # and non-raw DRR_SPILL SA resize (5120 -> 9216 B) through strata-zvalidate.
+                client.succeed(
+                    "fallocate -p -o 262144 -l 262144 /rpool/home/trunc",
+                    "truncate -s 700000 /rpool/home/trunc",
+                    'setfattr -n user.strata_spill -v "$(printf "%*s" 9000 "" | tr " " b)" /rpool/home/b',
+                )
             client.succeed("systemctl start strata-backup@home.service")
         snaps = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/ds/home").split()
         assert len(snaps) == 3, snaps
@@ -467,7 +481,15 @@ in
         client.succeed("systemctl start strata-backup@secret.service")
         assert server.succeed("zfs get -H -o value encryption tank/strata/client/ds/secret").strip() != "off"
         assert server.succeed("zfs get -H -o value keystatus tank/strata/client/ds/secret").strip() == "unavailable"
-        client.succeed("echo secret-inc > /rpool/secret/f2", "systemctl start strata-backup@secret.service")
+        # Raw incremental #2 exercises finite hole DRR_FREE, tail DRR_FREE(DMU_OBJECT_END) + DRR_WRITE,
+        # and raw LZ4-compressed DRR_SPILL resize (5120 -> 9216 B; OpenZFS PR #18861 receive_spill fix).
+        client.succeed(
+            "echo secret-inc > /rpool/secret/f2",
+            "fallocate -p -o 262144 -l 262144 /rpool/secret/trunc",
+            "truncate -s 700000 /rpool/secret/trunc",
+            'setfattr -n user.strata_spill -v "$(printf "%*s" 9000 "" | tr " " b)" /rpool/secret/f',
+            "systemctl start strata-backup@secret.service",
+        )
         assert len(server.succeed("zfs list -H -t snapshot -o name tank/strata/client/ds/secret").split()) == 2
         # Seed a real interrupted raw incremental receive on the server and resume it through Strata.
         bm = client.succeed("zfs list -H -t bookmark -o name rpool/secret").strip()
@@ -495,6 +517,10 @@ in
         client.succeed("strata restore secret latest --target rpool/secret-restored")
         client.succeed("echo strata-test-passphrase | zfs load-key rpool/secret-restored", "zfs mount rpool/secret-restored")
         client.succeed("diff -r /rpool/secret /rpool/secret-restored")
+        assert (
+            client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/secret-restored/f")
+            == "b" * 9000
+        )
 
     with subtest("strata-zvalidate rejects malformed and unauthorized raw streams with zero partial state"):
         hsnap = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/ds/home").split()[-1]
@@ -540,6 +566,10 @@ in
         assert "home" in out and "vol" in out, out
         client.succeed("strata restore home latest --target rpool/restored")
         client.succeed("diff -r /rpool/home /rpool/restored")
+        assert (
+            client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/restored/b")
+            == "b" * 9000
+        )
         client.succeed("strata restore vol latest --target rpool/vol-restored")
         client.succeed("udevadm settle")
         client.succeed("cmp -n 16777216 /dev/zvol/rpool/vol /dev/zvol/rpool/vol-restored")
@@ -1001,6 +1031,10 @@ in
         if client.succeed("zfs get -H -o value mounted rpool/home-encsrv").strip() != "yes":
             client.succeed("zfs mount rpool/home-encsrv")
         client.succeed("diff -r /rpool/home /rpool/home-encsrv")
+        assert (
+            client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/home-encsrv/b")
+            == "b" * 9000
+        )
 
         # Client-encrypted raw backup under an encrypted server root stays raw and requires the client key.
         client.succeed("strata restore secret latest --target rpool/secret-encsrv")
@@ -1010,6 +1044,10 @@ in
             "echo strata-test-passphrase | zfs load-key rpool/secret-encsrv",
             "zfs mount rpool/secret-encsrv",
             "diff -r /rpool/secret /rpool/secret-encsrv",
+        )
+        assert (
+            client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/secret-encsrv/f")
+            == "b" * 9000
         )
   '';
 }
