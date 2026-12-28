@@ -21,7 +21,7 @@ pub const MAX_BLOCK_SIZE: u32 = 131_072;
 pub const GROUP_BLOCKS: u32 = 16;
 // Kept <= 512 KiB so an Extent frame (payload + per-block hashes + framing) fits inside MAX_MSG (1 MiB).
 pub const MAX_EXTENT_BYTES: usize = 512 * 1024;
-// Caps per-message Discard span so a single frame cannot stall hole-punching or inflate dirty_l0.
+// Caps per-message client upload Discard span so a single frame cannot stall hole-punching or inflate dirty_l0.
 pub const MAX_DISCARD_BYTES: u64 = 64 * 1024 * 1024;
 // 64 PiB stays well below i64::MAX so off_t lengths and manifest sizes never overflow.
 pub const MAX_BLOCK_SIZE_BYTES: u64 = 1u64 << 56;
@@ -29,6 +29,8 @@ pub const MAX_BLOCK_SIZE_BYTES: u64 = 1u64 << 56;
 pub const MAX_HASH_RANGE: u32 = 4_096;
 // Matches wire BeginBlockRanges cap (strata_proto::local::BLOCK_RANGES_MAX).
 pub const MAX_RESTORE_RANGES: usize = 128;
+// 4 GiB at 64 KiB (16x above restore_delta's 4,096-block window); caps total blocks per Ranges request.
+pub const MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS: u64 = 65_536;
 pub const HEADER_LEN: usize = 64;
 pub const HASH_LEN: usize = 16;
 pub const MAGIC_L0: [u8; 8] = *b"STRATAH0";

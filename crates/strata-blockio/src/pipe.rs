@@ -13,7 +13,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 
-use crate::hash::{HASH_LEN, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MIN_BLOCK_SIZE};
+use crate::hash::{HASH_LEN, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MIN_BLOCK_SIZE};
 use crate::{Error, Result};
 
 pub const MAX_EXTENT_HASHES: usize = MAX_EXTENT_BYTES / MIN_BLOCK_SIZE as usize + 1;
@@ -78,12 +78,12 @@ fn write_extent_frame(tag: u8, offset: u64, hashes: &[[u8; 16]], data: &[u8], w:
     Ok(())
 }
 
-fn write_discard_frame(tag: u8, offset: u64, len: u64, w: &mut impl Write) -> Result<()> {
+fn write_discard_frame(tag: u8, offset: u64, len: u64, max_len: u64, w: &mut impl Write) -> Result<()> {
     if len == 0 {
         return Err(Error::Pipe("zero-length discard".into()));
     }
-    if len > MAX_DISCARD_BYTES {
-        return Err(Error::Pipe(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
+    if len > max_len {
+        return Err(Error::Pipe(format!("discard length {len} exceeds {max_len}")));
     }
     let mut hdr = [0u8; 4 + 1 + DISCARD_BODY_LEN];
     hdr[0..4].copy_from_slice(&((1 + DISCARD_BODY_LEN) as u32).to_le_bytes());
@@ -158,25 +158,25 @@ fn read_extent_body(r: &mut impl Read, body_len: usize) -> Result<(u64, Vec<[u8;
     Ok((offset, hashes, data))
 }
 
-fn parse_discard_body(buf: &[u8; DISCARD_BODY_LEN]) -> Result<(u64, u64)> {
+fn parse_discard_body(buf: &[u8; DISCARD_BODY_LEN], max_len: u64) -> Result<(u64, u64)> {
     let offset = u64::from_le_bytes(buf[0..8].try_into().unwrap());
     let len = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     if len == 0 {
         return Err(Error::Pipe("zero-length discard".into()));
     }
-    if len > MAX_DISCARD_BYTES {
-        return Err(Error::Pipe(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
+    if len > max_len {
+        return Err(Error::Pipe(format!("discard length {len} exceeds {max_len}")));
     }
     Ok((offset, len))
 }
 
-fn read_discard_body(r: &mut impl Read, body_len: usize) -> Result<(u64, u64)> {
+fn read_discard_body(r: &mut impl Read, body_len: usize, max_len: u64) -> Result<(u64, u64)> {
     if body_len != DISCARD_BODY_LEN {
         return Err(Error::Pipe("invalid discard body length".into()));
     }
     let mut buf = [0u8; DISCARD_BODY_LEN];
     read_exact_body(r, &mut buf)?;
-    parse_discard_body(&buf)
+    parse_discard_body(&buf, max_len)
 }
 
 impl WriteOp {
@@ -187,7 +187,9 @@ impl WriteOp {
     pub fn write_to(&self, w: &mut impl Write) -> Result<()> {
         match self {
             WriteOp::Extent { offset, hashes, data } => Self::write_extent_to(*offset, hashes, data, w),
-            WriteOp::Discard { offset, len } => write_discard_frame(TAG_WRITE_DISCARD, *offset, *len, w),
+            WriteOp::Discard { offset, len } => {
+                write_discard_frame(TAG_WRITE_DISCARD, *offset, *len, MAX_DISCARD_BYTES, w)
+            }
             WriteOp::Checkpoint { seq } => {
                 let mut hdr = [0u8; 4 + 1 + CHECKPOINT_BODY_LEN];
                 hdr[0..4].copy_from_slice(&((1 + CHECKPOINT_BODY_LEN) as u32).to_le_bytes());
@@ -210,7 +212,7 @@ impl WriteOp {
                 WriteOp::Extent { offset, hashes, data }
             }
             TAG_WRITE_DISCARD => {
-                let (offset, len) = read_discard_body(r, body_len)?;
+                let (offset, len) = read_discard_body(r, body_len, MAX_DISCARD_BYTES)?;
                 WriteOp::Discard { offset, len }
             }
             TAG_WRITE_CHECKPOINT => {
@@ -241,7 +243,9 @@ impl ReadOp {
     pub fn write_to(&self, w: &mut impl Write) -> Result<()> {
         match self {
             ReadOp::Extent { offset, hashes, data } => Self::write_extent_to(*offset, hashes, data, w),
-            ReadOp::Discard { offset, len } => write_discard_frame(TAG_READ_DISCARD, *offset, *len, w),
+            ReadOp::Discard { offset, len } => {
+                write_discard_frame(TAG_READ_DISCARD, *offset, *len, MAX_BLOCK_SIZE_BYTES, w)
+            }
             ReadOp::Done => write_empty_frame(TAG_READ_DONE, w),
         }
     }
@@ -256,7 +260,7 @@ impl ReadOp {
                 ReadOp::Extent { offset, hashes, data }
             }
             TAG_READ_DISCARD => {
-                let (offset, len) = read_discard_body(r, body_len)?;
+                let (offset, len) = read_discard_body(r, body_len, MAX_BLOCK_SIZE_BYTES)?;
                 ReadOp::Discard { offset, len }
             }
             TAG_READ_DONE => {
@@ -340,6 +344,23 @@ mod tests {
         bad_disc.extend_from_slice(&(MAX_DISCARD_BYTES + 1).to_le_bytes());
         assert!(
             matches!(WriteOp::read_from(&mut Cursor::new(&bad_disc)), Err(Error::Pipe(ref m)) if m.contains("exceeds"))
+        );
+
+        let huge_read_disc = ReadOp::Discard { offset: 0, len: MAX_BLOCK_SIZE_BYTES };
+        let mut huge_buf = Vec::new();
+        huge_read_disc.write_to(&mut huge_buf).unwrap();
+        assert_eq!(ReadOp::read_from(&mut Cursor::new(&huge_buf)).unwrap(), Some(huge_read_disc));
+
+        let over_read_disc = ReadOp::Discard { offset: 0, len: MAX_BLOCK_SIZE_BYTES + 1 };
+        assert!(matches!(over_read_disc.write_to(&mut out), Err(Error::Pipe(ref m)) if m.contains("exceeds")));
+
+        let mut bad_read_disc = Vec::new();
+        bad_read_disc.extend_from_slice(&((1 + DISCARD_BODY_LEN) as u32).to_le_bytes());
+        bad_read_disc.push(TAG_READ_DISCARD);
+        bad_read_disc.extend_from_slice(&0u64.to_le_bytes());
+        bad_read_disc.extend_from_slice(&(MAX_BLOCK_SIZE_BYTES + 1).to_le_bytes());
+        assert!(
+            matches!(ReadOp::read_from(&mut Cursor::new(&bad_read_disc)), Err(Error::Pipe(ref m)) if m.contains("exceeds"))
         );
 
         // Craft raw frame claiming excessive hash_count.

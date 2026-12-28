@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hash::{
-    GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
-    block_count, block_len, canonical_hash, group_count, group_hash, validate_block_geometry, validate_block_range,
+    GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE,
+    MAX_RESTORE_RANGES, block_count, block_len, canonical_hash, group_count, group_hash, validate_block_geometry,
+    validate_block_range,
 };
 use crate::pipe::ReadOp;
 use crate::{Error, Result};
@@ -136,11 +137,17 @@ pub fn apply_discard<T: RestoreTarget + ?Sized>(
     len: u64,
     expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
-    if len > MAX_DISCARD_BYTES {
-        return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
+    if len > MAX_BLOCK_SIZE_BYTES {
+        return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_BLOCK_SIZE_BYTES}")));
     }
     let (first_block, n_blocks) = validate_block_range(offset, len, size_bytes, block_size, "discard")?;
     if let Some(exp) = expected_blocks {
+        if n_blocks > exp.len() as u64 {
+            return Err(Error::Transport(format!(
+                "server sent discard of {n_blocks} block(s) exceeding {} expected delta block(s)",
+                exp.len()
+            )));
+        }
         for i in 0..n_blocks {
             let b = first_block + i;
             match exp.remove(&b) {
@@ -1081,7 +1088,7 @@ mod tests {
     fn rejects_oversized_extent_and_discard() {
         let bs = MIN_BLOCK_SIZE;
         let bs_u = bs as usize;
-        let size = MAX_DISCARD_BYTES + u64::from(bs) * 2;
+        let size = MAX_BLOCK_SIZE_BYTES;
 
         struct NoopTarget;
         impl RestoreTarget for NoopTarget {
@@ -1117,10 +1124,16 @@ mod tests {
         assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("exceeds")), "{err:?}");
 
         assert_eq!(
-            apply_discard(&mut target, size, bs, 0, MAX_DISCARD_BYTES, None).unwrap(),
-            MAX_DISCARD_BYTES / u64::from(bs)
+            apply_discard(&mut target, size, bs, 0, MAX_BLOCK_SIZE_BYTES, None).unwrap(),
+            MAX_BLOCK_SIZE_BYTES / u64::from(bs)
         );
-        let err = apply_discard(&mut target, size, bs, 0, MAX_DISCARD_BYTES + u64::from(bs), None).unwrap_err();
+        let err = apply_discard(&mut target, size, bs, 0, MAX_BLOCK_SIZE_BYTES + u64::from(bs), None).unwrap_err();
         assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("exceeds")), "{err:?}");
+
+        // Delta mode must reject oversized discards in O(1) without mutating `expected_blocks`.
+        let mut expected = BTreeMap::from([(0u64, HASH_ZERO)]);
+        let err = apply_discard(&mut target, size, bs, 0, MAX_BLOCK_SIZE_BYTES, Some(&mut expected)).unwrap_err();
+        assert!(matches!(err, Error::Transport(ref m) if m.contains("exceeding")), "{err:?}");
+        assert_eq!(expected.len(), 1);
     }
 }

@@ -22,7 +22,8 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 use strata_blockio::hash::{
-    MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES, validate_block_geometry,
+    MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
+    validate_block_geometry,
 };
 use strata_blockio::pipe::{MAX_EXTENT_HASHES, ReadOp, WriteOp};
 use strata_proto::crypto::Ed25519PublicKey;
@@ -829,6 +830,18 @@ fn forward_ranges_restore(
         bad_request(s, format!("block ranges count {} exceeds {MAX_CLIENT_BLOCK_RANGES}", ranges.len()))?;
         return Ok(());
     }
+    let mut total_blocks = 0u64;
+    for &(_, count) in ranges {
+        let Some(next) = total_blocks.checked_add(u64::from(count)) else {
+            bad_request(s, "block ranges total blocks overflow")?;
+            return Ok(());
+        };
+        if next > MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS {
+            bad_request(s, format!("block ranges total blocks {next} exceeds {MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS}"))?;
+            return Ok(());
+        }
+        total_blocks = next;
+    }
     let chunks: Vec<&[(u64, u32)]> =
         if ranges.is_empty() { vec![&[][..]] } else { ranges.chunks(BLOCK_RANGES_MAX).collect() };
     let mut sent_ready = false;
@@ -1315,5 +1328,44 @@ mod tests {
             },
         );
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn ranges_restore_rejects_excessive_total_blocks() {
+        let calls = with_authed_netd(
+            0usize,
+            |calls, req| {
+                *calls += 1;
+                panic!("zfsd must not be called for oversized ranges request: {req:?}");
+            },
+            |sess| {
+                let over = (MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS + 1) as u32;
+                let reply = sess
+                    .call_raw(&Msg::BeginRestore {
+                        source: "vm1".into(),
+                        snapshot: "s1".into(),
+                        mode: RestoreMode::Ranges { ranges: vec![(0, over)] },
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(reply, Msg::Error { code: ErrorCode::BadRequest, ref message } if message.contains("total blocks")),
+                    "{reply:?}"
+                );
+
+                // Multiple ranges summing past the cap (and across u32::MAX) must also be rejected.
+                let reply = sess
+                    .call_raw(&Msg::BeginRestore {
+                        source: "vm1".into(),
+                        snapshot: "s1".into(),
+                        mode: RestoreMode::Ranges { ranges: vec![(0, u32::MAX), (u64::from(u32::MAX), u32::MAX)] },
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(reply, Msg::Error { code: ErrorCode::BadRequest, ref message } if message.contains("total blocks")),
+                    "{reply:?}"
+                );
+            },
+        );
+        assert_eq!(calls, 0);
     }
 }

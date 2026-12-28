@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::OFlags;
 use rustix::pipe::PipeFlags;
-use strata_blockio::hash::{HASH_ZERO, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, validate_block_geometry};
+use strata_blockio::hash::{
+    HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS, MAX_EXTENT_BYTES, validate_block_geometry,
+};
 use strata_blockio::pipe::{ReadOp, WriteOp};
 use strata_blockio::store::BlockStore;
 use strata_proto::crypto::{
@@ -36,7 +38,7 @@ use strata_proto::msg::{
     BlockGeometry, ErrorCode, MAX_LAYOUT_BYTES, PROTOCOL_VERSION, RejectReason, ResumePoint, SourceInfo, SourceKind,
 };
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
-use strata_proto::zipc::{CloneOwner, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, ZReq, ZResp};
+use strata_proto::zipc::{BLOCK_RANGES_MAX, CloneOwner, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, ZReq, ZResp};
 use strata_zfs::{Job, RecvOpts, SendFlags, ZValidate, ZValidateOpts, ZValidateStatus, Zfs, ZfsError};
 
 use crate::auth::{AuthStore, MAX_RESTORE_TOKEN_TTL_SECS};
@@ -213,6 +215,11 @@ impl Server {
         let key = (client.to_string(), source.to_string());
         let mut s = self.slots.lock().unwrap();
         if s.contains(&key) || s.len() >= self.cfg.max_sessions {
+            return None;
+        }
+        let per_client_cap =
+            if self.client_keys.len() > 1 { (self.cfg.max_sessions / 2).max(1) } else { self.cfg.max_sessions };
+        if s.iter().filter(|(c, _)| c == client).count() >= per_client_cap {
             return None;
         }
         s.insert(key.clone());
@@ -1022,15 +1029,15 @@ impl ExtentBatcher {
         self.flush_extent()?;
         while len > 0 {
             match &mut self.pending_disc {
-                Some((start, cur_len)) if *start + *cur_len == offset && *cur_len < MAX_DISCARD_BYTES => {
-                    let take = len.min(MAX_DISCARD_BYTES - *cur_len);
+                Some((start, cur_len)) if *start + *cur_len == offset && *cur_len < MAX_BLOCK_SIZE_BYTES => {
+                    let take = len.min(MAX_BLOCK_SIZE_BYTES - *cur_len);
                     *cur_len += take;
                     offset += take;
                     len -= take;
                 }
                 _ => {
                     self.flush_discard()?;
-                    let take = len.min(MAX_DISCARD_BYTES);
+                    let take = len.min(MAX_BLOCK_SIZE_BYTES);
                     self.pending_disc = Some((offset, take));
                     offset += take;
                     len -= take;
@@ -1120,14 +1127,9 @@ fn block_reader_thread(
                 check_cancelled(cancelled)?;
                 let next_g = store.next_l1_data_group(g).map_err(|e| BlockError::from_blockio(&e))?.unwrap_or(n_groups);
                 if next_g > g {
-                    let mut start_off = g * gb * bs_u64;
+                    let start_off = g * gb * bs_u64;
                     let end_off = (next_g * gb * bs_u64).min(logical_size);
-                    while start_off < end_off {
-                        check_cancelled(cancelled)?;
-                        let take = (end_off - start_off).min(MAX_DISCARD_BYTES);
-                        batcher.push_discard(start_off, take)?;
-                        start_off += take;
-                    }
+                    batcher.push_discard(start_off, end_off - start_off)?;
                     g = next_g;
                     continue;
                 }
@@ -1196,6 +1198,28 @@ fn block_reader_thread(
                         break;
                     }
                     if next_g > g {
+                        g = next_g;
+                        continue;
+                    }
+                } else {
+                    // Past `from_groups` or with mismatched block geometry, every `HASH_ZERO` group
+                    // in `store` must emit `Discard`; jump sparse L1 holes in O(1).
+                    let mut next_g =
+                        store.next_l1_data_group(g).map_err(|e| BlockError::from_blockio(&e))?.unwrap_or(n_groups);
+                    if let Some(bg) = from_boundary_g
+                        && bg >= g
+                    {
+                        next_g = next_g.min(bg);
+                    }
+                    if let Some(bg) = to_boundary_g
+                        && bg >= g
+                    {
+                        next_g = next_g.min(bg);
+                    }
+                    if next_g > g {
+                        let start_off = g * gb * bs_u64;
+                        let end_off = (next_g * gb * bs_u64).min(logical_size);
+                        batcher.push_discard(start_off, end_off - start_off)?;
                         g = next_g;
                         continue;
                     }
@@ -1287,14 +1311,24 @@ fn block_reader_thread(
             for (start_block, count) in ranges {
                 batcher.flush_all()?;
                 let mut cur = start_block;
-                let mut rem = u64::from(count);
-                while rem > 0 {
+                let end_block = start_block + u64::from(count);
+                while cur < end_block {
                     check_cancelled(cancelled)?;
-                    let take = rem.min(RANGES_L0_CHUNK);
+                    let cur_g = cur / gb;
+                    let next_g =
+                        store.next_l1_data_group(cur_g).map_err(|e| BlockError::from_blockio(&e))?.unwrap_or(n_groups);
+                    if next_g > cur_g {
+                        let skip_end_b = (next_g * gb).min(end_block);
+                        let start_off = cur * bs_u64;
+                        let end_off = (skip_end_b * bs_u64).min(logical_size);
+                        batcher.push_discard(start_off, end_off - start_off)?;
+                        cur = skip_end_b;
+                        continue;
+                    }
+                    let take = (end_block - cur).min(RANGES_L0_CHUNK);
                     let l0 = store.read_hash_range(0, cur, take as u32).map_err(|e| BlockError::from_blockio(&e))?;
                     emit_l0_run(store, &mut batcher, cancelled, cur, &l0, max_run_blocks)?;
                     cur += take;
-                    rem -= take;
                 }
             }
         }
@@ -3461,6 +3495,25 @@ impl Conn {
         resolve_origin: impl FnOnce(&Self) -> HandleResult<String>,
         ranges: Vec<(u64, u32)>,
     ) -> HandleResult {
+        if ranges.len() > BLOCK_RANGES_MAX {
+            return err(
+                ErrorCode::BadRequest,
+                format!("block ranges count {} exceeds {BLOCK_RANGES_MAX}", ranges.len()),
+            );
+        }
+        let mut total_blocks = 0u64;
+        for &(_, count) in &ranges {
+            let Some(next) = total_blocks.checked_add(u64::from(count)) else {
+                return err(ErrorCode::BadRequest, "block ranges total blocks overflow");
+            };
+            if next > MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS {
+                return err(
+                    ErrorCode::BadRequest,
+                    format!("block ranges total blocks {next} exceeds {MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS}"),
+                );
+            }
+            total_blocks = next;
+        }
         let to_store = {
             let cached = self.ensure_ro_clone(&key, resolve_origin)?;
             match cached.store.take() {
@@ -5636,5 +5689,185 @@ mod tests {
             "{:?}",
             ops[1]
         );
+    }
+
+    #[test]
+    fn begin_block_ranges_rejects_excessive_total_blocks_and_skips_sparse_holes() {
+        let (_dir, srv, rw_seed, _ro_seed) = test_server(8);
+        let (sock, t) = connect_authed(&srv, &rw_seed, Role::ReadWrite);
+
+        let over = (MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS + 1) as u32;
+        let r1 = rpc(
+            &sock,
+            &ZReq::BeginBlockRanges { source: "blk1".into(), snapshot: "s1".into(), ranges: vec![(0, over)] },
+        );
+        assert!(
+            matches!(r1, ZResp::Error { code: ErrorCode::BadRequest, ref message } if message.contains("total blocks")),
+            "{r1:?}"
+        );
+
+        let r2 = rpc(
+            &sock,
+            &ZReq::BeginBlockRanges {
+                source: "blk1".into(),
+                snapshot: "s1".into(),
+                ranges: vec![(0, 40_000), (40_000, 30_000)],
+            },
+        );
+        assert!(
+            matches!(r2, ZResp::Error { code: ErrorCode::BadRequest, ref message } if message.contains("total blocks")),
+            "{r2:?}"
+        );
+        drop(sock);
+        t.join().unwrap();
+
+        // BlockReadPlan::Ranges skips sparse L1 holes and coalesces them into a single Discard.
+        let store_dir = tempfile::tempdir().unwrap();
+        let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE;
+        let bs_u64 = u64::from(bs);
+        let size: u64 = 1u64 << 40;
+        let b0 = vec![0x42u8; bs as usize];
+        let h0 = strata_blockio::hash::canonical_hash(&b0);
+        let mut st = BlockStore::open_path(store_dir.path(), false, Some((size, bs))).unwrap();
+        st.write_extent(0, &b0, &[h0]).unwrap();
+        st.checkpoint().unwrap();
+
+        let total_blks = MAX_CLIENT_BLOCK_RANGES_TOTAL_BLOCKS as u32;
+        let t0 = Instant::now();
+        let (handle, pipe_r) = BlockReaderHandle::spawn(st, BlockReadPlan::Ranges(vec![(0, total_blks)])).unwrap();
+        let mut r = std::fs::File::from(pipe_r);
+        let mut ops = Vec::new();
+        while let Some(op) = ReadOp::read_from(&mut r).unwrap() {
+            if matches!(op, ReadOp::Done) {
+                break;
+            }
+            ops.push(op);
+        }
+        let (res, _) = handle.join_finish();
+        assert!(res.is_ok(), "{res:?}");
+        assert!(t0.elapsed() < Duration::from_secs(1), "sparse Ranges took {:?}", t0.elapsed());
+        assert_eq!(ops.len(), 2, "unexpected ops: {ops:?}");
+        assert!(matches!(&ops[0], ReadOp::Extent { offset: 0, hashes, data } if hashes == &[h0] && data == &b0));
+        assert_eq!(ops[1], ReadOp::Discard { offset: bs_u64, len: (u64::from(total_blks) - 1) * bs_u64 });
+    }
+
+    #[test]
+    fn sparse_full_and_grown_delta_emit_single_coalesced_discards() {
+        let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        let bs_u64 = u64::from(bs);
+        let one_tib: u64 = 1u64 << 40;
+        let b0 = vec![0x7Au8; bs_u];
+        let h0 = strata_blockio::hash::canonical_hash(&b0);
+
+        let drain_ops = |to_st: BlockStore, plan: BlockReadPlan, label: &str| -> Vec<ReadOp> {
+            let t0 = Instant::now();
+            let (handle, pipe_r) = BlockReaderHandle::spawn(to_st, plan).unwrap();
+            let mut r = std::fs::File::from(pipe_r);
+            let mut ops = Vec::new();
+            while let Some(op) = ReadOp::read_from(&mut r).unwrap() {
+                if matches!(op, ReadOp::Done) {
+                    break;
+                }
+                ops.push(op);
+            }
+            let (res, _) = handle.join_finish();
+            assert!(res.is_ok(), "{label}: {res:?}");
+            assert!(t0.elapsed() < Duration::from_secs(1), "{label} took {:?}", t0.elapsed());
+            ops
+        };
+
+        let to_dir = tempfile::tempdir().unwrap();
+        {
+            let mut st = BlockStore::open_path(to_dir.path(), false, Some((one_tib, bs))).unwrap();
+            st.write_extent(0, &b0, &[h0]).unwrap();
+            st.checkpoint().unwrap();
+        }
+
+        // Full restore of 1 TiB sparse store emits 1 Extent + 1 coalesced Discard.
+        let to_full = BlockStore::open_path(to_dir.path(), true, None).unwrap();
+        let full_ops = drain_ops(to_full, BlockReadPlan::Full, "1 TiB sparse Full");
+        assert_eq!(full_ops.len(), 2, "unexpected Full ops: {full_ops:?}");
+        assert!(matches!(&full_ops[0], ReadOp::Extent { offset: 0, hashes, data } if hashes == &[h0] && data == &b0));
+        assert_eq!(full_ops[1], ReadOp::Discard { offset: bs_u64, len: one_tib - bs_u64 });
+
+        // Delta restore on 64 KiB -> 1 TiB sparsely grown store jumps past `from_groups` in O(1).
+        let from_dir = tempfile::tempdir().unwrap();
+        {
+            let mut st = BlockStore::open_path(from_dir.path(), false, Some((bs_u64, bs))).unwrap();
+            st.write_extent(0, &b0, &[h0]).unwrap();
+            st.checkpoint().unwrap();
+        }
+        let from_st = BlockStore::open_path(from_dir.path(), true, None).unwrap();
+        let to_delta = BlockStore::open_path(to_dir.path(), true, None).unwrap();
+        let delta_ops = drain_ops(to_delta, BlockReadPlan::Delta(from_st), "64 KiB -> 1 TiB sparse Delta");
+        assert_eq!(delta_ops.len(), 2, "unexpected grown Delta ops: {delta_ops:?}");
+        assert!(matches!(&delta_ops[0], ReadOp::Extent { offset: 0, hashes, data } if hashes == &[h0] && data == &b0));
+        assert_eq!(delta_ops[1], ReadOp::Discard { offset: bs_u64, len: one_tib - bs_u64 });
+
+        // Delta restore with mismatched block_size (!same_bs) also skips sparse holes in O(1).
+        let alt_dir = tempfile::tempdir().unwrap();
+        {
+            let small_bs = strata_blockio::hash::MIN_BLOCK_SIZE;
+            let mut st = BlockStore::open_path(alt_dir.path(), false, Some((bs_u64, small_bs))).unwrap();
+            st.checkpoint().unwrap();
+        }
+        let alt_from = BlockStore::open_path(alt_dir.path(), true, None).unwrap();
+        let to_alt = BlockStore::open_path(to_dir.path(), true, None).unwrap();
+        let alt_ops = drain_ops(to_alt, BlockReadPlan::Delta(alt_from), "!same_bs 1 TiB sparse Delta");
+        assert_eq!(alt_ops.len(), 2, "unexpected !same_bs Delta ops: {alt_ops:?}");
+        assert!(matches!(&alt_ops[0], ReadOp::Extent { offset: 0, hashes, data } if hashes == &[h0] && data == &b0));
+        assert_eq!(alt_ops[1], ReadOp::Discard { offset: bs_u64, len: one_tib - bs_u64 });
+    }
+
+    #[test]
+    fn acquire_caps_per_client_slots_only_when_multi_client() {
+        let make_srv = |max_sessions: usize, multi_client: bool| -> (tempfile::TempDir, Arc<Server>) {
+            let dir = tempfile::tempdir().unwrap();
+            let z = Arc::new(Fake::open(dir.path().join("zfs")).unwrap());
+            z.create_pool("tank").unwrap();
+            let nas_pk = Ed25519Seed::generate().public_key().encode();
+            let mut clients = serde_json::json!({ "nas": { "publicKeys": [nas_pk] } });
+            if multi_client {
+                let other_pk = Ed25519Seed::generate().public_key().encode();
+                clients["other"] = serde_json::json!({ "publicKeys": [other_pk] });
+            }
+            let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+                "pool": "tank",
+                "maxSessions": max_sessions,
+                "serverDir": dir.path().join("server"),
+                "clients": clients,
+            }))
+            .unwrap();
+            let ckeys = cfg.client_keys().unwrap();
+            (dir, Server::new(cfg, z, Ed25519Seed::generate(), ckeys))
+        };
+
+        // Single-client server allows the client to hold all `max_sessions` slots concurrently.
+        let (_d1, single) = make_srv(4, false);
+        let mut s_slots: Vec<Slot> = (0..4).map(|i| single.acquire("nas", &format!("s{i}")).unwrap()).collect();
+        assert!(single.acquire("nas", "s4").is_none());
+        s_slots.pop();
+        assert!(single.acquire("nas", "s4").is_some());
+        drop(s_slots);
+
+        // Multi-client server caps one client at `(max_sessions / 2).max(1)`, keeping slots free for others.
+        let (_d2, multi) = make_srv(4, true);
+        let n0 = multi.acquire("nas", "s0").unwrap();
+        let n1 = multi.acquire("nas", "s1").unwrap();
+        assert!(multi.acquire("nas", "s2").is_none(), "client must be capped at max_sessions / 2");
+        let o0 = multi.acquire("other", "b0").unwrap();
+        let o1 = multi.acquire("other", "b1").unwrap();
+        assert!(multi.acquire("other", "b2").is_none());
+        drop((n0, o0));
+        let _n2 = multi.acquire("nas", "s2").unwrap();
+        drop((n1, o1));
+
+        // Multi-client server with max_sessions == 1 still permits 1 slot (`(1 / 2).max(1) == 1`).
+        let (_d3, multi_one) = make_srv(1, true);
+        let only = multi_one.acquire("nas", "s0").unwrap();
+        assert!(multi_one.acquire("other", "b0").is_none());
+        drop(only);
+        assert!(multi_one.acquire("other", "b0").is_some());
     }
 }

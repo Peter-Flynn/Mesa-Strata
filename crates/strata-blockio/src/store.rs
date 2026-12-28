@@ -713,6 +713,10 @@ impl BlockStore {
     }
 
     pub fn rebuild_l1_from_l0(&mut self, cancel: Option<&AtomicBool>) -> Result<()> {
+        self.rebuild_l1_from_l0_impl(cancel, || {})
+    }
+
+    fn rebuild_l1_from_l0_impl(&mut self, cancel: Option<&AtomicBool>, mut on_zero_chunk: impl FnMut()) -> Result<()> {
         self.require_writable()?;
         check_cancel(cancel)?;
         let mut raw = [0u8; HEADER_LEN];
@@ -733,6 +737,11 @@ impl BlockStore {
         self.dirty_l1_groups.clear();
         self.header_dirty = false;
 
+        // Durably invalidate hashes.l1 before mutating hashes or data so any mid-rebuild
+        // cancellation or crash fails strict open and forces recovery.
+        file_truncate(&self.hashes_l1, 0)?;
+        file_datasync(&self.hashes_l1)?;
+
         let mut hashes_dirty = false;
         if actual_l0 > expected_l0 {
             file_truncate(&self.hashes, expected_l0)?;
@@ -746,14 +755,18 @@ impl BlockStore {
             file_truncate(&self.data, self.logical_size)?;
             file_datasync(&self.data)?;
         } else if actual_data < self.logical_size {
-            file_truncate(&self.data, self.logical_size)?;
-            file_datasync(&self.data)?;
-
-            // Rehash any partial boundary block and zero L0 entries past the old `data` EOF.
+            // Rehash any partial boundary block from existing `data` bytes and durably zero
+            // trailing L0 entries BEFORE extending `data`, keeping `actual_data < logical_size`
+            // across any crash or cancellation so retries stay idempotent.
             let mut first_zero_block = actual_data / bs;
             if !actual_data.is_multiple_of(bs) {
+                let block_off = first_zero_block * bs;
                 let blen = block_len(self.logical_size, self.block_size, first_zero_block);
-                self.pread_data(first_zero_block * bs, blen)?;
+                let avail = (actual_data - block_off) as usize;
+                self.ensure_io_buf(blen);
+                self.pread_data(block_off, avail)?;
+                self.ensure_io_buf(blen);
+                self.io_buf[avail..blen].fill(0);
                 let h = canonical_hash(&self.io_buf[..blen]);
                 pwrite_all(&self.hashes, HEADER_LEN as u64 + first_zero_block * HASH_LEN as u64, &h)?;
                 first_zero_block += 1;
@@ -764,9 +777,14 @@ impl BlockStore {
                     HEADER_LEN as u64 + first_zero_block * HASH_LEN as u64,
                     expected_l0,
                     cancel,
+                    &mut on_zero_chunk,
                 )?;
             }
-            hashes_dirty = true;
+            file_datasync(&self.hashes)?;
+            hashes_dirty = false;
+
+            file_truncate(&self.data, self.logical_size)?;
+            file_datasync(&self.data)?;
         }
         // Unconditionally rehash the single partial tail block so a crash mid-resize cannot leave
         // a stale pre-grow or pre-shrink tail hash in L0.
@@ -785,9 +803,8 @@ impl BlockStore {
         let n_groups = group_count(n_blocks, self.group_blocks);
         let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
         let l1_len = l1_hdr.expected_file_len()?;
-        // Truncate to 0 then extend to `l1_len` so all stale L1 bytes become sparse holes in O(1)
-        // and the header remains invalid (`[0; 64]`) until the rebuild completes cleanly.
-        file_truncate(&self.hashes_l1, 0)?;
+        // Extending from the 0-byte invalidated file turns all L1 entries into sparse holes in
+        // O(1) while keeping the header invalid (`[0; 64]`) until the rebuild completes cleanly.
         file_truncate(&self.hashes_l1, l1_len)?;
 
         let gb = u64::from(self.group_blocks);
@@ -1643,7 +1660,13 @@ fn seek_hole_offset(file: &File, offset: u64, file_len: u64) -> io::Result<u64> 
     }
 }
 
-fn zero_file_range_sparse(file: &File, start: u64, end: u64, cancel: Option<&AtomicBool>) -> Result<()> {
+fn zero_file_range_sparse(
+    file: &File,
+    start: u64,
+    end: u64,
+    cancel: Option<&AtomicBool>,
+    on_chunk: &mut impl FnMut(),
+) -> Result<()> {
     let mut off = start;
     let mut zero_buf = Vec::new();
     while off < end {
@@ -1685,7 +1708,10 @@ fn zero_file_range_sparse(file: &File, start: u64, end: u64, cancel: Option<&Ato
                     pwrite_all(file, w_off, &zero_buf[..take])?;
                     w_off += take as u64;
                     rem -= take as u64;
+                    on_chunk();
                 }
+            } else {
+                on_chunk();
             }
             cur += len;
         }
@@ -2341,5 +2367,80 @@ mod tests {
         }
         let r = dst.verify(VerifyMode::Metadata).unwrap();
         assert_eq!(r.l1_mismatches, vec![400]);
+    }
+
+    #[test]
+    fn rebuild_l1_from_l0_truncated_data_is_cancel_safe_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        let bs_u64 = u64::from(bs);
+        let far_blk = 5000u64;
+        let tail_blk = far_blk + 1;
+        let tail_len = 500usize;
+        let logical_size = tail_blk * bs_u64 + tail_len as u64;
+
+        let mut store = BlockStore::open_path(dir.path(), false, Some((logical_size, bs))).unwrap();
+        let b0 = vec![0x11u8; bs_u];
+        let mut b1 = vec![0x22u8; bs_u];
+        b1[1234..].fill(0x33);
+        let b2 = vec![0x44u8; bs_u];
+        let b_far = vec![0x55u8; bs_u];
+        let b_tail = vec![0x66u8; tail_len];
+
+        let h0 = canonical_hash(&b0);
+        store.write_extent(0, &b0, &[h0]).unwrap();
+        store.write_extent(bs_u64, &b1, &[canonical_hash(&b1)]).unwrap();
+        store.write_extent(2 * bs_u64, &b2, &[canonical_hash(&b2)]).unwrap();
+        store.write_extent(far_blk * bs_u64, &b_far, &[canonical_hash(&b_far)]).unwrap();
+        store.write_extent(tail_blk * bs_u64, &b_tail, &[canonical_hash(&b_tail)]).unwrap();
+        store.checkpoint().unwrap();
+        assert!(store.verify(VerifyMode::FullData).unwrap().is_ok());
+
+        // Truncate `data` mid-way through block 1 so recovery must rehash block 1 over 1234 bytes
+        // + trailing zeros and zero L0 entries for blocks 2..=tail_blk.
+        let truncated_len = bs_u64 + 1234;
+        {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(dir.path().join("data")).unwrap();
+            f.set_len(truncated_len).unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let err = store.rebuild_l1_from_l0_impl(Some(&cancel), || cancel.store(true, Ordering::Release)).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+
+        // `data` must still be truncated, `hashes.l1` invalidated, strict open must fail, and the
+        // far L0 entry must still be non-zero (proving cancellation occurred mid-zero).
+        assert_eq!(std::fs::metadata(dir.path().join("data")).unwrap().len(), truncated_len);
+        assert_eq!(std::fs::metadata(dir.path().join("hashes.l1")).unwrap().len(), 0);
+        assert!(matches!(BlockStore::open_path(dir.path(), true, None), Err(Error::Corrupt(_))));
+        assert_ne!(store.read_hash_range(0, far_blk, 1).unwrap()[0], HASH_ZERO);
+        drop(store);
+
+        // Reopen writable and finish recovery without cancel: must restore exact hashes and pass FullData.
+        let mut recovered = BlockStore::open_path(dir.path(), false, None).unwrap();
+        recovered.rebuild_l1_from_l0(None).unwrap();
+        assert_eq!(std::fs::metadata(dir.path().join("data")).unwrap().len(), logical_size);
+
+        let mut expected_b1 = vec![0u8; bs_u];
+        expected_b1[..1234].copy_from_slice(&b1[..1234]);
+        let expected_h1 = canonical_hash(&expected_b1);
+
+        let mut out = Vec::new();
+        assert_eq!(recovered.read_block(0, &mut out).unwrap(), h0);
+        assert_eq!(out, b0);
+        assert_eq!(recovered.read_block(1, &mut out).unwrap(), expected_h1);
+        assert_eq!(out, expected_b1);
+        assert_eq!(recovered.read_block(2, &mut out).unwrap(), HASH_ZERO);
+        assert_eq!(recovered.read_block(far_blk, &mut out).unwrap(), HASH_ZERO);
+        assert_eq!(recovered.read_block(tail_blk, &mut out).unwrap(), HASH_ZERO);
+
+        let rep = recovered.verify(VerifyMode::FullData).unwrap();
+        assert!(rep.is_ok(), "{rep:?}");
+        assert_eq!(rep.allocated_blocks, 2);
+
+        drop(recovered);
+        let mut strict = BlockStore::open_path(dir.path(), true, None).unwrap();
+        assert!(strict.verify(VerifyMode::FullData).unwrap().is_ok());
     }
 }
