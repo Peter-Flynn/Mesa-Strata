@@ -1,6 +1,5 @@
-//! Windows service block/partition/disk restore targets (`FileRestoreTarget` and
-//! `VolumeRestoreTarget`) and `NetSession` transport adapters over `strata_blockio::restore`
-//! and `strata_disk::plan`.
+//! Windows service block/partition/disk restore transport adapters (`NetSession` over
+//! `strata_blockio::restore` and `strata_disk::plan`) and VHDX browse materialization.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -146,7 +145,7 @@ pub fn run_block_restore<C, D, T>(
 where
     C: Read + Write,
     D: Read + Write,
-    T: RestoreTarget,
+    T: RestoreTarget + ?Sized,
 {
     ensure_replace_allowed(session.role(), replace)?;
 
@@ -184,7 +183,7 @@ pub fn run_partition_restore<C, D, T>(
 where
     C: Read + Write,
     D: Read + Write,
-    T: RestoreTarget,
+    T: RestoreTarget + ?Sized,
 {
     let mut transport = SessionBlockRestoreTransport { session, source, snapshot, part: Some(part.to_string()) };
     let stats = if delta {
@@ -390,114 +389,6 @@ where
             bail!(
                 "source {source:?} has unsupported kind {other:?} for VHDX browse (only Block and Disk are supported)"
             )
-        }
-    }
-}
-
-#[cfg(windows)]
-pub use win_volume::VolumeRestoreTarget;
-
-#[cfg(windows)]
-mod win_volume {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    use strata_disk::win::RestoreSuppressionGuard;
-    use strata_disk::win::volume_target::WinVolumeRestoreTarget;
-
-    use super::RestoreTarget;
-    use crate::config::volume_device_path;
-
-    pub struct VolumeRestoreTarget {
-        inner: WinVolumeRestoreTarget,
-        volume_guid: Option<String>,
-        suppression: Option<RestoreSuppressionGuard>,
-    }
-
-    impl VolumeRestoreTarget {
-        pub fn open(volume: &str) -> anyhow::Result<Self> {
-            let device_path = volume_device_path(volume)?;
-            let volume_guid = crate::win::refusals::resolve_volume_guid(volume)
-                .ok()
-                .or_else(|| crate::config::normalize_volume(volume).ok().filter(|v| v.starts_with(r"\\?\Volume{")));
-            let inner = WinVolumeRestoreTarget::open_with_device(device_path, Arc::new(AtomicBool::new(false)))?;
-            Ok(Self { inner, volume_guid, suppression: None })
-        }
-
-        pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
-            self.inner.set_cancel(cancel);
-            self
-        }
-
-        /// Resets the `strata-drv` CBT baseline after restore (and optional `--verify` / rebase)
-        /// completes and strictly BEFORE `Drop` unlocks and remounts the volume.
-        pub fn finish_cbt_baseline(&mut self) {
-            if let Some(guard) = self.suppression.take()
-                && let Err(e) = guard.finish_reset_baseline()
-            {
-                log::warn!(
-                    "strata-drv baseline reset after restore to {} failed ({e:#}); next backup will resync",
-                    self.inner.device_path()
-                );
-            }
-        }
-    }
-
-    impl RestoreTarget for VolumeRestoreTarget {
-        fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
-            self.inner.prepare(size_bytes, delta)?;
-            // Acquire CBT suppression only after the volume is locked and dismounted so no
-            // concurrent filesystem writes can be missed while tracking is suppressed.
-            if self.suppression.is_none()
-                && let Some(guid) = &self.volume_guid
-            {
-                match RestoreSuppressionGuard::acquire(guid) {
-                    Ok(guard) => {
-                        if guard.is_some() {
-                            log::info!(
-                                "suppressed strata-drv CBT tracking during restore to {}",
-                                self.inner.device_path()
-                            );
-                        }
-                        self.suppression = guard;
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "could not suppress strata-drv CBT tracking for {} ({e:#}); continuing without suppression",
-                            self.inner.device_path()
-                        );
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-            self.inner.read_padded(offset, buf)
-        }
-
-        fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-            self.inner.write_at(offset, data)
-        }
-
-        fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-            self.inner.zero_range(offset, len)
-        }
-
-        fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
-            self.inner.finish(size_bytes)
-        }
-    }
-
-    impl Drop for VolumeRestoreTarget {
-        fn drop(&mut self) {
-            if self.inner.is_locked() {
-                let _ = self.inner.flush();
-            }
-            // Release any unfinished suppression guard BEFORE `FSCTL_UNLOCK_VOLUME` so `EvtFileCleanup`
-            // unsuppresses and marks RESYNC_REQUIRED before Windows remounts and writes to the volume.
-            drop(self.suppression.take());
-            self.inner.unlock();
         }
     }
 }

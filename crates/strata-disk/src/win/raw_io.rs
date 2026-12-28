@@ -2802,10 +2802,6 @@ impl AlignedRawIo {
         &self.cancel
     }
 
-    pub(crate) fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
-        self.cancel = cancel;
-    }
-
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }

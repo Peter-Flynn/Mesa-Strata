@@ -406,7 +406,7 @@ pub struct LowPriorityGuard {
 impl LowPriorityGuard {
     pub fn enter() -> Self {
         let prev_io = match query_thread_io_priority() {
-            Some(p) if p != IO_PRIORITY_LOW && set_thread_io_priority(IO_PRIORITY_LOW) => Some(p),
+            Some(p) if p > IO_PRIORITY_LOW && set_thread_io_priority(IO_PRIORITY_LOW) => Some(p),
             _ => None,
         };
 
@@ -415,7 +415,7 @@ impl LowPriorityGuard {
         let prev_cpu = if prev_cpu_raw == THREAD_PRIORITY_ERROR_RETURN {
             log::warn!("GetThreadPriority failed: {}", last_os_error());
             None
-        } else if prev_cpu_raw == THREAD_PRIORITY_BELOW_NORMAL {
+        } else if prev_cpu_raw <= THREAD_PRIORITY_BELOW_NORMAL {
             None
         } else {
             // SAFETY: `GetCurrentThread()` returns the current thread pseudo-handle; `THREAD_PRIORITY_BELOW_NORMAL` is valid.

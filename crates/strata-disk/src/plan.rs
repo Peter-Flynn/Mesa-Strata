@@ -1476,6 +1476,12 @@ pub(crate) fn validate_hive_base_block(
     require_clean_checksum: bool,
     has_standard_log: bool,
 ) -> anyhow::Result<HiveBaseBlockCheck> {
+    if require_clean_checksum {
+        ensure!(
+            !has_standard_log,
+            "offline registry hive {label} ({verbatim_path:?}) carries unexpected standard .LOG/.LOG1/.LOG2 companion"
+        );
+    }
     let must_be_clean = require_clean_checksum || !has_standard_log;
     if must_be_clean {
         ensure!(
@@ -1531,9 +1537,11 @@ pub(crate) fn validate_hive_base_block(
         false
     };
 
+    // Windows 10/11 `HvLE` `.LOG1`/`.LOG2` logs at `Seq = N + 1` replay on RW load even when the
+    // primary hive reports a valid checksum and `Sequence1 == Sequence2 == N`.
     Ok(HiveBaseBlockCheck {
         dirty_checksum: !summary.checksum_valid,
-        needs_log_recovery: !summary.checksum_valid || !summary.is_clean_sequence(),
+        needs_log_recovery: !summary.checksum_valid || !summary.is_clean_sequence() || has_standard_log,
         warn_pending_txr,
     })
 }
@@ -3271,15 +3279,22 @@ mod tests {
             validate_hive_base_block(&clean_s, "BCD-Template", "tpl", true, true, false).unwrap(),
             HiveBaseBlockCheck { dirty_checksum: false, needs_log_recovery: false, warn_pending_txr: false }
         );
+        // Clean static `BCD-Template` must still reject standard `.LOG*` companions (Win11 `HvLE`).
+        assert!(validate_hive_base_block(&clean_s, "BCD-Template", "tpl", true, true, true).is_err());
         assert!(validate_hive_base_block(&s, "BCD-Template", "tpl", true, true, true).is_err());
         assert!(validate_hive_base_block(&dirty_seq_s, "BCD-Template", "tpl", true, true, true).is_err());
         assert!(validate_hive_base_block(&pending_s, "BCD-Template", "tpl", true, true, false).is_err());
         assert!(validate_hive_base_block(&diff_s, "BCD-Template", "tpl", true, true, true).is_err());
 
         // Pre-load `SYSTEM` / `BCD` fails closed on corrupt checksum or mismatched sequence when no
-        // standard `.LOG`/`.LOG1`/`.LOG2` companion exists, and requests recovery only when one exists.
+        // standard `.LOG`/`.LOG1`/`.LOG2` companion exists, and requests RW log recovery whenever a
+        // standard log exists (even with clean `Seq1 == Seq2` to catch Win11 `HvLE` `Seq = N + 1`).
         assert!(validate_hive_base_block(&s, "BCD", "bcd", false, false, false).is_err());
         assert!(validate_hive_base_block(&dirty_seq_s, "BCD", "bcd", false, false, false).is_err());
+        assert_eq!(
+            validate_hive_base_block(&clean_s, "BCD", "bcd", false, false, true).unwrap(),
+            HiveBaseBlockCheck { dirty_checksum: false, needs_log_recovery: true, warn_pending_txr: false }
+        );
         assert_eq!(
             validate_hive_base_block(&s, "BCD", "bcd", false, false, true).unwrap(),
             HiveBaseBlockCheck { dirty_checksum: true, needs_log_recovery: true, warn_pending_txr: false }

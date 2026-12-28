@@ -429,6 +429,7 @@ pub(crate) fn execute_volume_restore(
     } else {
         None
     };
+    target.finish_verified();
     drop(target);
 
     println!(

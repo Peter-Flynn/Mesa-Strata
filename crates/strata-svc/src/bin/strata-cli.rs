@@ -800,6 +800,7 @@ mod win_cli {
     use strata_disk::plan::DiskRestoreEngine;
     use strata_disk::win::disk_target::WinRawDiskBackend;
     use strata_disk::win::probe::probe_disk_layout;
+    use strata_disk::win::volume_target::WinVolumeRestoreTarget;
     use strata_proto::crypto::Ed25519Seed;
     use strata_proto::msg::{SnapshotInfo, SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
     use strata_proto::names::{check_name, unix_now};
@@ -815,14 +816,14 @@ mod win_cli {
     };
     use strata_svc::config::{
         RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, canonical_file_key, normalize_disk_selector,
-        normalize_volume, parse_restore_target,
+        normalize_volume, parse_restore_target, volume_device_path,
     };
     use strata_svc::daemon::{PersistedScheduleState, ReconcileOutcome, SourceConfigStamp, SuccessRecord};
     use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverStatusSnapshot};
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::restore::{
         DiskRestoreMode, DiskRestoreOptions, FileRestoreTarget, RestoreTarget, SessionDiskRestoreTransport,
-        VolumeRestoreTarget, ensure_replace_allowed, run_block_restore, run_partition_restore,
+        ensure_replace_allowed, run_block_restore, run_partition_restore,
     };
     use strata_svc::win::cbt::{
         bind_cbt_store, clear_cbt_store, invalidate_cbt_store, query_cbt_store_info, query_driver_status_report,
@@ -901,66 +902,18 @@ mod win_cli {
         }
     }
 
-    enum CliRestoreTarget {
-        Volume(VolumeRestoreTarget),
-        File(FileRestoreTarget),
-    }
-
-    impl CliRestoreTarget {
-        fn open(target_spec: &RestoreTargetSpec, cancel: &Arc<AtomicBool>) -> anyhow::Result<Self> {
-            match target_spec {
-                RestoreTargetSpec::Volume(vol) => {
-                    let _ = enable_privileges();
-                    Ok(Self::Volume(VolumeRestoreTarget::open(vol)?.with_cancel(Arc::clone(cancel))))
-                }
-                RestoreTargetSpec::File(path) => {
-                    Ok(Self::File(FileRestoreTarget::new(path.clone(), Arc::clone(cancel))))
-                }
-                RestoreTargetSpec::Disk(_) => unreachable!(),
+    fn open_cli_restore_target(
+        target_spec: &RestoreTargetSpec,
+        cancel: &Arc<AtomicBool>,
+    ) -> anyhow::Result<Box<dyn RestoreTarget>> {
+        match target_spec {
+            RestoreTargetSpec::Volume(vol) => {
+                let _ = enable_privileges();
+                let device_path = volume_device_path(vol)?;
+                Ok(Box::new(WinVolumeRestoreTarget::open_with_device(device_path, Arc::clone(cancel))?))
             }
-        }
-
-        fn finish_cbt_baseline(&mut self) {
-            if let Self::Volume(t) = self {
-                t.finish_cbt_baseline();
-            }
-        }
-    }
-
-    impl RestoreTarget for CliRestoreTarget {
-        fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
-            match self {
-                Self::Volume(t) => t.prepare(size_bytes, delta),
-                Self::File(t) => t.prepare(size_bytes, delta),
-            }
-        }
-
-        fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-            match self {
-                Self::Volume(t) => t.read_padded(offset, buf),
-                Self::File(t) => t.read_padded(offset, buf),
-            }
-        }
-
-        fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-            match self {
-                Self::Volume(t) => t.write_at(offset, data),
-                Self::File(t) => t.write_at(offset, data),
-            }
-        }
-
-        fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-            match self {
-                Self::Volume(t) => t.zero_range(offset, len),
-                Self::File(t) => t.zero_range(offset, len),
-            }
-        }
-
-        fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
-            match self {
-                Self::Volume(t) => t.finish(size_bytes),
-                Self::File(t) => t.finish(size_bytes),
-            }
+            RestoreTargetSpec::File(path) => Ok(Box::new(FileRestoreTarget::new(path.clone(), Arc::clone(cancel)))),
+            RestoreTargetSpec::Disk(_) => unreachable!(),
         }
     }
 
@@ -1414,10 +1367,18 @@ mod win_cli {
                     if partition.is_some() {
                         bail!("--partition only applies to Disk sources, not Block source {source:?}");
                     }
-                    let mut target = CliRestoreTarget::open(&target_spec, &cancel)?;
-                    let stats =
-                        run_block_restore(session, &source, &snap_name, &mut target, delta, verify, replace, &cancel)?;
-                    target.finish_cbt_baseline();
+                    let mut target = open_cli_restore_target(&target_spec, &cancel)?;
+                    let stats = run_block_restore(
+                        session,
+                        &source,
+                        &snap_name,
+                        target.as_mut(),
+                        delta,
+                        verify,
+                        replace,
+                        &cancel,
+                    )?;
+                    target.finish_verified();
                     drop(target);
                     let verified = if verify { ", verified=ok" } else { "" };
                     println!(
@@ -1456,18 +1417,18 @@ mod win_cli {
                             );
                         }
                         (RestoreTargetSpec::Volume(_) | RestoreTargetSpec::File(_), Some(part_name)) => {
-                            let mut target = CliRestoreTarget::open(&target_spec, &cancel)?;
+                            let mut target = open_cli_restore_target(&target_spec, &cancel)?;
                             let stats = run_partition_restore(
                                 session,
                                 &source,
                                 &snap_name,
                                 part_name,
-                                &mut target,
+                                target.as_mut(),
                                 delta,
                                 verify,
                                 &cancel,
                             )?;
-                            target.finish_cbt_baseline();
+                            target.finish_verified();
                             drop(target);
                             let verified = if verify { ", verified=ok" } else { "" };
                             println!(

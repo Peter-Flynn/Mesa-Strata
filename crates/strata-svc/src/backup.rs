@@ -2264,7 +2264,10 @@ mod win_backup {
         };
         // `PreparedVolumeBackup::execute` drops the reader (closing the shadow-copy or volume-lock
         // handle) before returning so `snapshot.complete()` below can cleanly delete the shadow copy.
-        let mut outcome = run_transfer(prepared)?;
+        let mut outcome = {
+            let _low_prio = crate::win::LowPriorityGuard::enter();
+            run_transfer(prepared)?
+        };
 
         outcome.cbt_state = lease.and_then(|l| {
             commit_volume_cbt_lease(
@@ -2922,7 +2925,10 @@ mod win_backup {
             sources,
             cancel: Arc::clone(cancel),
         };
-        let mut outcome = run_transfer(prepared)?;
+        let mut outcome = {
+            let _low_prio = crate::win::LowPriorityGuard::enter();
+            run_transfer(prepared)?
+        };
 
         let mut committed_cbt = BTreeMap::new();
         for (part_name, lease) in part_leases {

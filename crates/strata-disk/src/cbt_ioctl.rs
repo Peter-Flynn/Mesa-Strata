@@ -265,6 +265,17 @@ pub fn store_slot_bytes(partition_bytes: u64) -> Option<u64> {
     Some((partition_bytes / 2) & !(STRATA_STORE_PAGE_SIZE as u64 - 1))
 }
 
+// Relative offsets `(0, slot_bytes)` for both 4 KiB slot headers matching `StrataStoreComputeGeometry`
+// (`(partition_bytes >> 1) & !4095`), returning `None` when `partition_bytes < 8192`.
+pub fn store_slot_header_offsets(partition_bytes: u64) -> Option<(u64, u64)> {
+    let page = STRATA_STORE_PAGE_SIZE as u64;
+    let slot_bytes = (partition_bytes >> 1) & !(page - 1);
+    if slot_bytes < page || slot_bytes.checked_add(page).is_none_or(|end| end > partition_bytes) {
+        return None;
+    }
+    Some((0, slot_bytes))
+}
+
 // Matches `StrataStoreBuildConsumedHeader` in `drivers/strata-drv/src/cbt_store.c`.
 pub fn build_consumed_slot_header(store_partition_guid: [u8; 16], slot_seq: u64) -> [u8; STRATA_STORE_PAGE_SIZE] {
     let mut page = [0u8; STRATA_STORE_PAGE_SIZE];
@@ -388,6 +399,24 @@ mod tests {
         assert_eq!(store_slot_bytes(STRATA_STORE_MAX_BYTES + 1), None);
         assert_eq!(store_slot_bytes(32 * 1024 * 1024), Some(16 * 1024 * 1024));
         assert_eq!(store_slot_bytes(16 * 1024 * 1024 + 512), Some(8 * 1024 * 1024));
+
+        for tiny in [0u64, 4095, 4096, 8191] {
+            assert_eq!(store_slot_header_offsets(tiny), None);
+        }
+        assert_eq!(store_slot_header_offsets(8192), Some((0, 4096)));
+        assert_eq!(store_slot_header_offsets(12_288), Some((0, 4096)));
+        for sz in [
+            STRATA_STORE_MIN_BYTES,
+            STRATA_STORE_MIN_BYTES + 512,
+            STRATA_STORE_MIN_BYTES + 4096,
+            32 * 1024 * 1024,
+            STRATA_STORE_MAX_BYTES,
+        ] {
+            assert_eq!(store_slot_header_offsets(sz), store_slot_bytes(sz).map(|s| (0, s)));
+        }
+        let max_off = store_slot_header_offsets(u64::MAX).unwrap();
+        assert_eq!(max_off, (0, (u64::MAX >> 1) & !(STRATA_STORE_PAGE_SIZE as u64 - 1)));
+        assert!(max_off.1.checked_add(STRATA_STORE_PAGE_SIZE as u64).is_some());
 
         let guid = [0x11u8; 16];
         let hdr = build_consumed_slot_header(guid, 0);

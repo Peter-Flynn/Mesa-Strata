@@ -30,8 +30,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
-    HKEY, KEY_READ, KEY_SET_VALUE, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW, RegFlushKey,
-    RegOpenKeyExW,
+    HKEY, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW,
+    RegFlushKey, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -211,49 +211,55 @@ fn verify_non_reparse_entry(
     Ok(EntryCheck::Present { is_dir: (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 })
 }
 
-fn verify_and_unlink_regular_file(
+fn verify_and_unlink_regular_file_opt(
     verbatim_path: &str,
     expected_vol_guid: &str,
     acl_check: AclCheck,
-) -> anyhow::Result<()> {
+    allow_missing: bool,
+) -> anyhow::Result<bool> {
     let mut desired_access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE;
     if acl_check != AclCheck::None {
         desired_access |= READ_CONTROL;
     }
     // Open exclusively (`FILE_SHARE_NONE`) without following reparse points so no concurrent handle
     // can swap the companion or defer deletion past `bcdboot.exe`.
-    let handle = open_existing_raw(
+    let handle = match open_existing_raw(
         verbatim_path,
         desired_access,
         FILE_SHARE_NONE,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-    )
-    .map_err(win32_io_error)
-    .with_context(|| format!("CreateFileW(unlink {verbatim_path})"))?;
+    ) {
+        Ok(h) => h,
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) if allow_missing => return Ok(false),
+        Err(err) => return Err(win32_io_error(err)).with_context(|| format!("CreateFileW(unlink {verbatim_path})")),
+    };
     let info = verify_open_entry_handle(&handle, verbatim_path, expected_vol_guid, Some(false), false, acl_check)?;
 
     clear_readonly_on_handle(&handle, info.dwFileAttributes)
         .with_context(|| format!("clearing read-only attribute on {verbatim_path:?}"))?;
     mark_handle_for_deletion(&handle).with_context(|| format!("marking {verbatim_path:?} for deletion"))?;
+    Ok(true)
+}
+
+fn verify_and_unlink_regular_file(
+    verbatim_path: &str,
+    expected_vol_guid: &str,
+    acl_check: AclCheck,
+) -> anyhow::Result<()> {
+    let _ = verify_and_unlink_regular_file_opt(verbatim_path, expected_vol_guid, acl_check, false)?;
     Ok(())
 }
 
-// Verifies every `<stem>.*` and `<stem>{*` companion next to an offline hive (matching both Win32
-// long names and 8.3 DOS short names via `FindExInfoStandard`) and unlinks TxR/CLFS companions
-// (`.TM.blf`, `.regtrans-ms`, `<stem>{*`) so `bcdboot.exe`'s `NtLoadKey` / `CmpStartRMLog` cannot
-// open untrusted CLFS base logs or replay KTM containers.
-fn sweep_and_clean_hive_companions(
+fn collect_hive_companions(
     dir_verbatim: &str,
     stem: &str,
-    expected_vol_guid: &str,
-    entry_acl: AclCheck,
     cancel: &AtomicBool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Vec<(String, HiveCompanionKind)>> {
     let pattern = format!(r"{dir_verbatim}\{stem}*");
     let mut data = WIN32_FIND_DATAW::default();
     let mut matches: Vec<(String, HiveCompanionKind)> = Vec::new();
-    // Finish directory enumeration before unlinking any `TxrClfs` entry so deleting entries cannot
-    // disturb FAT32/NTFS enumeration order.
+    // Finish directory enumeration before unlinking any entry so deletions cannot disturb
+    // FAT32/NTFS enumeration order.
     match FindHandle::open_standard(&pattern, &mut data) {
         Ok(find_h) => {
             let mut seen: usize = 0;
@@ -295,7 +301,21 @@ fn sweep_and_clean_hive_companions(
         Err(ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES) => {}
         Err(err) => return Err(win32_io_error(err)).with_context(|| format!("FindFirstFileExW({pattern})")),
     }
+    Ok(matches)
+}
 
+// Verifies every `<stem>.*` and `<stem>{*` companion next to an offline hive (matching both Win32
+// long names and 8.3 DOS short names via `FindExInfoStandard`) and unlinks TxR/CLFS companions
+// (`.TM.blf`, `.regtrans-ms`, `<stem>{*`) so `bcdboot.exe`'s `NtLoadKey` / `CmpStartRMLog` cannot
+// open untrusted CLFS base logs or replay KTM containers.
+fn sweep_and_clean_hive_companions(
+    dir_verbatim: &str,
+    stem: &str,
+    expected_vol_guid: &str,
+    entry_acl: AclCheck,
+    cancel: &AtomicBool,
+) -> anyhow::Result<bool> {
+    let matches = collect_hive_companions(dir_verbatim, stem, cancel)?;
     let mut has_standard_log = false;
     for (name, kind) in matches {
         if cancel.load(Ordering::Acquire) {
@@ -341,6 +361,48 @@ fn sweep_and_clean_hive_companions(
         }
     }
     Ok(has_standard_log)
+}
+
+// Unlinks all `<stem>.{LOG,LOG1,LOG2}` companions (including any 8.3 short-name matches) strictly
+// after the primary hive has been flushed and verified clean so neither `bcdboot.exe` nor the next
+// boot can replay residual or crafted future-sequence `HvLE` logs.
+fn unlink_standard_hive_logs(
+    dir_verbatim: &str,
+    stem: &str,
+    expected_vol_guid: &str,
+    entry_acl: AclCheck,
+    cancel: &AtomicBool,
+) -> anyhow::Result<usize> {
+    let matches = collect_hive_companions(dir_verbatim, stem, cancel)?;
+    let mut unlinked = 0usize;
+    let mut seen_lower = BTreeSet::new();
+    for (name, kind) in matches {
+        if kind != HiveCompanionKind::StandardLog {
+            continue;
+        }
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while unlinking {stem} log companion {name:?}");
+        }
+        seen_lower.insert(name.to_ascii_lowercase());
+        let path = format!(r"{dir_verbatim}\{name}");
+        verify_and_unlink_regular_file(&path, expected_vol_guid, entry_acl)?;
+        unlinked += 1;
+    }
+
+    for ext in ["LOG", "LOG1", "LOG2"] {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while unlinking {stem}.{ext} in {dir_verbatim:?}");
+        }
+        let name = format!("{stem}.{ext}");
+        if !seen_lower.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let path = format!(r"{dir_verbatim}\{name}");
+        if verify_and_unlink_regular_file_opt(&path, expected_vol_guid, entry_acl, true)? {
+            unlinked += 1;
+        }
+    }
+    Ok(unlinked)
 }
 
 fn verify_hive_base_block(
@@ -476,11 +538,15 @@ fn verify_bcdboot_source_files(
         verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false), false, entry_acl)?,
         EntryCheck::Present { .. }
     );
-    let _ = sweep_and_clean_hive_companions(&config_dir, "BCD-Template", os_vol_guid, entry_acl, cancel)?;
+    let has_tpl_log = sweep_and_clean_hive_companions(&config_dir, "BCD-Template", os_vol_guid, entry_acl, cancel)?;
+    ensure!(
+        !has_tpl_log,
+        "refusing offline BCD-Template hive with unexpected standard .LOG/.LOG1/.LOG2 companion in {config_dir:?}"
+    );
     if has_bcd_template {
         // `BCD-Template` is a static offline template file never mounted live, so its checksum and
-        // sequence numbers must already be clean.
-        let _ = verify_hive_base_block(&tpl_path, os_vol_guid, entry_acl, "BCD-Template", true, true, false)?;
+        // sequence numbers must already be clean and it must carry no `.LOG*` companions.
+        let _ = verify_hive_base_block(&tpl_path, os_vol_guid, entry_acl, "BCD-Template", true, true, has_tpl_log)?;
     }
     for rel in [
         r"Windows\System32\winload.efi",
@@ -972,6 +1038,91 @@ fn verify_system_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cancel: 
     verify_control_set_bcdboot_keys(root_key, root_label, "CurrentControlSet")
 }
 
+fn mark_offline_cbt_store_invalidated(
+    root_key: &OwnedRegKey,
+    root_label: &str,
+    cancel: &AtomicBool,
+) -> anyhow::Result<usize> {
+    let mut name_buf = Vec::new();
+    let mut control_sets = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while enumerating offline SYSTEM control sets");
+        }
+        let Some(name_len) = root_key
+            .enum_subkey_into(idx, &mut name_buf, MAX_HIVE_SUBKEY_CHARS)
+            .map_err(win32_io_error)
+            .with_context(|| format!("RegEnumKeyExW({root_label}[{idx}])"))?
+        else {
+            break;
+        };
+        ensure!((idx as usize) < MAX_HIVE_WALK_KEYS, "offline SYSTEM hive exceeded {MAX_HIVE_WALK_KEYS} root subkeys");
+        let child_name = String::from_utf16(&name_buf[..name_len])
+            .with_context(|| format!("invalid UTF-16 subkey name under {root_label}[{idx}]"))?;
+        let lower = child_name.to_ascii_lowercase();
+        if lower.starts_with("controlset") || lower == "currentcontrolset" {
+            control_sets.push(child_name);
+        }
+        idx += 1;
+    }
+
+    let value_name = to_wide("StoreInvalidatedByPassthrough");
+    let one_bytes = 1u32.to_le_bytes();
+    let mut marked = 0usize;
+
+    for cs_name in control_sets {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while updating offline strata_drv parameters");
+        }
+        let cs_label = format!("{root_label}\\{cs_name}");
+        let Some(cs_key) = open_reg_component_no_link(root_key, &cs_name, KEY_READ, &cs_label)? else {
+            continue;
+        };
+        let services_label = format!("{cs_label}\\Services");
+        let Some(services_key) = open_reg_component_no_link(&cs_key, "Services", KEY_READ, &services_label)? else {
+            continue;
+        };
+        let drv_label = format!("{services_label}\\strata_drv");
+        let Some(drv_key) = open_reg_component_no_link(&services_key, "strata_drv", KEY_READ, &drv_label)? else {
+            continue;
+        };
+        let params_label = format!("{drv_label}\\Parameters");
+        let Some(params_key) =
+            open_reg_component_no_link(&drv_key, "Parameters", KEY_READ | KEY_SET_VALUE, &params_label)?
+        else {
+            continue;
+        };
+        let has_store_guid = params_key
+            .query_value_type("StorePartitionGuid")
+            .map_err(win32_io_error)
+            .with_context(|| format!("RegQueryValueExW({params_label}\\StorePartitionGuid)"))?
+            .is_some();
+        if !has_store_guid {
+            continue;
+        }
+        // SAFETY: `params_key` was opened with `KEY_SET_VALUE` and verified non-`REG_LINK`;
+        // `value_name` is NUL-terminated UTF-16 and `one_bytes` is a 4-byte `REG_DWORD`.
+        let rc = unsafe {
+            RegSetValueExW(
+                params_key.as_raw(),
+                value_name.as_ptr(),
+                0,
+                REG_DWORD,
+                one_bytes.as_ptr(),
+                one_bytes.len() as u32,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(win32_io_error(rc))
+                .with_context(|| format!("RegSetValueExW({params_label}\\StoreInvalidatedByPassthrough)"));
+        }
+        marked += 1;
+    }
+
+    Ok(marked)
+}
+
 fn verify_dest_bcd_hive(
     boot_letter: char,
     boot_vol_guid: &str,
@@ -1011,14 +1162,25 @@ fn verify_dest_bcd_hive(
             PartitionStyle::Gpt => format!("{boot_letter}:\\EFI\\Microsoft\\Boot\\BCD"),
             PartitionStyle::Mbr => format!("{boot_letter}:\\Boot\\BCD"),
         };
-        if check.needs_log_recovery {
-            // Dirty primary header with a standard `.LOG*` companion: load RW once under
-            // `REG_HIVE_NO_RM` to replay logs, scan for `REG_LINK`, flush cleanly, and re-verify
-            // the flushed `_HBASE_BLOCK` before `bcdboot.exe` opens `BCD`.
+        if check.needs_log_recovery || has_standard_log {
+            // Dirty primary header or any standard `.LOG*` companion (including Win10/11 `HvLE`
+            // logs with `Seq = N + 1` beside a clean primary header): load RW once under
+            // `REG_HIVE_NO_RM` to replay logs, scan the replayed state for `REG_LINK`, flush
+            // cleanly, re-verify `_HBASE_BLOCK`, and unlink all `.LOG*` companions before
+            // `bcdboot.exe` opens `BCD`.
             verify_offline_hive_no_links("BCD", &hive_path, false, cancel)?;
             let _ = verify_hive_base_block(&bcd_verbatim, boot_vol_guid, entry_acl, "BCD", false, true, false)?;
+            let unlinked = unlink_standard_hive_logs(&cur, "BCD", boot_vol_guid, entry_acl, cancel)?;
+            if unlinked > 0 {
+                log::info!("removed {unlinked} flushed BCD log companion(s) in {cur:?} before bcdboot");
+            }
         } else {
             verify_offline_hive_no_links("BCD", &hive_path, true, cancel)?;
+        }
+    } else if has_standard_log {
+        let unlinked = unlink_standard_hive_logs(&cur, "BCD", boot_vol_guid, entry_acl, cancel)?;
+        if unlinked > 0 {
+            log::info!("removed {unlinked} stray BCD log companion(s) in {cur:?} before bcdboot");
         }
     }
     Ok(())
@@ -1029,7 +1191,7 @@ fn clear_offline_mounted_devices(
     os_vol_guid: &str,
     os_acl: VolumeAclPolicy,
     cancel: &AtomicBool,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<(usize, usize)> {
     if cancel.load(Ordering::Acquire) {
         bail!("post-restore cancelled before loading offline SYSTEM hive");
     }
@@ -1041,18 +1203,22 @@ fn clear_offline_mounted_devices(
     let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
     let hive = PrivateAppHive::load(&hive_path, false)?;
 
-    let work_res = (|| -> anyhow::Result<usize> {
+    let work_res = (|| -> anyhow::Result<(usize, usize)> {
         let root_label = "SYSTEM";
         reject_symbolic_link_value(hive.root(), root_label)?;
 
-        // Check `bcdboot.exe`-consulted `SYSTEM` subkeys before mutating `MountedDevices`.
+        // Check `bcdboot.exe`-consulted `SYSTEM` subkeys before mutating `SYSTEM`.
         verify_system_bcdboot_keys(hive.root(), root_label, cancel)?;
+
+        // Mark configured `strata_drv` Model 1B stores invalidated even when `MountedDevices` is
+        // absent so a detached store disk re-attached on boot still fails closed to Model 1A.
+        let invalidated_sets = mark_offline_cbt_store_invalidated(hive.root(), root_label, cancel)?;
 
         let mounted_label = "SYSTEM\\MountedDevices";
         let Some(key) =
             open_reg_component_no_link(hive.root(), "MountedDevices", KEY_READ | KEY_SET_VALUE, mounted_label)?
         else {
-            return Ok(0);
+            return Ok((0, invalidated_sets));
         };
 
         // Collect all value names first so deleting entries never shifts enumeration indices.
@@ -1115,19 +1281,24 @@ fn clear_offline_mounted_devices(
                 return Err(win32_io_error(rc)).context("RegDeleteValueW(MountedDevices)");
             }
         }
-        Ok(names.len())
+        Ok((names.len(), invalidated_sets))
     })();
 
     // Every subkey handle opened under the app-hive root was dropped when the closure returned.
     let unload_res = hive.unload(work_res.is_ok());
     match work_res {
-        Ok(deleted) => {
+        Ok((deleted, invalidated_sets)) => {
             unload_res?;
-            let hive_verbatim = format!(r"\\?\{os_letter}:\Windows\System32\config\SYSTEM");
+            let config_dir = format!(r"\\?\{os_letter}:\Windows\System32\config");
+            let hive_verbatim = format!(r"{config_dir}\SYSTEM");
             // `REG_HIVE_NO_RM` skips KTM RM initialization, so `Flags & 0x1` from live capture
             // remains set across flush/unload while `CheckSum` and `Sequence1 == Sequence2` are updated.
             let _ = verify_hive_base_block(&hive_verbatim, os_vol_guid, os_acl.entry, "SYSTEM", false, true, false)?;
-            Ok(deleted)
+            let unlinked_logs = unlink_standard_hive_logs(&config_dir, "SYSTEM", os_vol_guid, os_acl.entry, cancel)?;
+            if unlinked_logs > 0 {
+                log::info!("removed {unlinked_logs} flushed SYSTEM log companion(s) in {config_dir:?}");
+            }
+            Ok((deleted, invalidated_sets))
         }
         Err(err) => {
             if let Err(uerr) = unload_res {
@@ -1263,10 +1434,15 @@ pub fn run_post_restore(
     let os_slot = DriveSlot::acquire(&os_vol, &mut reserved_mask)?;
     let os_letter = os_slot.letter();
 
-    let cleared = clear_offline_mounted_devices(os_letter, &os_vol.volume_guid, os_acl, cancel)?;
+    let (cleared, invalidated_sets) = clear_offline_mounted_devices(os_letter, &os_vol.volume_guid, os_acl, cancel)?;
     log::info!(
         "cleared {cleared} MountedDevices entries in restored offline SYSTEM hive on PhysicalDrive{target_disk_number}"
     );
+    if invalidated_sets > 0 {
+        log::info!(
+            "marked StoreInvalidatedByPassthrough=1 in {invalidated_sets} control set(s) of restored offline SYSTEM hive on PhysicalDrive{target_disk_number}"
+        );
+    }
 
     if cancel.load(Ordering::Acquire) {
         bail!("post-restore cancelled before bcdboot");

@@ -16,8 +16,12 @@ use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use strata_blockio::restore::RestoreTarget;
 
+use crate::cbt_ioctl::{STRATA_STORE_PAGE_SIZE, store_slot_header_offsets};
 use crate::gpt::read_partition_layout;
-use crate::layout::{DiskLayout, MAX_PHYSICAL_SECTOR_SIZE, PartitionRecord, valid_logical_sector_size};
+use crate::layout::{
+    DiskLayout, MAX_PHYSICAL_SECTOR_SIZE, PartitionRecord, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID,
+    valid_logical_sector_size,
+};
 use crate::plan::{
     PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, ZERO_CHUNK, gpt_wipe_ranges, write_layout_tables,
 };
@@ -416,6 +420,163 @@ pub fn blkzeroout_or_write_zeros(
     write_zeros_opt(file, offset, len, cancel)
 }
 
+fn zero_cbt_store_slot_headers(
+    file: &File,
+    base_offset: u64,
+    partition_bytes: u64,
+    cancel: &AtomicBool,
+) -> anyhow::Result<bool> {
+    let Some((slot_a_rel, slot_b_rel)) = store_slot_header_offsets(partition_bytes) else {
+        return Ok(false);
+    };
+    let slot_a = base_offset.checked_add(slot_a_rel).context("StrataCbtStore slot A offset overflow")?;
+    let slot_b = base_offset.checked_add(slot_b_rel).context("StrataCbtStore slot B offset overflow")?;
+    let zeros = [0u8; STRATA_STORE_PAGE_SIZE];
+    pwrite_all(file, slot_a, &zeros, cancel).context("zeroing StrataCbtStore slot A header")?;
+    pwrite_all(file, slot_b, &zeros, cancel).context("zeroing StrataCbtStore slot B header")?;
+    file.sync_all().context("fsync StrataCbtStore")?;
+    let _ = ioctl_blkflsbuf(file.as_fd());
+    Ok(true)
+}
+
+fn read_trimmed_u64(path: &Path) -> Option<u64> {
+    read_trimmed(path)?.parse::<u64>().ok()
+}
+
+fn find_partition_device_node(disk_name: &str, part: &PartitionRecord) -> Option<PathBuf> {
+    let expected_start = part.start_offset / 512;
+    let expected_size = part.length_bytes / 512;
+    let entries = std::fs::read_dir(Path::new("/sys/block").join(disk_name)).ok()?;
+    for entry in entries.flatten() {
+        let pdir = entry.path();
+        let Some(pnum) = read_trimmed_u64(&pdir.join("partition")) else {
+            continue;
+        };
+        if pnum != u64::from(part.partition_number) {
+            continue;
+        }
+        if read_trimmed_u64(&pdir.join("start")) != Some(expected_start)
+            || read_trimmed_u64(&pdir.join("size")) != Some(expected_size)
+        {
+            continue;
+        }
+        let dev_path = Path::new("/dev").join(entry.file_name());
+        if let Ok(st) = rustix::fs::stat(&dev_path)
+            && FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice
+        {
+            return Some(dev_path);
+        }
+    }
+    None
+}
+
+// Scans all attached GPT physical disks (including dual-boot disks, excluding `skip_disk_dev`
+// whose volatile partitions `DiskRestoreEngine` zeroes in both Full and Delta modes) and zeroes +
+// flushes both 4 KiB slot headers on every `STRATA_CBT_STORE_TYPE_GUID` partition so a restored
+// Windows installation cannot resume stale Model 1B CBT state on its next boot.
+fn invalidate_offline_cbt_stores(
+    skip_disk_dev: Option<&Path>,
+    open_target: Option<(&Path, &File)>,
+    cancel: &AtomicBool,
+) -> anyhow::Result<usize> {
+    let disks = enumerate_physical_disks()?;
+    let mut invalidated = 0usize;
+
+    for disk in disks {
+        if cancel.load(Ordering::Acquire) {
+            bail!("disk restore cancelled while invalidating StrataCbtStore partitions");
+        }
+        let Ok(canon) = std::fs::canonicalize(&disk.device_path) else {
+            continue;
+        };
+        if skip_disk_dev.is_some_and(|skip| skip == canon) {
+            continue;
+        }
+        if !valid_logical_sector_size(disk.logical_sector_size) || disk.size_bytes == 0 {
+            continue;
+        }
+        let rd_fd = match rustix::fs::open(&canon, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NXIO | Errno::NOMEDIUM) => continue,
+            Err(e) => {
+                return Err(io::Error::from(e)).with_context(|| {
+                    format!("opening {} read-only to probe StrataCbtStore partitions", canon.display())
+                });
+            }
+        };
+        let rd_file = File::from(rd_fd);
+        let layout = match read_partition_layout(disk.logical_sector_size, disk.size_bytes, |off, buf| {
+            pread_exact(&rd_file, off, buf, cancel)
+        }) {
+            Ok(l) => l,
+            Err(_) if cancel.load(Ordering::Acquire) => {
+                bail!("disk restore cancelled while probing {} for StrataCbtStore partitions", canon.display());
+            }
+            Err(e) => {
+                log::debug!("skipping {} during StrataCbtStore probe ({e:#})", canon.display());
+                continue;
+            }
+        };
+        drop(rd_file);
+        if layout.style != PartitionStyle::Gpt {
+            continue;
+        }
+
+        for part in layout.partitions.iter().filter(|p| p.gpt_type_guid == Some(STRATA_CBT_STORE_TYPE_GUID)) {
+            if cancel.load(Ordering::Acquire) {
+                bail!("disk restore cancelled while invalidating StrataCbtStore on {}", canon.display());
+            }
+            // Prefer opening the dedicated partition node with `O_EXCL` so same-disk volume
+            // restores (which hold `O_EXCL` on a sibling partition) do not collide on the parent
+            // disk, falling back to whole-disk `O_RDWR` only when no partition node exists.
+            let zeroed = if let Some(part_dev) = find_partition_device_node(&disk.name, part) {
+                let part_canon = std::fs::canonicalize(&part_dev).unwrap_or(part_dev);
+                if let Some((target_path, target_file)) = open_target
+                    && target_path == part_canon
+                {
+                    zero_cbt_store_slot_headers(target_file, 0, part.length_bytes, cancel)?
+                } else {
+                    let fd =
+                        rustix::fs::open(&part_canon, OFlags::RDWR | OFlags::EXCL | OFlags::CLOEXEC, Mode::empty())
+                            .map_err(io::Error::from)
+                            .with_context(|| {
+                                format!(
+                                    "opening StrataCbtStore partition {} exclusively (O_RDWR | O_EXCL)",
+                                    part_canon.display()
+                                )
+                            })?;
+                    let file = File::from(fd);
+                    zero_cbt_store_slot_headers(&file, 0, part.length_bytes, cancel)?
+                }
+            } else {
+                let fd = rustix::fs::open(&canon, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
+                    .map_err(io::Error::from)
+                    .with_context(|| {
+                        format!(
+                            "opening {} (O_RDWR) to invalidate StrataCbtStore partition {}",
+                            canon.display(),
+                            part.partition_number
+                        )
+                    })?;
+                let file = File::from(fd);
+                zero_cbt_store_slot_headers(&file, part.start_offset, part.length_bytes, cancel)?
+            };
+            if zeroed {
+                invalidated += 1;
+                log::info!(
+                    "invalidated StrataCbtStore partition {} on {} (offset={}, len={})",
+                    part.partition_number,
+                    canon.display(),
+                    part.start_offset,
+                    part.length_bytes
+                );
+            }
+        }
+    }
+
+    Ok(invalidated)
+}
+
 pub struct LinuxRawDiskBackend {
     device_path: PathBuf,
     file: File,
@@ -426,7 +587,7 @@ pub struct LinuxRawDiskBackend {
 }
 
 impl LinuxRawDiskBackend {
-    pub fn open(device_path: &Path, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
+    fn open_raw(device_path: &Path, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
         let canon = std::fs::canonicalize(device_path)
             .with_context(|| format!("resolving block device {}", device_path.display()))?;
         let st =
@@ -473,6 +634,14 @@ impl LinuxRawDiskBackend {
             zeroout_supported: true,
             cancel,
         })
+    }
+
+    pub fn open(device_path: &Path, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
+        let backend = Self::open_raw(device_path, cancel)?;
+        // `DiskRestoreEngine` zeroes volatile `StrataCbtStore` partitions on the target disk in
+        // both Full and Delta modes; invalidate stores on all other attached disks here.
+        let _ = invalidate_offline_cbt_stores(Some(&backend.device_path), None, &backend.cancel)?;
+        Ok(backend)
     }
 
     fn check_cancel(&self) -> anyhow::Result<()> {
@@ -580,7 +749,9 @@ pub struct LinuxRawVolumeTarget {
 
 impl LinuxRawVolumeTarget {
     pub fn open(device_path: &Path, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
-        Ok(Self { inner: LinuxRawDiskBackend::open(device_path, cancel)? })
+        let inner = LinuxRawDiskBackend::open_raw(device_path, cancel)?;
+        let _ = invalidate_offline_cbt_stores(None, Some((&inner.device_path, &inner.file)), &inner.cancel)?;
+        Ok(Self { inner })
     }
 }
 
@@ -756,5 +927,33 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let err = blkzeroout_or_write_zeros(&f, 512, &mut supported, 0, 512, Some(&cancelled)).unwrap_err();
         assert!(matches!(err, strata_blockio::Error::Cancelled));
+    }
+
+    #[test]
+    fn zero_cbt_store_slot_headers_zeroes_both_4k_headers_and_preserves_body() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let cancel = AtomicBool::new(false);
+        let mut f = tempfile::tempfile().unwrap();
+        let base = 4096usize;
+        // Partition length with unaligned half (20480 + 512 = 20992): half = 10496 -> slot_b_rel = 8192.
+        let part_len = 20_992u64;
+        let total = base + part_len as usize;
+        f.write_all(&vec![0xCDu8; total]).unwrap();
+
+        assert!(!zero_cbt_store_slot_headers(&f, base as u64, 8191, &cancel).unwrap());
+        assert!(zero_cbt_store_slot_headers(&f, base as u64, part_len, &cancel).unwrap());
+
+        let mut buf = vec![0u8; total];
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        // Pre-partition guard untouched.
+        assert!(buf[..base].iter().all(|&b| b == 0xCD));
+        // Slot A 4 KiB header zeroed; payload before Slot B untouched.
+        assert!(buf[base..base + STRATA_STORE_PAGE_SIZE].iter().all(|&b| b == 0));
+        assert!(buf[base + STRATA_STORE_PAGE_SIZE..base + 8192].iter().all(|&b| b == 0xCD));
+        // Slot B 4 KiB header zeroed; payload after Slot B header untouched.
+        assert!(buf[base + 8192..base + 8192 + STRATA_STORE_PAGE_SIZE].iter().all(|&b| b == 0));
+        assert!(buf[base + 8192 + STRATA_STORE_PAGE_SIZE..].iter().all(|&b| b == 0xCD));
     }
 }

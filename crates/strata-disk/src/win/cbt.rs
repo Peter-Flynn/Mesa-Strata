@@ -1,29 +1,36 @@
 // SPDX-License-Identifier: CC0-1.0
 
-//! WinRE-safe `\\.\MesaStrataCbt` IOCTL client (`KernelCbtClient`) and restore-suppression guard
-//! (`RestoreSuppressionGuard`) using strictly `kernel32.dll` APIs.
+//! WinRE-safe `\\.\MesaStrataCbt` IOCTL client (`KernelCbtClient`), restore-suppression guard
+//! (`RestoreSuppressionGuard`), and live/offline Model 1B `StrataCbtStore` invalidation using
+//! strictly `kernel32.dll` APIs.
 
+use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, ensure};
 use windows_sys::Win32::Foundation::{
     ERROR_DEV_NOT_EXIST, ERROR_DEVICE_REMOVED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND,
     ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, QueryDosDeviceW};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE, QueryDosDeviceW,
+};
 
 use crate::cbt_ioctl::{
     IOCTL_STRATA_ACK_EPOCH, IOCTL_STRATA_ARM_SNAPSHOT, IOCTL_STRATA_CHECKIN, IOCTL_STRATA_FREEZE_EPOCH,
     IOCTL_STRATA_GET_DRIVER_INFO, IOCTL_STRATA_QUERY_VOLUME, IOCTL_STRATA_READ_BITMAP, IOCTL_STRATA_STORE_CONTROL,
     STRATA_ACK_RESET_BASELINE, STRATA_ACK_SUPPRESS_START, STRATA_CBT_ABI_VERSION, STRATA_CBT_USER_PATH,
-    STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_CONFIGURED, STRATA_STORE_ACTION_INVALIDATE,
-    STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn, StrataArmOut, StrataDriverInfoOut, StrataFreezeIn,
-    StrataFreezeOut, StrataReadBitmapIn, StrataStoreControlIn, StrataVolumeInfoOut, StrataVolumeNameIn,
-    encode_nt_device_name,
+    STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_BOUND, STRATA_DRV_FLAG_STORE_CONFIGURED,
+    STRATA_STORE_ACTION_INVALIDATE, STRATA_STORE_PAGE_SIZE, STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn,
+    StrataArmOut, StrataDriverInfoOut, StrataFreezeIn, StrataFreezeOut, StrataReadBitmapIn, StrataStoreControlIn,
+    StrataVolumeInfoOut, StrataVolumeNameIn, encode_nt_device_name, store_slot_header_offsets,
 };
+use crate::win::probe::{find_cbt_store_partitions, query_sector_sizes};
 use crate::win::raw_io::{
-    OwnedHandle, device_io_control, last_win32_error, open_existing_raw, to_wide, win32_io_error,
+    FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, device_io_control, flush_file_buffers, last_win32_error, open_device,
+    open_existing_raw, query_disk_length, to_wide, win32_io_error, write_aligned,
 };
 
 // 1 MiB chunk matches `strata_drv.sys`'s `METHOD_OUT_DIRECT` MDL read window.
@@ -274,26 +281,121 @@ impl KernelCbtClient {
     }
 }
 
-// Closes `strata-drv`'s boot-load window, frees unconsumed `PendingEntries`, and invalidates any
-// Model 1B store slots before raw disk writes so restored volumes arriving later (e.g. via
-// `--keep-guids` or `--delta` on an offline disk) cannot merge stale pre-restore CBT state.
-pub fn invalidate_cbt_store_if_configured() -> anyhow::Result<()> {
+// Invalidates Model 1B CBT store state before raw disk or volume restore writes:
+// 1. If `strata-drv` is running with a configured store, issues `STRATA_STORE_ACTION_INVALIDATE`
+//    to close `BootLoadAttempted`, drop unconsumed `PendingEntries`, and invalidate its bound store
+//    (or persist `StoreInvalidatedByPassthrough=1` when detached/passthrough).
+// 2. Scans all GPT disks (except `skip_disk`, whose co-resident `StrataCbtStore` partition is
+//    zeroed in full by `DiskRestoreEngine::restore` in both Full and Delta modes) and zeroes+flushes
+//    both 4 KiB slot headers on every `STRATA_CBT_STORE_TYPE_GUID` partition not already written
+//    `CONSUMED` by the live driver — covering WinRE, cross-disk stores, and live hosts without
+//    `strata-drv`.
+pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: &AtomicBool) -> anyhow::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(strata_blockio::Error::Cancelled.into());
+    }
+
+    let mut live_invalidated_guid: Option<[u8; 16]> = None;
     // `IOCTL_STRATA_STORE_CONTROL` requires `FILE_READ_ACCESS | FILE_WRITE_ACCESS`.
-    let Some(client) = KernelCbtClient::open_optional(false)? else {
-        return Ok(());
-    };
-    let info = client.driver_info()?;
-    if (info.driver_flags & STRATA_DRV_FLAG_STORE_CONFIGURED) == 0 {
+    if let Some(client) = KernelCbtClient::open_optional(false)? {
+        let info = client.driver_info()?;
+        if (info.driver_flags & STRATA_DRV_FLAG_STORE_CONFIGURED) != 0 {
+            let after = client
+                .store_control(STRATA_STORE_ACTION_INVALIDATE, [0u8; 16])
+                .context("invalidating Model 1B CBT store")?;
+            if (after.driver_flags & STRATA_DRV_FLAG_PASSTHROUGH) == 0
+                && (after.driver_flags & STRATA_DRV_FLAG_STORE_BOUND) != 0
+                && after.store_partition_guid != [0u8; 16]
+            {
+                live_invalidated_guid = Some(after.store_partition_guid);
+            }
+        }
+    }
+
+    let stores = find_cbt_store_partitions(skip_disk, cancel)?;
+    let mut by_disk: BTreeMap<u32, Vec<_>> = BTreeMap::new();
+    for part in stores {
+        if live_invalidated_guid == Some(part.partition_guid) {
+            continue;
+        }
+        by_disk.entry(part.disk_number).or_default().push(part);
+    }
+    if by_disk.is_empty() {
         return Ok(());
     }
-    let _ =
-        client.store_control(STRATA_STORE_ACTION_INVALIDATE, [0u8; 16]).context("invalidating Model 1B CBT store")?;
+
+    let zero_page = PageAlignedBuf::new(STRATA_STORE_PAGE_SIZE)
+        .context("allocating 4 KiB zero buffer for Model 1B CBT store invalidation")?;
+    let page = STRATA_STORE_PAGE_SIZE as u64;
+
+    for (disk_number, parts) in by_disk {
+        if cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled.into());
+        }
+        let device_path = format!(r"\\.\PhysicalDrive{disk_number}");
+        let handle = open_device(
+            &device_path,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_ALL,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+        )
+        .with_context(|| format!("opening {device_path} to invalidate Model 1B CBT store"))?;
+        let disk_size = query_disk_length(&handle, None, &device_path)?;
+        let (logical_sector, _) = query_sector_sizes(&handle);
+        let sector = u64::from(logical_sector);
+        ensure!(
+            page.is_multiple_of(sector),
+            "{device_path} logical sector size {logical_sector} exceeds {STRATA_STORE_PAGE_SIZE}-byte CBT store header"
+        );
+
+        let mut wrote_any = false;
+        for part in parts {
+            if cancel.load(Ordering::Acquire) {
+                return Err(strata_blockio::Error::Cancelled.into());
+            }
+            let Some((slot_a_rel, slot_b_rel)) = store_slot_header_offsets(part.length_bytes) else {
+                continue;
+            };
+            let slot_a = part
+                .start_offset
+                .checked_add(slot_a_rel)
+                .ok_or_else(|| anyhow::anyhow!("CBT store slot A offset overflow on {device_path}"))?;
+            let slot_b = part
+                .start_offset
+                .checked_add(slot_b_rel)
+                .ok_or_else(|| anyhow::anyhow!("CBT store slot B offset overflow on {device_path}"))?;
+            ensure!(
+                slot_a.is_multiple_of(sector) && slot_b.is_multiple_of(sector),
+                "CBT store slot offsets ({slot_a}, {slot_b}) on {device_path} are not aligned to sector size {logical_sector}"
+            );
+            ensure!(
+                slot_a.checked_add(page).is_some_and(|e| e <= disk_size)
+                    && slot_b.checked_add(page).is_some_and(|e| e <= disk_size),
+                "CBT store slot headers on {device_path} exceed disk size {disk_size}"
+            );
+
+            write_aligned(&handle, &device_path, slot_a, &zero_page, STRATA_STORE_PAGE_SIZE)
+                .with_context(|| format!("zeroing Model 1B CBT store Slot A on {device_path}@{slot_a}"))?;
+            write_aligned(&handle, &device_path, slot_b, &zero_page, STRATA_STORE_PAGE_SIZE)
+                .with_context(|| format!("zeroing Model 1B CBT store Slot B on {device_path}@{slot_b}"))?;
+            wrote_any = true;
+            log::info!(
+                "invalidated offline Model 1B CBT store partition on {device_path} (offset={}, length={})",
+                part.start_offset,
+                part.length_bytes
+            );
+        }
+        if wrote_any {
+            flush_file_buffers(&handle, &device_path)
+                .with_context(|| format!("flushing {device_path} after Model 1B CBT store invalidation"))?;
+        }
+    }
     Ok(())
 }
 
 // Holds a dedicated `\\.\MesaStrataCbt` handle while restore writes are suppressed so dropping
 // without `finish_reset_baseline` triggers driver `EvtFileCleanup` (`STRATA_VOL_FLAG_RESYNC_REQUIRED`).
-pub struct RestoreSuppressionGuard {
+pub(crate) struct RestoreSuppressionGuard {
     client: KernelCbtClient,
     nt_name: String,
     instance_id: u64,
@@ -301,7 +403,7 @@ pub struct RestoreSuppressionGuard {
 }
 
 impl RestoreSuppressionGuard {
-    pub fn acquire(volume_guid: &str) -> anyhow::Result<Option<Self>> {
+    pub(crate) fn acquire(volume_guid: &str) -> anyhow::Result<Option<Self>> {
         let Some(client) = KernelCbtClient::open_optional(false)? else {
             return Ok(None);
         };
@@ -322,7 +424,7 @@ impl RestoreSuppressionGuard {
         Ok(Some(Self { client, nt_name, instance_id: vol.instance_id, finished: false }))
     }
 
-    pub fn finish_reset_baseline(mut self) -> anyhow::Result<()> {
+    pub(crate) fn finish_reset_baseline(mut self) -> anyhow::Result<()> {
         self.client.ack_epoch(&self.nt_name, self.instance_id, 0, STRATA_ACK_RESET_BASELINE)?;
         self.finished = true;
         Ok(())

@@ -7,11 +7,12 @@
 use std::collections::BTreeSet;
 use std::mem::{offset_of, size_of};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_READY,
-    GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
+    ERROR_NO_MORE_FILES, ERROR_NOT_READY, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
@@ -31,8 +32,9 @@ use windows_sys::Win32::System::Ioctl::{
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_MAX_NAME_UTF16_UNITS, GPT_TYPE_ESP, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
     MAX_GPT_PARTITIONS, MAX_MBR_PRIMARY_PARTITIONS, MAX_PHYSICAL_SECTOR_SIZE, MBR_BOOT_CODE_LEN, PartitionRecord,
-    PartitionRole, PartitionStyle, classify_gpt_role, classify_mbr_role, default_part_name, encode_mbr_boot_code,
-    format_guid, read_u16_le, read_u32_le, read_u64_le, synthesize_dynamic_system_layout, valid_logical_sector_size,
+    PartitionRole, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID, classify_gpt_role, classify_mbr_role, default_part_name,
+    encode_mbr_boot_code, format_guid, read_u16_le, read_u32_le, read_u64_le, synthesize_dynamic_system_layout,
+    valid_logical_sector_size,
 };
 use crate::plan::{normalize_win_volume_device, parse_physical_drive_number};
 use crate::win::raw_io::{
@@ -733,6 +735,67 @@ pub fn enumerate_physical_disks() -> anyhow::Result<Vec<DiskInfo>> {
     }
 
     Ok(disks)
+}
+
+pub(crate) struct CbtStorePartitionOnDisk {
+    pub(crate) disk_number: u32,
+    pub(crate) start_offset: u64,
+    pub(crate) length_bytes: u64,
+    pub(crate) partition_guid: [u8; 16],
+}
+
+// Scans all attached GPT physical disks (including boot disks, since WinRE booted from an internal
+// recovery partition flags Disk 0 as `is_boot_medium`) strictly read-only for partitions carrying
+// `STRATA_CBT_STORE_TYPE_GUID`.
+pub(crate) fn find_cbt_store_partitions(
+    skip_disk: Option<u32>,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Vec<CbtStorePartitionOnDisk>> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(strata_blockio::Error::Cancelled.into());
+    }
+    let nums = enumerate_physical_drive_numbers()?;
+    let mut out = Vec::new();
+
+    for disk_number in nums {
+        if cancel.load(Ordering::Acquire) {
+            return Err(strata_blockio::Error::Cancelled.into());
+        }
+        if skip_disk == Some(disk_number) {
+            continue;
+        }
+        let device_path = format!(r"\\.\PhysicalDrive{disk_number}");
+        let handle = match open_existing_raw(&device_path, GENERIC_READ, FILE_SHARE_ALL, 0) {
+            Ok(h) => h,
+            Err(ERROR_FILE_NOT_FOUND | ERROR_NOT_READY | ERROR_DEV_NOT_EXIST | ERROR_DEVICE_NOT_CONNECTED) => continue,
+            Err(err) => {
+                return Err(win32_io_error(err))
+                    .with_context(|| format!("opening {device_path} read-only to scan for Model 1B CBT store"));
+            }
+        };
+        let raw = match query_raw_drive_layout(&handle, disk_number) {
+            Ok(r) => r,
+            Err(e) => {
+                log::debug!("skipping {device_path} during Model 1B CBT store scan: {e:#}");
+                continue;
+            }
+        };
+        if raw.style != Some(PartitionStyle::Gpt) {
+            continue;
+        }
+        for entry in raw.entries {
+            if entry.gpt_type == Some(STRATA_CBT_STORE_TYPE_GUID) {
+                out.push(CbtStorePartitionOnDisk {
+                    disk_number,
+                    start_offset: entry.start_offset,
+                    length_bytes: entry.length_bytes,
+                    partition_guid: entry.gpt_id.unwrap_or([0u8; 16]),
+                });
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 pub fn query_volume_filesystem(volume_root: &str) -> Option<String> {
