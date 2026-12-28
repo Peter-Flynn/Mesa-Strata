@@ -1663,6 +1663,50 @@ where
     commit_block_outcome(session, &mut tracker, server_gen, interval_secs, in_progress, stats, use_cbt)
 }
 
+#[cfg(any(windows, test))]
+fn build_volume_change_map(
+    label: &str,
+    lease: Option<&crate::cbt_hub::CaptureLease>,
+    allocated: BlockMask,
+    logical_size: u64,
+    block_size: u32,
+) -> ChangeMap {
+    match lease.and_then(|l| l.dirty_mask_scaled(logical_size, block_size)) {
+        Some(dirty_blocks) => ChangeMap { dirty_blocks, allocated_blocks: Some(allocated), full_resync: false },
+        None => {
+            if let Some(l) = lease
+                && !l.full_resync()
+                && l.volume_size_bytes() != logical_size
+            {
+                log::warn!(
+                    "{label}: volume size changed ({} -> {}); falling back to full resync",
+                    l.volume_size_bytes(),
+                    logical_size
+                );
+            }
+            ChangeMap { dirty_blocks: allocated, allocated_blocks: None, full_resync: true }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn commit_volume_cbt_lease(
+    label: &str,
+    lease: crate::cbt_hub::CaptureLease,
+    expected_size: u64,
+    server_gen: u64,
+    snapshot: &str,
+) -> Option<PersistedCbtState> {
+    if lease.volume_size_bytes() != expected_size {
+        log::warn!(
+            "{label}: driver CBT volume size ({}) != backup logical size ({expected_size}); omitting CBT cursor so next run performs full resync",
+            lease.volume_size_bytes()
+        );
+        return None;
+    }
+    lease.commit(server_gen, snapshot)
+}
+
 #[cfg(windows)]
 mod win_backup {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1689,11 +1733,12 @@ mod win_backup {
     use windows_sys::Win32::System::Ioctl::{FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_UNLOCK_VOLUME};
 
     use super::{
-        BlockBackupOutcome, ClientAuth, DynPipe, NetSession, PlannedPartitionBackup, ProgressCallback, emit_phase,
-        run_planned_block_backup, run_planned_disk_backup, run_planned_file_backup,
+        BlockBackupOutcome, ClientAuth, DynPipe, NetSession, PlannedPartitionBackup, ProgressCallback,
+        build_volume_change_map, commit_volume_cbt_lease, emit_phase, run_planned_block_backup,
+        run_planned_disk_backup, run_planned_file_backup,
     };
     use crate::bitmap::BlockMask;
-    use crate::cbt_hub::{CaptureLease, SubscriberId, VolumeCbtHub};
+    use crate::cbt_hub::{SubscriberId, VolumeCbtHub};
     use crate::config::{
         DiskSelector, SourceTarget, SvcConfig, normalize_volume, parse_disk_selector, volume_drive_letter,
     };
@@ -1728,31 +1773,6 @@ mod win_backup {
             Arc::clone(cancel),
             f,
         )
-    }
-
-    fn build_volume_change_map(
-        label: &str,
-        lease: Option<&CaptureLease>,
-        allocated: BlockMask,
-        logical_size: u64,
-        block_size: u32,
-    ) -> ChangeMap {
-        match lease.and_then(|l| l.dirty_mask_scaled(logical_size, block_size)) {
-            Some(dirty_blocks) => ChangeMap { dirty_blocks, allocated_blocks: Some(allocated), full_resync: false },
-            None => {
-                if let Some(l) = lease
-                    && !l.full_resync()
-                    && l.volume_size_bytes() != logical_size
-                {
-                    log::warn!(
-                        "{label}: volume size changed ({} -> {}); falling back to full resync",
-                        l.volume_size_bytes(),
-                        logical_size
-                    );
-                }
-                ChangeMap { dirty_blocks: allocated, allocated_blocks: None, full_resync: true }
-            }
-        }
     }
 
     fn is_vss_cbt_filesystem(fs: Option<&str>) -> bool {
@@ -2167,7 +2187,15 @@ mod win_backup {
         // handle) before returning so `snapshot.complete()` below can cleanly delete the shadow copy.
         let mut outcome = run_transfer(prepared)?;
 
-        outcome.cbt_state = lease.and_then(|l| l.commit(outcome.server_gen, &outcome.snapshot));
+        outcome.cbt_state = lease.and_then(|l| {
+            commit_volume_cbt_lease(
+                &format!("source {source_name}"),
+                l,
+                logical_size,
+                outcome.server_gen,
+                &outcome.snapshot,
+            )
+        });
 
         // Non-cancellable completion so VSS writers receive `BackupComplete` after commit; any
         // non-fatal teardown warning is logged rather than failing an already-committed backup.
@@ -2708,6 +2736,7 @@ mod win_backup {
         check_cancel()?;
         let mut plans = Vec::with_capacity(probed.layout.partitions.len());
         let mut sources = BTreeMap::new();
+        let mut part_lengths = BTreeMap::new();
 
         for part in probed.layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
             check_cancel()?;
@@ -2728,6 +2757,7 @@ mod win_backup {
                     geom.logical_size,
                     part.length_bytes
                 );
+                part_lengths.insert(part.part_name.clone(), part.length_bytes);
                 let drive_letter =
                     probed.volumes.iter().find(|v| v.volume_guid.eq_ignore_ascii_case(vol_guid)).and_then(|v| {
                         v.mount_points
@@ -2814,7 +2844,19 @@ mod win_backup {
 
         let mut committed_cbt = BTreeMap::new();
         for (part_name, lease) in part_leases {
-            if let Some(cbt) = lease.commit(outcome.server_gen, &outcome.snapshot) {
+            let Some(&expected_size) = part_lengths.get(&part_name) else {
+                log::warn!(
+                    "disk {source_name} partition {part_name}: missing expected partition length; omitting CBT cursor"
+                );
+                continue;
+            };
+            if let Some(cbt) = commit_volume_cbt_lease(
+                &format!("disk {source_name} partition {part_name}"),
+                lease,
+                expected_size,
+                outcome.server_gen,
+                &outcome.snapshot,
+            ) {
                 committed_cbt.insert(part_name, cbt);
             }
         }
@@ -4165,5 +4207,54 @@ mod tests {
         assert_eq!(err.downcast_ref::<super::ServerBusyError>(), Some(&super::ServerBusyError { retry_after_ms: 75 }));
         drop(sess);
         child.join().unwrap();
+    }
+
+    #[test]
+    fn volume_size_mismatch_skips_cbt_commit_and_forces_resync() {
+        use crate::cbt_hub::{FrozenEpochMeta, SubscriberId, VolumeCbtHub};
+        use crate::cbt_ioctl::{STRATA_VOL_FLAG_FROZEN, STRATA_VOL_FLAG_TRACKING};
+
+        let hub = VolumeCbtHub::new();
+        let vol = r"\Device\HarddiskVolume9";
+        let sub = SubscriberId::source("data");
+        let bs = 65_536u32;
+        let meta = |epoch_id: u64, blocks: u64| FrozenEpochMeta {
+            boot_id: [0x11; 16],
+            continuity_id: [0x22; 16],
+            instance_id: 1,
+            epoch_id,
+            epoch_flags: STRATA_VOL_FLAG_TRACKING | STRATA_VOL_FLAG_FROZEN,
+            volume_size_bytes: blocks * u64::from(bs),
+            block_count: blocks,
+        };
+
+        let lease1 = hub.prepare_epoch_capture(vol, sub.clone(), meta(1, 4), None, None);
+        assert!(
+            super::build_volume_change_map("data", Some(&lease1), BlockMask::all_set(8), 8 * u64::from(bs), bs)
+                .full_resync
+        );
+        assert!(super::commit_volume_cbt_lease("data", lease1, 8 * u64::from(bs), 1, "strata-test-g1").is_none());
+
+        let lease2 = hub.prepare_epoch_capture(vol, sub.clone(), meta(2, 8), None, None);
+        assert!(lease2.full_resync());
+        let cbt2 = super::commit_volume_cbt_lease("data", lease2, 8 * u64::from(bs), 2, "strata-test-g2").unwrap();
+        assert_eq!((cbt2.server_gen, cbt2.next_epoch_id), (2, 3));
+
+        let mut dirty = BlockMask::empty(8);
+        dirty.set(1);
+        let lease3 = hub.prepare_epoch_capture(vol, sub.clone(), meta(3, 8), Some(dirty), Some(&cbt2));
+        assert!(!lease3.full_resync());
+        assert!(
+            !super::build_volume_change_map("data", Some(&lease3), BlockMask::all_set(8), 8 * u64::from(bs), bs)
+                .full_resync
+        );
+        assert!(
+            super::build_volume_change_map("data", Some(&lease3), BlockMask::all_set(12), 12 * u64::from(bs), bs)
+                .full_resync
+        );
+        assert!(super::commit_volume_cbt_lease("data", lease3, 12 * u64::from(bs), 3, "strata-test-g3").is_none());
+
+        let lease4 = hub.prepare_epoch_capture(vol, sub, meta(4, 12), Some(BlockMask::empty(12)), None);
+        assert!(lease4.full_resync());
     }
 }

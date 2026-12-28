@@ -506,11 +506,11 @@ impl<'a> ExclusionCollector<'a> {
         Ok(())
     }
 
-    fn walk_all_files(&mut self, rel_dir: &str, depth: usize) -> anyhow::Result<()> {
-        self.check_cancel()?;
-        if self.is_capped() || depth >= MAX_WALK_DEPTH {
-            return Ok(());
-        }
+    fn walk_dir_entries(
+        &mut self,
+        rel_dir: &str,
+        visit: &mut dyn FnMut(&mut Self, &str, u32) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
         let mut data = WIN32_FIND_DATAW::default();
         let Ok(find) = FindHandle::open(&pattern, &mut data) else {
@@ -528,12 +528,7 @@ impl<'a> ExclusionCollector<'a> {
                     break;
                 }
                 if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                    let child_rel = join_rel(rel_dir, &name);
-                    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                        self.walk_all_files(&child_rel, depth + 1)?;
-                    } else {
-                        self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
-                    }
+                    visit(self, &name, data.dwFileAttributes)?;
                     if self.is_capped() {
                         break;
                     }
@@ -549,6 +544,21 @@ impl<'a> ExclusionCollector<'a> {
             }
         }
         Ok(())
+    }
+
+    fn walk_all_files(&mut self, rel_dir: &str, depth: usize) -> anyhow::Result<()> {
+        self.check_cancel()?;
+        if self.is_capped() || depth >= MAX_WALK_DEPTH {
+            return Ok(());
+        }
+        self.walk_dir_entries(rel_dir, &mut |this, name, attrs| {
+            let child_rel = join_rel(rel_dir, name);
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                this.walk_all_files(&child_rel, depth + 1)
+            } else {
+                this.collect_file_extents(&join_shadow(this.shadow_root, &child_rel))
+            }
+        })
     }
 
     fn walk_leaf(&mut self, rel_dir: &str, leaf: &str, recursive: bool, depth: usize) -> anyhow::Result<()> {
@@ -567,46 +577,22 @@ impl<'a> ExclusionCollector<'a> {
         if !self.consume_walk_entry() {
             return Ok(());
         }
-        let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
-        let mut data = WIN32_FIND_DATAW::default();
-        let Ok(find) = FindHandle::open(&pattern, &mut data) else {
-            return Ok(());
-        };
-
-        loop {
-            self.check_cancel()?;
-            if self.is_capped() {
-                break;
-            }
-            let name = from_wide(&data.cFileName);
-            if name != "." && name != ".." {
-                if !self.consume_walk_entry() {
-                    break;
-                }
-                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                    let child_rel = join_rel(rel_dir, &name);
-                    let matches = leaf == "*.*" || wildcard_match_ci(leaf, &name);
-                    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                        if recursive {
-                            if leaf == "*" || leaf == "*.*" || matches {
-                                self.walk_all_files(&child_rel, depth + 1)?;
-                            } else {
-                                self.walk_leaf(&child_rel, leaf, true, depth + 1)?;
-                            }
-                        }
-                    } else if matches {
-                        self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
-                    }
-                    if self.is_capped() {
-                        break;
+        self.walk_dir_entries(rel_dir, &mut |this, name, attrs| {
+            let child_rel = join_rel(rel_dir, name);
+            let matches = leaf == "*.*" || wildcard_match_ci(leaf, name);
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                if recursive {
+                    if leaf == "*" || leaf == "*.*" || matches {
+                        this.walk_all_files(&child_rel, depth + 1)?;
+                    } else {
+                        this.walk_leaf(&child_rel, leaf, true, depth + 1)?;
                     }
                 }
+            } else if matches {
+                this.collect_file_extents(&join_shadow(this.shadow_root, &child_rel))?;
             }
-            if !matches!(find.next(&mut data), Ok(true)) {
-                break;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn walk_rule(&mut self, rel_dir: &str, segs: &[&str], recursive: bool, depth: usize) -> anyhow::Result<()> {
@@ -641,37 +627,13 @@ impl<'a> ExclusionCollector<'a> {
         if !self.consume_walk_entry() {
             return Ok(());
         }
-        let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
-        let mut data = WIN32_FIND_DATAW::default();
-        let Ok(find) = FindHandle::open(&pattern, &mut data) else {
-            return Ok(());
-        };
-        loop {
-            self.check_cancel()?;
-            if self.is_capped() {
-                break;
+        self.walk_dir_entries(rel_dir, &mut |this, name, attrs| {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && wildcard_match_ci(seg, name) {
+                let next_rel = join_rel(rel_dir, name);
+                this.walk_rule(&next_rel, rest, recursive, depth + 1)?;
             }
-            let name = from_wide(&data.cFileName);
-            if name != "." && name != ".." {
-                if !self.consume_walk_entry() {
-                    break;
-                }
-                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-                    && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-                    && wildcard_match_ci(seg, &name)
-                {
-                    let next_rel = join_rel(rel_dir, &name);
-                    self.walk_rule(&next_rel, rest, recursive, depth + 1)?;
-                    if self.is_capped() {
-                        break;
-                    }
-                }
-            }
-            if !matches!(find.next(&mut data), Ok(true)) {
-                break;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
