@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileAttributesW, GetFileInformationByHandle,
-    INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
+    INVALID_FILE_ATTRIBUTES, READ_CONTROL, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Ioctl::{
@@ -32,12 +32,13 @@ use crate::exclusions::{
 use crate::file_cbt::{MAX_EXTENT_MAP_ENTRIES, RetrievalExtent, RetrievalExtents};
 use crate::win::{
     FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, device_io_control, from_wide, last_win32_error,
-    open_existing_raw, to_wide, win32_io_error,
+    open_existing_raw, to_wide, verify_handle_admin_owner, win32_io_error,
 };
 
 const MAX_WALK_DEPTH: usize = 64;
-// Bound optional `FilesNotToSnapshot` / `excludeGlobs` traversal so hostile or heavily fragmented
+// Bound built-in and optional exclusion extent collection so heavily fragmented files or
 // user-writable directories cannot stall an open VSS snapshot or spike RAM (~16 MiB at 1M ranges).
+const MAX_BUILTIN_EXCLUSION_RANGES: usize = 1_000_000;
 const MAX_EXCLUSION_WALK_ENTRIES: usize = 100_000;
 const MAX_EXCLUSION_RANGES: usize = 1_000_000;
 // 64 KiB, 8-byte aligned for `RETRIEVAL_POINTERS_BUFFER`.
@@ -336,7 +337,10 @@ struct ExclusionCollector<'a> {
     scratch: Vec<u64>,
     ranges: Vec<Range<u64>>,
     cancel: &'a AtomicBool,
-    enforce_limits: bool,
+    require_admin_owner: bool,
+    walk_entry_limit: Option<usize>,
+    range_limit: Option<usize>,
+    range_budget_base: usize,
     walk_entries: usize,
     limit_hit: Option<ExclusionLimit>,
 }
@@ -349,10 +353,22 @@ impl<'a> ExclusionCollector<'a> {
             scratch: vec![0u64; RETRIEVAL_BUF_WORDS],
             ranges: Vec::new(),
             cancel,
-            enforce_limits: false,
+            require_admin_owner: false,
+            walk_entry_limit: None,
+            range_limit: None,
+            range_budget_base: 0,
             walk_entries: 0,
             limit_hit: None,
         }
+    }
+
+    fn set_stage(&mut self, require_admin_owner: bool, walk_entry_limit: Option<usize>, range_limit: Option<usize>) {
+        self.require_admin_owner = require_admin_owner;
+        self.walk_entry_limit = walk_entry_limit;
+        self.range_limit = range_limit;
+        self.range_budget_base = self.ranges.len();
+        self.walk_entries = 0;
+        self.limit_hit = None;
     }
 
     fn check_cancel(&self) -> anyhow::Result<()> {
@@ -363,17 +379,21 @@ impl<'a> ExclusionCollector<'a> {
     }
 
     fn is_capped(&self) -> bool {
-        self.enforce_limits && self.limit_hit.is_some()
+        self.limit_hit.is_some()
+    }
+
+    fn ranges_used(&self) -> usize {
+        self.ranges.len().saturating_sub(self.range_budget_base)
     }
 
     fn consume_walk_entry(&mut self) -> bool {
-        if !self.enforce_limits {
+        let Some(limit) = self.walk_entry_limit else {
             return true;
-        }
+        };
         if self.limit_hit.is_some() {
             return false;
         }
-        if self.walk_entries >= MAX_EXCLUSION_WALK_ENTRIES {
+        if self.walk_entries >= limit {
             self.limit_hit = Some(ExclusionLimit::WalkEntries);
             return false;
         }
@@ -381,9 +401,38 @@ impl<'a> ExclusionCollector<'a> {
         true
     }
 
+    fn is_verified_admin_dir(full_path: &str) -> bool {
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let handle = match open_existing_raw(full_path, FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_ALL, flags) {
+            Ok(h) => h,
+            Err(err) => {
+                if !matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+                    log::debug!("skipping built-in exclusion directory {full_path}: CreateFileW error {err}");
+                }
+                return false;
+            }
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is an open Win32 directory handle and `info` is a writable stack local.
+        if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+            log::debug!("GetFileInformationByHandle({full_path}) failed: error {}", last_win32_error());
+            return false;
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return false;
+        }
+        if let Err(err) = verify_handle_admin_owner(&handle, true, full_path) {
+            log::debug!("skipping non-admin built-in exclusion directory {full_path}: {err}");
+            return false;
+        }
+        true
+    }
+
     fn query_retrieval_pointers(&mut self, handle: &OwnedHandle) -> Result<(), RetrievalErr> {
         let cluster_bytes = self.cluster_bytes;
-        let enforce_limits = self.enforce_limits;
+        let max_ranges = self.range_limit.map(|cap| self.range_budget_base.saturating_add(cap));
         let ranges = &mut self.ranges;
         let ranges_before = ranges.len();
         let outcome = query_retrieval_pointers_raw(handle, &mut self.scratch, Some(self.cancel), |ext| {
@@ -392,7 +441,7 @@ impl<'a> ExclusionCollector<'a> {
                 let len = ext.cluster_count.saturating_mul(cluster_bytes);
                 let end = start.saturating_add(len);
                 if end > start {
-                    if enforce_limits && ranges.len() >= MAX_EXCLUSION_RANGES {
+                    if max_ranges.is_some_and(|lim| ranges.len() >= lim) {
                         return ControlFlow::Break(());
                     }
                     ranges.push(start..end);
@@ -455,9 +504,11 @@ impl<'a> ExclusionCollector<'a> {
         }
         // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following symlinks/junctions out of the shadow copy.
         let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        let fallback_access =
+            if self.require_admin_owner { FILE_READ_ATTRIBUTES | READ_CONTROL } else { FILE_READ_ATTRIBUTES };
         let open_res = open_existing_raw(full_path, GENERIC_READ, FILE_SHARE_ALL, flags).or_else(|err| {
             if err == ERROR_ACCESS_DENIED {
-                open_existing_raw(full_path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, flags)
+                open_existing_raw(full_path, fallback_access, FILE_SHARE_ALL, flags)
             } else {
                 Err(err)
             }
@@ -487,6 +538,12 @@ impl<'a> ExclusionCollector<'a> {
                 "skipping cluster exclusion for hard-linked file {full_path} (nNumberOfLinks={})",
                 info.nNumberOfLinks
             );
+            return Ok(());
+        }
+        if self.require_admin_owner
+            && let Err(err) = verify_handle_admin_owner(&handle, true, full_path)
+        {
+            log::debug!("skipping non-admin built-in exclusion file {full_path}: {err}");
             return Ok(());
         }
 
@@ -612,13 +669,17 @@ impl<'a> ExclusionCollector<'a> {
             }
             let next_rel = join_rel(rel_dir, seg);
             let full = join_shadow(self.shadow_root, &next_rel);
-            let wide = to_wide(&full);
-            // SAFETY: `wide` is a NUL-terminated UTF-16 path string valid for this call.
-            let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-            if attrs != INVALID_FILE_ATTRIBUTES
-                && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
-                && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-            {
+            let can_descend = if self.require_admin_owner {
+                Self::is_verified_admin_dir(&full)
+            } else {
+                let wide = to_wide(&full);
+                // SAFETY: `wide` is a NUL-terminated UTF-16 path string valid for this call.
+                let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+                attrs != INVALID_FILE_ATTRIBUTES
+                    && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            };
+            if can_descend {
                 self.walk_rule(&next_rel, rest, recursive, depth + 1)?;
             }
             return Ok(());
@@ -630,7 +691,9 @@ impl<'a> ExclusionCollector<'a> {
         self.walk_dir_entries(rel_dir, &mut |this, name, attrs| {
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && wildcard_match_ci(seg, name) {
                 let next_rel = join_rel(rel_dir, name);
-                this.walk_rule(&next_rel, rest, recursive, depth + 1)?;
+                if !this.require_admin_owner || Self::is_verified_admin_dir(&join_shadow(this.shadow_root, &next_rel)) {
+                    this.walk_rule(&next_rel, rest, recursive, depth + 1)?;
+                }
             }
             Ok(())
         })
@@ -693,17 +756,31 @@ pub fn collect_volume_exclusions(
     let mut collector = ExclusionCollector::new(shadow_root, cluster_bytes, cancel);
     let mut seen: BTreeSet<(String, bool)> = BTreeSet::new();
 
-    // Collect required `$BadClus:$Bad` media-error masking and core OS/VSS exclusions before
-    // enforcing optional traversal/range limits so user-writable directories cannot starve them.
+    // Collect required `$BadClus:$Bad` media-error masking unconditionally first, then built-in
+    // OS/VSS exclusions under admin-owner verification and their own extent cap before switching
+    // to the optional-rule budget so user-writable directories cannot starve or decoy built-ins.
     collector.collect_bad_clusters(volume_guid)?;
+    collector.set_stage(true, None, Some(MAX_BUILTIN_EXCLUSION_RANGES));
     for &pat in BUILTIN_VOLUME_EXCLUSIONS {
         collector.check_cancel()?;
+        if collector.is_capped() {
+            break;
+        }
         let key = (pat.to_ascii_lowercase(), false);
         if !seen.insert(key) {
             continue;
         }
+        if collector.ranges_used() >= MAX_BUILTIN_EXCLUSION_RANGES {
+            collector.limit_hit = Some(ExclusionLimit::Ranges);
+            break;
+        }
         let segs: Vec<&str> = pat.split('\\').filter(|s| !s.is_empty()).collect();
         collector.walk_rule("", &segs, false, 0)?;
+    }
+    if matches!(collector.limit_hit, Some(ExclusionLimit::Ranges)) {
+        log::warn!(
+            "volume {volume_guid}: built-in exclusion extent count reached {MAX_BUILTIN_EXCLUSION_RANGES} ranges; skipping remaining built-in exclusions and backing up remaining files intact"
+        );
     }
 
     // Resolve mounted drive letters from `volume_guid` so `\\?\Volume{uuid}\` sources still match
@@ -727,7 +804,7 @@ pub fn collect_volume_exclusions(
         }
     }
 
-    collector.enforce_limits = true;
+    collector.set_stage(false, Some(MAX_EXCLUSION_WALK_ENTRIES), Some(MAX_EXCLUSION_RANGES));
     for rule in optional_rules {
         collector.check_cancel()?;
         if collector.is_capped() {
@@ -737,7 +814,7 @@ pub fn collect_volume_exclusions(
         if !seen.insert(key) {
             continue;
         }
-        if collector.ranges.len() >= MAX_EXCLUSION_RANGES {
+        if collector.ranges_used() >= MAX_EXCLUSION_RANGES {
             collector.limit_hit = Some(ExclusionLimit::Ranges);
             break;
         }

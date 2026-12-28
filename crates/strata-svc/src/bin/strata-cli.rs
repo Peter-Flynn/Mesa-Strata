@@ -572,11 +572,11 @@ fn cmd_browse(
     }
 
     #[cfg(windows)]
-    if !no_mount
-        && let Some(p) = &out
-        && !p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
-    {
-        bail!("--out path {} must end with .vhdx for Windows virtual disk attachment", p.display());
+    if !no_mount && let Some(p) = &out {
+        if !p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vhdx")) {
+            bail!("--out path {} must end with .vhdx for Windows virtual disk attachment", p.display());
+        }
+        strata_svc::win::vhdx_mount::validate_vhdx_mount_target_parent(p)?;
     }
 
     #[cfg(windows)]

@@ -35,7 +35,7 @@ use crate::win::{
     OwnedHandle, VerifiedDir, delete_regular_file_in_dir, final_path_by_handle, from_wide, last_os_error,
     open_child_dir_no_follow, open_child_dir_pinned_in_dir, open_regular_file_in_dir, open_verified_parent_and_leaf,
     read_reparse_mount_target, to_wide, to_wide_os, verify_handle_admin_or_current_user_owner,
-    volume_has_persistent_acls, win32_io_error,
+    verify_handle_no_untrusted_write_dacl, volume_has_persistent_acls, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -130,6 +130,20 @@ fn verify_dos_path_under_pinned_parent(parent: &VerifiedDir, dos_path: &Path, la
     Ok(())
 }
 
+fn verify_acl_backed_trusted_handle(
+    handle: &OwnedHandle,
+    allow_trusted_installer: bool,
+    label: &str,
+) -> anyhow::Result<()> {
+    ensure!(
+        volume_has_persistent_acls(handle).with_context(|| format!("querying volume ACL support for {label}"))?,
+        "refusing {label}: hosting volume does not support persistent NTFS/ReFS ACLs"
+    );
+    verify_handle_admin_or_current_user_owner(handle, allow_trusted_installer, label)?;
+    verify_handle_no_untrusted_write_dacl(handle, allow_trusted_installer, label)?;
+    Ok(())
+}
+
 fn verify_non_reparse_empty_leaf(
     parent: &VerifiedDir,
     leaf: &str,
@@ -138,12 +152,12 @@ fn verify_non_reparse_empty_leaf(
 ) -> anyhow::Result<PathBuf> {
     let leaf_dir = open_child_dir_pinned_in_dir(parent, leaf, false)
         .with_context(|| format!("--mount-dir {label} must be an existing non-reparse directory"))?;
-    verify_handle_admin_or_current_user_owner(
+    verify_acl_backed_trusted_handle(
         parent.handle(),
         true,
         &format!("--mount-dir parent {}", parent.canonical_path().display()),
     )?;
-    verify_handle_admin_or_current_user_owner(leaf_dir.handle(), false, &format!("--mount-dir {label}"))?;
+    verify_acl_backed_trusted_handle(leaf_dir.handle(), false, &format!("--mount-dir {label}"))?;
 
     let dos_raw = final_path_by_handle(leaf_dir.handle(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label)?;
     let dos_path = format_verified_dos_path(&dos_raw, label, false, true)?;
@@ -217,6 +231,18 @@ pub fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
         Err(e) => return Err(e),
     };
     delete_file_in_dir_with_retry(&parent, &leaf)
+}
+
+pub fn validate_vhdx_mount_target_parent(path: &Path) -> anyhow::Result<()> {
+    let (parent, _leaf) = open_verified_parent_and_leaf(path, false)
+        .with_context(|| format!("verifying --out parent directory for {}", path.display()))?;
+    let label = format!("--out parent directory {}", parent.canonical_path().display());
+    verify_acl_backed_trusted_handle(parent.handle(), true, &label).with_context(|| {
+        format!(
+            "mounting VHDX at {} requires an admin/user-private NTFS/ReFS parent directory with no untrusted write DACL (omit --out to use protected browse-tmp, or pass --no-mount for FAT32/exFAT)",
+            path.display()
+        )
+    })
 }
 
 pub fn validate_mount_dir(dir: &Path) -> anyhow::Result<VerifiedMountDir> {
@@ -329,16 +355,25 @@ impl AttachedVhdx {
             0,
         )
         .with_context(|| format!("verifying regular VHDX file {}", abs_vhdx.display()))?;
-        if volume_has_persistent_acls(&leaf_handle)
-            .with_context(|| format!("querying volume ACL support for {}", abs_vhdx.display()))?
-        {
-            verify_handle_admin_or_current_user_owner(
-                vhdx_parent.handle(),
-                true,
-                &format!("VHDX parent directory {}", vhdx_parent.canonical_path().display()),
-            )?;
-            verify_handle_admin_or_current_user_owner(&leaf_handle, false, &format!("VHDX file {vhdx_label}"))?;
-        }
+        verify_acl_backed_trusted_handle(
+            vhdx_parent.handle(),
+            true,
+            &format!("VHDX parent directory {}", vhdx_parent.canonical_path().display()),
+        )
+        .with_context(|| {
+            format!(
+                "mounting VHDX {} requires persistent NTFS/ReFS ACLs with no untrusted write DACL (pass --no-mount for FAT32/exFAT)",
+                abs_vhdx.display()
+            )
+        })?;
+        verify_acl_backed_trusted_handle(&leaf_handle, false, &format!("VHDX file {vhdx_label}")).with_context(
+            || {
+                format!(
+                    "mounting VHDX {} requires persistent NTFS/ReFS ACLs with no untrusted write DACL (pass --no-mount for FAT32/exFAT)",
+                    abs_vhdx.display()
+                )
+            },
+        )?;
         let dos_raw = final_path_by_handle(&leaf_handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &vhdx_label)?;
         let verified_vhdx_dos = format_verified_dos_path(&dos_raw, &vhdx_label, false, false)?;
         verify_dos_path_under_pinned_parent(&vhdx_parent, &verified_vhdx_dos, &vhdx_label)?;
@@ -470,13 +505,13 @@ impl AttachedVhdx {
                 let leaf_h = open_child_dir_no_follow(&bound.pinned.parent, &bound.pinned.leaf).with_context(|| {
                     format!("refusing DeleteVolumeMountPointW({dir_disp}): failed to reopen pinned mount point")
                 })?;
-                verify_handle_admin_or_current_user_owner(
+                verify_acl_backed_trusted_handle(
                     bound.pinned.parent.handle(),
                     true,
                     &format!("--mount-dir parent {}", bound.pinned.parent.canonical_path().display()),
                 )
                 .with_context(|| format!("refusing DeleteVolumeMountPointW({dir_disp})"))?;
-                verify_handle_admin_or_current_user_owner(&leaf_h, false, &format!("--mount-dir {dir_disp}"))
+                verify_acl_backed_trusted_handle(&leaf_h, false, &format!("--mount-dir {dir_disp}"))
                     .with_context(|| format!("refusing DeleteVolumeMountPointW({dir_disp})"))?;
                 let cur_dos_raw = final_path_by_handle(&leaf_h, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &dir_disp)
                     .with_context(|| {

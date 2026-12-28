@@ -897,6 +897,11 @@ where
     D: Read + Write,
     S: ResyncSource,
 {
+    const PROGRESS_BLOCK_STRIDE: u64 = 64;
+    // Coalesce L1 queries across dirty discard groups within one `MAX_CLIENT_HASH_RANGE`
+    // (4,096-group = 4 GiB) window without over-fetching past the last dirty group in a span.
+    const DISCARD_L1_MAX_GAP: u64 = MAX_CLIENT_HASH_RANGE as u64;
+
     validate_block_geometry(logical_size, block_size)?;
     if logical_size == 0 {
         return Ok(ResyncStats::default());
@@ -904,15 +909,75 @@ where
 
     let n_blocks = block_count(logical_size, block_size);
     let bs = u64::from(block_size);
+    let gb = u64::from(GROUP_BLOCKS);
     let mut sink = SessionResyncSink { session };
     let mut batcher = BlockWriteBatcher::new(&mut sink, block_size, n_blocks, checkpoint_bytes)?;
-    const PROGRESS_BLOCK_STRIDE: u64 = 64;
     let mut done_in_part = 0u64;
     let mut blocks_since_check = 0u64;
 
-    for blk in dirty_blocks.iter_set() {
-        if blk >= n_blocks {
-            break;
+    let is_discard_candidate = |blk: u64| -> bool {
+        let blk_off = blk * bs;
+        let blk_len = block_len(logical_size, block_size, blk) as u64;
+        !allocated.get(blk) || exclusions.is_full_skip(blk_off, blk_len)
+    };
+
+    // Phase 1: check server L1 group hashes for dirty unallocated or FullSkip-excluded blocks so
+    // already-zero free space (e.g. weekly Windows ReTrim) emits zero Discards and checkpoints.
+    let discard_groups =
+        dirty_blocks.iter_set_in_range(0, n_blocks).filter(|&blk| is_discard_candidate(blk)).map(|blk| blk / gb);
+    for_each_iter_span(discard_groups, DISCARD_L1_MAX_GAP, MAX_CLIENT_HASH_RANGE, |start, count, group_slice| {
+        if batcher.sink_mut().session.is_cancelled() {
+            bail!("volume backup cancelled");
+        }
+        let l1_hashes = batcher.sink_mut().hash_range(1, start, count)?;
+        batcher.note_wire_roundtrip();
+
+        for &g in group_slice {
+            if batcher.sink_mut().session.is_cancelled() {
+                bail!("volume backup cancelled");
+            }
+            batcher.stats_mut().groups_compared += 1;
+            let server_is_zero = l1_hashes[(g - start) as usize] == HASH_ZERO;
+            if server_is_zero {
+                batcher.stats_mut().groups_matched += 1;
+            }
+            let g_start = g.saturating_mul(gb);
+            let g_end = g_start.saturating_add(gb).min(n_blocks);
+            for blk in dirty_blocks.iter_set_in_range(g_start, g_end) {
+                if !is_discard_candidate(blk) {
+                    continue;
+                }
+                if batcher.sink_mut().session.is_cancelled() {
+                    bail!("volume backup cancelled");
+                }
+                let blk_off = blk * bs;
+                let blk_len = block_len(logical_size, block_size, blk) as u64;
+                if !server_is_zero {
+                    batcher.push_discard(blk_off, blk_len)?;
+                }
+                done_in_part = done_in_part.saturating_add(blk_len);
+                blocks_since_check += 1;
+                if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
+                    blocks_since_check = 0;
+                    batcher.maybe_keepalive()?;
+                    let st = batcher.stats();
+                    tracker.bytes_done = base_bytes.saturating_add(done_in_part);
+                    tracker.blocks_sent = base_sent.saturating_add(st.blocks_sent);
+                    tracker.blocks_discarded = base_discarded.saturating_add(st.blocks_discarded);
+                    tracker.emit_throttled();
+                }
+            }
+        }
+        batcher.maybe_keepalive()?;
+        Ok(())
+    })?;
+    batcher.flush_discard()?;
+
+    // Phase 2: stream allocated non-FullSkip dirty blocks through the reader/IOCP pipeline with
+    // zero interleaved HashRange round-trips.
+    for blk in dirty_blocks.iter_set_in_range(0, n_blocks) {
+        if is_discard_candidate(blk) {
+            continue;
         }
         if batcher.sink_mut().session.is_cancelled() {
             bail!("volume backup cancelled");
@@ -920,20 +985,17 @@ where
         let blk_off = blk * bs;
         let blk_len = block_len(logical_size, block_size, blk);
 
-        if !allocated.get(blk) || exclusions.is_full_skip(blk_off, blk_len as u64) {
-            batcher.push_discard(blk_off, blk_len as u64)?;
-        } else {
-            batcher.push_block_into(blk_off, blk_len, |slot| {
-                source.read_at(blk_off, slot)?;
-                exclusions.mask_range(blk_off, slot);
-                Ok(())
-            })?;
-        }
+        batcher.push_block_into(blk_off, blk_len, |slot| {
+            source.read_at(blk_off, slot)?;
+            exclusions.mask_range(blk_off, slot);
+            Ok(())
+        })?;
 
         done_in_part = done_in_part.saturating_add(blk_len as u64);
         blocks_since_check += 1;
         if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
             blocks_since_check = 0;
+            batcher.maybe_keepalive()?;
             let st = batcher.stats();
             tracker.bytes_done = base_bytes.saturating_add(done_in_part);
             tracker.blocks_sent = base_sent.saturating_add(st.blocks_sent);
@@ -4256,5 +4318,118 @@ mod tests {
 
         let lease4 = hub.prepare_epoch_capture(vol, sub, meta(4, 12), Some(BlockMask::empty(12)), None);
         assert!(lease4.full_resync());
+    }
+
+    #[test]
+    fn cbt_incremental_skips_discards_when_server_l1_is_zero() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let tmp = std::env::temp_dir().join(format!("strata-cbt-l1skip-{}", hex::encode(rnd)));
+        let store_dir = tmp.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let bs = 65_536u32;
+        let bs_u = bs as usize;
+        let n_blocks = 48u64; // 3 L1 groups: g0 = 0..16, g1 = 16..32, g2 = 32..48
+        let logical_size = n_blocks * u64::from(bs);
+        let geom = BlockGeometry { size_bytes: logical_size, block_size: bs };
+
+        // Baseline: only group 0 has non-zero data (blocks 0 and 2); groups 1 and 2 are HASH_ZERO.
+        let mut image = vec![0u8; logical_size as usize];
+        image[0..bs_u].fill(0x11);
+        image[2 * bs_u..3 * bs_u].fill(0x22);
+        let mut allocated = BlockMask::empty(n_blocks);
+        allocated.set(0);
+        allocated.set(2);
+        allocated.set_range(32, 48);
+        let base_excl =
+            ExclusionSet::from_ranges(std::iter::once((32 * u64::from(bs))..(48 * u64::from(bs))), logical_size);
+
+        let controls = Arc::new(FakeWorkerControls::default());
+        let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, c_data) = MemoryPipeEnd::pair(4 * 1024 * 1024);
+        let server_ctrl = Arc::clone(&controls);
+        let server_dir = store_dir.clone();
+        let server = std::thread::spawn(move || run_fake_worker_server(c_ctl, c_data, server_dir, server_ctrl));
+        let mut sess = connect_test_session(p_ctl, p_data);
+
+        let out1 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap { dirty_blocks: allocated.clone(), allocated_blocks: None, full_resync: true },
+            base_excl.clone(),
+            None,
+            u64::from(bs),
+            None,
+            |mask, excl| Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::new(Mutex::new(Vec::new())))),
+        )
+        .unwrap();
+        assert!(!out1.used_cbt);
+
+        // Gen 2 (pure ReTrim over already-zero groups 1 and 2): 0 discards, 0 checkpoints, 0 reads.
+        let mut dirty2 = BlockMask::empty(n_blocks);
+        dirty2.set_range(16, 48);
+        let reads2 = Arc::new(Mutex::new(Vec::new()));
+        let expected1 = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
+        let out2 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap { dirty_blocks: dirty2, allocated_blocks: Some(allocated.clone()), full_resync: false },
+            base_excl,
+            Some(&expected1),
+            u64::from(bs),
+            None,
+            |mask, excl| Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::clone(&reads2))),
+        )
+        .unwrap();
+        assert!(out2.used_cbt);
+        assert_eq!((out2.stats.blocks_sent, out2.stats.blocks_discarded, out2.stats.checkpoints), (0, 0, 0));
+        assert_eq!((out2.stats.groups_compared, out2.stats.groups_matched), (2, 2));
+        assert!(reads2.lock().unwrap().is_empty());
+
+        // Gen 3: group 0 (non-zero L1) frees block 2 and excludes block 0 -> 2 Discards;
+        // group 1 (HASH_ZERO L1) trims 15 unallocated blocks + writes allocated block 17 -> 0 Discards, 1 Extent.
+        allocated.clear(2);
+        allocated.set(17);
+        image[17 * bs_u..18 * bs_u].fill(0x77);
+        let excl3 =
+            ExclusionSet::from_ranges([0..u64::from(bs), (32 * u64::from(bs))..(48 * u64::from(bs))], logical_size);
+        let mut dirty3 = BlockMask::empty(n_blocks);
+        dirty3.set(0);
+        dirty3.set(2);
+        dirty3.set_range(16, 32);
+        let reads3 = Arc::new(Mutex::new(Vec::new()));
+        let expected2 = cbt_cursor_for(out2.server_gen, Some(&out2.snapshot));
+        let out3 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap { dirty_blocks: dirty3, allocated_blocks: Some(allocated.clone()), full_resync: false },
+            excl3.clone(),
+            Some(&expected2),
+            256 * 1024,
+            None,
+            |mask, excl| Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::clone(&reads3))),
+        )
+        .unwrap();
+        assert!(out3.used_cbt);
+        assert_eq!((out3.stats.blocks_sent, out3.stats.blocks_discarded), (1, 2));
+        assert_eq!((out3.stats.groups_compared, out3.stats.groups_matched), (2, 1));
+        assert_eq!(*reads3.lock().unwrap(), vec![17]);
+
+        let restore_path = tmp.join("restore.img");
+        let no_cancel = Arc::new(AtomicBool::new(false));
+        let mut target = FileRestoreTarget::new(&restore_path, Arc::clone(&no_cancel));
+        run_block_restore(&mut sess, "data", &out3.snapshot, &mut target, false, true, false, &no_cancel).unwrap();
+        assert_eq!(std::fs::read(&restore_path).unwrap(), expected_masked_image(&image, &allocated, &excl3, bs));
+
+        drop(sess);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
