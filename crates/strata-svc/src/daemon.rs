@@ -1709,12 +1709,10 @@ mod win_daemon {
 
     fn load_protected_state_and_key(cfg: &SvcConfig) -> anyhow::Result<Ed25519Seed> {
         dpapi::ensure_protected_dir(&cfg.state_dir)?;
-        let key_parent = cfg
-            .key_file
+        cfg.key_file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .context("key file path must include a parent directory")?;
-        dpapi::verify_protected_dir(key_parent)?;
         dpapi::load_key_file(&cfg.key_file)
     }
 

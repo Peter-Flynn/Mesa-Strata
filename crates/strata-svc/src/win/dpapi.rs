@@ -89,13 +89,16 @@ fn verify_dir_handle(handle: &OwnedHandle, dir: &Path) -> anyhow::Result<String>
     Ok(final_canon)
 }
 
-fn verify_protected_dir_canonical(dir: &Path) -> anyhow::Result<(VerifiedDir, String)> {
+fn verify_protected_dir_optional(dir: &Path) -> anyhow::Result<Option<(VerifiedDir, String)>> {
     let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
     // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
-    let pinned = unsafe { open_verified_dir_strict_admin(&abs_dir, false, false, 0, null_mut()) }
-        .with_context(|| format!("opening protected directory {}", abs_dir.display()))?;
+    let pinned = match unsafe { open_verified_dir_strict_admin(&abs_dir, false, false, 0, null_mut()) } {
+        Ok(p) => p,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening protected directory {}", abs_dir.display())),
+    };
     let canon = verify_dir_handle(pinned.handle(), &abs_dir)?;
-    Ok((pinned, canon))
+    Ok(Some((pinned, canon)))
 }
 
 /// Ensures `dir` exists as a non-reparse directory matching its canonical DOS path, with every
@@ -140,20 +143,8 @@ pub fn ensure_protected_dir(dir: &Path) -> anyhow::Result<()> {
     ensure_protected_dir_pinned(dir).map(|_| ())
 }
 
-pub fn verify_protected_dir(dir: &Path) -> anyhow::Result<()> {
-    verify_protected_dir_canonical(dir).map(|_| ())
-}
-
 pub(crate) fn open_protected_dir_optional(dir: &Path) -> anyhow::Result<Option<VerifiedDir>> {
-    let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
-    // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
-    let pinned = match unsafe { open_verified_dir_strict_admin(&abs_dir, false, false, 0, null_mut()) } {
-        Ok(p) => p,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("opening protected directory {}", abs_dir.display())),
-    };
-    verify_dir_handle(pinned.handle(), &abs_dir)?;
-    Ok(Some(pinned))
+    Ok(verify_protected_dir_optional(dir)?.map(|(dir, _)| dir))
 }
 
 fn split_protected_file_path(path: &Path) -> anyhow::Result<(PathBuf, PathBuf, String)> {
@@ -192,7 +183,9 @@ fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHand
     let (abs_path, parent, leaf) = split_protected_file_path(path)?;
     let expected_str = abs_path.to_str().expect("validated UTF-8 protected file path");
 
-    let (parent_dir, parent_canon) = verify_protected_dir_canonical(&parent)?;
+    let Some((parent_dir, parent_canon)) = verify_protected_dir_optional(&parent)? else {
+        return Ok(None);
+    };
 
     let handle = match open_regular_file_in_dir(
         &parent_dir,
