@@ -37,7 +37,7 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::Threading::{INFINITE, ResetEvent};
 
 use crate::bitmap::BlockMask;
-use crate::coalesce::{DEFAULT_MAX_GAP_BYTES, DEFAULT_MAX_RUN_BYTES, ReadRun, coalesce_runs};
+use crate::coalesce::{CoalesceRuns, DEFAULT_MAX_GAP_BYTES, DEFAULT_MAX_RUN_BYTES, ReadRun, range_is_zero};
 use crate::exclusions::ExclusionSet;
 use crate::win::{
     FILE_SHARE_ALL, MAX_SECTOR_SIZE, OwnedHandle, PageAlignedBuf, create_manual_reset_event, device_io_control,
@@ -607,7 +607,7 @@ impl Drop for EofGuard<'_> {
     }
 }
 
-fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
+fn iocp_reader_loop(ctx: ReaderCtx) {
     set_low_io_priority();
 
     // Declaration order is load-bearing on unwind: `guard` cancels and drains all kernel IRPs
@@ -615,6 +615,15 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
     let mut eof_guard = EofGuard { shared: &ctx.shared, armed: true };
     let mut guard = InFlightDrainGuard::new(Arc::clone(&ctx.file), Arc::clone(&ctx.iocp));
 
+    let mut runs = CoalesceRuns::new(
+        &ctx.allocated_mask,
+        &ctx.exclusions,
+        ctx.block_size,
+        ctx.geom.logical_size,
+        DEFAULT_MAX_RUN_BYTES,
+        DEFAULT_MAX_GAP_BYTES,
+    )
+    .peekable();
     let mut free_slot_ids: Vec<usize> = (0..QUEUE_DEPTH).rev().collect();
     let mut local_free_bufs: Vec<PageAlignedBuf> = Vec::with_capacity(QUEUE_DEPTH);
     let mut reordered: BTreeMap<usize, CompletedRun> = BTreeMap::new();
@@ -625,17 +634,17 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
     let sector = ctx.geom.bytes_per_sector as usize;
 
     while fatal_err.is_none() && !ctx.shared.is_cancelled() {
-        if local_free_bufs.is_empty() && next_submit < runs.len() && !free_slot_ids.is_empty() {
+        if local_free_bufs.is_empty() && !free_slot_ids.is_empty() && runs.peek().is_some() {
             let mut st = ctx.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             local_free_bufs.append(&mut st.free_bufs);
         }
 
-        while next_submit < runs.len() && !free_slot_ids.is_empty() && !ctx.shared.is_cancelled() {
+        while !free_slot_ids.is_empty() && !ctx.shared.is_cancelled() && runs.peek().is_some() {
             let Some(buf) = local_free_bufs.pop() else {
                 break;
             };
+            let run = runs.next().expect("peeked Some");
             let slot_idx = free_slot_ids.pop().expect("non-empty free_slot_ids");
-            let run = runs[next_submit];
             let byte_off = run.byte_offset(ctx.block_size);
             let logical_len = run.byte_len(ctx.block_size, ctx.geom.logical_size) as usize;
             let read_len = logical_len.next_multiple_of(sector);
@@ -708,7 +717,7 @@ fn iocp_reader_loop(ctx: ReaderCtx, runs: Arc<[ReadRun]>) {
         if fatal_err.is_some() || ctx.shared.is_cancelled() {
             break;
         }
-        if next_submit == runs.len() && guard.in_flight == 0 {
+        if runs.peek().is_none() && guard.in_flight == 0 {
             break;
         }
 
@@ -806,8 +815,6 @@ pub struct IocpVolumeReader {
     block_size: u32,
     allocated_mask: Arc<BlockMask>,
     exclusions: Arc<ExclusionSet>,
-    runs: Arc<[ReadRun]>,
-    zero_run_cursor: usize,
     shared: Arc<SharedState>,
     file: Arc<ThreadSafeHandle>,
     iocp: Option<Arc<ThreadSafeHandle>>,
@@ -837,20 +844,31 @@ impl IocpVolumeReader {
             );
         }
 
-        let runs: Arc<[ReadRun]> = Arc::from(coalesce_runs(
-            &allocated_mask,
-            &exclusions,
-            block_size,
-            geometry.logical_size,
-            DEFAULT_MAX_RUN_BYTES,
-            DEFAULT_MAX_GAP_BYTES,
-        ));
+        let sector = geometry.bytes_per_sector as usize;
+        let (preview_count, max_preview_len, has_more_runs) = {
+            let mut preview = CoalesceRuns::new(
+                &allocated_mask,
+                &exclusions,
+                block_size,
+                geometry.logical_size,
+                DEFAULT_MAX_RUN_BYTES,
+                DEFAULT_MAX_GAP_BYTES,
+            );
+            let mut count = 0usize;
+            let mut max_len = 0usize;
+            for run in preview.by_ref().take(QUEUE_DEPTH) {
+                count += 1;
+                let len = (run.byte_len(block_size, geometry.logical_size) as usize).next_multiple_of(sector);
+                max_len = max_len.max(len);
+            }
+            (count, max_len, preview.next().is_some())
+        };
 
         let file = Arc::new(ThreadSafeHandle(handle));
         let allocated_mask = Arc::new(allocated_mask);
         let exclusions = Arc::new(exclusions);
 
-        if runs.is_empty() {
+        if preview_count == 0 {
             let shared = Arc::new(SharedState {
                 mu: Mutex::new(QueueState { free_bufs: Vec::new(), ready: VecDeque::new(), eof: true, error: None }),
                 cv: Condvar::new(),
@@ -862,8 +880,6 @@ impl IocpVolumeReader {
                 block_size,
                 allocated_mask,
                 exclusions,
-                runs,
-                zero_run_cursor: 0,
                 shared,
                 file,
                 iocp: None,
@@ -880,17 +896,19 @@ impl IocpVolumeReader {
         let iocp_handle = unsafe { OwnedHandle::from_raw(raw_iocp) }
             .ok_or_else(|| anyhow::Error::new(last_os_error()).context("CreateIoCompletionPort"))?;
 
-        let sector = geometry.bytes_per_sector as usize;
-        let slot_count = runs.len().min(QUEUE_DEPTH);
-        let max_run_read_len = runs
-            .iter()
-            .map(|r| (r.byte_len(block_size, geometry.logical_size) as usize).next_multiple_of(sector))
-            .max()
-            .unwrap_or(0)
-            .clamp(sector, SLOT_BUF_BYTES);
+        let slot_count = preview_count;
+        let slot_buf_len = if has_more_runs {
+            if geometry.logical_size >= SLOT_BUF_BYTES as u64 {
+                SLOT_BUF_BYTES
+            } else {
+                (geometry.logical_size as usize).next_multiple_of(sector).clamp(sector, SLOT_BUF_BYTES)
+            }
+        } else {
+            max_preview_len.clamp(sector, SLOT_BUF_BYTES)
+        };
         let mut free_bufs = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
-            free_bufs.push(PageAlignedBuf::new(max_run_read_len).context("allocating IOCP slot buffer")?);
+            free_bufs.push(PageAlignedBuf::new(slot_buf_len).context("allocating IOCP slot buffer")?);
         }
 
         let iocp = Arc::new(ThreadSafeHandle(iocp_handle));
@@ -911,11 +929,10 @@ impl IocpVolumeReader {
             exclusions: Arc::clone(&exclusions),
             shared: Arc::clone(&shared),
         };
-        let worker_runs = Arc::clone(&runs);
         let worker = thread::Builder::new()
             .name("strata-iocp-reader".into())
             .spawn(move || {
-                iocp_reader_loop(ctx, worker_runs);
+                iocp_reader_loop(ctx);
             })
             .context("spawning strata-iocp-reader thread")?;
 
@@ -924,8 +941,6 @@ impl IocpVolumeReader {
             block_size,
             allocated_mask,
             exclusions,
-            runs,
-            zero_run_cursor: 0,
             shared,
             file,
             iocp: Some(iocp),
@@ -1018,29 +1033,14 @@ impl ResyncSource for IocpVolumeReader {
                 self.geometry.logical_size
             )));
         }
-        if len == 0 {
-            return Ok(true);
-        }
-        let bs = self.block_size;
-        let logical_size = self.geometry.logical_size;
-        if self.zero_run_cursor > 0 {
-            let prev = self.runs[self.zero_run_cursor - 1];
-            if prev.byte_offset(bs) + prev.byte_len(bs, logical_size) > offset {
-                self.zero_run_cursor =
-                    self.runs.partition_point(|r| r.byte_offset(bs) + r.byte_len(bs, logical_size) <= offset);
-            }
-        }
-        while self.zero_run_cursor < self.runs.len() {
-            let run = self.runs[self.zero_run_cursor];
-            let run_start = run.byte_offset(bs);
-            let run_end = run_start + run.byte_len(bs, logical_size);
-            if run_end <= offset {
-                self.zero_run_cursor += 1;
-            } else {
-                return Ok(run_start >= req_end);
-            }
-        }
-        Ok(true)
+        Ok(range_is_zero(
+            &self.allocated_mask,
+            &self.exclusions,
+            self.block_size,
+            self.geometry.logical_size,
+            offset,
+            len,
+        ))
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {

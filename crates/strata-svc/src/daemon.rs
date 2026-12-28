@@ -268,20 +268,6 @@ pub fn prepare_reload_persisted(
     if !was_standby {
         return (None, true, None);
     }
-    match PersistedScheduleState::load(state_dir) {
-        Ok(st) => (Some(st), true, None),
-        Err(e) => (None, false, Some(e)),
-    }
-}
-
-#[cfg(windows)]
-fn prepare_reload_persisted_protected(
-    was_standby: bool,
-    state_dir: &Path,
-) -> (Option<PersistedScheduleState>, bool, Option<anyhow::Error>) {
-    if !was_standby {
-        return (None, true, None);
-    }
     match PersistedScheduleState::load_protected(state_dir) {
         Ok(st) => (Some(st), true, None),
         Err(e) => (None, false, Some(e)),
@@ -1075,7 +1061,7 @@ mod win_daemon {
 
     use super::{
         BeginRunError, DaemonOps, DriverStatusCache, PersistedScheduleState, ServiceState, StatusOps, SuccessRecord,
-        dispatch_cli_request, dispatch_status_request, prepare_reload_persisted_protected, summarize_driver_volumes,
+        dispatch_cli_request, dispatch_status_request, prepare_reload_persisted, summarize_driver_volumes,
     };
     use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError};
     use crate::cbt_hub::VolumeCbtHub;
@@ -1484,8 +1470,7 @@ mod win_daemon {
             dpapi::verify_protected_dir(key_parent)?;
             let new_seed = dpapi::load_key_file(&new_cfg.key_file)?;
             let was_standby = !self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.is_configured();
-            let (persisted, should_persist, load_err) =
-                prepare_reload_persisted_protected(was_standby, &new_cfg.state_dir);
+            let (persisted, should_persist, load_err) = prepare_reload_persisted(was_standby, &new_cfg.state_dir);
             if let Some(e) = load_err {
                 self.logger
                     .warn(&format!("preserving unreadable schedule state in {}: {e:#}", new_cfg.state_dir.display()));

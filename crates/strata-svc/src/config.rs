@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE};
+use strata_disk::plan::parse_drive_digits;
 pub use strata_disk::plan::{
     WinRestoreTarget as RestoreTargetSpec, classify_win_restore_target as parse_restore_target,
-    normalize_win_volume_root as normalize_volume, parse_physical_drive_path,
+    normalize_win_file_path as normalize_file_path, normalize_win_volume_root as normalize_volume,
+    parse_physical_drive_path, reject_unsafe_win_file_prefix as reject_unsafe_file_prefix,
     win_volume_device_path as volume_device_path, win_volume_drive_letter as volume_drive_letter,
 };
 use strata_disk::{format_guid, parse_guid};
@@ -155,16 +157,6 @@ pub struct SvcConfig {
     pub sources: BTreeMap<String, SourceConfig>,
 }
 
-fn parse_drive_digits(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if s.len() > 1 && s.starts_with('0') {
-        return None;
-    }
-    s.parse::<u32>().ok()
-}
-
 pub fn parse_disk_selector(raw: &str) -> anyhow::Result<DiskSelector> {
     if raw.is_empty() || raw.contains('\0') {
         bail!("disk selector must be non-empty and contain no NUL");
@@ -218,93 +210,6 @@ pub fn parse_disk_selector(raw: &str) -> anyhow::Result<DiskSelector> {
 
 pub fn normalize_disk_selector(raw: &str) -> anyhow::Result<String> {
     parse_disk_selector(raw).map(|s| s.canonical())
-}
-
-fn collapse_rel_backslashes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_sep = false;
-    for ch in raw.chars() {
-        if ch == '\\' {
-            if !prev_sep && !out.is_empty() {
-                out.push('\\');
-            }
-            prev_sep = true;
-        } else {
-            out.push(ch);
-            prev_sep = false;
-        }
-    }
-    while out.ends_with('\\') {
-        out.pop();
-    }
-    out
-}
-
-fn validate_file_rel(raw: &str, rel_raw: &str) -> anyhow::Result<String> {
-    let rel = collapse_rel_backslashes(rel_raw);
-    ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
-    ensure!(
-        !rel.contains(':'),
-        "refusing Alternate Data Stream path {raw:?}: file sources must target the default data stream"
-    );
-    Ok(rel)
-}
-
-pub fn reject_unsafe_file_prefix(raw: &str) -> anyhow::Result<String> {
-    if raw.is_empty() || raw.trim().is_empty() || raw.contains('\0') {
-        bail!("file path must be non-empty and contain no NUL");
-    }
-    let norm = raw.replace('/', "\\");
-    if norm.starts_with(r"\??\") {
-        bail!("refusing NT object path {raw:?}: file sources must be local filesystem paths");
-    }
-    if norm.starts_with(r"\\.\") {
-        bail!("refusing Win32 device path {raw:?}: file sources must be local filesystem paths");
-    }
-    if let Some(rest) = norm.strip_prefix(r"\\?\") {
-        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
-            bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
-        }
-        if rest.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(r"Pipe\")) {
-            bail!("refusing Win32 pipe device path {raw:?}: file sources must be local filesystem paths");
-        }
-        return Ok(norm);
-    }
-    if norm.starts_with(r"\\") {
-        bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
-    }
-    Ok(norm)
-}
-
-pub fn normalize_file_path(raw: &str) -> anyhow::Result<String> {
-    let norm = reject_unsafe_file_prefix(raw)?;
-    if let Some(rest) = norm.strip_prefix(r"\\?\") {
-        let rb = rest.as_bytes();
-        if rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == b'\\' {
-            let rel = validate_file_rel(raw, &rest[3..])?;
-            let drive = (rb[0] as char).to_ascii_uppercase();
-            return Ok(format!(r"\\?\{drive}:\{rel}"));
-        }
-        if rest.len() > "Volume{".len() + 36 + 2
-            && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
-            && rest.as_bytes().get(7 + 36) == Some(&b'}')
-            && rest.as_bytes().get(7 + 37) == Some(&b'\\')
-        {
-            let uuid = &rest[7..7 + 36];
-            if parse_guid(uuid).is_ok() {
-                let rel = validate_file_rel(raw, &rest[7 + 38..])?;
-                return Ok(format!(r"\\?\Volume{{{}}}\{rel}", uuid.to_ascii_lowercase()));
-            }
-        }
-        bail!("refusing Win32 extended/device path {raw:?}: expected local drive or Volume{{uuid}} file path");
-    }
-    let b = norm.as_bytes();
-    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-        let rel = validate_file_rel(raw, &norm[3..])?;
-        let drive = (b[0] as char).to_ascii_uppercase();
-        return Ok(format!(r"{drive}:\{rel}"));
-    }
-    bail!("invalid Windows file path {raw:?}: expected absolute local path (e.g. D:\\vms\\disk.vhdx)")
 }
 
 pub fn canonical_file_key(raw: &str) -> anyhow::Result<String> {
@@ -451,6 +356,16 @@ impl SvcConfig {
 
     pub fn save_atomic(&self, path: &Path) -> anyhow::Result<()> {
         self.validate()?;
+        #[cfg(windows)]
+        {
+            let abs =
+                std::path::absolute(path).with_context(|| format!("resolving absolute path for {}", path.display()))?;
+            let parent = abs
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .with_context(|| format!("config path {} has no parent directory", path.display()))?;
+            crate::win::dpapi::ensure_protected_dir(parent)?;
+        }
         let mut bytes = serde_json::to_vec_pretty(self).context("serializing service config")?;
         bytes.push(b'\n');
         atomic_write_bytes(path, &bytes)

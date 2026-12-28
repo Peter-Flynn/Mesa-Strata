@@ -24,6 +24,7 @@ pub use strata_disk::win::raw_io::{
     last_os_error, last_win32_error, open_device, open_existing_raw, open_process_token, query_disk_length,
     query_sector_size, to_wide, to_wide_os, win32_io_error,
 };
+pub use strata_disk::win::{FindHandle, final_path_by_handle, query_storage_property};
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -33,7 +34,7 @@ use std::path::Path;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK,
     SysAllocString, SysFreeString,
@@ -49,7 +50,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, OPEN_EXISTING,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
@@ -62,7 +63,6 @@ use windows_sys::core::{BSTR, GUID, HRESULT, w};
 // NT `THREADINFOCLASS::ThreadIoPriority` and `IO_PRIORITY_HINT::IoPriorityLow`.
 const THREAD_IO_PRIORITY: u32 = 22;
 const IO_PRIORITY_LOW: i32 = 1;
-const MAX_FINAL_PATH_CHARS: usize = 32_768;
 
 pub struct LocalFreePtr(NonNull<c_void>);
 
@@ -282,25 +282,6 @@ pub fn open_non_reparse_dir(dir: &Path, access: u32) -> anyhow::Result<OwnedHand
         bail!("path {} is not a directory", dir.display());
     }
     Ok(handle)
-}
-
-pub fn final_path_by_handle(handle: &OwnedHandle, flags: u32) -> anyhow::Result<String> {
-    let mut cap = 512usize;
-    loop {
-        let mut buf = vec![0u16; cap];
-        // SAFETY: `handle` is an open Win32 handle and `buf` holds `cap` writable `u16` units.
-        let n = unsafe { GetFinalPathNameByHandleW(handle.as_raw(), buf.as_mut_ptr(), buf.len() as u32, flags) };
-        if n == 0 {
-            return Err(last_os_error()).context("GetFinalPathNameByHandleW");
-        }
-        let n = n as usize;
-        if n >= buf.len() {
-            ensure!(n < MAX_FINAL_PATH_CHARS, "GetFinalPathNameByHandleW path exceeds {MAX_FINAL_PATH_CHARS} chars");
-            cap = n + 1;
-            continue;
-        }
-        return Ok(String::from_utf16_lossy(&buf[..n]));
-    }
 }
 
 /// Verifies that the kernel object opened with `READ_CONTROL` is owned by `LocalSystem` or

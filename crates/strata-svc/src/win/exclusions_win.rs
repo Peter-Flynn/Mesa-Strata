@@ -11,13 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::bail;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA,
-    ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
-    ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_NO_MORE_ITEMS, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
+    GENERIC_READ,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW, GetFileInformationByHandle,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileAttributesW, GetFileInformationByHandle,
     INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -35,46 +34,13 @@ use crate::exclusions::{
 };
 use crate::file_cbt::{RetrievalExtent, RetrievalExtents};
 use crate::win::{
-    FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, device_io_control, from_wide, last_win32_error, open_existing_raw,
-    to_wide, win32_io_error,
+    FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, device_io_control, from_wide, last_win32_error,
+    open_existing_raw, to_wide, win32_io_error,
 };
 
 const MAX_WALK_DEPTH: usize = 64;
 // 64 KiB, 8-byte aligned for `RETRIEVAL_POINTERS_BUFFER`.
 const RETRIEVAL_BUF_WORDS: usize = 8_192;
-
-struct FindHandle(HANDLE);
-
-impl FindHandle {
-    fn open(pattern: &[u16], data: &mut WIN32_FIND_DATAW) -> Result<Self, u32> {
-        // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_DATAW`.
-        let h = unsafe {
-            FindFirstFileExW(
-                pattern.as_ptr(),
-                FindExInfoBasic,
-                (data as *mut WIN32_FIND_DATAW).cast(),
-                FindExSearchNameMatch,
-                null(),
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        };
-        if h.is_null() || h == INVALID_HANDLE_VALUE { Err(last_win32_error()) } else { Ok(Self(h)) }
-    }
-
-    fn next(&self, data: &mut WIN32_FIND_DATAW) -> bool {
-        // SAFETY: `self.0` is a valid search handle from `FindFirstFileExW` and `data` is a writable stack local.
-        unsafe { FindNextFileW(self.0, data) != 0 }
-    }
-}
-
-impl Drop for FindHandle {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a uniquely owned search handle closed once via `FindClose`.
-        unsafe {
-            FindClose(self.0);
-        }
-    }
-}
 
 fn expand_env_string(raw: &str) -> Option<String> {
     let wide = to_wide(raw);
@@ -516,7 +482,7 @@ impl<'a> ExclusionCollector<'a> {
         if depth >= MAX_WALK_DEPTH {
             return Ok(());
         }
-        let pattern = to_wide(&format!(r"{}\*", join_shadow(self.shadow_root, rel_dir)));
+        let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
         let mut data = WIN32_FIND_DATAW::default();
         let Ok(find) = FindHandle::open(&pattern, &mut data) else {
             return Ok(());
@@ -533,12 +499,13 @@ impl<'a> ExclusionCollector<'a> {
                     self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
                 }
             }
-            if !find.next(&mut data) {
-                let err = last_win32_error();
-                if err != ERROR_NO_MORE_FILES {
+            match find.next(&mut data) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
                     log::debug!("FindNextFileW under {rel_dir}: error {err}");
+                    break;
                 }
-                break;
             }
         }
         Ok(())
@@ -554,7 +521,7 @@ impl<'a> ExclusionCollector<'a> {
             return self.collect_file_extents(&target);
         }
 
-        let pattern = to_wide(&format!(r"{}\*", join_shadow(self.shadow_root, rel_dir)));
+        let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
         let mut data = WIN32_FIND_DATAW::default();
         let Ok(find) = FindHandle::open(&pattern, &mut data) else {
             return Ok(());
@@ -578,7 +545,7 @@ impl<'a> ExclusionCollector<'a> {
                     self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
                 }
             }
-            if !find.next(&mut data) {
+            if !matches!(find.next(&mut data), Ok(true)) {
                 break;
             }
         }
@@ -611,7 +578,7 @@ impl<'a> ExclusionCollector<'a> {
             return Ok(());
         }
 
-        let pattern = to_wide(&format!(r"{}\*", join_shadow(self.shadow_root, rel_dir)));
+        let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
         let mut data = WIN32_FIND_DATAW::default();
         let Ok(find) = FindHandle::open(&pattern, &mut data) else {
             return Ok(());
@@ -628,7 +595,7 @@ impl<'a> ExclusionCollector<'a> {
                 let next_rel = join_rel(rel_dir, &name);
                 self.walk_rule(&next_rel, rest, recursive, depth + 1)?;
             }
-            if !find.next(&mut data) {
+            if !matches!(find.next(&mut data), Ok(true)) {
                 break;
             }
         }

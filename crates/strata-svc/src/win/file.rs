@@ -304,13 +304,13 @@ pub fn resolve_file_location(path: &Path) -> anyhow::Result<ResolvedFileLocation
         bail!("refusing EFS-encrypted file {stored_path:?} (FILE_ATTRIBUTE_ENCRYPTED)");
     }
 
-    let final_guid_path = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID)
+    let final_guid_path = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, &stored_path)
         .with_context(|| format!("resolving hosting volume GUID for {stored_path}"))?;
     let (guid_from_handle, vol_rel_path) = parse_guid_final_path(&final_guid_path)?;
 
     // Cross-check hosting volume via `GetVolumePathNameW` + `GetVolumeNameForVolumeMountPointW`
     // against the normalized final DOS path (handles NTFS directory mount points & junctions).
-    let hosting_vol_guid = match final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
+    let hosting_vol_guid = match final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &stored_path)
         .ok()
         .and_then(|dos| query_volume_path_name(&dos).ok())
         .and_then(|mp| volume_guid_for_mount_point(&mp).ok())
@@ -368,7 +368,7 @@ pub fn open_shadow_file(shadow_dev: &str, vol_rel_path: &str) -> anyhow::Result<
         bail!("refusing EFS-encrypted file {shadow_path:?} (FILE_ATTRIBUTE_ENCRYPTED)");
     }
 
-    let final_nt = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_NT)
+    let final_nt = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_NT, &shadow_path)
         .with_context(|| format!("verifying canonical NT path for shadow file {shadow_path:?}"))?;
     let expected_dev = strip_globalroot_prefix(shadow_dev).trim_end_matches('\\');
     let expected_prefix = format!(r"{expected_dev}\");

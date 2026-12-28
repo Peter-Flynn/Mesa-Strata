@@ -25,10 +25,7 @@ use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
     RPC_C_IMP_LEVEL_IMPERSONATE,
 };
-use windows_sys::Win32::System::Ioctl::{
-    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_ADAPTER_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    StorageAdapterProperty,
-};
+use windows_sys::Win32::System::Ioctl::{STORAGE_ADAPTER_DESCRIPTOR, StorageAdapterProperty};
 use windows_sys::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows_sys::Win32::System::Variant::{
     VARIANT, VT_BSTR, VT_I2, VT_I4, VT_INT, VT_UI1, VT_UI2, VT_UI4, VT_UINT, VariantClear, VariantInit,
@@ -319,34 +316,13 @@ fn check_bus_type(disk_number: u32, bus_type: STORAGE_BUS_TYPE, removable_media:
 }
 
 fn query_adapter_alignment(disk_handle: &OwnedHandle) -> usize {
-    let mut query_slot = MaybeUninit::<STORAGE_PROPERTY_QUERY>::zeroed();
-    let qp = query_slot.as_mut_ptr();
-    // SAFETY: `query_slot` is zero-initialized in place (including tail padding) so no uninit
-    // bytes are exposed to `DeviceIoControl`.
-    unsafe {
-        (&raw mut (*qp).PropertyId).write(StorageAdapterProperty);
-        (&raw mut (*qp).QueryType).write(PropertyStandardQuery);
-    }
-    let mut desc_buf = [0u8; size_of::<STORAGE_ADAPTER_DESCRIPTOR>()];
-    // SAFETY: `query_slot` is fully initialized (including padding) and `desc_buf` is valid
-    // writable storage for buffered `IOCTL_STORAGE_QUERY_PROPERTY`; decoding raw bytes avoids
-    // Rust `bool` validity UB on `STORAGE_ADAPTER_DESCRIPTOR`'s `BOOLEAN` fields.
-    let res = unsafe {
-        device_io_control(
-            disk_handle,
-            None,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            query_slot.as_ptr().cast(),
-            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            desc_buf.as_mut_ptr().cast(),
-            desc_buf.len() as u32,
-        )
-    };
     const MAX_ADAPTER_ALIGNMENT: usize = 65_536;
     const MASK_OFF: usize = offset_of!(STORAGE_ADAPTER_DESCRIPTOR, AlignmentMask);
     const MIN_LEN: usize = MASK_OFF + size_of::<u32>();
-    match res {
-        Ok(returned) if (returned as usize) >= MIN_LEN => {
+
+    let mut desc_buf = [0u8; size_of::<STORAGE_ADAPTER_DESCRIPTOR>()];
+    match super::query_storage_property(disk_handle, StorageAdapterProperty, &mut desc_buf) {
+        Ok(returned) if returned >= MIN_LEN => {
             let mask = u32::from_le_bytes(desc_buf[MASK_OFF..MIN_LEN].try_into().expect("4-byte AlignmentMask"));
             (mask as usize).saturating_add(1).clamp(4096, MAX_ADAPTER_ALIGNMENT)
         }

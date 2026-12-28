@@ -264,6 +264,21 @@ fn load_seed_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
     }
 }
 
+fn load_config_key_file(path: &Path) -> anyhow::Result<Ed25519Seed> {
+    #[cfg(windows)]
+    {
+        strata_svc::win::dpapi::load_key_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        load_seed_file(path)
+    }
+}
+
+fn is_not_found_err(err: &anyhow::Error) -> bool {
+    err.chain().find_map(|c| c.downcast_ref::<io::Error>()).is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn format_progress_detail(p: &BackupProgress) -> String {
     let phase = p.phase.as_str();
@@ -357,15 +372,9 @@ fn resolve_direct_conn(config_path: &Path, conn: &ConnectArgs) -> anyhow::Result
     if conn.restore_token.is_some() && conn.key_file.is_some() {
         bail!("specify either --restore-token or --key-file, not both");
     }
-    let (cfg, cfg_err) = match SvcConfig::load(config_path) {
+    let (cfg, cfg_err) = match SvcConfig::load_protected(config_path) {
         Ok(c) => (Some(c), None),
-        Err(e) => {
-            let not_found = e
-                .chain()
-                .find_map(|c| c.downcast_ref::<io::Error>())
-                .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound);
-            (None, (!not_found).then_some(e))
-        }
+        Err(e) => (None, (!is_not_found_err(&e)).then_some(e)),
     };
     let missing = |flag: &str| -> anyhow::Error {
         match &cfg_err {
@@ -389,13 +398,12 @@ fn resolve_direct_conn(config_path: &Path, conn: &ConnectArgs) -> anyhow::Result
 
     let auth = if let Some(tok) = &conn.restore_token {
         ClientAuth::RestoreToken(RestoreToken::parse_cli_arg(tok).map_err(anyhow::Error::msg)?)
+    } else if let Some(key_path) = &conn.key_file {
+        ClientAuth::Seed(load_seed_file(key_path)?)
     } else {
-        let key_path = conn
-            .key_file
-            .clone()
-            .or_else(|| cfg.as_ref().map(|c| c.key_file.clone()))
-            .ok_or_else(|| missing("--key-file / --restore-token"))?;
-        ClientAuth::Seed(load_seed_file(&key_path)?)
+        let key_path =
+            cfg.as_ref().map(|c| c.key_file.as_path()).ok_or_else(|| missing("--key-file / --restore-token"))?;
+        ClientAuth::Seed(load_config_key_file(key_path)?)
     };
 
     Ok(ResolvedConn { server, server_pubkey, client, compression, auth })
@@ -677,7 +685,7 @@ fn resolve_restore_target_arg(
     if !replace {
         bail!("missing --to <target> (can only be omitted with --replace for a configured file source)");
     }
-    let cfg = SvcConfig::load(config_path)
+    let cfg = SvcConfig::load_protected(config_path)
         .map_err(|e| anyhow::anyhow!("--to omitted with --replace; failed to load {}: {e:#}", config_path.display()))?;
     let src = cfg.source(source)?;
     match src.target()? {
@@ -776,7 +784,7 @@ mod win_cli {
 
     use super::{
         CbtStoreCmd, CbtStoreStatus, ConnectArgs, DriverCmd, ResolvedConn, ServiceCmd, format_service_status,
-        load_seed_file, resolve_direct_conn, resolve_restore_target_arg, validate_restore_guards, with_direct_session,
+        resolve_direct_conn, resolve_restore_target_arg, validate_restore_guards, with_direct_session,
     };
 
     fn notify_service_reload() -> anyhow::Result<bool> {
@@ -813,7 +821,7 @@ mod win_cli {
     ) {
         // Never overwrite `schedule.json` with a default state when load fails so a transient
         // read/parse error cannot wipe other sources' persisted history or CBT cursors.
-        let mut latest = match PersistedScheduleState::load(state_dir) {
+        let mut latest = match PersistedScheduleState::load_protected(state_dir) {
             Ok(st) => st,
             Err(e) => {
                 log::warn!("skipping {what} persistence because {} could not be read: {e:#}", state_dir.display());
@@ -972,7 +980,7 @@ mod win_cli {
         block_size: Option<u32>,
         exclude: Vec<String>,
     ) -> anyhow::Result<()> {
-        let mut cfg = SvcConfig::load(config_path)?;
+        let mut cfg = SvcConfig::load_protected(config_path)?;
         if cfg.sources.contains_key(&source) {
             bail!("source {source:?} already exists in {}", config_path.display());
         }
@@ -1121,7 +1129,7 @@ mod win_cli {
     }
 
     pub fn cmd_remove(config_path: &Path, source: String) -> anyhow::Result<()> {
-        let mut cfg = SvcConfig::load(config_path)?;
+        let mut cfg = SvcConfig::load_protected(config_path)?;
         if cfg.sources.remove(&source).is_none() {
             bail!("no source {source:?} in {}", config_path.display());
         }
@@ -1161,16 +1169,17 @@ mod win_cli {
             return Ok(());
         }
 
-        let cfg = SvcConfig::load(config_path)?;
+        let cfg = SvcConfig::load_protected(config_path)?;
         let src_cfg = cfg.source(&source)?;
         let config_stamp = SourceConfigStamp::compute(&cfg, src_cfg)?;
-        let seed = load_seed_file(&cfg.key_file)?;
+        let seed = dpapi::load_key_file(&cfg.key_file)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
         let _com = ComGuard::init()?;
 
         let svc_stopped_before = !pipe::pipe_exists(ADMIN_PIPE_NAME);
-        let (prev_cbt, prev_part_cbt, prev_file_identity) = match PersistedScheduleState::load(&cfg.state_dir) {
+        let (prev_cbt, prev_part_cbt, prev_file_identity) = match PersistedScheduleState::load_protected(&cfg.state_dir)
+        {
             Ok(st) => match st.sources.get(&source) {
                 Some(s) => {
                     let mut reconciled = s.clone();
@@ -1535,7 +1544,7 @@ mod win_cli {
     }
 
     fn cmd_driver_status(config_path: &Path, json: bool) -> anyhow::Result<()> {
-        let (cfg, cfg_err) = match SvcConfig::load(config_path) {
+        let (cfg, cfg_err) = match SvcConfig::load_protected(config_path) {
             Ok(c) => (Some(c), None),
             Err(e) => (None, Some(e)),
         };
@@ -1746,13 +1755,17 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Pubkey { key_file } => {
-            let path = match key_file {
-                Some(p) => p,
+            let seed = match key_file {
+                Some(p) => load_seed_file(&p)?,
                 None => {
-                    SvcConfig::load(&cli.config).map(|c| c.key_file).unwrap_or_else(|_| PathBuf::from(DEFAULT_KEY_FILE))
+                    let path = match SvcConfig::load_protected(&cli.config) {
+                        Ok(c) => c.key_file,
+                        Err(e) if is_not_found_err(&e) => PathBuf::from(DEFAULT_KEY_FILE),
+                        Err(e) => return Err(e),
+                    };
+                    load_config_key_file(&path)?
                 }
             };
-            let seed = load_seed_file(&path)?;
             println!("{}", seed.public_key().encode());
             Ok(())
         }

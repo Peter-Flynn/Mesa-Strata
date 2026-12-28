@@ -370,7 +370,7 @@ pub fn export_recovery_bundle(
     dest_dir: &Path,
     include_drivers: bool,
 ) -> anyhow::Result<RecoveryExportResult> {
-    let cfg = SvcConfig::load(config_path)?;
+    let cfg = SvcConfig::load_protected(config_path)?;
     let restore_src = resolve_sibling_restore_exe()?;
     let mut res = export_recovery_files(&cfg, config_path, &restore_src, dest_dir)?;
     if include_drivers {

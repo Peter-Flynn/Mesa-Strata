@@ -81,7 +81,7 @@ fn canonical_dos_cmp(s: &str) -> String {
 
 fn verify_dir_handle(handle: &OwnedHandle, dir: &Path) -> anyhow::Result<String> {
     let expected_str = dir.to_str().with_context(|| format!("directory path {} is not valid UTF-8", dir.display()))?;
-    let final_dos = final_path_by_handle(handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
+    let final_dos = final_path_by_handle(handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, expected_str)
         .with_context(|| format!("resolving canonical path for protected directory {}", dir.display()))?;
     let final_canon = canonical_dos_cmp(&final_dos);
     ensure!(
@@ -265,7 +265,7 @@ fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHand
         bail!("path {} is a directory, expected regular file", abs_path.display());
     }
 
-    let final_dos = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
+    let final_dos = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, expected_str)
         .with_context(|| format!("resolving canonical path for protected file {}", abs_path.display()))?;
     let file_canon = canonical_dos_cmp(&final_dos);
     let Some((file_parent, file_leaf)) = file_canon.rsplit_once('\\') else {

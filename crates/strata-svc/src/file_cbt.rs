@@ -18,10 +18,10 @@
 //!   `lcn_raw == u64::MAX` encodes a sparse (`None`) run
 //! - trailing 16 bytes: `canonical_hash` (XXH3-128) over all preceding bytes
 
-use std::io::{ErrorKind, Read as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use strata_blockio::hash::{block_count, canonical_hash};
 use strata_proto::names::check_name;
 
@@ -205,20 +205,18 @@ impl PersistedExtentMap {
 
     pub fn load(state_dir: &Path, source: &str) -> anyhow::Result<Option<Self>> {
         let path = extent_map_path(state_dir, source)?;
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        let max_bytes =
+            EXTENT_MAP_HEADER_LEN + SNAP_MAX + MAX_EXTENT_MAP_ENTRIES * EXTENT_MAP_ENTRY_LEN + EXTENT_MAP_CHECKSUM_LEN;
+        #[cfg(windows)]
+        let Some(raw) = crate::win::dpapi::read_protected_file_optional(&path, max_bytes)? else {
+            return Ok(None);
         };
-        let max_bytes = (EXTENT_MAP_HEADER_LEN
-            + SNAP_MAX
-            + MAX_EXTENT_MAP_ENTRIES * EXTENT_MAP_ENTRY_LEN
-            + EXTENT_MAP_CHECKSUM_LEN) as u64;
-        let mut raw = Vec::new();
-        file.take(max_bytes + 1).read_to_end(&mut raw).with_context(|| format!("reading {}", path.display()))?;
-        if (raw.len() as u64) > max_bytes {
-            bail!("extent map {} exceeds maximum size ({max_bytes} bytes)", path.display());
-        }
+        #[cfg(not(windows))]
+        let raw = match crate::config::read_bounded_bytes(&path, max_bytes) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
         Self::decode(&raw).with_context(|| format!("decoding {}", path.display())).map(Some)
     }
 }
