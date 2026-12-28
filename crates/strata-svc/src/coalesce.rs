@@ -125,17 +125,6 @@ impl Iterator for CoalesceRuns<'_> {
 
 impl FusedIterator for CoalesceRuns<'_> {}
 
-pub fn coalesce_runs(
-    mask: &BlockMask,
-    exclusions: &ExclusionSet,
-    block_size: u32,
-    logical_size: u64,
-    max_run_bytes: u64,
-    max_gap_bytes: u64,
-) -> Vec<ReadRun> {
-    CoalesceRuns::new(mask, exclusions, block_size, logical_size, max_run_bytes, max_gap_bytes).collect()
-}
-
 pub fn range_is_zero(
     mask: &BlockMask,
     exclusions: &ExclusionSet,
@@ -166,6 +155,17 @@ pub fn range_is_zero(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn coalesce_runs(
+        mask: &BlockMask,
+        exclusions: &ExclusionSet,
+        block_size: u32,
+        logical_size: u64,
+        max_run_bytes: u64,
+        max_gap_bytes: u64,
+    ) -> Vec<ReadRun> {
+        CoalesceRuns::new(mask, exclusions, block_size, logical_size, max_run_bytes, max_gap_bytes).collect()
+    }
 
     #[test]
     fn splits_max_run_bridges_small_gaps_and_skips_full_exclusions() {
