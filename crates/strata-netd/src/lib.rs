@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 use strata_blockio::hash::{
-    MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
+    MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES, validate_block_geometry,
 };
 use strata_blockio::pipe::{MAX_EXTENT_HASHES, ReadOp, WriteOp};
 use strata_proto::crypto::Ed25519PublicKey;
@@ -335,12 +335,9 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 }
                 if kind == SourceKind::Block
                     && let Some(geom) = geometry
-                    && geom.size_bytes > MAX_BLOCK_SIZE_BYTES
+                    && let Err(e) = validate_block_geometry(geom.size_bytes, geom.block_size)
                 {
-                    bad_request(
-                        &mut s,
-                        format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geom.size_bytes),
-                    )?;
+                    bad_request(&mut s, e.to_string())?;
                     continue;
                 }
                 if kind == SourceKind::Disk {
@@ -397,11 +394,8 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     bad_request(&mut s, "invalid partition name")?;
                     continue;
                 }
-                if geometry.size_bytes > MAX_BLOCK_SIZE_BYTES {
-                    bad_request(
-                        &mut s,
-                        format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geometry.size_bytes),
-                    )?;
+                if let Err(e) = validate_block_geometry(geometry.size_bytes, geometry.block_size) {
+                    bad_request(&mut s, e.to_string())?;
                     continue;
                 }
                 let Some(Backup::Disk { pipe }) = backup.as_mut() else { unreachable!() };

@@ -18,6 +18,7 @@ use std::io::{self, ErrorKind};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -652,8 +653,68 @@ impl BlockStore {
         Ok(())
     }
 
-    pub fn rebuild_l1_from_l0(&mut self) -> Result<()> {
+    fn recompute_l1_range_sparse(
+        &self,
+        start_g: u64,
+        count_g: u64,
+        n_blocks: u64,
+        l0_buf: &mut Vec<u8>,
+        l1_buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let gb = u64::from(self.group_blocks);
+        let start_b = start_g * gb;
+        let end_b = ((start_g + count_g) * gb).min(n_blocks);
+        l0_buf.resize((end_b - start_b) as usize * HASH_LEN, 0);
+        pread_exact(&self.hashes, HEADER_LEN as u64 + start_b * HASH_LEN as u64, l0_buf)?;
+        let l0_hashes = l0_buf.as_chunks::<HASH_LEN>().0;
+        l1_buf.clear();
+        let mut run_start: Option<u64> = None;
+        for gi in 0..count_g {
+            let rel_start = (gi * gb) as usize;
+            let rel_end = ((gi + 1) * gb).min(end_b - start_b) as usize;
+            let h = group_hash(&l0_hashes[rel_start..rel_end]);
+            if h != HASH_ZERO {
+                if run_start.is_none() {
+                    run_start = Some(start_g + gi);
+                }
+                l1_buf.extend_from_slice(&h);
+            } else if let Some(rs) = run_start.take() {
+                pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + rs * HASH_LEN as u64, l1_buf)?;
+                l1_buf.clear();
+            }
+        }
+        if let Some(rs) = run_start {
+            pwrite_all(&self.hashes_l1, HEADER_LEN as u64 + rs * HASH_LEN as u64, l1_buf)?;
+        }
+        Ok(())
+    }
+
+    pub fn next_l1_data_group(&self, from_group: u64) -> Result<Option<u64>> {
+        let n_blocks = self.block_count();
+        let n_groups = group_count(n_blocks, self.group_blocks);
+        if from_group >= n_groups {
+            return Ok(None);
+        }
+        let l1_file_len = HEADER_LEN as u64 + n_groups * HASH_LEN as u64;
+        let l1_off = HEADER_LEN as u64 + from_group * HASH_LEN as u64;
+        // Align DOWN to the enclosing L1 group boundary so a data extent starting mid-entry
+        // can never be skipped.
+        let disk_g = seek_data_offset(&self.hashes_l1, l1_off, l1_file_len)?
+            .map(|pos| (pos - HEADER_LEN as u64) / HASH_LEN as u64);
+        let dirty_l1_g = self.dirty_l1_groups.range(from_group..n_groups).next().copied();
+        let dirty_l0_g = if self.dirty_l0.is_empty() {
+            None
+        } else {
+            let gb = u64::from(self.group_blocks);
+            let from_block = from_group.saturating_mul(gb);
+            self.dirty_l0.range(from_block..n_blocks).next().map(|(&b, _)| b / gb)
+        };
+        Ok(min_opt(disk_g, min_opt(dirty_l1_g, dirty_l0_g)))
+    }
+
+    pub fn rebuild_l1_from_l0(&mut self, cancel: Option<&AtomicBool>) -> Result<()> {
         self.require_writable()?;
+        check_cancel(cancel)?;
         let mut raw = [0u8; HEADER_LEN];
         pread_exact(&self.hashes, 0, &mut raw)
             .map_err(|e| Error::Corrupt(format!("reading hashes header during L1 rebuild: {e}")))?;
@@ -698,14 +759,12 @@ impl BlockStore {
                 first_zero_block += 1;
             }
             if first_zero_block < n_blocks {
-                let zero_buf = vec![0u8; (REBUILD_CHUNK_GROUPS as usize * HASH_LEN).min(64 * 1024)];
-                let chunk_cap = (zero_buf.len() / HASH_LEN) as u64;
-                let mut b = first_zero_block;
-                while b < n_blocks {
-                    let take = (n_blocks - b).min(chunk_cap) as usize;
-                    pwrite_all(&self.hashes, HEADER_LEN as u64 + b * HASH_LEN as u64, &zero_buf[..take * HASH_LEN])?;
-                    b += take as u64;
-                }
+                zero_file_range_sparse(
+                    &self.hashes,
+                    HEADER_LEN as u64 + first_zero_block * HASH_LEN as u64,
+                    expected_l0,
+                    cancel,
+                )?;
             }
             hashes_dirty = true;
         }
@@ -726,17 +785,36 @@ impl BlockStore {
         let n_groups = group_count(n_blocks, self.group_blocks);
         let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
         let l1_len = l1_hdr.expected_file_len()?;
+        // Truncate to 0 then extend to `l1_len` so all stale L1 bytes become sparse holes in O(1)
+        // and the header remains invalid (`[0; 64]`) until the rebuild completes cleanly.
+        file_truncate(&self.hashes_l1, 0)?;
         file_truncate(&self.hashes_l1, l1_len)?;
 
+        let gb = u64::from(self.group_blocks);
+        let group_l0_bytes = gb * HASH_LEN as u64;
         let mut l0_chunk = Vec::new();
         let mut l1_chunk = Vec::new();
         let mut g = 0u64;
         while g < n_groups {
-            let chunk_groups = (n_groups - g).min(REBUILD_CHUNK_GROUPS);
-            self.recompute_l1_range(g, chunk_groups, n_blocks, &mut l0_chunk, &mut l1_chunk)?;
-            g += chunk_groups;
+            check_cancel(cancel)?;
+            let l0_off = HEADER_LEN as u64 + g * group_l0_bytes;
+            let Some(pos) = seek_data_offset(&self.hashes, l0_off, expected_l0)? else {
+                break;
+            };
+            // Align DOWN to the enclosing L1-group boundary so a data extent starting mid-group
+            // never skips blocks of that group.
+            g = (pos - HEADER_LEN as u64) / group_l0_bytes;
+            let hole_pos = seek_hole_offset(&self.hashes, pos, expected_l0)?;
+            let extent_end_g = (hole_pos - HEADER_LEN as u64).div_ceil(group_l0_bytes).min(n_groups);
+            while g < extent_end_g {
+                check_cancel(cancel)?;
+                let chunk_groups = (extent_end_g - g).min(REBUILD_CHUNK_GROUPS);
+                self.recompute_l1_range_sparse(g, chunk_groups, n_blocks, &mut l0_chunk, &mut l1_chunk)?;
+                g += chunk_groups;
+            }
         }
 
+        check_cancel(cancel)?;
         pwrite_all(&self.hashes_l1, 0, &l1_hdr.encode())?;
         file_datasync(&self.hashes_l1)?;
         Ok(())
@@ -860,7 +938,8 @@ impl BlockStore {
         Ok(&self.io_buf[..total_len])
     }
 
-    pub fn copy_to(&mut self, dst: &mut BlockStore) -> Result<()> {
+    pub fn copy_to(&mut self, dst: &mut BlockStore, cancel: Option<&AtomicBool>) -> Result<()> {
+        check_cancel(cancel)?;
         if self.block_size != dst.block_size {
             return Err(Error::InvalidGeometry(format!(
                 "copy_to block_size mismatch: src {} vs dst {}",
@@ -878,6 +957,7 @@ impl BlockStore {
 
         let discard_chunked = |dst: &mut BlockStore, mut off: u64, mut len: u64| -> Result<()> {
             while len > 0 {
+                check_cancel(cancel)?;
                 let take = len.min(MAX_DISCARD_BYTES);
                 dst.discard_inner(off, take, false)?;
                 off += take;
@@ -888,11 +968,19 @@ impl BlockStore {
 
         let mut g = 0u64;
         while g < n_groups {
+            check_cancel(cancel)?;
+            // Take min across both src and dst so stale non-zero groups in dst over a sparse hole
+            // in src are still discarded rather than skipped.
+            let Some(next_g) = min_opt(self.next_l1_data_group(g)?, dst.next_l1_data_group(g)?) else {
+                break;
+            };
+            g = next_g;
             let chunk = (n_groups - g).min(256) as u32;
             let src_l1 = self.read_hash_range(1, g, chunk)?;
             let dst_l1 = dst.read_hash_range(1, g, chunk)?;
             let mut gi = 0usize;
             while gi < src_l1.len() {
+                check_cancel(cancel)?;
                 let sh = src_l1[gi];
                 let dh = dst_l1[gi];
                 if sh == dh {
@@ -918,6 +1006,7 @@ impl BlockStore {
 
                 let mut i = 0usize;
                 while i < src_l0.len() {
+                    check_cancel(cancel)?;
                     if src_l0[i] == HASH_ZERO {
                         let mut z_off: Option<(u64, u64)> = None;
                         while i < src_l0.len() && src_l0[i] == HASH_ZERO {
@@ -955,6 +1044,7 @@ impl BlockStore {
             }
             g += chunk as u64;
         }
+        check_cancel(cancel)?;
         dst.checkpoint()
     }
 
@@ -974,12 +1064,36 @@ impl BlockStore {
         let mut report = BlockVerifyReport::default();
         let n_blocks = self.block_count();
         let n_groups = self.group_count();
-        let gb = self.group_blocks as u64;
+        let gb = u64::from(self.group_blocks);
+        let group_l0_bytes = gb * HASH_LEN as u64;
+        let l0_file_len = HEADER_LEN as u64 + n_blocks * HASH_LEN as u64;
+        let l1_file_len = HEADER_LEN as u64 + n_groups * HASH_LEN as u64;
 
         let mut l0_chunk = Vec::new();
         let mut l1_chunk = Vec::new();
         let mut g = 0u64;
         while g < n_groups {
+            // Take the minimum across BOTH `hashes.l1` and `hashes` (aligned DOWN to group
+            // boundaries) so a corrupt non-zero entry in either manifest over a sparse hole in the
+            // other is never skipped.
+            let next_l1 = seek_data_offset(&self.hashes_l1, HEADER_LEN as u64 + g * HASH_LEN as u64, l1_file_len)?
+                .map(|pos| (pos - HEADER_LEN as u64) / HASH_LEN as u64);
+            let next_l0 = seek_data_offset(&self.hashes, HEADER_LEN as u64 + g * group_l0_bytes, l0_file_len)?
+                .map(|pos| (pos - HEADER_LEN as u64) / group_l0_bytes);
+            let Some(next_g) = min_opt(next_l1, next_l0) else {
+                report.groups_checked += n_groups - g;
+                if mode == VerifyMode::Metadata {
+                    report.zero_blocks += n_blocks - g * gb;
+                }
+                break;
+            };
+            if next_g > g {
+                report.groups_checked += next_g - g;
+                if mode == VerifyMode::Metadata {
+                    report.zero_blocks += (next_g * gb).min(n_blocks) - g * gb;
+                }
+                g = next_g;
+            }
             let chunk_groups = (n_groups - g).min(VERIFY_L1_CHUNK_GROUPS);
             let start_b = g * gb;
             let end_b = ((g + chunk_groups) * gb).min(n_blocks);
@@ -1087,22 +1201,43 @@ impl BlockStore {
         l0_buf: &mut Vec<u8>,
         report: &mut BlockVerifyReport,
     ) -> Result<()> {
+        let end_off = HEADER_LEN as u64 + end_block * HASH_LEN as u64;
         let mut b = start_block;
         while b < end_block {
-            let take = (end_block - b).min(VERIFY_HOLE_L0_CHUNK);
-            l0_buf.resize(take as usize * HASH_LEN, 0);
-            pread_exact(&self.hashes, HEADER_LEN as u64 + b * HASH_LEN as u64, l0_buf)?;
-            for (i, h) in l0_buf.as_chunks::<HASH_LEN>().0.iter().enumerate() {
-                report.blocks_checked += 1;
-                report.zero_blocks += 1;
-                if *h != HASH_ZERO {
-                    report.data_mismatch_count += 1;
-                    if report.data_mismatches.len() < MAX_VERIFY_MISMATCHES {
-                        report.data_mismatches.push(b + i as u64);
+            let cur_off = HEADER_LEN as u64 + b * HASH_LEN as u64;
+            let Some(pos) = seek_data_offset(&self.hashes, cur_off, end_off)? else {
+                let skipped = end_block - b;
+                report.blocks_checked += skipped;
+                report.zero_blocks += skipped;
+                break;
+            };
+            // Align DOWN to the enclosing L0 entry boundary so a non-zero hash at the start of an
+            // allocated manifest extent over a data hole is never skipped.
+            let next_b = (pos - HEADER_LEN as u64) / HASH_LEN as u64;
+            if next_b > b {
+                let skipped = next_b - b;
+                report.blocks_checked += skipped;
+                report.zero_blocks += skipped;
+                b = next_b;
+            }
+            let hole_pos = seek_hole_offset(&self.hashes, pos, end_off)?;
+            let extent_end_b = ((hole_pos - HEADER_LEN as u64).div_ceil(HASH_LEN as u64)).min(end_block);
+            while b < extent_end_b {
+                let take = (extent_end_b - b).min(VERIFY_HOLE_L0_CHUNK);
+                l0_buf.resize(take as usize * HASH_LEN, 0);
+                pread_exact(&self.hashes, HEADER_LEN as u64 + b * HASH_LEN as u64, l0_buf)?;
+                for (i, h) in l0_buf.as_chunks::<HASH_LEN>().0.iter().enumerate() {
+                    report.blocks_checked += 1;
+                    report.zero_blocks += 1;
+                    if *h != HASH_ZERO {
+                        report.data_mismatch_count += 1;
+                        if report.data_mismatches.len() < MAX_VERIFY_MISMATCHES {
+                            report.data_mismatches.push(b + i as u64);
+                        }
                     }
                 }
+                b += take;
             }
-            b += take;
         }
         Ok(())
     }
@@ -1447,6 +1582,118 @@ fn file_len(f: &File) -> io::Result<u64> {
     }
 }
 
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+fn seek_data_offset(file: &File, offset: u64, file_len: u64) -> io::Result<Option<u64>> {
+    if offset >= file_len {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::SeekFrom;
+        use rustix::io::Errno;
+
+        match rustix::fs::seek(file, SeekFrom::Data(offset)) {
+            Ok(pos) if pos >= file_len => Ok(None),
+            Ok(pos) => Ok(Some(pos.max(offset))),
+            Err(Errno::NXIO) => Ok(None),
+            Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => Ok(Some(offset)),
+            Err(e) => Err(e.into()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(Some(offset))
+    }
+}
+
+fn seek_hole_offset(file: &File, offset: u64, file_len: u64) -> io::Result<u64> {
+    if offset >= file_len {
+        return Ok(file_len);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::SeekFrom;
+        use rustix::io::Errno;
+
+        match rustix::fs::seek(file, SeekFrom::Hole(offset)) {
+            Ok(pos) if pos <= offset => Ok(file_len),
+            Ok(pos) => Ok(pos.min(file_len)),
+            Err(Errno::NXIO | Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => Ok(file_len),
+            Err(e) => Err(e.into()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(file_len)
+    }
+}
+
+fn zero_file_range_sparse(file: &File, start: u64, end: u64, cancel: Option<&AtomicBool>) -> Result<()> {
+    let mut off = start;
+    let mut zero_buf = Vec::new();
+    while off < end {
+        check_cancel(cancel)?;
+        let Some(pos) = seek_data_offset(file, off, end)? else {
+            break;
+        };
+        let hole_pos = seek_hole_offset(file, pos, end)?;
+        let mut cur = pos;
+        while cur < hole_pos {
+            check_cancel(cancel)?;
+            let len = (hole_pos - cur).min(MAX_DISCARD_BYTES);
+            #[cfg(target_os = "linux")]
+            let punched = {
+                use rustix::fs::FallocateFlags;
+                use rustix::io::Errno;
+                loop {
+                    match rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, cur, len)
+                    {
+                        Ok(()) => break true,
+                        Err(Errno::INTR) => continue,
+                        Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => break false,
+                        Err(e) => return Err(Error::Io(e.into())),
+                    }
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let punched = false;
+
+            if !punched {
+                if zero_buf.is_empty() {
+                    zero_buf.resize(64 * 1024, 0);
+                }
+                let mut rem = len;
+                let mut w_off = cur;
+                while rem > 0 {
+                    check_cancel(cancel)?;
+                    let take = rem.min(zero_buf.len() as u64) as usize;
+                    pwrite_all(file, w_off, &zero_buf[..take])?;
+                    w_off += take as u64;
+                    rem -= take as u64;
+                }
+            }
+            cur += len;
+        }
+        off = hole_pos;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1556,7 +1803,7 @@ mod tests {
         assert_eq!(resumed.read_hash_range(1, 0, 1).unwrap()[0], l1_orig[0]);
 
         // Rebuilding L1 from L0 eliminates the stale L1 entry so resync sees the true L0 state.
-        resumed.rebuild_l1_from_l0().unwrap();
+        resumed.rebuild_l1_from_l0(None).unwrap();
         assert_eq!(resumed.read_hash_range(1, 0, 2).unwrap(), l1_updated);
     }
 
@@ -1580,7 +1827,7 @@ mod tests {
 
         let mut ro_src = BlockStore::open_path(src_dir.path(), true, None).unwrap();
         let mut dst = BlockStore::open_path(dst_dir.path(), false, Some((0, bs))).unwrap();
-        ro_src.copy_to(&mut dst).unwrap();
+        ro_src.copy_to(&mut dst, None).unwrap();
 
         assert_eq!(dst.logical_size(), size);
         assert_eq!(dst.read_hash_range(0, 0, 19).unwrap(), ro_src.read_hash_range(0, 0, 19).unwrap());
@@ -1634,7 +1881,7 @@ mod tests {
         let data_path = dir.path().join("data");
         std::fs::OpenOptions::new().write(true).open(&data_path).unwrap().set_len(bs as u64 + 700).unwrap();
         let mut resumed = BlockStore::open_path(dir.path(), false, None).unwrap();
-        resumed.rebuild_l1_from_l0().unwrap();
+        resumed.rebuild_l1_from_l0(None).unwrap();
         assert_eq!(std::fs::metadata(&data_path).unwrap().len(), size);
         let mut expect_b1 = vec![0u8; bs as usize];
         expect_b1[..700].fill(0x22);
@@ -1647,7 +1894,7 @@ mod tests {
         // Crash leaving `data` longer than `l0_hdr.logical_size` (e.g. mid-shrink before data truncate).
         std::fs::OpenOptions::new().write(true).open(&data_path).unwrap().set_len(size + bs as u64).unwrap();
         let mut resumed2 = BlockStore::open_path(dir.path(), false, None).unwrap();
-        resumed2.rebuild_l1_from_l0().unwrap();
+        resumed2.rebuild_l1_from_l0(None).unwrap();
         assert_eq!(std::fs::metadata(&data_path).unwrap().len(), size);
     }
 
@@ -1721,7 +1968,7 @@ mod tests {
 
         assert!(matches!(BlockStore::open_path(dir.path(), true, None), Err(Error::Corrupt(_))));
         let mut rw = BlockStore::open_path(dir.path(), false, None).unwrap();
-        rw.rebuild_l1_from_l0().unwrap();
+        rw.rebuild_l1_from_l0(None).unwrap();
         assert_eq!(std::fs::metadata(&data_path).unwrap().len(), orig_size);
         assert_eq!(std::fs::metadata(&hashes_path).unwrap().len(), (HEADER_LEN + 3 * HASH_LEN) as u64);
         let mut out = Vec::new();
@@ -1740,7 +1987,7 @@ mod tests {
 
         assert!(matches!(BlockStore::open_path(dir.path(), true, None), Err(Error::Corrupt(_))));
         let mut rw2 = BlockStore::open_path(dir.path(), false, None).unwrap();
-        rw2.rebuild_l1_from_l0().unwrap();
+        rw2.rebuild_l1_from_l0(None).unwrap();
         assert_eq!(std::fs::metadata(&data_path).unwrap().len(), shrunk_size);
         assert_eq!(std::fs::metadata(&hashes_path).unwrap().len(), (HEADER_LEN + 2 * HASH_LEN) as u64);
         let h_shrunk_b1 = canonical_hash(&b1[..500]);
@@ -1924,7 +2171,7 @@ mod tests {
         dst.write_extent(bs as u64 * 17, &stale, &[h_stale]).unwrap();
         dst.checkpoint().unwrap();
 
-        src.copy_to(&mut dst).unwrap();
+        src.copy_to(&mut dst, None).unwrap();
         assert!(!dst.header_dirty);
         let dst_rep = dst.verify(VerifyMode::FullData).unwrap();
         assert_eq!(dst_rep, src_rep);
@@ -1934,5 +2181,165 @@ mod tests {
         drop(dst);
         let mut ro_dst = BlockStore::open_path(dst_dir.path(), true, None).unwrap();
         assert_eq!(ro_dst.verify(VerifyMode::FullData).unwrap(), src_rep);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_sparse_store_copy_rebuild_verify_and_min_corruption() {
+        use crate::hash::DEFAULT_BLOCK_SIZE;
+        use std::time::{Duration, Instant};
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let bs = DEFAULT_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        // 1 TiB logical size: 16,777,216 blocks and 1,048,576 L1 groups.
+        let size: u64 = 1u64 << 40;
+        let n_blocks = size / u64::from(bs);
+        let n_groups = n_blocks / u64::from(GROUP_BLOCKS);
+
+        let mut src = BlockStore::open_path(src_dir.path(), false, Some((size, bs))).unwrap();
+        let b_first = vec![0xA5u8; bs_u];
+        let b_last = vec![0x5Au8; bs_u];
+        let h_first = canonical_hash(&b_first);
+        let h_last = canonical_hash(&b_last);
+        src.write_extent(0, &b_first, &[h_first]).unwrap();
+        src.write_extent((n_blocks - 1) * u64::from(bs), &b_last, &[h_last]).unwrap();
+        src.checkpoint().unwrap();
+
+        let jumped = src.next_l1_data_group(256).unwrap().expect("last group must be found");
+        assert!(jumped > 256 && jumped < n_groups, "expected sparse jump near tail, got {jumped}");
+
+        let mut dst = BlockStore::open_path(dst_dir.path(), false, Some((0, bs))).unwrap();
+        let t0 = Instant::now();
+        src.copy_to(&mut dst, None).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "sparse 1 TiB copy_to took {:?}", t0.elapsed());
+
+        let mut out = Vec::new();
+        assert_eq!(dst.read_block(0, &mut out).unwrap(), h_first);
+        assert_eq!(out, b_first);
+        assert_eq!(dst.read_block(n_blocks - 1, &mut out).unwrap(), h_last);
+        assert_eq!(out, b_last);
+        assert_eq!(dst.read_block(n_blocks / 2, &mut out).unwrap(), HASH_ZERO);
+
+        let t0 = Instant::now();
+        dst.rebuild_l1_from_l0(None).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "sparse 1 TiB rebuild_l1_from_l0 took {:?}", t0.elapsed());
+
+        let t0 = Instant::now();
+        let meta = dst.verify(VerifyMode::Metadata).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "sparse 1 TiB verify(Metadata) took {:?}", t0.elapsed());
+        assert!(meta.is_ok(), "{meta:?}");
+        assert_eq!(meta.groups_checked, n_groups);
+        assert_eq!(meta.allocated_blocks, 2);
+        assert_eq!(meta.zero_blocks, n_blocks - 2);
+
+        let t0 = Instant::now();
+        let full = dst.verify(VerifyMode::FullData).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "sparse 1 TiB verify(FullData) took {:?}", t0.elapsed());
+        assert!(full.is_ok(), "{full:?}");
+        assert_eq!(full.blocks_checked, n_blocks);
+        assert_eq!(full.allocated_blocks, 2);
+        assert_eq!(full.zero_blocks, n_blocks - 2);
+
+        // Corrupt a non-zero hashes.l1 entry over a sparse hashes hole: min() must catch it.
+        let mid_g = n_groups / 2;
+        {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(dst_dir.path().join("hashes.l1")).unwrap();
+            pwrite_all(&f, HEADER_LEN as u64 + mid_g * HASH_LEN as u64, &[0xCC; HASH_LEN]).unwrap();
+        }
+        let t0 = Instant::now();
+        let r = dst.verify(VerifyMode::Metadata).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(r.l1_mismatch_count, 1);
+        assert_eq!(r.l1_mismatches, vec![mid_g]);
+
+        // rebuild_l1_from_l0 must wipe that stray L1 garbage sparsely in < 1s.
+        let t0 = Instant::now();
+        dst.rebuild_l1_from_l0(None).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(dst.verify(VerifyMode::Metadata).unwrap().is_ok());
+
+        // Corrupt a non-zero hashes (L0) entry over a sparse hashes.l1 hole: min() must catch it.
+        let mid_g2 = n_groups / 3;
+        let bad_blk = mid_g2 * u64::from(GROUP_BLOCKS) + 5;
+        {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(dst_dir.path().join("hashes")).unwrap();
+            pwrite_all(&f, HEADER_LEN as u64 + bad_blk * HASH_LEN as u64, &[0xDD; HASH_LEN]).unwrap();
+        }
+        let t0 = Instant::now();
+        let r = dst.verify(VerifyMode::Metadata).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(r.l1_mismatch_count, 1);
+        assert_eq!(r.l1_mismatches, vec![mid_g2]);
+        let r_full = dst.verify(VerifyMode::FullData).unwrap();
+        assert_eq!(r_full.data_mismatch_count, 1);
+        assert_eq!(r_full.data_mismatches, vec![bad_blk]);
+
+        // Truncating data far below logical_size must zero sparse L0 entries in < 1s.
+        {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(dst_dir.path().join("data")).unwrap();
+            f.set_len(u64::from(bs)).unwrap();
+        }
+        let t0 = Instant::now();
+        dst.rebuild_l1_from_l0(None).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        let rep = dst.verify(VerifyMode::FullData).unwrap();
+        assert!(rep.is_ok(), "{rep:?}");
+        assert_eq!(rep.allocated_blocks, 1);
+        assert_eq!(dst.read_block(n_blocks - 1, &mut out).unwrap(), HASH_ZERO);
+    }
+
+    #[test]
+    fn copy_to_and_rebuild_l1_honor_cancel_and_discard_stale_dst_over_src_hole() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        // 512 groups spans multiple 4 KiB pages in both `hashes` and `hashes.l1`.
+        let n_groups = 512u64;
+        let size = n_groups * u64::from(GROUP_BLOCKS) * u64::from(bs);
+
+        let mut src = BlockStore::open_path(src_dir.path(), false, Some((size, bs))).unwrap();
+        let b0 = vec![0x11u8; bs_u];
+        let h0 = canonical_hash(&b0);
+        src.write_extent(0, &b0, &[h0]).unwrap();
+        src.checkpoint().unwrap();
+
+        let mut dst = BlockStore::open_path(dst_dir.path(), false, Some((size, bs))).unwrap();
+        let stale_blk = 400u64 * u64::from(GROUP_BLOCKS) + 3;
+        let stale = vec![0xEEu8; bs_u];
+        dst.write_extent(stale_blk * u64::from(bs), &stale, &[canonical_hash(&stale)]).unwrap();
+        dst.checkpoint().unwrap();
+
+        // Pre-cancelled copy_to and rebuild_l1_from_l0 return Error::Cancelled immediately.
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(src.copy_to(&mut dst, Some(&cancelled)), Err(Error::Cancelled)));
+        assert!(matches!(dst.rebuild_l1_from_l0(Some(&cancelled)), Err(Error::Cancelled)));
+
+        // Uncancelled copy_to must still discard dst's stale block at group 400 even though src
+        // has a sparse hole there.
+        src.copy_to(&mut dst, None).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(dst.read_block(0, &mut out).unwrap(), h0);
+        assert_eq!(dst.read_block(stale_blk, &mut out).unwrap(), HASH_ZERO);
+        assert!(dst.verify(VerifyMode::FullData).unwrap().is_ok());
+
+        // Asymmetric manifest corruption in group 400 is caught on all platforms.
+        {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(dst_dir.path().join("hashes.l1")).unwrap();
+            pwrite_all(&f, HEADER_LEN as u64 + 400 * HASH_LEN as u64, &[0xAB; HASH_LEN]).unwrap();
+        }
+        let r = dst.verify(VerifyMode::Metadata).unwrap();
+        assert_eq!(r.l1_mismatches, vec![400]);
+        dst.rebuild_l1_from_l0(None).unwrap();
+        assert!(dst.verify(VerifyMode::Metadata).unwrap().is_ok());
+
+        {
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(dst_dir.path().join("hashes")).unwrap();
+            pwrite_all(&f, HEADER_LEN as u64 + stale_blk * HASH_LEN as u64, &[0xCD; HASH_LEN]).unwrap();
+        }
+        let r = dst.verify(VerifyMode::Metadata).unwrap();
+        assert_eq!(r.l1_mismatches, vec![400]);
     }
 }

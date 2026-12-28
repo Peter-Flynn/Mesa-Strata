@@ -610,7 +610,7 @@ pub enum BlockRebaseState {
 }
 
 /// Read-only inspection of `strata:rebase:<source>` on `<client>/blk` against an already-loaded
-/// `SourceSet` (zero ZFS property mutations). Shared by `check_block_head_of` and `open_block_write`
+/// `SourceSet` (zero ZFS property mutations). Shared by `check_block_head_of` and `try_open_block_write`
 /// so both report identical effective head state.
 pub fn inspect_block_rebase(zfs: &dyn Zfs, client_blk: &str, set: &SourceSet) -> Result<BlockRebaseState, ZfsError> {
     let Some((recorded, origin_snap)) = read_block_rebase(zfs, client_blk, &set.source)? else {
@@ -1089,6 +1089,7 @@ fn open_writable_store(
     geom: BlockGeometry,
     label: &str,
     rebuild_l1: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<BlockStore, OpenStoreError> {
     let mut store = match BlockStore::open_at(dir_fd, false, Some((geom.size_bytes, geom.block_size))) {
         Ok(s) => s,
@@ -1106,7 +1107,7 @@ fn open_writable_store(
         return Err(OpenStoreError::Conflict(format!("{label} uses block_size {actual}, got {}", geom.block_size)));
     }
     if rebuild_l1 {
-        match store.rebuild_l1_from_l0() {
+        match store.rebuild_l1_from_l0(cancel) {
             Ok(()) => {}
             Err(e @ (strata_blockio::Error::Corrupt(_) | strata_blockio::Error::InvalidHeader(_))) => {
                 return Err(OpenStoreError::Corrupt(e));
@@ -1169,9 +1170,12 @@ impl PendingBlockRebase {
                     false,
                     Some((src_store.logical_size(), src_store.block_size())),
                 )?;
-                src_store.copy_to(&mut dst_store)?;
+                src_store.copy_to(&mut dst_store, cancel)?;
                 (dst_dir_fd, dst_store)
             };
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(BlockOpenError::Internal(anyhow::anyhow!("rebase materialization cancelled")));
+            }
             // Snapshot `@ckpt-0` right after `copy_to` and before setting `strata:in_progress`
             // so a crash before the first checkpoint rolls back to the copied base instead of
             // destroying and re-copying the sibling.
@@ -1213,6 +1217,7 @@ pub fn finish_rebased_block_resize(opened: &mut OpenedBlockWrite, target_size: u
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn try_open_block_write(
     zfs: &dyn Zfs,
     mount: &MountClient,
@@ -1221,6 +1226,7 @@ pub fn try_open_block_write(
     source: &str,
     geom: BlockGeometry,
     preloaded: Option<SourceSet>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<BlockWriteOpen, BlockOpenError> {
     let ctx = prepare_blk_write_ctx(zfs, cfg, client, source, false, preloaded)?;
     let label = format!("source {source}");
@@ -1244,7 +1250,7 @@ pub fn try_open_block_write(
             }
             let dir_fd = mount.mount_open(zfs, &ip_ds, false)?;
             // Unconditionally rebuild L1 from L0 after a crash as defense-in-depth.
-            match open_writable_store(dir_fd.as_fd(), geom, &label, true) {
+            match open_writable_store(dir_fd.as_fd(), geom, &label, true, cancel) {
                 Ok(store) => {
                     let rebase_pending = ctx.pending_rebase.is_some();
                     let head = match ctx.pending_rebase {
@@ -1316,7 +1322,7 @@ pub fn try_open_block_write(
         // Mark strata:in_progress before modifying any backing file so a crash always triggers
         // rollback + rebuild_l1_from_l0().
         zfs.set_props(&target_ds, &[(IN_PROGRESS_PROP, ctx.next_gen_s.as_str())])?;
-        let store = match open_writable_store(dir_fd.as_fd(), geom, &label, false) {
+        let store = match open_writable_store(dir_fd.as_fd(), geom, &label, false, cancel) {
             Ok(s) => s,
             Err(OpenStoreError::Conflict(m)) => return Err(BlockOpenError::Conflict(m)),
             Err(OpenStoreError::Corrupt(e) | OpenStoreError::Other(e)) => return Err(e.into()),
@@ -1341,7 +1347,8 @@ pub fn try_open_block_write(
     }))
 }
 
-pub fn open_block_write(
+#[cfg(test)]
+pub(crate) fn open_block_write(
     zfs: &dyn Zfs,
     mount: &MountClient,
     cfg: &ServerConfig,
@@ -1350,7 +1357,7 @@ pub fn open_block_write(
     geom: BlockGeometry,
     preloaded: Option<SourceSet>,
 ) -> Result<OpenedBlockWrite, BlockOpenError> {
-    match try_open_block_write(zfs, mount, cfg, client, source, geom, preloaded)? {
+    match try_open_block_write(zfs, mount, cfg, client, source, geom, preloaded, None)? {
         BlockWriteOpen::Opened(opened) => Ok(opened),
         BlockWriteOpen::NeedsRebase(pending) => {
             let mut opened = pending.materialize(zfs, mount, cfg, None)?;
@@ -1459,10 +1466,13 @@ impl PendingDiskRebase {
                         false,
                         Some((src_store.logical_size(), src_store.block_size())),
                     )?;
-                    src_store.copy_to(&mut dst_store)?;
+                    src_store.copy_to(&mut dst_store, cancel)?;
                     dst_store.set_writable(false)?;
                 }
                 baseline_snaps.push(full(&dst_part_ds, &ckpt_snapshot_name(0)));
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(BlockOpenError::Internal(anyhow::anyhow!("rebase materialization cancelled")));
             }
             // Atomically snapshot `<disk>.g<N>@ckpt-0` + every copied child `@ckpt-0` strictly
             // before setting `strata:in_progress` so crash-resume rolls unstarted copied
@@ -1643,7 +1653,8 @@ pub fn try_open_disk_write(
     }))
 }
 
-pub fn open_disk_write(
+#[cfg(test)]
+pub(crate) fn open_disk_write(
     zfs: &dyn Zfs,
     mount: &MountClient,
     cfg: &ServerConfig,
@@ -1669,6 +1680,7 @@ pub fn open_disk_part_write(
     geom: BlockGeometry,
     resumed_in_progress: bool,
     rebase_pending: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(OwnedFd, BlockStore, bool), BlockOpenError> {
     let part_ds = format!("{parent_ds}/{part}");
     check_part_ds_len(&part_ds).map_err(BlockOpenError::BadRequest)?;
@@ -1690,7 +1702,7 @@ pub fn open_disk_part_write(
 
     let label = format!("partition {source}/{part}");
     let dir_fd = mount.mount_open(zfs, &part_ds, false)?;
-    match open_writable_store(dir_fd.as_fd(), geom, &label, has_ckpt || resumed_in_progress) {
+    match open_writable_store(dir_fd.as_fd(), geom, &label, has_ckpt || resumed_in_progress, cancel) {
         Ok(store) => Ok((dir_fd, store, has_ckpt)),
         Err(OpenStoreError::Conflict(m)) => Err(BlockOpenError::Conflict(m)),
         Err(OpenStoreError::Other(e)) => Err(e.into()),
@@ -1708,7 +1720,7 @@ pub fn open_disk_part_write(
             rollback_block_member(zfs, mount, &part_ds, true)?;
             ensure_blk_dataset(zfs, cfg, client, source, &part_ds, false)?;
             let dir_fd = mount.mount_open(zfs, &part_ds, false)?;
-            let store = match open_writable_store(dir_fd.as_fd(), geom, &label, false) {
+            let store = match open_writable_store(dir_fd.as_fd(), geom, &label, false, cancel) {
                 Ok(s) => s,
                 Err(OpenStoreError::Conflict(m)) => return Err(BlockOpenError::Conflict(m)),
                 Err(OpenStoreError::Corrupt(e)) => {
@@ -2011,10 +2023,21 @@ mod tests {
 
         fn write_part_block0(&self, source: &str, ds: &str, part: &str, geom: BlockGeometry, data: &[u8]) {
             let h = strata_blockio::hash::canonical_hash(data);
-            let (fd, mut st, ip) =
-                open_disk_part_write(&self.z, &self.mount, &self.cfg, "nas", source, ds, part, geom, false, false)
-                    .ok()
-                    .unwrap();
+            let (fd, mut st, ip) = open_disk_part_write(
+                &self.z,
+                &self.mount,
+                &self.cfg,
+                "nas",
+                source,
+                ds,
+                part,
+                geom,
+                false,
+                false,
+                None,
+            )
+            .ok()
+            .unwrap();
             assert!(!ip);
             st.write_extent(0, data, &[h]).unwrap();
             st.checkpoint().unwrap();
@@ -2510,27 +2533,30 @@ mod tests {
         // - p2_os: modified without checkpoint (must roll back to committed @g1).
         // - p3_tmp: newly created 0-snapshot child (must be destroyed on resume).
         let d2 = open_disk_write(&env.z, &env.mount, &env.cfg, "nas", "sysdisk", None).ok().unwrap();
-        let (p1_fd, mut p1, _) =
-            open_disk_part_write(&env.z, &env.mount, &env.cfg, "nas", "sysdisk", &ds1, "p1_esp", geom, false, false)
-                .ok()
-                .unwrap();
+        let (p1_fd, mut p1, _) = open_disk_part_write(
+            &env.z, &env.mount, &env.cfg, "nas", "sysdisk", &ds1, "p1_esp", geom, false, false, None,
+        )
+        .ok()
+        .unwrap();
         p1.write_extent(0, &b_ckpt, &[h_ckpt]).unwrap();
         p1.checkpoint().unwrap();
         take_ckpt_snapshot(&env.z, &format!("{ds1}/p1_esp")).unwrap();
         p1.write_extent(4096, &b_dirty, &[h_dirty]).unwrap();
         drop((p1, p1_fd));
 
-        let (p2_fd, mut p2, _) =
-            open_disk_part_write(&env.z, &env.mount, &env.cfg, "nas", "sysdisk", &ds1, "p2_os", geom, false, false)
-                .ok()
-                .unwrap();
+        let (p2_fd, mut p2, _) = open_disk_part_write(
+            &env.z, &env.mount, &env.cfg, "nas", "sysdisk", &ds1, "p2_os", geom, false, false, None,
+        )
+        .ok()
+        .unwrap();
         p2.write_extent(0, &b_dirty, &[h_dirty]).unwrap();
         drop((p2, p2_fd));
 
-        let (p3_fd, mut p3, _) =
-            open_disk_part_write(&env.z, &env.mount, &env.cfg, "nas", "sysdisk", &ds1, "p3_tmp", geom, false, false)
-                .ok()
-                .unwrap();
+        let (p3_fd, mut p3, _) = open_disk_part_write(
+            &env.z, &env.mount, &env.cfg, "nas", "sysdisk", &ds1, "p3_tmp", geom, false, false, None,
+        )
+        .ok()
+        .unwrap();
         p3.write_extent(0, &b_dirty, &[h_dirty]).unwrap();
         drop((p3, p3_fd));
         drop(d2);
@@ -2552,6 +2578,7 @@ mod tests {
             geom,
             resumed.resumed_in_progress,
             resumed.rebase_pending,
+            None,
         )
         .ok()
         .unwrap();
@@ -2571,6 +2598,7 @@ mod tests {
             geom,
             resumed.resumed_in_progress,
             resumed.rebase_pending,
+            None,
         )
         .ok()
         .unwrap();
@@ -2609,6 +2637,7 @@ mod tests {
             geom,
             false,
             rb.rebase_pending,
+            None,
         )
         .ok()
         .unwrap();
@@ -2628,6 +2657,7 @@ mod tests {
             geom,
             false,
             rb.rebase_pending,
+            None,
         )
         .ok()
         .unwrap();
@@ -2735,6 +2765,7 @@ mod tests {
             geom,
             rb.resumed_in_progress,
             rb.rebase_pending,
+            None,
         )
         .ok()
         .unwrap();
@@ -2756,6 +2787,7 @@ mod tests {
             geom,
             rb.resumed_in_progress,
             rb.rebase_pending,
+            None,
         )
         .ok()
         .unwrap();
@@ -2784,6 +2816,7 @@ mod tests {
             geom,
             resumed.resumed_in_progress,
             resumed.rebase_pending,
+            None,
         )
         .ok()
         .unwrap();
@@ -2803,6 +2836,7 @@ mod tests {
             geom,
             resumed.resumed_in_progress,
             resumed.rebase_pending,
+            None,
         )
         .ok()
         .unwrap();
@@ -2827,6 +2861,7 @@ mod tests {
                 geom,
                 resumed.resumed_in_progress,
                 resumed.rebase_pending,
+                None,
             ),
             Err(BlockOpenError::Internal(_))
         ));
@@ -2915,10 +2950,11 @@ mod tests {
             env.z.snapshots(&part_ds, &[]).unwrap().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             vec![s1]
         );
-        let (pfd, mut pst, p_ip) =
-            open_disk_part_write(&env.z, &env.mount, &env.cfg, "nas", "disk1", &disk_ds, "p1_os", geom, false, false)
-                .ok()
-                .unwrap();
+        let (pfd, mut pst, p_ip) = open_disk_part_write(
+            &env.z, &env.mount, &env.cfg, "nas", "disk1", &disk_ds, "p1_os", geom, false, false, None,
+        )
+        .ok()
+        .unwrap();
         assert!(!p_ip);
         assert_eq!(pst.read_block(0, &mut out).unwrap(), h0, "uncommitted g2 write must roll back to g1");
         assert_eq!(out, b0);

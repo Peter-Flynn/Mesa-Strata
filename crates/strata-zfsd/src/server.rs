@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::OFlags;
 use rustix::pipe::PipeFlags;
-use strata_blockio::hash::{HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, valid_block_size};
+use strata_blockio::hash::{HASH_ZERO, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, validate_block_geometry};
 use strata_blockio::pipe::{ReadOp, WriteOp};
 use strata_blockio::store::BlockStore;
 use strata_proto::crypto::{
@@ -59,6 +59,7 @@ pub const MAX_PREAUTH_IPC_CONNS: usize = 64;
 pub const MAX_AUTH_IPC_CONNS: usize = 128;
 pub const MAX_CONNS_PER_CLIENT: usize = 8;
 pub const MAX_REBASE_COPY_WORKERS: usize = 4;
+pub const MAX_REBASE_WORKERS_PER_CLIENT: usize = 1;
 const REBASE_SYNC_WAIT: Duration = Duration::from_secs(2);
 const MAX_CACHED_CLONES: usize = 2;
 const IPC_SEND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -88,6 +89,9 @@ pub struct Server {
     max_conns_per_client: usize,
     client_conns: Arc<Mutex<BTreeMap<String, usize>>>,
     rebase_sem: Arc<ConnSemaphore>,
+    // Held via Arc (not Arc<Server>) by ClientRebaseGuard so background rebase workers never keep
+    // Server alive or deadlock joining themselves in Server::drop.
+    client_rebase_workers: Arc<Mutex<BTreeMap<String, usize>>>,
     rebase_sync_wait: Duration,
     rebase_workers: Mutex<Vec<JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
@@ -112,6 +116,23 @@ struct ClientConnGuard {
 impl Drop for ClientConnGuard {
     fn drop(&mut self) {
         let mut map = self.client_conns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.client) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.client);
+            }
+        }
+    }
+}
+
+struct ClientRebaseGuard {
+    client_rebase_workers: Arc<Mutex<BTreeMap<String, usize>>>,
+    client: String,
+}
+
+impl Drop for ClientRebaseGuard {
+    fn drop(&mut self) {
+        let mut map = self.client_rebase_workers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = map.get_mut(&self.client) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -181,6 +202,7 @@ impl Server {
             max_conns_per_client: max_conns_per_client.max(1),
             client_conns: Arc::new(Mutex::new(BTreeMap::new())),
             rebase_sem: ConnSemaphore::new(MAX_REBASE_COPY_WORKERS),
+            client_rebase_workers: Arc::new(Mutex::new(BTreeMap::new())),
             rebase_sync_wait,
             rebase_workers: Mutex::new(Vec::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -205,6 +227,19 @@ impl Server {
         }
         map.insert(client.to_string(), cur + 1);
         Some(ClientConnGuard { client_conns: self.client_conns.clone(), client: client.to_string() })
+    }
+
+    fn try_acquire_client_rebase(&self, client: &str) -> Option<ClientRebaseGuard> {
+        let mut map = self.client_rebase_workers.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = map.get(client).copied().unwrap_or(0);
+        if cur >= MAX_REBASE_WORKERS_PER_CLIENT {
+            return None;
+        }
+        map.insert(client.to_string(), cur + 1);
+        Some(ClientRebaseGuard {
+            client_rebase_workers: self.client_rebase_workers.clone(),
+            client: client.to_string(),
+        })
     }
 
     fn register_rebase_worker(&self, handle: JoinHandle<()>) {
@@ -1083,6 +1118,19 @@ fn block_reader_thread(
             let mut g = 0u64;
             while g < n_groups {
                 check_cancelled(cancelled)?;
+                let next_g = store.next_l1_data_group(g).map_err(|e| BlockError::from_blockio(&e))?.unwrap_or(n_groups);
+                if next_g > g {
+                    let mut start_off = g * gb * bs_u64;
+                    let end_off = (next_g * gb * bs_u64).min(logical_size);
+                    while start_off < end_off {
+                        check_cancelled(cancelled)?;
+                        let take = (end_off - start_off).min(MAX_DISCARD_BYTES);
+                        batcher.push_discard(start_off, take)?;
+                        start_off += take;
+                    }
+                    g = next_g;
+                    continue;
+                }
                 let chunk = (n_groups - g).min(256) as u32;
                 let l1 = store.read_hash_range(1, g, chunk).map_err(|e| BlockError::from_blockio(&e))?;
                 let mut gi = 0usize;
@@ -1114,12 +1162,44 @@ fn block_reader_thread(
             let same_bs = from_store.block_size() == bs && from_store.group_blocks() == store.group_blocks();
             let from_size = from_store.logical_size();
             let from_blocks = from_store.block_count();
+            let from_groups = from_store.group_count();
             let from_boundary = (from_size != logical_size && from_blocks > 0).then(|| from_blocks - 1);
             let to_boundary = (from_size != logical_size && n_blocks > 0).then(|| n_blocks - 1);
+            let from_boundary_g = from_boundary.map(|b| b / gb);
+            let to_boundary_g = to_boundary.map(|b| b / gb);
 
             let mut g = 0u64;
             while g < n_groups {
                 check_cancelled(cancelled)?;
+                if same_bs && g < from_groups {
+                    // Skip sparse hole spans where both stores are holes (`HASH_ZERO`), clamped to
+                    // `from_groups` (grown trailing blocks must emit `Discard`) and resize boundaries.
+                    let to_next = store.next_l1_data_group(g).map_err(|e| BlockError::from_blockio(&e))?;
+                    let from_next = from_store.next_l1_data_group(g).map_err(|e| BlockError::from_blockio(&e))?;
+                    let mut next_g = match (to_next, from_next) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (Some(a), None) | (None, Some(a)) => a,
+                        (None, None) => n_groups,
+                    };
+                    next_g = next_g.min(from_groups).min(n_groups);
+                    if let Some(bg) = from_boundary_g
+                        && bg >= g
+                    {
+                        next_g = next_g.min(bg);
+                    }
+                    if let Some(bg) = to_boundary_g
+                        && bg >= g
+                    {
+                        next_g = next_g.min(bg);
+                    }
+                    if next_g >= n_groups {
+                        break;
+                    }
+                    if next_g > g {
+                        g = next_g;
+                        continue;
+                    }
+                }
                 let chunk = (n_groups - g).min(256) as u32;
                 let s_l1 = store.read_hash_range(1, g, chunk).map_err(|e| BlockError::from_blockio(&e))?;
                 let f_l1 = if same_bs {
@@ -2238,14 +2318,8 @@ impl Conn {
             let Some(geom) = geometry else {
                 return err(ErrorCode::BadRequest, "block backup requires geometry");
             };
-            if !valid_block_size(geom.block_size) {
-                return err(ErrorCode::BadRequest, format!("invalid block_size {}", geom.block_size));
-            }
-            if geom.size_bytes > MAX_BLOCK_SIZE_BYTES {
-                return err(
-                    ErrorCode::BadRequest,
-                    format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geom.size_bytes),
-                );
+            if let Err(e) = validate_block_geometry(geom.size_bytes, geom.block_size) {
+                return err(ErrorCode::BadRequest, e.to_string());
             }
             let preloaded = match loc {
                 LocatedSource::Block(set) => Some(set),
@@ -2354,6 +2428,9 @@ impl Conn {
         if self.srv.shutdown.load(Ordering::Acquire) {
             return Err(reply_err(ErrorCode::Internal, "server shutting down"));
         }
+        let Some(client_rebase_guard) = self.srv.try_acquire_client_rebase(client) else {
+            return Err(HandleErr::Reply(vec![(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }, None)]));
+        };
         let Some(worker_permit) = self.srv.rebase_sem.try_acquire() else {
             return Err(HandleErr::Reply(vec![(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }, None)]));
         };
@@ -2368,9 +2445,14 @@ impl Conn {
 
         let handle = std::thread::Builder::new()
             .spawn(move || {
-                let _worker_permit = worker_permit;
+                let mut client_rebase_guard = Some(client_rebase_guard);
+                let mut worker_permit = Some(worker_permit);
                 let mut panic_guard = RebasePanicGuard { shared: &shared_w, disarmed: false };
                 let res = work(&*zfs, &mount, &cfg, &shutdown);
+                // Release permits once materialization work finishes so callers woken on
+                // Completed (or retrying after Detached slot release) never observe a stale permit.
+                drop(client_rebase_guard.take());
+                drop(worker_permit.take());
                 let mut g = shared_w.0.lock().unwrap_or_else(|e| e.into_inner());
                 panic_guard.disarmed = true;
                 match *g {
@@ -2436,6 +2518,7 @@ impl Conn {
             &source,
             geom,
             preloaded,
+            Some(&self.srv.shutdown),
         )? {
             BlockWriteOpen::Opened(opened) => (slot, opened),
             BlockWriteOpen::NeedsRebase(pending) => {
@@ -2570,14 +2653,8 @@ impl Conn {
         if !valid_name(&part) {
             return err(ErrorCode::BadRequest, format!("invalid partition name {part:?}"));
         }
-        if !valid_block_size(geometry.block_size) {
-            return err(ErrorCode::BadRequest, format!("invalid block_size {}", geometry.block_size));
-        }
-        if geometry.size_bytes > MAX_BLOCK_SIZE_BYTES {
-            return err(
-                ErrorCode::BadRequest,
-                format!("size_bytes {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}", geometry.size_bytes),
-            );
+        if let Err(e) = validate_block_geometry(geometry.size_bytes, geometry.block_size) {
+            return err(ErrorCode::BadRequest, e.to_string());
         }
         let (source, target_ds, resumed_in_progress, rebase_pending) = {
             let Some(Backup::Disk(db)) = self.backup.as_ref() else { unreachable!() };
@@ -2604,6 +2681,7 @@ impl Conn {
             geometry,
             resumed_in_progress,
             rebase_pending,
+            Some(&self.srv.shutdown),
         ) {
             Ok(v) => v,
             Err(BlockOpenError::Internal(e)) => {
@@ -3004,7 +3082,7 @@ impl Conn {
             log::warn!("{}: client committed generation {generation}, server assigned {next_gen}", bb.target_ds);
         }
         // Ensure a tip `@ckpt-*` snapshot exists before clearing `strata:in_progress` so a crash
-        // before `zfs.snapshot` always triggers rollback on the next `open_block_write`.
+        // before `zfs.snapshot` always triggers rollback on the next `try_open_block_write`.
         let ckpt_snap = match take_ckpt_snapshot(zfs, &bb.target_ds) {
             Ok(s) => s,
             Err(e) => {
@@ -5144,7 +5222,8 @@ mod tests {
         assert!(matches!(retry, ZResp::Ready { server_gen: 2, in_progress: false, .. }), "{retry:?}");
         assert_eq!(rpc(&rw, &ZReq::Abort), ZResp::Ok);
 
-        // 3. Server::Drop joins an active background rebase worker cleanly before returning.
+        // 3. Server::Drop cancels an active background rebase worker cleanly and tears down the
+        //    uncommitted sibling before returning.
         assert_eq!(rpc(&rw, &ZReq::Rebase { source: "blk_drop".into(), snapshot: s1 }), ZResp::Ok);
         arm_gate(false);
         assert_eq!(
@@ -5163,22 +5242,399 @@ mod tests {
         drop(rw);
         rw_t.join().unwrap();
 
+        {
+            let mut g = gate.0.lock().unwrap();
+            while !g.entered {
+                g = gate.1.wait(g).unwrap();
+            }
+        }
         let gate_rel = gate.clone();
         let unblocker = std::thread::spawn(move || {
-            let mut g = gate_rel.0.lock().unwrap();
-            while !g.entered {
-                g = gate_rel.1.wait(g).unwrap();
-            }
             std::thread::sleep(Duration::from_millis(20));
+            let mut g = gate_rel.0.lock().unwrap();
             g.release = true;
             gate_rel.1.notify_all();
         });
+        let t_drop = Instant::now();
         drop(srv);
-        assert_eq!(
-            z.get_prop("tank/strata/nas/blk/blk_drop.g3", IN_PROGRESS_PROP).unwrap().as_deref(),
-            Some("3"),
-            "Server::drop must wait for active rebase worker to finish before returning"
+        assert!(t_drop.elapsed() < Duration::from_secs(2), "Server::drop stalled: {:?}", t_drop.elapsed());
+        assert!(
+            !z.exists("tank/strata/nas/blk/blk_drop.g3").unwrap(),
+            "Server::drop must cancel copy_to and destroy the uncommitted rebase sibling"
         );
         unblocker.join().unwrap();
+    }
+
+    #[test]
+    fn per_client_rebase_cap_allows_other_clients_and_server_drop_aborts_disk_rebase() {
+        #[derive(Default)]
+        struct TargetGate {
+            match_sub: Option<String>,
+            entered: bool,
+            release: bool,
+        }
+
+        struct TargetedGateZfs {
+            inner: Fake,
+            gate: Arc<(Mutex<TargetGate>, Condvar)>,
+        }
+
+        impl ZfsWrap for TargetedGateZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
+            }
+
+            fn clone_snapshot(
+                &self,
+                origin_snap: &str,
+                target_ds: &str,
+                props: &[(&str, &str)],
+            ) -> strata_zfs::Result<()> {
+                let mut g = self.gate.0.lock().unwrap();
+                if g.match_sub.as_deref().is_some_and(|sub| origin_snap.contains(sub)) {
+                    g.entered = true;
+                    self.gate.1.notify_all();
+                    while !g.release {
+                        g = self.gate.1.wait(g).unwrap();
+                    }
+                    *g = TargetGate::default();
+                }
+                drop(g);
+                self.inner.clone_snapshot(origin_snap, target_ds, props)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::open(dir.path().join("zfs")).unwrap();
+        fake.create_pool("tank").unwrap();
+        let gate = Arc::new((Mutex::new(TargetGate::default()), Condvar::new()));
+        let z = Arc::new(WrappedZfs(TargetedGateZfs { inner: fake, gate: gate.clone() }));
+
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/_clones", &[]).unwrap();
+        for client in ["nas", "other"] {
+            for ds in [
+                format!("tank/strata/{client}"),
+                format!("tank/strata/{client}/ds"),
+                format!("tank/strata/{client}/blk"),
+            ] {
+                z.create(&ds, &[]).unwrap();
+            }
+        }
+
+        let geom = BlockGeometry { size_bytes: 4096, block_size: 4096 };
+        let b1 = vec![0x11u8; 4096];
+        let h1 = strata_blockio::hash::canonical_hash(&b1);
+        let b2 = vec![0x22u8; 4096];
+        let h2 = strata_blockio::hash::canonical_hash(&b2);
+        let s1 = server_snapshot_name(1_700_000_000, 1);
+        let s2 = server_snapshot_name(1_700_000_010, 2);
+
+        let seed_blk = |client: &str, name: &str| {
+            let ds = format!("tank/strata/{client}/blk/{name}");
+            z.create(&ds, &[]).unwrap();
+            let dir_p = z.dataset_dir(&ds).unwrap();
+            let mut st = BlockStore::open_path(&dir_p, false, Some((4096, 4096))).unwrap();
+            st.write_extent(0, &b1, &[h1]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            drop(st);
+            z.snapshot(&[full(&ds, &s1)], &[(PROP_GEN, "1"), (PROP_SOURCE, name)]).unwrap();
+            let mut st = BlockStore::open_path(&dir_p, false, None).unwrap();
+            st.write_extent(0, &b2, &[h2]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            drop(st);
+            z.snapshot(&[full(&ds, &s2)], &[(PROP_GEN, "2"), (PROP_SOURCE, name)]).unwrap();
+        };
+
+        seed_blk("nas", "a1");
+        seed_blk("nas", "a2");
+        seed_blk("other", "b1");
+
+        // 2-partition disk source for testing Server::Drop abort mid-disk rebase.
+        let disk_ds = "tank/strata/nas/blk/disk_drop";
+        let layout = br#"{"diskSizeBytes":8192,"partitions":[{"partName":"p1"},{"partName":"p2"}]}"#;
+        z.create(disk_ds, &[(crate::ops::KIND_PROP, crate::ops::KIND_DISK)]).unwrap();
+        std::fs::write(z.dataset_dir(disk_ds).unwrap().join("layout.json"), layout).unwrap();
+        for p in ["p1", "p2"] {
+            let pds = format!("{disk_ds}/{p}");
+            z.create(&pds, &[]).unwrap();
+            let mut st = BlockStore::open_path(&z.dataset_dir(&pds).unwrap(), false, Some((4096, 4096))).unwrap();
+            st.write_extent(0, &b1, &[h1]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+        }
+        z.snapshot(
+            &[full(disk_ds, &s1), full(&format!("{disk_ds}/p1"), &s1), full(&format!("{disk_ds}/p2"), &s1)],
+            &[(PROP_GEN, "1"), (PROP_SOURCE, "disk_drop")],
+        )
+        .unwrap();
+        for p in ["p1", "p2"] {
+            let pds = format!("{disk_ds}/{p}");
+            let mut st = BlockStore::open_path(&z.dataset_dir(&pds).unwrap(), false, None).unwrap();
+            st.write_extent(0, &b2, &[h2]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+        }
+        z.snapshot(
+            &[full(disk_ds, &s2), full(&format!("{disk_ds}/p1"), &s2), full(&format!("{disk_ds}/p2"), &s2)],
+            &[(PROP_GEN, "2"), (PROP_SOURCE, "disk_drop")],
+        )
+        .unwrap();
+
+        let nas_seed = Ed25519Seed::generate();
+        let other_seed = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": dir.path().join("server"),
+            "clients": {
+                "nas": { "publicKeys": [nas_seed.public_key().encode()] },
+                "other": { "publicKeys": [other_seed.public_key().encode()] }
+            }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+
+        let srv = Server::new_with_limits(
+            cfg,
+            z.clone(),
+            Ed25519Seed::generate(),
+            ckeys,
+            MAX_PREAUTH_IPC_CONNS,
+            MAX_AUTH_IPC_CONNS,
+            MAX_CONNS_PER_CLIENT,
+            Duration::from_millis(20),
+        );
+
+        let (nas, nas_t) = spawn_conn(&srv);
+        assert_eq!(auth_on_sock(&nas, "nas", &nas_seed), ZResp::Authenticated { version: 1, role: Role::ReadWrite });
+        let (other, other_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&other, "other", &other_seed),
+            ZResp::Authenticated { version: 1, role: Role::ReadWrite }
+        );
+
+        assert_eq!(rpc(&nas, &ZReq::Rebase { source: "a1".into(), snapshot: s1.clone() }), ZResp::Ok);
+        assert_eq!(rpc(&nas, &ZReq::Rebase { source: "a2".into(), snapshot: s1.clone() }), ZResp::Ok);
+        assert_eq!(rpc(&other, &ZReq::Rebase { source: "b1".into(), snapshot: s1.clone() }), ZResp::Ok);
+
+        // Hold nas/a1 inside its rebase worker.
+        {
+            let mut g = gate.0.lock().unwrap();
+            *g = TargetGate { match_sub: Some("/a1@".into()), entered: false, release: false };
+        }
+        assert_eq!(
+            rpc(
+                &nas,
+                &ZReq::BeginBackup {
+                    source: "a1".into(),
+                    kind: SourceKind::Block,
+                    raw: false,
+                    geometry: Some(geom),
+                    base_gen: None,
+                },
+            ),
+            ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }
+        );
+        {
+            let mut g = gate.0.lock().unwrap();
+            while !g.entered {
+                g = gate.1.wait(g).unwrap();
+            }
+        }
+
+        // Same client attempting a second source rebase must immediately hit per-client cap (Busy).
+        assert_eq!(
+            rpc(
+                &nas,
+                &ZReq::BeginBackup {
+                    source: "a2".into(),
+                    kind: SourceKind::Block,
+                    raw: false,
+                    geometry: Some(geom),
+                    base_gen: None,
+                },
+            ),
+            ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }
+        );
+        assert!(!z.exists("tank/strata/nas/blk/a2.g3").unwrap(), "second worker must not start for capped client");
+
+        // A second client can run its rebase concurrently without being starved by nas.
+        let other_resp = match rpc(
+            &other,
+            &ZReq::BeginBackup {
+                source: "b1".into(),
+                kind: SourceKind::Block,
+                raw: false,
+                geometry: Some(geom),
+                base_gen: None,
+            },
+        ) {
+            ZResp::Busy { .. } => {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while srv.slots.lock().unwrap().contains(&("other".into(), "b1".into())) {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                rpc(
+                    &other,
+                    &ZReq::BeginBackup {
+                        source: "b1".into(),
+                        kind: SourceKind::Block,
+                        raw: false,
+                        geometry: Some(geom),
+                        base_gen: None,
+                    },
+                )
+            }
+            resp => resp,
+        };
+        assert!(matches!(other_resp, ZResp::Ready { server_gen: 2, .. }), "other client blocked: {other_resp:?}");
+        assert_eq!(rpc(&other, &ZReq::Abort), ZResp::Ok);
+
+        // Release nas/a1; once finished, nas/a2 can rebase cleanly.
+        {
+            let mut g = gate.0.lock().unwrap();
+            g.release = true;
+            gate.1.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while srv.slots.lock().unwrap().contains(&("nas".into(), "a1".into())) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let a2_resp = match rpc(
+            &nas,
+            &ZReq::BeginBackup {
+                source: "a2".into(),
+                kind: SourceKind::Block,
+                raw: false,
+                geometry: Some(geom),
+                base_gen: None,
+            },
+        ) {
+            ZResp::Busy { .. } => {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while srv.slots.lock().unwrap().contains(&("nas".into(), "a2".into())) {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                rpc(
+                    &nas,
+                    &ZReq::BeginBackup {
+                        source: "a2".into(),
+                        kind: SourceKind::Block,
+                        raw: false,
+                        geometry: Some(geom),
+                        base_gen: None,
+                    },
+                )
+            }
+            resp => resp,
+        };
+        assert!(matches!(a2_resp, ZResp::Ready { server_gen: 2, .. }), "a2 retry failed: {a2_resp:?}");
+        assert_eq!(rpc(&nas, &ZReq::Abort), ZResp::Ok);
+
+        // Disk rebase paused after p1 copies (at p2 clone_snapshot): Server::drop must abort p2
+        // copy_to promptly and destroy the partial disk sibling without taking @ckpt-0.
+        assert_eq!(rpc(&nas, &ZReq::Rebase { source: "disk_drop".into(), snapshot: s1 }), ZResp::Ok);
+        {
+            let mut g = gate.0.lock().unwrap();
+            *g = TargetGate { match_sub: Some("/disk_drop/p2@".into()), entered: false, release: false };
+        }
+        assert_eq!(
+            rpc(
+                &nas,
+                &ZReq::BeginBackup {
+                    source: "disk_drop".into(),
+                    kind: SourceKind::Disk,
+                    raw: false,
+                    geometry: None,
+                    base_gen: None,
+                },
+            ),
+            ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }
+        );
+        drop((nas, other));
+        nas_t.join().unwrap();
+        other_t.join().unwrap();
+
+        {
+            let mut g = gate.0.lock().unwrap();
+            while !g.entered {
+                g = gate.1.wait(g).unwrap();
+            }
+        }
+        let gate_rel = gate.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let mut g = gate_rel.0.lock().unwrap();
+            g.release = true;
+            gate_rel.1.notify_all();
+        });
+        let t_drop = Instant::now();
+        drop(srv);
+        assert!(t_drop.elapsed() < Duration::from_secs(2), "Server::drop stalled: {:?}", t_drop.elapsed());
+        assert!(
+            !z.exists("tank/strata/nas/blk/disk_drop.g3").unwrap(),
+            "Server::drop must abort disk rebase and destroy the partial sibling"
+        );
+        unblocker.join().unwrap();
+    }
+
+    #[test]
+    fn sparse_delta_block_reader_skips_holes_and_preserves_growth_discards() {
+        let from_dir = tempfile::tempdir().unwrap();
+        let to_dir = tempfile::tempdir().unwrap();
+        let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        let bs_u64 = u64::from(bs);
+        let base_size: u64 = 1u64 << 40; // 1 TiB sparse store
+        let grown_size = base_size + bs_u64;
+        let last_base_blk = base_size / bs_u64 - 1;
+
+        let b0 = vec![0x11u8; bs_u];
+        let b_mid = vec![0x33u8; bs_u];
+        let h0 = strata_blockio::hash::canonical_hash(&b0);
+        let h_mid = strata_blockio::hash::canonical_hash(&b_mid);
+        let mid_blk = (base_size / bs_u64) / 2;
+
+        let mut from_st = BlockStore::open_path(from_dir.path(), false, Some((base_size, bs))).unwrap();
+        from_st.write_extent(0, &b0, &[h0]).unwrap();
+        from_st.checkpoint().unwrap();
+
+        let mut to_st = BlockStore::open_path(to_dir.path(), false, Some((grown_size, bs))).unwrap();
+        to_st.write_extent(0, &b0, &[h0]).unwrap();
+        to_st.write_extent(mid_blk * bs_u64, &b_mid, &[h_mid]).unwrap();
+        to_st.checkpoint().unwrap();
+
+        let t0 = Instant::now();
+        let (handle, pipe_r) = BlockReaderHandle::spawn(to_st, BlockReadPlan::Delta(from_st)).unwrap();
+        let mut r = std::fs::File::from(pipe_r);
+        let mut ops = Vec::new();
+        while let Some(op) = ReadOp::read_from(&mut r).unwrap() {
+            if matches!(op, ReadOp::Done) {
+                break;
+            }
+            ops.push(op);
+        }
+        let (res, _) = handle.join_finish();
+        assert!(res.is_ok(), "{res:?}");
+        assert!(t0.elapsed() < Duration::from_secs(1), "1 TiB sparse delta took {:?}", t0.elapsed());
+
+        // Expect: Extent for changed mid_blk, plus Discard covering the resize boundary and grown
+        // trailing zero block (never skipping past `from_groups` or `from_boundary`).
+        assert_eq!(ops.len(), 2, "unexpected ops: {ops:?}");
+        assert!(
+            matches!(&ops[0], ReadOp::Extent { offset, hashes, data } if *offset == mid_blk * bs_u64 && hashes == &[h_mid] && data == &b_mid),
+            "{:?}",
+            ops[0]
+        );
+        assert!(
+            matches!(&ops[1], ReadOp::Discard { offset, len } if *offset == last_base_blk * bs_u64 && *len == 2 * bs_u64),
+            "{:?}",
+            ops[1]
+        );
     }
 }

@@ -1278,7 +1278,7 @@ mod tests {
         write_layout_atomic(dw.dir_fd.as_fd(), layout).unwrap();
         for part in ["p1_esp", "p2_os"] {
             let (pfd, mut pstore, _) =
-                open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &dw.target_ds, part, geom, false, false)
+                open_disk_part_write(&z, &mount, &cfg, "nas", "sysdisk", &dw.target_ds, part, geom, false, false, None)
                     .ok()
                     .unwrap();
             pstore.write_extent(0, &b0, &[h0]).unwrap();
