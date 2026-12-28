@@ -16,12 +16,9 @@ use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use strata_blockio::restore::RestoreTarget;
 
-use crate::cbt_ioctl::{STRATA_STORE_PAGE_SIZE, store_slot_header_offsets};
-use crate::gpt::read_partition_layout;
-use crate::layout::{
-    DiskLayout, MAX_PHYSICAL_SECTOR_SIZE, PartitionRecord, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID,
-    valid_logical_sector_size,
-};
+use crate::cbt_ioctl::{STRATA_STORE_PAGE_SIZE, slot_header_needs_invalidation, store_slot_header_offsets};
+use crate::gpt::{GptCbtStorePartition, read_partition_layout, scan_gpt_cbt_store_partitions};
+use crate::layout::{DiskLayout, MAX_PHYSICAL_SECTOR_SIZE, PartitionRecord, valid_logical_sector_size};
 use crate::plan::{
     PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, ZERO_CHUNK, gpt_wipe_ranges, write_layout_tables,
 };
@@ -443,10 +440,10 @@ fn read_trimmed_u64(path: &Path) -> Option<u64> {
     read_trimmed(path)?.parse::<u64>().ok()
 }
 
-fn find_partition_device_node(disk_name: &str, part: &PartitionRecord) -> Option<PathBuf> {
+fn find_partition_device_node(sys_block_root: &Path, disk_name: &str, part: &GptCbtStorePartition) -> Option<PathBuf> {
     let expected_start = part.start_offset / 512;
     let expected_size = part.length_bytes / 512;
-    let entries = std::fs::read_dir(Path::new("/sys/block").join(disk_name)).ok()?;
+    let entries = std::fs::read_dir(sys_block_root.join(disk_name)).ok()?;
     for entry in entries.flatten() {
         let pdir = entry.path();
         let Some(pnum) = read_trimmed_u64(&pdir.join("partition")) else {
@@ -471,16 +468,19 @@ fn find_partition_device_node(disk_name: &str, part: &PartitionRecord) -> Option
 }
 
 // Scans all attached GPT physical disks (including dual-boot disks, excluding `skip_disk_dev`
-// whose volatile partitions `DiskRestoreEngine` zeroes in both Full and Delta modes) and zeroes +
-// flushes both 4 KiB slot headers on every `STRATA_CBT_STORE_TYPE_GUID` partition so a restored
-// Windows installation cannot resume stale Model 1B CBT state on its next boot.
-fn invalidate_offline_cbt_stores(
+// whose volatile partitions `DiskRestoreEngine` zeroes in both Full and Delta modes) via the
+// UEFI-tolerant GPT scanner, reads both 4 KiB slot headers read-only first, and zeroes + flushes
+// only partitions carrying an active `VALID_SHUTDOWN` slot so read-only disks with already-zeroed
+// or `CONSUMED` stores are skipped cleanly while live stores still fail closed.
+fn invalidate_offline_cbt_stores_on_disks(
+    disks: &[DiskInfo],
+    sys_block_root: &Path,
     skip_disk_dev: Option<&Path>,
     open_target: Option<(&Path, &File)>,
     cancel: &AtomicBool,
 ) -> anyhow::Result<usize> {
-    let disks = enumerate_physical_disks()?;
     let mut invalidated = 0usize;
+    let page = STRATA_STORE_PAGE_SIZE as u64;
 
     for disk in disks {
         if cancel.load(Ordering::Acquire) {
@@ -505,10 +505,10 @@ fn invalidate_offline_cbt_stores(
             }
         };
         let rd_file = File::from(rd_fd);
-        let layout = match read_partition_layout(disk.logical_sector_size, disk.size_bytes, |off, buf| {
+        let stores = match scan_gpt_cbt_store_partitions(disk.logical_sector_size, disk.size_bytes, |off, buf| {
             pread_exact(&rd_file, off, buf, cancel)
         }) {
-            Ok(l) => l,
+            Ok(s) => s,
             Err(_) if cancel.load(Ordering::Acquire) => {
                 bail!("disk restore cancelled while probing {} for StrataCbtStore partitions", canon.display());
             }
@@ -517,19 +517,57 @@ fn invalidate_offline_cbt_stores(
                 continue;
             }
         };
-        drop(rd_file);
-        if layout.style != PartitionStyle::Gpt {
+        if stores.is_empty() {
             continue;
         }
 
-        for part in layout.partitions.iter().filter(|p| p.gpt_type_guid == Some(STRATA_CBT_STORE_TYPE_GUID)) {
+        let mut needing = Vec::new();
+        let mut slot_a = [0u8; STRATA_STORE_PAGE_SIZE];
+        let mut slot_b = [0u8; STRATA_STORE_PAGE_SIZE];
+        for part in stores {
+            if cancel.load(Ordering::Acquire) {
+                bail!("disk restore cancelled while probing StrataCbtStore on {}", canon.display());
+            }
+            let Some((slot_a_rel, slot_b_rel)) = store_slot_header_offsets(part.length_bytes) else {
+                continue;
+            };
+            if part.start_offset.checked_add(part.length_bytes).is_none_or(|end| end > disk.size_bytes) {
+                continue;
+            }
+            let Some(slot_a_off) = part.start_offset.checked_add(slot_a_rel) else {
+                continue;
+            };
+            let Some(slot_b_off) = part.start_offset.checked_add(slot_b_rel) else {
+                continue;
+            };
+            if slot_a_off.checked_add(page).is_none_or(|end| end > disk.size_bytes)
+                || slot_b_off.checked_add(page).is_none_or(|end| end > disk.size_bytes)
+            {
+                continue;
+            }
+            pread_exact(&rd_file, slot_a_off, &mut slot_a, cancel)
+                .with_context(|| format!("reading StrataCbtStore slot A header on {}@{slot_a_off}", canon.display()))?;
+            pread_exact(&rd_file, slot_b_off, &mut slot_b, cancel)
+                .with_context(|| format!("reading StrataCbtStore slot B header on {}@{slot_b_off}", canon.display()))?;
+            if slot_header_needs_invalidation(&slot_a) || slot_header_needs_invalidation(&slot_b) {
+                needing.push(part);
+            }
+        }
+        drop(rd_file);
+
+        for part in needing {
             if cancel.load(Ordering::Acquire) {
                 bail!("disk restore cancelled while invalidating StrataCbtStore on {}", canon.display());
             }
-            // Prefer opening the dedicated partition node with `O_EXCL` so same-disk volume
-            // restores (which hold `O_EXCL` on a sibling partition) do not collide on the parent
-            // disk, falling back to whole-disk `O_RDWR` only when no partition node exists.
-            let zeroed = if let Some(part_dev) = find_partition_device_node(&disk.name, part) {
+            // Check whole-disk `open_target` BEFORE looking up a partition node: when a volume
+            // restore holds `O_EXCL` on the parent disk itself, opening a child partition node
+            // with `O_EXCL` fails with `EBUSY`. Otherwise prefer the dedicated partition node
+            // with `O_EXCL` so sibling-partition restores do not collide on the parent disk.
+            let zeroed = if let Some((target_path, target_file)) = open_target
+                && target_path == canon
+            {
+                zero_cbt_store_slot_headers(target_file, part.start_offset, part.length_bytes, cancel)?
+            } else if let Some(part_dev) = find_partition_device_node(sys_block_root, &disk.name, &part) {
                 let part_canon = std::fs::canonicalize(&part_dev).unwrap_or(part_dev);
                 if let Some((target_path, target_file)) = open_target
                     && target_path == part_canon
@@ -575,6 +613,15 @@ fn invalidate_offline_cbt_stores(
     }
 
     Ok(invalidated)
+}
+
+fn invalidate_offline_cbt_stores(
+    skip_disk_dev: Option<&Path>,
+    open_target: Option<(&Path, &File)>,
+    cancel: &AtomicBool,
+) -> anyhow::Result<usize> {
+    let disks = enumerate_physical_disks()?;
+    invalidate_offline_cbt_stores_on_disks(&disks, Path::new("/sys/block"), skip_disk_dev, open_target, cancel)
 }
 
 pub struct LinuxRawDiskBackend {
@@ -955,5 +1002,133 @@ mod tests {
         // Slot B 4 KiB header zeroed; payload after Slot B header untouched.
         assert!(buf[base + 8192..base + 8192 + STRATA_STORE_PAGE_SIZE].iter().all(|&b| b == 0));
         assert!(buf[base + 8192 + STRATA_STORE_PAGE_SIZE..].iter().all(|&b| b == 0xCD));
+    }
+
+    #[test]
+    fn invalidate_offline_cbt_stores_precheck_and_whole_disk_target_reuse() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::cbt_ioctl::{STRATA_STORE_STATE_VALID_SHUTDOWN, build_consumed_slot_header};
+        use crate::gpt::build_gpt_tables;
+        use crate::layout::{
+            DISK_LAYOUT_VERSION, ONE_MIB, PartitionRole, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID, new_guid_v4,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let img_path = tmp.path().join("disk0.img");
+        let empty_sys = tmp.path().join("sys_block");
+        std::fs::create_dir_all(&empty_sys).unwrap();
+
+        let disk_size = 20 * ONE_MIB;
+        let part_start = 2 * ONE_MIB;
+        let part_len = 16 * ONE_MIB;
+        let slot_b_off = part_start + 8 * ONE_MIB;
+        let store_guid = new_guid_v4().unwrap();
+
+        let layout = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: disk_size,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            disk_guid: Some(new_guid_v4().unwrap()),
+            mbr_signature: None,
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_cbtstore".into(),
+                partition_number: 1,
+                role: PartitionRole::StrataCbtStore,
+                start_offset: part_start,
+                length_bytes: part_len,
+                filesystem: None,
+                gpt_type_guid: Some(STRATA_CBT_STORE_TYPE_GUID),
+                gpt_part_guid: Some(store_guid),
+                gpt_attributes: 0,
+                gpt_name: "StrataCbtStore".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            }],
+        };
+        let tables = build_gpt_tables(&layout, disk_size).unwrap();
+        let file =
+            std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&img_path).unwrap();
+        file.set_len(disk_size).unwrap();
+        let cancel = AtomicBool::new(false);
+        pwrite_all(&file, 0, &tables.primary_region(), &cancel).unwrap();
+        pwrite_all(&file, tables.backup_entries_offset, &tables.backup_region(), &cancel).unwrap();
+        let sentinel = [0x5Au8; STRATA_STORE_PAGE_SIZE];
+        pwrite_all(&file, part_start + STRATA_STORE_PAGE_SIZE as u64, &sentinel, &cancel).unwrap();
+        drop(file);
+
+        let disks = vec![DiskInfo {
+            name: "vda".into(),
+            device_path: img_path.clone(),
+            model: String::new(),
+            serial: String::new(),
+            size_bytes: disk_size,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            removable: false,
+            is_boot_medium: false,
+        }];
+        let canon = std::fs::canonicalize(&img_path).unwrap();
+
+        // 1. Read-only disk with all-zero store slots skips cleanly without O_RDWR.
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(invalidate_offline_cbt_stores_on_disks(&disks, &empty_sys, None, None, &cancel).unwrap(), 0);
+
+        // 2. Read-only disk with CONSUMED Slot A skips cleanly without O_RDWR.
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let consumed = build_consumed_slot_header(store_guid, 1);
+        let rw = std::fs::OpenOptions::new().read(true).write(true).open(&img_path).unwrap();
+        pwrite_all(&rw, part_start, &consumed, &cancel).unwrap();
+        drop(rw);
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(invalidate_offline_cbt_stores_on_disks(&disks, &empty_sys, None, None, &cancel).unwrap(), 0);
+
+        // 3. Active VALID_SHUTDOWN in Slot B fails closed on a read-only disk (non-root) and
+        // zeroes both Slot A & Slot B headers while preserving payload bytes when writable.
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut valid_shutdown = consumed;
+        valid_shutdown[16..20].copy_from_slice(&STRATA_STORE_STATE_VALID_SHUTDOWN.to_le_bytes());
+        let rw = std::fs::OpenOptions::new().read(true).write(true).open(&img_path).unwrap();
+        pwrite_all(&rw, slot_b_off, &valid_shutdown, &cancel).unwrap();
+        drop(rw);
+
+        if !rustix::process::geteuid().is_root() {
+            std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            assert!(invalidate_offline_cbt_stores_on_disks(&disks, &empty_sys, None, None, &cancel).is_err());
+        }
+
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(invalidate_offline_cbt_stores_on_disks(&disks, &empty_sys, None, None, &cancel).unwrap(), 1);
+        assert_eq!(invalidate_offline_cbt_stores_on_disks(&disks, &empty_sys, None, None, &cancel).unwrap(), 0);
+
+        let rd = File::open(&img_path).unwrap();
+        let mut check = [0u8; STRATA_STORE_PAGE_SIZE];
+        pread_exact(&rd, part_start, &mut check, &cancel).unwrap();
+        assert!(check.iter().all(|&b| b == 0), "Slot A must be zeroed");
+        pread_exact(&rd, slot_b_off, &mut check, &cancel).unwrap();
+        assert!(check.iter().all(|&b| b == 0), "Slot B must be zeroed");
+        pread_exact(&rd, part_start + STRATA_STORE_PAGE_SIZE as u64, &mut check, &cancel).unwrap();
+        assert_eq!(check, sentinel, "payload after Slot A header must stay intact");
+        drop(rd);
+
+        // 4. Whole-disk `open_target` reuses the already-open target fd at `part.start_offset`
+        // (verified by chmod 0o444 after opening `target_file`, so any re-open O_RDWR would fail).
+        let target_file = std::fs::OpenOptions::new().read(true).write(true).open(&img_path).unwrap();
+        pwrite_all(&target_file, part_start, &valid_shutdown, &cancel).unwrap();
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(
+            invalidate_offline_cbt_stores_on_disks(&disks, &empty_sys, None, Some((&canon, &target_file)), &cancel)
+                .unwrap(),
+            1
+        );
+        pread_exact(&target_file, part_start, &mut check, &cancel).unwrap();
+        assert!(check.iter().all(|&b| b == 0), "whole-disk open_target must zero Slot A");
+        // Restore write permission so tempdir cleanup succeeds cleanly.
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

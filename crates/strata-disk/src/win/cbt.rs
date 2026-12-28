@@ -25,12 +25,13 @@ use crate::cbt_ioctl::{
     STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_BOUND, STRATA_DRV_FLAG_STORE_CONFIGURED,
     STRATA_STORE_ACTION_INVALIDATE, STRATA_STORE_PAGE_SIZE, STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn,
     StrataArmOut, StrataDriverInfoOut, StrataFreezeIn, StrataFreezeOut, StrataReadBitmapIn, StrataStoreControlIn,
-    StrataVolumeInfoOut, StrataVolumeNameIn, encode_nt_device_name, store_slot_header_offsets,
+    StrataVolumeInfoOut, StrataVolumeNameIn, encode_nt_device_name, slot_header_needs_invalidation,
+    store_slot_header_offsets,
 };
 use crate::win::probe::{find_cbt_store_partitions, query_sector_sizes};
 use crate::win::raw_io::{
     FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, device_io_control, flush_file_buffers, last_win32_error, open_device,
-    open_existing_raw, query_disk_length, to_wide, win32_io_error, write_aligned,
+    open_existing_raw, query_disk_length, read_aligned, to_wide, win32_io_error, write_aligned,
 };
 
 // 1 MiB chunk matches `strata_drv.sys`'s `METHOD_OUT_DIRECT` MDL read window.
@@ -285,11 +286,12 @@ impl KernelCbtClient {
 // 1. If `strata-drv` is running with a configured store, issues `STRATA_STORE_ACTION_INVALIDATE`
 //    to close `BootLoadAttempted`, drop unconsumed `PendingEntries`, and invalidate its bound store
 //    (or persist `StoreInvalidatedByPassthrough=1` when detached/passthrough).
-// 2. Scans all GPT disks (except `skip_disk`, whose co-resident `StrataCbtStore` partition is
-//    zeroed in full by `DiskRestoreEngine::restore` in both Full and Delta modes) and zeroes+flushes
-//    both 4 KiB slot headers on every `STRATA_CBT_STORE_TYPE_GUID` partition not already written
-//    `CONSUMED` by the live driver — covering WinRE, cross-disk stores, and live hosts without
-//    `strata-drv`.
+// 2. Scans all GPT disks (excluding `skip_disk`, whose co-resident `StrataCbtStore` partition is
+//    zeroed in full by `DiskRestoreEngine::restore` in both Full and Delta modes, and skipping
+//    `live_invalidated_guid` only when uniquely matched across all disks), reads both 4 KiB slot
+//    headers read-only first, and opens RW to zero+flush only disks holding a `VALID_SHUTDOWN`
+//    slot — avoiding `ERROR_WRITE_PROTECT` on read-only `strata browse` VHDXs or already-consumed
+//    stores while still failing closed if a read-only disk holds an active `VALID_SHUTDOWN` slot.
 pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: &AtomicBool) -> anyhow::Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Err(strata_blockio::Error::Cancelled.into());
@@ -312,20 +314,30 @@ pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: 
         }
     }
 
-    let stores = find_cbt_store_partitions(skip_disk, cancel)?;
+    let all_stores = find_cbt_store_partitions(None, cancel)?;
+    let live_guid_matches = live_invalidated_guid
+        .map(|guid| all_stores.iter().filter(|part| part.partition_guid == guid).count())
+        .unwrap_or(0);
     let mut by_disk: BTreeMap<u32, Vec<_>> = BTreeMap::new();
-    for part in stores {
-        if live_invalidated_guid == Some(part.partition_guid) {
+    for part in all_stores {
+        if skip_disk == Some(part.disk_number) {
             continue;
         }
-        by_disk.entry(part.disk_number).or_default().push(part);
+        if live_guid_matches == 1 && live_invalidated_guid == Some(part.partition_guid) {
+            continue;
+        }
+        let Some((slot_a_rel, slot_b_rel)) = store_slot_header_offsets(part.length_bytes) else {
+            continue;
+        };
+        by_disk.entry(part.disk_number).or_default().push((part, slot_a_rel, slot_b_rel));
     }
     if by_disk.is_empty() {
         return Ok(());
     }
 
-    let zero_page = PageAlignedBuf::new(STRATA_STORE_PAGE_SIZE)
-        .context("allocating 4 KiB zero buffer for Model 1B CBT store invalidation")?;
+    let mut read_page = PageAlignedBuf::new(STRATA_STORE_PAGE_SIZE)
+        .context("allocating 4 KiB read buffer for Model 1B CBT store pre-check")?;
+    let mut zero_page: Option<PageAlignedBuf> = None;
     let page = STRATA_STORE_PAGE_SIZE as u64;
 
     for (disk_number, parts) in by_disk {
@@ -333,29 +345,21 @@ pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: 
             return Err(strata_blockio::Error::Cancelled.into());
         }
         let device_path = format!(r"\\.\PhysicalDrive{disk_number}");
-        let handle = open_device(
-            &device_path,
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_ALL,
-            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
-        )
-        .with_context(|| format!("opening {device_path} to invalidate Model 1B CBT store"))?;
-        let disk_size = query_disk_length(&handle, None, &device_path)?;
-        let (logical_sector, _) = query_sector_sizes(&handle);
+        let ro_handle = open_device(&device_path, GENERIC_READ, FILE_SHARE_ALL, FILE_FLAG_NO_BUFFERING)
+            .with_context(|| format!("opening {device_path} read-only to inspect Model 1B CBT store"))?;
+        let disk_size = query_disk_length(&ro_handle, None, &device_path)?;
+        let (logical_sector, _) = query_sector_sizes(&ro_handle);
         let sector = u64::from(logical_sector);
         ensure!(
             page.is_multiple_of(sector),
             "{device_path} logical sector size {logical_sector} exceeds {STRATA_STORE_PAGE_SIZE}-byte CBT store header"
         );
 
-        let mut wrote_any = false;
-        for part in parts {
+        let mut needing = Vec::new();
+        for (part, slot_a_rel, slot_b_rel) in parts {
             if cancel.load(Ordering::Acquire) {
                 return Err(strata_blockio::Error::Cancelled.into());
             }
-            let Some((slot_a_rel, slot_b_rel)) = store_slot_header_offsets(part.length_bytes) else {
-                continue;
-            };
             let slot_a = part
                 .start_offset
                 .checked_add(slot_a_rel)
@@ -374,21 +378,73 @@ pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: 
                 "CBT store slot headers on {device_path} exceed disk size {disk_size}"
             );
 
-            write_aligned(&handle, &device_path, slot_a, &zero_page, STRATA_STORE_PAGE_SIZE)
+            let got_a = read_aligned(&ro_handle, &device_path, slot_a, &mut read_page, STRATA_STORE_PAGE_SIZE)
+                .with_context(|| format!("reading Model 1B CBT store Slot A on {device_path}@{slot_a}"))?;
+            ensure!(
+                got_a == STRATA_STORE_PAGE_SIZE,
+                "short read on Model 1B CBT store Slot A on {device_path}@{slot_a}: got {got_a} of {STRATA_STORE_PAGE_SIZE} bytes"
+            );
+            let slot_a_needs = slot_header_needs_invalidation(
+                read_page.as_slice().try_into().expect("PageAlignedBuf allocated for STRATA_STORE_PAGE_SIZE"),
+            );
+
+            let got_b = read_aligned(&ro_handle, &device_path, slot_b, &mut read_page, STRATA_STORE_PAGE_SIZE)
+                .with_context(|| format!("reading Model 1B CBT store Slot B on {device_path}@{slot_b}"))?;
+            ensure!(
+                got_b == STRATA_STORE_PAGE_SIZE,
+                "short read on Model 1B CBT store Slot B on {device_path}@{slot_b}: got {got_b} of {STRATA_STORE_PAGE_SIZE} bytes"
+            );
+            let slot_b_needs = slot_header_needs_invalidation(
+                read_page.as_slice().try_into().expect("PageAlignedBuf allocated for STRATA_STORE_PAGE_SIZE"),
+            );
+
+            if slot_a_needs || slot_b_needs {
+                needing.push((part, slot_a, slot_b));
+            }
+        }
+        // Release the read-only handle before opening RW or skipping this disk.
+        drop(ro_handle);
+        if needing.is_empty() {
+            continue;
+        }
+
+        if zero_page.is_none() {
+            zero_page = Some(
+                PageAlignedBuf::new(STRATA_STORE_PAGE_SIZE)
+                    .context("allocating 4 KiB zero buffer for Model 1B CBT store invalidation")?,
+            );
+        }
+        let zero_buf = zero_page.as_ref().expect("zero buffer initialized");
+
+        let handle = open_device(
+            &device_path,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_ALL,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+        )
+        .with_context(|| format!("opening {device_path} to invalidate Model 1B CBT store"))?;
+        let rw_disk_size = query_disk_length(&handle, None, &device_path)?;
+        for (part, slot_a, slot_b) in needing {
+            if cancel.load(Ordering::Acquire) {
+                return Err(strata_blockio::Error::Cancelled.into());
+            }
+            ensure!(
+                slot_a.checked_add(page).is_some_and(|e| e <= rw_disk_size)
+                    && slot_b.checked_add(page).is_some_and(|e| e <= rw_disk_size),
+                "CBT store slot headers on {device_path} exceed disk size {rw_disk_size}"
+            );
+            write_aligned(&handle, &device_path, slot_a, zero_buf, STRATA_STORE_PAGE_SIZE)
                 .with_context(|| format!("zeroing Model 1B CBT store Slot A on {device_path}@{slot_a}"))?;
-            write_aligned(&handle, &device_path, slot_b, &zero_page, STRATA_STORE_PAGE_SIZE)
+            write_aligned(&handle, &device_path, slot_b, zero_buf, STRATA_STORE_PAGE_SIZE)
                 .with_context(|| format!("zeroing Model 1B CBT store Slot B on {device_path}@{slot_b}"))?;
-            wrote_any = true;
             log::info!(
                 "invalidated offline Model 1B CBT store partition on {device_path} (offset={}, length={})",
                 part.start_offset,
                 part.length_bytes
             );
         }
-        if wrote_any {
-            flush_file_buffers(&handle, &device_path)
-                .with_context(|| format!("flushing {device_path} after Model 1B CBT store invalidation"))?;
-        }
+        flush_file_buffers(&handle, &device_path)
+            .with_context(|| format!("flushing {device_path} after Model 1B CBT store invalidation"))?;
     }
     Ok(())
 }

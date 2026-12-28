@@ -801,10 +801,6 @@ impl VhdxFile {
         self.logical_sector_size
     }
 
-    pub fn block_size(&self) -> u32 {
-        self.block_size
-    }
-
     pub fn sequence_number(&self) -> u64 {
         self.header.sequence_number
     }

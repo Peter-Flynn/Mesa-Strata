@@ -40,9 +40,9 @@ use crate::bitmap::BlockMask;
 use crate::coalesce::{CoalesceRuns, DEFAULT_MAX_GAP_BYTES, DEFAULT_MAX_RUN_BYTES, ReadRun, range_is_zero};
 use crate::exclusions::ExclusionSet;
 use crate::win::{
-    FILE_SHARE_ALL, MAX_SECTOR_SIZE, OwnedHandle, PageAlignedBuf, create_manual_reset_event, device_io_control,
-    ioctl_no_data, last_os_error, last_win32_error, open_device, query_disk_length, query_sector_size,
-    set_low_io_priority,
+    FILE_SHARE_ALL, LowPriorityGuard, MAX_SECTOR_SIZE, OwnedHandle, PageAlignedBuf, create_manual_reset_event,
+    device_io_control, ioctl_no_data, last_os_error, last_win32_error, open_device, query_disk_length,
+    query_sector_size,
 };
 
 pub const QUEUE_DEPTH: usize = 32;
@@ -608,7 +608,7 @@ impl Drop for EofGuard<'_> {
 }
 
 fn iocp_reader_loop(ctx: ReaderCtx) {
-    set_low_io_priority();
+    let _low_prio = LowPriorityGuard::enter();
 
     // Declaration order is load-bearing on unwind: `guard` cancels and drains all kernel IRPs
     // before `eof_guard` wakes the consumer thread.

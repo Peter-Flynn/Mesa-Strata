@@ -83,9 +83,9 @@ pub trait ResyncSink: BlockWriteSink {
 /// monotonic `checkpoint(seq)` calls every `checkpoint_bytes` (with discards weighted 1/16) or
 /// when `keepalive_interval` elapses with uncheckpointed writes.
 ///
-/// Supports both reusable-buffer sparse uploads (`push_block_into` / `push_block`, allocating
-/// the 512 KiB extent buffer lazily on first use) and zero-copy borrowed-window slicing via
-/// `window()` (`WindowBatcher`) without extra copies or per-window heap allocations.
+/// Supports both reusable-buffer sparse uploads (`push_block_into` / `push_block_with_hash`,
+/// allocating the 512 KiB extent buffer lazily on first use) and zero-copy borrowed-window slicing
+/// via `window()` (`WindowBatcher`) without extra copies or per-window heap allocations.
 pub struct BlockWriteBatcher<'a, S: BlockWriteSink + ?Sized> {
     sink: &'a mut S,
     bs: u64,
@@ -298,14 +298,6 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
             }
             Ok(())
         }
-    }
-
-    pub fn push_block(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let hash = canonical_hash(data);
-        self.push_block_with_hash(offset, data, hash)
     }
 
     pub fn push_block_with_hash(&mut self, offset: u64, data: &[u8], hash: [u8; 16]) -> Result<()> {

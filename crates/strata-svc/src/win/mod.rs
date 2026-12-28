@@ -382,20 +382,9 @@ fn set_thread_io_priority(prio: u32) -> bool {
     true
 }
 
-/// Lowers thread CPU and I/O priority without using `THREAD_MODE_BACKGROUND_BEGIN` / `IoPriorityVeryLow`,
-/// which can starve on busy Windows volumes. Failures are non-fatal warnings.
-pub fn set_low_io_priority() {
-    let _ = set_thread_io_priority(IO_PRIORITY_LOW);
-
-    // SAFETY: `GetCurrentThread()` returns the current thread pseudo-handle; `THREAD_PRIORITY_BELOW_NORMAL` is valid.
-    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-    if ok == 0 {
-        log::warn!("SetThreadPriority(THREAD_PRIORITY_BELOW_NORMAL) failed: {}", last_os_error());
-    }
-}
-
-/// Scoped RAII guard lowering the current thread's I/O and CPU priority for bulk transfer work
-/// and restoring the saved priorities on drop so shared worker threads do not retain low priority.
+/// Scoped RAII guard lowering the current thread's I/O (`IoPriorityLow`, avoiding
+/// `THREAD_MODE_BACKGROUND_BEGIN` / `IoPriorityVeryLow` starvation) and CPU priority for bulk
+/// transfer work, restoring the saved priorities on drop.
 pub struct LowPriorityGuard {
     prev_io: Option<u32>,
     prev_cpu: Option<i32>,

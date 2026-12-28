@@ -86,12 +86,6 @@ pub struct WinVolumeRestoreTarget {
 }
 
 impl WinVolumeRestoreTarget {
-    pub fn open(volume: &str, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
-        let device_path = normalize_win_volume_device(volume)
-            .ok_or_else(|| anyhow::anyhow!("invalid Windows volume target {volume:?}"))?;
-        Self::open_with_device(device_path, cancel)
-    }
-
     pub fn open_with_device(device_path: String, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
         let volume_guid = check_not_boot_volume(&device_path)?;
 
@@ -109,10 +103,6 @@ impl WinVolumeRestoreTarget {
         let io = AlignedRawIo::new(handle, device_path, volume_size, logical_sector, cancel)?;
 
         Ok(Self { io, volume_guid, suppression: None, locked: false, delta: true, rzat_trim })
-    }
-
-    pub fn device_path(&self) -> &str {
-        self.io.device_path()
     }
 
     fn unlock(&mut self) {

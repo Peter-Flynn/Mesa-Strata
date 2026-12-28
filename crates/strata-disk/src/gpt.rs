@@ -9,9 +9,10 @@ use anyhow::{Context, bail, ensure};
 
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_ENTRY_ARRAY_BYTES, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE, GPT_MAX_NAME_UTF16_UNITS,
-    MBR_BOOT_CODE_LEN, PartitionRecord, PartitionStyle, classify_gpt_role, classify_mbr_role, decode_mbr_boot_code,
-    default_part_name, encode_mbr_boot_code, gpt_backup_reserved_sectors, gpt_entry_sectors, gpt_first_usable_lba,
-    new_guid_v4, read_u16_le, read_u32_le, read_u64_le, valid_logical_sector_size,
+    MBR_BOOT_CODE_LEN, PartitionRecord, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID, classify_gpt_role,
+    classify_mbr_role, decode_mbr_boot_code, default_part_name, encode_mbr_boot_code, gpt_backup_reserved_sectors,
+    gpt_entry_sectors, gpt_first_usable_lba, new_guid_v4, read_u16_le, read_u32_le, read_u64_le,
+    valid_logical_sector_size,
 };
 
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -697,6 +698,187 @@ pub fn read_partition_layout<E: Into<anyhow::Error>>(
     parse_gpt_from_sectors(logical_sector_size, disk_size_bytes, &pri, &bkp)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GptCbtStorePartition {
+    pub partition_number: u32,
+    pub start_offset: u64,
+    pub length_bytes: u64,
+    pub partition_guid: [u8; 16],
+}
+
+fn try_scan_gpt_cbt_stores_for_header<E: Into<anyhow::Error>>(
+    hdr_sector: &[u8],
+    label: &str,
+    expected_my_lba: u64,
+    logical_sector_size: u32,
+    disk_size_bytes: u64,
+    read_exact_at: &mut impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Result<Result<Vec<GptCbtStorePartition>, anyhow::Error>, anyhow::Error> {
+    let sector = u64::from(logical_sector_size);
+    let total_sectors = disk_size_bytes / sector;
+
+    let hdr = match parse_gpt_header_sector(hdr_sector, label) {
+        Ok(h) => h,
+        Err(e) => return Ok(Err(e)),
+    };
+    if hdr.my_lba != expected_my_lba {
+        return Ok(Err(anyhow::anyhow!("{label}: MyLBA {} != expected {expected_my_lba}", hdr.my_lba)));
+    }
+    if hdr.first_usable_lba < 2 || hdr.first_usable_lba > hdr.last_usable_lba || hdr.last_usable_lba >= total_sectors {
+        return Ok(Err(anyhow::anyhow!(
+            "{label}: invalid usable LBA range {}..={} for {total_sectors} sectors",
+            hdr.first_usable_lba,
+            hdr.last_usable_lba
+        )));
+    }
+
+    let max_array_bytes = u64::from(MAX_PARSED_GPT_ENTRIES) * u64::from(MAX_PARSED_GPT_ENTRY_SIZE);
+    let Some(array_bytes_u64) = u64::from(hdr.num_entries).checked_mul(u64::from(hdr.entry_size)) else {
+        return Ok(Err(anyhow::anyhow!("{label}: entry array size overflow")));
+    };
+    if array_bytes_u64 == 0 || array_bytes_u64 > max_array_bytes {
+        return Ok(Err(anyhow::anyhow!("{label}: entry array size {array_bytes_u64} out of bounds")));
+    }
+    let Ok(array_bytes) = usize::try_from(array_bytes_u64) else {
+        return Ok(Err(anyhow::anyhow!("{label}: entry array size exceeds usize")));
+    };
+
+    let entry_sectors = array_bytes_u64.div_ceil(sector);
+    let Some(entry_end_lba) = hdr.partition_entry_lba.checked_add(entry_sectors) else {
+        return Ok(Err(anyhow::anyhow!("{label}: PartitionEntryLBA end overflow")));
+    };
+    if hdr.partition_entry_lba < 2
+        || entry_end_lba > total_sectors
+        || (hdr.partition_entry_lba <= expected_my_lba && expected_my_lba < entry_end_lba)
+    {
+        return Ok(Err(anyhow::anyhow!(
+            "{label}: PartitionEntryLBA {} ({entry_sectors} sectors) out of bounds for {total_sectors} sectors",
+            hdr.partition_entry_lba
+        )));
+    }
+    let Some(array_off) = hdr.partition_entry_lba.checked_mul(sector) else {
+        return Ok(Err(anyhow::anyhow!("{label}: PartitionEntryLBA byte offset overflow")));
+    };
+    let Some(entry_area_bytes_u64) = entry_sectors.checked_mul(sector) else {
+        return Ok(Err(anyhow::anyhow!("{label}: entry area byte size overflow")));
+    };
+    let Ok(entry_area_bytes) = usize::try_from(entry_area_bytes_u64) else {
+        return Ok(Err(anyhow::anyhow!("{label}: entry area size exceeds usize")));
+    };
+    if array_off.checked_add(entry_area_bytes_u64).is_none_or(|end| end > disk_size_bytes) {
+        return Ok(Err(anyhow::anyhow!("{label}: entry array exceeds disk size {disk_size_bytes}")));
+    }
+
+    let mut entry_buf = vec![0u8; entry_area_bytes];
+    read_exact_at(array_off, &mut entry_buf)
+        .map_err(Into::into)
+        .with_context(|| format!("reading {label} partition entry array"))?;
+
+    let entries = &entry_buf[..array_bytes];
+    let calc_crc = crc32_ieee(entries);
+    if calc_crc != hdr.entries_crc {
+        return Ok(Err(anyhow::anyhow!(
+            "{label}: PartitionEntryArrayCRC32 mismatch (stored 0x{:08x}, calc 0x{calc_crc:08x})",
+            hdr.entries_crc
+        )));
+    }
+
+    let entry_stride = hdr.entry_size as usize;
+    let mut out = Vec::new();
+    for i in 0..(hdr.num_entries as usize) {
+        let e = &entries[i * entry_stride..i * entry_stride + GPT_ENTRY_SIZE as usize];
+        if e[0..16] != STRATA_CBT_STORE_TYPE_GUID {
+            continue;
+        }
+        let start_lba = read_u64_le(e, 32);
+        let end_lba = read_u64_le(e, 40);
+        if start_lba < 2 || start_lba > end_lba {
+            continue;
+        }
+        let Some(len_lba) = end_lba.checked_sub(start_lba).and_then(|d| d.checked_add(1)) else {
+            continue;
+        };
+        let Some(start_offset) = start_lba.checked_mul(sector) else {
+            continue;
+        };
+        let Some(length_bytes) = len_lba.checked_mul(sector) else {
+            continue;
+        };
+        if length_bytes == 0 || start_offset.checked_add(length_bytes).is_none_or(|end| end > disk_size_bytes) {
+            continue;
+        }
+        let mut partition_guid = [0u8; 16];
+        partition_guid.copy_from_slice(&e[16..32]);
+        out.push(GptCbtStorePartition { partition_number: (i + 1) as u32, start_offset, length_bytes, partition_guid });
+    }
+    Ok(Ok(out))
+}
+
+// UEFI §5.3.2-tolerant GPT scanner strictly for offline `StrataCbtStore` discovery: validates
+// primary GPT at LBA 1 without requiring `alternate_lba == total_sectors - 1`, matching backup
+// GPT, or full `DiskLayout::validate()` invariants, and falls back to the backup GPT at
+// `total_sectors - 1` if primary validation fails.
+pub fn scan_gpt_cbt_store_partitions<E: Into<anyhow::Error>>(
+    logical_sector_size: u32,
+    disk_size_bytes: u64,
+    mut read_exact_at: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> anyhow::Result<Vec<GptCbtStorePartition>> {
+    ensure!(valid_logical_sector_size(logical_sector_size), "invalid logical sector size {logical_sector_size}");
+    let sector = u64::from(logical_sector_size);
+    let sector_u = logical_sector_size as usize;
+    ensure!(
+        disk_size_bytes > 0 && disk_size_bytes.is_multiple_of(sector),
+        "disk_size {disk_size_bytes} not aligned to {sector}"
+    );
+    let total_sectors = disk_size_bytes / sector;
+    if total_sectors < 6 {
+        return Ok(Vec::new());
+    }
+
+    let mut head = vec![0u8; 2 * sector_u];
+    read_exact_at(0, &mut head).map_err(Into::into).context("reading LBA 0..2 for GPT CBT store scan")?;
+
+    // Active non-GPT MBR disks (0x55AA without a 0xEE protective/hybrid entry) must not match
+    // stale leftover GPT headers from an earlier format.
+    let has_mbr_sig = head.len() >= 512 && head[510] == 0x55 && head[511] == 0xaa;
+    let has_protective = has_mbr_sig && (0..4).any(|s| head[446 + s * 16 + 4] == 0xee);
+    if has_mbr_sig && !has_protective {
+        return Ok(Vec::new());
+    }
+
+    let pri_err = match try_scan_gpt_cbt_stores_for_header(
+        &head[sector_u..2 * sector_u],
+        "primary GPT",
+        1,
+        logical_sector_size,
+        disk_size_bytes,
+        &mut read_exact_at,
+    )? {
+        Ok(parts) => return Ok(parts),
+        Err(e) => e,
+    };
+
+    let bkp_lba = total_sectors - 1;
+    let mut bkp_hdr = vec![0u8; sector_u];
+    read_exact_at(bkp_lba * sector, &mut bkp_hdr)
+        .map_err(Into::into)
+        .context("reading backup GPT header for CBT store scan")?;
+    match try_scan_gpt_cbt_stores_for_header(
+        &bkp_hdr,
+        "backup GPT",
+        bkp_lba,
+        logical_sector_size,
+        disk_size_bytes,
+        &mut read_exact_at,
+    )? {
+        Ok(parts) => Ok(parts),
+        Err(bkp_err) if has_protective => {
+            bail!("invalid GPT on disk (primary: {pri_err:#}; backup: {bkp_err:#})")
+        }
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,5 +1205,109 @@ mod tests {
         assert_eq!(parsed.partitions[0].gpt_part_guid, Some(part_guid));
         assert_eq!(parsed.partitions[0].start_offset, ONE_MIB);
         assert_eq!(parsed.partitions[0].length_bytes, ONE_MIB);
+    }
+
+    #[test]
+    fn scan_gpt_cbt_store_partitions_tolerates_grown_disk_and_single_copy_corruption() {
+        let sector_size = 512u32;
+        let orig_size = 16 * ONE_MIB;
+        let store_guid = new_guid_v4().unwrap();
+        let layout = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: orig_size,
+            logical_sector_size: sector_size,
+            physical_sector_size: 4096,
+            disk_guid: Some(new_guid_v4().unwrap()),
+            mbr_signature: None,
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![
+                PartitionRecord {
+                    part_name: "p1_data".into(),
+                    partition_number: 1,
+                    role: PartitionRole::Data,
+                    start_offset: ONE_MIB,
+                    length_bytes: 4 * ONE_MIB,
+                    filesystem: Some("NTFS".into()),
+                    gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
+                    gpt_part_guid: Some(new_guid_v4().unwrap()),
+                    gpt_attributes: 0,
+                    gpt_name: "Data".into(),
+                    mbr_type: None,
+                    mbr_bootable: false,
+                    backup_volume_guid: None,
+                },
+                PartitionRecord {
+                    part_name: "p2_cbtstore".into(),
+                    partition_number: 2,
+                    role: PartitionRole::StrataCbtStore,
+                    start_offset: 5 * ONE_MIB,
+                    length_bytes: 4 * ONE_MIB,
+                    filesystem: None,
+                    gpt_type_guid: Some(STRATA_CBT_STORE_TYPE_GUID),
+                    gpt_part_guid: Some(store_guid),
+                    gpt_attributes: 0,
+                    gpt_name: "StrataCbtStore".into(),
+                    mbr_type: None,
+                    mbr_bootable: false,
+                    backup_volume_guid: None,
+                },
+            ],
+        };
+        let tables = build_gpt_tables(&layout, orig_size).unwrap();
+        let mut base_disk = vec![0u8; orig_size as usize];
+        let pri_region = tables.primary_region();
+        base_disk[..pri_region.len()].copy_from_slice(&pri_region);
+        let bkp_region = tables.backup_region();
+        let bkp_off = tables.backup_entries_offset as usize;
+        base_disk[bkp_off..bkp_off + bkp_region.len()].copy_from_slice(&bkp_region);
+
+        let expected = vec![GptCbtStorePartition {
+            partition_number: 2,
+            start_offset: 5 * ONE_MIB,
+            length_bytes: 4 * ONE_MIB,
+            partition_guid: store_guid,
+        }];
+        fn read_mem(img: &[u8]) -> impl FnMut(u64, &mut [u8]) -> std::io::Result<()> + '_ {
+            move |off: u64, buf: &mut [u8]| {
+                let s = off as usize;
+                buf.copy_from_slice(&img[s..s + buf.len()]);
+                Ok(())
+            }
+        }
+
+        // 1. Grown GPT disk (`alternate_lba != total_sectors - 1`, new tail empty):
+        // strict parser rejects, UEFI-tolerant scanner still finds the store via primary GPT.
+        let mut grown = base_disk.clone();
+        grown.resize((32 * ONE_MIB) as usize, 0);
+        assert!(read_partition_layout(sector_size, grown.len() as u64, read_mem(&grown)).is_err());
+        assert_eq!(scan_gpt_cbt_store_partitions(sector_size, grown.len() as u64, read_mem(&grown)).unwrap(), expected);
+
+        // 2. Corrupt backup GPT with valid primary GPT.
+        let mut bad_backup = base_disk.clone();
+        let last_off = tables.backup_header_offset as usize;
+        bad_backup[last_off..last_off + 16].fill(0);
+        assert!(read_partition_layout(sector_size, orig_size, read_mem(&bad_backup)).is_err());
+        assert_eq!(scan_gpt_cbt_store_partitions(sector_size, orig_size, read_mem(&bad_backup)).unwrap(), expected);
+
+        // 3. Corrupt primary GPT header (and separately corrupt primary entry array CRC) falls back
+        // per UEFI §5.3.2 to backup GPT at `total_sectors - 1`.
+        let mut bad_pri_hdr = base_disk.clone();
+        bad_pri_hdr[sector_size as usize..2 * sector_size as usize].fill(0);
+        assert_eq!(scan_gpt_cbt_store_partitions(sector_size, orig_size, read_mem(&bad_pri_hdr)).unwrap(), expected);
+
+        let mut bad_pri_entries = base_disk.clone();
+        bad_pri_entries[2 * sector_size as usize] ^= 0xff;
+        assert_eq!(
+            scan_gpt_cbt_store_partitions(sector_size, orig_size, read_mem(&bad_pri_entries)).unwrap(),
+            expected
+        );
+
+        // 4. Plain non-0xEE MBR overwrites LBA 0 -> stale GPT headers are ignored.
+        let mut reformatted_mbr = base_disk;
+        reformatted_mbr[446..510].fill(0);
+        reformatted_mbr[446 + 4] = 0x07;
+        assert!(scan_gpt_cbt_store_partitions(sector_size, orig_size, read_mem(&reformatted_mbr)).unwrap().is_empty());
     }
 }

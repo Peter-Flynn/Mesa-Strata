@@ -25,6 +25,7 @@ pub const STRATA_STORE_PAGE_SIZE: usize = 4096;
 pub const STRATA_STORE_MIN_BYTES: u64 = 16 * 1024 * 1024;
 pub const STRATA_STORE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const STRATA_STORE_VERSION: u32 = 1;
+pub const STRATA_STORE_STATE_VALID_SHUTDOWN: u32 = 1;
 pub const STRATA_STORE_STATE_CONSUMED: u32 = 2;
 
 // Vendor-assigned device type in the Microsoft custom range (0x8000..0xFFFF).
@@ -276,6 +277,14 @@ pub fn store_slot_header_offsets(partition_bytes: u64) -> Option<(u64, u64)> {
     Some((0, slot_bytes))
 }
 
+// Conservative superset of `StrataStoreSelectSlot` in `drivers/strata-drv/src/cbt_store.c`:
+// only headers with `Magic[0..8] == "STRATACB"` and `SlotState[16..20] == VALID_SHUTDOWN (1)`
+// can be loaded on boot; all-zero, `CONSUMED`, or foreign headers need no invalidation write.
+pub fn slot_header_needs_invalidation(hdr: &[u8; STRATA_STORE_PAGE_SIZE]) -> bool {
+    &hdr[0..8] == b"STRATACB"
+        && u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) == STRATA_STORE_STATE_VALID_SHUTDOWN
+}
+
 // Matches `StrataStoreBuildConsumedHeader` in `drivers/strata-drv/src/cbt_store.c`.
 pub fn build_consumed_slot_header(store_partition_guid: [u8; 16], slot_seq: u64) -> [u8; STRATA_STORE_PAGE_SIZE] {
     let mut page = [0u8; STRATA_STORE_PAGE_SIZE];
@@ -437,6 +446,21 @@ mod tests {
         let mut check = hdr;
         check[96..128].fill(0);
         assert_eq!(&hdr[96..128], &strata_proto::crypto::sha256(&check));
+
+        assert!(!slot_header_needs_invalidation(&[0u8; STRATA_STORE_PAGE_SIZE]));
+        assert!(!slot_header_needs_invalidation(&hdr));
+
+        let mut valid_shutdown = hdr;
+        valid_shutdown[16..20].copy_from_slice(&STRATA_STORE_STATE_VALID_SHUTDOWN.to_le_bytes());
+        assert!(slot_header_needs_invalidation(&valid_shutdown));
+
+        let mut wrong_magic = valid_shutdown;
+        wrong_magic[0] = b'X';
+        assert!(!slot_header_needs_invalidation(&wrong_magic));
+
+        let mut empty_state = valid_shutdown;
+        empty_state[16..20].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!slot_header_needs_invalidation(&empty_state));
     }
 
     #[test]
