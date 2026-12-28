@@ -27,6 +27,7 @@ use strata_proto::names::check_name;
 
 use crate::bitmap::BlockMask;
 use crate::cbt_ioctl::STRATA_CBT_BLOCK_SIZE;
+#[cfg(not(windows))]
 use crate::config::atomic_write_bytes;
 use crate::ipc::SNAP_MAX;
 
@@ -75,19 +76,43 @@ pub struct PersistedExtentMap {
     pub extents: Vec<RetrievalExtent>,
 }
 
-pub fn extent_map_path(state_dir: &Path, source: &str) -> anyhow::Result<PathBuf> {
+fn extent_map_file_name(source: &str) -> anyhow::Result<String> {
     check_name("source", source).map_err(anyhow::Error::msg)?;
-    Ok(state_dir.join(format!("extents-{source}.bin")))
+    Ok(format!("extents-{source}.bin"))
+}
+
+pub fn extent_map_path(state_dir: &Path, source: &str) -> anyhow::Result<PathBuf> {
+    Ok(state_dir.join(extent_map_file_name(source)?))
 }
 
 pub fn delete_extent_map(state_dir: &Path, source: &str) {
-    let Ok(path) = extent_map_path(state_dir, source) else {
+    let Ok(leaf) = extent_map_file_name(source) else {
         return;
     };
-    if let Err(e) = std::fs::remove_file(&path)
-        && e.kind() != ErrorKind::NotFound
+    let path = state_dir.join(&leaf);
+    #[cfg(windows)]
     {
-        log::warn!("failed to remove stale extent map {}: {e}", path.display());
+        let dir = match crate::win::dpapi::open_protected_dir_optional(state_dir) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return,
+            Err(e) => {
+                log::warn!("failed to verify protected directory for stale extent map {}: {e:#}", path.display());
+                return;
+            }
+        };
+        if let Err(e) = crate::win::delete_regular_file_in_dir(&dir, &leaf)
+            && e.kind() != ErrorKind::NotFound
+        {
+            log::warn!("failed to remove stale extent map {}: {e}", path.display());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            log::warn!("failed to remove stale extent map {}: {e}", path.display());
+        }
     }
 }
 
@@ -194,13 +219,19 @@ impl PersistedExtentMap {
     }
 
     pub fn save_atomic(&self, state_dir: &Path, source: &str) -> anyhow::Result<()> {
-        let path = extent_map_path(state_dir, source)?;
-        #[cfg(windows)]
-        crate::win::dpapi::ensure_protected_dir(state_dir)?;
-        #[cfg(not(windows))]
-        std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
+        let leaf = extent_map_file_name(source)?;
         let bytes = self.encode()?;
-        atomic_write_bytes(&path, &bytes)
+        #[cfg(windows)]
+        {
+            let dir = crate::win::dpapi::ensure_protected_dir_pinned(state_dir)?;
+            crate::win::atomic_write_file_in_dir(&dir, &leaf, &bytes)
+                .with_context(|| format!("writing {}", state_dir.join(&leaf).display()))
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
+            atomic_write_bytes(&state_dir.join(leaf), &bytes)
+        }
     }
 
     pub fn load(state_dir: &Path, source: &str) -> anyhow::Result<Option<Self>> {

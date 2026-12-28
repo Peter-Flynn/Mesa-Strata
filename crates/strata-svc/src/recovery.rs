@@ -533,7 +533,10 @@ fn clear_readonly_on_handle(handle: &crate::win::OwnedHandle, attrs: u32) -> std
     if (attrs & FILE_ATTRIBUTE_READONLY) == 0 {
         return Ok(());
     }
-    let cleared = attrs & !FILE_ATTRIBUTE_READONLY;
+    // `wdm.h` `FILE_ATTRIBUTE_VALID_SET_FLAGS` (0x31A7) minus `FILE_ATTRIBUTE_READONLY` (0x1);
+    // masking excludes non-settable flags such as `FILE_ATTRIBUTE_DIRECTORY` or `COMPRESSED`.
+    const SETTABLE_NON_READONLY_ATTRS: u32 = 0x0000_31A6;
+    let cleared = attrs & SETTABLE_NON_READONLY_ATTRS;
     // `SetFileInformationByHandle(FileBasicInfo)` ignores `FileAttributes == 0`.
     let next_attrs = if cleared == 0 { FILE_ATTRIBUTE_NORMAL } else { cleared };
     let info = FILE_BASIC_INFO {
@@ -558,44 +561,127 @@ fn clear_readonly_on_handle(handle: &crate::win::OwnedHandle, attrs: u32) -> std
     Ok(())
 }
 
-#[cfg(windows)]
-fn mark_handle_for_deletion(handle: &crate::win::OwnedHandle) -> std::io::Result<()> {
-    use std::mem::size_of;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
+// Byte offsets matching `windows_sys::Win32::Storage::FileSystem::FILE_FULL_DIR_INFO`, verified
+// against `offset_of!` at compile time on Windows targets.
+#[cfg(any(windows, test))]
+const FULL_DIR_NEXT_OFF: usize = 0;
+#[cfg(any(windows, test))]
+const FULL_DIR_ATTRS_OFF: usize = 56;
+#[cfg(any(windows, test))]
+const FULL_DIR_NAME_LEN_OFF: usize = 60;
+#[cfg(any(windows, test))]
+const FULL_DIR_NAME_OFF: usize = 68;
 
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: `handle` is open with `DELETE` and `info` matches `FileDispositionInfo`.
-    if unsafe {
-        SetFileInformationByHandle(
-            handle.as_raw(),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(crate::win::last_os_error());
+#[cfg(any(windows, test))]
+fn parse_full_dir_info_batch<E>(
+    bytes: &[u8],
+    f: &mut impl FnMut(&str, u32) -> Result<std::ops::ControlFlow<()>, E>,
+    map_malformed: impl FnOnce() -> E,
+) -> Result<std::ops::ControlFlow<()>, E> {
+    use std::ops::ControlFlow;
+
+    if bytes.len() < FULL_DIR_NAME_OFF {
+        return Err(map_malformed());
     }
-    Ok(())
+    let mut offset = 0usize;
+    let mut units = Vec::new();
+    loop {
+        let Some(name_start) = offset.checked_add(FULL_DIR_NAME_OFF).filter(|&s| s <= bytes.len()) else {
+            return Err(map_malformed());
+        };
+        let next_off =
+            u32::from_le_bytes(bytes[offset + FULL_DIR_NEXT_OFF..offset + FULL_DIR_NEXT_OFF + 4].try_into().unwrap())
+                as usize;
+        let attrs =
+            u32::from_le_bytes(bytes[offset + FULL_DIR_ATTRS_OFF..offset + FULL_DIR_ATTRS_OFF + 4].try_into().unwrap());
+        let name_len = u32::from_le_bytes(
+            bytes[offset + FULL_DIR_NAME_LEN_OFF..offset + FULL_DIR_NAME_LEN_OFF + 4].try_into().unwrap(),
+        ) as usize;
+
+        if name_len == 0 || !name_len.is_multiple_of(2) {
+            return Err(map_malformed());
+        }
+        let Some(name_end) = name_start.checked_add(name_len).filter(|&end| end <= bytes.len()) else {
+            return Err(map_malformed());
+        };
+
+        let (pairs, rem) = bytes[name_start..name_end].as_chunks::<2>();
+        debug_assert!(rem.is_empty());
+        units.clear();
+        units.extend(pairs.iter().map(|&p| u16::from_le_bytes(p)));
+        let name = String::from_utf16_lossy(&units);
+        if name != "." && name != ".." && matches!(f(&name, attrs)?, ControlFlow::Break(())) {
+            return Ok(ControlFlow::Break(()));
+        }
+
+        if next_off == 0 {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let Some(next) = offset
+            .checked_add(next_off)
+            .filter(|&n| n >= name_end && n.checked_add(FULL_DIR_NAME_OFF).is_some_and(|e| e <= bytes.len()))
+        else {
+            return Err(map_malformed());
+        };
+        offset = next;
+    }
 }
 
+/// Enumerates entries directly on `dir.handle()` via `GetFileInformationByHandleEx`
+/// (`FileFullDirectoryRestartInfo` / `FileFullDirectoryInfo`) without a second path-based open,
+/// avoiding `ERROR_SHARING_VIOLATION` when `dir` holds `DELETE` access without `FILE_SHARE_DELETE`.
 #[cfg(windows)]
-fn remove_empty_subdir_by_canonical_path(canon_path: &Path, attrs: u32) {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_READONLY, RemoveDirectoryW, SetFileAttributesW};
+fn for_each_dir_entry_on_handle<E>(
+    dir: &crate::win::VerifiedDir,
+    mut map_win32_err: impl FnMut(u32) -> E,
+    mut f: impl FnMut(&str, u32) -> Result<std::ops::ControlFlow<()>, E>,
+) -> Result<(), E> {
+    use std::mem::{align_of, offset_of, size_of};
+    use std::ops::ControlFlow;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_FILES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FULL_DIR_INFO, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
+    };
 
-    let wide = crate::win::to_wide_os(canon_path.as_os_str());
-    if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
-        // SAFETY: `wide` is a NUL-terminated canonical volume path of a verified non-reparse directory.
-        unsafe {
-            SetFileAttributesW(wide.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY);
+    const _: () = {
+        assert!(align_of::<FILE_FULL_DIR_INFO>() <= align_of::<u64>());
+        assert!(offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset) == FULL_DIR_NEXT_OFF);
+        assert!(offset_of!(FILE_FULL_DIR_INFO, FileAttributes) == FULL_DIR_ATTRS_OFF);
+        assert!(offset_of!(FILE_FULL_DIR_INFO, FileNameLength) == FULL_DIR_NAME_LEN_OFF);
+        assert!(offset_of!(FILE_FULL_DIR_INFO, FileName) == FULL_DIR_NAME_OFF);
+        assert!(FULL_DIR_NAME_OFF.is_multiple_of(align_of::<u16>()));
+    };
+
+    // 16 KiB 8-byte-aligned batch buffer holds dozens of max-length (255-UTF-16) `FILE_FULL_DIR_INFO` entries.
+    const DIR_ENUM_BUF_BYTES: usize = 16 * 1024;
+    let mut buf = vec![0u64; DIR_ENUM_BUF_BYTES / size_of::<u64>()];
+    let buf_bytes = buf.len() * size_of::<u64>();
+    let mut first = true;
+
+    loop {
+        buf.fill(0);
+        let info_class = if first { FileFullDirectoryRestartInfo } else { FileFullDirectoryInfo };
+        first = false;
+        // SAFETY: `dir.handle()` is a valid open directory handle granted `FILE_LIST_DIRECTORY`;
+        // `buf` is 8-byte aligned (`>= align_of::<FILE_FULL_DIR_INFO>()`) and writable for `buf_bytes`.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(dir.handle().as_raw(), info_class, buf.as_mut_ptr().cast(), buf_bytes as u32)
+        };
+        if ok == 0 {
+            let err = crate::win::last_win32_error();
+            if err == ERROR_NO_MORE_FILES || err == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            return Err(map_win32_err(err));
         }
-    }
-    // SAFETY: `wide` is a NUL-terminated canonical volume path; `RemoveDirectoryW` never follows
-    // reparse points and only removes an empty directory.
-    unsafe {
-        RemoveDirectoryW(wide.as_ptr());
+        // SAFETY: `buf` is a live, initialized `Vec<u64>` spanning `buf_bytes` contiguous bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf_bytes) };
+        if matches!(
+            parse_full_dir_info_batch(bytes, &mut f, || map_win32_err(ERROR_INVALID_DATA))?,
+            ControlFlow::Break(())
+        ) {
+            return Ok(());
+        }
     }
 }
 
@@ -606,43 +692,42 @@ fn delete_dir_contents_handle_relative(
     remaining_items: &mut usize,
     cancel: Option<&AtomicBool>,
 ) {
+    use std::ops::ControlFlow;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, WIN32_FIND_DATAW,
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
     };
 
     if depth > MAX_DRIVER_COPY_DEPTH + 1 || *remaining_items == 0 || is_cancelled(cancel) {
         return;
     }
-    let Some(dir_str) = dir.canonical_path().to_str() else {
-        return;
-    };
-    let pattern = format!("{}\\*", dir_str.trim_end_matches('\\'));
-    let mut find_data = WIN32_FIND_DATAW::default();
-    let Ok(find) = crate::win::FindHandle::open(&pattern, &mut find_data) else {
-        return;
-    };
 
-    loop {
-        if *remaining_items == 0 || is_cancelled(cancel) {
-            break;
-        }
-        let name = crate::win::from_wide(&find_data.cFileName);
-        if name != "." && name != ".." {
+    if let Err(err) = for_each_dir_entry_on_handle(
+        dir,
+        |e| e,
+        |name, attrs| {
+            if *remaining_items == 0 || is_cancelled(cancel) {
+                return Ok(ControlFlow::Break(()));
+            }
             *remaining_items -= 1;
-            let attrs = find_data.dwFileAttributes;
             if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                log::warn!("skipping unexpected reparse point {name:?} in staging directory {dir_str}");
+                log::warn!(
+                    "skipping unexpected reparse point {name:?} in staging directory {}",
+                    dir.canonical_path().display()
+                );
             } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                if let Ok(child) = crate::win::open_child_dir_pinned_in_dir(dir, &name, false) {
-                    delete_dir_contents_handle_relative(&child, depth + 1, remaining_items, cancel);
-                    let child_canon = child.canonical_path().to_path_buf();
-                    // Release the non-`FILE_SHARE_DELETE` child pin before removing the empty subdir.
-                    drop(child);
-                    remove_empty_subdir_by_canonical_path(&child_canon, attrs);
+                if let Ok(sub) = crate::win::open_child_dir_pinned_in_dir_with_access(
+                    dir,
+                    name,
+                    false,
+                    DELETE | FILE_WRITE_ATTRIBUTES,
+                ) {
+                    delete_dir_contents_handle_relative(&sub, depth + 1, remaining_items, cancel);
+                    let _ = clear_readonly_on_handle(sub.handle(), attrs);
+                    let _ = crate::win::mark_handle_for_deletion(sub.handle());
                 }
             } else if let Ok(file_h) = crate::win::open_regular_file_in_dir(
                 dir,
-                &name,
+                name,
                 DELETE | FILE_WRITE_ATTRIBUTES,
                 crate::win::FILE_SHARE_ALL,
                 false,
@@ -650,74 +735,48 @@ fn delete_dir_contents_handle_relative(
             ) {
                 // DriverStore copies can retain `FILE_ATTRIBUTE_READONLY`, which blocks deletion.
                 let _ = clear_readonly_on_handle(&file_h, attrs);
-                let _ = mark_handle_for_deletion(&file_h);
+                let _ = crate::win::mark_handle_for_deletion(&file_h);
             }
-        }
-        if !matches!(find.next(&mut find_data), Ok(true)) {
-            break;
-        }
+            Ok(ControlFlow::Continue(()))
+        },
+    ) {
+        log::debug!(
+            "enumerating {} for handle-relative cleanup failed: {}",
+            dir.canonical_path().display(),
+            crate::win::win32_io_error(err)
+        );
     }
 }
 
 #[cfg(windows)]
-pub fn sweep_stale_export_tmp(cancel: Option<&AtomicBool>) {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION};
+fn sweep_stale_export_tmp_in_dir(root_dir: &crate::win::VerifiedDir, export_root: &Path, cancel: Option<&AtomicBool>) {
+    use std::ops::ControlFlow;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, WIN32_FIND_DATAW,
-    };
-
-    if is_cancelled(cancel) {
-        return;
-    }
-    let export_root = crate::config::default_data_dir().join("export-tmp");
-    let root_dir = match crate::win::dpapi::open_protected_dir_optional(&export_root) {
-        Ok(Some(d)) => d,
-        Ok(None) => return,
-        Err(e) => {
-            log::warn!("skipping stale export-tmp sweep for {}: {e:#}", export_root.display());
-            return;
-        }
-    };
-    let Some(root_str) = root_dir.canonical_path().to_str() else {
-        return;
-    };
-    let pattern = format!("{}\\*", root_str.trim_end_matches('\\'));
-    let mut find_data = WIN32_FIND_DATAW::default();
-    let find = match crate::win::FindHandle::open(&pattern, &mut find_data) {
-        Ok(h) => h,
-        Err(ERROR_FILE_NOT_FOUND) => return,
-        Err(err) => {
-            log::debug!(
-                "enumerating {} for stale export sweep failed: {}",
-                export_root.display(),
-                crate::win::win32_io_error(err)
-            );
-            return;
-        }
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
     };
 
     let mut inspected = 0usize;
     let mut remaining_items = MAX_DRIVER_COPY_FILES;
     let mut removed = 0usize;
-    loop {
-        if is_cancelled(cancel) || inspected >= MAX_SWEEP_ENTRIES || remaining_items == 0 {
-            break;
-        }
-        let name = crate::win::from_wide(&find_data.cFileName);
-        if name != "." && name != ".." {
+    if let Err(err) = for_each_dir_entry_on_handle(
+        root_dir,
+        |e| e,
+        |name, attrs| {
+            if is_cancelled(cancel) || inspected >= MAX_SWEEP_ENTRIES || remaining_items == 0 {
+                return Ok(ControlFlow::Break(()));
+            }
             inspected += 1;
-            let attrs = find_data.dwFileAttributes;
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
                 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-                && let Some(pid) = parse_export_staging_pid(&name)
+                && let Some(pid) = parse_export_staging_pid(name)
                 && !is_process_alive(pid)
             {
-                let child_path = root_dir.canonical_path().join(&name);
                 // Requesting `DELETE` fails with `ERROR_SHARING_VIOLATION` whenever a live
                 // `StagingDirGuard` holds its non-`FILE_SHARE_DELETE` `VerifiedDir` pin.
-                match crate::win::open_verified_dir_with_access(
-                    &child_path,
-                    false,
+                match crate::win::open_child_dir_pinned_in_dir_with_access(
+                    root_dir,
+                    name,
                     false,
                     DELETE | FILE_WRITE_ATTRIBUTES,
                 ) {
@@ -731,7 +790,7 @@ pub fn sweep_stale_export_tmp(cancel: Option<&AtomicBool>) {
                         {
                             delete_dir_contents_handle_relative(&stage_dir, 0, &mut remaining_items, cancel);
                             let _ = clear_readonly_on_handle(stage_dir.handle(), attrs);
-                            if mark_handle_for_deletion(stage_dir.handle()).is_ok() {
+                            if crate::win::mark_handle_for_deletion(stage_dir.handle()).is_ok() {
                                 removed += 1;
                             }
                         }
@@ -744,15 +803,14 @@ pub fn sweep_stale_export_tmp(cancel: Option<&AtomicBool>) {
                     }
                 }
             }
-        }
-        match find.next(&mut find_data) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(err) => {
-                log::debug!("continuing export-tmp sweep failed: {}", crate::win::win32_io_error(err));
-                break;
-            }
-        }
+            Ok(ControlFlow::Continue(()))
+        },
+    ) {
+        log::debug!(
+            "enumerating {} for stale export sweep failed: {}",
+            export_root.display(),
+            crate::win::win32_io_error(err)
+        );
     }
     if removed > 0 {
         log::info!("swept {removed} stale driver staging dir(s) from {}", export_root.display());
@@ -760,11 +818,27 @@ pub fn sweep_stale_export_tmp(cancel: Option<&AtomicBool>) {
 }
 
 #[cfg(windows)]
-pub fn sweep_stale_browse_tmp(cancel: Option<&AtomicBool>) {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+pub fn sweep_stale_export_tmp(cancel: Option<&AtomicBool>) {
+    if is_cancelled(cancel) {
+        return;
+    }
+    let export_root = crate::config::default_data_dir().join("export-tmp");
+    let root_dir = match crate::win::dpapi::open_protected_dir_optional(&export_root) {
+        Ok(Some(d)) => d,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("skipping stale export-tmp sweep for {}: {e:#}", export_root.display());
+            return;
+        }
     };
+    sweep_stale_export_tmp_in_dir(&root_dir, &export_root, cancel);
+}
+
+#[cfg(windows)]
+pub fn sweep_stale_browse_tmp(cancel: Option<&AtomicBool>) {
+    use std::ops::ControlFlow;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
     if is_cancelled(cancel) {
         return;
@@ -778,40 +852,23 @@ pub fn sweep_stale_browse_tmp(cancel: Option<&AtomicBool>) {
             return;
         }
     };
-    let Some(root_str) = browse_dir.canonical_path().to_str() else {
-        return;
-    };
-    let pattern = format!("{}\\*", root_str.trim_end_matches('\\'));
-    let mut find_data = WIN32_FIND_DATAW::default();
-    let find = match crate::win::FindHandle::open(&pattern, &mut find_data) {
-        Ok(h) => h,
-        Err(ERROR_FILE_NOT_FOUND) => return,
-        Err(err) => {
-            log::debug!(
-                "enumerating {} for stale browse sweep failed: {}",
-                browse_root.display(),
-                crate::win::win32_io_error(err)
-            );
-            return;
-        }
-    };
 
     let mut inspected = 0usize;
     let mut removed = 0usize;
-    loop {
-        if is_cancelled(cancel) || inspected >= MAX_SWEEP_ENTRIES {
-            break;
-        }
-        let name = crate::win::from_wide(&find_data.cFileName);
-        if name != "." && name != ".." {
+    if let Err(err) = for_each_dir_entry_on_handle(
+        &browse_dir,
+        |e| e,
+        |name, attrs| {
+            if is_cancelled(cancel) || inspected >= MAX_SWEEP_ENTRIES {
+                return Ok(ControlFlow::Break(()));
+            }
             inspected += 1;
-            let attrs = find_data.dwFileAttributes;
             if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0
-                && let Some(pid) = parse_browse_tmp_pid(&name)
+                && let Some(pid) = parse_browse_tmp_pid(name)
                 && !is_process_alive(pid)
             {
                 // Active/attached VHDXs omit `FILE_SHARE_DELETE`, failing safely with `SharingViolation`.
-                match crate::win::delete_regular_file_in_dir(&browse_dir, &name) {
+                match crate::win::delete_regular_file_in_dir(&browse_dir, name) {
                     Ok(()) => removed += 1,
                     Err(e)
                         if e.kind() == ErrorKind::NotFound
@@ -821,15 +878,14 @@ pub fn sweep_stale_browse_tmp(cancel: Option<&AtomicBool>) {
                     }
                 }
             }
-        }
-        match find.next(&mut find_data) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(err) => {
-                log::debug!("continuing browse-tmp sweep failed: {}", crate::win::win32_io_error(err));
-                break;
-            }
-        }
+            Ok(ControlFlow::Continue(()))
+        },
+    ) {
+        log::debug!(
+            "enumerating {} for stale browse sweep failed: {}",
+            browse_root.display(),
+            crate::win::win32_io_error(err)
+        );
     }
     if removed > 0 {
         log::info!("swept {removed} stale temporary VHDX file(s) from {}", browse_root.display());
@@ -845,19 +901,33 @@ pub fn sweep_stale_temp_artifacts(cancel: Option<&AtomicBool>) {
 #[cfg(windows)]
 struct StagingDirGuard {
     path: PathBuf,
+    root_pin: crate::win::VerifiedDir,
+    name: String,
     pin: Option<crate::win::VerifiedDir>,
 }
 
 #[cfg(windows)]
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_WRITE_ATTRIBUTES};
+
         if let Some(pin) = self.pin.take() {
             let mut budget = usize::MAX;
             delete_dir_contents_handle_relative(&pin, 0, &mut budget, None);
-            let canon = pin.canonical_path().to_path_buf();
-            // Release the non-`FILE_SHARE_DELETE` pin before removing the empty staging directory.
+            // Release the non-`FILE_SHARE_DELETE` staging pin before reopening with `DELETE`
+            // handle-relative under `self.root_pin`.
             drop(pin);
-            remove_empty_subdir_by_canonical_path(&canon, 0);
+            if let Ok(del_dir) = crate::win::open_child_dir_pinned_in_dir_with_access(
+                &self.root_pin,
+                &self.name,
+                false,
+                DELETE | FILE_WRITE_ATTRIBUTES,
+            ) {
+                if let Ok(info) = crate::win::file::query_file_info(del_dir.handle()) {
+                    let _ = clear_readonly_on_handle(del_dir.handle(), info.file_attributes);
+                }
+                let _ = crate::win::mark_handle_for_deletion(del_dir.handle());
+            }
         }
     }
 }
@@ -869,12 +939,10 @@ fn create_protected_staging_dir(cancel: Option<&AtomicBool>) -> anyhow::Result<S
 
     ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
     let staging_root = crate::config::default_data_dir().join("export-tmp");
-    crate::win::dpapi::ensure_protected_dir(&staging_root)
+    let root_pin = crate::win::dpapi::ensure_protected_dir_pinned(&staging_root)
         .with_context(|| format!("preparing protected driver staging root {}", staging_root.display()))?;
-    sweep_stale_export_tmp(cancel);
+    sweep_stale_export_tmp_in_dir(&root_pin, &staging_root, cancel);
     ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
-    let root_pin = crate::win::open_verified_dir(&staging_root, false, false)
-        .with_context(|| format!("pinning protected driver staging root {}", staging_root.display()))?;
     let pid = std::process::id();
     for _ in 0..16 {
         let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -893,7 +961,7 @@ fn create_protected_staging_dir(cancel: Option<&AtomicBool>) -> anyhow::Result<S
         let stage_pin = crate::win::open_child_dir_pinned_in_dir(&root_pin, &name, true)
             .with_context(|| format!("creating driver staging directory {}", staging_root.join(&name).display()))?;
         let stage_dos = verified_dir_dos_path(&stage_pin, "drivers staging directory")?;
-        return Ok(StagingDirGuard { path: stage_dos, pin: Some(stage_pin) });
+        return Ok(StagingDirGuard { path: stage_dos, root_pin, name, pin: Some(stage_pin) });
     }
     bail!("exhausted retries creating unique driver staging directory under {}", staging_root.display());
 }
@@ -941,9 +1009,9 @@ fn copy_dir_tree_handle_relative(
     copied_files: &mut usize,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<()> {
-    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use std::ops::ControlFlow;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, WIN32_FIND_DATAW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ,
     };
 
     ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
@@ -952,34 +1020,23 @@ fn copy_dir_tree_handle_relative(
         "driver export exceeded maximum directory nesting depth ({MAX_DRIVER_COPY_DEPTH})"
     );
 
-    let src_str = src_dir
-        .canonical_path()
-        .to_str()
-        .with_context(|| format!("driver staging path {} is not valid UTF-8", src_dir.canonical_path().display()))?;
-    let pattern = format!("{}\\*", src_str.trim_end_matches('\\'));
-    let mut find_data = WIN32_FIND_DATAW::default();
-    let find = match crate::win::FindHandle::open(&pattern, &mut find_data) {
-        Ok(h) => h,
-        Err(ERROR_FILE_NOT_FOUND) => return Ok(()),
-        Err(err) => {
-            return Err(crate::win::win32_io_error(err))
-                .with_context(|| format!("enumerating staged drivers in {src_str}"));
-        }
-    };
-
-    loop {
-        ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
-        let name = crate::win::from_wide(&find_data.cFileName);
-        if name != "." && name != ".." {
-            let attrs = find_data.dwFileAttributes;
+    let src_display = src_dir.canonical_path().display();
+    for_each_dir_entry_on_handle(
+        src_dir,
+        |err| {
+            anyhow::Error::new(crate::win::win32_io_error(err))
+                .context(format!("enumerating staged drivers in {src_display}"))
+        },
+        |name, attrs| {
+            ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
             ensure!(
                 (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
-                "refusing reparse point {name:?} in driver staging directory {src_str}"
+                "refusing reparse point {name:?} in driver staging directory {src_display}"
             );
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                let next_src = crate::win::open_child_dir_pinned_in_dir(src_dir, &name, false)
+                let next_src = crate::win::open_child_dir_pinned_in_dir(src_dir, name, false)
                     .with_context(|| format!("opening staged driver subdirectory {name:?}"))?;
-                let next_dst = crate::win::open_child_dir_pinned_in_dir(dst_dir, &name, true)
+                let next_dst = crate::win::open_child_dir_pinned_in_dir(dst_dir, name, true)
                     .with_context(|| format!("opening/creating driver export subdirectory {name:?}"))?;
                 copy_dir_tree_handle_relative(&next_src, &next_dst, depth + 1, copied_files, cancel)?;
             } else {
@@ -990,7 +1047,7 @@ fn copy_dir_tree_handle_relative(
                 );
                 let src_handle = crate::win::open_regular_file_in_dir(
                     src_dir,
-                    &name,
+                    name,
                     FILE_GENERIC_READ,
                     crate::win::FILE_SHARE_ALL,
                     false,
@@ -998,20 +1055,13 @@ fn copy_dir_tree_handle_relative(
                 )
                 .with_context(|| format!("opening staged driver file {name:?}"))?;
                 let mut src_file = fs::File::from(src_handle);
-                check_leaf_absent_or_regular_in_dir(dst_dir, &name, "driver file")?;
-                crate::win::atomic_copy_file_in_dir(dst_dir, &name, &mut src_file)
+                check_leaf_absent_or_regular_in_dir(dst_dir, name, "driver file")?;
+                crate::win::atomic_copy_file_in_dir(dst_dir, name, &mut src_file)
                     .with_context(|| format!("copying driver file {name:?}"))?;
             }
-        }
-        if !find
-            .next(&mut find_data)
-            .map_err(crate::win::win32_io_error)
-            .with_context(|| format!("continuing enumeration in {src_str}"))?
-        {
-            break;
-        }
-    }
-    Ok(())
+            Ok(ControlFlow::Continue(()))
+        },
+    )
 }
 
 #[cfg(windows)]
@@ -1380,6 +1430,95 @@ mod tests {
             "strata-browse-tmp-8080-winvol:ads.vhdx",
         ] {
             assert_eq!(parse_browse_tmp_pid(bad), None, "expected None for {bad}");
+        }
+    }
+
+    #[test]
+    fn full_dir_info_batch_parser_validates_bounds_and_skips_dots() {
+        use std::ops::ControlFlow;
+
+        fn push_entry(buf: &mut Vec<u8>, name: &str, attrs: u32, has_next: bool) {
+            let start = buf.len();
+            let utf16: Vec<u16> = name.encode_utf16().collect();
+            let name_bytes = (utf16.len() * 2) as u32;
+            let raw_len = FULL_DIR_NAME_OFF + name_bytes as usize;
+            let padded_len = if has_next { raw_len.next_multiple_of(8) } else { raw_len };
+            buf.resize(start + padded_len, 0);
+            if has_next {
+                buf[start + FULL_DIR_NEXT_OFF..start + FULL_DIR_NEXT_OFF + 4]
+                    .copy_from_slice(&(padded_len as u32).to_le_bytes());
+            }
+            buf[start + FULL_DIR_ATTRS_OFF..start + FULL_DIR_ATTRS_OFF + 4].copy_from_slice(&attrs.to_le_bytes());
+            buf[start + FULL_DIR_NAME_LEN_OFF..start + FULL_DIR_NAME_LEN_OFF + 4]
+                .copy_from_slice(&name_bytes.to_le_bytes());
+            for (i, u) in utf16.into_iter().enumerate() {
+                let pos = start + FULL_DIR_NAME_OFF + i * 2;
+                buf[pos..pos + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+
+        let mut buf = Vec::new();
+        push_entry(&mut buf, ".", 0x10, true);
+        push_entry(&mut buf, "..", 0x10, true);
+        push_entry(&mut buf, "oem0.inf", 0x21, true);
+        // 1-char tail entry ends at offset + 70 (< size_of::<FILE_FULL_DIR_INFO>() == 72).
+        push_entry(&mut buf, "a", 0x10, false);
+
+        let mut seen = Vec::new();
+        let flow = parse_full_dir_info_batch(
+            &buf,
+            &mut |name, attrs| -> Result<ControlFlow<()>, &'static str> {
+                seen.push((name.to_string(), attrs));
+                Ok(ControlFlow::Continue(()))
+            },
+            || "malformed",
+        )
+        .unwrap();
+        assert_eq!(flow, ControlFlow::Continue(()));
+        assert_eq!(seen, vec![("oem0.inf".to_string(), 0x21), ("a".to_string(), 0x10)]);
+
+        // Early break stops before the final entry.
+        let mut early = Vec::new();
+        let flow = parse_full_dir_info_batch(
+            &buf,
+            &mut |name, _| -> Result<ControlFlow<()>, &'static str> {
+                early.push(name.to_string());
+                Ok(ControlFlow::Break(()))
+            },
+            || "malformed",
+        )
+        .unwrap();
+        assert_eq!(flow, ControlFlow::Break(()));
+        assert_eq!(early, vec!["oem0.inf".to_string()]);
+
+        // Malformed buffers must fail closed instead of looping or panicking.
+        let mut bad_zero_name = vec![0u8; 72];
+        bad_zero_name[FULL_DIR_NAME_LEN_OFF..FULL_DIR_NAME_LEN_OFF + 4].copy_from_slice(&0u32.to_le_bytes());
+
+        let mut bad_odd_name = vec![0u8; 72];
+        bad_odd_name[FULL_DIR_NAME_LEN_OFF..FULL_DIR_NAME_LEN_OFF + 4].copy_from_slice(&3u32.to_le_bytes());
+
+        let mut bad_oob_name = vec![0u8; 72];
+        bad_oob_name[FULL_DIR_NAME_LEN_OFF..FULL_DIR_NAME_LEN_OFF + 4].copy_from_slice(&8u32.to_le_bytes());
+
+        let mut bad_overlap_next = Vec::new();
+        push_entry(&mut bad_overlap_next, "driver.sys", 0x20, true);
+        push_entry(&mut bad_overlap_next, "tail", 0x20, false);
+        bad_overlap_next[FULL_DIR_NEXT_OFF..FULL_DIR_NEXT_OFF + 4].copy_from_slice(&72u32.to_le_bytes());
+
+        let mut bad_trunc_next = Vec::new();
+        push_entry(&mut bad_trunc_next, "x", 0x20, true);
+        bad_trunc_next.extend_from_slice(&[0u8; 16]);
+
+        for bad in
+            [&[][..], &[0u8; 67][..], &bad_zero_name, &bad_odd_name, &bad_oob_name, &bad_overlap_next, &bad_trunc_next]
+        {
+            let err = parse_full_dir_info_batch(
+                bad,
+                &mut |_, _| -> Result<ControlFlow<()>, &'static str> { Ok(ControlFlow::Continue(())) },
+                || "malformed",
+            );
+            assert_eq!(err, Err("malformed"));
         }
     }
 }

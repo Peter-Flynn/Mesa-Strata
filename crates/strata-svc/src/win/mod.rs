@@ -1,9 +1,10 @@
 //! Shared Win32 RAII primitives, COM/privilege initialization, and I/O priority helpers.
 //!
-//! All imports stay strictly within `kernel32.dll`, `advapi32.dll`, `crypt32.dll`, `userenv.dll`,
-//! `ole32.dll`, `oleaut32.dll`, `virtdisk.dll`, and dynamically loaded `ntdll.dll` / `vssapi.dll`
-//! so `strata-svc.exe` and `strata-cli.exe` carry zero static imports of `user32.dll`,
-//! `gdi32.dll`, or `shell32.dll` (required for Session-0 AppContainer).
+//! All static imports stay strictly within `kernel32.dll`, `ntdll.dll`, `advapi32.dll`,
+//! `crypt32.dll`, `userenv.dll`, `ole32.dll`, `oleaut32.dll`, and `virtdisk.dll` (with
+//! `vssapi.dll` and `NtSetInformationThread` resolved dynamically) so `strata-svc.exe` and
+//! `strata-cli.exe` carry zero static imports of `user32.dll`, `gdi32.dll`, or `shell32.dll`
+//! (required for Session-0 AppContainer).
 
 pub mod appcontainer;
 pub mod cbt;
@@ -21,12 +22,13 @@ pub mod vss;
 pub use appcontainer::ProcThreadAttrList;
 pub use strata_disk::win::raw_io::{
     ConsoleCtrlGuard, FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT,
-    MAX_SECTOR_SIZE, OwnedHandle, OwnedRegKey, PageAlignedBuf, VerifiedDir, atomic_copy_file_in_dir,
+    MAX_SECTOR_SIZE, OwnedHandle, OwnedRegKey, PageAlignedBuf, TokenUserSid, VerifiedDir, atomic_copy_file_in_dir,
     atomic_write_file_in_dir, create_manual_reset_event, delete_regular_file_in_dir, device_io_control, from_wide,
-    from_wide_ptr, ioctl_no_data, last_os_error, last_win32_error, open_child_dir_no_follow,
-    open_child_dir_pinned_in_dir, open_device, open_existing_raw, open_non_reparse_file_under_root, open_process_token,
-    open_regular_file_in_dir, open_verified_dir, open_verified_dir_with_access, open_verified_parent_and_leaf,
-    query_disk_length, query_sector_size, read_reparse_mount_target, system_windows_directory, to_wide, to_wide_os,
+    from_wide_ptr, ioctl_no_data, last_os_error, last_win32_error, mark_handle_for_deletion, open_child_dir_no_follow,
+    open_child_dir_pinned_in_dir, open_child_dir_pinned_in_dir_with_access, open_device, open_existing_raw,
+    open_non_reparse_file_under_root, open_process_token, open_regular_file_in_dir, open_verified_dir,
+    open_verified_dir_strict_admin, open_verified_dir_with_access, open_verified_parent_and_leaf, query_disk_length,
+    query_sector_size, read_reparse_mount_target, system_windows_directory, to_wide, to_wide_os,
     verify_handle_admin_or_current_user_owner, verify_handle_admin_owner, volume_has_persistent_acls, win32_io_error,
 };
 pub use strata_disk::win::{FindHandle, final_path_by_handle, query_storage_property};
@@ -39,16 +41,14 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString,
-    SysFreeString,
+    HANDLE, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateWellKnownSid, GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid, PSECURITY_DESCRIPTOR,
-    PSID, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE,
-    WinLocalSystemSid,
+    ACL, CreateWellKnownSid, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
@@ -173,6 +173,10 @@ impl SecurityDescriptor {
                 .context(format!("ConvertStringSecurityDescriptorToSecurityDescriptorW({sddl})"))
         })?;
         Ok(Self(ptr))
+    }
+
+    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0.as_ptr()
     }
 
     pub fn security_attributes(&self, inherit_handle: bool) -> SECURITY_ATTRIBUTES {
@@ -356,36 +360,5 @@ pub fn set_low_io_priority() {
 }
 
 pub fn is_local_system() -> bool {
-    let Ok(token) = open_process_token(None, TOKEN_QUERY) else {
-        return false;
-    };
-
-    let mut needed = 0u32;
-    // SAFETY: Sizing query for `TokenUser`.
-    let ok = unsafe { GetTokenInformation(token.as_raw(), TokenUser, null_mut(), 0, &mut needed) };
-    if ok == 0 && last_win32_error() != ERROR_INSUFFICIENT_BUFFER {
-        return false;
-    }
-    if (needed as usize) < size_of::<TOKEN_USER>() {
-        return false;
-    }
-
-    let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-    // SAFETY: `buf` is pointer-aligned and holds at least `needed` bytes for `TOKEN_USER`.
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw(),
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            (buf.len() * size_of::<usize>()) as u32,
-            &mut needed,
-        )
-    } == 0
-    {
-        return false;
-    }
-    // SAFETY: `GetTokenInformation(TokenUser)` initialized a `TOKEN_USER` at the start of `buf`.
-    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    // SAFETY: `user.User.Sid` points into `buf`, which stays live for this call.
-    unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0 }
+    TokenUserSid::query_current_process().is_ok_and(|u| u.is_local_system())
 }

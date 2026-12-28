@@ -3,7 +3,7 @@
 //! Windows file-source hosting-volume resolution, cluster-size/VDL/file-info queries, and
 //! shadow-copy file reader (`ShadowFileReader`).
 //!
-//! All Win32 imports remain strictly within `kernel32.dll` and `advapi32.dll` so
+//! All Win32 imports remain strictly within `kernel32.dll`, `ntdll.dll`, and `advapi32.dll` so
 //! `strata-svc.exe` and `strata-cli.exe` retain zero `user32`/`gdi32`/`shell32` imports.
 
 use std::io;

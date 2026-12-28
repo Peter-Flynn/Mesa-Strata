@@ -7,14 +7,14 @@ use std::ptr::{null, null_mut};
 
 use anyhow::{Context, bail, ensure};
 use strata_proto::crypto::Ed25519Seed;
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
+    FILE_GENERIC_READ, FILE_NAME_NORMALIZED, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
 };
 use windows_sys::core::w;
 use zeroize::{Zeroize, Zeroizing};
@@ -22,8 +22,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::config::MAX_KEY_FILE_BYTES;
 use crate::win::{
     FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SHARE_ALL, LocalFreePtr, OwnedHandle, SecurityDescriptor,
-    VerifiedDir, final_path_by_handle, last_os_error, last_win32_error, open_regular_file_in_dir,
-    open_verified_dir_with_access, to_wide_os, verify_handle_admin_owner, win32_io_error,
+    VerifiedDir, atomic_write_file_in_dir, final_path_by_handle, last_os_error, open_regular_file_in_dir,
+    open_verified_dir_strict_admin, verify_handle_admin_owner, win32_io_error,
 };
 
 const PROTECTED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -91,16 +91,31 @@ fn verify_dir_handle(handle: &OwnedHandle, dir: &Path) -> anyhow::Result<String>
 
 fn verify_protected_dir_canonical(dir: &Path) -> anyhow::Result<(VerifiedDir, String)> {
     let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
-    let pinned = open_verified_dir_with_access(&abs_dir, false, false, 0)
+    // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
+    let pinned = unsafe { open_verified_dir_strict_admin(&abs_dir, false, false, 0, null_mut()) }
         .with_context(|| format!("opening protected directory {}", abs_dir.display()))?;
     let canon = verify_dir_handle(pinned.handle(), &abs_dir)?;
     Ok((pinned, canon))
 }
 
-fn verify_and_harden_dir(dir: &Path, sd: &SecurityDescriptor) -> anyhow::Result<()> {
-    let pinned = open_verified_dir_with_access(dir, false, false, WRITE_DAC)
-        .with_context(|| format!("opening protected directory {}", dir.display()))?;
-    verify_dir_handle(pinned.handle(), dir)?;
+/// Ensures `dir` exists as a non-reparse directory matching its canonical DOS path, with every
+/// existing ancestor verified admin-owned, any newly created segments created handle-relative with
+/// `PROTECTED_DIR_SDDL`, and the leaf owned strictly by `LocalSystem` or `BUILTIN\Administrators`
+/// with a protected DACL, returning its pinned `VerifiedDir`.
+///
+/// Checking NTFS ownership from the volume root downward defeats `C:\ProgramData` pre-creation
+/// attacks where a non-admin owner retains implicit `WRITE_DAC` regardless of the DACL and could
+/// expose machine-scoped DPAPI keys.
+pub(crate) fn ensure_protected_dir_pinned(dir: &Path) -> anyhow::Result<VerifiedDir> {
+    let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
+    ensure!(abs_dir.parent().is_some(), "refusing to apply protected DACL to drive root {}", abs_dir.display());
+    let sd = SecurityDescriptor::from_sddl(PROTECTED_DIR_SDDL)?;
+    // SAFETY: `sd` holds a valid self-relative Win32 `SECURITY_DESCRIPTOR` allocated by
+    // `ConvertStringSecurityDescriptorToSecurityDescriptorW` that remains live for the call.
+    let pinned =
+        unsafe { open_verified_dir_strict_admin(&abs_dir, true, false, WRITE_DAC | READ_CONTROL, sd.as_ptr()) }
+            .with_context(|| format!("opening/creating protected directory {}", abs_dir.display()))?;
+    verify_dir_handle(pinned.handle(), &abs_dir)?;
 
     let dacl = sd.dacl()?;
     // SAFETY: `pinned.handle()` is open with `WRITE_DAC` and `dacl` points inside live `sd`.
@@ -116,72 +131,13 @@ fn verify_and_harden_dir(dir: &Path, sd: &SecurityDescriptor) -> anyhow::Result<
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(win32_io_error(status)).with_context(|| format!("SetSecurityInfo({})", dir.display()));
+        return Err(win32_io_error(status)).with_context(|| format!("SetSecurityInfo({})", abs_dir.display()));
     }
-    Ok(())
+    Ok(pinned)
 }
 
-fn create_dir_all_with_sa(abs_dir: &Path, sd: &SecurityDescriptor) -> anyhow::Result<()> {
-    let sa = sd.security_attributes(false);
-    let mut missing: Vec<&Path> = Vec::new();
-    let mut cur = abs_dir;
-    let shallowest_created;
-    loop {
-        let wide = to_wide_os(cur.as_os_str());
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a valid `SECURITY_ATTRIBUTES`.
-        if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } != 0 {
-            shallowest_created = Some(cur);
-            break;
-        }
-        let err = last_win32_error();
-        if err == ERROR_ALREADY_EXISTS {
-            shallowest_created = None;
-            break;
-        }
-        if err == ERROR_PATH_NOT_FOUND {
-            let Some(parent) = cur.parent().filter(|p| !p.as_os_str().is_empty() && *p != cur) else {
-                return Err(win32_io_error(err)).with_context(|| format!("CreateDirectoryW({})", cur.display()));
-            };
-            missing.push(cur);
-            cur = parent;
-            continue;
-        }
-        return Err(win32_io_error(err)).with_context(|| format!("CreateDirectoryW({})", cur.display()));
-    }
-
-    if let Some(anc) = shallowest_created
-        && anc != abs_dir
-    {
-        verify_and_harden_dir(anc, sd)?;
-    }
-
-    while let Some(child) = missing.pop() {
-        let wide = to_wide_os(child.as_os_str());
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a valid `SECURITY_ATTRIBUTES`.
-        if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } == 0 {
-            let err = last_win32_error();
-            if err != ERROR_ALREADY_EXISTS {
-                return Err(win32_io_error(err)).with_context(|| format!("CreateDirectoryW({})", child.display()));
-            }
-        }
-        if child != abs_dir {
-            verify_and_harden_dir(child, sd)?;
-        }
-    }
-    Ok(())
-}
-
-/// Ensures `dir` exists as a non-reparse directory matching its canonical DOS path, owned by
-/// `LocalSystem` or `BUILTIN\Administrators`, with a protected DACL (`SYSTEM` + `Administrators`).
-///
-/// Checking NTFS ownership defeats `C:\ProgramData` pre-creation attacks where a non-admin owner
-/// retains implicit `WRITE_DAC` regardless of the DACL and could expose machine-scoped DPAPI keys.
 pub fn ensure_protected_dir(dir: &Path) -> anyhow::Result<()> {
-    let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
-    ensure!(abs_dir.parent().is_some(), "refusing to apply protected DACL to drive root {}", abs_dir.display());
-    let sd = SecurityDescriptor::from_sddl(PROTECTED_DIR_SDDL)?;
-    create_dir_all_with_sa(&abs_dir, &sd)?;
-    verify_and_harden_dir(&abs_dir, &sd)
+    ensure_protected_dir_pinned(dir).map(|_| ())
 }
 
 pub fn verify_protected_dir(dir: &Path) -> anyhow::Result<()> {
@@ -190,7 +146,8 @@ pub fn verify_protected_dir(dir: &Path) -> anyhow::Result<()> {
 
 pub(crate) fn open_protected_dir_optional(dir: &Path) -> anyhow::Result<Option<VerifiedDir>> {
     let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
-    let pinned = match open_verified_dir_with_access(&abs_dir, false, false, 0) {
+    // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
+    let pinned = match unsafe { open_verified_dir_strict_admin(&abs_dir, false, false, 0, null_mut()) } {
         Ok(p) => p,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("opening protected directory {}", abs_dir.display())),
@@ -199,7 +156,7 @@ pub(crate) fn open_protected_dir_optional(dir: &Path) -> anyhow::Result<Option<V
     Ok(Some(pinned))
 }
 
-fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHandle, u64, PathBuf)>> {
+fn split_protected_file_path(path: &Path) -> anyhow::Result<(PathBuf, PathBuf, String)> {
     let raw = path.as_os_str().as_encoded_bytes();
     ensure!(!raw.is_empty() && !raw.contains(&0), "protected file path must be non-empty and contain no NUL");
     ensure!(
@@ -210,23 +167,36 @@ fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHand
 
     let abs_path =
         std::path::absolute(path).with_context(|| format!("resolving absolute path for {}", path.display()))?;
-    let expected_str =
-        abs_path.to_str().with_context(|| format!("protected file path {} is not valid UTF-8", abs_path.display()))?;
+    ensure!(abs_path.to_str().is_some(), "protected file path {} is not valid UTF-8", abs_path.display());
     let parent = abs_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .with_context(|| format!("protected file path {} has no parent directory", abs_path.display()))?;
+        .with_context(|| format!("protected file path {} has no parent directory", abs_path.display()))?
+        .to_path_buf();
     let leaf = abs_path
         .file_name()
         .and_then(|n| n.to_str())
-        .with_context(|| format!("protected file path {} has no valid file name", abs_path.display()))?;
+        .with_context(|| format!("protected file path {} has no valid file name", abs_path.display()))?
+        .to_string();
     ensure!(!leaf.contains(':'), "refusing Alternate Data Stream path {}", abs_path.display());
+    Ok((abs_path, parent, leaf))
+}
 
-    let (parent_dir, parent_canon) = verify_protected_dir_canonical(parent)?;
+pub(crate) fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let (abs_path, parent, leaf) = split_protected_file_path(path)?;
+    let dir = ensure_protected_dir_pinned(&parent)?;
+    atomic_write_file_in_dir(&dir, &leaf, bytes).with_context(|| format!("writing {}", abs_path.display()))
+}
+
+fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHandle, u64, PathBuf)>> {
+    let (abs_path, parent, leaf) = split_protected_file_path(path)?;
+    let expected_str = abs_path.to_str().expect("validated UTF-8 protected file path");
+
+    let (parent_dir, parent_canon) = verify_protected_dir_canonical(&parent)?;
 
     let handle = match open_regular_file_in_dir(
         &parent_dir,
-        leaf,
+        &leaf,
         FILE_GENERIC_READ | READ_CONTROL,
         FILE_SHARE_ALL,
         false,
@@ -362,12 +332,11 @@ pub fn unprotect_seed(blob: &[u8]) -> anyhow::Result<Ed25519Seed> {
 }
 
 pub fn save_key_file(path: &Path, seed: &Ed25519Seed) -> anyhow::Result<()> {
-    let parent =
-        path.parent().filter(|p| !p.as_os_str().is_empty()).context("key file path has no parent directory")?;
-    ensure_protected_dir(parent)?;
+    let (abs_path, parent, leaf) = split_protected_file_path(path)?;
+    let dir = ensure_protected_dir_pinned(&parent)?;
 
     let blob = protect_seed(seed)?;
-    crate::config::atomic_write_bytes(path, &blob)
+    atomic_write_file_in_dir(&dir, &leaf, &blob).with_context(|| format!("writing {}", abs_path.display()))
 }
 
 pub fn load_key_file_optional(path: &Path) -> anyhow::Result<Option<Ed25519Seed>> {

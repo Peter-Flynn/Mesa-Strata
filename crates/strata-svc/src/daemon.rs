@@ -18,7 +18,9 @@ use strata_proto::names::check_name;
 
 use crate::backup::BlockBackupOutcome;
 use crate::cbt_hub::VolumeCbtHub;
-use crate::config::{MAX_CONFIG_BYTES, SourceConfig, SvcConfig, atomic_write_bytes, read_bounded_bytes};
+#[cfg(not(windows))]
+use crate::config::atomic_write_bytes;
+use crate::config::{MAX_CONFIG_BYTES, SourceConfig, SvcConfig, read_bounded_bytes};
 use crate::ipc::{
     ActivityEvent, ActivityLevel, BackupDoneInfo, BackupProgress, CliReq, CliResp, DriverSummary, DriverVolumeInfo,
     MODE_MAX, NAME_MAX, SNAP_MAX, SUMMARY_MAX, ServiceSummary, SourceRunState, SourceStatus, VOLUME_MAX,
@@ -243,14 +245,19 @@ impl PersistedScheduleState {
     }
 
     pub fn save_atomic(&self, state_dir: &Path) -> anyhow::Result<()> {
-        #[cfg(windows)]
-        crate::win::dpapi::ensure_protected_dir(state_dir)?;
-        #[cfg(not(windows))]
-        std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
-
         let mut bytes = serde_json::to_vec_pretty(self).context("serializing schedule state")?;
         bytes.push(b'\n');
-        atomic_write_bytes(&state_dir.join(SCHEDULE_STATE_FILE), &bytes)
+        #[cfg(windows)]
+        {
+            let dir = crate::win::dpapi::ensure_protected_dir_pinned(state_dir)?;
+            crate::win::atomic_write_file_in_dir(&dir, SCHEDULE_STATE_FILE, &bytes)
+                .with_context(|| format!("writing {}", state_dir.join(SCHEDULE_STATE_FILE).display()))
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
+            atomic_write_bytes(&state_dir.join(SCHEDULE_STATE_FILE), &bytes)
+        }
     }
 
     pub fn record_success(&mut self, source: &str, rec: SuccessRecord) {

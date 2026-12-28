@@ -241,12 +241,10 @@ fn validate_path(label: &str, p: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    #[cfg(not(windows))]
-    {
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     strata_proto::fs::atomic_write_file(path, bytes, 0o600).with_context(|| format!("writing {}", path.display()))
 }
 
@@ -368,19 +366,16 @@ impl SvcConfig {
 
     pub fn save_atomic(&self, path: &Path) -> anyhow::Result<()> {
         self.validate()?;
-        #[cfg(windows)]
-        {
-            let abs =
-                std::path::absolute(path).with_context(|| format!("resolving absolute path for {}", path.display()))?;
-            let parent = abs
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .with_context(|| format!("config path {} has no parent directory", path.display()))?;
-            crate::win::dpapi::ensure_protected_dir(parent)?;
-        }
         let mut bytes = serde_json::to_vec_pretty(self).context("serializing service config")?;
         bytes.push(b'\n');
-        atomic_write_bytes(path, &bytes)
+        #[cfg(windows)]
+        {
+            crate::win::dpapi::atomic_write_protected_file(path, &bytes)
+        }
+        #[cfg(not(windows))]
+        {
+            atomic_write_bytes(path, &bytes)
+        }
     }
 }
 
