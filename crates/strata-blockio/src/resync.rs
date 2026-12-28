@@ -8,6 +8,8 @@
 //!    changed non-zero blocks into `Extent` (`<= 512 KiB`) and adjacent freed/zero blocks into
 //!    `Discard`, emitting `Checkpoint` every `checkpoint_bytes` (default 256 MiB).
 
+use std::time::{Duration, Instant};
+
 use crate::hash::{
     DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE,
     block_count, canonical_hash, group_count, group_hash, valid_block_size, validate_block_geometry,
@@ -16,6 +18,9 @@ use crate::{Error, Result};
 
 pub const DEFAULT_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
+// Emit a 1-entry L1 `HashRange` keepalive well before `strata-netd`'s `DEFAULT_IDLE_TIMEOUT`
+// (15 min) when scanning large zero regions produces no wire round-trips.
+const RESYNC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResyncConfig {
@@ -396,6 +401,15 @@ impl<S: BlockWriteSink + ?Sized> WindowBatcher<'_, '_, S> {
 }
 
 pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &ResyncConfig) -> Result<ResyncStats> {
+    resync_with_keepalive(src, sink, cfg, RESYNC_KEEPALIVE_INTERVAL)
+}
+
+fn resync_with_keepalive(
+    src: &mut impl ResyncSource,
+    sink: &mut impl ResyncSink,
+    cfg: &ResyncConfig,
+    keepalive_interval: Duration,
+) -> Result<ResyncStats> {
     validate_block_geometry(cfg.logical_size, cfg.block_size)?;
     if cfg.logical_size == 0 {
         return Ok(ResyncStats::default());
@@ -418,6 +432,7 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
     let mut local_l1: Vec<[u8; 16]> = Vec::new();
     let mut remote_l1_cache = L1HashCache::new(n_groups);
     let mut batcher = BlockWriteBatcher::new(sink, cfg.block_size, n_blocks, cfg.checkpoint_bytes)?;
+    let mut last_wire_activity = Instant::now();
 
     let mut win_start_g = 0u64;
     while win_start_g < n_groups {
@@ -455,15 +470,19 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
             }
         }
 
+        let mut window_wire_activity = false;
         let remote_l1: Option<&[[u8; 16]]> = if cfg.server_has_data {
-            Some(
-                remote_l1_cache
-                    .get_range(win_start_g, g_count, |start, count| batcher.sink_mut().hash_range(1, start, count))?,
-            )
+            Some(remote_l1_cache.get_range(win_start_g, g_count, |start, count| {
+                let hashes = batcher.sink_mut().hash_range(1, start, count)?;
+                last_wire_activity = Instant::now();
+                window_wire_activity = true;
+                Ok(hashes)
+            })?)
         } else {
             None
         };
 
+        let prev_checkpoints = batcher.stats().checkpoints;
         let mut win = batcher.window(&window[..win_len])?;
         let mut gi = 0usize;
         while gi < g_count {
@@ -505,6 +524,8 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
                     win.stats_mut().groups_compared += (run_g_end - run_g_start) as u64;
                     win.stats_mut().l0_queries += 1;
                     let v = win.sink_mut().hash_range(0, win_start_b + b_rel_start as u64, run_b_count as u32)?;
+                    last_wire_activity = Instant::now();
+                    window_wire_activity = true;
                     if v.len() != run_b_count {
                         return Err(Error::Transport(format!(
                             "truncated L0 HashRangeReply: expected {run_b_count} entries, got {}",
@@ -542,6 +563,17 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
             }
         }
         win.finish()?;
+        if batcher.stats().checkpoints != prev_checkpoints {
+            last_wire_activity = Instant::now();
+            window_wire_activity = true;
+        }
+        // Only round-trips (`hash_range`/`checkpoint`) flush `MsgWriter` immediately on TCP;
+        // `Extent`/`Discard` can buffer below `BATCH_TARGET` (1 MiB), so emit a 1-entry L1 probe
+        // (valid whenever `n_groups >= 1`) if no wire round-trip occurred within `keepalive_interval`.
+        if !window_wire_activity && last_wire_activity.elapsed() >= keepalive_interval {
+            let _ = batcher.sink_mut().hash_range(1, 0, 1)?;
+            last_wire_activity = Instant::now();
+        }
         win_start_g = win_end_g;
     }
 
@@ -862,5 +894,76 @@ mod tests {
         assert_eq!(st.blocks_sent, 10);
         assert_eq!(st.blocks_discarded, (MAX_DISCARD_BYTES / bs_u64) + 2);
         assert_eq!(st.blocks_unchanged, 2000 - st.blocks_sent - st.blocks_discarded);
+    }
+
+    #[test]
+    fn initial_backup_zero_scan_emits_keepalive_hash_range() {
+        struct KeepaliveSink<'a> {
+            store: &'a mut BlockStore,
+            hash_calls: Vec<(u8, u64, u32)>,
+        }
+
+        impl BlockWriteSink for KeepaliveSink<'_> {
+            fn write_extent(&mut self, offset: u64, data: &[u8], hashes: &[[u8; 16]]) -> Result<()> {
+                self.store.write_extent(offset, data, hashes)
+            }
+            fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+                self.store.discard(offset, len)
+            }
+            fn checkpoint(&mut self, _seq: u64) -> Result<()> {
+                self.store.checkpoint()
+            }
+        }
+
+        impl ResyncSink for KeepaliveSink<'_> {
+            fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> Result<Vec<[u8; 16]>> {
+                self.hash_calls.push((level, start_index, count));
+                self.store.read_hash_range(level, start_index, count)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        // 3 groups across 3 single-group windows on a fresh (`server_gen == 0`) store.
+        let group_bytes = bs_u * GROUP_BLOCKS as usize;
+        let size = group_bytes * 3;
+        let zeros = vec![0u8; size];
+
+        let mut store = BlockStore::open_path(dir.path(), false, Some((size as u64, bs))).unwrap();
+        let cfg = ResyncConfig {
+            logical_size: size as u64,
+            block_size: bs,
+            window_bytes: group_bytes,
+            checkpoint_bytes: group_bytes as u64,
+            server_has_data: false,
+        };
+
+        // Non-sparse zero data (`SliceSource::is_zero_range` returns false) with 0ms keepalive
+        // emits `(1, 0, 1)` once per window without sending extents or L0 queries.
+        let mut src = SliceSource { data: &zeros, reads: 0 };
+        let mut sink = KeepaliveSink { store: &mut store, hash_calls: Vec::new() };
+        let st = resync_with_keepalive(&mut src, &mut sink, &cfg, Duration::ZERO).unwrap();
+        assert_eq!(src.reads, 3);
+        assert_eq!(st.groups_matched, 3);
+        assert_eq!(st.blocks_sent, 0);
+        assert_eq!(st.blocks_discarded, 0);
+        assert_eq!(st.l0_queries, 0);
+        assert_eq!(sink.hash_calls, vec![(1, 0, 1); 3]);
+
+        // Large interval emits zero keepalives.
+        let mut src_quiet = SliceSource { data: &zeros, reads: 0 };
+        let mut sink_quiet = KeepaliveSink { store: &mut store, hash_calls: Vec::new() };
+        resync_with_keepalive(&mut src_quiet, &mut sink_quiet, &cfg, Duration::from_secs(3600)).unwrap();
+        assert!(sink_quiet.hash_calls.is_empty());
+
+        // Windows that already hit a checkpoint suppress redundant keepalives even at 0ms.
+        let non_zero = vec![0x5Au8; size];
+        let mut src_nz = SliceSource { data: &non_zero, reads: 0 };
+        let mut sink_nz = KeepaliveSink { store: &mut store, hash_calls: Vec::new() };
+        let st_nz = resync_with_keepalive(&mut src_nz, &mut sink_nz, &cfg, Duration::ZERO).unwrap();
+        assert_eq!(st_nz.checkpoints, 3);
+        assert_eq!(st_nz.blocks_sent, 48);
+        assert!(sink_nz.hash_calls.is_empty());
     }
 }

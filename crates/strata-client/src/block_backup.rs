@@ -136,6 +136,13 @@ struct FileResyncSource<'a> {
     known_zero_until: u64,
 }
 
+// On OpenZFS (`zfs_dmu_offset_next_sync=1`), `SEEK_DATA` on a live mutable file blocks on
+// `txg_wait_synced()` whenever another writer dirties the dnode; skip `SEEK_DATA` for live
+// ZFS regular files while keeping it for immutable RO snapshots (`!allow_short_eof`).
+fn should_skip_seek_data(allow_short_eof: bool, is_regular_file: bool, fs_type: Option<u64>) -> bool {
+    allow_short_eof && is_regular_file && fs_type == Some(strata_proto::fs::ZFS_SUPER_MAGIC)
+}
+
 impl FileResyncSource<'_> {
     fn new(file: &File, allow_short_eof: bool) -> FileResyncSource<'_> {
         let file_type = rustix::fs::fstat(file).ok().map(|st| FileType::from_raw_mode(st.st_mode));
@@ -143,12 +150,16 @@ impl FileResyncSource<'_> {
         if is_regular_file {
             let _ = rustix::fs::fadvise(file, 0, None, Advice::Sequential);
         }
+        let fs_type = (allow_short_eof && is_regular_file)
+            .then(|| rustix::fs::fstatfs(file).ok().map(|s| s.f_type as u64))
+            .flatten();
+        let seek_data_unsupported = should_skip_seek_data(allow_short_eof, is_regular_file, fs_type);
         FileResyncSource {
             file,
             allow_short_eof,
             is_block_dev: file_type == Some(FileType::BlockDevice),
             is_regular_file,
-            seek_data_unsupported: false,
+            seek_data_unsupported,
             known_zero_from: 0,
             known_zero_until: 0,
         }
@@ -515,6 +526,13 @@ mod tests {
         f.write_all(&[0xCCu8; 4096]).unwrap();
         f.sync_all().unwrap();
         assert!(!live.is_zero_range(2 * mb, mb).unwrap());
+
+        // Live mutable ZFS regular files skip `SEEK_DATA`; RO ZFS snapshots and non-ZFS keep it.
+        assert!(should_skip_seek_data(true, true, Some(strata_proto::fs::ZFS_SUPER_MAGIC)));
+        assert!(!should_skip_seek_data(false, true, Some(strata_proto::fs::ZFS_SUPER_MAGIC)));
+        assert!(!should_skip_seek_data(true, false, Some(strata_proto::fs::ZFS_SUPER_MAGIC)));
+        assert!(!should_skip_seek_data(true, true, Some(0xEF53)));
+        assert!(!should_skip_seek_data(true, true, None));
     }
 
     #[test]

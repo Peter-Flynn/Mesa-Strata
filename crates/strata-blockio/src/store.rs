@@ -1807,6 +1807,11 @@ fn seek_hole_offset(file: &File, offset: u64, file_len: u64) -> io::Result<u64> 
     }
 }
 
+// Batch read-only `SEEK_DATA`/`SEEK_HOLE` scans before punching so OpenZFS
+// (`zfs_dmu_offset_next_sync=1`) does not stall on `txg_wait_synced()` after every extent.
+// 4,096 x 16 B = 64 KiB temporary RAM.
+const ZERO_SPARSE_EXTENT_BATCH: usize = 4_096;
+
 fn zero_file_range_sparse(
     file: &File,
     start: u64,
@@ -1814,55 +1819,82 @@ fn zero_file_range_sparse(
     cancel: Option<&AtomicBool>,
     on_chunk: &mut impl FnMut(),
 ) -> Result<()> {
+    zero_file_range_sparse_with_batch(file, start, end, ZERO_SPARSE_EXTENT_BATCH, cancel, on_chunk)
+}
+
+fn zero_file_range_sparse_with_batch(
+    file: &File,
+    start: u64,
+    end: u64,
+    batch_cap: usize,
+    cancel: Option<&AtomicBool>,
+    on_chunk: &mut impl FnMut(),
+) -> Result<()> {
+    let batch_cap = batch_cap.max(1);
     let mut off = start;
+    let mut extents: Vec<(u64, u64)> = Vec::new();
     let mut zero_buf = Vec::new();
     while off < end {
-        check_cancel(cancel)?;
-        let Some(pos) = seek_data_offset(file, off, end)? else {
-            break;
-        };
-        let hole_pos = seek_hole_offset(file, pos, end)?;
-        let mut cur = pos;
-        while cur < hole_pos {
+        extents.clear();
+        while off < end && extents.len() < batch_cap {
             check_cancel(cancel)?;
-            let len = (hole_pos - cur).min(MAX_DISCARD_BYTES);
-            #[cfg(target_os = "linux")]
-            let punched = {
-                use rustix::fs::FallocateFlags;
-                use rustix::io::Errno;
-                loop {
-                    match rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, cur, len)
-                    {
-                        Ok(()) => break true,
-                        Err(Errno::INTR) => continue,
-                        Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => break false,
-                        Err(e) => return Err(Error::Io(e.into())),
-                    }
-                }
+            let Some(pos) = seek_data_offset(file, off, end)? else {
+                off = end;
+                break;
             };
-            #[cfg(not(target_os = "linux"))]
-            let punched = false;
+            let hole_pos = seek_hole_offset(file, pos, end)?;
+            extents.push((pos, hole_pos));
+            off = hole_pos;
+        }
+        if extents.is_empty() {
+            break;
+        }
+        for &(pos, hole_pos) in &extents {
+            let mut cur = pos;
+            while cur < hole_pos {
+                check_cancel(cancel)?;
+                let len = (hole_pos - cur).min(MAX_DISCARD_BYTES);
+                #[cfg(target_os = "linux")]
+                let punched = {
+                    use rustix::fs::FallocateFlags;
+                    use rustix::io::Errno;
+                    loop {
+                        match rustix::fs::fallocate(
+                            file,
+                            FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+                            cur,
+                            len,
+                        ) {
+                            Ok(()) => break true,
+                            Err(Errno::INTR) => continue,
+                            Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => break false,
+                            Err(e) => return Err(Error::Io(e.into())),
+                        }
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let punched = false;
 
-            if !punched {
-                if zero_buf.is_empty() {
-                    zero_buf.resize(64 * 1024, 0);
-                }
-                let mut rem = len;
-                let mut w_off = cur;
-                while rem > 0 {
-                    check_cancel(cancel)?;
-                    let take = rem.min(zero_buf.len() as u64) as usize;
-                    pwrite_all(file, w_off, &zero_buf[..take])?;
-                    w_off += take as u64;
-                    rem -= take as u64;
+                if !punched {
+                    if zero_buf.is_empty() {
+                        zero_buf.resize(64 * 1024, 0);
+                    }
+                    let mut rem = len;
+                    let mut w_off = cur;
+                    while rem > 0 {
+                        check_cancel(cancel)?;
+                        let take = rem.min(zero_buf.len() as u64) as usize;
+                        pwrite_all(file, w_off, &zero_buf[..take])?;
+                        w_off += take as u64;
+                        rem -= take as u64;
+                        on_chunk();
+                    }
+                } else {
                     on_chunk();
                 }
-            } else {
-                on_chunk();
+                cur += len;
             }
-            cur += len;
         }
-        off = hole_pos;
     }
     Ok(())
 }
@@ -2656,5 +2688,59 @@ mod tests {
         src.copy_to(&mut dst2, None).unwrap();
         assert_eq!(dst2.read_block(stale_groups[2] * gb, &mut out).unwrap(), HASH_ZERO);
         assert!(dst2.verify(VerifyMode::FullData).unwrap().is_ok());
+    }
+
+    #[test]
+    fn zero_file_range_sparse_batches_extents_preserves_boundaries_and_honors_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.bin");
+        let unit = 64 * 1024usize;
+        let total = 10 * unit;
+        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        f.set_len(total as u64).unwrap();
+
+        let seed = |f: &File| {
+            for i in 0..5usize {
+                let off = (i * 2 * unit) as u64;
+                pwrite_all(f, off, &vec![0xA1 + i as u8; unit]).unwrap();
+            }
+        };
+        seed(&f);
+
+        // Partial head overlap inside extent 0 and partial tail overlap inside extent 4 across
+        // 5 extents with `batch_cap = 2` (3 scan-then-punch batches).
+        let start = (unit / 2 + 123) as u64;
+        let end = (8 * unit + 4096 + 77) as u64;
+        let mut chunks = 0usize;
+        zero_file_range_sparse_with_batch(&f, start, end, 2, None, &mut || chunks += 1).unwrap();
+        assert!(chunks >= 1);
+
+        let mut got = vec![0u8; total];
+        pread_exact(&f, 0, &mut got).unwrap();
+        assert!(got[..start as usize].iter().all(|&b| b == 0xA1), "head before `start` must remain untouched");
+        assert!(got[start as usize..end as usize].iter().all(|&b| b == 0), "`start..end` must be zeroed");
+        assert!(got[end as usize..9 * unit].iter().all(|&b| b == 0xA5), "tail after `end` must remain untouched");
+
+        // Pre-set cancel aborts during the scan phase with zero chunks punched.
+        seed(&f);
+        let cancel_scan = AtomicBool::new(true);
+        let mut scan_chunks = 0usize;
+        let err = zero_file_range_sparse_with_batch(&f, start, end, 2, Some(&cancel_scan), &mut || scan_chunks += 1)
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(scan_chunks, 0);
+        let mut probe = [0u8; 16];
+        pread_exact(&f, 8 * unit as u64, &mut probe).unwrap();
+        assert_eq!(probe, [0xA5; 16]);
+
+        // Cancel inside `on_chunk` aborts mid-punch before reaching later batches.
+        let cancel_punch = AtomicBool::new(false);
+        let err = zero_file_range_sparse_with_batch(&f, start, end, 2, Some(&cancel_punch), &mut || {
+            cancel_punch.store(true, Ordering::Release);
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        pread_exact(&f, 8 * unit as u64, &mut probe).unwrap();
+        assert_eq!(probe, [0xA5; 16], "later batch extent must remain untouched after cancel");
     }
 }
