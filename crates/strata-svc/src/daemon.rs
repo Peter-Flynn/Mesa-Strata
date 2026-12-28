@@ -6,6 +6,8 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,7 @@ use strata_proto::names::check_name;
 
 use crate::backup::BlockBackupOutcome;
 use crate::cbt_hub::VolumeCbtHub;
-use crate::config::{SourceConfig, SvcConfig, atomic_write_bytes};
+use crate::config::{MAX_CONFIG_BYTES, SourceConfig, SvcConfig, atomic_write_bytes, read_bounded_bytes};
 use crate::ipc::{
     ActivityEvent, ActivityLevel, BackupDoneInfo, BackupProgress, CliReq, CliResp, DriverSummary, DriverVolumeInfo,
     MODE_MAX, NAME_MAX, SNAP_MAX, SUMMARY_MAX, ServiceSummary, SourceRunState, SourceStatus, VOLUME_MAX,
@@ -211,10 +213,32 @@ pub struct PersistedScheduleState {
 impl PersistedScheduleState {
     pub fn load(state_dir: &Path) -> anyhow::Result<Self> {
         let path = state_dir.join(SCHEDULE_STATE_FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+        match read_bounded_bytes(&path, MAX_CONFIG_BYTES) {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes).with_context(|| format!("decoding UTF-8 in {}", path.display()))?;
+                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn load_protected(state_dir: &Path) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            let path = state_dir.join(SCHEDULE_STATE_FILE);
+            match crate::win::dpapi::read_protected_file_optional(&path, MAX_CONFIG_BYTES)? {
+                Some(bytes) => {
+                    let text =
+                        String::from_utf8(bytes).with_context(|| format!("decoding UTF-8 in {}", path.display()))?;
+                    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+                }
+                None => Ok(Self::default()),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::load(state_dir)
         }
     }
 
@@ -245,6 +269,20 @@ pub fn prepare_reload_persisted(
         return (None, true, None);
     }
     match PersistedScheduleState::load(state_dir) {
+        Ok(st) => (Some(st), true, None),
+        Err(e) => (None, false, Some(e)),
+    }
+}
+
+#[cfg(windows)]
+fn prepare_reload_persisted_protected(
+    was_standby: bool,
+    state_dir: &Path,
+) -> (Option<PersistedScheduleState>, bool, Option<anyhow::Error>) {
+    if !was_standby {
+        return (None, true, None);
+    }
+    match PersistedScheduleState::load_protected(state_dir) {
         Ok(st) => (Some(st), true, None),
         Err(e) => (None, false, Some(e)),
     }
@@ -927,6 +965,98 @@ impl Drop for MemoryPipeEnd {
     }
 }
 
+#[cfg(any(windows, test))]
+struct DriverCacheState {
+    fetched_at: Option<Instant>,
+    summary: DriverSummary,
+    volumes: Vec<DriverVolumeInfo>,
+    invalidated: bool,
+    invalidation_gen: u64,
+    refresh_requested: bool,
+    refreshing: bool,
+}
+
+/// Stale-while-revalidate cache paired with a single background refresh worker so status-pipe
+/// reads return immediately inside their 2s deadline instead of blocking on HDD spin-up.
+#[cfg(any(windows, test))]
+struct DriverStatusCache {
+    state: Mutex<DriverCacheState>,
+    cv: Condvar,
+}
+
+#[cfg(any(windows, test))]
+impl DriverStatusCache {
+    fn new(initial_summary: DriverSummary, initial_volumes: Vec<DriverVolumeInfo>, trigger_initial: bool) -> Self {
+        Self {
+            state: Mutex::new(DriverCacheState {
+                fetched_at: None,
+                summary: initial_summary,
+                volumes: initial_volumes,
+                invalidated: trigger_initial,
+                invalidation_gen: 0,
+                refresh_requested: trigger_initial,
+                refreshing: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn snapshot_or_trigger(&self, ttl: Duration) -> (DriverSummary, Vec<DriverVolumeInfo>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = !st.invalidated && st.fetched_at.is_some_and(|t| t.elapsed() < ttl);
+        if !fresh && !st.refreshing && !st.refresh_requested {
+            st.refresh_requested = true;
+            self.cv.notify_one();
+        }
+        (st.summary.clone(), st.volumes.clone())
+    }
+
+    fn invalidate_and_trigger(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.invalidation_gen = st.invalidation_gen.wrapping_add(1);
+        st.invalidated = true;
+        st.refresh_requested = true;
+        self.cv.notify_one();
+    }
+
+    fn wake_all(&self) {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    fn run_refresh_loop(
+        &self,
+        cancel: &AtomicBool,
+        poll_interval: Duration,
+        mut fetch: impl FnMut() -> (DriverSummary, Vec<DriverVolumeInfo>),
+    ) {
+        loop {
+            let req_gen = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while !st.refresh_requested && !cancel.load(Ordering::Acquire) {
+                    let (next, _) = self.cv.wait_timeout(st, poll_interval).unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                st.refresh_requested = false;
+                st.refreshing = true;
+                st.invalidation_gen
+            };
+            let (summary, volumes) = fetch();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.summary = summary;
+            st.volumes = volumes;
+            st.fetched_at = Some(Instant::now());
+            st.refreshing = false;
+            if st.invalidation_gen == req_gen {
+                st.invalidated = false;
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub use win_daemon::run_daemon;
 
@@ -939,12 +1069,13 @@ mod win_daemon {
 
     use anyhow::{Context, bail};
     use strata_proto::crypto::Ed25519Seed;
+    use strata_proto::local::sanitize_bounded;
     use strata_proto::msg::{SnapshotInfo, SourceInfo};
     use strata_proto::names::unix_now;
 
     use super::{
-        BeginRunError, DaemonOps, PersistedScheduleState, ServiceState, StatusOps, SuccessRecord, dispatch_cli_request,
-        dispatch_status_request, prepare_reload_persisted, summarize_driver_volumes,
+        BeginRunError, DaemonOps, DriverStatusCache, PersistedScheduleState, ServiceState, StatusOps, SuccessRecord,
+        dispatch_cli_request, dispatch_status_request, prepare_reload_persisted_protected, summarize_driver_volumes,
     };
     use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError};
     use crate::cbt_hub::VolumeCbtHub;
@@ -953,15 +1084,15 @@ mod win_daemon {
     use crate::file_cbt::delete_extent_map;
     use crate::ipc::{
         ADMIN_PIPE_NAME, ActivityEvent, ActivityLevel, BackupProgress, CliReq, CliResp, DriverSummary,
-        DriverVolumeInfo, STATUS_PIPE_NAME, ServiceSummary, SourceStatus, recv_msg, send_msg,
+        DriverVolumeInfo, STATUS_PIPE_NAME, SUMMARY_MAX, ServiceSummary, SourceStatus, recv_msg, send_msg,
     };
-    use crate::win::cbt::{KernelCbtClient, query_driver_status};
+    use crate::win::cbt::{DriverTopologyCache, KernelCbtClient, driver_summary_from_info, query_driver_status_cached};
     use crate::win::eventlog::EventLogger;
-    use crate::win::{ComGuard, OwnedHandle, appcontainer, dpapi, enable_privileges, pipe};
+    use crate::win::{ComGuard, OwnedHandle, appcontainer, dpapi, enable_privileges, flatten_err, pipe};
 
     const SCHEDULER_POLL_MAX: Duration = Duration::from_millis(500);
     const STATUS_PIPE_IO_TIMEOUT: Duration = Duration::from_secs(2);
-    const DRIVER_STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
+    const DRIVER_STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
 
     struct ActiveCliGuard<'a>(&'a AtomicUsize);
 
@@ -979,12 +1110,6 @@ mod win_daemon {
         schedule_unreadable: bool,
     }
 
-    struct CachedDriverStatus {
-        fetched_at: Instant,
-        summary: DriverSummary,
-        volumes: Vec<DriverVolumeInfo>,
-    }
-
     fn delete_extent_map_in_dirs(primary: &Path, secondary: Option<&Path>, source: &str) {
         delete_extent_map(primary, source);
         if let Some(dir) = secondary
@@ -997,6 +1122,8 @@ mod win_daemon {
     struct RunningGuard<'a> {
         inner: &'a Mutex<RuntimeInner>,
         persist_lock: &'a Mutex<()>,
+        topology_cache: &'a DriverTopologyCache,
+        driver_cache: &'a DriverStatusCache,
         state_dir: PathBuf,
         source: String,
         run_identity: u64,
@@ -1007,11 +1134,13 @@ mod win_daemon {
         fn new(
             inner: &'a Mutex<RuntimeInner>,
             persist_lock: &'a Mutex<()>,
+            topology_cache: &'a DriverTopologyCache,
+            driver_cache: &'a DriverStatusCache,
             state_dir: PathBuf,
             source: String,
             run_identity: u64,
         ) -> Self {
-            Self { inner, persist_lock, state_dir, source, run_identity, armed: true }
+            Self { inner, persist_lock, topology_cache, driver_cache, state_dir, source, run_identity, armed: true }
         }
 
         fn disarm(&mut self) {
@@ -1033,6 +1162,9 @@ mod win_daemon {
                 }
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 rt.state.finish_cancelled(&self.source, self.run_identity, unix_now());
+                drop(rt);
+                self.topology_cache.invalidate();
+                self.driver_cache.invalidate_and_trigger();
             }
         }
     }
@@ -1045,9 +1177,8 @@ mod win_daemon {
         // Serializes `extents-*.bin` and `schedule.json` atomic saves (lock order: `persist_lock` -> `inner`)
         // so concurrent completions/reloads cannot overwrite a newer state snapshot with an older one.
         persist_lock: Mutex<()>,
-        // Caches driver/volume probes for `DRIVER_STATUS_CACHE_TTL` so unprivileged status-pipe
-        // polling cannot hammer `\\.\MesaStrataCbt` (lock order: `driver_cache` -> `inner`, never reverse).
-        driver_cache: Mutex<Option<CachedDriverStatus>>,
+        topology_cache: DriverTopologyCache,
+        driver_cache: DriverStatusCache,
         cbt_hub: Arc<VolumeCbtHub>,
         wake_lock: Mutex<()>,
         wake_cv: Condvar,
@@ -1057,24 +1188,12 @@ mod win_daemon {
 
     impl DaemonRuntime<'_> {
         fn invalidate_driver_cache(&self) {
-            *self.driver_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.topology_cache.invalidate();
+            self.driver_cache.invalidate_and_trigger();
         }
 
         fn cached_driver_status(&self) -> (DriverSummary, Vec<DriverVolumeInfo>) {
-            let mut cache = self.driver_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.as_ref()
-                && entry.fetched_at.elapsed() < DRIVER_STATUS_CACHE_TTL
-            {
-                return (entry.summary.clone(), entry.volumes.clone());
-            }
-            let cfg_snap = self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.config().cloned();
-            let (summary, volumes) = query_driver_status(cfg_snap.as_ref());
-            *cache = Some(CachedDriverStatus {
-                fetched_at: Instant::now(),
-                summary: summary.clone(),
-                volumes: volumes.clone(),
-            });
-            (summary, volumes)
+            self.driver_cache.snapshot_or_trigger(DRIVER_STATUS_CACHE_TTL)
         }
 
         fn run_backup_inner(&self, source: &str, scheduled: bool) -> anyhow::Result<Option<BlockBackupOutcome>> {
@@ -1110,10 +1229,13 @@ mod win_daemon {
             let mut guard = RunningGuard::new(
                 &self.inner,
                 &self.persist_lock,
+                &self.topology_cache,
+                &self.driver_cache,
                 cfg_snap.state_dir.clone(),
                 source.to_string(),
                 run_identity,
             );
+            self.invalidate_driver_cache();
             let _com = ComGuard::init()?;
 
             self.logger.info(&format!("starting backup for source '{source}'"));
@@ -1345,10 +1467,25 @@ mod win_daemon {
 
         fn reload_config(&self) -> anyhow::Result<()> {
             let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let new_cfg = SvcConfig::load(&self.config_path)?;
+            let abs_config = std::path::absolute(&self.config_path)
+                .with_context(|| format!("resolving absolute path for {}", self.config_path.display()))?;
+            let config_dir = abs_config
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .context("config path must include a parent directory")?;
+            dpapi::ensure_protected_dir(config_dir)?;
+            let new_cfg = SvcConfig::load_protected(&abs_config)?;
+            dpapi::ensure_protected_dir(&new_cfg.state_dir)?;
+            let key_parent = new_cfg
+                .key_file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .context("key file path must include a parent directory")?;
+            dpapi::verify_protected_dir(key_parent)?;
             let new_seed = dpapi::load_key_file(&new_cfg.key_file)?;
             let was_standby = !self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.is_configured();
-            let (persisted, should_persist, load_err) = prepare_reload_persisted(was_standby, &new_cfg.state_dir);
+            let (persisted, should_persist, load_err) =
+                prepare_reload_persisted_protected(was_standby, &new_cfg.state_dir);
             if let Some(e) = load_err {
                 self.logger
                     .warn(&format!("preserving unreadable schedule state in {}: {e:#}", new_cfg.state_dir.display()));
@@ -1524,7 +1661,7 @@ mod win_daemon {
         }
     }
 
-    fn checkin_cbt_driver(logger: &EventLogger) -> (ActivityLevel, String) {
+    fn checkin_cbt_driver(logger: &EventLogger) -> (ActivityLevel, String, DriverSummary) {
         match KernelCbtClient::open_optional(false) {
             Ok(Some(client)) => match client.checkin() {
                 Ok(info) => {
@@ -1544,23 +1681,31 @@ mod win_daemon {
                     } else {
                         ActivityLevel::Info
                     };
-                    (lvl, msg)
+                    (lvl, msg, driver_summary_from_info(&info))
                 }
                 Err(e) => {
                     let msg = format!("strata-drv check-in failed: {e:#}");
                     logger.warn(&msg);
-                    (ActivityLevel::Warn, msg)
+                    let summary = DriverSummary {
+                        error: Some(sanitize_bounded(&flatten_err(&e), SUMMARY_MAX)),
+                        ..Default::default()
+                    };
+                    (ActivityLevel::Warn, msg, summary)
                 }
             },
             Ok(None) => {
                 let msg = "strata-drv not installed; backups will use Model 1A full resync".to_string();
                 logger.info(&msg);
-                (ActivityLevel::Info, msg)
+                (ActivityLevel::Info, msg, DriverSummary::default())
             }
             Err(e) => {
                 let msg = format!("failed to open strata-drv control device: {e:#}");
                 logger.warn(&msg);
-                (ActivityLevel::Warn, msg)
+                let summary = DriverSummary {
+                    error: Some(sanitize_bounded(&flatten_err(&e), SUMMARY_MAX)),
+                    ..Default::default()
+                };
+                (ActivityLevel::Warn, msg, summary)
             }
         }
     }
@@ -1574,11 +1719,28 @@ mod win_daemon {
         enable_privileges().context("enabling SeBackupPrivilege and SeManageVolumePrivilege")?;
         let _com = ComGuard::init().context("initializing COM MTA for strata-svc")?;
 
+        // Claim and ACL-lock `config_dir` unconditionally BEFORE the Standby check so an
+        // unprivileged user cannot pre-create `C:\ProgramData\Strata` while the service awaits `strata init`.
+        let abs_config = std::path::absolute(config_path)
+            .with_context(|| format!("resolving absolute path for {}", config_path.display()))?;
+        let config_dir = abs_config
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("config path must include a parent directory")?;
+        dpapi::ensure_protected_dir(config_dir)?;
+
         let now = unix_now();
-        let (mut state, seed, schedule_unreadable) = match SvcConfig::load_optional(config_path)? {
+        let (mut state, seed, schedule_unreadable) = match SvcConfig::load_protected_optional(&abs_config)? {
             Some(cfg) => {
+                dpapi::ensure_protected_dir(&cfg.state_dir)?;
+                let key_parent = cfg
+                    .key_file
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .context("key file path must include a parent directory")?;
+                dpapi::verify_protected_dir(key_parent)?;
                 let seed = dpapi::load_key_file(&cfg.key_file)?;
-                let (persisted, unreadable) = match PersistedScheduleState::load(&cfg.state_dir) {
+                let (persisted, unreadable) = match PersistedScheduleState::load_protected(&cfg.state_dir) {
                     Ok(st) => (st, false),
                     Err(e) => {
                         logger.warn(&format!(
@@ -1630,17 +1792,18 @@ mod win_daemon {
 
         // Reset the driver's 3-strike boot counter before reporting SERVICE_RUNNING (even in
         // Standby mode) so `strata driver status` observes `BootStrikeCount == 0` immediately.
-        let (drv_lvl, drv_msg) = checkin_cbt_driver(logger);
+        let (drv_lvl, drv_msg, initial_drv_summary) = checkin_cbt_driver(logger);
         state.record_event(unix_now(), None, drv_lvl, None, drv_msg, 0);
 
         let configured = state.is_configured();
         let cbt_hub = state.cbt_hub();
         let runtime = DaemonRuntime {
-            config_path: config_path.to_path_buf(),
+            config_path: abs_config,
             inner: Mutex::new(RuntimeInner { state, seed, schedule_unreadable }),
             reload_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
-            driver_cache: Mutex::new(None),
+            topology_cache: DriverTopologyCache::new(),
+            driver_cache: DriverStatusCache::new(initial_drv_summary, Vec::new(), configured),
             cbt_hub,
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
@@ -1651,14 +1814,25 @@ mod win_daemon {
         // Transition SCM to `SERVICE_RUNNING` only after initialization and both pipes succeed.
         mark_running();
         if configured {
-            logger.info(&format!("MesaStrata service started (config={})", config_path.display()));
+            logger.info(&format!("MesaStrata service started (config={})", runtime.config_path.display()));
         } else {
-            logger.info(&format!("MesaStrata service started in Standby mode (awaiting {})", config_path.display()));
+            logger.info(&format!(
+                "MesaStrata service started in Standby mode (awaiting {})",
+                runtime.config_path.display()
+            ));
         }
 
         let active_cli = AtomicUsize::new(0);
         let active_status = AtomicUsize::new(0);
         std::thread::scope(|scope| {
+            let refresh_rt = &runtime;
+            scope.spawn(move || {
+                refresh_rt.driver_cache.run_refresh_loop(&refresh_rt.cancel, SCHEDULER_POLL_MAX, || {
+                    let cfg_snap = refresh_rt.inner.lock().unwrap_or_else(|e| e.into_inner()).state.config().cloned();
+                    query_driver_status_cached(cfg_snap.as_ref(), &refresh_rt.topology_cache)
+                });
+            });
+
             let rt = &runtime;
             let active = &active_cli;
             scope.spawn(move || {
@@ -1730,6 +1904,7 @@ mod win_daemon {
                     let _ = runtime.wake_cv.wait_timeout(g, sleep_dur);
                 }
             }
+            runtime.driver_cache.wake_all();
         });
 
         logger.info("MesaStrata service stopped cleanly");
@@ -2729,5 +2904,85 @@ mod tests {
         assert_eq!(sb_inv_unstamped.invalidated_sources, vec!["sys".to_string()]);
         assert!(standby_unstamped.source("sys").unwrap().persisted.is_empty());
         assert_eq!(standby_unstamped.source("vmimg").unwrap().persisted.last_file_identity, Some(file_id));
+    }
+
+    #[test]
+    fn driver_status_cache_stale_while_revalidate_and_single_inflight() {
+        use std::sync::atomic::AtomicUsize;
+
+        let initial = DriverSummary { available: true, version: 1, ..Default::default() };
+        let cache = Arc::new(DriverStatusCache::new(initial.clone(), Vec::new(), true));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+
+        let w_cache = Arc::clone(&cache);
+        let w_cancel = Arc::clone(&cancel);
+        let w_count = Arc::clone(&fetch_count);
+        let w_gate = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            w_cache.run_refresh_loop(&w_cancel, Duration::from_millis(20), || {
+                let n = w_count.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 1 {
+                    let (lock, cv) = &*w_gate;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+                (DriverSummary { available: true, version: n as u32, ..Default::default() }, Vec::new())
+            });
+        });
+
+        // Wait until refresh #1 is in flight, then verify repeated reads return immediately with the
+        // initial snapshot and do not trigger extra refreshes.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        let t0 = Instant::now();
+        for _ in 0..8 {
+            let (sum, vols) = cache.snapshot_or_trigger(Duration::from_secs(10));
+            assert_eq!(sum, initial);
+            assert!(vols.is_empty());
+        }
+        assert!(t0.elapsed() < Duration::from_millis(200), "status reads must not block on in-flight refresh");
+        assert_eq!(fetch_count.load(Ordering::Acquire), 1);
+
+        // Invalidate while refresh #1 is still in flight; releasing refresh #1 must immediately run #2.
+        cache.invalidate_and_trigger();
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cache.snapshot_or_trigger(Duration::from_secs(10)).0.version < 2 {
+            assert!(Instant::now() < deadline, "follow-up refresh after invalidation did not complete");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fetch_count.load(Ordering::Acquire), 2);
+
+        // Fresh snapshot within TTL triggers no further fetches; expired TTL returns stale immediately
+        // and schedules one background refresh.
+        assert_eq!(cache.snapshot_or_trigger(Duration::from_secs(10)).0.version, 2);
+        assert_eq!(fetch_count.load(Ordering::Acquire), 2);
+        let stale = cache.snapshot_or_trigger(Duration::ZERO);
+        assert!(stale.0.version >= 2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fetch_count.load(Ordering::Acquire) < 3 {
+            assert!(Instant::now() < deadline, "TTL refresh did not run");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        cancel.store(true, Ordering::Release);
+        cache.wake_all();
+        worker.join().unwrap();
     }
 }

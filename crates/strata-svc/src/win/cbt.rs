@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use strata_disk::layout::{PartitionRole, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID, format_guid};
@@ -43,7 +45,7 @@ use crate::cbt_ioctl::{
     StrataVolumeInfoOut, StrataVolumeNameIn, build_consumed_slot_header, encode_nt_device_name, format_boot_id,
     format_driver_flags, format_volume_flags, store_slot_bytes,
 };
-use crate::config::{SourceTarget, SvcConfig, normalize_volume};
+use crate::config::{SourceConfig, SourceTarget, SvcConfig, normalize_volume};
 use crate::ipc::{DriverSummary, DriverVolumeInfo, NAME_MAX, STATE_MAX, SUMMARY_MAX, VOLUME_MAX};
 use crate::tracker::PersistedCbtState;
 use crate::win::{
@@ -626,30 +628,226 @@ fn make_error_row(
     }
 }
 
-fn query_driver_volume_row(
+const TOPOLOGY_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+enum ResolvedSourceTarget {
+    Volume {
+        source: String,
+        partition: Option<String>,
+        target_display: String,
+        nt_device: String,
+    },
+    StaticRow {
+        source: String,
+        partition: Option<String>,
+        target_display: String,
+        nt_device: Option<String>,
+        state: &'static str,
+        flags_text: String,
+    },
+}
+
+struct CachedTopology {
+    fetched_at: Instant,
+    sources: BTreeMap<String, SourceConfig>,
+    targets: Vec<ResolvedSourceTarget>,
+}
+
+struct TopologyCacheInner {
+    generation: u64,
+    entry: Option<CachedTopology>,
+}
+
+/// Caches resolved source-to-NT-device mappings for 60s so routine status polls issue only
+/// driver IOCTLs instead of re-running `enumerate_physical_disks`, `probe_disk_layout`,
+/// `GetVolumeInformationW`, or file opens on potentially sleeping HDDs.
+pub struct DriverTopologyCache {
+    inner: Mutex<TopologyCacheInner>,
+}
+
+impl Default for DriverTopologyCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DriverTopologyCache {
+    pub fn new() -> Self {
+        Self { inner: Mutex::new(TopologyCacheInner { generation: 0, entry: None }) }
+    }
+
+    pub fn invalidate(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.entry = None;
+    }
+
+    fn resolve(&self, cfg: &SvcConfig) -> Vec<ResolvedSourceTarget> {
+        let gen_before = {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = st.entry.as_ref()
+                && entry.fetched_at.elapsed() < TOPOLOGY_CACHE_TTL
+                && entry.sources == cfg.sources
+            {
+                return entry.targets.clone();
+            }
+            st.generation
+        };
+        let targets = resolve_source_targets(cfg);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.generation == gen_before {
+            st.entry = Some(CachedTopology {
+                fetched_at: Instant::now(),
+                sources: cfg.sources.clone(),
+                targets: targets.clone(),
+            });
+        }
+        targets
+    }
+}
+
+pub fn driver_summary_from_info(info: &StrataDriverInfoOut) -> DriverSummary {
+    DriverSummary {
+        available: true,
+        version: info.abi_version,
+        boot_id: Some(format_boot_id(&info.boot_id)),
+        strike_count: info.boot_strike_count,
+        disable_tracking: (info.driver_flags & STRATA_DRV_FLAG_DISABLED_REG) != 0,
+        model1b_configured: (info.driver_flags & STRATA_DRV_FLAG_STORE_CONFIGURED) != 0,
+        model1b_bound: (info.driver_flags & STRATA_DRV_FLAG_STORE_BOUND) != 0,
+        model1b_loaded_on_boot: (info.driver_flags & STRATA_DRV_FLAG_STORE_LOADED_BOOT) != 0,
+        model1b_slot_seq: info.store_slot_seq,
+        model1b_persisted_volumes: info.store_persisted_volumes,
+        error: passthrough_note(info.driver_flags),
+    }
+}
+
+fn resolve_volume_target(
+    source: &str,
+    partition: Option<&str>,
+    target_display: &str,
+    vol_ref: &str,
+) -> ResolvedSourceTarget {
+    let guid_res = refusals::resolve_volume_guid(vol_ref)
+        .or_else(|e| normalize_volume(vol_ref).ok().filter(|v| v.starts_with(r"\\?\Volume{")).ok_or(e));
+    match guid_res.and_then(|guid| KernelCbtClient::resolve_nt_device_name(&guid)) {
+        Ok(nt_device) => ResolvedSourceTarget::Volume {
+            source: source.to_string(),
+            partition: partition.map(str::to_string),
+            target_display: target_display.to_string(),
+            nt_device,
+        },
+        Err(e) => ResolvedSourceTarget::StaticRow {
+            source: source.to_string(),
+            partition: partition.map(str::to_string),
+            target_display: target_display.to_string(),
+            nt_device: None,
+            state: "error",
+            flags_text: format!("resolve-error: {}", flatten_err(&e)),
+        },
+    }
+}
+
+fn resolve_source_targets(cfg: &SvcConfig) -> Vec<ResolvedSourceTarget> {
+    let mut targets = Vec::new();
+    for (name, src) in &cfg.sources {
+        match src.target() {
+            Ok(SourceTarget::Volume(vol)) => {
+                let target_display = normalize_volume(vol).unwrap_or_else(|_| vol.to_string());
+                targets.push(resolve_volume_target(name, None, &target_display, vol));
+            }
+            Ok(SourceTarget::File(path)) => {
+                let target_display = src.status_target();
+                match crate::win::file::resolve_file_location(Path::new(path)) {
+                    Ok(resolved) => {
+                        targets.push(resolve_volume_target(name, None, &target_display, &resolved.hosting_vol_guid));
+                    }
+                    Err(e) => {
+                        targets.push(ResolvedSourceTarget::StaticRow {
+                            source: name.clone(),
+                            partition: None,
+                            target_display,
+                            nt_device: None,
+                            state: "error",
+                            flags_text: format!("resolve-error: {}", flatten_err(&e)),
+                        });
+                    }
+                }
+            }
+            Ok(SourceTarget::Disk(sel)) => {
+                let disk_display = src.status_target();
+                let probed =
+                    resolve_disk_selector(sel).and_then(|(disk_num, is_sys)| probe_disk_layout(disk_num, is_sys));
+                let probed = match probed {
+                    Ok(p) => p,
+                    Err(e) => {
+                        targets.push(ResolvedSourceTarget::StaticRow {
+                            source: name.clone(),
+                            partition: None,
+                            target_display: disk_display,
+                            nt_device: None,
+                            state: "error",
+                            flags_text: format!("probe-error: {}", flatten_err(&e)),
+                        });
+                        continue;
+                    }
+                };
+                let mut emitted = false;
+                for part in &probed.layout.partitions {
+                    let is_cbt_fs = part
+                        .filesystem
+                        .as_deref()
+                        .is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
+                        || part.role == PartitionRole::WindowsOs;
+                    let Some(vol_guid) = part.backup_volume_guid.as_deref().filter(|_| is_cbt_fs) else {
+                        continue;
+                    };
+                    emitted = true;
+                    let mount_display = probed
+                        .volumes
+                        .iter()
+                        .find(|v| v.volume_guid.eq_ignore_ascii_case(vol_guid))
+                        .and_then(|v| v.mount_points.first())
+                        .cloned()
+                        .unwrap_or_else(|| part.part_name.clone());
+                    targets.push(resolve_volume_target(name, Some(&part.part_name), &mount_display, vol_guid));
+                }
+                if !emitted {
+                    targets.push(ResolvedSourceTarget::StaticRow {
+                        source: name.clone(),
+                        partition: None,
+                        target_display: disk_display,
+                        nt_device: None,
+                        state: "resync-only",
+                        flags_text: "no NTFS/ReFS partitions".into(),
+                    });
+                }
+            }
+            Err(e) => {
+                targets.push(ResolvedSourceTarget::StaticRow {
+                    source: name.clone(),
+                    partition: None,
+                    target_display: "-".into(),
+                    nt_device: None,
+                    state: "error",
+                    flags_text: format!("config-error: {}", flatten_err(&e)),
+                });
+            }
+        }
+    }
+    targets
+}
+
+fn query_driver_volume_by_nt(
     client: &KernelCbtClient,
     driver_flags: u32,
     source: &str,
     partition: Option<&str>,
     target_display: &str,
-    vol_ref: &str,
+    nt_name: &str,
 ) -> DriverVolumeRow {
-    let guid_res = refusals::resolve_volume_guid(vol_ref)
-        .or_else(|e| normalize_volume(vol_ref).ok().filter(|v| v.starts_with(r"\\?\Volume{")).ok_or(e));
-    let nt_name = match guid_res.and_then(|guid| KernelCbtClient::resolve_nt_device_name(&guid)) {
-        Ok(n) => n,
-        Err(e) => {
-            return make_error_row(
-                source,
-                partition,
-                target_display,
-                None,
-                "error",
-                format!("resolve-error: {}", flatten_err(&e)),
-            );
-        }
-    };
-    match client.query_volume_optional(&nt_name) {
+    match client.query_volume_optional(nt_name) {
         Ok(Some(v)) => {
             let vstate = classify_volume_state(driver_flags, v.volume_flags);
             DriverVolumeRow {
@@ -664,24 +862,29 @@ fn query_driver_volume_row(
                     flush_seq: v.volsnap_flush_seq,
                     size_bytes: v.volume_size_bytes,
                 },
-                nt_device: Some(nt_name),
+                nt_device: Some(nt_name.to_string()),
                 queried: true,
                 flags_text: format_volume_flags(v.volume_flags),
             }
         }
-        Ok(None) => make_error_row(source, partition, target_display, Some(nt_name), "not-tracked", "-".into()),
+        Ok(None) => {
+            make_error_row(source, partition, target_display, Some(nt_name.to_string()), "not-tracked", "-".into())
+        }
         Err(e) => make_error_row(
             source,
             partition,
             target_display,
-            Some(nt_name),
+            Some(nt_name.to_string()),
             "error",
             format!("query-error: {}", flatten_err(&e)),
         ),
     }
 }
 
-pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport {
+fn query_driver_status_inner(
+    cfg: Option<&SvcConfig>,
+    topology_cache: Option<&DriverTopologyCache>,
+) -> DriverStatusReport {
     let client = match KernelCbtClient::open_optional(true) {
         Ok(Some(c)) => c,
         Ok(None) => return DriverStatusReport::unavailable(None, false),
@@ -701,117 +904,33 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
         }
     };
 
-    let summary = DriverSummary {
-        available: true,
-        version: info.abi_version,
-        boot_id: Some(format_boot_id(&info.boot_id)),
-        strike_count: info.boot_strike_count,
-        disable_tracking: (info.driver_flags & STRATA_DRV_FLAG_DISABLED_REG) != 0,
-        model1b_configured: (info.driver_flags & STRATA_DRV_FLAG_STORE_CONFIGURED) != 0,
-        model1b_bound: (info.driver_flags & STRATA_DRV_FLAG_STORE_BOUND) != 0,
-        model1b_loaded_on_boot: (info.driver_flags & STRATA_DRV_FLAG_STORE_LOADED_BOOT) != 0,
-        model1b_slot_seq: info.store_slot_seq,
-        model1b_persisted_volumes: info.store_persisted_volumes,
-        error: passthrough_note(info.driver_flags),
-    };
-
+    let summary = driver_summary_from_info(&info);
     let mut volumes = Vec::new();
     if let Some(cfg) = cfg {
-        for (name, src) in &cfg.sources {
-            match src.target() {
-                Ok(SourceTarget::Volume(vol)) => {
-                    let target_display = normalize_volume(vol).unwrap_or_else(|_| vol.to_string());
-                    volumes.push(query_driver_volume_row(&client, info.driver_flags, name, None, &target_display, vol));
+        let targets = match topology_cache {
+            Some(cache) => cache.resolve(cfg),
+            None => resolve_source_targets(cfg),
+        };
+        for target in &targets {
+            match target {
+                ResolvedSourceTarget::Volume { source, partition, target_display, nt_device } => {
+                    volumes.push(query_driver_volume_by_nt(
+                        &client,
+                        info.driver_flags,
+                        source,
+                        partition.as_deref(),
+                        target_display,
+                        nt_device,
+                    ));
                 }
-                Ok(SourceTarget::File(path)) => {
-                    let target_display = src.status_target();
-                    match crate::win::file::resolve_file_location(Path::new(path)) {
-                        Ok(resolved) => {
-                            volumes.push(query_driver_volume_row(
-                                &client,
-                                info.driver_flags,
-                                name,
-                                None,
-                                &target_display,
-                                &resolved.hosting_vol_guid,
-                            ));
-                        }
-                        Err(e) => {
-                            volumes.push(make_error_row(
-                                name,
-                                None,
-                                &target_display,
-                                None,
-                                "error",
-                                format!("resolve-error: {}", flatten_err(&e)),
-                            ));
-                        }
-                    }
-                }
-                Ok(SourceTarget::Disk(sel)) => {
-                    let disk_display = src.status_target();
-                    let probed =
-                        resolve_disk_selector(sel).and_then(|(disk_num, is_sys)| probe_disk_layout(disk_num, is_sys));
-                    let probed = match probed {
-                        Ok(p) => p,
-                        Err(e) => {
-                            volumes.push(make_error_row(
-                                name,
-                                None,
-                                &disk_display,
-                                None,
-                                "error",
-                                format!("probe-error: {}", flatten_err(&e)),
-                            ));
-                            continue;
-                        }
-                    };
-                    let mut emitted = false;
-                    for part in &probed.layout.partitions {
-                        let is_cbt_fs = part
-                            .filesystem
-                            .as_deref()
-                            .is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
-                            || part.role == PartitionRole::WindowsOs;
-                        let Some(vol_guid) = part.backup_volume_guid.as_deref().filter(|_| is_cbt_fs) else {
-                            continue;
-                        };
-                        emitted = true;
-                        let mount_display = probed
-                            .volumes
-                            .iter()
-                            .find(|v| v.volume_guid.eq_ignore_ascii_case(vol_guid))
-                            .and_then(|v| v.mount_points.first())
-                            .cloned()
-                            .unwrap_or_else(|| part.part_name.clone());
-                        volumes.push(query_driver_volume_row(
-                            &client,
-                            info.driver_flags,
-                            name,
-                            Some(&part.part_name),
-                            &mount_display,
-                            vol_guid,
-                        ));
-                    }
-                    if !emitted {
-                        volumes.push(make_error_row(
-                            name,
-                            None,
-                            &disk_display,
-                            None,
-                            "resync-only",
-                            "no NTFS/ReFS partitions".into(),
-                        ));
-                    }
-                }
-                Err(e) => {
+                ResolvedSourceTarget::StaticRow { source, partition, target_display, nt_device, state, flags_text } => {
                     volumes.push(make_error_row(
-                        name,
-                        None,
-                        "-",
-                        None,
-                        "error",
-                        format!("config-error: {}", flatten_err(&e)),
+                        source,
+                        partition.as_deref(),
+                        target_display,
+                        nt_device.clone(),
+                        state,
+                        flags_text.clone(),
                     ));
                 }
             }
@@ -819,6 +938,18 @@ pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport
     }
 
     DriverStatusReport { summary, volumes, raw_info: Some(info), access_denied: false }
+}
+
+pub fn query_driver_status_report(cfg: Option<&SvcConfig>) -> DriverStatusReport {
+    query_driver_status_inner(cfg, None)
+}
+
+pub fn query_driver_status_cached(
+    cfg: Option<&SvcConfig>,
+    topology_cache: &DriverTopologyCache,
+) -> (DriverSummary, Vec<DriverVolumeInfo>) {
+    let report = query_driver_status_inner(cfg, Some(topology_cache));
+    (report.summary, report.volumes.into_iter().map(|r| r.info).collect())
 }
 
 pub fn query_driver_status(cfg: Option<&SvcConfig>) -> (DriverSummary, Vec<DriverVolumeInfo>) {

@@ -1,10 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use strata_blockio::hash::{DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE};
-use strata_disk::{format_guid, has_win_device_prefix, parse_guid};
+pub use strata_disk::plan::{
+    WinRestoreTarget as RestoreTargetSpec, classify_win_restore_target as parse_restore_target,
+    normalize_win_volume_root as normalize_volume, parse_physical_drive_path,
+    win_volume_device_path as volume_device_path, win_volume_drive_letter as volume_drive_letter,
+};
+use strata_disk::{format_guid, parse_guid};
 use strata_proto::crypto::Ed25519PublicKey;
 use strata_proto::names::check_name;
 use strata_proto::session::Compression;
@@ -17,6 +23,7 @@ pub const DEFAULT_KEY_FILE: &str = r"C:\ProgramData\Strata\client.key.dpapi";
 pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\Strata\state";
 pub const MAX_SERVER_LEN: usize = 255;
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_SERIAL_SELECTOR_LEN: usize = 96;
 
 fn default_key_file() -> PathBuf {
@@ -148,17 +155,6 @@ pub struct SvcConfig {
     pub sources: BTreeMap<String, SourceConfig>,
 }
 
-fn is_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 36 {
-        return false;
-    }
-    b.iter().enumerate().all(|(i, &c)| match i {
-        8 | 13 | 18 | 23 => c == b'-',
-        _ => c.is_ascii_hexdigit(),
-    })
-}
-
 fn parse_drive_digits(s: &str) -> Option<u32> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -167,16 +163,6 @@ fn parse_drive_digits(s: &str) -> Option<u32> {
         return None;
     }
     s.parse::<u32>().ok()
-}
-
-/// Parses an explicit `\\.\PhysicalDrive<N>` Win32 device path (strict backslashes only).
-pub fn parse_physical_drive_path(raw: &str) -> Option<u32> {
-    let rest = raw.strip_prefix(r"\\.\")?;
-    let prefix_len = "PhysicalDrive".len();
-    if rest.len() <= prefix_len || !rest.get(..prefix_len)?.eq_ignore_ascii_case("PhysicalDrive") {
-        return None;
-    }
-    parse_drive_digits(&rest[prefix_len..])
 }
 
 pub fn parse_disk_selector(raw: &str) -> anyhow::Result<DiskSelector> {
@@ -232,99 +218,6 @@ pub fn parse_disk_selector(raw: &str) -> anyhow::Result<DiskSelector> {
 
 pub fn normalize_disk_selector(raw: &str) -> anyhow::Result<String> {
     parse_disk_selector(raw).map(|s| s.canonical())
-}
-
-/// Normalizes a Windows volume specifier into canonical mount-root form:
-/// - `C:`, `C:\`, `c:/` -> `C:\`
-/// - `\\?\Volume{uuid}` or `\\?\Volume{uuid}\` -> `\\?\Volume{lowercase-uuid}\`
-pub fn normalize_volume(raw: &str) -> anyhow::Result<String> {
-    if raw.is_empty() || raw.contains('\0') {
-        bail!("volume path must be non-empty and contain no NUL");
-    }
-    let bytes = raw.as_bytes();
-    if (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || (bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
-    {
-        let drive = (bytes[0] as char).to_ascii_uppercase();
-        return Ok(format!("{drive}:\\"));
-    }
-
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let rest = rest.strip_suffix('\\').unwrap_or(rest);
-        if rest.len() == "Volume{".len() + 36 + 1
-            && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
-            && rest.ends_with('}')
-        {
-            let uuid = &rest[7..rest.len() - 1];
-            if is_uuid(uuid) {
-                return Ok(format!(r"\\?\Volume{{{}}}\", uuid.to_ascii_lowercase()));
-            }
-        }
-    }
-
-    bail!("invalid Windows volume {raw:?}: expected drive root (e.g. C:\\) or \\\\?\\Volume{{uuid}}\\")
-}
-
-/// Converts a normalized volume root into the Win32 device path passed to `CreateFileW`
-/// (`C:\` -> `\\.\C:`, `\\?\Volume{uuid}\` -> `\\?\Volume{uuid}`).
-pub fn volume_device_path(volume: &str) -> anyhow::Result<String> {
-    let norm = normalize_volume(volume)?;
-    if let Some(drive) = volume_drive_letter(&norm) {
-        Ok(format!(r"\\.\{drive}:"))
-    } else {
-        Ok(norm.trim_end_matches('\\').to_string())
-    }
-}
-
-pub fn volume_drive_letter(normalized_volume: &str) -> Option<char> {
-    let b = normalized_volume.as_bytes();
-    if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-        Some((b[0] as char).to_ascii_uppercase())
-    } else {
-        None
-    }
-}
-
-/// Returns `Some(normalized_volume)` when `raw` names a raw Windows volume target
-/// (`\\?\Volume{uuid}`, `\\.\X:`, or `X:` / `X:\`), or `None` for ordinary file paths.
-pub fn parse_volume_target(raw: &str) -> Option<String> {
-    if let Some(rest) = raw.strip_prefix(r"\\.\") {
-        let trimmed = rest.strip_suffix(['\\', '/']).unwrap_or(rest);
-        let b = trimmed.as_bytes();
-        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-            return normalize_volume(trimmed).ok();
-        }
-        return None;
-    }
-    normalize_volume(raw).ok()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RestoreTargetSpec {
-    Volume(String),
-    Disk(u32),
-    File(PathBuf),
-}
-
-pub fn parse_restore_target(raw: &str) -> anyhow::Result<RestoreTargetSpec> {
-    if raw.is_empty() || raw.contains('\0') {
-        bail!("restore target must be non-empty and contain no NUL");
-    }
-    if let Some(disk_num) = parse_physical_drive_path(raw) {
-        return Ok(RestoreTargetSpec::Disk(disk_num));
-    }
-    if let Some(vol) = parse_volume_target(raw) {
-        return Ok(RestoreTargetSpec::Volume(vol));
-    }
-    if has_win_device_prefix(raw) {
-        if let Ok(file_path) = normalize_file_path(raw) {
-            return Ok(RestoreTargetSpec::File(PathBuf::from(file_path)));
-        }
-        bail!(
-            "unrecognized Windows device path {raw:?}: raw restore targets must be a drive root (E:\\), \\\\.\\X:, \\\\?\\Volume{{uuid}}\\, or \\\\.\\PhysicalDrive<N>"
-        );
-    }
-    Ok(RestoreTargetSpec::File(PathBuf::from(raw)))
 }
 
 fn collapse_rel_backslashes(raw: &str) -> String {
@@ -398,7 +291,7 @@ pub fn normalize_file_path(raw: &str) -> anyhow::Result<String> {
             && rest.as_bytes().get(7 + 37) == Some(&b'\\')
         {
             let uuid = &rest[7..7 + 36];
-            if is_uuid(uuid) {
+            if parse_guid(uuid).is_ok() {
                 let rel = validate_file_rel(raw, &rest[7 + 38..])?;
                 return Ok(format!(r"\\?\Volume{{{}}}\{rel}", uuid.to_ascii_lowercase()));
             }
@@ -449,23 +342,61 @@ pub fn read_bounded_key_file(path: &Path, max_bytes: usize) -> anyhow::Result<Ze
     Ok(raw)
 }
 
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds maximum size of {max_bytes} bytes", path.display()),
+        ));
+    }
+    Ok(buf)
+}
+
+fn parse_config_bytes(path: &Path, bytes: Vec<u8>) -> anyhow::Result<SvcConfig> {
+    let text = String::from_utf8(bytes).with_context(|| format!("decoding UTF-8 in {}", path.display()))?;
+    let cfg: SvcConfig = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 impl SvcConfig {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        cfg.validate()?;
-        Ok(cfg)
+        let bytes =
+            read_bounded_bytes(path, MAX_CONFIG_BYTES).with_context(|| format!("reading {}", path.display()))?;
+        parse_config_bytes(path, bytes)
     }
 
     pub fn load_optional(path: &Path) -> anyhow::Result<Option<Self>> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let cfg: Self = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-                cfg.validate()?;
-                Ok(Some(cfg))
-            }
+        match read_bounded_bytes(path, MAX_CONFIG_BYTES) {
+            Ok(bytes) => Ok(Some(parse_config_bytes(path, bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn load_protected(path: &Path) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        let bytes = crate::win::dpapi::read_protected_file(path, MAX_CONFIG_BYTES)?;
+        #[cfg(not(windows))]
+        let bytes =
+            read_bounded_bytes(path, MAX_CONFIG_BYTES).with_context(|| format!("reading {}", path.display()))?;
+        parse_config_bytes(path, bytes)
+    }
+
+    pub fn load_protected_optional(path: &Path) -> anyhow::Result<Option<Self>> {
+        #[cfg(windows)]
+        {
+            match crate::win::dpapi::read_protected_file_optional(path, MAX_CONFIG_BYTES)? {
+                Some(bytes) => Ok(Some(parse_config_bytes(path, bytes)?)),
+                None => Ok(None),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::load_optional(path)
         }
     }
 
@@ -771,5 +702,44 @@ mod tests {
             },
         );
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn protected_config_loader_enforces_size_bound_and_optional_missing() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata-cfg-bound-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert_eq!(SvcConfig::load_optional(&missing).unwrap(), None);
+
+        let spk = Ed25519Seed::generate().public_key().encode();
+        let cfg: SvcConfig = serde_json::from_value(serde_json::json!({
+            "server": "backup.lan:7420",
+            "serverPubkey": spk,
+            "name": "win11-box"
+        }))
+        .unwrap();
+        let ok_path = dir.join("config.json");
+        cfg.save_atomic(&ok_path).unwrap();
+        assert_eq!(SvcConfig::load(&ok_path).unwrap(), cfg);
+        assert_eq!(SvcConfig::load_optional(&ok_path).unwrap(), Some(cfg.clone()));
+
+        let big_path = dir.join("oversized.json");
+        std::fs::write(&big_path, vec![b' '; MAX_CONFIG_BYTES + 1]).unwrap();
+        let err = SvcConfig::load(&big_path).unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds maximum size"));
+
+        #[cfg(not(windows))]
+        {
+            assert_eq!(SvcConfig::load_protected_optional(&missing).unwrap(), None);
+            assert_eq!(SvcConfig::load_protected(&ok_path).unwrap(), cfg);
+            assert_eq!(SvcConfig::load_protected_optional(&ok_path).unwrap(), Some(cfg));
+            let err = SvcConfig::load_protected(&big_path).unwrap_err();
+            assert!(format!("{err:#}").contains("exceeds maximum size"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

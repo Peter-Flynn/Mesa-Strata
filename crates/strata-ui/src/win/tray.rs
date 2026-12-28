@@ -59,7 +59,7 @@ const CMD_EXIT: u32 = 1003;
 const CMD_BACKUP_BASE: u32 = 2000;
 
 const POLL_FAST: Duration = Duration::from_millis(1500);
-const POLL_IDLE: Duration = Duration::from_millis(4000);
+const POLL_IDLE: Duration = Duration::from_secs(15);
 const ACTIVATE_FIND_RETRIES: usize = 10;
 const ACTIVATE_FIND_SLEEP: Duration = Duration::from_millis(50);
 

@@ -933,17 +933,24 @@ mod win_cli {
         let cfg = SvcConfig { server, server_pubkey, name, key_file, state_dir, compression, sources: BTreeMap::new() };
         cfg.validate()?;
 
+        let key_parent = cfg
+            .key_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("key file path must include a parent directory")?;
         dpapi::ensure_protected_dir(config_dir)?;
         dpapi::ensure_protected_dir(&cfg.state_dir)?;
+        dpapi::ensure_protected_dir(key_parent)?;
 
-        let seed = if cfg.key_file.exists() {
-            dpapi::load_key_file(&cfg.key_file).context(
-                "loading existing DPAPI key file (strata-svc requires machine-DPAPI keys, not plaintext ed25519-priv files)",
-            )?
-        } else {
-            let fresh = Ed25519Seed::generate();
-            dpapi::save_key_file(&cfg.key_file, &fresh)?;
-            fresh
+        let seed = match dpapi::load_key_file_optional(&cfg.key_file).context(
+            "loading existing DPAPI key file (strata-svc requires machine-DPAPI keys, not plaintext ed25519-priv files)",
+        )? {
+            Some(existing) => existing,
+            None => {
+                let fresh = Ed25519Seed::generate();
+                dpapi::save_key_file(&cfg.key_file, &fresh)?;
+                fresh
+            }
         };
         cfg.save_atomic(&abs_config)?;
 

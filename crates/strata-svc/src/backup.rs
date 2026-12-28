@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::{
-    GROUP_BLOCKS, HASH_ZERO, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, block_count, block_len,
-    canonical_hash, valid_block_size,
+    GROUP_BLOCKS, HASH_ZERO, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, block_count, block_len, canonical_hash,
+    valid_block_size, validate_block_geometry,
 };
 use strata_blockio::pipe::WriteOp;
 use strata_blockio::resync::{
@@ -362,9 +362,9 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
     }
 
     fn begin_backup_req(&mut self, req: &WReq, label: &str) -> anyhow::Result<(u64, Option<String>, bool)> {
-        let mut backoff = BusyBackoff::backup(self.busy_retry_scale);
-        loop {
-            match self.call(req)? {
+        let cancel = self.cancel.clone();
+        BusyBackoff::backup(self.busy_retry_scale).retry(
+            || match self.call(req)? {
                 WResp::BlockReady { server_gen, head_snapshot, in_progress } => {
                     if server_gen.checked_add(1).is_none() {
                         if !in_progress {
@@ -372,19 +372,18 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
                         }
                         bail!("server generation overflow");
                     }
-                    return Ok((server_gen, head_snapshot, in_progress));
+                    Ok(Ok((server_gen, head_snapshot, in_progress)))
                 }
-                WResp::Busy { retry_after_ms } => {
-                    let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                        return Err(ServerBusyError { retry_after_ms }.into());
-                    };
-                    log::info!("server busy; retrying backup in {:.0?} (attempt {})", wait, backoff.attempt());
-                    sleep_opt_cancel(wait, self.cancel.as_deref())?;
-                }
+                WResp::Busy { retry_after_ms } => Ok(Err(retry_after_ms)),
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to {label}: {other:?}"),
-            }
-        }
+            },
+            |wait, attempt| {
+                log::info!("server busy; retrying backup in {wait:.0?} (attempt {attempt})");
+                sleep_opt_cancel(wait, cancel.as_deref())
+            },
+            |retry_after_ms| ServerBusyError { retry_after_ms }.into(),
+        )
     }
 
     pub fn begin_block_backup(
@@ -659,28 +658,23 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
     }
 
     fn begin_restore_req(&mut self, req: &WReq, label: &str) -> anyhow::Result<(u64, u32)> {
-        let mut backoff = BusyBackoff::restore(self.busy_retry_scale);
-        loop {
-            match self.call(req)? {
+        let cancel = self.cancel.clone();
+        BusyBackoff::restore(self.busy_retry_scale).retry(
+            || match self.call(req)? {
                 WResp::BlockRestoreReady { size_bytes, block_size } => {
-                    ensure!(valid_block_size(block_size), "server sent invalid block_size {block_size}");
-                    ensure!(
-                        size_bytes <= MAX_BLOCK_SIZE_BYTES,
-                        "server sent size_bytes {size_bytes} exceeding maximum {MAX_BLOCK_SIZE_BYTES}"
-                    );
-                    return Ok((size_bytes, block_size));
+                    validate_block_geometry(size_bytes, block_size).map_err(|e| anyhow::anyhow!("server sent {e}"))?;
+                    Ok(Ok((size_bytes, block_size)))
                 }
-                WResp::Busy { retry_after_ms } => {
-                    let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                        return Err(ServerBusyError { retry_after_ms }.into());
-                    };
-                    log::info!("server busy during restore; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
-                    sleep_opt_cancel(wait, self.cancel.as_deref())?;
-                }
+                WResp::Busy { retry_after_ms } => Ok(Err(retry_after_ms)),
                 WResp::Error { code, message } => bail!("server: {code:?}: {message}"),
                 other => bail!("unexpected reply to {label}: {other:?}"),
-            }
-        }
+            },
+            |wait, attempt| {
+                log::info!("server busy during restore; retrying in {wait:.0?} (attempt {attempt})");
+                sleep_opt_cancel(wait, cancel.as_deref())
+            },
+            |retry_after_ms| ServerBusyError { retry_after_ms }.into(),
+        )
     }
 
     pub fn begin_block_restore(
@@ -720,21 +714,20 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
 
     pub fn rebase(&mut self, source: &str, snapshot: &str) -> anyhow::Result<()> {
         let req = WReq::Rebase { source: source.to_string(), snapshot: snapshot.to_string() };
-        let mut backoff = BusyBackoff::restore(self.busy_retry_scale);
-        loop {
-            match self.call(&req)? {
-                WResp::Ok => return Ok(()),
-                WResp::Busy { retry_after_ms } => {
-                    let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                        return Err(ServerBusyError { retry_after_ms }.into());
-                    };
-                    log::info!("server busy during rebase; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
-                    sleep_opt_cancel(wait, self.cancel.as_deref())?;
-                }
+        let cancel = self.cancel.clone();
+        BusyBackoff::restore(self.busy_retry_scale).retry(
+            || match self.call(&req)? {
+                WResp::Ok => Ok(Ok(())),
+                WResp::Busy { retry_after_ms } => Ok(Err(retry_after_ms)),
                 WResp::Error { code, message } => bail!("rebase failed ({code:?}): {message}"),
                 other => bail!("unexpected reply to Rebase: {other:?}"),
-            }
-        }
+            },
+            |wait, attempt| {
+                log::info!("server busy during rebase; retrying in {wait:.0?} (attempt {attempt})");
+                sleep_opt_cancel(wait, cancel.as_deref())
+            },
+            |retry_after_ms| ServerBusyError { retry_after_ms }.into(),
+        )
     }
 
     pub fn abort(&mut self) -> anyhow::Result<()> {
@@ -904,8 +897,7 @@ where
     D: Read + Write,
     S: ResyncSource,
 {
-    ensure!(valid_block_size(block_size), "invalid block_size {block_size}");
-    ensure!(logical_size <= MAX_BLOCK_SIZE_BYTES, "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}");
+    validate_block_geometry(logical_size, block_size)?;
     if logical_size == 0 {
         return Ok(ResyncStats::default());
     }
@@ -1035,8 +1027,9 @@ where
         let dirty = params.change_map.dirty_blocks;
         let allocated = params.change_map.allocated_blocks.expect("checked Some");
 
-        // Pre-filter `read_mask = dirty & allocated & !FullSkip` and pass empty exclusions to the
-        // reader; `upload_incremental_blocks_tracked` handles partial masking once before hashing.
+        // Pre-filter `read_mask = dirty & allocated & !FullSkip`, while still passing
+        // `params.exclusions` to the reader so `IocpVolumeReader::split_media_error_read` can
+        // skip partial `$BadClus:$Bad` subranges on media error (`mask_range` below is idempotent).
         let mut read_mask = dirty.clone();
         read_mask.intersect_with(&allocated);
         params.exclusions.clear_full_skip_blocks(
@@ -1045,7 +1038,7 @@ where
             params.geometry.size_bytes,
         );
 
-        let mut source = open_and_start(session, read_mask, ExclusionSet::empty())?;
+        let mut source = open_and_start(session, read_mask, params.exclusions.clone())?;
         tracker.transition(BackupPhase::Uploading, params.active_partition);
         let res = upload_incremental_blocks_tracked(
             session,
@@ -1434,8 +1427,7 @@ where
     const L0_MAX_GAP: u64 = 256;
     const PROGRESS_BLOCK_STRIDE: u64 = 64;
 
-    ensure!(valid_block_size(block_size), "invalid block_size {block_size}");
-    ensure!(logical_size <= MAX_BLOCK_SIZE_BYTES, "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}");
+    validate_block_geometry(logical_size, block_size)?;
     if logical_size == 0 {
         return Ok(ResyncStats::default());
     }
@@ -3533,7 +3525,7 @@ mod tests {
             128 * 1024,
             Some(&cb2),
             |mask, excl| {
-                assert!(excl.is_empty());
+                assert_eq!(excl, exclusions);
                 assert_eq!(mask.iter_set().collect::<Vec<_>>(), vec![2, 3, 4, 7, 8]);
                 Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::clone(&reads2)))
             },

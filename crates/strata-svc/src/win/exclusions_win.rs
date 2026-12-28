@@ -18,7 +18,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
     FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesW, GetFileInformationByHandle,
-    GetVolumePathNamesForVolumeNameW, INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
+    INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Ioctl::{
@@ -665,39 +665,12 @@ fn parse_extra_glob(raw: &str, drive_letter: Option<char>, user_profiles: &[Stri
 }
 
 fn resolve_volume_drive_letters(volume_guid: &str) -> Vec<char> {
-    let guid_with_slash =
-        if volume_guid.ends_with('\\') { volume_guid.to_string() } else { format!(r"{volume_guid}\") };
-    let wide_guid = to_wide(&guid_with_slash);
-    let mut cap = 260usize;
-    loop {
-        let mut buf = vec![0u16; cap];
-        let mut returned = 0u32;
-        // SAFETY: `wide_guid` is NUL-terminated UTF-16, `buf` holds `cap` writable `u16` units,
-        // and `returned` is a writable stack local.
-        let ok = unsafe {
-            GetVolumePathNamesForVolumeNameW(wide_guid.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut returned)
-        };
-        if ok == 0 {
-            if last_win32_error() == ERROR_MORE_DATA && (returned as usize) > buf.len() && (returned as usize) <= 32_768
-            {
-                cap = returned as usize;
-                continue;
-            }
-            return Vec::new();
-        }
-        let used = (returned as usize).min(buf.len());
-        let mut letters = BTreeSet::new();
-        for slice in buf[..used].split(|&c| c == 0) {
-            if slice.is_empty() {
-                break;
-            }
-            let mount = String::from_utf16_lossy(slice);
-            if let Some(d) = crate::config::volume_drive_letter(&mount) {
-                letters.insert(d);
-            }
-        }
-        return letters.into_iter().collect();
-    }
+    strata_disk::win::query_volume_mount_points(volume_guid)
+        .into_iter()
+        .filter_map(|mount| crate::config::volume_drive_letter(&mount))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 pub fn collect_volume_exclusions(

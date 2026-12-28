@@ -4,8 +4,8 @@
 //! with `strata-restore.exe`, non-secret `recovery.json` (matching `strata-restore`'s exact
 //! `RecoveryConfig` schema), and optional Windows third-party driver export via `pnputil.exe`.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(windows)]
@@ -222,60 +222,6 @@ fn forbidden_export_dirs(cfg: &SvcConfig, config_path: &Path) -> Vec<(&'static s
     dirs
 }
 
-#[cfg(not(windows))]
-fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::rename(src, dst)
-}
-
-#[cfg(windows)]
-fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
-
-    let src_w = crate::win::to_wide_os(src.as_os_str());
-    let dst_w = crate::win::to_wide_os(dst.as_os_str());
-    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 paths live for the call.
-    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(crate::win::last_os_error());
-    }
-    Ok(())
-}
-
-fn atomic_copy_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let mut rnd = [0u8; 8];
-    getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("getrandom failed: {e}"))?;
-    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("strata");
-    let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
-
-    let copy_res: anyhow::Result<()> = (|| {
-        let mut src_file = File::open(src).with_context(|| format!("opening {}", src.display()))?;
-        let mut tmp_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("creating temp file {}", tmp.display()))?;
-        io::copy(&mut src_file, &mut tmp_file)
-            .with_context(|| format!("copying {} -> {}", src.display(), tmp.display()))?;
-        #[cfg(unix)]
-        if let Ok(meta) = src_file.metadata() {
-            let _ = tmp_file.set_permissions(meta.permissions());
-        }
-        tmp_file.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
-        Ok(())
-    })();
-
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-
-    if let Err(e) = replace_file(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing {} with {}", dst.display(), tmp.display()));
-    }
-    Ok(())
-}
-
 /// Validates destination safety, copies `restore_exe_src` to `<dest_dir>/strata-restore.exe`, and
 /// writes non-secret `<dest_dir>/recovery.json`. Never reads or touches `cfg.key_file`.
 pub fn export_recovery_files(
@@ -336,7 +282,8 @@ pub fn export_recovery_files(
         ensure!(meta.is_file(), "target path {} exists and is not a regular file", recovery_dst.display());
     }
 
-    atomic_copy_file(restore_exe_src, &restore_dst)?;
+    strata_proto::fs::atomic_copy_file(restore_exe_src, &restore_dst)
+        .with_context(|| format!("copying {} -> {}", restore_exe_src.display(), restore_dst.display()))?;
     strata_proto::fs::atomic_write_file(&recovery_dst, &recovery_bytes, 0o644)
         .with_context(|| format!("writing {}", recovery_dst.display()))?;
 

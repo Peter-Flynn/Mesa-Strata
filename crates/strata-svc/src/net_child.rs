@@ -617,17 +617,10 @@ fn handle_restore_stream<C: Read + Write, D: Read + Write>(
     };
     match reply {
         Msg::BlockRestoreReady { size_bytes, block_size } => {
-            if !strata_blockio::hash::valid_block_size(block_size)
-                || size_bytes > strata_blockio::hash::MAX_BLOCK_SIZE_BYTES
-            {
+            if let Err(e) = strata_blockio::hash::validate_block_geometry(size_bytes, block_size) {
                 send_msg(
                     ctl,
-                    &WResp::error(
-                        ErrorCode::Validation,
-                        format!(
-                            "server sent invalid block restore geometry (size_bytes={size_bytes}, block_size={block_size})"
-                        ),
-                    ),
+                    &WResp::error(ErrorCode::Validation, format!("server sent invalid block restore geometry: {e}")),
                 )?;
                 return Ok(false);
             }
