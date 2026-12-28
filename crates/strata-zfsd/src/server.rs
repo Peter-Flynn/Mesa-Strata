@@ -36,7 +36,7 @@ use strata_proto::msg::{
     BlockGeometry, ErrorCode, MAX_LAYOUT_BYTES, PROTOCOL_VERSION, RejectReason, ResumePoint, SourceInfo, SourceKind,
 };
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
-use strata_proto::zipc::{HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, ZReq, ZResp};
+use strata_proto::zipc::{CloneOwner, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, ZReq, ZResp};
 use strata_zfs::{Job, RecvOpts, SendFlags, ZValidate, ZValidateOpts, ZValidateStatus, Zfs, ZfsError};
 
 use crate::auth::{AuthStore, MAX_RESTORE_TOKEN_TTL_SECS};
@@ -162,7 +162,7 @@ impl Server {
         rebase_sync_wait: Duration,
     ) -> Arc<Server> {
         let mount = MountClient::for_config(&cfg, &*zfs);
-        if let Err(e) = sweep_clones(&*zfs, &mount, &cfg.clones_root()) {
+        if let Err(e) = sweep_clones(&*zfs, &mount, &cfg.clones_root(), CloneOwner::Zfsd) {
             log::warn!("startup clone sweep failed: {e}");
         }
         let server_pubkey = server_seed.public_key();
@@ -1673,8 +1673,14 @@ impl Conn {
                 evicted.clone.close(&*self.srv.zfs, &self.srv.mount);
             }
         }
-        let clone = RoClone::create(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg.clones_root(), &origin_snap)
-            .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
+        let clone = RoClone::create(
+            &*self.srv.zfs,
+            &self.srv.mount,
+            &self.srv.cfg.clones_root(),
+            CloneOwner::Zfsd,
+            &origin_snap,
+        )
+        .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
         self.ro_clones.insert(key.clone(), CachedRoClone { clone, store: None, last_used: seq, last_used_at: now });
         Ok(self.ro_clones.get_mut(key).unwrap())
     }
@@ -3267,8 +3273,14 @@ impl Conn {
         };
         let origin = full(member_ds, &snap.name);
         let bytes = {
-            let ro = RoCloneGuard::create(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg.clones_root(), &origin)
-                .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
+            let ro = RoCloneGuard::create(
+                &*self.srv.zfs,
+                &self.srv.mount,
+                &self.srv.cfg.clones_root(),
+                CloneOwner::Zfsd,
+                &origin,
+            )
+            .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
             match read_layout_at(ro.dir_fd()) {
                 Ok(b) => b,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -3334,14 +3346,14 @@ impl Conn {
         let mount = &self.srv.mount;
         let clones_root = self.srv.cfg.clones_root();
         // Declare guards before their BlockStores so stores drop strictly before unmount on error.
-        let to_guard = RoCloneGuard::create(zfs, mount, &clones_root, origin_to)
+        let to_guard = RoCloneGuard::create(zfs, mount, &clones_root, CloneOwner::Zfsd, origin_to)
             .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
         let to_store = BlockStore::open_at(to_guard.dir_fd(), true, None)
             .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
         let from_guard = match origin_from {
             None => None,
             Some(of) => Some(
-                RoCloneGuard::create(zfs, mount, &clones_root, of)
+                RoCloneGuard::create(zfs, mount, &clones_root, CloneOwner::Zfsd, of)
                     .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?,
             ),
         };

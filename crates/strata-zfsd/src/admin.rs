@@ -12,7 +12,7 @@ use strata_proto::fs::{atomic_write_file, read_bounded_secret_from};
 use strata_proto::local::LocalSock;
 use strata_proto::msg::SourceKind;
 use strata_proto::names::{DurationError, parse_duration_secs, utc_readable, valid_name};
-use strata_proto::zipc::{ZReq, ZResp};
+use strata_proto::zipc::{CloneOwner, ZReq, ZResp};
 use strata_zfs::{PoolScrubStatus, ScanFunction, ScanState, Zfs, ZfsError, unmount_idempotent};
 use zeroize::Zeroizing;
 
@@ -22,7 +22,7 @@ use crate::mountd::MountClient;
 use crate::ops::{
     ClientSource, ListSourcesError, LocatedSource, PROP_INTERVAL, RoCloneGuard, SourceSet, SourceTree, full,
     list_client_sources, locate_source, parse_and_validate_layout, read_layout_at, rebase_prop,
-    release_base_hold_if_present,
+    release_base_hold_if_present, sweep_clones,
 };
 
 pub struct SourceStatus {
@@ -570,7 +570,7 @@ fn verify_block_snapshot(
     origin_snap: &str,
     mode: VerifyMode,
 ) -> anyhow::Result<strata_blockio::store::BlockVerifyReport> {
-    let ro = RoCloneGuard::create(zfs, mount, clones_root, origin_snap)?;
+    let ro = RoCloneGuard::create(zfs, mount, clones_root, CloneOwner::Scrub, origin_snap)?;
     let mut store = BlockStore::open_at(ro.dir_fd(), true, None)?;
     Ok(store.verify(mode)?)
 }
@@ -639,7 +639,7 @@ fn verify_blk_source(
     }
 
     let layout_res = (|| -> anyhow::Result<std::collections::BTreeSet<String>> {
-        let ro = RoCloneGuard::create(zfs, mount, &clones_root, &full(head_ds, &snap_name))?;
+        let ro = RoCloneGuard::create(zfs, mount, &clones_root, CloneOwner::Scrub, &full(head_ds, &snap_name))?;
         let raw = read_layout_at(ro.dir_fd()).context("reading layout.json")?;
         drop(ro);
         parse_and_validate_layout(&raw).map_err(anyhow::Error::msg)
@@ -837,6 +837,9 @@ pub fn run_scrub_report(
         ScrubVerifyMode::Data => Some(VerifyMode::FullData),
     };
     if let Some(mode) = block_mode {
+        if let Err(e) = sweep_clones(zfs, mount, &cfg.clones_root(), CloneOwner::Scrub) {
+            log::warn!("scrub-report clone sweep failed: {e}");
+        }
         let root = cfg.root();
         let client_datasets = match zfs.children(&root) {
             Ok(c) => c,
@@ -1295,6 +1298,27 @@ mod tests {
             &[],
         )
         .unwrap();
+
+        // Startup scrub-report sweeps stale s-* clones while leaving busy s-* and foreign z-* clones intact.
+        let s_stale = "tank/strata/_clones/s-0000000000000001";
+        let s_busy = "tank/strata/_clones/s-0000000000000002";
+        let z_live = "tank/strata/_clones/z-0000000000000003";
+        for ds in [s_stale, s_busy, z_live] {
+            z.clone_snapshot(&full(&bw.target_ds, snap1), ds, &[]).unwrap();
+            z.mount(ds).unwrap();
+        }
+        z.set_props(s_busy, &[("fake:busy", "on")]).unwrap();
+
+        let rep = run_scrub_report(&cfg, &z, &mount, 35 * 86_400, ScrubVerifyMode::Manifests, now).unwrap();
+        assert!(rep.ok, "{:?}", rep.issues);
+        assert!(!z.exists(s_stale).unwrap(), "stale s-* clone should be swept");
+        assert!(z.exists(s_busy).unwrap(), "busy s-* clone should survive non-fatal EBUSY");
+        assert!(z.exists(z_live).unwrap(), "foreign z-* clone must not be touched by scrub-report");
+        z.set_props(s_busy, &[("fake:busy", "off")]).unwrap();
+        for ds in [s_busy, z_live] {
+            unmount_idempotent(&z, ds).unwrap();
+            z.destroy(ds).unwrap();
+        }
 
         for mode in [ScrubVerifyMode::Manifests, ScrubVerifyMode::Data] {
             let rep = run_scrub_report(&cfg, &z, &mount, 35 * 86_400, mode, now).unwrap();

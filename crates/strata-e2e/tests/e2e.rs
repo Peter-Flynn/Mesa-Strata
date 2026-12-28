@@ -1517,11 +1517,15 @@ fn t_block_crash_after_checkpoint_resumes_and_rebuilds_l1() -> anyhow::Result<()
         f.seek(SeekFrom::Start(32 * bs as u64))?;
         f.write_all(&vec![0x5A; bs as usize])?;
     }
-    w.server.clone_snapshot(&format!("tank/strata/nas/blk/disk0@{s1}"), "tank/strata/_clones/stray1", &[])?;
-    ensure!(w.server.exists("tank/strata/_clones/stray1")?);
+    w.server.clone_snapshot(&format!("tank/strata/nas/blk/disk0@{s1}"), "tank/strata/_clones/z-stray1", &[])?;
+    w.server.clone_snapshot(&format!("tank/strata/nas/blk/disk0@{s1}"), "tank/strata/_clones/s-stray1", &[])?;
+    ensure!(w.server.exists("tank/strata/_clones/z-stray1")?);
+    ensure!(w.server.exists("tank/strata/_clones/s-stray1")?);
 
     w.start_zfsd()?;
-    ensure!(!w.server.exists("tank/strata/_clones/stray1")?, "startup sweep_clones did not destroy stray clone");
+    ensure!(!w.server.exists("tank/strata/_clones/z-stray1")?, "startup sweep_clones did not destroy z-* stray clone");
+    ensure!(w.server.exists("tank/strata/_clones/s-stray1")?, "startup sweep_clones destroyed foreign s-* clone");
+    w.server.destroy("tank/strata/_clones/s-stray1")?;
 
     let mut img2 = img1.clone();
     img2[20 * 4096..21 * 4096].fill(0xDD);
@@ -2325,6 +2329,7 @@ fn t_svc_net_child_cbt_and_resize() -> anyhow::Result<()> {
                         ckpt_bytes: u64,
                         expect_reads: Option<&[u64]>| {
             let geom = BlockGeometry { size_bytes: img.len() as u64, block_size: cbt_bs };
+            let expected_excl = exclusions.clone();
             run_planned_block_backup(
                 sess,
                 "wincbt",
@@ -2337,7 +2342,7 @@ fn t_svc_net_child_cbt_and_resize() -> anyhow::Result<()> {
                 None,
                 |mask, excl| {
                     if let Some(want) = expect_reads {
-                        ensure!(excl.is_empty());
+                        ensure!(excl == expected_excl);
                         ensure!(mask.iter_set().collect::<Vec<_>>() == want);
                     }
                     Ok(SliceSource(img))

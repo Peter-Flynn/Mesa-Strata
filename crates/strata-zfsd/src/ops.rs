@@ -28,7 +28,7 @@ use strata_blockio::store::BlockStore;
 use strata_proto::fault;
 use strata_proto::msg::{BlockGeometry, MAX_LAYOUT_BYTES, ResumePoint, SnapshotInfo, SourceKind};
 use strata_proto::names::{parse_server_snapshot_name, valid_name};
-use strata_proto::zipc::SNAP_MAX;
+use strata_proto::zipc::{CloneOwner, SNAP_MAX};
 use strata_zfs::{DsType, Snap, Zfs, ZfsError};
 use strata_zstream::token::ResumeToken;
 
@@ -664,26 +664,42 @@ pub fn finalize_block_rebase_of(zfs: &dyn Zfs, set: &SourceSet) -> anyhow::Resul
     }
 }
 
-pub fn sweep_clones(zfs: &dyn Zfs, mount: &MountClient, clones_root: &str) -> anyhow::Result<usize> {
-    let children = match zfs.children(clones_root) {
-        Ok(c) => c,
+pub fn sweep_clones(zfs: &dyn Zfs, mount: &MountClient, clones_root: &str, owner: CloneOwner) -> anyhow::Result<usize> {
+    let children: Vec<String> = match zfs.children(clones_root) {
+        Ok(c) => {
+            c.into_iter().filter(|c| c.rsplit('/').next().is_some_and(|leaf| owner.matches_clone_id(leaf))).collect()
+        }
         Err(ZfsError::NotFound(_)) => return Ok(0),
         Err(e) => return Err(e.into()),
     };
-    if let Err(e) = mount.sweep_clones(zfs, clones_root) {
-        if children.is_empty() {
-            log::debug!("startup clone sweep skipped ({clones_root} is empty): {e}");
-            return Ok(0);
-        }
-        log::warn!("startup mountd sweep_clones failed: {e}");
+    if children.is_empty() {
+        return Ok(0);
+    }
+    if let Err(e) = mount.sweep_clones(zfs, clones_root, owner) {
+        log::warn!("mountd sweep_clones ({}) failed: {e}", owner.prefix());
     }
     let mut destroyed = 0usize;
     for child in children {
+        // Skip clones still mounted (e.g. EBUSY from a concurrent owner process) so we never
+        // attempt to destroy an active mount.
+        match zfs.get_prop(&child, "mounted") {
+            Ok(Some(m)) if m == "yes" => {
+                log::warn!("skipping busy mounted RO clone {child}");
+                continue;
+            }
+            Ok(_) => {}
+            Err(ZfsError::NotFound(_)) => continue,
+            Err(e) => {
+                log::warn!("could not inspect mount state of RO clone {child}: {e}");
+                continue;
+            }
+        }
         match zfs.destroy(&child) {
             Ok(()) => {
                 destroyed += 1;
                 log::info!("swept leftover RO clone {child}");
             }
+            Err(ZfsError::NotFound(_)) => {}
             Err(e) => log::warn!("could not destroy leftover RO clone {child}: {e}"),
         }
     }
@@ -696,10 +712,16 @@ pub struct RoClone {
 }
 
 impl RoClone {
-    pub fn create(zfs: &dyn Zfs, mount: &MountClient, clones_root: &str, origin_snap: &str) -> anyhow::Result<Self> {
+    pub fn create(
+        zfs: &dyn Zfs,
+        mount: &MountClient,
+        clones_root: &str,
+        owner: CloneOwner,
+        origin_snap: &str,
+    ) -> anyhow::Result<Self> {
         let r = strata_proto::crypto::random32();
         let id = u64::from_le_bytes(r[..8].try_into().unwrap());
-        let clone_ds = format!("{clones_root}/c-{id:016x}");
+        let clone_ds = format!("{clones_root}/{}{id:016x}", owner.prefix());
         // Clone inherits mountpoint=none and readonly=on from _clones; root strata-mountd
         // applies canmount=noauto,readonly=on,mountpoint=/run/strata-mountd/<id> on MountOpen.
         zfs.clone_snapshot(origin_snap, &clone_ds, &[])?;
@@ -740,9 +762,10 @@ impl<'a> RoCloneGuard<'a> {
         zfs: &'a dyn Zfs,
         mount: &'a MountClient,
         clones_root: &str,
+        owner: CloneOwner,
         origin_snap: &str,
     ) -> anyhow::Result<Self> {
-        let clone = RoClone::create(zfs, mount, clones_root, origin_snap)?;
+        let clone = RoClone::create(zfs, mount, clones_root, owner, origin_snap)?;
         Ok(Self { zfs, mount, clone: Some(clone) })
     }
 
@@ -1131,7 +1154,7 @@ impl PendingBlockRebase {
         ensure_blk_dataset(zfs, cfg, &self.client, &self.source, &self.target_ds, false)?;
         let setup_res = (|| -> Result<(OwnedFd, BlockStore), BlockOpenError> {
             let (dst_dir_fd, dst_store) = {
-                let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &self.origin_snap)?;
+                let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), CloneOwner::Zfsd, &self.origin_snap)?;
                 let mut src_store = BlockStore::open_at(ro.dir_fd(), true, None)?;
                 if src_store.block_size() != self.geom.block_size {
                     return Err(BlockOpenError::Conflict(format!(
@@ -1406,7 +1429,8 @@ impl PendingDiskRebase {
             // Mount parent first so copied partition mounts stay under the mounted ZFS parent.
             let dst_parent_fd = mount.mount_open(zfs, &self.target_ds, false)?;
             let layout_bytes = {
-                let ro_parent = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &self.origin_snap)?;
+                let ro_parent =
+                    RoCloneGuard::create(zfs, mount, &cfg.clones_root(), CloneOwner::Zfsd, &self.origin_snap)?;
                 read_layout_at(ro_parent.dir_fd()).map_err(anyhow::Error::from)?
             };
             write_layout_atomic(dst_parent_fd.as_fd(), &layout_bytes)?;
@@ -1427,7 +1451,7 @@ impl PendingDiskRebase {
                 ensure_blk_dataset(zfs, cfg, &self.client, &self.source, &dst_part_ds, false)?;
                 let origin_part_snap = full(&child_ds, &self.snap_name);
                 {
-                    let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &origin_part_snap)?;
+                    let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), CloneOwner::Zfsd, &origin_part_snap)?;
                     let mut src_store = BlockStore::open_at(ro.dir_fd(), true, None)?;
                     let dst_part_fd = mount.mount_open(zfs, &dst_part_ds, false)?;
                     let mut dst_store = BlockStore::open_at(
@@ -2418,7 +2442,8 @@ mod tests {
         assert!(env.z.holds(&full(&p2_ds, s1)).unwrap().is_empty());
 
         // Active RO clone on p2_os@g1 blocks atomic destruction and pruning of ALL g1 snapshots.
-        let ro = RoClone::create(&env.z, &env.mount, &env.cfg.clones_root(), &full(&p2_ds, s1)).unwrap();
+        let ro =
+            RoClone::create(&env.z, &env.mount, &env.cfg.clones_root(), CloneOwner::Zfsd, &full(&p2_ds, s1)).unwrap();
         assert!(env.z.destroy_snapshots_atomic(&[full(&parent_ds, s1), full(&p1_ds, s1), full(&p2_ds, s1)]).is_err());
         assert!(env.z.snapshots(&parent_ds, &[]).unwrap().iter().any(|s| s.name == s1));
         assert!(env.z.snapshots(&p1_ds, &[]).unwrap().iter().any(|s| s.name == s1));
@@ -3085,5 +3110,47 @@ mod tests {
 
         let faulty = WrappedZfs(PropFaultZfs { inner: env.z.clone(), fail_ds: cur.into() });
         assert!(matches!(check_block_head_of(&faulty, blk_parent, &set), Err(ZfsError::Failed(_))));
+    }
+
+    #[test]
+    fn sweep_clones_is_owner_scoped_and_skips_busy_mounts() {
+        let env = TestBlkEnv::new();
+        let vm = "tank/strata/nas/blk/vm1";
+        let s1 = "strata-20260101T000000Z-g1";
+        env.z.create(vm, &[]).unwrap();
+        env.z.snapshot(&[full(vm, s1)], &[]).unwrap();
+        let origin = full(vm, s1);
+        let root = env.cfg.clones_root();
+
+        let z_ro = RoClone::create(&env.z, &env.mount, &root, CloneOwner::Zfsd, &origin).unwrap();
+        let s_ro = RoClone::create(&env.z, &env.mount, &root, CloneOwner::Scrub, &origin).unwrap();
+        assert!(z_ro.clone_ds.starts_with(&format!("{root}/z-")));
+        assert!(s_ro.clone_ds.starts_with(&format!("{root}/s-")));
+        let z_ds = z_ro.clone_ds.clone();
+        let s_ds = s_ro.clone_ds.clone();
+        // Simulate process crash (drop dir_fds without close() so clones remain mounted under _clones).
+        drop(z_ro.dir_fd);
+        drop(s_ro.dir_fd);
+
+        let s_busy = format!("{root}/s-000000000000busy");
+        env.z.clone_snapshot(&origin, &s_busy, &[]).unwrap();
+        env.z.mount(&s_busy).unwrap();
+        env.z.set_props(&s_busy, &[("fake:busy", "on")]).unwrap();
+
+        assert_eq!(sweep_clones(&env.z, &env.mount, &root, CloneOwner::Zfsd).unwrap(), 1);
+        assert!(!env.z.exists(&z_ds).unwrap());
+        assert!(env.z.exists(&s_ds).unwrap());
+        assert!(env.z.exists(&s_busy).unwrap());
+
+        let z_keep = format!("{root}/z-000000000000keep");
+        env.z.clone_snapshot(&origin, &z_keep, &[]).unwrap();
+        env.z.mount(&z_keep).unwrap();
+
+        assert_eq!(sweep_clones(&env.z, &env.mount, &root, CloneOwner::Scrub).unwrap(), 1);
+        assert!(!env.z.exists(&s_ds).unwrap());
+        assert!(env.z.exists(&s_busy).unwrap());
+        assert_eq!(env.z.get_prop(&s_busy, "mounted").unwrap().as_deref(), Some("yes"));
+        assert!(env.z.exists(&z_keep).unwrap());
+        assert_eq!(env.z.get_prop(&z_keep, "mounted").unwrap().as_deref(), Some("yes"));
     }
 }

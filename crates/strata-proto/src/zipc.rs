@@ -71,17 +71,59 @@ pub enum ZResp {
     DiskLayoutChunk { data: Vec<u8> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneOwner {
+    Zfsd,
+    Scrub,
+}
+
+impl CloneOwner {
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            CloneOwner::Zfsd => "z-",
+            CloneOwner::Scrub => "s-",
+        }
+    }
+
+    pub fn from_clone_id(clone_id: &str) -> Option<Self> {
+        if !crate::names::valid_name(clone_id) {
+            return None;
+        }
+        if clone_id.strip_prefix("z-").is_some_and(|rest| !rest.is_empty()) {
+            Some(CloneOwner::Zfsd)
+        } else if clone_id.strip_prefix("s-").is_some_and(|rest| !rest.is_empty()) {
+            Some(CloneOwner::Scrub)
+        } else {
+            None
+        }
+    }
+
+    pub fn matches_clone_id(self, clone_id: &str) -> bool {
+        Self::from_clone_id(clone_id) == Some(self)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountReq {
     MountOpen { dataset: String, readonly: bool },
     Unmount { dataset: String },
-    SweepClones,
+    SweepClones { owner: CloneOwner },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountResp {
     Ok,
     Err(String),
+}
+
+const CLONE_OWNERS: [CloneOwner; 2] = [CloneOwner::Zfsd, CloneOwner::Scrub];
+
+fn clone_owner_to(owner: CloneOwner) -> u8 {
+    CLONE_OWNERS.iter().position(|&x| x == owner).unwrap() as u8
+}
+
+fn clone_owner_from(v: u8) -> Result<CloneOwner, Malformed> {
+    CLONE_OWNERS.get(v as usize).copied().ok_or(Malformed("bad clone owner"))
 }
 
 const REASONS: [RejectReason; 4] =
@@ -343,7 +385,7 @@ impl MountReq {
         match self {
             MountReq::MountOpen { dataset, readonly } => Enc::new(1).str(dataset, DS_MAX).bool(*readonly).finish(),
             MountReq::Unmount { dataset } => Enc::new(2).str(dataset, DS_MAX).finish(),
-            MountReq::SweepClones => Enc::new(3).finish(),
+            MountReq::SweepClones { owner } => Enc::new(3).u8(clone_owner_to(*owner)).finish(),
         }
     }
 
@@ -352,7 +394,7 @@ impl MountReq {
         let r = match d.u16()? {
             1 => MountReq::MountOpen { dataset: d.str(DS_MAX)?, readonly: d.bool()? },
             2 => MountReq::Unmount { dataset: d.str(DS_MAX)? },
-            3 => MountReq::SweepClones,
+            3 => MountReq::SweepClones { owner: clone_owner_from(d.u8()?)? },
             _ => return Err(Malformed("unknown mount request tag")),
         };
         d.finish()?;
@@ -546,16 +588,32 @@ mod tests {
         bad_resp[10] = 1;
         assert!(ZResp::decode(&bad_resp).is_err());
 
+        assert_eq!(CloneOwner::from_clone_id("z-0123abcd"), Some(CloneOwner::Zfsd));
+        assert_eq!(CloneOwner::from_clone_id("s-0123abcd"), Some(CloneOwner::Scrub));
+        for bad in ["c-0123abcd", "z-", "s-", "_z-1", "z-a.g1", ""] {
+            assert_eq!(CloneOwner::from_clone_id(bad), None, "must reject {bad:?}");
+        }
+
         let mreqs = vec![
             MountReq::MountOpen { dataset: "tank/strata/nas/blk/vm1".into(), readonly: false },
             MountReq::MountOpen { dataset: "tank/strata/nas/blk/sysdisk/p1".into(), readonly: false },
-            MountReq::MountOpen { dataset: "tank/strata/_clones/1".into(), readonly: true },
-            MountReq::Unmount { dataset: "tank/strata/_clones/1".into() },
-            MountReq::SweepClones,
+            MountReq::MountOpen { dataset: "tank/strata/_clones/z-0123456789abcdef".into(), readonly: true },
+            MountReq::Unmount { dataset: "tank/strata/_clones/s-0123456789abcdef".into() },
+            MountReq::SweepClones { owner: CloneOwner::Zfsd },
+            MountReq::SweepClones { owner: CloneOwner::Scrub },
         ];
         for r in mreqs {
-            assert_eq!(MountReq::decode(&r.encode().unwrap()).unwrap(), r);
+            let enc = r.encode().unwrap();
+            let dec = MountReq::decode(&enc).unwrap();
+            assert_eq!(dec, r);
+            assert_eq!(*dec.encode().unwrap(), *enc);
         }
+        let mut bad_sweep = *MountReq::SweepClones { owner: CloneOwner::Zfsd }.encode().unwrap();
+        bad_sweep[2] = 2;
+        assert!(MountReq::decode(&bad_sweep).is_err());
+        bad_sweep[2] = 0;
+        bad_sweep[3] = 1;
+        assert!(MountReq::decode(&bad_sweep).is_err());
         for r in [MountResp::Ok, MountResp::err("mount\0failed")] {
             assert_eq!(MountResp::decode(&r.encode().unwrap()).unwrap(), r);
         }
