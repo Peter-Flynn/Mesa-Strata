@@ -57,6 +57,20 @@
 #define STRATA_POOL_TAG 'rCtS'
 /* 3 consecutive boots without IOCTL_STRATA_CHECKIN trip fail-open passthrough mode. */
 #define STRATA_MAX_BOOT_STRIKES 3u
+/* 256 MiB dual-epoch bitmap cap covers volumes up to 64 TiB at 64 KiB block granularity. */
+#define STRATA_MAX_VOLUME_BITMAP_POOL_BYTES (256ULL * 1024ULL * 1024ULL)
+/* 512 MiB global bitmap cap allows a transient 2x resize peak of one 64 TiB volume. */
+#define STRATA_MAX_TOTAL_BITMAP_POOL_BYTES (512ULL * 1024ULL * 1024ULL)
+C_ASSERT((STRATA_MAX_VOLUME_BITMAP_POOL_BYTES % 2ULL) == 0ULL);
+C_ASSERT(STRATA_MAX_VOLUME_BITMAP_POOL_BYTES <= STRATA_MAX_TOTAL_BITMAP_POOL_BYTES);
+C_ASSERT(STRATA_MAX_TOTAL_BITMAP_POOL_BYTES <= (ULONG64)MAXLONGLONG);
+
+/* Kernel allocation header keeping STRATA_BITMAP_STATE at offset 0 for exact pool release. */
+typedef struct _STRATA_BITMAP_ALLOC {
+    STRATA_BITMAP_STATE State;
+    ULONG64 ReservedPoolBytes;
+} STRATA_BITMAP_ALLOC, *PSTRATA_BITMAP_ALLOC;
+C_ASSERT(FIELD_OFFSET(STRATA_BITMAP_ALLOC, State) == 0);
 
 typedef struct _STRATA_GLOBAL_CTX {
     WDFDRIVER Driver;
@@ -68,6 +82,7 @@ typedef struct _STRATA_GLOBAL_CTX {
     UCHAR BootId[16];
     UCHAR StorePartitionGuid[16];
     volatile LONG64 NextInstanceId;
+    volatile LONG64 BitmapPoolBytes;
     volatile LONG BootStrikeCount;
     volatile LONG CheckedIn;
     volatile LONG ShuttingDown;
@@ -253,6 +268,6 @@ StrataAllocBitmapState(_In_ STRATA_U64 VolumeSizeBytes, _In_ STRATA_U32 InitialF
                        _Outptr_ STRATA_BITMAP_STATE **OutState);
 
 _IRQL_requires_max_(DISPATCH_LEVEL) VOID
-StrataFreeBitmapState(_In_ _Post_invalid_ STRATA_BITMAP_STATE *State);
+StrataFreeBitmapState(_In_opt_ _Post_invalid_ STRATA_BITMAP_STATE *State);
 
 #endif /* STRATA_DRIVER_H */

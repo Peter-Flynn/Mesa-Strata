@@ -10,6 +10,37 @@
 /* Per-IRP DSM word-marking cap (65536 * 64 * 64 KiB = 256 GiB) to stay clear of DPC watchdogs. */
 #define STRATA_DSM_MAX_WORDS 65536ULL
 
+_Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL) static BOOLEAN
+StrataTryReserveBitmapPool(_In_ ULONG64 Bytes)
+{
+    if (Bytes == 0ULL || Bytes > STRATA_MAX_VOLUME_BITMAP_POOL_BYTES) {
+        return FALSE;
+    }
+
+    LONG64 add = (LONG64)Bytes;
+    LONG64 maxTotal = (LONG64)STRATA_MAX_TOTAL_BITMAP_POOL_BYTES;
+    LONG64 cur = ReadAcquire64(&g_Global.BitmapPoolBytes);
+    for (;;) {
+        if (cur < 0LL || add > (maxTotal - cur)) {
+            return FALSE;
+        }
+        LONG64 next = cur + add;
+        LONG64 prev = InterlockedCompareExchange64(&g_Global.BitmapPoolBytes, next, cur);
+        if (prev == cur) {
+            return TRUE;
+        }
+        cur = prev;
+        YieldProcessor();
+    }
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL) static VOID StrataReleaseBitmapPool(_In_ ULONG64 Bytes)
+{
+    if (Bytes > 0ULL && Bytes <= STRATA_MAX_TOTAL_BITMAP_POOL_BYTES) {
+        (VOID) InterlockedExchangeAdd64(&g_Global.BitmapPoolBytes, -(LONG64)Bytes);
+    }
+}
+
 _Use_decl_annotations_ NTSTATUS StrataAllocBitmapState(STRATA_U64 VolumeSizeBytes,
                                                        STRATA_U32 InitialFlags,
                                                        STRATA_BITMAP_STATE **OutState)
@@ -23,32 +54,47 @@ _Use_decl_annotations_ NTSTATUS StrataAllocBitmapState(STRATA_U64 VolumeSizeByte
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* Cache-line align dual-epoch backing storage behind the state header. */
+    if (bitmapBytes == 0ULL || bitmapBytes > (STRATA_MAX_VOLUME_BITMAP_POOL_BYTES / 2ULL)) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    ULONG64 reservedPoolBytes = bitmapBytes * 2ULL;
+
+    /* Cache-line align dual-epoch backing storage behind the allocation header. */
     SIZE_T alignMask = (SIZE_T)(SYSTEM_CACHE_ALIGNMENT_SIZE - 1u);
-    SIZE_T headerBytes = (sizeof(STRATA_BITMAP_STATE) + alignMask) & ~alignMask;
-    SIZE_T epochsBytes = 0u;
+    SIZE_T headerBytes = (sizeof(STRATA_BITMAP_ALLOC) + alignMask) & ~alignMask;
     SIZE_T totalBytes = 0u;
-    if (!NT_SUCCESS(RtlSizeTMult((SIZE_T)bitmapBytes, 2u, &epochsBytes)) ||
-        !NT_SUCCESS(RtlSizeTAdd(headerBytes, epochsBytes, &totalBytes))) {
+    if (!NT_SUCCESS(RtlSizeTAdd(headerBytes, (SIZE_T)reservedPoolBytes, &totalBytes))) {
         return STATUS_INTEGER_OVERFLOW;
     }
 
-    STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, totalBytes, STRATA_POOL_TAG);
-    if (state == NULL) {
+    if (!StrataTryReserveBitmapPool(reservedPoolBytes)) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    STRATA_ATOMIC_U64 *backing = (STRATA_ATOMIC_U64 *)(PVOID)((PUCHAR)state + headerBytes);
-    StrataCbtInitState(state, VolumeSizeBytes, blockCount, wordCount, bitmapBytes, backing,
+    PSTRATA_BITMAP_ALLOC alloc = (PSTRATA_BITMAP_ALLOC)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED | POOL_FLAG_CACHE_ALIGNED, totalBytes, STRATA_POOL_TAG);
+    if (alloc == NULL) {
+        StrataReleaseBitmapPool(reservedPoolBytes);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    STRATA_ATOMIC_U64 *backing = (STRATA_ATOMIC_U64 *)(PVOID)((PUCHAR)alloc + headerBytes);
+    StrataCbtInitState(&alloc->State, VolumeSizeBytes, blockCount, wordCount, bitmapBytes, backing,
                        InitialFlags);
-    *OutState = state;
+    alloc->ReservedPoolBytes = reservedPoolBytes;
+    *OutState = &alloc->State;
     return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_ VOID StrataFreeBitmapState(STRATA_BITMAP_STATE *State)
 {
-    ExFreePoolWithTag(State, STRATA_POOL_TAG);
+    if (State == NULL) {
+        return;
+    }
+
+    PSTRATA_BITMAP_ALLOC alloc = CONTAINING_RECORD(State, STRATA_BITMAP_ALLOC, State);
+    StrataReleaseBitmapPool(alloc->ReservedPoolBytes);
+    ExFreePoolWithTag(alloc, STRATA_POOL_TAG);
 }
 
 _Use_decl_annotations_ ULONG StrataSnapshotVolumeBatch(PULONG64 LastInstanceId,
