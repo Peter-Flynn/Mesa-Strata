@@ -1149,7 +1149,7 @@ mod win_daemon {
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 rt.state.finish_cancelled(&self.source, self.run_identity, unix_now());
                 drop(rt);
-                self.topology_cache.invalidate();
+                self.topology_cache.invalidate_source(&self.source);
                 self.driver_cache.invalidate_and_trigger();
             }
         }
@@ -1175,6 +1175,11 @@ mod win_daemon {
     impl DaemonRuntime<'_> {
         fn invalidate_driver_cache(&self) {
             self.topology_cache.invalidate();
+            self.driver_cache.invalidate_and_trigger();
+        }
+
+        fn invalidate_source_driver_cache(&self, source: &str) {
+            self.topology_cache.invalidate_source(source);
             self.driver_cache.invalidate_and_trigger();
         }
 
@@ -1221,7 +1226,9 @@ mod win_daemon {
                 source.to_string(),
                 run_identity,
             );
-            self.invalidate_driver_cache();
+            // Refresh in-memory `strata-drv` status without dropping cached topology so starting
+            // one source's backup never re-probes sleeping sibling HDDs.
+            self.driver_cache.invalidate_and_trigger();
             let _com = ComGuard::init()?;
 
             self.logger.info(&format!("starting backup for source '{source}'"));
@@ -1332,7 +1339,7 @@ mod win_daemon {
                         }
                     }
                     guard.disarm();
-                    self.invalidate_driver_cache();
+                    self.invalidate_source_driver_cache(source);
                     self.logger.info(&format!(
                         "backup completed for source '{source}': mode={mode} snapshot={} blocks_sent={} blocks_discarded={} bytes_sent={}",
                         out.snapshot, out.stats.blocks_sent, out.stats.blocks_discarded, out.stats.bytes_sent
@@ -1378,7 +1385,7 @@ mod win_daemon {
                         }
                     }
                     guard.disarm();
-                    self.invalidate_driver_cache();
+                    self.invalidate_source_driver_cache(source);
                     if cancelled {
                         self.logger.warn(&format!("backup cancelled for source '{source}'"));
                     } else if let Some(busy) = e.downcast_ref::<ServerBusyError>() {

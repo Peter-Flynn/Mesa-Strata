@@ -648,26 +648,51 @@ enum ResolvedSourceTarget {
     },
 }
 
-struct CachedTopology {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheHit {
+    Miss,
+    Clean,
+    RetryTtl,
+}
+
+struct CachedSourceTopology {
     fetched_at: Instant,
-    sources: BTreeMap<String, SourceConfig>,
+    config: SourceConfig,
     targets: Vec<ResolvedSourceTarget>,
-    has_errors: bool,
+    retry_needed: bool,
+    generation: u64,
 }
 
 struct TopologyCacheInner {
-    generation: u64,
-    entry: Option<CachedTopology>,
+    global_gen: u64,
+    next_gen: u64,
+    source_gens: BTreeMap<String, u64>,
+    entries: BTreeMap<String, CachedSourceTopology>,
+}
+
+impl TopologyCacheInner {
+    fn alloc_gen(&mut self) -> u64 {
+        let g = self.next_gen;
+        self.next_gen = g.wrapping_add(1).max(1);
+        g
+    }
+
+    fn source_token(&self, source: &str) -> (u64, u64) {
+        (self.global_gen, self.source_gens.get(source).copied().unwrap_or(0))
+    }
 }
 
 fn targets_have_errors(targets: &[ResolvedSourceTarget]) -> bool {
     targets.iter().any(|t| matches!(t, ResolvedSourceTarget::StaticRow { state: "error", .. }))
 }
 
-/// Caches resolved source-to-NT-device mappings across idle tray polls so secondary HDDs can
-/// spin down (issuing only in-memory `strata-drv` IOCTLs). Clean topologies stay cached until
-/// invalidated by config reload, backup start/completion, or a previously resolved volume
-/// disappearing from `strata-drv`; entries containing resolve errors retry after 60s.
+/// Per-source cache of resolved source-to-NT-device mappings across idle tray polls so sleeping
+/// sibling HDDs are never woken by another source's backup, resolve error, or untracked volume
+/// (steady-state polls issue only in-memory `strata-drv` IOCTLs). Clean source entries stay cached
+/// indefinitely until invalidated (`invalidate` on config reload, `invalidate_source` on that
+/// source's backup completion/error, or a clean volume disappearing from `strata-drv`); errored or
+/// untracked sources wait out `TOPOLOGY_ERROR_RETRY_TTL` (60s) via `CacheHit::RetryTtl` and return
+/// to `Clean` immediately once tracked without errors.
 pub struct DriverTopologyCache {
     inner: Mutex<TopologyCacheInner>,
 }
@@ -680,55 +705,97 @@ impl Default for DriverTopologyCache {
 
 impl DriverTopologyCache {
     pub fn new() -> Self {
-        Self { inner: Mutex::new(TopologyCacheInner { generation: 0, entry: None }) }
+        Self {
+            inner: Mutex::new(TopologyCacheInner {
+                global_gen: 0,
+                next_gen: 1,
+                source_gens: BTreeMap::new(),
+                entries: BTreeMap::new(),
+            }),
+        }
     }
 
     pub fn invalidate(&self) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.wrapping_add(1);
-        st.entry = None;
+        st.global_gen = st.global_gen.wrapping_add(1);
+        st.source_gens.clear();
+        st.entries.clear();
     }
 
-    fn resolve_with(
+    pub fn invalidate_source(&self, source: &str) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next = st.alloc_gen();
+        st.source_gens.insert(source.to_string(), next);
+        st.entries.remove(source);
+    }
+
+    fn prune_sources(&self, active_sources: &BTreeMap<String, SourceConfig>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.entries.retain(|name, _| active_sources.contains_key(name));
+        st.source_gens.retain(|name, _| active_sources.contains_key(name));
+    }
+
+    fn resolve_source_with(
         &self,
-        sources: &BTreeMap<String, SourceConfig>,
+        source: &str,
+        config: &SourceConfig,
         now: Instant,
         resolver: impl FnOnce() -> Vec<ResolvedSourceTarget>,
-    ) -> (Vec<ResolvedSourceTarget>, u64, bool) {
-        let gen_before = {
+    ) -> (Vec<ResolvedSourceTarget>, u64, CacheHit) {
+        let token_before = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = st.entry.as_ref()
-                && entry.sources == *sources
-                && (!entry.has_errors || now.saturating_duration_since(entry.fetched_at) < TOPOLOGY_ERROR_RETRY_TTL)
+            if let Some(entry) = st.entries.get(source)
+                && entry.config == *config
             {
-                return (entry.targets.clone(), st.generation, true);
+                if !entry.retry_needed {
+                    return (entry.targets.clone(), entry.generation, CacheHit::Clean);
+                }
+                if now.saturating_duration_since(entry.fetched_at) < TOPOLOGY_ERROR_RETRY_TTL {
+                    return (entry.targets.clone(), entry.generation, CacheHit::RetryTtl);
+                }
             }
-            st.generation
+            st.source_token(source)
         };
+        // Release the cache mutex across disk/file probes so concurrent status reads or
+        // invalidations never block on HDD spin-up; verify the per-source token before storing.
         let targets = resolver();
-        let has_errors = targets_have_errors(&targets);
+        let retry_needed = targets_have_errors(&targets);
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.generation == gen_before {
-            st.entry = Some(CachedTopology {
-                fetched_at: now,
-                sources: sources.clone(),
-                targets: targets.clone(),
-                has_errors,
-            });
+        if st.source_token(source) == token_before {
+            let entry_gen = st.alloc_gen();
+            st.source_gens.insert(source.to_string(), entry_gen);
+            st.entries.insert(
+                source.to_string(),
+                CachedSourceTopology {
+                    fetched_at: now,
+                    config: config.clone(),
+                    targets: targets.clone(),
+                    retry_needed,
+                    generation: entry_gen,
+                },
+            );
+            (targets, entry_gen, CacheHit::Miss)
+        } else {
+            (targets, 0, CacheHit::Miss)
         }
-        (targets, st.generation, false)
     }
 
-    fn resolve(&self, cfg: &SvcConfig) -> (Vec<ResolvedSourceTarget>, u64, bool) {
-        self.resolve_with(&cfg.sources, Instant::now(), || resolve_source_targets(cfg))
-    }
-
-    fn mark_retry_ttl(&self, expected_gen: u64) {
+    fn mark_source_retry_ttl(&self, source: &str, expected_gen: u64, now: Instant) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.generation == expected_gen
-            && let Some(entry) = st.entry.as_mut()
+        if let Some(entry) = st.entries.get_mut(source)
+            && entry.generation == expected_gen
         {
-            entry.has_errors = true;
+            entry.retry_needed = true;
+            entry.fetched_at = now;
+        }
+    }
+
+    fn clear_source_retry_ttl(&self, source: &str, expected_gen: u64) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.entries.get_mut(source)
+            && entry.generation == expected_gen
+        {
+            entry.retry_needed = false;
         }
     }
 }
@@ -775,91 +842,88 @@ fn resolve_volume_target(
     }
 }
 
-fn resolve_source_targets(cfg: &SvcConfig) -> Vec<ResolvedSourceTarget> {
+fn resolve_single_source_targets(name: &str, src: &SourceConfig) -> Vec<ResolvedSourceTarget> {
     let mut targets = Vec::new();
-    for (name, src) in &cfg.sources {
-        match src.target() {
-            Ok(SourceTarget::Volume(vol)) => {
-                let target_display = normalize_volume(vol).unwrap_or_else(|_| vol.to_string());
-                targets.push(resolve_volume_target(name, None, &target_display, vol));
-            }
-            Ok(SourceTarget::File(path)) => {
-                let target_display = src.status_target();
-                match crate::win::file::resolve_file_location(Path::new(path)) {
-                    Ok(resolved) => {
-                        targets.push(resolve_volume_target(name, None, &target_display, &resolved.hosting_vol_guid));
-                    }
-                    Err(e) => {
-                        targets.push(ResolvedSourceTarget::StaticRow {
-                            source: name.clone(),
-                            partition: None,
-                            target_display,
-                            nt_device: None,
-                            state: "error",
-                            flags_text: format!("resolve-error: {}", flatten_err(&e)),
-                        });
-                    }
+    match src.target() {
+        Ok(SourceTarget::Volume(vol)) => {
+            let target_display = normalize_volume(vol).unwrap_or_else(|_| vol.to_string());
+            targets.push(resolve_volume_target(name, None, &target_display, vol));
+        }
+        Ok(SourceTarget::File(path)) => {
+            let target_display = src.status_target();
+            match crate::win::file::resolve_file_location(Path::new(path)) {
+                Ok(resolved) => {
+                    targets.push(resolve_volume_target(name, None, &target_display, &resolved.hosting_vol_guid));
                 }
-            }
-            Ok(SourceTarget::Disk(sel)) => {
-                let disk_display = src.status_target();
-                let probed =
-                    resolve_disk_selector(sel).and_then(|(disk_num, is_sys)| probe_disk_layout(disk_num, is_sys));
-                let probed = match probed {
-                    Ok(p) => p,
-                    Err(e) => {
-                        targets.push(ResolvedSourceTarget::StaticRow {
-                            source: name.clone(),
-                            partition: None,
-                            target_display: disk_display,
-                            nt_device: None,
-                            state: "error",
-                            flags_text: format!("probe-error: {}", flatten_err(&e)),
-                        });
-                        continue;
-                    }
-                };
-                let mut emitted = false;
-                for part in &probed.layout.partitions {
-                    let is_cbt_fs = part
-                        .filesystem
-                        .as_deref()
-                        .is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
-                        || part.role == PartitionRole::WindowsOs;
-                    let Some(vol_guid) = part.backup_volume_guid.as_deref().filter(|_| is_cbt_fs) else {
-                        continue;
-                    };
-                    emitted = true;
-                    let mount_display = probed
-                        .volumes
-                        .iter()
-                        .find(|v| v.volume_guid.eq_ignore_ascii_case(vol_guid))
-                        .and_then(|v| v.mount_points.first())
-                        .cloned()
-                        .unwrap_or_else(|| part.part_name.clone());
-                    targets.push(resolve_volume_target(name, Some(&part.part_name), &mount_display, vol_guid));
-                }
-                if !emitted {
+                Err(e) => {
                     targets.push(ResolvedSourceTarget::StaticRow {
-                        source: name.clone(),
+                        source: name.to_string(),
                         partition: None,
-                        target_display: disk_display,
+                        target_display,
                         nt_device: None,
-                        state: "resync-only",
-                        flags_text: "no NTFS/ReFS partitions".into(),
+                        state: "error",
+                        flags_text: format!("resolve-error: {}", flatten_err(&e)),
                     });
                 }
             }
-            Err(e) => {
+        }
+        Ok(SourceTarget::Disk(sel)) => {
+            let disk_display = src.status_target();
+            let probed = resolve_disk_selector(sel).and_then(|(disk_num, is_sys)| probe_disk_layout(disk_num, is_sys));
+            let probed = match probed {
+                Ok(p) => p,
+                Err(e) => {
+                    targets.push(ResolvedSourceTarget::StaticRow {
+                        source: name.to_string(),
+                        partition: None,
+                        target_display: disk_display,
+                        nt_device: None,
+                        state: "error",
+                        flags_text: format!("probe-error: {}", flatten_err(&e)),
+                    });
+                    return targets;
+                }
+            };
+            let mut emitted = false;
+            for part in &probed.layout.partitions {
+                let is_cbt_fs = part
+                    .filesystem
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("NTFS") || f.eq_ignore_ascii_case("ReFS"))
+                    || part.role == PartitionRole::WindowsOs;
+                let Some(vol_guid) = part.backup_volume_guid.as_deref().filter(|_| is_cbt_fs) else {
+                    continue;
+                };
+                emitted = true;
+                let mount_display = probed
+                    .volumes
+                    .iter()
+                    .find(|v| v.volume_guid.eq_ignore_ascii_case(vol_guid))
+                    .and_then(|v| v.mount_points.first())
+                    .cloned()
+                    .unwrap_or_else(|| part.part_name.clone());
+                targets.push(resolve_volume_target(name, Some(&part.part_name), &mount_display, vol_guid));
+            }
+            if !emitted {
                 targets.push(ResolvedSourceTarget::StaticRow {
-                    source: name.clone(),
+                    source: name.to_string(),
                     partition: None,
-                    target_display: "-".into(),
+                    target_display: disk_display,
                     nt_device: None,
-                    state: "error",
-                    flags_text: format!("config-error: {}", flatten_err(&e)),
+                    state: "resync-only",
+                    flags_text: "no NTFS/ReFS partitions".into(),
                 });
             }
+        }
+        Err(e) => {
+            targets.push(ResolvedSourceTarget::StaticRow {
+                source: name.to_string(),
+                partition: None,
+                target_display: "-".into(),
+                nt_device: None,
+                state: "error",
+                flags_text: format!("config-error: {}", flatten_err(&e)),
+            });
         }
     }
     targets
@@ -914,6 +978,93 @@ fn query_driver_volume_by_nt(
     }
 }
 
+fn query_targets(
+    targets: &[ResolvedSourceTarget],
+    query_volume: &mut impl FnMut(&str, Option<&str>, &str, &str) -> (DriverVolumeRow, bool),
+) -> (Vec<DriverVolumeRow>, bool) {
+    let mut rows = Vec::with_capacity(targets.len());
+    let mut any_missing = false;
+    for target in targets {
+        match target {
+            ResolvedSourceTarget::Volume { source, partition, target_display, nt_device } => {
+                let (row, missing) = query_volume(source, partition.as_deref(), target_display, nt_device);
+                any_missing |= missing;
+                rows.push(row);
+            }
+            ResolvedSourceTarget::StaticRow { source, partition, target_display, nt_device, state, flags_text } => {
+                rows.push(make_error_row(
+                    source,
+                    partition.as_deref(),
+                    target_display,
+                    nt_device.clone(),
+                    state,
+                    flags_text.clone(),
+                ));
+            }
+        }
+    }
+    (rows, any_missing)
+}
+
+fn query_sources_with_cache(
+    sources: &BTreeMap<String, SourceConfig>,
+    topology_cache: Option<&DriverTopologyCache>,
+    now: Instant,
+    mut resolve_source: impl FnMut(&str, &SourceConfig) -> Vec<ResolvedSourceTarget>,
+    mut query_volume: impl FnMut(&str, Option<&str>, &str, &str) -> (DriverVolumeRow, bool),
+) -> Vec<DriverVolumeRow> {
+    if let Some(cache) = topology_cache {
+        cache.prune_sources(sources);
+    }
+
+    let mut volumes = Vec::new();
+    for (name, src) in sources {
+        let (targets, entry_gen, hit) = match topology_cache {
+            Some(cache) => cache.resolve_source_with(name, src, now, || resolve_source(name, src)),
+            None => (resolve_source(name, src), 0, CacheHit::Miss),
+        };
+        let (rows, missing) = query_targets(&targets, &mut query_volume);
+        let source_has_errors = targets_have_errors(&targets) || rows.iter().any(|r| r.info.state == "error");
+
+        let final_rows = if let Some(cache) = topology_cache {
+            match (hit, missing) {
+                (CacheHit::Clean, true) => {
+                    // Previously clean volume disappeared from `strata-drv` (e.g. hot-unplug or
+                    // remount under a new `\Device\HarddiskVolumeN`): invalidate and re-resolve
+                    // only this source once.
+                    cache.invalidate_source(name);
+                    let (fresh_targets, fresh_gen, _) =
+                        cache.resolve_source_with(name, src, now, || resolve_source(name, src));
+                    let (fresh_rows, fresh_missing) = query_targets(&fresh_targets, &mut query_volume);
+                    let fresh_has_errors =
+                        targets_have_errors(&fresh_targets) || fresh_rows.iter().any(|r| r.info.state == "error");
+                    if fresh_missing || fresh_has_errors {
+                        cache.mark_source_retry_ttl(name, fresh_gen, now);
+                    }
+                    fresh_rows
+                }
+                (CacheHit::Miss, true) => {
+                    cache.mark_source_retry_ttl(name, entry_gen, now);
+                    rows
+                }
+                (CacheHit::RetryTtl, false) if !source_has_errors => {
+                    // Volume became tracked again before the 60s retry TTL elapsed: restore
+                    // indefinite clean caching immediately.
+                    cache.clear_source_retry_ttl(name, entry_gen);
+                    rows
+                }
+                (CacheHit::RetryTtl, _) | (CacheHit::Clean, false) | (CacheHit::Miss, false) => rows,
+            }
+        } else {
+            rows
+        };
+
+        volumes.extend(final_rows);
+    }
+
+    volumes
+}
+
 fn query_driver_status_inner(
     cfg: Option<&SvcConfig>,
     topology_cache: Option<&DriverTopologyCache>,
@@ -938,71 +1089,18 @@ fn query_driver_status_inner(
     };
 
     let summary = driver_summary_from_info(&info);
-    let mut volumes = Vec::new();
-    if let Some(cfg) = cfg {
-        let query_targets = |targets: &[ResolvedSourceTarget]| -> (Vec<DriverVolumeRow>, bool) {
-            let mut rows = Vec::with_capacity(targets.len());
-            let mut any_missing = false;
-            for target in targets {
-                match target {
-                    ResolvedSourceTarget::Volume { source, partition, target_display, nt_device } => {
-                        let (row, missing) = query_driver_volume_by_nt(
-                            &client,
-                            info.driver_flags,
-                            source,
-                            partition.as_deref(),
-                            target_display,
-                            nt_device,
-                        );
-                        any_missing |= missing;
-                        rows.push(row);
-                    }
-                    ResolvedSourceTarget::StaticRow {
-                        source,
-                        partition,
-                        target_display,
-                        nt_device,
-                        state,
-                        flags_text,
-                    } => {
-                        rows.push(make_error_row(
-                            source,
-                            partition.as_deref(),
-                            target_display,
-                            nt_device.clone(),
-                            state,
-                            flags_text.clone(),
-                        ));
-                    }
-                }
-            }
-            (rows, any_missing)
-        };
-
-        let (targets, cache_gen, from_cache) = match topology_cache {
-            Some(cache) => cache.resolve(cfg),
-            None => (resolve_source_targets(cfg), 0, false),
-        };
-        let (rows, any_missing) = query_targets(&targets);
-        if any_missing && let Some(cache) = topology_cache {
-            if from_cache {
-                // Previously resolved volume disappeared from `strata-drv` (e.g. hot-unplug or
-                // remount under a new `\Device\HarddiskVolumeN`): invalidate and re-resolve once.
-                cache.invalidate();
-                let (fresh_targets, fresh_gen, _) = cache.resolve(cfg);
-                let (fresh_rows, fresh_missing) = query_targets(&fresh_targets);
-                if fresh_missing {
-                    cache.mark_retry_ttl(fresh_gen);
-                }
-                volumes = fresh_rows;
-            } else {
-                cache.mark_retry_ttl(cache_gen);
-                volumes = rows;
-            }
-        } else {
-            volumes = rows;
-        }
-    }
+    let volumes = match cfg {
+        Some(cfg) => query_sources_with_cache(
+            &cfg.sources,
+            topology_cache,
+            Instant::now(),
+            resolve_single_source_targets,
+            |source, partition, target_display, nt_device| {
+                query_driver_volume_by_nt(&client, info.driver_flags, source, partition, target_display, nt_device)
+            },
+        ),
+        None => Vec::new(),
+    };
 
     DriverStatusReport { summary, volumes, raw_info: Some(info), access_denied: false }
 }
@@ -1190,101 +1288,364 @@ pub fn invalidate_cbt_store() -> anyhow::Result<StrataDriverInfoOut> {
 mod tests {
     use super::*;
 
-    fn sample_sources(vol: &str) -> BTreeMap<String, SourceConfig> {
-        BTreeMap::from([(
-            "data".into(),
-            SourceConfig {
-                volume: Some(vol.into()),
-                disk: None,
-                file: None,
-                interval: "1h".into(),
-                stale_after: None,
-                exclude_globs: Vec::new(),
-                block_size: None,
-            },
-        )])
+    fn volume_source(vol: &str) -> SourceConfig {
+        SourceConfig {
+            volume: Some(vol.into()),
+            disk: None,
+            file: None,
+            interval: "1h".into(),
+            stale_after: None,
+            exclude_globs: Vec::new(),
+            block_size: None,
+        }
     }
 
-    fn clean_target() -> Vec<ResolvedSourceTarget> {
+    fn clean_target(source: &str, display: &str, nt_device: &str) -> Vec<ResolvedSourceTarget> {
         vec![ResolvedSourceTarget::Volume {
-            source: "data".into(),
+            source: source.into(),
             partition: None,
-            target_display: r"D:\".into(),
-            nt_device: r"\Device\HarddiskVolume2".into(),
+            target_display: display.into(),
+            nt_device: nt_device.into(),
         }]
     }
 
-    fn error_target() -> Vec<ResolvedSourceTarget> {
+    fn error_target(source: &str, display: &str) -> Vec<ResolvedSourceTarget> {
         vec![ResolvedSourceTarget::StaticRow {
-            source: "data".into(),
+            source: source.into(),
             partition: None,
-            target_display: r"D:\".into(),
+            target_display: display.into(),
             nt_device: None,
             state: "error",
             flags_text: "resolve-error: offline".into(),
         }]
     }
 
+    fn tracked_row(source: &str, partition: Option<&str>, display: &str, nt_device: &str) -> (DriverVolumeRow, bool) {
+        (
+            DriverVolumeRow {
+                info: DriverVolumeInfo {
+                    source: source.into(),
+                    partition: partition.map(str::to_string),
+                    volume: display.into(),
+                    state: "tracking".into(),
+                    instance_id: 1,
+                    block_count: 1024,
+                    epoch_id: 2,
+                    flush_seq: 3,
+                    size_bytes: 1024 * 65536,
+                },
+                nt_device: Some(nt_device.into()),
+                queried: true,
+                flags_text: "TRACKING".into(),
+            },
+            false,
+        )
+    }
+
+    fn missing_row(source: &str, partition: Option<&str>, display: &str, nt_device: &str) -> (DriverVolumeRow, bool) {
+        (make_error_row(source, partition, display, Some(nt_device.into()), "not-tracked", "-".into()), true)
+    }
+
     #[test]
-    fn topology_cache_keeps_clean_entries_indefinitely_and_retries_errors_after_ttl() {
+    fn topology_cache_per_source_isolation_invalidation_and_pruning() {
         let cache = DriverTopologyCache::new();
-        let sources = sample_sources(r"D:\");
+        let hdd_cfg = volume_source(r"D:\");
+        let ssd_cfg = volume_source(r"C:\");
         let t0 = Instant::now();
-        let mut calls = 0usize;
+        let mut hdd_calls = 0usize;
+        let mut ssd_calls = 0usize;
 
-        let (_, g1, from_cache) = cache.resolve_with(&sources, t0, || {
-            calls += 1;
-            clean_target()
+        let (_, hdd_g1, hit) = cache.resolve_source_with("hdd", &hdd_cfg, t0, || {
+            hdd_calls += 1;
+            clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
         });
-        assert!(!from_cache);
-        assert_eq!(calls, 1);
+        assert_eq!(hit, CacheHit::Miss);
+        let (_, _, hit) = cache.resolve_source_with("ssd", &ssd_cfg, t0, || {
+            ssd_calls += 1;
+            error_target("ssd", r"C:\")
+        });
+        assert_eq!(hit, CacheHit::Miss);
+        assert_eq!((hdd_calls, ssd_calls), (1, 1));
 
-        // Clean topology stays cached well past the 60s error TTL so idle HDDs can spin down.
-        let (_, g2, from_cache) = cache.resolve_with(&sources, t0 + Duration::from_secs(3600), || {
-            calls += 1;
-            clean_target()
+        // Sibling clean "hdd" stays cached indefinitely while errored "ssd" waits out 60s and retries alone.
+        let t30 = t0 + Duration::from_secs(30);
+        let (_, _, hit) = cache.resolve_source_with("hdd", &hdd_cfg, t30, || {
+            hdd_calls += 1;
+            clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
         });
-        assert!(from_cache);
-        assert_eq!(g1, g2);
-        assert_eq!(calls, 1);
+        assert_eq!(hit, CacheHit::Clean);
+        let (_, _, hit) = cache.resolve_source_with("ssd", &ssd_cfg, t30, || {
+            ssd_calls += 1;
+            clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
+        });
+        assert_eq!(hit, CacheHit::RetryTtl);
+        assert_eq!((hdd_calls, ssd_calls), (1, 1));
 
-        // Marking retry TTL (e.g. untracked volume) expires after 60s.
-        cache.mark_retry_ttl(g2);
-        let (_, _, from_cache) = cache.resolve_with(&sources, t0 + Duration::from_secs(59), || {
-            calls += 1;
-            clean_target()
+        let t60 = t0 + TOPOLOGY_ERROR_RETRY_TTL;
+        let (_, hdd_g2, hit) = cache.resolve_source_with("hdd", &hdd_cfg, t60, || {
+            hdd_calls += 1;
+            clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
         });
-        assert!(from_cache);
-        let (_, _, from_cache) = cache.resolve_with(&sources, t0 + TOPOLOGY_ERROR_RETRY_TTL, || {
-            calls += 1;
-            error_target()
+        assert_eq!(hit, CacheHit::Clean);
+        assert_eq!(hdd_g1, hdd_g2);
+        let (_, _, hit) = cache.resolve_source_with("ssd", &ssd_cfg, t60, || {
+            ssd_calls += 1;
+            clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
         });
-        assert!(!from_cache);
-        assert_eq!(calls, 2);
+        assert_eq!(hit, CacheHit::Miss);
+        assert_eq!((hdd_calls, ssd_calls), (1, 2));
 
-        // Error StaticRow stays cached within 60s, then retries after 60s.
-        let t_err = t0 + TOPOLOGY_ERROR_RETRY_TTL;
-        let (_, _, from_cache) = cache.resolve_with(&sources, t_err + Duration::from_secs(30), || {
-            calls += 1;
-            clean_target()
+        // Clean entries survive well past 60s; `invalidate_source("ssd")` re-probes ONLY "ssd".
+        let t_late = t60 + Duration::from_secs(3600);
+        cache.invalidate_source("ssd");
+        let (_, _, hit) = cache.resolve_source_with("hdd", &hdd_cfg, t_late, || {
+            hdd_calls += 1;
+            clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
         });
-        assert!(from_cache);
-        assert_eq!(calls, 2);
-
-        let (_, _, from_cache) = cache.resolve_with(&sources, t_err + TOPOLOGY_ERROR_RETRY_TTL, || {
-            calls += 1;
-            clean_target()
+        assert_eq!(hit, CacheHit::Clean);
+        let (_, _, hit) = cache.resolve_source_with("ssd", &ssd_cfg, t_late, || {
+            ssd_calls += 1;
+            clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
         });
-        assert!(!from_cache);
-        assert_eq!(calls, 3);
+        assert_eq!(hit, CacheHit::Miss);
+        assert_eq!((hdd_calls, ssd_calls), (1, 3));
 
-        // Explicit invalidation (reload / backup / disappeared volume) forces immediate re-resolve.
+        // Concurrent invalidation during a probe discards the stale probe without disturbing "hdd".
+        cache.invalidate_source("ssd");
+        let (_, stale_gen, hit) = cache.resolve_source_with("ssd", &ssd_cfg, t_late, || {
+            ssd_calls += 1;
+            cache.invalidate_source("ssd");
+            clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
+        });
+        assert_eq!(hit, CacheHit::Miss);
+        assert_eq!(stale_gen, 0);
+        let (_, _, hit) = cache.resolve_source_with("ssd", &ssd_cfg, t_late, || {
+            ssd_calls += 1;
+            clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
+        });
+        assert_eq!(hit, CacheHit::Miss);
+        let (_, _, hit) = cache.resolve_source_with("hdd", &hdd_cfg, t_late, || {
+            hdd_calls += 1;
+            clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
+        });
+        assert_eq!(hit, CacheHit::Clean);
+        assert_eq!((hdd_calls, ssd_calls), (1, 5));
+
+        // Pruning drops removed sources while preserving surviving entries; `invalidate` clears all.
+        cache.prune_sources(&BTreeMap::from([("hdd".into(), hdd_cfg.clone())]));
+        let (_, _, hit) = cache.resolve_source_with("hdd", &hdd_cfg, t_late, || {
+            hdd_calls += 1;
+            clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
+        });
+        assert_eq!(hit, CacheHit::Clean);
+        let (_, _, hit) = cache.resolve_source_with("ssd", &ssd_cfg, t_late, || {
+            ssd_calls += 1;
+            clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
+        });
+        assert_eq!(hit, CacheHit::Miss);
+        assert_eq!((hdd_calls, ssd_calls), (1, 6));
+
         cache.invalidate();
-        let (_, _, from_cache) = cache.resolve_with(&sources, t_err + TOPOLOGY_ERROR_RETRY_TTL, || {
-            calls += 1;
-            clean_target()
+        let (_, _, hit) = cache.resolve_source_with("hdd", &hdd_cfg, t_late, || {
+            hdd_calls += 1;
+            clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
         });
-        assert!(!from_cache);
-        assert_eq!(calls, 4);
+        assert_eq!(hit, CacheHit::Miss);
+        assert_eq!(hdd_calls, 2);
+    }
+
+    #[test]
+    fn topology_cache_untracked_volume_defeats_invalidation_loop_and_recovers() {
+        let cache = DriverTopologyCache::new();
+        let sources = BTreeMap::from([("hdd".into(), volume_source(r"D:\")), ("ssd".into(), volume_source(r"C:\"))]);
+        let t0 = Instant::now();
+        let mut hdd_probes = 0usize;
+        let mut ssd_probes = 0usize;
+        let mut ssd_tracked = true;
+
+        let poll = |now: Instant, ssd_tracked: bool, hdd_probes: &mut usize, ssd_probes: &mut usize| {
+            query_sources_with_cache(
+                &sources,
+                Some(&cache),
+                now,
+                |name, _| match name {
+                    "hdd" => {
+                        *hdd_probes += 1;
+                        clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
+                    }
+                    "ssd" => {
+                        *ssd_probes += 1;
+                        clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
+                    }
+                    other => unreachable!("unexpected source {other}"),
+                },
+                |source, part, display, nt| {
+                    if source == "ssd" && !ssd_tracked {
+                        missing_row(source, part, display, nt)
+                    } else {
+                        tracked_row(source, part, display, nt)
+                    }
+                },
+            )
+        };
+
+        // Initial poll caches both sources Clean.
+        let rows = poll(t0, ssd_tracked, &mut hdd_probes, &mut ssd_probes);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.info.state == "tracking"));
+        assert_eq!((hdd_probes, ssd_probes), (1, 1));
+
+        // First Ok(None) on Clean "ssd" triggers one immediate re-resolve of ONLY "ssd" and enters RetryTtl.
+        ssd_tracked = false;
+        let t_miss = t0 + Duration::from_secs(10);
+        let rows = poll(t_miss, ssd_tracked, &mut hdd_probes, &mut ssd_probes);
+        assert_eq!(rows[0].info.state, "tracking");
+        assert_eq!(rows[1].info.state, "not-tracked");
+        assert_eq!((hdd_probes, ssd_probes), (1, 2));
+
+        // Repeated polls within 60s hit RetryTtl and perform ZERO re-probes (no 2-4s invalidation loop).
+        for delta in [2, 4, 15, 59] {
+            let rows = poll(t_miss + Duration::from_secs(delta), ssd_tracked, &mut hdd_probes, &mut ssd_probes);
+            assert_eq!(rows[0].info.state, "tracking");
+            assert_eq!(rows[1].info.state, "not-tracked");
+            assert_eq!((hdd_probes, ssd_probes), (1, 2));
+        }
+
+        // After 60s, ONLY "ssd" re-probes; "hdd" remains untouched.
+        let t_retry = t_miss + TOPOLOGY_ERROR_RETRY_TTL;
+        let rows = poll(t_retry, ssd_tracked, &mut hdd_probes, &mut ssd_probes);
+        assert_eq!(rows[1].info.state, "not-tracked");
+        assert_eq!((hdd_probes, ssd_probes), (1, 3));
+
+        // Becoming tracked again on a RetryTtl hit clears back to Clean immediately without re-probing.
+        ssd_tracked = true;
+        let rows = poll(t_retry + Duration::from_secs(2), ssd_tracked, &mut hdd_probes, &mut ssd_probes);
+        assert!(rows.iter().all(|r| r.info.state == "tracking"));
+        assert_eq!((hdd_probes, ssd_probes), (1, 3));
+
+        // Well past 60s, both sources remain Clean with zero probes.
+        let rows = poll(t_retry + Duration::from_secs(3600), ssd_tracked, &mut hdd_probes, &mut ssd_probes);
+        assert!(rows.iter().all(|r| r.info.state == "tracking"));
+        assert_eq!((hdd_probes, ssd_probes), (1, 3));
+    }
+
+    #[test]
+    fn topology_cache_remount_and_resolve_error_stay_per_source() {
+        let cache = DriverTopologyCache::new();
+        let sources = BTreeMap::from([("hdd".into(), volume_source(r"D:\")), ("ssd".into(), volume_source(r"C:\"))]);
+        let t0 = Instant::now();
+        let mut hdd_probes = 0usize;
+        let mut ssd_probes = 0usize;
+
+        // Seed both sources Clean on initial volume numbers.
+        let _ = query_sources_with_cache(
+            &sources,
+            Some(&cache),
+            t0,
+            |name, _| match name {
+                "hdd" => {
+                    hdd_probes += 1;
+                    clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
+                }
+                "ssd" => {
+                    ssd_probes += 1;
+                    clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
+                }
+                other => unreachable!("unexpected source {other}"),
+            },
+            tracked_row,
+        );
+        assert_eq!((hdd_probes, ssd_probes), (1, 1));
+
+        // "ssd" remounts to HarddiskVolume5: Clean hit sees Ok(None) on Volume1, immediately re-resolves
+        // ONLY "ssd" to Volume5, and stays Clean past 60s without ever touching "hdd".
+        let t_remount = t0 + Duration::from_secs(120);
+        let rows = query_sources_with_cache(
+            &sources,
+            Some(&cache),
+            t_remount,
+            |name, _| match name {
+                "hdd" => {
+                    hdd_probes += 1;
+                    clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
+                }
+                "ssd" => {
+                    ssd_probes += 1;
+                    clean_target("ssd", r"C:\", r"\Device\HarddiskVolume5")
+                }
+                other => unreachable!("unexpected source {other}"),
+            },
+            |source, part, display, nt| {
+                if nt == r"\Device\HarddiskVolume1" {
+                    missing_row(source, part, display, nt)
+                } else {
+                    tracked_row(source, part, display, nt)
+                }
+            },
+        );
+        assert_eq!(rows[1].info.state, "tracking");
+        assert_eq!(rows[1].nt_device.as_deref(), Some(r"\Device\HarddiskVolume5"));
+        assert_eq!((hdd_probes, ssd_probes), (1, 2));
+
+        let _ = query_sources_with_cache(
+            &sources,
+            Some(&cache),
+            t_remount + Duration::from_secs(3600),
+            |_, _| unreachable!("clean entries must not re-probe"),
+            tracked_row,
+        );
+        assert_eq!((hdd_probes, ssd_probes), (1, 2));
+
+        // A StaticRow resolve error stays in RetryTtl across polls (not cleared as Clean despite missing=false).
+        cache.invalidate_source("ssd");
+        let t_err = t_remount + Duration::from_secs(3600);
+        let rows = query_sources_with_cache(
+            &sources,
+            Some(&cache),
+            t_err,
+            |name, _| match name {
+                "hdd" => {
+                    hdd_probes += 1;
+                    clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
+                }
+                "ssd" => {
+                    ssd_probes += 1;
+                    error_target("ssd", r"C:\")
+                }
+                other => unreachable!("unexpected source {other}"),
+            },
+            tracked_row,
+        );
+        assert_eq!(rows[1].info.state, "error");
+        assert_eq!((hdd_probes, ssd_probes), (1, 3));
+
+        let rows = query_sources_with_cache(
+            &sources,
+            Some(&cache),
+            t_err + Duration::from_secs(10),
+            |_, _| unreachable!("RetryTtl must not re-probe before 60s"),
+            tracked_row,
+        );
+        assert_eq!(rows[1].info.state, "error");
+
+        let rows = query_sources_with_cache(
+            &sources,
+            Some(&cache),
+            t_err + TOPOLOGY_ERROR_RETRY_TTL,
+            |name, _| match name {
+                "hdd" => {
+                    hdd_probes += 1;
+                    clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
+                }
+                "ssd" => {
+                    ssd_probes += 1;
+                    clean_target("ssd", r"C:\", r"\Device\HarddiskVolume5")
+                }
+                other => unreachable!("unexpected source {other}"),
+            },
+            tracked_row,
+        );
+        assert_eq!(rows[1].info.state, "tracking");
+        assert_eq!((hdd_probes, ssd_probes), (1, 4));
     }
 }
