@@ -728,6 +728,8 @@ impl VhdxFile {
 
         let stride = chunk_ratio + 1;
         let bs_u64 = u64::from(meta.block_size);
+        let max_payload_blocks = file_len / bs_u64;
+        let mut payload_blocks: u64 = 0;
 
         for (i, &entry) in bat.iter().enumerate() {
             let i_u64 = i as u64;
@@ -745,6 +747,11 @@ impl VhdxFile {
             match state {
                 PAYLOAD_BLOCK_NOT_PRESENT | PAYLOAD_BLOCK_UNDEFINED | PAYLOAD_BLOCK_ZERO | PAYLOAD_BLOCK_UNMAPPED => {}
                 PAYLOAD_BLOCK_FULLY_PRESENT => {
+                    payload_blocks += 1;
+                    ensure!(
+                        payload_blocks <= max_payload_blocks,
+                        "VHDX BAT allocates {payload_blocks} payload blocks, exceeding file capacity of {max_payload_blocks} blocks (payload blocks overlap)"
+                    );
                     let off = entry & BAT_OFFSET_MASK;
                     ensure!(off >= ONE_MIB, "VHDX BAT entry {i} payload offset {off} overlaps header section");
                     let end = off
@@ -1898,6 +1905,31 @@ mod tests {
         assert_eq!(&buf, b"CHUNK1A");
         reopened.read_at(off2, &mut buf).unwrap();
         assert_eq!(&buf, b"CHUNK1B");
+    }
+
+    #[test]
+    fn open_existing_rejects_bat_payload_count_exceeding_file_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pigeonhole_overlap.vhdx");
+        let mut vhdx = VhdxFile::create(&path, 16 * ONE_MIB, 512).unwrap();
+        vhdx.flush().unwrap();
+        drop(vhdx);
+
+        // 6 MiB file with 2 MiB blocks fits at most 3 payload blocks (`file_len / block_size = 3`).
+        // Point 4 BAT entries at the same valid 4..6 MiB payload block to trigger the pigeonhole bound.
+        let f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        f.set_len(6 * ONE_MIB).unwrap();
+        let entry = (PAYLOAD_BLOCK_FULLY_PRESENT | (4 * ONE_MIB)).to_le_bytes();
+        for slot in 0u64..4 {
+            file_write_all_at(&f, BAT_OFFSET + slot * 8, &entry).unwrap();
+        }
+        drop(f);
+
+        let err = VhdxFile::open_existing(&path)
+            .err()
+            .expect("repeated overlapping BAT entries exceeding file capacity must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exceeding file capacity") && msg.contains("overlap"), "{msg}");
     }
 
     #[cfg(unix)]

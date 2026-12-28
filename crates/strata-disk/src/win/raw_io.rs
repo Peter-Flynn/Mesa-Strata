@@ -30,7 +30,8 @@ use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetSidIdentifierAuthority,
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, IsWellKnownSid, LUID_AND_ATTRIBUTES,
     LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSID, SE_PRIVILEGE_ENABLED, SECURITY_NT_AUTHORITY,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    SECURITY_QUALITY_OF_SERVICE, SECURITY_STATIC_TRACKING, SecurityAnonymous, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -558,6 +559,7 @@ pub fn create_manual_reset_event() -> io::Result<OwnedHandle> {
 
 pub fn open_existing_raw(path: &str, access: u32, share_mode: u32, flags: u32) -> Result<OwnedHandle, u32> {
     let wide = to_wide(path);
+    let flags = flags | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS;
     // SAFETY: `wide` is NUL-terminated UTF-16; no security attributes or template handle are passed.
     let raw = unsafe { CreateFileW(wide.as_ptr(), access, share_mode, null(), OPEN_EXISTING, flags, null_mut()) };
     // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned kernel handle.
@@ -1084,18 +1086,26 @@ unsafe fn nt_create_component_with_sd(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("path component {comp:?} too long")))?;
 
     let name = UNICODE_STRING { Length: byte_len, MaximumLength: byte_len, Buffer: units.as_mut_ptr() };
+    // Atomic `SecurityAnonymous` SQOS prevents named-pipe impersonation if `parent` is concurrently
+    // converted into a reparse point pointing at `\Device\NamedPipe\` before `NtCreateFile` resolves `comp`.
+    let sqos = SECURITY_QUALITY_OF_SERVICE {
+        Length: size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32,
+        ImpersonationLevel: SecurityAnonymous,
+        ContextTrackingMode: u8::from(SECURITY_STATIC_TRACKING),
+        EffectiveOnly: true,
+    };
     let oa = ObjectAttributes {
         length: size_of::<ObjectAttributes>() as u32,
         root_directory: parent.as_raw(),
         object_name: &raw const name,
         attributes: OBJ_CASE_INSENSITIVE,
         security_descriptor,
-        security_quality_of_service: null(),
+        security_quality_of_service: (&raw const sqos).cast(),
     };
     let mut iosb = IO_STATUS_BLOCK::default();
     let mut raw: HANDLE = null_mut();
     // SAFETY: `parent` is a valid open directory handle, `name.Buffer` points to live `units` for
-    // `byte_len` bytes, `oa` and `iosb` stay alive for the call, caller guarantees
+    // `byte_len` bytes, `sqos`, `oa`, and `iosb` stay alive for the call, caller guarantees
     // `security_descriptor` is null or a valid live `SECURITY_DESCRIPTOR`, and no EA buffer is passed.
     let status = unsafe {
         NtCreateFile(
@@ -1316,6 +1326,23 @@ unsafe fn open_child_dir_pinned(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    volume_serial: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+impl FileIdentity {
+    fn from_file_info(info: &BY_HANDLE_FILE_INFORMATION) -> Self {
+        Self {
+            volume_serial: info.dwVolumeSerialNumber,
+            index_high: info.nFileIndexHigh,
+            index_low: info.nFileIndexLow,
+        }
+    }
+}
+
 // Re-opens a freshly created directory via `FILE_OPEN` without `DELETE` after dropping the
 // `FILE_CREATE` handle. NT `IoCheckShareAccess` rejects any non-`FILE_SHARE_DELETE` open (such as
 // `pnputil` or another `VerifiedDir` pin) whenever an open handle holds `DELETE` (`Deleters > 0`),
@@ -1327,8 +1354,10 @@ fn reopen_verified_child_dir(
     comp: &str,
     extra_access: u32,
     require_strict_admin_owner: bool,
+    expected_id: FileIdentity,
     label: &str,
 ) -> io::Result<(OwnedHandle, String)> {
+    ensure_dir_handle_not_reparse(parent, parent_canon)?;
     let (handle, _) = nt_create_component_status(
         parent,
         comp,
@@ -1339,11 +1368,17 @@ fn reopen_verified_child_dir(
         DIR_PIN_OPTS,
     )?
     .map_err(ntstatus_to_io_error)?;
-    let attrs = query_dir_attributes(&handle, label)?;
+    let (attrs, reopened_id) = query_dir_attributes(&handle, label)?;
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing reparse point / junction / symlink directory {label}"),
+        ));
+    }
+    if reopened_id != expected_id {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: directory identity changed across create-reopen"),
         ));
     }
     if require_strict_admin_owner {
@@ -1359,7 +1394,7 @@ fn reopen_verified_child_dir(
     Ok((handle, child_canon))
 }
 
-fn query_dir_attributes(handle: &OwnedHandle, label: &str) -> io::Result<u32> {
+fn query_dir_attributes(handle: &OwnedHandle, label: &str) -> io::Result<(u32, FileIdentity)> {
     // SAFETY: `handle` is an open Win32 handle.
     let file_type = unsafe { GetFileType(handle.as_raw()) };
     if file_type != FILE_TYPE_DISK {
@@ -1376,13 +1411,13 @@ fn query_dir_attributes(handle: &OwnedHandle, label: &str) -> io::Result<u32> {
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {label} is not a directory")));
     }
-    Ok(info.dwFileAttributes)
+    Ok((info.dwFileAttributes, FileIdentity::from_file_info(&info)))
 }
 
 /// # Safety
 ///
 /// `handle` must be a valid open Win32 file handle granted `FILE_READ_ATTRIBUTES`.
-unsafe fn verify_regular_file_attrs_raw(handle: HANDLE, label: &str) -> io::Result<()> {
+unsafe fn verify_regular_file_attrs_raw(handle: HANDLE, label: &str) -> io::Result<(FileIdentity, u32)> {
     // SAFETY: Caller guarantees `handle` is a valid open Win32 handle.
     let file_type = unsafe { GetFileType(handle) };
     if file_type != FILE_TYPE_DISK {
@@ -1408,10 +1443,10 @@ unsafe fn verify_regular_file_attrs_raw(handle: HANDLE, label: &str) -> io::Resu
             format!("path {label} is a directory, expected regular file"),
         ));
     }
-    Ok(())
+    Ok((FileIdentity::from_file_info(&info), info.nNumberOfLinks))
 }
 
-fn verify_regular_file_attrs(handle: &OwnedHandle, label: &str) -> io::Result<()> {
+fn verify_regular_file_attrs(handle: &OwnedHandle, label: &str) -> io::Result<(FileIdentity, u32)> {
     // SAFETY: `handle` is an open `OwnedHandle` granted `FILE_READ_ATTRIBUTES` by callers.
     unsafe { verify_regular_file_attrs_raw(handle.as_raw(), label) }
 }
@@ -1552,7 +1587,7 @@ unsafe fn walk_dir_chain(
         | SYNCHRONIZE
         | if target.components.is_empty() { extra_leaf_access } else { 0 };
     let root_h = open_volume_root_dir(&target.root, root_access)?;
-    let root_attrs = query_dir_attributes(&root_h, &target.root)?;
+    let (root_attrs, _) = query_dir_attributes(&root_h, &target.root)?;
     let mut verified_count = 0usize;
     if require_admin_ancestors {
         verify_handle_admin_owner(&root_h, true, &target.root)?;
@@ -1614,7 +1649,7 @@ unsafe fn walk_dir_chain(
             }
             verified_count = ancestors.len();
         }
-        let attrs = query_dir_attributes(dir_guard.handle(), &comp_path)?;
+        let (attrs, dir_id) = query_dir_attributes(dir_guard.handle(), &comp_path)?;
 
         if require_admin_ancestors {
             if opened.created {
@@ -1704,6 +1739,7 @@ unsafe fn walk_dir_chain(
                 comp,
                 leaf_extra_access,
                 require_admin_ancestors,
+                dir_id,
                 &comp_path,
             )?
         } else {
@@ -1718,17 +1754,6 @@ unsafe fn walk_dir_chain(
 
     let (_, handle, canonical_path) = ancestors.pop().expect("volume root handle always present");
     Ok(VerifiedDir { handle, canonical_path: PathBuf::from(canonical_path) })
-}
-
-pub fn open_verified_dir_with_access(
-    path: &Path,
-    create_missing: bool,
-    allow_leaf_reparse: bool,
-    extra_leaf_access: u32,
-) -> io::Result<VerifiedDir> {
-    let target = resolve_win_local_path(path, true, false)?;
-    // SAFETY: Passing null `create_sd` uses default NT security inheritance.
-    unsafe { walk_dir_chain(&target, create_missing, allow_leaf_reparse, extra_leaf_access, false, null(), 0) }
 }
 
 /// Walks `path` from the volume root downward, requiring every existing directory component to be
@@ -1755,7 +1780,9 @@ pub unsafe fn open_verified_dir_strict_admin(
 }
 
 pub fn open_verified_dir(path: &Path, create_missing: bool, allow_leaf_reparse: bool) -> io::Result<VerifiedDir> {
-    open_verified_dir_with_access(path, create_missing, allow_leaf_reparse, 0)
+    let target = resolve_win_local_path(path, true, false)?;
+    // SAFETY: Passing null `create_sd` uses default NT security inheritance.
+    unsafe { walk_dir_chain(&target, create_missing, allow_leaf_reparse, 0, false, null(), 0) }
 }
 
 pub fn open_verified_parent_and_leaf(path: &Path, create_missing: bool) -> io::Result<(VerifiedDir, String)> {
@@ -1772,7 +1799,7 @@ fn ensure_dir_handle_not_reparse(handle: &OwnedHandle, label: &str) -> io::Resul
     // `ShareAccess` does not block `FILE_WRITE_ATTRIBUTES` / `FSCTL_SET_REPARSE_POINT` on an empty
     // directory, and `FILE_OPEN_REPARSE_POINT` only suppresses reparse on the final component, not
     // on `RelatedFileObject`.
-    if (query_dir_attributes(handle, label)? & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    if (query_dir_attributes(handle, label)?.0 & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing reparse point on verified parent directory {label:?}"),
@@ -1799,11 +1826,12 @@ pub fn open_regular_file_in_dir(
     let desired_access = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let options = FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | extra_options;
 
+    ensure_dir_handle_not_reparse(parent.handle(), parent_str)?;
     let (handle, created, rollback_delete_added) =
         match nt_create_component_status(parent.handle(), leaf, desired_access, 0, share, FILE_OPEN, options)? {
             Ok((h, _)) => (h, false, false),
             Err(STATUS_OBJECT_NAME_NOT_FOUND) if create => {
-                ensure_parent_not_reparse(parent)?;
+                ensure_dir_handle_not_reparse(parent.handle(), parent_str)?;
                 let added_delete = (access & DELETE) == 0;
                 let create_share = if added_delete { FILE_SHARE_NONE } else { share };
                 match nt_create_component_status(
@@ -1817,6 +1845,7 @@ pub fn open_regular_file_in_dir(
                 )? {
                     Ok((h, info)) => (h, info == FILE_CREATED, added_delete),
                     Err(STATUS_OBJECT_NAME_COLLISION) => {
+                        ensure_dir_handle_not_reparse(parent.handle(), parent_str)?;
                         let (h, _) = nt_create_component_status(
                             parent.handle(),
                             leaf,
@@ -1836,7 +1865,13 @@ pub fn open_regular_file_in_dir(
         };
 
     let guard = CreationGuard::new(handle, created);
-    verify_regular_file_attrs(guard.handle(), &label)?;
+    let (expected_id, n_links) = verify_regular_file_attrs(guard.handle(), &label)?;
+    if (created || rollback_delete_added) && n_links != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing newly created file {label}: unexpected link count {n_links}"),
+        ));
+    }
 
     let final_path = final_path_matching_namespace(guard.handle(), parent_str, &label)?;
     if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
@@ -1850,10 +1885,23 @@ pub fn open_regular_file_in_dir(
         // Release `DELETE` (`ShareAccess->Deleters`) and `FILE_SHARE_NONE` before returning so the
         // caller's requested `access` and `share` contract is preserved under `IoCheckShareAccess`.
         drop(handle);
+        ensure_dir_handle_not_reparse(parent.handle(), parent_str)?;
         let (reopened, _) =
             nt_create_component_status(parent.handle(), leaf, desired_access, 0, share, FILE_OPEN, options)?
                 .map_err(ntstatus_to_io_error)?;
-        verify_regular_file_attrs(&reopened, &label)?;
+        let (reopened_id, reopened_links) = verify_regular_file_attrs(&reopened, &label)?;
+        if reopened_id != expected_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing {label}: file identity changed across create-reopen"),
+            ));
+        }
+        if reopened_links != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing {label}: unexpected link count {reopened_links} after create-reopen"),
+            ));
+        }
         let reopened_path = final_path_matching_namespace(&reopened, parent_str, &label)?;
         if !final_path_matches_verified_parent(&reopened_path, parent_str, Some(leaf)) {
             return Err(io::Error::new(
@@ -1874,7 +1922,7 @@ pub fn open_child_dir_no_follow(parent: &VerifiedDir, leaf: &str) -> io::Result<
     let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
     // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
     let opened = unsafe { open_child_dir_pinned(parent.handle(), parent_str, leaf, false, 0, false, null(), &label) }?;
-    query_dir_attributes(&opened.handle, &label)?;
+    let _ = query_dir_attributes(&opened.handle, &label)?;
     let final_path = final_path_matching_namespace(&opened.handle, parent_str, &label)?;
     if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
         return Err(io::Error::new(
@@ -1901,7 +1949,7 @@ pub fn open_child_dir_pinned_in_dir_with_access(
         open_child_dir_pinned(parent.handle(), parent_str, leaf, create_missing, extra_access, false, null(), &label)
     }?;
     let guard = CreationGuard::new(opened.handle, opened.created);
-    let attrs = query_dir_attributes(guard.handle(), &label)?;
+    let (attrs, dir_id) = query_dir_attributes(guard.handle(), &label)?;
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1919,7 +1967,7 @@ pub fn open_child_dir_pinned_in_dir_with_access(
     if opened.rollback_delete_added {
         drop(handle);
         let (reopened_h, reopened_path) =
-            reopen_verified_child_dir(parent.handle(), parent_str, leaf, extra_access, false, &label)?;
+            reopen_verified_child_dir(parent.handle(), parent_str, leaf, extra_access, false, dir_id, &label)?;
         return Ok(VerifiedDir { handle: reopened_h, canonical_path: PathBuf::from(reopened_path) });
     }
     Ok(VerifiedDir { handle, canonical_path: PathBuf::from(final_path) })
@@ -2072,7 +2120,13 @@ fn atomic_stage_and_rename_in_dir(
     let tmp_label = format!("{}\\{tmp_name}", parent_str.trim_end_matches('\\'));
     let raw_tmp = staged.file.as_raw_handle();
     // SAFETY: `staged.file` was opened with `FILE_GENERIC_READ` (which includes `FILE_READ_ATTRIBUTES`).
-    unsafe { verify_regular_file_attrs_raw(raw_tmp, &tmp_label) }?;
+    let (_, tmp_links) = unsafe { verify_regular_file_attrs_raw(raw_tmp, &tmp_label) }?;
+    if tmp_links != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing staging file {tmp_label}: unexpected link count {tmp_links}"),
+        ));
+    }
     // SAFETY: `staged.file` is a valid open `File` handle.
     let tmp_final = unsafe { final_path_matching_namespace_raw(raw_tmp, parent_str, &tmp_label) }?;
     if !final_path_matches_verified_parent(&tmp_final, parent_str, Some(&tmp_name)) {
@@ -2132,7 +2186,7 @@ pub fn open_non_reparse_file_under_root(
     })?;
 
     let mut cur_h = open_volume_root_dir(root_path, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE)?;
-    let root_attrs = query_dir_attributes(&cur_h, root_path)?;
+    let (root_attrs, _) = query_dir_attributes(&cur_h, root_path)?;
     if (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -2154,7 +2208,7 @@ pub fn open_non_reparse_file_under_root(
             FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
         )?
         .map_err(ntstatus_to_io_error)?;
-        let attrs = query_dir_attributes(&next_h, &walked)?;
+        let (attrs, _) = query_dir_attributes(&next_h, &walked)?;
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -2178,7 +2232,7 @@ pub fn open_non_reparse_file_under_root(
         FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT | extra_options,
     )?
     .map_err(ntstatus_to_io_error)?;
-    verify_regular_file_attrs(&leaf_h, &walked)?;
+    let _ = verify_regular_file_attrs(&leaf_h, &walked)?;
     Ok(leaf_h)
 }
 
