@@ -16,16 +16,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use strata_svc::ipc::SourceRunState;
 use strata_svc::win::{
-    OwnedHandle, ProcThreadAttrList, SecurityDescriptor, is_win32_error, last_os_error, last_win32_error,
+    OwnedHandle, ProcThreadAttrList, SecurityDescriptor, TokenUserSid, is_win32_error, last_os_error, last_win32_error,
     open_process_token, system_windows_directory, to_wide, verify_handle_admin_owner, win32_io_error,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-    PSID, SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
-    TokenSessionId, TokenUser,
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenSessionId,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -43,11 +42,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetShellWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HMENU, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HMENU, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG,
+    MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use zeroize::Zeroizing;
 
@@ -272,69 +271,6 @@ fn query_process_image_path(proc_handle: &OwnedHandle) -> anyhow::Result<String>
     }
 }
 
-struct TokenUserBuf {
-    // 8-byte aligned backing storage for `TOKEN_USER` and its trailing SID.
-    buf: Vec<u64>,
-}
-
-impl TokenUserBuf {
-    fn query(token: &OwnedHandle) -> anyhow::Result<Self> {
-        let mut needed = 0u32;
-        // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
-        let ok = unsafe { GetTokenInformation(token.as_raw(), TokenUser, null_mut(), 0, &mut needed) };
-        if ok != 0 {
-            bail!("GetTokenInformation(TokenUser) unexpectedly succeeded with zero-length buffer");
-        }
-        let err = last_win32_error();
-        if err != ERROR_INSUFFICIENT_BUFFER {
-            return Err(win32_io_error(err)).context("GetTokenInformation(TokenUser, size)");
-        }
-        let needed_usize = needed as usize;
-        if needed_usize < size_of::<TOKEN_USER>() || needed_usize > MAX_TOKEN_INFO_BYTES {
-            bail!("GetTokenInformation(TokenUser) size {needed} out of bounds");
-        }
-
-        let mut buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
-        let buf_bytes = buf.len() * size_of::<u64>();
-        let mut ret_len = 0u32;
-        // SAFETY: `token` is open with `TOKEN_QUERY` and `buf` is 8-byte aligned and writable for `buf_bytes`.
-        let ok = unsafe {
-            GetTokenInformation(token.as_raw(), TokenUser, buf.as_mut_ptr().cast(), buf_bytes as u32, &mut ret_len)
-        };
-        if ok == 0 {
-            return Err(last_os_error()).context("GetTokenInformation(TokenUser)");
-        }
-        if (ret_len as usize) < size_of::<TOKEN_USER>() {
-            bail!("GetTokenInformation(TokenUser) returned truncated payload ({ret_len} bytes)");
-        }
-
-        let user = Self { buf };
-        let sid = user.sid();
-        if sid.is_null() {
-            bail!("TokenUser returned null user SID");
-        }
-        // SAFETY: `sid` points into live `user.buf`.
-        if unsafe { IsValidSid(sid) } == 0 {
-            bail!("TokenUser returned invalid user SID");
-        }
-        Ok(user)
-    }
-
-    fn sid(&self) -> PSID {
-        // SAFETY: `self.buf` is 8-byte aligned (satisfying `TOKEN_USER` alignment) and holds at
-        // least `size_of::<TOKEN_USER>()` bytes initialized by `GetTokenInformation(TokenUser)`.
-        unsafe { (*self.buf.as_ptr().cast::<TOKEN_USER>()).User.Sid }
-    }
-}
-
-fn tokens_share_user_sid(our_token: &OwnedHandle, shell_token: &OwnedHandle) -> anyhow::Result<bool> {
-    let our_user = TokenUserBuf::query(our_token).context("querying current process TokenUser")?;
-    let shell_user = TokenUserBuf::query(shell_token).context("querying shell process TokenUser")?;
-    // SAFETY: Both `TokenUserBuf` values remain live across `EqualSid` and `TokenUserBuf::query`
-    // validated both `User.Sid` pointers via `IsValidSid`.
-    Ok(unsafe { EqualSid(our_user.sid(), shell_user.sid()) } != 0)
-}
-
 fn token_session_id(token: &OwnedHandle) -> anyhow::Result<u32> {
     let mut session_id = 0u32;
     let mut ret_len = 0u32;
@@ -433,14 +369,24 @@ fn token_integrity_rid(token: &OwnedHandle) -> anyhow::Result<u32> {
     Ok(unsafe { *rid_ptr })
 }
 
-fn open_url_deelevated(url: &str) -> anyhow::Result<()> {
+pub fn show_error_dialog(title: &str, body: &str) {
+    let title_w = to_wide(title);
+    let body_w = to_wide(body);
+    // SAFETY: `body_w` and `title_w` are NUL-terminated UTF-16 buffers live across `MessageBoxW`;
+    // a null owner `HWND` displays an unowned modal error dialog.
+    unsafe {
+        MessageBoxW(null_mut(), body_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+pub fn verify_same_user_desktop_shell() -> anyhow::Result<(String, OwnedHandle)> {
     let win_dir = system_windows_directory()?;
     let explorer_exe = format!("{}\\explorer.exe", win_dir.trim_end_matches('\\'));
 
     // SAFETY: `GetShellWindow` takes no arguments and returns null or the desktop shell's `HWND`.
     let shell_hwnd = unsafe { GetShellWindow() };
     if shell_hwnd.is_null() {
-        bail!("cannot open dashboard de-elevated: no interactive desktop shell window");
+        bail!("cannot start Admin Mode: no interactive desktop shell window");
     }
     let mut shell_pid = 0u32;
     // SAFETY: `shell_hwnd` is non-null and `&mut shell_pid` is a valid writable `u32` out-pointer.
@@ -462,7 +408,7 @@ fn open_url_deelevated(url: &str) -> anyhow::Result<()> {
 
     let shell_image = query_process_image_path(&shell_proc)?;
     if !shell_image.eq_ignore_ascii_case(&explorer_exe) {
-        bail!("refusing de-elevated launch: shell image {shell_image:?} does not match {explorer_exe:?}");
+        bail!("refusing Admin Mode: shell image {shell_image:?} does not match {explorer_exe:?}");
     }
 
     let shell_token = match open_process_token(Some(&shell_proc), TOKEN_QUERY) {
@@ -473,25 +419,36 @@ fn open_url_deelevated(url: &str) -> anyhow::Result<()> {
     let our_session = current_session_id()?;
     let shell_session = token_session_id(&shell_token)?;
     if shell_session != our_session {
-        bail!("refusing de-elevated launch: shell session {shell_session} differs from current session {our_session}");
+        bail!("refusing Admin Mode: shell session {shell_session} differs from current session {our_session}");
     }
 
     // Same-user split-token UAC shares an identical `TokenUser` SID; cross-user Over-the-Shoulder
-    // UAC runs Explorer under a different user and must fail closed instead of handing an Admin
-    // launch token across a user-SID boundary.
-    let our_token = open_process_token(None, TOKEN_QUERY).context("OpenProcessToken(current process)")?;
-    if !tokens_share_user_sid(&our_token, &shell_token)? {
+    // UAC runs Explorer under a different user and must fail closed instead of exposing an Admin
+    // tray or handing an Admin launch token across a user-SID boundary.
+    let our_user = TokenUserSid::query_current_process().context("querying current process TokenUser")?;
+    let shell_user = TokenUserSid::query(&shell_token).context("querying shell process TokenUser")?;
+    if !our_user.matches(&shell_user) {
         bail!("{ADMIN_DASHBOARD_SAME_USER_ERR}");
     }
 
     let shell_il = token_integrity_rid(&shell_token)?;
     let high_rid = SECURITY_MANDATORY_HIGH_RID as u32;
     if shell_il >= high_rid {
-        bail!("refusing de-elevated launch: shell integrity RID 0x{shell_il:04X} is not below High (0x{high_rid:04X})");
+        bail!("refusing Admin Mode: shell integrity RID 0x{shell_il:04X} is not below High (0x{high_rid:04X})");
     }
 
+    Ok((explorer_exe, shell_proc))
+}
+
+fn open_url_deelevated(url: &str) -> anyhow::Result<()> {
+    let (explorer_exe, shell_proc) = verify_same_user_desktop_shell()?;
+    let win_dir = explorer_exe
+        .strip_suffix("\\explorer.exe")
+        .filter(|d| !d.is_empty())
+        .context("deriving Windows directory from verified explorer.exe path")?;
+
     let explorer_exe_w = to_wide(&explorer_exe);
-    let win_dir_w = to_wide(&win_dir);
+    let win_dir_w = to_wide(win_dir);
     let cmd_line = Zeroizing::new(format!("\"{explorer_exe}\" \"{url}\""));
     let mut cmd_line_w = Zeroizing::new(to_wide(&cmd_line));
 

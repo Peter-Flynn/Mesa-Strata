@@ -22,11 +22,22 @@ fn run(args: Args) -> anyhow::Result<()> {
     use strata_ui::auth::AuthManager;
     use strata_ui::backend::{UiBackend, WindowsBackend};
     use strata_ui::http::LoopbackServer;
-    use strata_ui::win::tray::{SingleInstance, run_tray};
+    use strata_ui::win::tray::{SingleInstance, run_tray, show_error_dialog, verify_same_user_desktop_shell};
 
     let open_on_launch = !args.tray;
     let backend = Arc::new(WindowsBackend::new());
-    let Some(instance) = SingleInstance::acquire(backend.is_elevated(), open_on_launch)? else {
+    let elevated = backend.is_elevated();
+    // Run before acquiring the single-instance mutex, starting `LoopbackServer`, or registering a
+    // tray icon so cross-user Over-the-Shoulder UAC fails closed without leaving an interactive
+    // High-IL tray menu on a standard user's desktop.
+    if elevated && let Err(e) = verify_same_user_desktop_shell() {
+        if open_on_launch {
+            log::error!("elevated startup refused: {e:#}");
+            show_error_dialog("MesaStrata", &format!("{e:#}"));
+        }
+        return Err(e);
+    }
+    let Some(instance) = SingleInstance::acquire(elevated, open_on_launch)? else {
         return Ok(());
     };
     let auth = Arc::new(AuthManager::new()?);
