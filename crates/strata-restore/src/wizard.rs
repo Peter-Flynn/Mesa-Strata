@@ -15,7 +15,7 @@ use strata_disk::layout::PartitionRole;
 use strata_disk::layout::{DiskLayout, PartitionStyle, format_guid};
 use strata_disk::plan::{DiskRestoreMode, DiskRestoreStats};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
-use strata_proto::msg::SourceKind;
+use strata_proto::msg::{SnapshotInfo, SourceInfo, SourceKind, sanitize_terminal_str};
 use strata_proto::names::{check_name, utc_readable};
 use strata_proto::session::Compression;
 use zeroize::Zeroizing;
@@ -157,8 +157,10 @@ pub fn format_local_disks_table(disks: &[LocalDisk], layout: Option<&DiskLayout>
         );
     }
     for (idx, d) in disks.iter().enumerate() {
-        let model = if d.model.is_empty() { "-" } else { d.model.as_str() };
-        let serial = if d.serial.is_empty() { "-" } else { d.serial.as_str() };
+        let device = sanitize_terminal_str(&d.device_display);
+        let style = sanitize_terminal_str(&d.style);
+        let model = sanitize_terminal_str(if d.model.is_empty() { "-" } else { d.model.as_str() });
+        let serial = sanitize_terminal_str(if d.serial.is_empty() { "-" } else { d.serial.as_str() });
         let tags = disk_refusal_tags(d, layout);
         let status = if tags.is_empty() { "OK".to_string() } else { tags.join(" ") };
         if numbered {
@@ -166,10 +168,10 @@ pub fn format_local_disks_table(disks: &[LocalDisk], layout: Option<&DiskLayout>
                 out,
                 "{:<4} {:<20} {:>11} {:>5}B {:<13} {:<22} {:<16} {status}",
                 format!("[{}]", idx + 1),
-                d.device_display,
+                device,
                 format_bytes(d.size_bytes),
                 d.logical_sector_size,
-                d.style,
+                style,
                 model,
                 serial,
             );
@@ -177,10 +179,10 @@ pub fn format_local_disks_table(disks: &[LocalDisk], layout: Option<&DiskLayout>
             let _ = writeln!(
                 out,
                 "{:<20} {:>11} {:>5}B {:<13} {:<22} {:<16} {status}",
-                d.device_display,
+                device,
                 format_bytes(d.size_bytes),
                 d.logical_sector_size,
-                d.style,
+                style,
                 model,
                 serial,
             );
@@ -208,13 +210,13 @@ pub fn format_layout_summary(layout: &DiskLayout) -> String {
     let _ =
         writeln!(out, "  {:<3} {:<16} {:<10} {:>12} {:>12} {:<8} NAME", "#", "PART", "ROLE", "OFFSET", "SIZE", "FS");
     for p in &layout.partitions {
-        let fs = p.filesystem.as_deref().unwrap_or("-");
-        let name = if p.gpt_name.is_empty() { "-" } else { p.gpt_name.as_str() };
+        let fs = sanitize_terminal_str(p.filesystem.as_deref().unwrap_or("-"));
+        let name = sanitize_terminal_str(if p.gpt_name.is_empty() { "-" } else { p.gpt_name.as_str() });
         let _ = writeln!(
             out,
             "  {:<3} {:<16} {:<10} {:>12} {:>12} {:<8} {name}",
             p.partition_number,
-            p.part_name,
+            sanitize_terminal_str(&p.part_name),
             format!("{:?}", p.role),
             format_bytes(p.start_offset),
             format_bytes(p.length_bytes),
@@ -263,7 +265,10 @@ pub fn print_linux_post_restore_hint(layout: &DiskLayout, target: &Path) {
         PartitionStyle::Mbr => "BIOS",
     };
     println!();
-    println!("Post-restore Windows boot step (required after Linux raw-disk restore of {}):", target.display());
+    println!(
+        "Post-restore Windows boot step (required after Linux raw-disk restore of {}):",
+        sanitize_terminal_str(&target.display().to_string())
+    );
     println!("  1. Detach any untouched original Windows disk (or keep fresh GPT GUIDs from above).");
     println!("  2. Boot an unmodified Windows 11 Setup USB / WinRE -> Shift+F10 (Command Prompt).");
     println!("  3. Assign temporary drive letters (e.g. diskpart -> select vol -> assign letter=W / S)");
@@ -374,7 +379,7 @@ fn prompt_with_default<R: BufRead, W: Write>(
 ) -> anyhow::Result<String> {
     loop {
         let prompt = match default {
-            Some(d) if !d.is_empty() => format!("{label} [{d}]: "),
+            Some(d) if !d.is_empty() => format!("{label} [{}]: ", sanitize_terminal_str(d)),
             _ => format!("{label}: "),
         };
         let ans = read_line_trimmed(input, out, &prompt, cancel)?;
@@ -437,6 +442,102 @@ fn prompt_yes_no<R: BufRead, W: Write>(
             _ => writeln!(out, "  Enter 'y' or 'n'.")?,
         }
     }
+}
+
+fn format_sources_menu(sources: &[SourceInfo]) -> String {
+    let mut out = String::new();
+    for (i, s) in sources.iter().enumerate() {
+        let newest = s
+            .newest
+            .as_ref()
+            .map(|n| format!("{} ({})", sanitize_terminal_str(&n.name), utc_readable(n.unix_time)))
+            .unwrap_or_else(|| "-".into());
+        let _ = writeln!(
+            out,
+            "  {:>2}) {:<16} [{:<7}] {:>3} snap(s)  newest: {newest}",
+            i + 1,
+            sanitize_terminal_str(&s.name),
+            s.kind,
+            s.snapshots,
+        );
+    }
+    out
+}
+
+fn format_snapshots_menu(source: &SourceInfo, snaps: &[SnapshotInfo]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Snapshots for {} ({}):", sanitize_terminal_str(&source.name), source.kind);
+    for (i, s) in snaps.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  {:>2}) {:<34} gen={:<4} {}  used={}",
+            i + 1,
+            sanitize_terminal_str(&s.name),
+            s.generation,
+            utc_readable(s.unix_time),
+            format_bytes(s.used_bytes),
+        );
+    }
+    out
+}
+
+fn format_block_restore_summary(
+    source: &SourceInfo,
+    snap: &SnapshotInfo,
+    target_spec: &str,
+    delta: bool,
+    verify: bool,
+) -> String {
+    let target = sanitize_terminal_str(target_spec);
+    let mut out = String::new();
+    let _ = writeln!(out, "=== DESTRUCTIVE RESTORE SUMMARY ===");
+    let _ = writeln!(out, "  Source:   {} (Block)", sanitize_terminal_str(&source.name));
+    let _ = writeln!(out, "  Snapshot: {} (gen {})", sanitize_terminal_str(&snap.name), snap.generation);
+    let _ = writeln!(out, "  Target:   {target}");
+    let _ = writeln!(out, "  Mode:     {}", if delta { "Delta" } else { "Full" });
+    let _ = writeln!(out, "  Verify:   {}", if verify { "yes" } else { "no" });
+    let _ = writeln!(out, "WARNING: ALL DATA ON {target} WILL BE PERMANENTLY OVERWRITTEN.");
+    out
+}
+
+fn format_disk_restore_summary(
+    source: &SourceInfo,
+    snap: &SnapshotInfo,
+    layout: &DiskLayout,
+    chosen_disk: &LocalDisk,
+    mode: DiskRestoreMode,
+    verify: bool,
+) -> String {
+    let device = sanitize_terminal_str(&chosen_disk.device_display);
+    let model = sanitize_terminal_str(if chosen_disk.model.is_empty() { "-" } else { &chosen_disk.model });
+    let serial = sanitize_terminal_str(if chosen_disk.serial.is_empty() { "-" } else { &chosen_disk.serial });
+    let mut out = String::new();
+    let _ = writeln!(out, "=== DESTRUCTIVE RESTORE SUMMARY ===");
+    let _ = writeln!(
+        out,
+        "  Source:     {} (Disk, {} partition(s))",
+        sanitize_terminal_str(&source.name),
+        layout.partitions.len(),
+    );
+    let _ = writeln!(out, "  Snapshot:   {} (gen {})", sanitize_terminal_str(&snap.name), snap.generation);
+    let _ = writeln!(
+        out,
+        "  Target:     {device} ({model} / {serial}, {}, {}B sectors)",
+        format_bytes(chosen_disk.size_bytes),
+        chosen_disk.logical_sector_size,
+    );
+    let _ = writeln!(out, "  Mode:       {mode:?}");
+    let _ = writeln!(out, "  Verify:     {}", if verify { "yes" } else { "no" });
+    if mode == DiskRestoreMode::Full {
+        let _ = writeln!(out, "  Disk GUIDs: fresh CSPRNG GUIDs (untouched original disks are never modified)");
+    }
+    #[cfg(windows)]
+    let _ = writeln!(out, "  Boot repair: clear offline MountedDevices + run bcdboot");
+    #[cfg(not(windows))]
+    let _ = writeln!(out, "  Boot repair: manual WinRE bcdboot instructions printed on completion");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "WARNING: ALL EXISTING DATA ON {device} WILL BE PERMANENTLY DESTROYED.");
+    out
 }
 
 pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::Result<()> {
@@ -510,7 +611,7 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
         }
     };
 
-    writeln!(out, "Connecting to {server} as {client_name}...")?;
+    writeln!(out, "Connecting to {} as {client_name}...", sanitize_terminal_str(&server))?;
     let mut client =
         DirectClient::connect(&server, server_pk, &client_name, &seed, defaults.compression, Arc::clone(&cancel))?;
     drop(seed);
@@ -520,39 +621,21 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
     writeln!(out, "[Step 2/4] Select Backup Source & Snapshot")?;
     let sources = client.list_sources()?;
     ensure!(!sources.is_empty(), "server holds no backup sources for client {client_name:?}");
-    for (i, s) in sources.iter().enumerate() {
-        let newest = s
-            .newest
-            .as_ref()
-            .map(|n| format!("{} ({})", n.name, utc_readable(n.unix_time)))
-            .unwrap_or_else(|| "-".into());
-        writeln!(out, "  {:>2}) {:<16} [{:<7}] {:>3} snap(s)  newest: {newest}", i + 1, s.name, s.kind, s.snapshots)?;
-    }
+    write!(out, "{}", format_sources_menu(&sources))?;
     let src_idx = prompt_number(&mut input, &mut out, "Select source", 1, sources.len(), Some(1), &cancel)? - 1;
     let source = &sources[src_idx];
     if matches!(source.kind, SourceKind::Dataset | SourceKind::Zvol) {
         client.close();
         bail!(
             "source {:?} is a ZFS {:?} source; restore ZFS sources with the Linux `strata restore` CLI",
-            source.name,
+            sanitize_terminal_str(&source.name),
             source.kind
         );
     }
 
     let snaps = client.list_snapshots(&source.name)?;
-    ensure!(!snaps.is_empty(), "source {:?} has no snapshots on the server", source.name);
-    writeln!(out, "Snapshots for {} ({}):", source.name, source.kind)?;
-    for (i, s) in snaps.iter().enumerate() {
-        writeln!(
-            out,
-            "  {:>2}) {:<34} gen={:<4} {}  used={}",
-            i + 1,
-            s.name,
-            s.generation,
-            utc_readable(s.unix_time),
-            format_bytes(s.used_bytes),
-        )?;
-    }
+    ensure!(!snaps.is_empty(), "source {:?} has no snapshots on the server", sanitize_terminal_str(&source.name));
+    write!(out, "{}", format_snapshots_menu(source, &snaps))?;
     let snap_idx =
         prompt_number(&mut input, &mut out, "Select snapshot", 1, snaps.len(), Some(snaps.len()), &cancel)? - 1;
     let snap = &snaps[snap_idx];
@@ -571,15 +654,13 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
             prompt_yes_no(&mut input, &mut out, "Verify written blocks against server hashes?", false, &cancel)?;
         let confirm_expected = format!("RESTORE {target_spec}");
         writeln!(out)?;
-        writeln!(out, "=== DESTRUCTIVE RESTORE SUMMARY ===")?;
-        writeln!(out, "  Source:   {} (Block)", source.name)?;
-        writeln!(out, "  Snapshot: {} (gen {})", snap.name, snap.generation)?;
-        writeln!(out, "  Target:   {target_spec}")?;
-        writeln!(out, "  Mode:     {}", if delta { "Delta" } else { "Full" })?;
-        writeln!(out, "  Verify:   {}", if verify { "yes" } else { "no" })?;
-        writeln!(out, "WARNING: ALL DATA ON {target_spec} WILL BE PERMANENTLY OVERWRITTEN.")?;
-        let typed =
-            read_line_trimmed(&mut input, &mut out, &format!("Type \"{confirm_expected}\" to proceed: "), &cancel)?;
+        write!(out, "{}", format_block_restore_summary(source, snap, &target_spec, delta, verify))?;
+        let typed = read_line_trimmed(
+            &mut input,
+            &mut out,
+            &format!("Type \"{}\" to proceed: ", sanitize_terminal_str(&confirm_expected)),
+            &cancel,
+        )?;
         if typed != confirm_expected {
             client.close();
             bail!("confirmation did not match; restore aborted");
@@ -616,7 +697,7 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
         let d = &disks[idx];
         let tags = disk_refusal_tags(d, Some(&layout));
         if !tags.is_empty() {
-            writeln!(out, "  Cannot select {}: {}", d.device_display, tags.join(" "))?;
+            writeln!(out, "  Cannot select {}: {}", sanitize_terminal_str(&d.device_display), tags.join(" "))?;
             continue;
         }
         break d;
@@ -631,38 +712,16 @@ pub fn run_wizard(defaults: WizardDefaults, cancel: Arc<AtomicBool>) -> anyhow::
     let verify = prompt_yes_no(&mut input, &mut out, "Run read-back hash verification (--verify)?", false, &cancel)?;
 
     writeln!(out)?;
-    writeln!(out, "=== DESTRUCTIVE RESTORE SUMMARY ===")?;
-    writeln!(out, "  Source:     {} (Disk, {} partition(s))", source.name, layout.partitions.len())?;
-    writeln!(out, "  Snapshot:   {} (gen {})", snap.name, snap.generation)?;
-    writeln!(
-        out,
-        "  Target:     {} ({} / {}, {}, {}B sectors)",
-        chosen_disk.device_display,
-        if chosen_disk.model.is_empty() { "-" } else { &chosen_disk.model },
-        if chosen_disk.serial.is_empty() { "-" } else { &chosen_disk.serial },
-        format_bytes(chosen_disk.size_bytes),
-        chosen_disk.logical_sector_size,
-    )?;
-    writeln!(out, "  Mode:       {mode:?}")?;
-    writeln!(out, "  Verify:     {}", if verify { "yes" } else { "no" })?;
-    if mode == DiskRestoreMode::Full {
-        writeln!(out, "  Disk GUIDs: fresh CSPRNG GUIDs (untouched original disks are never modified)")?;
-    }
-    #[cfg(windows)]
-    writeln!(out, "  Boot repair: clear offline MountedDevices + run bcdboot")?;
-    #[cfg(not(windows))]
-    writeln!(out, "  Boot repair: manual WinRE bcdboot instructions printed on completion")?;
-    writeln!(out)?;
-    writeln!(out, "WARNING: ALL EXISTING DATA ON {} WILL BE PERMANENTLY DESTROYED.", chosen_disk.device_display)?;
+    write!(out, "{}", format_disk_restore_summary(source, snap, &layout, chosen_disk, mode, verify))?;
     let typed = read_line_trimmed(
         &mut input,
         &mut out,
-        &format!("Type \"{}\" to proceed: ", chosen_disk.confirm_token),
+        &format!("Type \"{}\" to proceed: ", sanitize_terminal_str(&chosen_disk.confirm_token)),
         &cancel,
     )?;
     if typed != chosen_disk.confirm_token {
         client.close();
-        bail!("confirmation did not match {:?}; restore aborted", chosen_disk.confirm_token);
+        bail!("confirmation did not match {:?}; restore aborted", sanitize_terminal_str(&chosen_disk.confirm_token));
     }
 
     writeln!(out, "Starting restore...")?;
@@ -785,5 +844,100 @@ mod tests {
         let mut intr = InterruptingReader(&cancel);
         let err = read_secret_line_into(&mut intr, &mut out, "", &mut buf, &cancel).unwrap_err();
         assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+    }
+
+    #[test]
+    fn formatters_neutralize_terminal_escapes_and_preserve_clean_utf8() {
+        const FORBIDDEN: &[char] = &['\x1b', '\r', '\x07', '\u{009B}', '\u{009D}', '\u{202E}', '\u{2028}', '\u{2029}'];
+        let hostile = "bad\x1b[31m\x1b]0;pwn\x07\r\n\u{009B}2J\u{009D}0\u{202E}\u{2028}\u{2029}end";
+
+        let mut layout = sample_layout();
+        layout.partitions[0].part_name = format!("p1_{hostile}");
+        layout.partitions[0].filesystem = Some(format!("NTFS{hostile}"));
+        layout.partitions[0].gpt_name = format!("Win{hostile}");
+        layout.partitions.push(PartitionRecord {
+            part_name: "p2_data".into(),
+            partition_number: 2,
+            role: PartitionRole::Data,
+            start_offset: 9 * ONE_MIB,
+            length_bytes: 4 * ONE_MIB,
+            filesystem: Some("NTFS".into()),
+            gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
+            gpt_part_guid: Some([0x33; 16]),
+            gpt_attributes: 0,
+            gpt_name: "Daten Ümlaut".into(),
+            mbr_type: None,
+            mbr_bootable: false,
+            backup_volume_guid: None,
+        });
+
+        let layout_out = format_layout_summary(&layout);
+        assert_eq!(layout_out.lines().count(), 4, "{layout_out}");
+        assert!(layout_out.contains("Daten Ümlaut"), "{layout_out}");
+        assert!(layout_out.contains("NTFS"), "{layout_out}");
+
+        let hostile_disk = LocalDisk {
+            device_display: format!("/dev/{hostile}"),
+            confirm_token: format!("RESTORE /dev/{hostile}"),
+            model: format!("NVMe{hostile}"),
+            serial: format!("SN{hostile}"),
+            size_bytes: 32 * ONE_MIB,
+            logical_sector_size: 512,
+            style: format!("GPT{hostile}"),
+            is_boot_medium: false,
+        };
+        let clean_disk = LocalDisk {
+            device_display: "/dev/sdb".into(),
+            confirm_token: "RESTORE /dev/sdb".into(),
+            model: "Samsung SSD 990".into(),
+            serial: "S12345".into(),
+            size_bytes: 32 * ONE_MIB,
+            logical_sector_size: 512,
+            style: "GPT".into(),
+            is_boot_medium: false,
+        };
+
+        let disks_num = format_local_disks_table(&[hostile_disk.clone(), clean_disk.clone()], Some(&layout), true);
+        let disks_plain = format_local_disks_table(&[hostile_disk.clone(), clean_disk], None, false);
+        assert_eq!(disks_num.lines().count(), 3, "{disks_num}");
+        assert!(disks_num.contains("Samsung SSD 990"), "{disks_num}");
+
+        let snap = SnapshotInfo {
+            name: format!("snap-{hostile}"),
+            guid: 1,
+            generation: 7,
+            unix_time: 1_700_000_000,
+            used_bytes: 4 * ONE_MIB,
+        };
+        let src = SourceInfo {
+            name: format!("src-{hostile}"),
+            kind: SourceKind::Disk,
+            snapshots: 1,
+            newest: Some(snap.clone()),
+        };
+
+        let cancel = AtomicBool::new(false);
+        let mut prompt_in = io::Cursor::new("\n");
+        let mut prompt_out = Vec::new();
+        let _ = prompt_with_default(&mut prompt_in, &mut prompt_out, "Server", Some(hostile), &cancel).unwrap();
+        let prompt_str = String::from_utf8(prompt_out).unwrap();
+        assert!(!prompt_str.contains('\n'), "{prompt_str}");
+
+        let rendered = [
+            layout_out,
+            disks_num,
+            disks_plain,
+            format_sources_menu(std::slice::from_ref(&src)),
+            format_snapshots_menu(&src, std::slice::from_ref(&snap)),
+            format_block_restore_summary(&src, &snap, hostile, false, true),
+            format_disk_restore_summary(&src, &snap, &layout, &hostile_disk, DiskRestoreMode::Full, true),
+            prompt_str,
+        ];
+        for text in &rendered {
+            for &ch in FORBIDDEN {
+                assert!(!text.contains(ch), "unsanitized {ch:?} leaked into:\n{text}");
+            }
+            assert!(text.contains("bad?[31m?]0;pwn????2J?0???end"), "expected sanitized marker in:\n{text}");
+        }
     }
 }
