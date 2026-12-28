@@ -7,7 +7,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::{OsStr, c_void};
 use std::io;
-use std::mem::{MaybeUninit, size_of};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{NonNull, null, null_mut};
@@ -33,9 +33,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
-    DISK_GEOMETRY, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, GET_LENGTH_INFORMATION,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
-    STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
+    DEVICE_DATA_SET_RANGE, DEVICE_LB_PROVISIONING_DESCRIPTOR, DEVICE_MANAGE_DATA_SET_ATTRIBUTES, DISK_GEOMETRY,
+    FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, GET_LENGTH_INFORMATION,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
+    StorageDeviceLBProvisioningProperty,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -45,7 +47,8 @@ use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, Ope
 use windows_sys::core::PCWSTR;
 
 pub use crate::layout::MAX_SECTOR_SIZE;
-use crate::layout::valid_logical_sector_size;
+use crate::layout::{read_u32_le, read_u64_le, valid_logical_sector_size};
+pub(crate) use crate::plan::RzatTrimGeometry;
 
 // Win32 `VirtualAlloc` always returns memory aligned to the 64 KiB allocation granularity.
 const VIRTUAL_ALLOC_GRANULARITY: usize = 65_536;
@@ -763,6 +766,180 @@ impl AlignedRawIo {
     pub(crate) fn flush(&self) -> anyhow::Result<()> {
         flush_file_buffers(&self.handle, &self.device_path)
     }
+}
+
+// Windows SDK `winioctl.h`: `DeviceDsmAction_Trim = 1`.
+const DEVICE_DSM_ACTION_TRIM: u32 = 1;
+// `DEVICE_LB_PROVISIONING_DESCRIPTOR` LSB-first bitfield (`winioctl.h`):
+// bit 0 = ThinProvisioningEnabled, bit 1 = ThinProvisioningReadZeros,
+// bits 2..=4 = AnchorSupported, bit 5 = UnmapGranularityAlignmentValid.
+const LB_PROVISIONING_ENABLED_BIT: u8 = 1 << 0;
+const LB_PROVISIONING_READ_ZEROS_BIT: u8 = 1 << 1;
+const LB_PROVISIONING_RZAT_MASK: u8 = LB_PROVISIONING_ENABLED_BIT | LB_PROVISIONING_READ_ZEROS_BIT;
+const LB_PROVISIONING_ALIGNMENT_VALID_BIT: u8 = 1 << 5;
+
+#[repr(C)]
+struct TrimRequest {
+    header: DEVICE_MANAGE_DATA_SET_ATTRIBUTES,
+    _pad: u32,
+    range: DEVICE_DATA_SET_RANGE,
+}
+
+const _: () = {
+    assert!(offset_of!(TrimRequest, range) == 32);
+    assert!(
+        size_of::<TrimRequest>()
+            == size_of::<DEVICE_MANAGE_DATA_SET_ATTRIBUTES>() + size_of::<u32>() + size_of::<DEVICE_DATA_SET_RANGE>()
+    );
+};
+
+pub(crate) fn query_rzat_trim_geometry(handle: &OwnedHandle, logical_sector_size: u32) -> Option<RzatTrimGeometry> {
+    let mut buf = [0u8; size_of::<DEVICE_LB_PROVISIONING_DESCRIPTOR>()];
+    let returned = query_storage_property(handle, StorageDeviceLBProvisioningProperty, &mut buf).ok()?;
+
+    let v1_min = offset_of!(DEVICE_LB_PROVISIONING_DESCRIPTOR, UnmapGranularityAlignment) + size_of::<u64>();
+    let desc_size = read_u32_le(&buf, offset_of!(DEVICE_LB_PROVISIONING_DESCRIPTOR, Size)) as usize;
+    if returned < v1_min || desc_size < v1_min {
+        return None;
+    }
+    let bitfield = buf[offset_of!(DEVICE_LB_PROVISIONING_DESCRIPTOR, _bitfield)];
+    let optimal_gran = read_u64_le(&buf, offset_of!(DEVICE_LB_PROVISIONING_DESCRIPTOR, OptimalUnmapGranularity));
+    if (bitfield & LB_PROVISIONING_RZAT_MASK) != LB_PROVISIONING_RZAT_MASK || optimal_gran == 0 {
+        return None;
+    }
+
+    let sector = u64::from(logical_sector_size);
+    let granularity_bytes = optimal_gran.checked_mul(sector)?;
+    if granularity_bytes == 0 {
+        return None;
+    }
+    let alignment_bytes = if (bitfield & LB_PROVISIONING_ALIGNMENT_VALID_BIT) != 0 {
+        let raw_align = read_u64_le(&buf, offset_of!(DEVICE_LB_PROVISIONING_DESCRIPTOR, UnmapGranularityAlignment));
+        raw_align.checked_mul(sector)?
+    } else {
+        0
+    };
+    let v2_min = size_of::<DEVICE_LB_PROVISIONING_DESCRIPTOR>();
+    let max_bytes = if returned >= v2_min && desc_size >= v2_min {
+        let max_lbas = read_u32_le(&buf, offset_of!(DEVICE_LB_PROVISIONING_DESCRIPTOR, MaxUnmapLbaCount));
+        if max_lbas > 0 {
+            let raw_max = u64::from(max_lbas).checked_mul(sector)?;
+            let aligned_max = (raw_max / granularity_bytes) * granularity_bytes;
+            if aligned_max == 0 {
+                return None;
+            }
+            Some(aligned_max)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some(RzatTrimGeometry { granularity_bytes, alignment_bytes, max_bytes })
+}
+
+// Attempts to RZAT-TRIM an already-aligned `offset..offset+len` span in granularity-aligned chunks
+// `<= chunk_cap_bytes()`. Returns the prefix length (in bytes) trimmed; on Win32 error, disables
+// future TRIMs (`*rzat_trim = None`) so the caller zero-writes the remaining tail.
+pub(crate) fn try_trim_range(
+    io: &AlignedRawIo,
+    rzat_trim: &mut Option<RzatTrimGeometry>,
+    offset: u64,
+    len: u64,
+) -> anyhow::Result<u64> {
+    let Some(geom) = *rzat_trim else {
+        return Ok(0);
+    };
+    let chunk_cap = geom.chunk_cap_bytes();
+    if len == 0 || chunk_cap == 0 {
+        return Ok(0);
+    }
+    debug_assert_eq!(geom.aligned_interior(offset, len), Some((offset, offset + len)));
+
+    let mut trimmed = 0u64;
+    while trimmed < len {
+        io.check_cancel()?;
+        let cur_off = offset + trimmed;
+        let cur_len = (len - trimmed).min(chunk_cap);
+        let Ok(start_i64) = i64::try_from(cur_off) else {
+            return Ok(trimmed);
+        };
+        let req = TrimRequest {
+            header: DEVICE_MANAGE_DATA_SET_ATTRIBUTES {
+                Size: size_of::<DEVICE_MANAGE_DATA_SET_ATTRIBUTES>() as u32,
+                Action: DEVICE_DSM_ACTION_TRIM,
+                // Keep Flags = 0 (no `DEVICE_DSM_FLAG_TRIM_BYPASS_RZAT`) so non-RZAT devices
+                // fall back to deterministic aligned zero writes instead of leaving stale data.
+                Flags: 0,
+                ParameterBlockOffset: 0,
+                ParameterBlockLength: 0,
+                DataSetRangesOffset: offset_of!(TrimRequest, range) as u32,
+                DataSetRangesLength: size_of::<DEVICE_DATA_SET_RANGE>() as u32,
+            },
+            _pad: 0,
+            range: DEVICE_DATA_SET_RANGE { StartingOffset: start_i64, LengthInBytes: cur_len },
+        };
+
+        // SAFETY: `io.handle()` is an open writable disk/volume handle and `req` is a fully
+        // initialized `DEVICE_MANAGE_DATA_SET_ATTRIBUTES` + explicit zero pad + `DEVICE_DATA_SET_RANGE`.
+        match unsafe {
+            device_io_control(
+                io.handle(),
+                None,
+                IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
+                (&raw const req).cast(),
+                size_of::<TrimRequest>() as u32,
+                null_mut(),
+                0,
+            )
+        } {
+            Ok(_) => trimmed += cur_len,
+            Err((err, _)) => {
+                log::debug!(
+                    "DeviceDsmAction_Trim on {} at {cur_off}..+{cur_len} returned win32 error {err}; \
+                     falling back to aligned zero writes for remaining {} bytes",
+                    io.device_path(),
+                    len - trimmed
+                );
+                *rzat_trim = None;
+                return Ok(trimmed);
+            }
+        }
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn zero_range_or_rzat_trim(
+    io: &mut AlignedRawIo,
+    rzat_trim: &mut Option<RzatTrimGeometry>,
+    offset: u64,
+    len: u64,
+    delta: bool,
+) -> anyhow::Result<()> {
+    io.check_cancel()?;
+    if len == 0 {
+        return Ok(());
+    }
+    let end = offset.checked_add(len).context("zero range overflow")?;
+    ensure!(end <= io.size_bytes(), "zero range {offset}..{end} exceeds target size {}", io.size_bytes());
+    // In Delta mode (and volatile CBT store zeroing), always write deterministic zeros; only
+    // use RZAT TRIM on aligned interior spans of Full-mode holes.
+    if !delta
+        && let Some(geom) = *rzat_trim
+        && let Some((trim_start, trim_end)) = geom.aligned_interior(offset, len)
+    {
+        if trim_start > offset {
+            io.zero_bytes(offset, trim_start - offset)?;
+        }
+        let trim_len = trim_end - trim_start;
+        let trimmed = try_trim_range(io, rzat_trim, trim_start, trim_len)?;
+        let tail_start = trim_start + trimmed;
+        if tail_start < end {
+            io.zero_bytes(tail_start, end - tail_start)?;
+        }
+        return Ok(());
+    }
+    io.zero_bytes(offset, len)
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {

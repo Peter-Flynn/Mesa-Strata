@@ -6,6 +6,7 @@
 //! `SYSTEM` registry hive via `RegLoadKeyW`, and runs native `bcdboot.exe` using temporary unused
 //! drive letters so any untouched original disk is never modified.
 
+use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
@@ -26,8 +27,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW,
-    RegLoadKeyW, RegOpenKeyExW, RegQueryValueExW, RegUnLoadKeyW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW,
+    RegEnumKeyExW, RegEnumValueW, RegLoadKeyW, RegOpenKeyExW, RegQueryValueExW, RegUnLoadKeyW,
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
@@ -41,9 +42,12 @@ use crate::win::raw_io::{
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(250);
-// Hard bounds against crafted deep or huge directory trees under `\Windows\Boot`, `\Boot`, or `\EFI`.
+// Hard bounds against crafted deep or huge directory trees under `\Windows\Boot`, `\Boot`, or `\EFI`,
+// and crafted offline `BCD` / `BCD-Template` registry hives.
 const MAX_BOOT_WALK_DEPTH: usize = 16;
 const MAX_BOOT_WALK_ENTRIES: usize = 8_192;
+const MAX_HIVE_WALK_DEPTH: usize = 16;
+const MAX_HIVE_WALK_KEYS: usize = 8_192;
 
 enum EntryCheck {
     Missing,
@@ -139,11 +143,13 @@ fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str) -> anyhow::Resul
     Ok(())
 }
 
-fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str) -> anyhow::Result<()> {
+fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str) -> anyhow::Result<bool> {
     // `Windows`, `Windows\System32`, and `Windows\System32\config` were verified non-reparse by
     // `verify_offline_hive_path`; do not walk `config` because `systemprofile` has standard junctions.
+    let tpl_path = format!(r"\\?\{os_letter}:\Windows\System32\config\BCD-Template");
+    let has_bcd_template =
+        matches!(verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false))?, EntryCheck::Present { .. });
     for rel in [
-        r"Windows\System32\config\BCD-Template",
         r"Windows\System32\config\BCD-Template.LOG",
         r"Windows\System32\config\BCD-Template.LOG1",
         r"Windows\System32\config\BCD-Template.LOG2",
@@ -155,7 +161,7 @@ fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str) -> anyhow::Re
         let path = format!(r"\\?\{os_letter}:\{rel}");
         let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false))?;
     }
-    Ok(())
+    Ok(has_bcd_template)
 }
 
 fn verify_boot_root_files(boot_letter: char, boot_vol_guid: &str) -> anyhow::Result<()> {
@@ -424,69 +430,91 @@ fn reject_symbolic_link_value(key: &OwnedRegKey, key_label: &str) -> anyhow::Res
     Err(win32_io_error(rc)).with_context(|| format!("RegQueryValueExW({key_label}\\SymbolicLinkValue)"))
 }
 
-fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str) -> anyhow::Result<usize> {
-    let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
-    enable_privilege(&token, "SeBackupPrivilege")?;
-    enable_privilege(&token, "SeRestorePrivilege")?;
+fn open_reg_component_no_link(
+    parent: Option<&OwnedRegKey>,
+    component: &str,
+    sam: u32,
+    key_label: &str,
+) -> anyhow::Result<Option<OwnedRegKey>> {
+    ensure!(
+        !component.is_empty() && !component.contains(['\\', '\0']),
+        "invalid single-component registry key name {component:?} at {key_label}"
+    );
+    let comp_w = to_wide(component);
+    let parent_raw = parent.map_or(HKEY_LOCAL_MACHINE, OwnedRegKey::as_raw);
+    let mut raw: HKEY = null_mut();
+    // `REG_OPTION_OPEN_LINK` suppresses symlink traversal only on the final path component;
+    // rejecting `\` in `component` guarantees strictly single-component opens without following links.
+    // SAFETY: `parent_raw` is either predefined `HKEY_LOCAL_MACHINE` or an open `OwnedRegKey`,
+    // `comp_w` is NUL-terminated UTF-16, and `raw` is writable.
+    let st = unsafe { RegOpenKeyExW(parent_raw, comp_w.as_ptr(), REG_OPTION_OPEN_LINK, sam, &mut raw) };
+    if st == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if st != ERROR_SUCCESS {
+        return Err(win32_io_error(st)).with_context(|| format!("RegOpenKeyExW({key_label})"));
+    }
+    // SAFETY: `RegOpenKeyExW` succeeded and returned a newly owned registry key handle.
+    let key = unsafe { OwnedRegKey::from_raw(raw) }
+        .with_context(|| format!("RegOpenKeyExW({key_label}) returned null handle"))?;
+    reject_symbolic_link_value(&key, key_label)?;
+    Ok(Some(key))
+}
 
-    // Verify every component stays non-reparse inside `os_vol_guid` after enabling `SeBackupPrivilege`
-    // so `FILE_FLAG_BACKUP_SEMANTICS` can traverse restricted system ACLs.
-    verify_offline_hive_path(os_letter, os_vol_guid)?;
+fn query_reg_dword_opt(key: &OwnedRegKey, value_name: &str, key_label: &str) -> anyhow::Result<Option<u32>> {
+    let name_w = to_wide(value_name);
+    let mut val_type = 0u32;
+    let mut buf = [0u8; size_of::<u32>()];
+    let mut cb = buf.len() as u32;
+    // SAFETY: `key` is an open `KEY_READ` handle, `name_w` is NUL-terminated UTF-16, and `buf` is writable for 4 bytes.
+    let rc =
+        unsafe { RegQueryValueExW(key.as_raw(), name_w.as_ptr(), null(), &mut val_type, buf.as_mut_ptr(), &mut cb) };
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if rc == ERROR_MORE_DATA {
+        bail!("unexpected oversized {value_name} value in {key_label} (type {val_type})");
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(win32_io_error(rc)).with_context(|| format!("RegQueryValueExW({key_label}\\{value_name})"));
+    }
+    ensure!(
+        val_type == REG_DWORD && cb == size_of::<u32>() as u32,
+        "unexpected {value_name} value type {val_type} (len {cb}) in {key_label}; expected REG_DWORD"
+    );
+    Ok(Some(u32::from_le_bytes(buf)))
+}
 
-    let subkey = format!("StrataRestoreSys_{}", std::process::id());
-    let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
-    let hive = LoadedHiveGuard::load(subkey.clone(), &hive_path)?;
+fn verify_offline_hive_no_links(subkey_prefix: &str, hive_path: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        bail!("post-restore cancelled before scanning offline hive {hive_path:?}");
+    }
+    let subkey = format!("{subkey_prefix}_{}", std::process::id());
+    let hive = LoadedHiveGuard::load(subkey.clone(), hive_path)?;
 
-    let deleted = {
-        // `REG_OPTION_OPEN_LINK` suppresses symlink traversal only on the final path component;
-        // walk `HKLM\{subkey}` and `MountedDevices` in two single-component hops and reject any
-        // `SymbolicLinkValue` at each hop so a crafted offline hive cannot redirect into live `HKLM`.
-        let root_w = to_wide(&subkey);
-        let mut raw_root: HKEY = null_mut();
-        // SAFETY: `HKEY_LOCAL_MACHINE` is predefined, `root_w` is NUL-terminated UTF-16, and `raw_root` is writable.
-        let root_st = unsafe {
-            RegOpenKeyExW(HKEY_LOCAL_MACHINE, root_w.as_ptr(), REG_OPTION_OPEN_LINK, KEY_READ, &mut raw_root)
-        };
-        if root_st != ERROR_SUCCESS {
-            return Err(win32_io_error(root_st)).with_context(|| format!("RegOpenKeyExW(HKLM\\{subkey})"));
-        }
-        // SAFETY: `RegOpenKeyExW` succeeded and returned an owned registry key handle.
-        let root_key =
-            unsafe { OwnedRegKey::from_raw(raw_root) }.context("RegOpenKeyExW returned null hive root handle")?;
-        reject_symbolic_link_value(&root_key, &format!("HKLM\\{subkey}"))?;
+    let scan_res = (|| -> anyhow::Result<()> {
+        let root_label = format!("HKLM\\{subkey}");
+        let root_key = open_reg_component_no_link(None, &subkey, KEY_READ, &root_label)?
+            .with_context(|| format!("loaded offline hive root {root_label} is missing"))?;
 
-        let mounted_w = to_wide("MountedDevices");
-        let mut raw_key: HKEY = null_mut();
-        // SAFETY: `root_key` is a verified open handle, `mounted_w` is NUL-terminated UTF-16, and `raw_key` is writable.
-        let st = unsafe {
-            RegOpenKeyExW(
-                root_key.as_raw(),
-                mounted_w.as_ptr(),
-                REG_OPTION_OPEN_LINK,
-                KEY_READ | KEY_SET_VALUE,
-                &mut raw_key,
-            )
-        };
-        if st == ERROR_FILE_NOT_FOUND {
-            0usize
-        } else if st != ERROR_SUCCESS {
-            return Err(win32_io_error(st)).with_context(|| format!("RegOpenKeyExW(HKLM\\{subkey}\\MountedDevices)"));
-        } else {
-            // SAFETY: `RegOpenKeyExW` succeeded and returned an owned registry key handle.
-            let key = unsafe { OwnedRegKey::from_raw(raw_key) }
-                .context("RegOpenKeyExW returned null MountedDevices handle")?;
-            reject_symbolic_link_value(&key, &format!("HKLM\\{subkey}\\MountedDevices"))?;
+        let mut stack: Vec<(OwnedRegKey, String, usize)> = vec![(root_key, root_label, 0)];
+        let mut visited: usize = 1;
 
-            // Collect all value names first so deleting entries never shifts enumeration indices.
-            let mut names: Vec<Vec<u16>> = Vec::new();
+        while let Some((key, label, depth)) = stack.pop() {
+            if cancel.load(Ordering::Acquire) {
+                bail!("post-restore cancelled while scanning offline hive {hive_path:?}");
+            }
             let mut idx = 0u32;
-            let mut cap = 256usize;
+            let mut cap = 260usize;
             loop {
+                if cancel.load(Ordering::Acquire) {
+                    bail!("post-restore cancelled while scanning offline hive {hive_path:?}");
+                }
                 let mut name_buf = vec![0u16; cap];
                 let mut name_len = name_buf.len() as u32;
-                // SAFETY: `key` is valid; `name_buf` is writable for `name_len` UTF-16 units; data pointers are null.
+                // SAFETY: `key` is an open `KEY_READ` handle and `name_buf` is writable for `name_len` UTF-16 units.
                 let rc = unsafe {
-                    RegEnumValueW(
+                    RegEnumKeyExW(
                         key.as_raw(),
                         idx,
                         name_buf.as_mut_ptr(),
@@ -505,28 +533,215 @@ fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str) -> anyhow::
                     continue;
                 }
                 if rc != ERROR_SUCCESS {
-                    return Err(win32_io_error(rc)).with_context(|| format!("RegEnumValueW(MountedDevices[{idx}])"));
+                    return Err(win32_io_error(rc)).with_context(|| format!("RegEnumKeyExW({label}[{idx}])"));
                 }
-                name_buf.truncate(name_len as usize);
-                name_buf.push(0);
-                names.push(name_buf);
+                let used = (name_len as usize).min(name_buf.len());
+                let child_name = String::from_utf16(&name_buf[..used])
+                    .with_context(|| format!("invalid UTF-16 subkey name under {label}[{idx}]"))?;
+                let child_label = format!("{label}\\{child_name}");
+                visited += 1;
+                ensure!(
+                    visited <= MAX_HIVE_WALK_KEYS,
+                    "offline hive {hive_path:?} exceeded {MAX_HIVE_WALK_KEYS} keys at {child_label}"
+                );
+                ensure!(
+                    depth < MAX_HIVE_WALK_DEPTH,
+                    "offline hive {hive_path:?} exceeded depth {MAX_HIVE_WALK_DEPTH} at {child_label}"
+                );
+                let child_key = open_reg_component_no_link(Some(&key), &child_name, KEY_READ, &child_label)?
+                    .with_context(|| format!("offline hive subkey {child_label} disappeared during scan"))?;
+                stack.push((child_key, child_label, depth + 1));
                 idx += 1;
             }
-
-            for name_w in &names {
-                // SAFETY: `key` is opened with `KEY_SET_VALUE` and `name_w` is NUL-terminated UTF-16.
-                let rc = unsafe { RegDeleteValueW(key.as_raw(), name_w.as_ptr()) };
-                if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-                    return Err(win32_io_error(rc)).context("RegDeleteValueW(MountedDevices)");
-                }
-            }
-            names.len()
         }
+        Ok(())
+    })();
+
+    // Every `OwnedRegKey` (including `root_key` and all stacked child handles) was dropped when
+    // the closure above returned, strictly before unloading the hive even on error.
+    let unload_res = hive.unload();
+    if let Err(err) = scan_res {
+        if let Err(uerr) = unload_res {
+            log::warn!("RegUnLoadKeyW(HKLM\\{subkey}) failed after scan error: {uerr:#}");
+        }
+        return Err(err);
+    }
+    unload_res
+}
+
+fn verify_control_set_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cs_name: &str) -> anyhow::Result<()> {
+    let cs_label = format!("{root_label}\\{cs_name}");
+    let Some(cs_key) = open_reg_component_no_link(Some(root_key), cs_name, KEY_READ, &cs_label)? else {
+        return Ok(());
+    };
+    let ctrl_label = format!("{cs_label}\\Control");
+    let Some(ctrl_key) = open_reg_component_no_link(Some(&cs_key), "Control", KEY_READ, &ctrl_label)? else {
+        return Ok(());
     };
 
-    // Every subkey handle opened under `HKLM\{subkey}` was dropped at the end of the block above.
-    hive.unload()?;
-    Ok(deleted)
+    if let Some(nls_key) = open_reg_component_no_link(Some(&ctrl_key), "Nls", KEY_READ, &format!("{ctrl_label}\\Nls"))?
+    {
+        let _ =
+            open_reg_component_no_link(Some(&nls_key), "Language", KEY_READ, &format!("{ctrl_label}\\Nls\\Language"))?;
+    }
+    for leaf in ["ProductOptions", "Session Manager", "Windows", "MiniNT"] {
+        let _ = open_reg_component_no_link(Some(&ctrl_key), leaf, KEY_READ, &format!("{ctrl_label}\\{leaf}"))?;
+    }
+    Ok(())
+}
+
+fn verify_system_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
+    let mut control_sets: BTreeSet<u32> = [1, 2, 3, 4].into_iter().collect();
+    let select_label = format!("{root_label}\\Select");
+    if let Some(select_key) = open_reg_component_no_link(Some(root_key), "Select", KEY_READ, &select_label)? {
+        for val_name in ["Default", "Current"] {
+            if let Some(n) = query_reg_dword_opt(&select_key, val_name, &select_label)? {
+                control_sets.insert(n);
+            }
+        }
+    }
+    for cs_num in control_sets {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while verifying offline SYSTEM control sets");
+        }
+        verify_control_set_bcdboot_keys(root_key, root_label, &format!("ControlSet{cs_num:03}"))?;
+    }
+    verify_control_set_bcdboot_keys(root_key, root_label, "CurrentControlSet")
+}
+
+fn verify_dest_bcd_hive(
+    boot_letter: char,
+    boot_vol_guid: &str,
+    style: PartitionStyle,
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
+    let dir_comps: &[&str] = match style {
+        PartitionStyle::Gpt => &["EFI", "Microsoft", "Boot"],
+        PartitionStyle::Mbr => &["Boot"],
+    };
+    let mut cur = format!(r"\\?\{boot_letter}:");
+    for comp in dir_comps {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while verifying destination BCD path");
+        }
+        cur.push('\\');
+        cur.push_str(comp);
+        if matches!(verify_non_reparse_entry(&cur, boot_vol_guid, Some(true))?, EntryCheck::Missing) {
+            return Ok(());
+        }
+    }
+
+    let bcd_present = matches!(
+        verify_non_reparse_entry(&format!(r"{cur}\BCD"), boot_vol_guid, Some(false))?,
+        EntryCheck::Present { .. }
+    );
+    for log_name in ["BCD.LOG", "BCD.LOG1", "BCD.LOG2"] {
+        let _ = verify_non_reparse_entry(&format!(r"{cur}\{log_name}"), boot_vol_guid, Some(false))?;
+    }
+    if bcd_present {
+        let hive_path = match style {
+            PartitionStyle::Gpt => format!("{boot_letter}:\\EFI\\Microsoft\\Boot\\BCD"),
+            PartitionStyle::Mbr => format!("{boot_letter}:\\Boot\\BCD"),
+        };
+        verify_offline_hive_no_links("StrataRestoreBcd", &hive_path, cancel)?;
+    }
+    Ok(())
+}
+
+fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str, cancel: &AtomicBool) -> anyhow::Result<usize> {
+    if cancel.load(Ordering::Acquire) {
+        bail!("post-restore cancelled before loading offline SYSTEM hive");
+    }
+    let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
+    enable_privilege(&token, "SeBackupPrivilege")?;
+    enable_privilege(&token, "SeRestorePrivilege")?;
+
+    // Verify every component stays non-reparse inside `os_vol_guid` after enabling `SeBackupPrivilege`
+    // so `FILE_FLAG_BACKUP_SEMANTICS` can traverse restricted system ACLs.
+    verify_offline_hive_path(os_letter, os_vol_guid)?;
+
+    let subkey = format!("StrataRestoreSys_{}", std::process::id());
+    let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
+    let hive = LoadedHiveGuard::load(subkey.clone(), &hive_path)?;
+
+    let work_res = (|| -> anyhow::Result<usize> {
+        let root_label = format!("HKLM\\{subkey}");
+        let root_key = open_reg_component_no_link(None, &subkey, KEY_READ, &root_label)?
+            .with_context(|| format!("loaded offline SYSTEM root {root_label} is missing"))?;
+
+        // Check `bcdboot.exe`-consulted `SYSTEM` subkeys before mutating `MountedDevices`.
+        verify_system_bcdboot_keys(&root_key, &root_label, cancel)?;
+
+        let mounted_label = format!("{root_label}\\MountedDevices");
+        let Some(key) =
+            open_reg_component_no_link(Some(&root_key), "MountedDevices", KEY_READ | KEY_SET_VALUE, &mounted_label)?
+        else {
+            return Ok(0);
+        };
+
+        // Collect all value names first so deleting entries never shifts enumeration indices.
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        let mut idx = 0u32;
+        let mut cap = 256usize;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                bail!("post-restore cancelled while enumerating MountedDevices");
+            }
+            let mut name_buf = vec![0u16; cap];
+            let mut name_len = name_buf.len() as u32;
+            // SAFETY: `key` is valid; `name_buf` is writable for `name_len` UTF-16 units; data pointers are null.
+            let rc = unsafe {
+                RegEnumValueW(
+                    key.as_raw(),
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if rc == ERROR_MORE_DATA && cap < 16_384 {
+                cap *= 2;
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(win32_io_error(rc)).with_context(|| format!("RegEnumValueW(MountedDevices[{idx}])"));
+            }
+            name_buf.truncate(name_len as usize);
+            name_buf.push(0);
+            names.push(name_buf);
+            idx += 1;
+        }
+
+        for name_w in &names {
+            // SAFETY: `key` is opened with `KEY_SET_VALUE` and `name_w` is NUL-terminated UTF-16.
+            let rc = unsafe { RegDeleteValueW(key.as_raw(), name_w.as_ptr()) };
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                return Err(win32_io_error(rc)).context("RegDeleteValueW(MountedDevices)");
+            }
+        }
+        Ok(names.len())
+    })();
+
+    // Every subkey handle opened under `HKLM\{subkey}` was dropped when the closure returned.
+    let unload_res = hive.unload();
+    match work_res {
+        Ok(deleted) => {
+            unload_res?;
+            Ok(deleted)
+        }
+        Err(err) => {
+            if let Err(uerr) = unload_res {
+                log::warn!("RegUnLoadKeyW(HKLM\\{subkey}) failed after SYSTEM error: {uerr:#}");
+            }
+            Err(err)
+        }
+    }
 }
 
 fn clear_offline_if_set(target_disk_number: u32) -> anyhow::Result<()> {
@@ -613,7 +828,7 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     let os_slot = DriveSlot::acquire(&os_vol, &mut reserved_mask)?;
     let os_letter = os_slot.letter();
 
-    let cleared = clear_offline_mounted_devices(os_letter, &os_vol.volume_guid)?;
+    let cleared = clear_offline_mounted_devices(os_letter, &os_vol.volume_guid, cancel)?;
     log::info!(
         "cleared {cleared} MountedDevices entries in restored offline SYSTEM hive on PhysicalDrive{target_disk_number}"
     );
@@ -627,13 +842,18 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     let boot_letter = boot_slot.as_ref().map_or(os_letter, DriveSlot::letter);
 
     verify_boot_tree(os_letter, &os_vol.volume_guid, &["Windows", "Boot"], false, cancel)?;
-    verify_bcdboot_source_files(os_letter, &os_vol.volume_guid)?;
+    let has_bcd_template = verify_bcdboot_source_files(os_letter, &os_vol.volume_guid)?;
+    if has_bcd_template {
+        let tpl_path = format!("{os_letter}:\\Windows\\System32\\config\\BCD-Template");
+        verify_offline_hive_no_links("StrataRestoreBcdTpl", &tpl_path, cancel)?;
+    }
     verify_volume_root(boot_letter, &boot_vol.volume_guid)?;
     if !boot_is_fat {
         verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["Boot"], true, cancel)?;
         verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["EFI"], true, cancel)?;
         verify_boot_root_files(boot_letter, &boot_vol.volume_guid)?;
     }
+    verify_dest_bcd_hive(boot_letter, &boot_vol.volume_guid, layout.style, cancel)?;
 
     let firmware = match layout.style {
         PartitionStyle::Gpt => "UEFI",

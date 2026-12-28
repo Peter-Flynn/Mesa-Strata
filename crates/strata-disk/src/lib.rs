@@ -25,9 +25,10 @@ pub use layout::{
 pub use plan::{
     DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, DiskRestoreStats, DiskRestoreTransport, FileDiskBackend,
     FileRestoreTarget, PartitionSliceTarget, RawDiskBackend, WinRestoreTarget, classify_win_restore_target,
-    has_win_device_prefix, normalize_win_file_path, normalize_win_verbatim_file_path, normalize_win_volume_device,
-    normalize_win_volume_root, parse_drive_digits, parse_physical_drive_number, parse_physical_drive_path,
-    reject_unsafe_win_file_prefix, win_volume_device_path, win_volume_drive_letter,
+    file_read_padded_at, has_win_device_prefix, normalize_win_file_path, normalize_win_verbatim_file_path,
+    normalize_win_volume_device, normalize_win_volume_root, parse_drive_digits, parse_physical_drive_number,
+    parse_physical_drive_path, reject_unsafe_win_file_prefix, sparse_zero_file, win_volume_device_path,
+    win_volume_drive_letter,
 };
 pub use recovery::{RECOVERY_JSON_NAME, RecoveryConfig};
 pub use vhdx::{

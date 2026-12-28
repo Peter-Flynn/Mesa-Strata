@@ -409,8 +409,10 @@ pub fn is_dynamic_disk(handle: &OwnedHandle, disk_number: u32) -> anyhow::Result
     Ok(query_raw_drive_layout(handle, disk_number)?.is_dynamic)
 }
 
-pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExtent>> {
-    let handle = open_device(volume_device, 0, FILE_SHARE_ALL, 0)?;
+pub(crate) fn query_volume_extents_by_handle(
+    handle: &OwnedHandle,
+    volume_device: &str,
+) -> anyhow::Result<Vec<DiskExtent>> {
     let header_len = offset_of!(VOLUME_DISK_EXTENTS, Extents);
     let elem_len = size_of::<DISK_EXTENT>();
     let disk_num_off = offset_of!(DISK_EXTENT, DiskNumber);
@@ -424,7 +426,7 @@ pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExten
         // SAFETY: `words` is 8-byte aligned and writable for `buf_len` bytes.
         let res = unsafe {
             device_io_control(
-                &handle,
+                handle,
                 None,
                 IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
                 null(),
@@ -491,6 +493,11 @@ pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExten
         }
         return Ok(extents);
     }
+}
+
+pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExtent>> {
+    let handle = open_device(volume_device, 0, FILE_SHARE_ALL, 0)?;
+    query_volume_extents_by_handle(&handle, volume_device)
 }
 
 pub fn drive_letter_from_path(s: &str) -> Option<char> {

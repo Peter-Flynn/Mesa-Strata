@@ -15,10 +15,13 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE
 use windows_sys::Win32::System::Ioctl::{FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_UNLOCK_VOLUME};
 
 use crate::plan::normalize_win_volume_device;
-use crate::win::probe::{boot_drive_letters, drive_letter_from_path, query_sector_sizes, resolve_drive_volume_guid};
+use crate::win::probe::{
+    boot_drive_letters, drive_letter_from_path, query_sector_sizes, query_volume_extents_by_handle,
+    resolve_drive_volume_guid,
+};
 use crate::win::raw_io::{
-    AlignedRawIo, backend_io_err, ioctl_no_data, lock_and_dismount_handle, open_device, query_disk_length,
-    win32_io_error,
+    AlignedRawIo, OwnedHandle, RzatTrimGeometry, backend_io_err, ioctl_no_data, lock_and_dismount_handle, open_device,
+    query_disk_length, query_rzat_trim_geometry, win32_io_error, zero_range_or_rzat_trim,
 };
 
 fn drive_letter_of_device(dev: &str) -> Option<char> {
@@ -52,9 +55,30 @@ fn check_not_boot_volume(device_path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Enable volume RZAT TRIM only on single-extent basic volumes, translating physical granularity
+// alignment by the extent's `StartingOffset` so volume-relative TRIMs land on physical boundaries.
+fn query_volume_rzat_trim(
+    handle: &OwnedHandle,
+    device_path: &str,
+    logical_sector_size: u32,
+) -> Option<RzatTrimGeometry> {
+    let disk_geom = query_rzat_trim_geometry(handle, logical_sector_size)?;
+    let extents = query_volume_extents_by_handle(handle, device_path).ok()?;
+    if extents.len() != 1 {
+        return None;
+    }
+    let part_start = extents[0].starting_offset;
+    if !part_start.is_multiple_of(u64::from(logical_sector_size)) {
+        return None;
+    }
+    disk_geom.for_partition_offset(part_start)
+}
+
 pub struct WinVolumeRestoreTarget {
     io: AlignedRawIo,
     locked: bool,
+    delta: bool,
+    rzat_trim: Option<RzatTrimGeometry>,
 }
 
 impl WinVolumeRestoreTarget {
@@ -77,9 +101,10 @@ impl WinVolumeRestoreTarget {
         )?;
         let volume_size = query_disk_length(&handle, None, &device_path)?;
         let (logical_sector, _) = query_sector_sizes(&handle);
+        let rzat_trim = query_volume_rzat_trim(&handle, &device_path, logical_sector);
         let io = AlignedRawIo::new(handle, device_path, volume_size, logical_sector, cancel)?;
 
-        Ok(Self { io, locked: false })
+        Ok(Self { io, locked: false, delta: true, rzat_trim })
     }
 
     pub fn device_path(&self) -> &str {
@@ -107,7 +132,7 @@ impl WinVolumeRestoreTarget {
         }
     }
 
-    fn prepare_inner(&mut self, size_bytes: u64) -> anyhow::Result<()> {
+    fn prepare_inner(&mut self, size_bytes: u64, delta: bool) -> anyhow::Result<()> {
         self.io.check_cancel()?;
         ensure!(
             self.io.size_bytes() >= size_bytes,
@@ -115,6 +140,7 @@ impl WinVolumeRestoreTarget {
             self.io.device_path(),
             self.io.size_bytes()
         );
+        self.delta = delta;
         if self.locked {
             return Ok(());
         }
@@ -140,8 +166,8 @@ impl WinVolumeRestoreTarget {
 }
 
 impl RestoreTarget for WinVolumeRestoreTarget {
-    fn prepare(&mut self, size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
-        self.prepare_inner(size_bytes).map_err(backend_io_err)
+    fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
+        self.prepare_inner(size_bytes, delta).map_err(backend_io_err)
     }
 
     fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
@@ -153,7 +179,7 @@ impl RestoreTarget for WinVolumeRestoreTarget {
     }
 
     fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-        self.io.zero_bytes(offset, len).map_err(backend_io_err)
+        zero_range_or_rzat_trim(&mut self.io, &mut self.rzat_trim, offset, len, self.delta).map_err(backend_io_err)
     }
 
     fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {

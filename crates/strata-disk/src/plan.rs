@@ -482,19 +482,22 @@ pub(crate) fn file_write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) ->
     Ok(())
 }
 
-pub(crate) fn file_read_padded_at(
+pub fn file_read_padded_at(
     file: &File,
     mut offset: u64,
     mut buf: &mut [u8],
-    cancel: &AtomicBool,
+    cancel: Option<&AtomicBool>,
 ) -> strata_blockio::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::FileExt;
     #[cfg(windows)]
     use std::os::windows::fs::FileExt;
 
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(strata_blockio::Error::Cancelled);
+    }
     while !buf.is_empty() {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(strata_blockio::Error::Cancelled);
         }
         #[cfg(unix)]
@@ -592,14 +595,14 @@ pub(crate) fn enable_file_sparse(file: &File) -> io::Result<bool> {
     }
 }
 
-pub(crate) fn sparse_zero_file(
+pub fn sparse_zero_file(
     file: &File,
     sparse: &mut bool,
     mut offset: u64,
     mut len: u64,
-    cancel: &AtomicBool,
+    cancel: Option<&AtomicBool>,
 ) -> strata_blockio::Result<()> {
-    if cancel.load(Ordering::Acquire) {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(strata_blockio::Error::Cancelled);
     }
     if len == 0 {
@@ -610,7 +613,7 @@ pub(crate) fn sparse_zero_file(
         use rustix::fs::FallocateFlags;
         use rustix::io::Errno;
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Err(strata_blockio::Error::Cancelled);
             }
             match rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len) {
@@ -635,7 +638,7 @@ pub(crate) fn sparse_zero_file(
     let _ = sparse;
 
     while len > 0 {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(strata_blockio::Error::Cancelled);
         }
         let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
@@ -689,7 +692,7 @@ impl RawDiskSliceIo for FileDiskBackend {
     }
 
     fn zero_disk_slice(&mut self, disk_offset: u64, len: u64, _delta: bool) -> strata_blockio::Result<()> {
-        sparse_zero_file(&self.file, &mut self.sparse, disk_offset, len, &self.cancel)
+        sparse_zero_file(&self.file, &mut self.sparse, disk_offset, len, Some(&self.cancel))
     }
 }
 
@@ -712,7 +715,7 @@ impl RawDiskBackend for FileDiskBackend {
 
     fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
         for (off, len) in gpt_wipe_ranges(self.logical_sector_size, self.disk_size_bytes) {
-            sparse_zero_file(&self.file, &mut self.sparse, off, len, &self.cancel)
+            sparse_zero_file(&self.file, &mut self.sparse, off, len, Some(&self.cancel))
                 .context("zeroing partition table region")?;
         }
         self.flush()
@@ -784,7 +787,7 @@ impl RestoreTarget for FileRestoreTarget {
     fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
         self.check_cancel()?;
         let f = self.file_ref()?;
-        file_read_padded_at(f, offset, buf, &self.cancel)
+        file_read_padded_at(f, offset, buf, Some(&self.cancel))
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
@@ -800,7 +803,7 @@ impl RestoreTarget for FileRestoreTarget {
             .file
             .as_ref()
             .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("FileRestoreTarget not prepared")))?;
-        sparse_zero_file(f, &mut self.sparse, offset, len, &self.cancel)
+        sparse_zero_file(f, &mut self.sparse, offset, len, Some(&self.cancel))
     }
 
     fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
@@ -1082,6 +1085,64 @@ pub(crate) fn final_path_within_volume_guid(final_path: &str, volume_guid: &str)
     }
     let tail = &final_path[expected_root.len()..];
     !tail.contains('/') && !tail.split('\\').any(|seg| seg == "..")
+}
+
+#[cfg(any(windows, test))]
+const DEFAULT_TRIM_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RzatTrimGeometry {
+    pub(crate) granularity_bytes: u64,
+    pub(crate) alignment_bytes: u64,
+    pub(crate) max_bytes: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl RzatTrimGeometry {
+    pub(crate) fn aligned_interior(&self, offset: u64, len: u64) -> Option<(u64, u64)> {
+        let gran = self.granularity_bytes;
+        if len == 0 || gran == 0 {
+            return None;
+        }
+        let end = offset.checked_add(len)?;
+        if end <= self.alignment_bytes {
+            return None;
+        }
+        let trim_start = if offset <= self.alignment_bytes {
+            self.alignment_bytes
+        } else {
+            let rem = (offset - self.alignment_bytes) % gran;
+            if rem == 0 { offset } else { offset.checked_add(gran - rem)? }
+        };
+        let trim_end = end - ((end - self.alignment_bytes) % gran);
+        (trim_start < trim_end).then_some((trim_start, trim_end))
+    }
+
+    // Translates physical disk TRIM geometry into volume-relative coordinates for a single-extent
+    // partition starting at `part_start`, keeping `(part_start + v)` on physical granularity boundaries.
+    pub(crate) fn for_partition_offset(self, part_start: u64) -> Option<Self> {
+        let gran = self.granularity_bytes;
+        if gran == 0 {
+            return None;
+        }
+        let alignment_bytes = if part_start <= self.alignment_bytes {
+            self.alignment_bytes - part_start
+        } else {
+            let rem = (part_start - self.alignment_bytes) % gran;
+            if rem == 0 { 0 } else { gran - rem }
+        };
+        Some(Self { granularity_bytes: gran, alignment_bytes, max_bytes: self.max_bytes })
+    }
+
+    pub(crate) fn chunk_cap_bytes(&self) -> u64 {
+        if self.granularity_bytes == 0 {
+            return 0;
+        }
+        let default_cap = DEFAULT_TRIM_CHUNK_BYTES.max(self.granularity_bytes);
+        let raw_cap = self.max_bytes.map_or(default_cap, |m| m.min(default_cap));
+        (raw_cap / self.granularity_bytes) * self.granularity_bytes
+    }
 }
 
 #[cfg(test)]
@@ -1814,6 +1875,67 @@ mod tests {
             r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\VMs\disk.vhdx:ads",
         ] {
             assert!(normalize_win_file_path(rejected).is_err(), "expected rejection for {rejected:?}");
+        }
+    }
+
+    #[test]
+    fn rzat_trim_geometry_aligned_interior_and_partition_offset() {
+        let g2 = RzatTrimGeometry { granularity_bytes: 2 * ONE_MIB, alignment_bytes: 0, max_bytes: None };
+        assert_eq!(g2.aligned_interior(ONE_MIB, 10 * ONE_MIB), Some((2 * ONE_MIB, 10 * ONE_MIB)));
+        assert_eq!(g2.aligned_interior(ONE_MIB, 3 * ONE_MIB), Some((2 * ONE_MIB, 4 * ONE_MIB)));
+        assert_eq!(g2.aligned_interior(2 * ONE_MIB, 3 * ONE_MIB), Some((2 * ONE_MIB, 4 * ONE_MIB)));
+        assert_eq!(g2.aligned_interior(2 * ONE_MIB, 4 * ONE_MIB), Some((2 * ONE_MIB, 6 * ONE_MIB)));
+        assert_eq!(g2.aligned_interior(ONE_MIB, 2 * ONE_MIB), None);
+        assert_eq!(g2.aligned_interior(ONE_MIB, 65_536), None);
+
+        let g1_off =
+            RzatTrimGeometry { granularity_bytes: ONE_MIB, alignment_bytes: 4096, max_bytes: Some(4 * ONE_MIB) };
+        assert_eq!(g1_off.aligned_interior(0, 3 * ONE_MIB), Some((4096, 2 * ONE_MIB + 4096)));
+        assert_eq!(g1_off.aligned_interior(65_536, 2 * ONE_MIB), Some((ONE_MIB + 4096, 2 * ONE_MIB + 4096)));
+        assert_eq!(g1_off.aligned_interior(4096, ONE_MIB + 65_536), Some((4096, ONE_MIB + 4096)));
+        assert_eq!(g1_off.aligned_interior(0, 4096), None);
+        assert_eq!(g1_off.aligned_interior(0, ONE_MIB), None);
+        assert_eq!(g1_off.chunk_cap_bytes(), 4 * ONE_MIB);
+
+        assert_eq!(g2.aligned_interior(2 * ONE_MIB, 0), None);
+        assert_eq!(g2.aligned_interior(u64::MAX - 4096, 4096), None);
+        assert_eq!(g2.aligned_interior(u64::MAX - 4096, 8192), None);
+        let zero_gran = RzatTrimGeometry { granularity_bytes: 0, alignment_bytes: 0, max_bytes: None };
+        assert_eq!(zero_gran.aligned_interior(0, 4 * ONE_MIB), None);
+        assert_eq!(zero_gran.for_partition_offset(ONE_MIB), None);
+        assert_eq!(zero_gran.chunk_cap_bytes(), 0);
+
+        // Single-extent volume at odd-MiB `StartingOffset` (1 MiB) on a 2 MiB-granularity drive:
+        // volume `[0, 10 MiB)` maps to physical `[1, 11 MiB)` -> trims volume `[1, 9 MiB)` (physical `[2, 10 MiB)`).
+        let vol_odd = g2.for_partition_offset(ONE_MIB).unwrap();
+        assert_eq!(vol_odd.alignment_bytes, ONE_MIB);
+        assert_eq!(vol_odd.aligned_interior(0, 10 * ONE_MIB), Some((ONE_MIB, 9 * ONE_MIB)));
+        assert_eq!(vol_odd.aligned_interior(0, 2 * ONE_MIB), None);
+
+        // Legacy MBR LBA-63 partition start (32_256 bytes) on a 1 MiB-granularity drive.
+        let g1 = RzatTrimGeometry { granularity_bytes: ONE_MIB, alignment_bytes: 0, max_bytes: None };
+        let lba63 = 63 * 512;
+        let vol_mbr = g1.for_partition_offset(lba63).unwrap();
+        assert_eq!(vol_mbr.alignment_bytes, ONE_MIB - lba63);
+        assert_eq!(vol_mbr.aligned_interior(0, 3 * ONE_MIB), Some((ONE_MIB - lba63, 3 * ONE_MIB - lba63)));
+
+        // Equivalence invariant: volume-relative `aligned_interior` matches disk-relative shifted by `part_start`.
+        let g_hi_align = RzatTrimGeometry { granularity_bytes: ONE_MIB, alignment_bytes: 2 * ONE_MIB, max_bytes: None };
+        for geom in [g2, g1_off, g_hi_align] {
+            for part_start in [0, 4096, lba63, ONE_MIB, 2 * ONE_MIB, 3 * ONE_MIB + 65_536, 4 * ONE_MIB] {
+                let vgeom = geom.for_partition_offset(part_start).unwrap();
+                for (v, len) in
+                    [(0, 65_536), (0, ONE_MIB), (0, 5 * ONE_MIB), (65_536, 4 * ONE_MIB), (ONE_MIB, 3 * ONE_MIB + 4096)]
+                {
+                    let expected =
+                        geom.aligned_interior(part_start + v, len).map(|(s, e)| (s - part_start, e - part_start));
+                    assert_eq!(
+                        vgeom.aligned_interior(v, len),
+                        expected,
+                        "mismatch for geom={geom:?} part_start={part_start} v={v} len={len}"
+                    );
+                }
+            }
         }
     }
 }
