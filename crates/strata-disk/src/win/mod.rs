@@ -3,9 +3,9 @@
 //! WinRE-safe Windows raw-disk probing, partition-table manipulation, block restore target,
 //! and non-mutating post-restore OS boot repair (`MountedDevices` clear + `bcdboot`).
 //!
-//! Imports stay strictly within `kernel32.dll` and `advapi32.dll` so binaries linked against
-//! `strata-disk` run cleanly in unmodified Windows 11 Setup USB / WinRE with zero COM/WMI/GUI
-//! DLL dependencies.
+//! Imports stay strictly within `kernel32.dll`, `advapi32.dll`, and `ntdll.dll` so binaries linked
+//! against `strata-disk` run cleanly in unmodified Windows 11 Setup USB / WinRE with zero
+//! COM/WMI/GUI DLL dependencies.
 
 pub mod disk_target;
 pub mod post_restore;

@@ -84,6 +84,8 @@ const INITIAL_REG_SUBKEY_CHARS: usize = 256;
 const MAX_REG_STRING_RETRIES: usize = 4;
 const MAX_SECURITY_DESCRIPTOR_BYTES: usize = 65_536;
 const MAX_SECURITY_QUERY_RETRIES: usize = 3;
+// `TOKEN_USER` plus a max-size Win32 SID (`SECURITY_MAX_SID_SIZE` = 68 bytes) fits well under 4 KiB.
+const MAX_TOKEN_USER_BYTES: usize = 4_096;
 const MAX_REPARSE_HOPS: usize = 8;
 const MAX_TMP_CREATE_RETRIES: usize = 16;
 // Windows `winnt.h` `MAXIMUM_REPARSE_DATA_BUFFER_SIZE` (16 KiB NTFS reparse buffer limit).
@@ -93,10 +95,11 @@ const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
 const TRUSTED_INSTALLER_SUB_AUTHORITIES: [u32; 6] =
     [80, 956_008_885, 3_418_522_649, 1_831_038_044, 1_853_292_631, 2_271_478_464];
 
-// Windows WDK `wdm.h` `NtCreateFile` dispositions, create options, and `NtSetInformationFile` classes.
+// Windows WDK `wdm.h` `NtCreateFile` dispositions, `IO_STATUS_BLOCK.Information` values, create
+// options, and `NtSetInformationFile` classes.
 const FILE_OPEN: u32 = 0x0000_0001;
 const FILE_CREATE: u32 = 0x0000_0002;
-const FILE_OPEN_IF: u32 = 0x0000_0003;
+const FILE_CREATED: usize = 2;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -728,69 +731,94 @@ unsafe fn is_trusted_installer_sid(sid: PSID) -> bool {
     true
 }
 
+pub struct TokenUserSid {
+    // 8-byte aligned backing storage for `TOKEN_USER` and its trailing SID.
+    buf: Vec<u64>,
+}
+
+impl TokenUserSid {
+    pub fn query(token: &OwnedHandle) -> io::Result<Self> {
+        const _: () = assert!(align_of::<TOKEN_USER>() <= align_of::<u64>());
+
+        let mut needed = 0u32;
+        // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
+        let ok = unsafe { GetTokenInformation(token.as_raw(), TokenUser, null_mut(), 0, &mut needed) };
+        if ok != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GetTokenInformation(TokenUser) unexpectedly succeeded with zero-length buffer",
+            ));
+        }
+        let err = last_win32_error();
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return Err(win32_io_error(err));
+        }
+        let needed_usize = needed as usize;
+        if needed_usize < size_of::<TOKEN_USER>() || needed_usize > MAX_TOKEN_USER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("TokenUser buffer size {needed} out of bounds"),
+            ));
+        }
+
+        let mut buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
+        let buf_bytes = buf.len() * size_of::<u64>();
+        let mut ret_len = 0u32;
+        // SAFETY: `token` is open with `TOKEN_QUERY` and `buf` is 8-byte aligned and writable for `buf_bytes`.
+        if unsafe {
+            GetTokenInformation(token.as_raw(), TokenUser, buf.as_mut_ptr().cast(), buf_bytes as u32, &mut ret_len)
+        } == 0
+        {
+            return Err(last_os_error());
+        }
+        if (ret_len as usize) < size_of::<TOKEN_USER>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("GetTokenInformation(TokenUser) returned truncated size {ret_len}"),
+            ));
+        }
+        let user = Self { buf };
+        let sid = user.sid();
+        if sid.is_null() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "TokenUser returned null user SID"));
+        }
+        // SAFETY: `sid` was checked non-null and points inside live `user.buf`.
+        if unsafe { IsValidSid(sid) } == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "TokenUser returned invalid user SID"));
+        }
+        Ok(user)
+    }
+
+    pub fn query_current_process() -> io::Result<Self> {
+        let token = open_process_token_io(None, TOKEN_QUERY)?;
+        Self::query(&token)
+    }
+
+    fn sid(&self) -> PSID {
+        // SAFETY: `self.buf` is 8-byte aligned (`>= align_of::<TOKEN_USER>()`) and holds at least
+        // `size_of::<TOKEN_USER>()` bytes initialized by `GetTokenInformation(TokenUser)`.
+        unsafe { (*self.buf.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+
+    pub fn is_local_system(&self) -> bool {
+        // SAFETY: `Self::query` verified `self.sid()` is non-null and valid inside live `self.buf`.
+        unsafe { IsWellKnownSid(self.sid(), WinLocalSystemSid) != 0 }
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        // SAFETY: Both `TokenUserSid` values remain live and `Self::query` validated both SIDs.
+        unsafe { EqualSid(self.sid(), other.sid()) != 0 }
+    }
+}
+
 /// # Safety
 ///
 /// `owner_sid` must be a valid non-null Win32 `SID` (`IsValidSid(owner_sid) != 0`) backed by live memory.
 unsafe fn is_current_process_user_sid(owner_sid: PSID) -> io::Result<bool> {
-    const _: () = assert!(align_of::<TOKEN_USER>() <= align_of::<u64>());
-
-    // SAFETY: `GetCurrentProcess` has no preconditions and returns the current process pseudo-handle.
-    let proc_h = unsafe { GetCurrentProcess() };
-    let mut raw_token: HANDLE = null_mut();
-    // SAFETY: `proc_h` is the current process pseudo-handle and `raw_token` is a writable out-pointer.
-    if unsafe { OpenProcessToken(proc_h, TOKEN_QUERY, &mut raw_token) } == 0 {
-        return Err(last_os_error());
-    }
-    // SAFETY: `OpenProcessToken` succeeded and returned a newly owned token handle.
-    let token = unsafe { OwnedHandle::from_raw(raw_token) }
-        .ok_or_else(|| io::Error::other("OpenProcessToken returned null handle"))?;
-
-    let mut needed = 0u32;
-    // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
-    let ok = unsafe { GetTokenInformation(token.as_raw(), TokenUser, null_mut(), 0, &mut needed) };
-    if ok != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "GetTokenInformation(TokenUser) unexpectedly succeeded with zero-length buffer",
-        ));
-    }
-    let err = last_win32_error();
-    if err != ERROR_INSUFFICIENT_BUFFER {
-        return Err(win32_io_error(err));
-    }
-    if (needed as usize) < size_of::<TOKEN_USER>() || (needed as usize) > MAX_SECURITY_DESCRIPTOR_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("TokenUser buffer size {needed} out of bounds"),
-        ));
-    }
-
-    let mut tok_buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
-    let buf_bytes = tok_buf.len() * size_of::<u64>();
-    // SAFETY: `token` is open with `TOKEN_QUERY` and `tok_buf` is 8-byte aligned and writable for `buf_bytes`.
-    if unsafe {
-        GetTokenInformation(token.as_raw(), TokenUser, tok_buf.as_mut_ptr().cast(), buf_bytes as u32, &mut needed)
-    } == 0
-    {
-        return Err(last_os_error());
-    }
-    if (needed as usize) < size_of::<TOKEN_USER>() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("GetTokenInformation(TokenUser) returned truncated size {needed}"),
-        ));
-    }
-    // SAFETY: `tok_buf` is 8-byte aligned (`>= align_of::<TOKEN_USER>()`) and initialized with a valid `TOKEN_USER`.
-    let user_sid = unsafe { (*tok_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    if user_sid.is_null() {
-        return Ok(false);
-    }
-    // SAFETY: `user_sid` points inside live `tok_buf`.
-    if unsafe { IsValidSid(user_sid) } == 0 {
-        return Ok(false);
-    }
-    // SAFETY: Caller guarantees `owner_sid` is valid and live; `user_sid` was validated above inside live `tok_buf`.
-    Ok(unsafe { EqualSid(owner_sid, user_sid) } != 0)
+    let cur = TokenUserSid::query_current_process()?;
+    // SAFETY: Caller guarantees `owner_sid` is valid and live; `TokenUserSid::query_current_process`
+    // validated `cur.sid()` inside live `cur.buf`.
+    Ok(unsafe { EqualSid(owner_sid, cur.sid()) } != 0)
 }
 
 // `allow_trusted_installer` permits `NT SERVICE\TrustedInstaller` alongside `SYSTEM` and
@@ -1021,7 +1049,23 @@ fn validate_single_component(comp: &str) -> io::Result<()> {
     })
 }
 
-fn nt_create_component_status(
+// NT `IoSetShareAccess` only enforces `ShareAccess` (omitting `FILE_SHARE_DELETE` to prevent
+// concurrent directory rename/swap) when `DesiredAccess` includes a data right
+// (`FILE_LIST_DIRECTORY == FILE_READ_DATA`). Never use `DIR_FALLBACK_ACCESS` for leaf `VerifiedDir`
+// handles or non-admin-owned directories; only admin-owned intermediate traverse-only ancestors
+// may fall back, and only after immediate owner verification.
+const DIR_PIN_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE;
+const DIR_FALLBACK_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE;
+const DIR_PIN_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+const DIR_PIN_OPTS: u32 =
+    FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT;
+
+/// # Safety
+///
+/// `security_descriptor` must be null or point to a valid, properly aligned Win32
+/// `SECURITY_DESCRIPTOR` that remains live for the duration of the call.
+#[allow(clippy::too_many_arguments)]
+unsafe fn nt_create_component_with_sd(
     parent: &OwnedHandle,
     comp: &str,
     desired_access: u32,
@@ -1029,7 +1073,8 @@ fn nt_create_component_status(
     share_access: u32,
     create_disposition: u32,
     create_options: u32,
-) -> io::Result<Result<OwnedHandle, NTSTATUS>> {
+    security_descriptor: *const c_void,
+) -> io::Result<Result<(OwnedHandle, usize), NTSTATUS>> {
     validate_single_component(comp)?;
     let mut units: Vec<u16> = comp.encode_utf16().collect();
     let byte_len = units
@@ -1044,13 +1089,14 @@ fn nt_create_component_status(
         root_directory: parent.as_raw(),
         object_name: &raw const name,
         attributes: OBJ_CASE_INSENSITIVE,
-        security_descriptor: null(),
+        security_descriptor,
         security_quality_of_service: null(),
     };
     let mut iosb = IO_STATUS_BLOCK::default();
     let mut raw: HANDLE = null_mut();
     // SAFETY: `parent` is a valid open directory handle, `name.Buffer` points to live `units` for
-    // `byte_len` bytes, `oa` and `iosb` stay alive for the call, and no EA buffer is passed.
+    // `byte_len` bytes, `oa` and `iosb` stay alive for the call, caller guarantees
+    // `security_descriptor` is null or a valid live `SECURITY_DESCRIPTOR`, and no EA buffer is passed.
     let status = unsafe {
         NtCreateFile(
             &mut raw,
@@ -1072,7 +1118,31 @@ fn nt_create_component_status(
     // SAFETY: `NtCreateFile` returned `NT_SUCCESS(status)` and populated `raw` with an owned handle.
     let handle = unsafe { OwnedHandle::from_raw(raw) }
         .ok_or_else(|| io::Error::other("NtCreateFile succeeded with null handle"))?;
-    Ok(Ok(handle))
+    Ok(Ok((handle, iosb.Information)))
+}
+
+fn nt_create_component_status(
+    parent: &OwnedHandle,
+    comp: &str,
+    desired_access: u32,
+    file_attributes: u32,
+    share_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+) -> io::Result<Result<(OwnedHandle, usize), NTSTATUS>> {
+    // SAFETY: Passing null `security_descriptor` uses default NT security inheritance.
+    unsafe {
+        nt_create_component_with_sd(
+            parent,
+            comp,
+            desired_access,
+            file_attributes,
+            share_access,
+            create_disposition,
+            create_options,
+            null(),
+        )
+    }
 }
 
 fn open_volume_root_dir(root: &str, access: u32) -> io::Result<OwnedHandle> {
@@ -1090,36 +1160,87 @@ fn open_volume_root_dir(root: &str, access: u32) -> io::Result<OwnedHandle> {
     .map_err(win32_io_error)
 }
 
-fn open_child_dir_pinned(
+// Marks a freshly `FILE_CREATE`d handle for deletion on drop unless `disarm()` is called after
+// post-creation attribute, owner, reparse, and canonical-parent containment checks succeed.
+struct CreationGuard {
+    handle: Option<OwnedHandle>,
+    delete_on_drop: bool,
+}
+
+impl CreationGuard {
+    fn new(handle: OwnedHandle, created: bool) -> Self {
+        Self { handle: Some(handle), delete_on_drop: created }
+    }
+
+    fn handle(&self) -> &OwnedHandle {
+        self.handle.as_ref().expect("creation guard handle still owned")
+    }
+
+    fn disarm(mut self) -> OwnedHandle {
+        self.delete_on_drop = false;
+        self.handle.take().expect("creation guard handle still owned")
+    }
+}
+
+impl Drop for CreationGuard {
+    fn drop(&mut self) {
+        if self.delete_on_drop
+            && let Some(h) = self.handle.as_ref()
+        {
+            let _ = mark_handle_for_deletion(h);
+        }
+    }
+}
+
+struct OpenedChildDir {
+    handle: OwnedHandle,
+    used_fallback: bool,
+    created: bool,
+    // True when `FILE_CREATE` added `DELETE` solely for creation rollback (not requested in `extra_access`).
+    rollback_delete_added: bool,
+}
+
+/// # Safety
+///
+/// `create_sd` must be null or point to a valid, properly aligned Win32 `SECURITY_DESCRIPTOR`
+/// that remains live for the duration of the call.
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_child_dir_pinned(
     parent: &OwnedHandle,
+    parent_label: &str,
     comp: &str,
     create_missing: bool,
     extra_access: u32,
     allow_admin_traverse_fallback: bool,
+    create_sd: *const c_void,
     label: &str,
-) -> io::Result<(OwnedHandle, bool)> {
-    // NT `IoSetShareAccess` only enforces `ShareAccess` (omitting `FILE_SHARE_DELETE` to prevent
-    // concurrent directory rename/swap) when `DesiredAccess` includes a data right
-    // (`FILE_LIST_DIRECTORY == FILE_READ_DATA`). Never use `FALLBACK_ACCESS` for leaf `VerifiedDir`
-    // handles or non-admin-owned directories; only admin-owned intermediate traverse-only ancestors
-    // may fall back, and only after immediate owner verification.
-    const PIN_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE;
-    const FALLBACK_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE;
-    const DIR_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    const DIR_OPTS: u32 =
-        FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT;
-
-    let pin_access = PIN_ACCESS | extra_access;
+) -> io::Result<OpenedChildDir> {
+    let pin_access = DIR_PIN_ACCESS | extra_access;
     let allow_fallback = allow_admin_traverse_fallback && extra_access == 0;
 
-    // Try `FILE_OPEN` first so existing read-only ancestors never see `FILE_OPEN_IF`.
-    match nt_create_component_status(parent, comp, pin_access, 0, DIR_SHARE, FILE_OPEN, DIR_OPTS)? {
-        Ok(h) => return Ok((h, false)),
+    // Try `FILE_OPEN` first so existing directories never request `DELETE` or apply `create_sd`.
+    match nt_create_component_status(parent, comp, pin_access, 0, DIR_PIN_SHARE, FILE_OPEN, DIR_PIN_OPTS)? {
+        Ok((handle, _)) => {
+            return Ok(OpenedChildDir { handle, used_fallback: false, created: false, rollback_delete_added: false });
+        }
         Err(STATUS_ACCESS_DENIED) if allow_fallback => {
-            match nt_create_component_status(parent, comp, FALLBACK_ACCESS, 0, DIR_SHARE, FILE_OPEN, DIR_OPTS)? {
-                Ok(h) => {
-                    verify_handle_admin_owner(&h, true, label)?;
-                    return Ok((h, true));
+            match nt_create_component_status(
+                parent,
+                comp,
+                DIR_FALLBACK_ACCESS,
+                0,
+                DIR_PIN_SHARE,
+                FILE_OPEN,
+                DIR_PIN_OPTS,
+            )? {
+                Ok((handle, _)) => {
+                    verify_handle_admin_owner(&handle, true, label)?;
+                    return Ok(OpenedChildDir {
+                        handle,
+                        used_fallback: true,
+                        created: false,
+                        rollback_delete_added: false,
+                    });
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND) if create_missing => {}
                 Err(st) => return Err(ntstatus_to_io_error(st)),
@@ -1129,26 +1250,113 @@ fn open_child_dir_pinned(
         Err(st) => return Err(ntstatus_to_io_error(st)),
     }
 
-    match nt_create_component_status(
-        parent,
-        comp,
-        pin_access,
-        FILE_ATTRIBUTE_DIRECTORY,
-        DIR_SHARE,
-        FILE_OPEN_IF,
-        DIR_OPTS,
-    )? {
-        Ok(h) => Ok((h, false)),
+    ensure_dir_handle_not_reparse(parent, parent_label)?;
+
+    let rollback_delete_added = (extra_access & DELETE) == 0;
+    let create_share = if rollback_delete_added { FILE_SHARE_NONE } else { DIR_PIN_SHARE };
+    // SAFETY: Caller guarantees `create_sd` is null or a valid live `SECURITY_DESCRIPTOR`.
+    match unsafe {
+        nt_create_component_with_sd(
+            parent,
+            comp,
+            pin_access | DELETE,
+            FILE_ATTRIBUTE_DIRECTORY,
+            create_share,
+            FILE_CREATE,
+            DIR_PIN_OPTS,
+            create_sd,
+        )
+    }? {
+        Ok((handle, info)) => {
+            Ok(OpenedChildDir { handle, used_fallback: false, created: info == FILE_CREATED, rollback_delete_added })
+        }
+        Err(STATUS_OBJECT_NAME_COLLISION) => {
+            // A concurrent creator materialized `comp` between `FILE_OPEN` and `FILE_CREATE`;
+            // retry `FILE_OPEN` once without `DELETE` (`created = false`).
+            match nt_create_component_status(parent, comp, pin_access, 0, DIR_PIN_SHARE, FILE_OPEN, DIR_PIN_OPTS)? {
+                Ok((handle, _)) => {
+                    Ok(OpenedChildDir { handle, used_fallback: false, created: false, rollback_delete_added: false })
+                }
+                Err(STATUS_ACCESS_DENIED) if allow_fallback => {
+                    let (handle, _) = nt_create_component_status(
+                        parent,
+                        comp,
+                        DIR_FALLBACK_ACCESS,
+                        0,
+                        DIR_PIN_SHARE,
+                        FILE_OPEN,
+                        DIR_PIN_OPTS,
+                    )?
+                    .map_err(ntstatus_to_io_error)?;
+                    verify_handle_admin_owner(&handle, true, label)?;
+                    Ok(OpenedChildDir { handle, used_fallback: true, created: false, rollback_delete_added: false })
+                }
+                Err(st) => Err(ntstatus_to_io_error(st)),
+            }
+        }
         Err(STATUS_ACCESS_DENIED) if allow_fallback => {
-            // Open existing only (never create with `FALLBACK_ACCESS`) in case a racing creator
-            // materialized an admin-owned traverse-only ancestor between `FILE_OPEN` and `FILE_OPEN_IF`.
-            let h = nt_create_component_status(parent, comp, FALLBACK_ACCESS, 0, DIR_SHARE, FILE_OPEN, DIR_OPTS)?
-                .map_err(ntstatus_to_io_error)?;
-            verify_handle_admin_owner(&h, true, label)?;
-            Ok((h, true))
+            // Open existing only (never create with `DIR_FALLBACK_ACCESS`) in case a racing creator
+            // materialized an admin-owned traverse-only ancestor between `FILE_OPEN` and `FILE_CREATE`.
+            if let Ok((handle, _)) = nt_create_component_status(
+                parent,
+                comp,
+                DIR_FALLBACK_ACCESS,
+                0,
+                DIR_PIN_SHARE,
+                FILE_OPEN,
+                DIR_PIN_OPTS,
+            )? {
+                verify_handle_admin_owner(&handle, true, label)?;
+                Ok(OpenedChildDir { handle, used_fallback: true, created: false, rollback_delete_added: false })
+            } else {
+                Err(ntstatus_to_io_error(STATUS_ACCESS_DENIED))
+            }
         }
         Err(st) => Err(ntstatus_to_io_error(st)),
     }
+}
+
+// Re-opens a freshly created directory via `FILE_OPEN` without `DELETE` after dropping the
+// `FILE_CREATE` handle. NT `IoCheckShareAccess` rejects any non-`FILE_SHARE_DELETE` open (such as
+// `pnputil` or another `VerifiedDir` pin) whenever an open handle holds `DELETE` (`Deleters > 0`),
+// and `DuplicateHandle` shares the same `FILE_OBJECT` so closing and reopening is required to clear
+// `ShareAccess->Deleters` while retaining the non-`FILE_SHARE_DELETE` directory pin.
+fn reopen_verified_child_dir(
+    parent: &OwnedHandle,
+    parent_canon: &str,
+    comp: &str,
+    extra_access: u32,
+    require_strict_admin_owner: bool,
+    label: &str,
+) -> io::Result<(OwnedHandle, String)> {
+    let (handle, _) = nt_create_component_status(
+        parent,
+        comp,
+        DIR_PIN_ACCESS | extra_access,
+        0,
+        DIR_PIN_SHARE,
+        FILE_OPEN,
+        DIR_PIN_OPTS,
+    )?
+    .map_err(ntstatus_to_io_error)?;
+    let attrs = query_dir_attributes(&handle, label)?;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing reparse point / junction / symlink directory {label}"),
+        ));
+    }
+    if require_strict_admin_owner {
+        verify_handle_admin_owner(&handle, false, label)?;
+    }
+    let child_canon = final_path_matching_namespace(&handle, parent_canon, label)?;
+    if !final_path_matches_verified_parent(&child_canon, parent_canon, Some(comp)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: resolved path {child_canon:?} escapes verified parent {parent_canon:?}"),
+        ));
+    }
+    Ok((handle, child_canon))
 }
 
 fn query_dir_attributes(handle: &OwnedHandle, label: &str) -> io::Result<u32> {
@@ -1318,11 +1526,17 @@ fn resolve_win_local_path(path: &Path, allow_bare_root: bool, reject_trailing_se
     }
 }
 
-fn walk_dir_chain(
+/// # Safety
+///
+/// `create_sd` must be null or point to a valid, properly aligned Win32 `SECURITY_DESCRIPTOR`
+/// that remains live for the duration of the call.
+unsafe fn walk_dir_chain(
     target: &WinLocalPath,
     create_missing: bool,
     allow_leaf_reparse: bool,
     extra_leaf_access: u32,
+    require_admin_ancestors: bool,
+    create_sd: *const c_void,
     hops: usize,
 ) -> io::Result<VerifiedDir> {
     if hops > MAX_REPARSE_HOPS {
@@ -1340,6 +1554,10 @@ fn walk_dir_chain(
     let root_h = open_volume_root_dir(&target.root, root_access)?;
     let root_attrs = query_dir_attributes(&root_h, &target.root)?;
     let mut verified_count = 0usize;
+    if require_admin_ancestors {
+        verify_handle_admin_owner(&root_h, true, &target.root)?;
+        verified_count = 1;
+    }
     if (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         if target.components.is_empty() && !allow_leaf_reparse {
             return Err(io::Error::new(
@@ -1347,7 +1565,10 @@ fn walk_dir_chain(
                 format!("refusing volume root {} with reparse point", target.root),
             ));
         }
-        verify_handle_admin_owner(&root_h, true, &target.root)?;
+        if verified_count == 0 {
+            verify_handle_admin_owner(&root_h, true, &target.root)?;
+            verified_count = 1;
+        }
         let raw_buf = read_reparse_point_buffer(&root_h, &target.root)?;
         if matches!(parse_reparse_data_buffer(&raw_buf, &target.root, &[])?, ParsedReparsePoint::Redirect(_)) {
             return Err(io::Error::new(
@@ -1355,7 +1576,6 @@ fn walk_dir_chain(
                 format!("refusing volume root {} with redirecting reparse point", target.root),
             ));
         }
-        verified_count = 1;
     }
 
     let root_canon = canonical_local_dir_path(&root_h, &target.root)?;
@@ -1365,6 +1585,7 @@ fn walk_dir_chain(
     for (idx, comp) in target.components.iter().enumerate() {
         let is_last = idx + 1 == target.components.len();
         let allow_reparse = !is_last || allow_leaf_reparse;
+        let leaf_extra_access = if is_last { extra_leaf_access } else { 0 };
         let comp_path = if cur_comps.is_empty() {
             format!("{}{comp}", target.root)
         } else {
@@ -1372,32 +1593,48 @@ fn walk_dir_chain(
         };
 
         let (_, parent_h, parent_canon) = ancestors.last().expect("volume root handle always present");
-        let (dir_h, used_fallback) = open_child_dir_pinned(
-            parent_h,
-            comp,
-            create_missing,
-            if is_last { extra_leaf_access } else { 0 },
-            !is_last,
-            &comp_path,
-        )?;
-        let mut dir_owner_verified = used_fallback;
-        if used_fallback {
+        // SAFETY: Caller guarantees `create_sd` is null or a valid live `SECURITY_DESCRIPTOR`.
+        let opened = unsafe {
+            open_child_dir_pinned(
+                parent_h,
+                parent_canon,
+                comp,
+                create_missing,
+                leaf_extra_access,
+                !is_last,
+                create_sd,
+                &comp_path,
+            )
+        }?;
+        let dir_guard = CreationGuard::new(opened.handle, opened.created);
+        let mut dir_owner_verified = opened.used_fallback;
+        if opened.used_fallback {
             for (anc_path, anc_h, _) in &ancestors[verified_count..] {
                 verify_handle_admin_owner(anc_h, true, anc_path)?;
             }
             verified_count = ancestors.len();
         }
-        let attrs = query_dir_attributes(&dir_h, &comp_path)?;
+        let attrs = query_dir_attributes(dir_guard.handle(), &comp_path)?;
+
+        if require_admin_ancestors {
+            if opened.created {
+                verify_handle_admin_owner(dir_guard.handle(), false, &comp_path)?;
+                dir_owner_verified = true;
+            } else if !dir_owner_verified {
+                verify_handle_admin_owner(dir_guard.handle(), true, &comp_path)?;
+                dir_owner_verified = true;
+            }
+        }
 
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            if !allow_reparse {
+            if !allow_reparse || opened.created {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("refusing reparse point / junction / symlink directory {comp_path}"),
                 ));
             }
             if !dir_owner_verified {
-                verify_handle_admin_owner(&dir_h, true, &comp_path)?;
+                verify_handle_admin_owner(dir_guard.handle(), true, &comp_path)?;
                 dir_owner_verified = true;
             }
             for (anc_path, anc_h, _) in &ancestors[verified_count..] {
@@ -1405,35 +1642,73 @@ fn walk_dir_chain(
             }
             verified_count = ancestors.len();
 
-            let raw_buf = read_reparse_point_buffer(&dir_h, &comp_path)?;
+            let raw_buf = read_reparse_point_buffer(dir_guard.handle(), &comp_path)?;
             if let ParsedReparsePoint::Redirect(redirected) =
                 parse_reparse_data_buffer(&raw_buf, &target.root, &cur_comps)?
             {
                 // Drop pinned source handles before recursing so chained hops do not stack
                 // redundant ancestor pins; all source ancestors were already owner-verified.
-                drop(dir_h);
+                drop(dir_guard);
                 drop(ancestors);
                 if is_last {
-                    return walk_dir_chain(&redirected, false, allow_leaf_reparse, extra_leaf_access, hops + 1);
+                    // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
+                    return unsafe {
+                        walk_dir_chain(
+                            &redirected,
+                            false,
+                            allow_leaf_reparse,
+                            extra_leaf_access,
+                            require_admin_ancestors,
+                            null(),
+                            hops + 1,
+                        )
+                    };
                 }
-                let verified_target = walk_dir_chain(&redirected, false, true, 0, hops + 1)?;
+                // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
+                let verified_target =
+                    unsafe { walk_dir_chain(&redirected, false, true, 0, require_admin_ancestors, null(), hops + 1) }?;
                 let canon_str = verified_target.canonical_path().to_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "resolved reparse target is not valid UTF-8")
                 })?;
                 let mut next_target = parse_win_local_abs_path(canon_str, true)?;
                 drop(verified_target);
                 next_target.components.extend(target.components[idx + 1..].iter().cloned());
-                return walk_dir_chain(&next_target, create_missing, allow_leaf_reparse, extra_leaf_access, hops + 1);
+                // SAFETY: Caller guarantees `create_sd` is null or a valid live `SECURITY_DESCRIPTOR`.
+                return unsafe {
+                    walk_dir_chain(
+                        &next_target,
+                        create_missing,
+                        allow_leaf_reparse,
+                        extra_leaf_access,
+                        require_admin_ancestors,
+                        create_sd,
+                        hops + 1,
+                    )
+                };
             }
         }
 
-        let child_canon = final_path_matching_namespace(&dir_h, parent_canon, &comp_path)?;
+        let child_canon = final_path_matching_namespace(dir_guard.handle(), parent_canon, &comp_path)?;
         if !final_path_matches_verified_parent(&child_canon, parent_canon, Some(comp)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("refusing {comp_path}: resolved path {child_canon:?} escapes verified parent {parent_canon:?}"),
             ));
         }
+        let dir_h = dir_guard.disarm();
+        let (dir_h, child_canon) = if opened.rollback_delete_added {
+            drop(dir_h);
+            reopen_verified_child_dir(
+                parent_h,
+                parent_canon,
+                comp,
+                leaf_extra_access,
+                require_admin_ancestors,
+                &comp_path,
+            )?
+        } else {
+            (dir_h, child_canon)
+        };
         cur_comps.push(comp.clone());
         ancestors.push((comp_path, dir_h, child_canon));
         if dir_owner_verified {
@@ -1452,7 +1727,31 @@ pub fn open_verified_dir_with_access(
     extra_leaf_access: u32,
 ) -> io::Result<VerifiedDir> {
     let target = resolve_win_local_path(path, true, false)?;
-    walk_dir_chain(&target, create_missing, allow_leaf_reparse, extra_leaf_access, 0)
+    // SAFETY: Passing null `create_sd` uses default NT security inheritance.
+    unsafe { walk_dir_chain(&target, create_missing, allow_leaf_reparse, extra_leaf_access, false, null(), 0) }
+}
+
+/// Walks `path` from the volume root downward, requiring every existing directory component to be
+/// owned by `LocalSystem`, `BUILTIN\Administrators`, or `NT SERVICE\TrustedInstaller`, and every
+/// newly created directory component to be created with `create_sd` and owned strictly by
+/// `LocalSystem` or `BUILTIN\Administrators`.
+///
+/// # Safety
+///
+/// `create_sd` must be null or point to a valid, properly aligned Win32 `SECURITY_DESCRIPTOR`
+/// that remains live for the duration of the call (used in `OBJECT_ATTRIBUTES.SecurityDescriptor`
+/// when `create_missing` creates missing directory components).
+pub unsafe fn open_verified_dir_strict_admin(
+    path: &Path,
+    create_missing: bool,
+    allow_leaf_reparse: bool,
+    extra_leaf_access: u32,
+    create_sd: *mut c_void,
+) -> io::Result<VerifiedDir> {
+    let target = resolve_win_local_path(path, true, false)?;
+    let sd = if create_missing { create_sd.cast_const() } else { null() };
+    // SAFETY: Caller guarantees `create_sd` is null or a valid live `SECURITY_DESCRIPTOR`.
+    unsafe { walk_dir_chain(&target, create_missing, allow_leaf_reparse, extra_leaf_access, true, sd, 0) }
 }
 
 pub fn open_verified_dir(path: &Path, create_missing: bool, allow_leaf_reparse: bool) -> io::Result<VerifiedDir> {
@@ -1464,22 +1763,26 @@ pub fn open_verified_parent_and_leaf(path: &Path, create_missing: bool) -> io::R
     let leaf = parsed.components.pop().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no parent directory", path.display()))
     })?;
-    let parent = walk_dir_chain(&parsed, create_missing, true, 0, 0)?;
+    // SAFETY: Passing null `create_sd` uses default NT security inheritance.
+    let parent = unsafe { walk_dir_chain(&parsed, create_missing, true, 0, false, null(), 0) }?;
     Ok((parent, leaf))
 }
 
-fn ensure_parent_not_reparse(parent: &VerifiedDir) -> io::Result<()> {
-    let parent_str = verified_parent_str(parent)?;
+fn ensure_dir_handle_not_reparse(handle: &OwnedHandle, label: &str) -> io::Result<()> {
     // `ShareAccess` does not block `FILE_WRITE_ATTRIBUTES` / `FSCTL_SET_REPARSE_POINT` on an empty
     // directory, and `FILE_OPEN_REPARSE_POINT` only suppresses reparse on the final component, not
-    // on `RelatedFileObject` (`parent.handle()`).
-    if (query_dir_attributes(parent.handle(), parent_str)? & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    // on `RelatedFileObject`.
+    if (query_dir_attributes(handle, label)? & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("refusing reparse point on verified parent directory {parent_str:?}"),
+            format!("refusing reparse point on verified parent directory {label:?}"),
         ));
     }
     Ok(())
+}
+
+fn ensure_parent_not_reparse(parent: &VerifiedDir) -> io::Result<()> {
+    ensure_dir_handle_not_reparse(parent.handle(), verified_parent_str(parent)?)
 }
 
 pub fn open_regular_file_in_dir(
@@ -1491,34 +1794,74 @@ pub fn open_regular_file_in_dir(
     extra_options: u32,
 ) -> io::Result<OwnedHandle> {
     let parent_str = verified_parent_str(parent)?;
-    if create {
-        ensure_parent_not_reparse(parent)?;
-    }
     let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
     // `FILE_SYNCHRONOUS_IO_NONALERT` requires `SYNCHRONIZE` in `DesiredAccess`.
     let desired_access = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let file_attributes = if create { FILE_ATTRIBUTE_NORMAL } else { 0 };
-    let disposition = if create { FILE_OPEN_IF } else { FILE_OPEN };
     let options = FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | extra_options;
 
-    let handle = nt_create_component_status(
-        parent.handle(),
-        leaf,
-        desired_access,
-        file_attributes,
-        share,
-        disposition,
-        options,
-    )?
-    .map_err(ntstatus_to_io_error)?;
-    verify_regular_file_attrs(&handle, &label)?;
+    let (handle, created, rollback_delete_added) =
+        match nt_create_component_status(parent.handle(), leaf, desired_access, 0, share, FILE_OPEN, options)? {
+            Ok((h, _)) => (h, false, false),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) if create => {
+                ensure_parent_not_reparse(parent)?;
+                let added_delete = (access & DELETE) == 0;
+                let create_share = if added_delete { FILE_SHARE_NONE } else { share };
+                match nt_create_component_status(
+                    parent.handle(),
+                    leaf,
+                    desired_access | DELETE,
+                    FILE_ATTRIBUTE_NORMAL,
+                    create_share,
+                    FILE_CREATE,
+                    options,
+                )? {
+                    Ok((h, info)) => (h, info == FILE_CREATED, added_delete),
+                    Err(STATUS_OBJECT_NAME_COLLISION) => {
+                        let (h, _) = nt_create_component_status(
+                            parent.handle(),
+                            leaf,
+                            desired_access,
+                            0,
+                            share,
+                            FILE_OPEN,
+                            options,
+                        )?
+                        .map_err(ntstatus_to_io_error)?;
+                        (h, false, false)
+                    }
+                    Err(st) => return Err(ntstatus_to_io_error(st)),
+                }
+            }
+            Err(st) => return Err(ntstatus_to_io_error(st)),
+        };
 
-    let final_path = final_path_matching_namespace(&handle, parent_str, &label)?;
+    let guard = CreationGuard::new(handle, created);
+    verify_regular_file_attrs(guard.handle(), &label)?;
+
+    let final_path = final_path_matching_namespace(guard.handle(), parent_str, &label)?;
     if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing {label}: resolved path {final_path:?} escapes verified parent {parent_str:?}"),
         ));
+    }
+    let handle = guard.disarm();
+    if rollback_delete_added {
+        // Release `DELETE` (`ShareAccess->Deleters`) and `FILE_SHARE_NONE` before returning so the
+        // caller's requested `access` and `share` contract is preserved under `IoCheckShareAccess`.
+        drop(handle);
+        let (reopened, _) =
+            nt_create_component_status(parent.handle(), leaf, desired_access, 0, share, FILE_OPEN, options)?
+                .map_err(ntstatus_to_io_error)?;
+        verify_regular_file_attrs(&reopened, &label)?;
+        let reopened_path = final_path_matching_namespace(&reopened, parent_str, &label)?;
+        if !final_path_matches_verified_parent(&reopened_path, parent_str, Some(leaf)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing {label}: resolved path {reopened_path:?} escapes verified parent {parent_str:?}"),
+            ));
+        }
+        return Ok(reopened);
     }
     Ok(handle)
 }
@@ -1529,50 +1872,70 @@ pub fn open_regular_file_in_dir(
 pub fn open_child_dir_no_follow(parent: &VerifiedDir, leaf: &str) -> io::Result<OwnedHandle> {
     let parent_str = verified_parent_str(parent)?;
     let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
-    let (handle, _) = open_child_dir_pinned(parent.handle(), leaf, false, 0, false, &label)?;
-    query_dir_attributes(&handle, &label)?;
-    let final_path = final_path_matching_namespace(&handle, parent_str, &label)?;
+    // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
+    let opened = unsafe { open_child_dir_pinned(parent.handle(), parent_str, leaf, false, 0, false, null(), &label) }?;
+    query_dir_attributes(&opened.handle, &label)?;
+    let final_path = final_path_matching_namespace(&opened.handle, parent_str, &label)?;
     if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing {label}: resolved path {final_path:?} escapes verified parent {parent_str:?}"),
         ));
     }
-    Ok(handle)
+    Ok(opened.handle)
 }
 
 /// Opens or creates a non-reparse child subdirectory purely handle-relative under `parent` and
-/// returns it as a pinned `VerifiedDir` (refusing any reparse point on `leaf`).
-pub fn open_child_dir_pinned_in_dir(parent: &VerifiedDir, leaf: &str, create_missing: bool) -> io::Result<VerifiedDir> {
+/// returns it as a pinned `VerifiedDir` with `extra_access` merged into `DesiredAccess`
+/// (refusing any reparse point on `leaf`).
+pub fn open_child_dir_pinned_in_dir_with_access(
+    parent: &VerifiedDir,
+    leaf: &str,
+    create_missing: bool,
+    extra_access: u32,
+) -> io::Result<VerifiedDir> {
     let parent_str = verified_parent_str(parent)?;
-    if create_missing {
-        ensure_parent_not_reparse(parent)?;
-    }
     let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
-    let (handle, _) = open_child_dir_pinned(parent.handle(), leaf, create_missing, 0, false, &label)?;
-    let attrs = query_dir_attributes(&handle, &label)?;
+    // SAFETY: Passing null `create_sd` uses default NT security inheritance.
+    let opened = unsafe {
+        open_child_dir_pinned(parent.handle(), parent_str, leaf, create_missing, extra_access, false, null(), &label)
+    }?;
+    let guard = CreationGuard::new(opened.handle, opened.created);
+    let attrs = query_dir_attributes(guard.handle(), &label)?;
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing reparse point / junction / symlink directory {label}"),
         ));
     }
-    let final_path = final_path_matching_namespace(&handle, parent_str, &label)?;
+    let final_path = final_path_matching_namespace(guard.handle(), parent_str, &label)?;
     if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing {label}: resolved path {final_path:?} escapes verified parent {parent_str:?}"),
         ));
     }
+    let handle = guard.disarm();
+    if opened.rollback_delete_added {
+        drop(handle);
+        let (reopened_h, reopened_path) =
+            reopen_verified_child_dir(parent.handle(), parent_str, leaf, extra_access, false, &label)?;
+        return Ok(VerifiedDir { handle: reopened_h, canonical_path: PathBuf::from(reopened_path) });
+    }
     Ok(VerifiedDir { handle, canonical_path: PathBuf::from(final_path) })
+}
+
+pub fn open_child_dir_pinned_in_dir(parent: &VerifiedDir, leaf: &str, create_missing: bool) -> io::Result<VerifiedDir> {
+    open_child_dir_pinned_in_dir_with_access(parent, leaf, create_missing, 0)
 }
 
 /// # Safety
 ///
-/// `handle` must be a valid open Win32 file handle granted `DELETE` access.
+/// `handle` must be a valid open Win32 kernel handle.
 unsafe fn mark_raw_handle_for_deletion(handle: HANDLE) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: Caller guarantees `handle` is open with `DELETE`; `info` matches `FileDispositionInfo`.
+    // SAFETY: Caller guarantees `handle` is a valid open kernel handle and `info` matches
+    // `FileDispositionInfo` (the kernel returns an error if `handle` lacks `DELETE`).
     if unsafe {
         SetFileInformationByHandle(
             handle,
@@ -1585,6 +1948,11 @@ unsafe fn mark_raw_handle_for_deletion(handle: HANDLE) -> io::Result<()> {
         return Err(last_os_error());
     }
     Ok(())
+}
+
+pub fn mark_handle_for_deletion(handle: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `handle` is a valid open `OwnedHandle`.
+    unsafe { mark_raw_handle_for_deletion(handle.as_raw()) }
 }
 
 /// # Safety
@@ -1644,8 +2012,7 @@ unsafe fn rename_handle_in_dir(handle: HANDLE, parent: &VerifiedDir, leaf: &str)
 pub fn delete_regular_file_in_dir(parent: &VerifiedDir, leaf: &str) -> io::Result<()> {
     let handle = open_regular_file_in_dir(parent, leaf, DELETE, FILE_SHARE_ALL, false, 0)?;
     // Mark for deletion only after verifying `handle` is a regular non-reparse disk file inside `parent`.
-    // SAFETY: `handle` was opened with `DELETE` access above and stays open until return.
-    unsafe { mark_raw_handle_for_deletion(handle.as_raw()) }
+    mark_handle_for_deletion(&handle)
 }
 
 struct TempFileCleanup {
@@ -1686,7 +2053,7 @@ fn atomic_stage_and_rename_in_dir(
             FILE_CREATE,
             FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
         )? {
-            Ok(h) => {
+            Ok((h, _)) => {
                 created = Some((h, tmp_name));
                 break;
             }
@@ -1777,7 +2144,7 @@ pub fn open_non_reparse_file_under_root(
     for comp in components {
         walked.push('\\');
         walked.push_str(comp);
-        let next_h = nt_create_component_status(
+        let (next_h, _) = nt_create_component_status(
             &cur_h,
             comp,
             FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
@@ -1801,7 +2168,7 @@ pub fn open_non_reparse_file_under_root(
     walked.push_str(leaf);
     let sync_bit =
         if (extra_options & (FILE_SYNCHRONOUS_IO_NONALERT | FILE_SYNCHRONOUS_IO_ALERT)) != 0 { SYNCHRONIZE } else { 0 };
-    let leaf_h = nt_create_component_status(
+    let (leaf_h, _) = nt_create_component_status(
         &cur_h,
         leaf,
         access | FILE_READ_ATTRIBUTES | sync_bit,
@@ -2391,7 +2758,7 @@ pub fn win32_io_error(code: u32) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
 }
 
-pub fn open_process_token(process: Option<&OwnedHandle>, access: u32) -> anyhow::Result<OwnedHandle> {
+fn open_process_token_io(process: Option<&OwnedHandle>, access: u32) -> io::Result<OwnedHandle> {
     let proc_h = match process {
         Some(h) => h.as_raw(),
         // SAFETY: `GetCurrentProcess` has no preconditions and returns the current process pseudo-handle.
@@ -2400,10 +2767,14 @@ pub fn open_process_token(process: Option<&OwnedHandle>, access: u32) -> anyhow:
     let mut raw_token: HANDLE = null_mut();
     // SAFETY: `proc_h` is a valid process handle and `raw_token` is a writable out-pointer.
     if unsafe { OpenProcessToken(proc_h, access, &mut raw_token) } == 0 {
-        return Err(last_os_error()).context("OpenProcessToken");
+        return Err(last_os_error());
     }
     // SAFETY: `OpenProcessToken` succeeded and returned a newly owned token handle.
-    unsafe { OwnedHandle::from_raw(raw_token) }.context("OpenProcessToken returned null handle")
+    unsafe { OwnedHandle::from_raw(raw_token) }.ok_or_else(|| io::Error::other("OpenProcessToken returned null handle"))
+}
+
+pub fn open_process_token(process: Option<&OwnedHandle>, access: u32) -> anyhow::Result<OwnedHandle> {
+    open_process_token_io(process, access).context("OpenProcessToken")
 }
 
 pub fn enable_privilege(token: &OwnedHandle, name: &str) -> anyhow::Result<()> {
