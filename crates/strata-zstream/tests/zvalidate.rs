@@ -36,6 +36,11 @@ fn exit_codes_under_seccomp() {
     assert_eq!(code, Some(0), "stderr: {stderr}");
     assert_eq!(stdout, s);
 
+    let (code, stdout, stderr) = run_zvalidate(&["--fromguid", "0", "--toguid", "77", "--require-raw"], &s);
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("raw encrypted stream"), "stderr: {stderr}");
+
     let (code, _, _) = run_zvalidate(&["--fromguid", "0"], &s[..s.len() / 2]);
     assert_eq!(code, Some(2));
 

@@ -718,7 +718,7 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
     let (refs, tombs, lengths, resume, start_bytes) = start;
     let mut apply = Apply { objects: fake.load(&refs)?, refs, dirty: BTreeSet::new(), tombs, lengths, resume };
 
-    let mut v = Validator::new(Expect { fromguid, toguid: None, allow_raw: true });
+    let mut v = Validator::new(Expect { fromguid, toguid: None, allow_raw: true, require_raw: false });
     let mut validated = Vec::new();
     let mut pending = Vec::new();
     v.push(&first, &mut validated).map_err(|e| ZfsError::Failed(format!("receive: {e}")))?;
@@ -820,7 +820,7 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
         for (k, val) in &opts.props {
             d.props.insert(k.clone(), val.clone());
         }
-        if raw && fromguid == 0 {
+        if raw && (fromguid == 0 || opts.origin.is_some()) {
             d.props.entry("encryption".to_string()).or_insert_with(|| "aes-256-gcm".to_string());
         }
         d.snaps.push(FSnap {
@@ -864,6 +864,9 @@ fn fake_prop_value(st: &State, ds: &str, prop: &str) -> Result<Option<String>> {
         }),
         "type" => Some(if d.kind == DsType::Volume { "volume" } else { "filesystem" }.to_string()),
         "mounted" => (d.kind == DsType::Filesystem).then(|| if d.mounted { "yes" } else { "no" }.into()),
+        "canmount" => {
+            (d.kind == DsType::Filesystem).then(|| d.props.get("canmount").map_or("on", String::as_str).to_string())
+        }
         "origin" => d.origin.clone(),
         "encryption" => Some(st.inherited_prop(ds, "encryption").unwrap_or("off").to_string()),
         "encryptionroot" => st.encryption_root(ds).map(str::to_string),
@@ -984,8 +987,7 @@ impl Zfs for Fake {
             for (k, v) in props {
                 d.props.insert(k.to_string(), v.to_string());
             }
-            let canmount =
-                d.props.get("canmount").map(String::as_str).or_else(|| st.inherited_prop(parent, "canmount"));
+            let canmount = d.props.get("canmount").map(String::as_str);
             let mountpoint =
                 d.props.get("mountpoint").map(String::as_str).or_else(|| st.inherited_prop(parent, "mountpoint"));
             d.mounted = !matches!(canmount, Some("off" | "noauto")) && mountpoint != Some("none");
@@ -1234,6 +1236,9 @@ impl Zfs for Fake {
     }
 
     fn inherit(&self, ds: &str, prop: &str) -> Result<()> {
+        if prop == "canmount" {
+            return Err(ZfsError::Failed("'canmount' property cannot be inherited".into()));
+        }
         self.with(|st| {
             st.ds_mut(ds)?.props.remove(prop);
             Ok(())
@@ -1359,8 +1364,7 @@ impl Zfs for Fake {
             for (k, v) in props {
                 d.props.insert(k.to_string(), v.to_string());
             }
-            let canmount =
-                d.props.get("canmount").map(String::as_str).or_else(|| st.inherited_prop(parent, "canmount"));
+            let canmount = d.props.get("canmount").map(String::as_str);
             let mountpoint =
                 d.props.get("mountpoint").map(String::as_str).or_else(|| st.inherited_prop(parent, "mountpoint"));
             let readonly =
@@ -1945,5 +1949,20 @@ mod tests {
             vec![("tank/blk".into(), vec![Some("block".into())])]
         );
         assert!(z.dataset_dir("tank/blk").is_some());
+    }
+
+    #[test]
+    fn canmount_is_non_inheritable_and_defaults_to_on() {
+        let t = tempfile::tempdir().unwrap();
+        let z = Fake::open(t.path()).unwrap();
+        z.create_pool("tank").unwrap();
+        z.create("tank/parent", &[("canmount", "off")]).unwrap();
+        z.create("tank/parent/child", &[]).unwrap();
+        assert_eq!(z.get_prop("tank/parent", "canmount").unwrap().as_deref(), Some("off"));
+        assert_eq!(z.get_prop("tank/parent", "mounted").unwrap().as_deref(), Some("no"));
+        assert_eq!(z.get_prop("tank/parent/child", "canmount").unwrap().as_deref(), Some("on"));
+        assert_eq!(z.get_prop("tank/parent/child", "mounted").unwrap().as_deref(), Some("yes"));
+        let err = z.inherit("tank/parent/child", "canmount").unwrap_err();
+        assert!(err.to_string().contains("cannot be inherited"), "{err}");
     }
 }

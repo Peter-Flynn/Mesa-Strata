@@ -525,7 +525,15 @@ in
         client.succeed("journalctl -u strata-backup@secret.service | grep -q resuming")
         assert server.succeed("zfs get -H -o value receive_resume_token tank/strata/client/ds/secret").strip() == "-"
         client.succeed("strata restore secret latest --target rpool/secret-restored")
+        assert client.succeed("zfs get -H -o value mounted,setuid,devices,exec rpool/secret-restored").split() == [
+            "no",
+            "off",
+            "off",
+            "off",
+        ]
         client.succeed("echo strata-test-passphrase | zfs load-key rpool/secret-restored", "zfs mount rpool/secret-restored")
+        secret_opts = client.succeed("findmnt -no OPTIONS /rpool/secret-restored").strip().split(",")
+        assert {"nosuid", "nodev", "noexec"}.issubset(secret_opts), secret_opts
         client.succeed("diff -r /rpool/secret /rpool/secret-restored")
         assert (
             client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/secret-restored/f")
@@ -548,6 +556,9 @@ in
         assert rc == 1, f"expected checksum failure exit 1, got {rc}"
         rc, _ = server.execute(f"zfs send -w {ssnap} | strata-zvalidate --fromguid 0 > /dev/null")
         assert rc == 1, f"expected unauthorized raw stream exit 1, got {rc}"
+        rc, _ = server.execute("strata-zvalidate --fromguid 0 --require-raw < /tmp/good.zfs > /dev/null")
+        assert rc == 1, f"expected non-raw rejected under --require-raw exit 1, got {rc}"
+        server.succeed(f"zfs send -w {ssnap} | strata-zvalidate --fromguid 0 --require-raw > /dev/null")
         rc, _ = server.execute("printf 'not-a-zfs-stream' | strata-zvalidate --fromguid 0 > /tmp/bad.out")
         assert rc == 1, f"expected malformed header exit 1, got {rc}"
         server.succeed("test ! -s /tmp/bad.out")
@@ -575,6 +586,14 @@ in
         out = client.succeed("strata sources")
         assert "home" in out and "vol" in out, out
         client.succeed("strata restore home latest --target rpool/restored")
+        assert client.succeed("zfs get -H -o value mounted,setuid,devices,exec rpool/restored").split() == [
+            "yes",
+            "off",
+            "off",
+            "off",
+        ]
+        restored_opts = client.succeed("findmnt -no OPTIONS /rpool/restored").strip().split(",")
+        assert {"nosuid", "nodev", "noexec"}.issubset(restored_opts), restored_opts
         client.succeed("diff -r /rpool/home /rpool/restored")
         assert (
             client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/restored/b")
@@ -599,6 +618,7 @@ in
         client.succeed("diff -r /rpool/restored /rpool/home")
         old = client.succeed("zfs list -H -o name | grep '^rpool/home-strata-old-'").strip()
         assert client.succeed(f"zfs get -H -o value canmount {old}").strip() == "noauto"
+        assert client.succeed("zfs get -H -o value canmount,mounted rpool/home").split() == ["on", "yes"]
         assert client.succeed("zfs get -H -o value com.example:tag rpool/home").strip() == "kept"
         assert "user strata" in client.succeed("zfs allow rpool/home")
         client.succeed(f"zfs destroy -r {old}")
@@ -1039,8 +1059,14 @@ in
         # Non-raw backup under an encrypted server root must restore as plain unencrypted (no load-key).
         client.succeed("strata restore home latest --target rpool/home-encsrv")
         assert client.succeed("zfs get -H -o value encryption rpool/home-encsrv").strip() == "off"
-        if client.succeed("zfs get -H -o value mounted rpool/home-encsrv").strip() != "yes":
-            client.succeed("zfs mount rpool/home-encsrv")
+        assert client.succeed("zfs get -H -o value mounted,setuid,devices,exec rpool/home-encsrv").split() == [
+            "yes",
+            "off",
+            "off",
+            "off",
+        ]
+        encsrv_opts = client.succeed("findmnt -no OPTIONS /rpool/home-encsrv").strip().split(",")
+        assert {"nosuid", "nodev", "noexec"}.issubset(encsrv_opts), encsrv_opts
         client.succeed("diff -r /rpool/home /rpool/home-encsrv")
         assert (
             client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/home-encsrv/b")
@@ -1051,11 +1077,19 @@ in
         client.succeed("strata restore secret latest --target rpool/secret-encsrv")
         assert client.succeed("zfs get -H -o value encryption rpool/secret-encsrv").strip() != "off"
         assert client.succeed("zfs get -H -o value keystatus rpool/secret-encsrv").strip() == "unavailable"
+        assert client.succeed("zfs get -H -o value mounted,setuid,devices,exec rpool/secret-encsrv").split() == [
+            "no",
+            "off",
+            "off",
+            "off",
+        ]
         client.succeed(
             "echo strata-test-passphrase | zfs load-key rpool/secret-encsrv",
             "zfs mount rpool/secret-encsrv",
             "diff -r /rpool/secret /rpool/secret-encsrv",
         )
+        secret_encsrv_opts = client.succeed("findmnt -no OPTIONS /rpool/secret-encsrv").strip().split(",")
+        assert {"nosuid", "nodev", "noexec"}.issubset(secret_encsrv_opts), secret_encsrv_opts
         assert (
             client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/secret-encsrv/f")
             == "b" * 9000

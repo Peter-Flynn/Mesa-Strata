@@ -3194,8 +3194,13 @@ impl Conn {
                 return err(ErrorCode::Internal, e.to_string());
             }
         };
-        let zopts =
-            ZValidateOpts { fromguid: expected_fromguid, toguid: expected_toguid, allow_raw, drop_to_nobody: false };
+        let zopts = ZValidateOpts {
+            fromguid: expected_fromguid,
+            toguid: expected_toguid,
+            allow_raw,
+            require_raw: false,
+            drop_to_nobody: false,
+        };
         let zval = match ZValidate::spawn(&zopts, pipe1_r, rx.stdin) {
             Ok(z) => z,
             Err(e) => {
@@ -5188,7 +5193,12 @@ mod tests {
                 drop(ro);
                 ro_t.join().unwrap();
 
-                let mut v = Validator::new(Expect { fromguid: 0, toguid: None, allow_raw: expect_raw });
+                let mut v = Validator::new(Expect {
+                    fromguid: 0,
+                    toguid: None,
+                    allow_raw: expect_raw,
+                    require_raw: expect_raw,
+                });
                 let mut validated = Vec::new();
                 v.push(&stream, &mut validated).unwrap();
                 let summary = v.finish().unwrap();

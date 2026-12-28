@@ -183,14 +183,18 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
         }
         return Ok(ds.to_string());
     }
-    if allow_raw {
-        eprintln!("{target} is encrypted: run `zfs load-key {target}` and `zfs mount {target}`");
-    } else if zfs.dataset_type(&target)? == DsType::Filesystem {
-        // Apply before mounting so untrusted staged restores never mount with setuid/devices/exec enabled;
-        // fail closed leaving `target` unmounted if setting properties fails.
+    if zfs.dataset_type(&target)? == DsType::Filesystem {
+        // Apply before mounting (and before raw users run `zfs load-key` + `zfs mount`) so
+        // untrusted staged restores never mount with setuid/devices/exec enabled; DSL properties
+        // do not require a loaded encryption key, and failure leaves `target` unmounted.
         zfs.set_props(&target, &[("setuid", "off"), ("devices", "off"), ("exec", "off")])
             .with_context(|| format!("hardening mount properties on {target}"))?;
-        mount_if_mountable(zfs, &target)?;
+        if !allow_raw {
+            mount_if_mountable(zfs, &target)?;
+        }
+    }
+    if allow_raw {
+        eprintln!("{target} is encrypted: run `zfs load-key {target}` and `zfs mount {target}`");
     }
     Ok(target)
 }
@@ -265,6 +269,7 @@ fn receive(
         fromguid: base.map_or(0, |b| b.0.guid),
         toguid: Some(s.guid),
         allow_raw,
+        require_raw: allow_raw,
         drop_to_nobody: true,
     };
     let zval = strata_zfs::ZValidate::spawn(&zopts, pipe1_r, rx.stdin).context("spawning strata-zvalidate")?;
@@ -345,17 +350,27 @@ struct ReplaceReport {
     mount_err: Option<anyhow::Error>,
 }
 
-/// Swaps the restored `target` into `ds`'s place. Order: verify matching dataset types, snapshot
-/// `ds`'s local properties and `zfs allow` delegations, unmount `ds` only if currently mounted (a
-/// busy dataset aborts here before any mutation), mark `ds` `canmount=noauto`, rename `ds` aside
-/// to `old`, rename `target` into `ds`, promote `ds` if `target` was an incremental clone of `ds`
-/// (so `ds` owns shared history and `zfs destroy -r <old>` succeeds), re-apply `zfs allow`
-/// delegations onto `ds` (rolling back cleanly on failure), hold `canmount=noauto` on filesystems
-/// across the entire property-carry loop so `zfs set mountpoint=...` never auto-mounts before
-/// `exec=off`/`setuid=off`/etc. are applied, restore `canmount`, then mount `ds` once via
-/// `mount_if_mountable` when `was_mounted && !raw` (deferring any mount error so `rebase()`
-/// always runs first).
+/// Swaps the restored `target` into `ds`'s place. Order: verify `target` is encrypted when `raw`,
+/// verify matching dataset types, snapshot `ds`'s local properties, effective `canmount`, and
+/// `zfs allow` delegations, unmount `ds` only if currently mounted (a busy dataset aborts here
+/// before any mutation), mark `ds` `canmount=noauto`, rename `ds` aside to `old`, rename `target`
+/// into `ds`, promote `ds` if `target` was an incremental clone of `ds` (so `ds` owns shared
+/// history and `zfs destroy -r <old>` succeeds), re-apply `zfs allow` delegations onto `ds`
+/// (rolling back cleanly on failure), hold `canmount=noauto` on filesystems across the entire
+/// property-carry loop so `zfs set mountpoint=...` never auto-mounts before
+/// `exec=off`/`setuid=off`/etc. are applied, restore `canmount` via `zfs set`, then mount `ds`
+/// once via `mount_if_mountable` when `was_mounted && !raw` (deferring any mount error so
+/// `rebase()` always runs first).
 fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyhow::Result<ReplaceReport> {
+    if raw {
+        let enc = zfs.get_prop(target, "encryption")?;
+        if !enc.as_deref().is_some_and(|e| e != "off") {
+            bail!(
+                "refusing to replace {ds} with unencrypted {target} (encryption={}); nothing was changed",
+                enc.as_deref().unwrap_or("none")
+            );
+        }
+    }
     if !zfs.exists(ds)? {
         zfs.rename(target, ds)?;
         let mount_err =
@@ -381,6 +396,8 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyho
     let delegations = zfs.local_allows(ds)?;
     let is_fs = ds_type == DsType::Filesystem;
     let was_mounted = is_fs && zfs.get_prop(ds, "mounted")?.as_deref() == Some("yes");
+    let orig_canmount =
+        if is_fs { zfs.get_prop(ds, "canmount")?.unwrap_or_else(|| "on".into()) } else { String::new() };
     let ds_snap_prefix = format!("{ds}@");
     let clone_of_ds = zfs.get_prop(target, "origin")?.is_some_and(|o| o.starts_with(&ds_snap_prefix));
     if was_mounted {
@@ -399,11 +416,7 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyho
             let _ = zfs.rename(&old, ds);
         }
         if is_fs {
-            if let Some((_, canmount)) = props.iter().find(|(k, _)| k == "canmount") {
-                let _ = zfs.set_props(ds, &[("canmount", canmount)]);
-            } else {
-                let _ = zfs.inherit(ds, "canmount");
-            }
+            let _ = zfs.set_props(ds, &[("canmount", &orig_canmount)]);
             if was_mounted {
                 let _ = zfs.mount(ds);
             }
@@ -432,7 +445,6 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyho
         }
     }
     let mut failed = Vec::new();
-    let orig_canmount = props.iter().find(|(k, _)| k == "canmount").map(|(_, v)| v.as_str());
     let temp_noauto = is_fs;
     if temp_noauto {
         // Hold `canmount=noauto` across the entire property-carry loop so `zfs set mountpoint=...`
@@ -446,13 +458,11 @@ fn replace(zfs: &dyn Zfs, ds: &str, target: &str, yes: bool, raw: bool) -> anyho
             failed.push(format!("{k}={v} ({e})"));
         }
     }
-    if temp_noauto {
-        if let Some(v) = orig_canmount {
-            if let Err(e) = zfs.set_props(ds, &[("canmount", v)]) {
-                failed.push(format!("canmount={v} ({e})"));
-            }
-        } else if let Err(e) = zfs.inherit(ds, "canmount") {
-            failed.push(format!("inherit canmount ({e})"));
+    if temp_noauto && orig_canmount != "noauto" {
+        // `canmount` is non-inheritable in OpenZFS (`zfs inherit canmount` exits 1), and setting
+        // `canmount=on` on an unmounted dataset does not auto-mount it (OpenZFS `zfs_prop_set_list`).
+        if let Err(e) = zfs.set_props(ds, &[("canmount", &orig_canmount)]) {
+            failed.push(format!("canmount={orig_canmount} ({e})"));
         }
     }
     let mount_err = if was_mounted && !raw { mount_if_mountable(zfs, ds).err() } else { None };
@@ -470,6 +480,8 @@ mod tests {
 
     #[test]
     fn restore_validates_target_and_replace_restores_canmount_without_mounting() {
+        use strata_zfs::{WrappedZfs, ZfsError, ZfsWrap};
+
         let dir = tempfile::tempdir().unwrap();
         let z = Fake::open(dir.path()).unwrap();
         z.create_pool("rpool").unwrap();
@@ -478,13 +490,13 @@ mod tests {
         z.create("rpool/home-restore-g1", &[]).unwrap();
         z.unmount("rpool/home-restore-g1").unwrap();
 
-        // Inherited `canmount` (not set locally) must stay inherited (not stuck at `noauto`)
-        // and dataset must remain unmounted after replace.
+        // Default `canmount` (unset locally) must be restored to `on` via `zfs set` (never `inherit`)
+        // while keeping an unmounted dataset unmounted.
         let rep = replace(&z, "rpool/home", "rpool/home-restore-g1", true, false).unwrap();
         assert!(rep.not_carried.is_empty(), "{:?}", rep.not_carried);
         assert!(rep.mount_err.is_none());
         assert_eq!(z.get_prop("rpool/home", "mounted").unwrap().as_deref(), Some("no"));
-        assert!(!z.local_props("rpool/home").unwrap().iter().any(|(k, _)| k == "canmount"));
+        assert_eq!(z.get_prop("rpool/home", "canmount").unwrap().as_deref(), Some("on"));
         assert_eq!(z.get_prop("rpool/home", "mountpoint").unwrap().as_deref(), Some("/mnt/home"));
 
         // Mounted filesystem with explicit `canmount=on` and `exec=off` carries all props
@@ -499,6 +511,52 @@ mod tests {
         assert_eq!(z.get_prop("rpool/app", "mounted").unwrap().as_deref(), Some("yes"));
         assert_eq!(z.get_prop("rpool/app", "canmount").unwrap().as_deref(), Some("on"));
         assert_eq!(z.get_prop("rpool/app", "exec").unwrap().as_deref(), Some("off"));
+
+        // Raw encrypted filesystem with default `canmount=on`: restores `canmount=on` without mounting,
+        // and refuses an unencrypted target without mutating `ds`.
+        z.create("rpool/enc", &[("encryption", "aes-256-gcm"), ("mountpoint", "/mnt/enc")]).unwrap();
+        z.mount("rpool/enc").unwrap();
+        z.create("rpool/enc-plain", &[]).unwrap();
+        z.unmount("rpool/enc-plain").unwrap();
+        let err = replace(&z, "rpool/enc", "rpool/enc-plain", true, true).err().unwrap();
+        assert!(err.to_string().contains("unencrypted"), "{err}");
+        assert_eq!(z.get_prop("rpool/enc", "mounted").unwrap().as_deref(), Some("yes"));
+
+        z.create("rpool/enc-raw", &[("encryption", "aes-256-gcm")]).unwrap();
+        z.unmount("rpool/enc-raw").unwrap();
+        let rep = replace(&z, "rpool/enc", "rpool/enc-raw", true, true).unwrap();
+        assert!(rep.not_carried.is_empty(), "{:?}", rep.not_carried);
+        assert!(rep.mount_err.is_none());
+        assert_eq!(z.get_prop("rpool/enc", "mounted").unwrap().as_deref(), Some("no"));
+        assert_eq!(z.get_prop("rpool/enc", "canmount").unwrap().as_deref(), Some("on"));
+
+        // `undo()` on rename failure restores `canmount=on` via `set_props` (never `inherit`)
+        // and remounts `ds` iff it was previously mounted.
+        struct FailRename<'a>(&'a Fake);
+        impl ZfsWrap for FailRename<'_> {
+            fn inner(&self) -> &dyn Zfs {
+                self.0
+            }
+            fn rename(&self, _from: &str, _to: &str) -> strata_zfs::Result<()> {
+                Err(ZfsError::Failed("injected rename failure".into()))
+            }
+        }
+        z.create("rpool/undo-mounted", &[]).unwrap();
+        z.mount("rpool/undo-mounted").unwrap();
+        z.create("rpool/undo-mounted-new", &[]).unwrap();
+        z.unmount("rpool/undo-mounted-new").unwrap();
+        let fail_z = WrappedZfs(FailRename(&z));
+        assert!(replace(&fail_z, "rpool/undo-mounted", "rpool/undo-mounted-new", true, false).is_err());
+        assert_eq!(z.get_prop("rpool/undo-mounted", "canmount").unwrap().as_deref(), Some("on"));
+        assert_eq!(z.get_prop("rpool/undo-mounted", "mounted").unwrap().as_deref(), Some("yes"));
+
+        z.create("rpool/undo-unmounted", &[]).unwrap();
+        z.unmount("rpool/undo-unmounted").unwrap();
+        z.create("rpool/undo-unmounted-new", &[]).unwrap();
+        z.unmount("rpool/undo-unmounted-new").unwrap();
+        assert!(replace(&fail_z, "rpool/undo-unmounted", "rpool/undo-unmounted-new", true, false).is_err());
+        assert_eq!(z.get_prop("rpool/undo-unmounted", "canmount").unwrap().as_deref(), Some("on"));
+        assert_eq!(z.get_prop("rpool/undo-unmounted", "mounted").unwrap().as_deref(), Some("no"));
 
         let (a, _b) = LocalSock::pair().unwrap();
         let net = NetClient::new(a);
@@ -913,6 +971,147 @@ mod tests {
         });
         assert_eq!(restore(&vol_spy, &net, None, &mk_opts("rpool/zvol-staged")).unwrap(), "rpool/zvol-staged");
         assert_eq!(*vol_spy.events.lock().unwrap(), vec!["receive:rpool/zvol-staged:no_mount=true"]);
+
+        drop(net);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn restore_raw_requires_raw_stream_and_hardens_non_replace_fs() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use strata_zfs::{Receiving, SendFlags, WrappedZfs, ZfsWrap};
+
+        struct SpyZfs<'a> {
+            inner: &'a Fake,
+            volume_ds: Option<&'a str>,
+            events: Mutex<Vec<String>>,
+        }
+
+        impl ZfsWrap for SpyZfs<'_> {
+            fn inner(&self) -> &dyn Zfs {
+                self.inner
+            }
+
+            fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType> {
+                if self.volume_ds == Some(ds) { Ok(DsType::Volume) } else { self.inner.dataset_type(ds) }
+            }
+
+            fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<Receiving> {
+                self.events.lock().unwrap().push(format!("receive:{target}:no_mount={}", opts.no_mount));
+                self.inner.receive(target, opts)
+            }
+
+            fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()> {
+                let kv = props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+                self.events.lock().unwrap().push(format!("set_props:{target}:{kv}"));
+                self.inner.set_props(target, props)
+            }
+
+            fn mount(&self, ds: &str) -> strata_zfs::Result<()> {
+                self.events.lock().unwrap().push(format!("mount:{ds}"));
+                self.inner.mount(ds)
+            }
+        }
+
+        let cli_dir = tempfile::tempdir().unwrap();
+        let srv_dir = tempfile::tempdir().unwrap();
+        let z = Fake::open(cli_dir.path()).unwrap();
+        let srv = Fake::open(srv_dir.path()).unwrap();
+        z.create_pool("rpool").unwrap();
+        srv.create_pool("tank").unwrap();
+        srv.create("tank/secret", &[("encryption", "aes-256-gcm")]).unwrap();
+        srv.write_object("tank/secret", 1, b"classified").unwrap();
+        srv.snapshot(&["tank/secret@s1".into()], &[]).unwrap();
+        let snap = srv.snapshots("tank/secret", &[]).unwrap().pop().unwrap();
+        let info = SnapshotInfo { name: "s1".into(), guid: snap.guid, generation: 1, unix_time: 100, used_bytes: 0 };
+
+        let send_raw = std::sync::Arc::new(AtomicBool::new(false));
+        let send_raw_peer = send_raw.clone();
+        let (a, b) = LocalSock::pair().unwrap();
+        let srv_for_peer = srv.clone();
+        let peer = std::thread::spawn(move || {
+            while let Some(m) = b.recv().unwrap() {
+                match CReq::decode(&m.msg).unwrap() {
+                    CReq::ListSnapshots { .. } => {
+                        b.send(&CResp::Snapshot(info.clone()).encode().unwrap(), &[]).unwrap();
+                        b.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();
+                    }
+                    CReq::Restore { snapshot, .. } => {
+                        let fd = m.fds.into_iter().next().unwrap();
+                        let raw = send_raw_peer.load(Ordering::SeqCst);
+                        let job = srv_for_peer
+                            .send(&format!("tank/secret@{snapshot}"), None, SendFlags::standard(raw), None, fd)
+                            .unwrap();
+                        // Broken pipe is expected when strata-zvalidate rejects a downgraded plaintext stream.
+                        let _ = job.wait();
+                        b.send(&CResp::Restored.encode().unwrap(), &[]).unwrap();
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let net = NetClient::new(a);
+        let raw_src = SourceConfig {
+            dataset: Some("rpool/secret".into()),
+            file: None,
+            device: None,
+            interval: None,
+            randomized_delay_sec: None,
+            stale_after: None,
+            create_snapshots: true,
+            snapshot_pattern: None,
+            raw: true,
+        };
+        let mk_opts = |target: &str| RestoreOpts {
+            source: "secret".into(),
+            snapshot: Some("s1".into()),
+            target: Some(target.into()),
+            replace: false,
+            yes: true,
+            full: true,
+        };
+
+        // 1. Compromised server sends a non-raw stream for a `raw = true` source: refused by `--require-raw`.
+        send_raw.store(false, Ordering::SeqCst);
+        let err = restore(&z, &net, Some(&raw_src), &mk_opts("rpool/downgraded")).unwrap_err();
+        assert!(format!("{err:#}").contains("raw encrypted stream is required"), "{err:#}");
+        assert!(!z.exists("rpool/downgraded").unwrap());
+
+        // 2. Valid raw filesystem restore hardens setuid/devices/exec without mounting.
+        send_raw.store(true, Ordering::SeqCst);
+        let fs_spy = WrappedZfs(SpyZfs { inner: &z, volume_ds: None, events: Mutex::new(Vec::new()) });
+        assert_eq!(
+            restore(&fs_spy, &net, Some(&raw_src), &mk_opts("rpool/secret-staged")).unwrap(),
+            "rpool/secret-staged"
+        );
+        assert_eq!(
+            *fs_spy.events.lock().unwrap(),
+            vec![
+                "receive:rpool/secret-staged:no_mount=true",
+                "set_props:rpool/secret-staged:setuid=off,devices=off,exec=off",
+            ]
+        );
+        assert_eq!(
+            z.get_props("rpool/secret-staged", &["mounted", "encryption", "setuid", "devices", "exec"]).unwrap(),
+            vec![
+                Some("no".into()),
+                Some("aes-256-gcm".into()),
+                Some("off".into()),
+                Some("off".into()),
+                Some("off".into()),
+            ]
+        );
+
+        // 3. Valid raw zvol restore skips filesystem-only properties and mount cleanly.
+        let vol_spy =
+            WrappedZfs(SpyZfs { inner: &z, volume_ds: Some("rpool/secret-zvol"), events: Mutex::new(Vec::new()) });
+        assert_eq!(
+            restore(&vol_spy, &net, Some(&raw_src), &mk_opts("rpool/secret-zvol")).unwrap(),
+            "rpool/secret-zvol"
+        );
+        assert_eq!(*vol_spy.events.lock().unwrap(), vec!["receive:rpool/secret-zvol:no_mount=true"]);
 
         drop(net);
         peer.join().unwrap();

@@ -686,7 +686,7 @@ fn t_restore_full_and_replace() -> anyhow::Result<()> {
     let err = w.client_err("nas.json", &["restore", "home", &first, "--target", "rpool/home3", "--replace"])?;
     ensure!(err.contains("nothing was changed"), "busy must refuse: {err}");
     ensure!(w.client.content("rpool/home")?[&1] == b"oops", "original untouched");
-    ensure!(w.client.get_prop("rpool/home", "canmount")?.is_none(), "canmount untouched");
+    ensure!(w.client.get_prop("rpool/home", "canmount")?.as_deref() == Some("on"), "canmount untouched");
     ensure!(w.client.exists("rpool/home3")?, "restored copy left for the user");
     w.client.set_props("rpool/home", &[("fake:busy", "off")])?;
 

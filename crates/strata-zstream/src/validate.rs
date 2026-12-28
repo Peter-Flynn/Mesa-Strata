@@ -19,6 +19,7 @@ pub struct Expect {
     pub fromguid: u64,
     pub toguid: Option<u64>,
     pub allow_raw: bool,
+    pub require_raw: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,8 +332,11 @@ impl Validator {
             return invalid("stream has unknown BEGIN flags");
         }
         let raw = feat & FEATURE_RAW != 0;
+        if self.expect.require_raw && !raw {
+            return invalid("raw encrypted stream is required here");
+        }
         if raw {
-            if !self.expect.allow_raw {
+            if !self.expect.allow_raw && !self.expect.require_raw {
                 return invalid("raw streams are not allowed here");
             }
             if feat & FEATURE_EMBED_DATA != 0 {
@@ -1108,7 +1112,7 @@ mod tests {
     }
 
     fn ex(fromguid: u64) -> Expect {
-        Expect { fromguid, toguid: None, allow_raw: false }
+        Expect { fromguid, toguid: None, allow_raw: false, require_raw: false }
     }
 
     #[test]
@@ -1136,7 +1140,7 @@ mod tests {
     fn rejects_wrong_base_and_guid() {
         let s = stream(5, 77);
         assert!(run(&s, ex(6), 64).is_err());
-        assert!(run(&s, Expect { fromguid: 5, toguid: Some(78), allow_raw: false }, 64).is_err());
+        assert!(run(&s, Expect { fromguid: 5, toguid: Some(78), allow_raw: false, require_raw: false }, 64).is_err());
     }
 
     #[test]
@@ -1159,18 +1163,30 @@ mod tests {
             b.payload.as_mut().unwrap().push("resume_object", Value::U64(9)).push("resume_offset", Value::U64(4096));
             let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
             assert!(run(&s, ex(0), 64).is_err());
-            let (_, sum) = run(&s, Expect { fromguid: 0, toguid: Some(77), allow_raw: true }, 64).unwrap();
+            let (_, sum) =
+                run(&s, Expect { fromguid: 0, toguid: Some(77), allow_raw: true, require_raw: false }, 64).unwrap();
+            assert_eq!(sum.resume, Some((9, 4096)));
+            let (_, sum) =
+                run(&s, Expect { fromguid: 0, toguid: Some(77), allow_raw: false, require_raw: true }, 64).unwrap();
             assert_eq!(sum.resume, Some((9, 4096)));
         }
+        // `require_raw` must reject plaintext streams regardless of `allow_raw`.
+        let plain = stream(0, 77);
+        for allow_raw in [false, true] {
+            let err =
+                run(&plain, Expect { fromguid: 0, toguid: Some(77), allow_raw, require_raw: true }, 64).unwrap_err();
+            assert!(matches!(err, StreamError::Invalid(ref m) if m.contains("raw encrypted stream")), "{err:?}");
+        }
+
         let mut b = raw_begin(true);
         b.features |= FEATURE_EMBED_DATA;
         let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
-        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true }, 64).is_err());
+        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false }, 64).is_err());
 
         let mut b = raw_begin(true);
         b.flags &= !DRR_FLAG_SPILL_BLOCK;
         let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
-        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true }, 64).is_err());
+        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false }, 64).is_err());
 
         let mut b = raw_begin(true);
         if let Some(Value::List(k)) =
@@ -1179,7 +1195,7 @@ mod tests {
             k.push("evil_key", Value::U64(1));
         }
         let s = StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap();
-        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true }, 64).is_err());
+        assert!(run(&s, Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false }, 64).is_err());
     }
 
     #[test]
@@ -1218,7 +1234,7 @@ mod tests {
         assert!(run(&make_spills(&[6, 5]), ex(0), 256).is_err());
 
         // Raw DRR_SPILL rejects ZIO_COMPRESS_INHERIT, ZIO_COMPRESS_ON, ZIO_COMPRESS_EMPTY, mismatched and unaligned sizes.
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
         for (len, comp, csize, ok) in [
             (512, ZIO_COMPRESS_INHERIT, 512, false),
             (512, ZIO_COMPRESS_INHERIT, 256, false),
@@ -1289,7 +1305,7 @@ mod tests {
             w.end().unwrap()
         };
         let make = |o, s, nb, fl, rb, wr| make_raw(o, s, nb, fl, rb, wr, 17, 1);
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
         // bonustype=NONE, bonuslen=0, 1 slot -> deduced nblkptr=3, max_raw_bonus=64.
         run(&make(1, 1, 3, 0, 64, true), allow.clone(), 128).unwrap();
         assert!(run(&make(1, 1, 3, 0, 64, false), allow.clone(), 128).is_err());
@@ -1377,7 +1393,7 @@ mod tests {
             w.end().unwrap()
         };
         let write_rec = |raw_mode, lsize, comp, csize| write_rec_at(raw_mode, 0, lsize, comp, csize);
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
         assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_OFF, 0), ex(0), 256).is_err());
         assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_OFF, 2048), ex(0), 256).is_err());
         assert!(run(&write_rec(false, 4096, ZIO_COMPRESS_ON, 4096), ex(0), 256).is_err());
@@ -1505,7 +1521,7 @@ mod tests {
         };
         let make =
             |blksz, nlevels, indblkshift, maxblkid| make_nb(blksz, nlevels, indblkshift, DN_MAX_NBLKPTR, maxblkid);
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
 
         // Level-1 capacity equals nblkptr (3 -> maxblkid in 0..=2); level-2 with shift 12 -> 3 * 32 = 96.
         run(&make(4096, 1, 0, 2), allow.clone(), 128).unwrap();
@@ -1552,7 +1568,7 @@ mod tests {
             let entry = k.0.iter_mut().find(|(n, _)| n == name).unwrap();
             entry.1 = Value::U64(val);
         }
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
 
         // Valid baseline, deep trees (7/17 and 12/12), exact capacity boundary, and legacy algorithms pass.
         run(&with_mdn(&|_| {}), allow.clone(), 128).unwrap();
@@ -1713,7 +1729,7 @@ mod tests {
         assert!(run(&make_objs(&[(4, 3), (6, 1)]), ex(0), 128).is_err());
 
         // Monotonic non-duplicate DRR_OBJECT_RANGE ordering.
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
         for ranges in [(&[0u64, 32][..], true), (&[0, 0][..], false), (&[32, 0][..], false)] {
             let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
             for &first in ranges.0 {
@@ -1725,7 +1741,7 @@ mod tests {
 
     #[test]
     fn spill_raw_write_and_embedded_object_binding() {
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
 
         // Valid resumed raw stream with DRR_OBJECT re-emitted before piggybacked unmodified DRR_SPILL and DRR_WRITEs.
         {
@@ -1918,7 +1934,7 @@ mod tests {
             w.end().unwrap()
         };
 
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
         for ot in internal_ots {
             assert!(run(&make_obj(ot, DMU_OT_NONE, 0), ex(0), 256).is_err(), "obj type {ot:#x}");
             assert!(run(&make_obj(DMU_OT_PLAIN_FILE_CONTENTS, ot, 8), ex(0), 256).is_err(), "obj bonustype {ot:#x}");
@@ -2066,7 +2082,7 @@ mod tests {
         run(&w.end().unwrap(), ex(0), 256).unwrap();
 
         // Raw DRR_WRITE monotonicity / non-overlap.
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
         for (offs, ok) in [(&[0u64, 4096][..], true), (&[0, 0][..], false), (&[4096, 0][..], false)] {
             let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
             write_object_range(&mut w, 0);
@@ -2089,7 +2105,7 @@ mod tests {
 
     #[test]
     fn free_binding_alignment_and_ordering() {
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
 
         // Unbound DRR_FREE (no preceding DRR_OBJECT, wrong object, or after DRR_FREEOBJECTS) rejected.
         let mut w = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "p/f@s")).unwrap();
@@ -2196,7 +2212,7 @@ mod tests {
 
     #[test]
     fn znode_and_sa_payload_bounds() {
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
 
         let make_sa_buf = |len: usize, hdrsize: usize, flags: u64, swap: bool| {
             let mut buf = vec![0u8; len];
@@ -2371,7 +2387,7 @@ mod tests {
     #[test]
     fn rejects_non_sa_spill_and_mos_uint64_metadata_zero_bonus() {
         const DMU_OTN_UINT64_METADATA: u32 = 0xc3;
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
 
         let make_non_raw = |ost: u32,
                             begin_spill: bool,
@@ -2534,7 +2550,7 @@ mod tests {
             w.end().unwrap()
         };
 
-        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true, require_raw: false };
         for raw_mode in [false, true] {
             let expect = if raw_mode { allow.clone() } else { ex(0) };
             for ot in [DMU_OT_PLAIN_FILE_CONTENTS, DMU_OT_DIRECTORY_CONTENTS, DMU_OT_ZVOL] {

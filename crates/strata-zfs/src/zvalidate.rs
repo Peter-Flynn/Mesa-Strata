@@ -94,6 +94,7 @@ pub struct ZValidateOpts {
     pub fromguid: u64,
     pub toguid: Option<u64>,
     pub allow_raw: bool,
+    pub require_raw: bool,
     pub drop_to_nobody: bool,
 }
 
@@ -119,6 +120,9 @@ impl ZValidate {
         }
         if opts.allow_raw {
             cmd.arg("--allow-raw");
+        }
+        if opts.require_raw {
+            cmd.arg("--require-raw");
         }
         cmd.env_clear().current_dir("/").stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout)).stderr(Stdio::piped());
         if opts.drop_to_nobody && rustix::process::geteuid().is_root() {

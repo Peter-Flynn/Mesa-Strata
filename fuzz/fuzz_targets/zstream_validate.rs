@@ -15,7 +15,7 @@ fuzz_target!(|data: &[u8]| {
     let flags = data[2];
     let fromguid = if flags & 1 == 0 { 0 } else { u64::from_le_bytes([flags, 0, 0, 0, 0, 0, 0, 0]) };
     let toguid = (flags & 4 != 0).then(|| u64::from_le_bytes([flags ^ 0x80, 0, 0, 0, 0, 0, 0, 0]));
-    let mut v = Validator::new(Expect { fromguid, toguid, allow_raw: flags & 2 != 0 });
+    let mut v = Validator::new(Expect { fromguid, toguid, allow_raw: flags & 2 != 0, require_raw: flags & 8 != 0 });
     let mut out = Vec::new();
     let (a, b) = body.split_at(split);
     if v.push(a, &mut out).is_ok() && v.push(b, &mut out).is_ok() {

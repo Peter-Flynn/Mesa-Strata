@@ -37,6 +37,7 @@ fn parse_args() -> Result<Expect, String> {
     let mut fromguid: Option<u64> = None;
     let mut toguid: Option<u64> = None;
     let mut allow_raw = false;
+    let mut require_raw = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fromguid" => {
@@ -54,11 +55,15 @@ fn parse_args() -> Result<Expect, String> {
                 toguid = Some(val.parse::<u64>().map_err(|_| format!("invalid --toguid {val:?}"))?);
             }
             "--allow-raw" => allow_raw = true,
+            "--require-raw" => {
+                allow_raw = true;
+                require_raw = true;
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
     let fromguid = fromguid.ok_or("missing required --fromguid")?;
-    Ok(Expect { fromguid, toguid, allow_raw })
+    Ok(Expect { fromguid, toguid, allow_raw, require_raw })
 }
 
 #[cfg(target_os = "linux")]
