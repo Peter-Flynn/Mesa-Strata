@@ -797,7 +797,8 @@ in
         assert server.succeed("systemctl show -p User --value strata-zfsd").strip() == "strata-zfs"
         assert server.succeed("systemctl show -p DynamicUser --value strata-netd.service").strip() == "yes"
         rwp = server.succeed("systemctl show -p ReadWritePaths --value strata-zfsd.service").strip()
-        assert "/var/lib/strata/blk" not in rwp and "/var/lib/strata/server" in rwp, rwp
+        assert rwp == "", rwp
+        assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/server").strip() == "root:root 755"
         assert server.succeed("systemctl show -p PrivateNetwork --value strata-mountd.service").strip() == "yes"
         assert server.succeed("systemctl show -p RuntimeDirectoryPreserve --value strata-mountd.service").strip() == "yes"
         assert client.succeed("systemctl show -p User --value strata-backup@home").strip() == "strata"

@@ -402,9 +402,6 @@ in
         DeviceAllow = [ "/dev/zfs rw" ];
         DevicePolicy = "closed";
         RestrictAddressFamilies = [ "AF_UNIX" ];
-        ReadWritePaths = [
-          "-/var/lib/strata/server"
-        ];
         Restart = "on-failure";
       };
     };
