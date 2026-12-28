@@ -91,7 +91,7 @@ pub struct Server {
     max_conns_per_client: usize,
     client_conns: Arc<Mutex<BTreeMap<String, usize>>>,
     rebase_sem: Arc<ConnSemaphore>,
-    // Held via Arc (not Arc<Server>) by ClientRebaseGuard so background rebase workers never keep
+    // Held via Arc (not Arc<Server>) by ClientCounterGuard so background rebase workers never keep
     // Server alive or deadlock joining themselves in Server::drop.
     client_rebase_workers: Arc<Mutex<BTreeMap<String, usize>>>,
     rebase_sync_wait: Duration,
@@ -110,14 +110,14 @@ impl Drop for Slot {
     }
 }
 
-struct ClientConnGuard {
-    client_conns: Arc<Mutex<BTreeMap<String, usize>>>,
+struct ClientCounterGuard {
+    map: Arc<Mutex<BTreeMap<String, usize>>>,
     client: String,
 }
 
-impl Drop for ClientConnGuard {
+impl Drop for ClientCounterGuard {
     fn drop(&mut self) {
-        let mut map = self.client_conns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = map.get_mut(&self.client) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -127,21 +127,18 @@ impl Drop for ClientConnGuard {
     }
 }
 
-struct ClientRebaseGuard {
-    client_rebase_workers: Arc<Mutex<BTreeMap<String, usize>>>,
-    client: String,
-}
-
-impl Drop for ClientRebaseGuard {
-    fn drop(&mut self) {
-        let mut map = self.client_rebase_workers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&self.client) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.client);
-            }
-        }
+fn try_acquire_client_counter(
+    map: &Arc<Mutex<BTreeMap<String, usize>>>,
+    client: &str,
+    limit: usize,
+) -> Option<ClientCounterGuard> {
+    let mut counts = map.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = counts.get(client).copied().unwrap_or(0);
+    if cur >= limit {
+        return None;
     }
+    counts.insert(client.to_string(), cur + 1);
+    Some(ClientCounterGuard { map: map.clone(), client: client.to_string() })
 }
 
 impl Drop for Server {
@@ -224,29 +221,6 @@ impl Server {
         }
         s.insert(key.clone());
         Some(Slot { slots: self.slots.clone(), key })
-    }
-
-    fn try_acquire_client_conn(&self, client: &str) -> Option<ClientConnGuard> {
-        let mut map = self.client_conns.lock().unwrap();
-        let cur = map.get(client).copied().unwrap_or(0);
-        if cur >= self.max_conns_per_client {
-            return None;
-        }
-        map.insert(client.to_string(), cur + 1);
-        Some(ClientConnGuard { client_conns: self.client_conns.clone(), client: client.to_string() })
-    }
-
-    fn try_acquire_client_rebase(&self, client: &str) -> Option<ClientRebaseGuard> {
-        let mut map = self.client_rebase_workers.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = map.get(client).copied().unwrap_or(0);
-        if cur >= MAX_REBASE_WORKERS_PER_CLIENT {
-            return None;
-        }
-        map.insert(client.to_string(), cur + 1);
-        Some(ClientRebaseGuard {
-            client_rebase_workers: self.client_rebase_workers.clone(),
-            client: client.to_string(),
-        })
     }
 
     fn register_rebase_worker(&self, handle: JoinHandle<()>) {
@@ -1535,7 +1509,7 @@ struct Conn {
     authed: Option<(String, Role)>,
     preauth_permit: Option<ConnPermit>,
     auth_permit: Option<ConnPermit>,
-    client_conn: Option<ClientConnGuard>,
+    client_conn: Option<ClientCounterGuard>,
     backup: Option<Backup>,
     restore: Option<Restore>,
     ro_clones: BTreeMap<RoCloneKey, CachedRoClone>,
@@ -2151,7 +2125,9 @@ impl Conn {
             );
             return one(ZResp::Reject { reason: RejectReason::Overloaded });
         };
-        let Some(client_conn) = self.srv.try_acquire_client_conn(&client) else {
+        let Some(client_conn) =
+            try_acquire_client_counter(&self.srv.client_conns, &client, self.srv.max_conns_per_client)
+        else {
             log::warn!(
                 "client {client} rejected: per-client connection cap ({}) reached",
                 self.srv.max_conns_per_client
@@ -2462,7 +2438,9 @@ impl Conn {
         if self.srv.shutdown.load(Ordering::Acquire) {
             return Err(reply_err(ErrorCode::Internal, "server shutting down"));
         }
-        let Some(client_rebase_guard) = self.srv.try_acquire_client_rebase(client) else {
+        let Some(client_rebase_guard) =
+            try_acquire_client_counter(&self.srv.client_rebase_workers, client, MAX_REBASE_WORKERS_PER_CLIENT)
+        else {
             return Err(HandleErr::Reply(vec![(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }, None)]));
         };
         let Some(worker_permit) = self.srv.rebase_sem.try_acquire() else {
