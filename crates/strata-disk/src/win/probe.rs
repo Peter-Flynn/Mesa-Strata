@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
-    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_INVALID_FUNCTION, ERROR_MEDIA_CHANGED, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_READY,
-    ERROR_NOT_SUPPORTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_MEDIA_CHANGED, ERROR_MORE_DATA, ERROR_NO_MEDIA_IN_DRIVE,
+    ERROR_NO_MORE_FILES, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
@@ -719,7 +719,7 @@ pub fn enumerate_physical_disks() -> anyhow::Result<Vec<DiskInfo>> {
         let device_path = format!(r"\\.\PhysicalDrive{disk_number}");
         let handle = match open_existing_raw(&device_path, GENERIC_READ, FILE_SHARE_ALL, 0) {
             Ok(h) => h,
-            Err(ERROR_FILE_NOT_FOUND | ERROR_NOT_READY) => continue,
+            Err(ERROR_FILE_NOT_FOUND | ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE) => continue,
             Err(_) => match open_existing_raw(&device_path, 0, FILE_SHARE_ALL, 0) {
                 Ok(h) => h,
                 Err(e) => {
@@ -755,8 +755,10 @@ fn is_benign_layout_probe_error(err: &anyhow::Error) -> bool {
                 code,
                 ERROR_FILE_NOT_FOUND
                     | ERROR_NOT_READY
+                    | ERROR_NO_MEDIA_IN_DRIVE
                     | ERROR_DEV_NOT_EXIST
                     | ERROR_DEVICE_NOT_CONNECTED
+                    | ERROR_DEVICE_REMOVED
                     | ERROR_MEDIA_CHANGED
                     | ERROR_INVALID_FUNCTION
                     | ERROR_NOT_SUPPORTED
@@ -767,10 +769,7 @@ fn is_benign_layout_probe_error(err: &anyhow::Error) -> bool {
 // Scans all attached GPT physical disks (including boot disks, since WinRE booted from an internal
 // recovery partition flags Disk 0 as `is_boot_medium`) strictly read-only for partitions carrying
 // `STRATA_CBT_STORE_TYPE_GUID`, failing closed on unexpected layout-query errors.
-pub(crate) fn find_cbt_store_partitions(
-    skip_disk: Option<u32>,
-    cancel: &AtomicBool,
-) -> anyhow::Result<Vec<CbtStorePartitionOnDisk>> {
+pub(crate) fn find_cbt_store_partitions(cancel: &AtomicBool) -> anyhow::Result<Vec<CbtStorePartitionOnDisk>> {
     if cancel.load(Ordering::Acquire) {
         return Err(strata_blockio::Error::Cancelled.into());
     }
@@ -781,13 +780,18 @@ pub(crate) fn find_cbt_store_partitions(
         if cancel.load(Ordering::Acquire) {
             return Err(strata_blockio::Error::Cancelled.into());
         }
-        if skip_disk == Some(disk_number) {
-            continue;
-        }
         let device_path = format!(r"\\.\PhysicalDrive{disk_number}");
         let handle = match open_existing_raw(&device_path, GENERIC_READ, FILE_SHARE_ALL, 0) {
             Ok(h) => h,
-            Err(ERROR_FILE_NOT_FOUND | ERROR_NOT_READY | ERROR_DEV_NOT_EXIST | ERROR_DEVICE_NOT_CONNECTED) => continue,
+            Err(
+                ERROR_FILE_NOT_FOUND
+                | ERROR_NOT_READY
+                | ERROR_NO_MEDIA_IN_DRIVE
+                | ERROR_DEV_NOT_EXIST
+                | ERROR_DEVICE_NOT_CONNECTED
+                | ERROR_DEVICE_REMOVED
+                | ERROR_MEDIA_CHANGED,
+            ) => continue,
             Err(err) => {
                 return Err(win32_io_error(err))
                     .with_context(|| format!("opening {device_path} read-only to scan for Model 1B CBT store"));

@@ -16,10 +16,11 @@ use strata_blockio::restore::{
 };
 use strata_blockio::{read_exact_at, write_all_at};
 
+use crate::cbt_ioctl::{STRATA_STORE_PAGE_SIZE, plan_slot_header_invalidations, store_slot_header_offsets};
 use crate::gpt::{build_gpt_tables, build_mbr_sector, read_partition_layout};
 use crate::layout::{
-    DiskLayout, PartitionRecord, PartitionStyle, gpt_backup_reserved_sectors, gpt_first_usable_lba, parse_guid,
-    valid_logical_sector_size,
+    DiskLayout, PartitionRecord, PartitionRole, PartitionStyle, gpt_backup_reserved_sectors, gpt_first_usable_lba,
+    parse_guid, valid_logical_sector_size,
 };
 #[cfg(any(windows, test))]
 use crate::layout::{read_u16_le, read_u32_le};
@@ -240,7 +241,62 @@ fn accumulate_verify(total: &mut BlockVerifyStats, part: BlockVerifyStats) {
     total.l1_groups_checked = total.l1_groups_checked.saturating_add(part.l1_groups_checked);
 }
 
-fn zero_volatile_partition<B: RawDiskBackend>(backend: &mut B, part: &PartitionRecord) -> anyhow::Result<()> {
+fn zero_volatile_partition<B: RawDiskBackend>(
+    backend: &mut B,
+    part: &PartitionRecord,
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
+    if part.role == PartitionRole::StrataCbtStore
+        && let Some((slot_a_rel, slot_b_rel)) = store_slot_header_offsets(part.length_bytes)
+    {
+        let planned = {
+            let mut target = backend
+                .partition_target(part)
+                .with_context(|| format!("opening partition target {:?}", part.part_name))?;
+            target
+                .prepare(part.length_bytes, true)
+                .with_context(|| format!("preparing volatile partition {:?}", part.part_name))?;
+            let mut slot_a = [0u8; STRATA_STORE_PAGE_SIZE];
+            let mut slot_b = [0u8; STRATA_STORE_PAGE_SIZE];
+            target
+                .read_padded(slot_a_rel, &mut slot_a)
+                .with_context(|| format!("reading StrataCbtStore Slot A header on {:?}", part.part_name))?;
+            target
+                .read_padded(slot_b_rel, &mut slot_b)
+                .with_context(|| format!("reading StrataCbtStore Slot B header on {:?}", part.part_name))?;
+            target
+                .finish(part.length_bytes)
+                .with_context(|| format!("finishing slot-header read on {:?}", part.part_name))?;
+            plan_slot_header_invalidations(&slot_a, &slot_b, slot_a_rel, slot_b_rel)
+        };
+        for off in planned {
+            check_cancel(cancel)?;
+            {
+                let mut target = backend
+                    .partition_target(part)
+                    .with_context(|| format!("opening partition target {:?}", part.part_name))?;
+                target
+                    .prepare(part.length_bytes, true)
+                    .with_context(|| format!("preparing volatile partition {:?}", part.part_name))?;
+                // Zero and durably flush each VALID_SHUTDOWN header in lower-SlotSeq-first order
+                // before linear zeroing so a crash or device reordering cannot clear a newer slot
+                // ahead of an older VALID_SHUTDOWN slot and resurrect stale CBT state.
+                target
+                    .write_at(off, &ZERO_CHUNK[..STRATA_STORE_PAGE_SIZE])
+                    .with_context(|| format!("zeroing StrataCbtStore slot header {:?}@{off}", part.part_name))?;
+                target
+                    .finish(part.length_bytes)
+                    .with_context(|| format!("finishing slot-header invalidation on {:?}", part.part_name))?;
+            }
+            // Drop `target` before calling `backend.flush()`: `PartitionSliceTarget::finish` does
+            // not flush the underlying disk handle.
+            backend.flush().with_context(|| {
+                format!("flushing invalidated StrataCbtStore slot header {:?}@{off}", part.part_name)
+            })?;
+        }
+    }
+
+    check_cancel(cancel)?;
     let mut target =
         backend.partition_target(part).with_context(|| format!("opening partition target {:?}", part.part_name))?;
     // Pass `delta = true` so backends always perform deterministic zero writes rather than TRIM,
@@ -344,7 +400,7 @@ impl DiskRestoreEngine {
 
                 for part in layout.partitions.iter().filter(|p| !p.role.has_backup_data()) {
                     check_cancel(cancel)?;
-                    zero_volatile_partition(backend, part)?;
+                    zero_volatile_partition(backend, part, cancel)?;
                 }
 
                 restore_data_partitions(
@@ -407,13 +463,14 @@ impl DiskRestoreEngine {
                     );
                 }
 
-                // Zero and flush any co-resident volatile partitions (such as Model 1B CBT Store)
-                // BEFORE writing delta extents so a cancelled or failed Delta restore can never
-                // leave stale VALID_SHUTDOWN slots paired with partially rolled-back partitions.
+                // Invalidate live VALID_SHUTDOWN headers (lower-SlotSeq-first with per-slot flush),
+                // then linearly zero and flush any co-resident volatile partitions (such as Model 1B
+                // CBT Store) BEFORE writing delta extents so a cancelled or failed Delta restore
+                // can never resurrect an older slot or leave stale slots paired with rolled-back data.
                 let mut zeroed_volatile = false;
                 for part in existing.partitions.iter().filter(|p| !p.role.has_backup_data()) {
                     check_cancel(cancel)?;
-                    zero_volatile_partition(backend, part)?;
+                    zero_volatile_partition(backend, part, cancel)?;
                     zeroed_volatile = true;
                 }
                 if zeroed_volatile {
@@ -2012,9 +2069,7 @@ mod tests {
 
     use super::test_mock::{MemDiskTransport, TEST_BS};
     use super::*;
-    use crate::layout::{
-        DISK_LAYOUT_VERSION, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_WINRE, ONE_MIB, PartitionRole, new_guid_v4,
-    };
+    use crate::layout::{DISK_LAYOUT_VERSION, GPT_TYPE_BASIC_DATA, GPT_TYPE_ESP, GPT_TYPE_WINRE, ONE_MIB, new_guid_v4};
 
     fn make_test_disk() -> (DiskLayout, MemDiskTransport) {
         let mut p1 = vec![0u8; ONE_MIB as usize];
@@ -2304,6 +2359,159 @@ mod tests {
         let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &bad_layout, &delta_opts, &cancel)
             .expect_err("Delta restore must not match a target StrataCbtStore partition as backup data");
         assert!(format!("{err:#}").contains("delta restore refused"), "{err:#}");
+    }
+
+    #[test]
+    fn delta_restore_invalidates_cbt_store_slots_lower_seq_first_with_flushes() {
+        use crate::cbt_ioctl::{STRATA_STORE_STATE_VALID_SHUTDOWN, build_consumed_slot_header};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum DiskOp {
+            Write(u64, usize),
+            Zero(u64, u64),
+            Flush,
+        }
+
+        struct TraceBackend {
+            inner: FileDiskBackend,
+            ops: Vec<DiskOp>,
+        }
+
+        impl RawDiskSliceIo for TraceBackend {
+            fn is_cancelled(&self) -> bool {
+                self.inner.is_cancelled()
+            }
+            fn read_disk_slice(&mut self, disk_offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+                self.inner.read_disk_slice(disk_offset, buf)
+            }
+            fn write_disk_slice(&mut self, disk_offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
+                self.ops.push(DiskOp::Write(disk_offset, data.len()));
+                self.inner.write_disk_slice(disk_offset, data)
+            }
+            fn zero_disk_slice(&mut self, disk_offset: u64, len: u64, delta: bool) -> strata_blockio::Result<()> {
+                self.ops.push(DiskOp::Zero(disk_offset, len));
+                self.inner.zero_disk_slice(disk_offset, len, delta)
+            }
+        }
+
+        impl RawDiskBackend for TraceBackend {
+            type PartitionTarget<'a> = PartitionSliceTarget<'a, Self>;
+            fn disk_size_bytes(&self) -> u64 {
+                self.inner.disk_size_bytes()
+            }
+            fn logical_sector_size(&self) -> u32 {
+                self.inner.logical_sector_size()
+            }
+            fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
+                self.inner.existing_layout()
+            }
+            fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
+                self.inner.wipe_partition_tables()
+            }
+            fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
+                let size = self.inner.disk_size_bytes();
+                PartitionSliceTarget::open(self, size, part)
+            }
+            fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
+                self.inner.write_partition_tables(layout)
+            }
+            fn flush(&mut self) -> anyhow::Result<()> {
+                self.ops.push(DiskOp::Flush);
+                self.inner.flush()
+            }
+        }
+
+        let (mut layout, mut transport) = make_test_disk();
+        let store_guid = new_guid_v4().unwrap();
+        let store_start = 4 * ONE_MIB;
+        let store_len = ONE_MIB;
+        let (slot_a_rel, slot_b_rel) = store_slot_header_offsets(store_len).unwrap();
+        let slot_a_off = store_start + slot_a_rel;
+        let slot_b_off = store_start + slot_b_rel;
+        layout.partitions.push(PartitionRecord {
+            part_name: "p3_cbtstore".into(),
+            partition_number: 3,
+            role: PartitionRole::StrataCbtStore,
+            start_offset: store_start,
+            length_bytes: store_len,
+            filesystem: None,
+            gpt_type_guid: Some(crate::layout::STRATA_CBT_STORE_TYPE_GUID),
+            gpt_part_guid: Some(store_guid),
+            gpt_attributes: 0,
+            gpt_name: "StrataCBT".into(),
+            mbr_type: None,
+            mbr_bootable: false,
+            backup_volume_guid: None,
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inner = FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
+        let mut backend = TraceBackend { inner, ops: Vec::new() };
+        let full_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Full,
+            verify: false,
+            keep_guids: true,
+            run_post_restore: false,
+        };
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &full_opts, &cancel).unwrap();
+
+        let make_valid_shutdown = |seq: u64| {
+            let mut hdr = build_consumed_slot_header(store_guid, seq);
+            hdr[16..20].copy_from_slice(&STRATA_STORE_STATE_VALID_SHUTDOWN.to_le_bytes());
+            hdr
+        };
+
+        // Case 1: Dual VALID_SHUTDOWN (Slot A seq 10, Slot B seq 9) + 1 dirty p2_os block.
+        // Slot B (seq 9) MUST be zeroed + flushed strictly before Slot A (seq 10), strictly
+        // before full linear zeroing, and strictly before any Delta data write.
+        write_all_at(&backend.inner.file, slot_a_off, &make_valid_shutdown(10)).unwrap();
+        write_all_at(&backend.inner.file, slot_b_off, &make_valid_shutdown(9)).unwrap();
+        write_all_at(&backend.inner.file, 2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
+        backend.ops.clear();
+
+        let delta_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Delta,
+            verify: false,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
+        assert_eq!(
+            backend.ops,
+            vec![
+                DiskOp::Write(slot_b_off, STRATA_STORE_PAGE_SIZE),
+                DiskOp::Flush,
+                DiskOp::Write(slot_a_off, STRATA_STORE_PAGE_SIZE),
+                DiskOp::Flush,
+                DiskOp::Zero(store_start, store_len),
+                DiskOp::Flush,
+                DiskOp::Write(2 * ONE_MIB, TEST_BS as usize),
+                DiskOp::Flush,
+            ]
+        );
+        let mut store_bytes = vec![0xffu8; store_len as usize];
+        read_exact_at(&backend.inner.file, store_start, &mut store_bytes).unwrap();
+        assert!(store_bytes.iter().all(|&b| b == 0));
+
+        // Case 2: Slot A = CONSUMED (seq 5), Slot B = VALID_SHUTDOWN (seq 4).
+        // Slot B MUST be zeroed + flushed strictly before linear zeroing touches Slot A.
+        write_all_at(&backend.inner.file, slot_a_off, &build_consumed_slot_header(store_guid, 5)).unwrap();
+        write_all_at(&backend.inner.file, slot_b_off, &make_valid_shutdown(4)).unwrap();
+        backend.ops.clear();
+
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
+        assert_eq!(
+            backend.ops,
+            vec![
+                DiskOp::Write(slot_b_off, STRATA_STORE_PAGE_SIZE),
+                DiskOp::Flush,
+                DiskOp::Zero(store_start, store_len),
+                DiskOp::Flush,
+                DiskOp::Flush,
+            ]
+        );
+        read_exact_at(&backend.inner.file, store_start, &mut store_bytes).unwrap();
+        assert!(store_bytes.iter().all(|&b| b == 0));
     }
 
     #[test]

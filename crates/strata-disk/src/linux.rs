@@ -431,8 +431,9 @@ fn zero_cbt_store_slot_headers(
         let off = base_offset.checked_add(slot_rel).context("StrataCbtStore slot header offset overflow")?;
         pwrite_all(file, off, &zeros, cancel)
             .with_context(|| format!("zeroing StrataCbtStore slot header at offset {off}"))?;
+        // Flush after each slot so device write reordering cannot clear the newer slot before the older one.
+        file.sync_all().context("fsync StrataCbtStore")?;
     }
-    file.sync_all().context("fsync StrataCbtStore")?;
     let _ = ioctl_blkflsbuf(file.as_fd());
     Ok(true)
 }

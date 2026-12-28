@@ -314,7 +314,7 @@ pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: 
         }
     }
 
-    let all_stores = find_cbt_store_partitions(None, cancel)?;
+    let all_stores = find_cbt_store_partitions(cancel)?;
     let live_guid_matches = live_invalidated_guid
         .map(|guid| all_stores.iter().filter(|part| part.partition_guid == guid).count())
         .unwrap_or(0);
@@ -440,6 +440,9 @@ pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: 
                 }
                 write_aligned(&handle, &device_path, off, zero_buf, STRATA_STORE_PAGE_SIZE)
                     .with_context(|| format!("zeroing Model 1B CBT store slot header on {device_path}@{off}"))?;
+                // Flush after each slot so device write reordering cannot clear the newer slot before the older one.
+                flush_file_buffers(&handle, &device_path)
+                    .with_context(|| format!("flushing {device_path} after Model 1B CBT store invalidation@{off}"))?;
             }
             log::info!(
                 "invalidated offline Model 1B CBT store partition on {device_path} (offset={}, length={})",
@@ -447,8 +450,6 @@ pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: 
                 part.length_bytes
             );
         }
-        flush_file_buffers(&handle, &device_path)
-            .with_context(|| format!("flushing {device_path} after Model 1B CBT store invalidation"))?;
     }
     Ok(())
 }
