@@ -422,8 +422,12 @@ mod win_impl {
                     query_status().map(|st| st.service.config_path).unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
                 guard.mark_running();
                 if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
-                    let result =
-                        export_recovery_bundle(Path::new(&config_path), Path::new(&target_owned), include_drivers);
+                    let result = export_recovery_bundle(
+                        Path::new(&config_path),
+                        Path::new(&target_owned),
+                        include_drivers,
+                        None,
+                    );
                     let next = match result {
                         Ok(res) => {
                             let mut parts = vec!["strata-restore.exe".to_string(), "recovery.json".to_string()];

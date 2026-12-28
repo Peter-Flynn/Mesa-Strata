@@ -18,8 +18,7 @@ use strata_disk::plan::{normalize_win_volume_root, parse_physical_drive_number};
 use strata_disk::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    DeleteVolumeMountPointW, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, READ_CONTROL,
     SYNCHRONIZE, SetVolumeMountPointW, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::Storage::Vhd::{
@@ -34,8 +33,9 @@ use windows_sys::core::GUID;
 use crate::recovery::format_verified_dos_path;
 use crate::win::{
     OwnedHandle, VerifiedDir, delete_regular_file_in_dir, final_path_by_handle, from_wide, last_os_error,
-    open_child_dir_no_follow, open_regular_file_in_dir, open_verified_parent_and_leaf, read_reparse_mount_target,
-    to_wide, to_wide_os, win32_io_error,
+    open_child_dir_no_follow, open_child_dir_pinned_in_dir, open_regular_file_in_dir, open_verified_parent_and_leaf,
+    read_reparse_mount_target, to_wide, to_wide_os, verify_handle_admin_or_current_user_owner,
+    volume_has_persistent_acls, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -136,22 +136,16 @@ fn verify_non_reparse_empty_leaf(
     expected_dos: Option<&Path>,
     label: &str,
 ) -> anyhow::Result<PathBuf> {
-    let leaf_h = open_child_dir_no_follow(parent, leaf)
+    let leaf_dir = open_child_dir_pinned_in_dir(parent, leaf, false)
         .with_context(|| format!("--mount-dir {label} must be an existing non-reparse directory"))?;
+    verify_handle_admin_or_current_user_owner(
+        parent.handle(),
+        true,
+        &format!("--mount-dir parent {}", parent.canonical_path().display()),
+    )?;
+    verify_handle_admin_or_current_user_owner(leaf_dir.handle(), false, &format!("--mount-dir {label}"))?;
 
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `leaf_h` is open with `FILE_READ_ATTRIBUTES` and `info` is a writable stack local.
-    if unsafe { GetFileInformationByHandle(leaf_h.as_raw(), &mut info) } == 0 {
-        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({label})"));
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        bail!("refusing reparse point / junction / symlink --mount-dir {label}");
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-        bail!("--mount-dir {label} is not a directory");
-    }
-
-    let dos_raw = final_path_by_handle(&leaf_h, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label)?;
+    let dos_raw = final_path_by_handle(leaf_dir.handle(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label)?;
     let dos_path = format_verified_dos_path(&dos_raw, label, false, true)?;
     verify_dos_path_under_pinned_parent(parent, &dos_path, &format!("--mount-dir {label}"))?;
 
@@ -166,18 +160,20 @@ fn verify_non_reparse_empty_leaf(
         );
     }
 
-    // Enumerate via `parent`'s canonical volume path while `leaf_h` (non-`FILE_SHARE_DELETE`)
+    // Enumerate via `leaf_dir`'s canonical volume path while `leaf_dir` (non-`FILE_SHARE_DELETE`)
     // pins the leaf directory against concurrent rename or swap.
-    let canonical_leaf = parent.canonical_path().join(leaf);
-    let mut entries =
-        std::fs::read_dir(&canonical_leaf).with_context(|| format!("reading --mount-dir {}", dos_path.display()))?;
-    if entries.next().transpose().with_context(|| format!("reading --mount-dir {}", dos_path.display()))?.is_some() {
-        bail!("--mount-dir {} must be an empty directory", dos_path.display());
+    {
+        let mut entries = std::fs::read_dir(leaf_dir.canonical_path())
+            .with_context(|| format!("reading --mount-dir {}", dos_path.display()))?;
+        if entries.next().transpose().with_context(|| format!("reading --mount-dir {}", dos_path.display()))?.is_some()
+        {
+            bail!("--mount-dir {} must be an empty directory", dos_path.display());
+        }
     }
 
-    // Release `leaf_h` before returning so `SetVolumeMountPointW` does not hit a sharing conflict
+    // Release `leaf_dir` before returning so `SetVolumeMountPointW` does not hit a sharing conflict
     // on the leaf while `parent` keeps all ancestors pinned.
-    drop(leaf_h);
+    drop(leaf_dir);
     Ok(dos_path)
 }
 
@@ -327,18 +323,25 @@ impl AttachedVhdx {
         let leaf_handle = open_regular_file_in_dir(
             &vhdx_parent,
             &vhdx_leaf,
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_SHARE_READ,
             false,
             0,
         )
         .with_context(|| format!("verifying regular VHDX file {}", abs_vhdx.display()))?;
+        if volume_has_persistent_acls(&leaf_handle)
+            .with_context(|| format!("querying volume ACL support for {}", abs_vhdx.display()))?
+        {
+            verify_handle_admin_or_current_user_owner(
+                vhdx_parent.handle(),
+                true,
+                &format!("VHDX parent directory {}", vhdx_parent.canonical_path().display()),
+            )?;
+            verify_handle_admin_or_current_user_owner(&leaf_handle, false, &format!("VHDX file {vhdx_label}"))?;
+        }
         let dos_raw = final_path_by_handle(&leaf_handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &vhdx_label)?;
         let verified_vhdx_dos = format_verified_dos_path(&dos_raw, &vhdx_label, false, false)?;
         verify_dos_path_under_pinned_parent(&vhdx_parent, &verified_vhdx_dos, &vhdx_label)?;
-        // Release the leaf verification handle before `OpenVirtualDisk` while keeping `vhdx_parent`
-        // pinned (non-`FILE_SHARE_DELETE`) across attach and teardown.
-        drop(leaf_handle);
 
         let storage_type = VIRTUAL_STORAGE_TYPE {
             DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
@@ -385,6 +388,10 @@ impl AttachedVhdx {
             return Err(win32_io_error(rc))
                 .with_context(|| format!("AttachVirtualDisk({})", verified_vhdx_dos.display()));
         }
+        // `leaf_handle` (`FILE_READ_DATA`, `FILE_SHARE_READ` only) blocked writers/deleters across
+        // both `OpenVirtualDisk` and `AttachVirtualDisk`; now that `vhdmp.sys` holds its own open
+        // handle to the backing file, drop `leaf_handle` before teardown can ever run.
+        drop(leaf_handle);
 
         // Keep `keep_file = true` during setup so an error before `attach()` returns only detaches
         // without double-deleting a temp file owned by the caller's pre-attach cleanup guard.
@@ -463,6 +470,14 @@ impl AttachedVhdx {
                 let leaf_h = open_child_dir_no_follow(&bound.pinned.parent, &bound.pinned.leaf).with_context(|| {
                     format!("refusing DeleteVolumeMountPointW({dir_disp}): failed to reopen pinned mount point")
                 })?;
+                verify_handle_admin_or_current_user_owner(
+                    bound.pinned.parent.handle(),
+                    true,
+                    &format!("--mount-dir parent {}", bound.pinned.parent.canonical_path().display()),
+                )
+                .with_context(|| format!("refusing DeleteVolumeMountPointW({dir_disp})"))?;
+                verify_handle_admin_or_current_user_owner(&leaf_h, false, &format!("--mount-dir {dir_disp}"))
+                    .with_context(|| format!("refusing DeleteVolumeMountPointW({dir_disp})"))?;
                 let cur_dos_raw = final_path_by_handle(&leaf_h, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &dir_disp)
                     .with_context(|| {
                         format!("refusing DeleteVolumeMountPointW({dir_disp}): failed to resolve canonical DOS path")

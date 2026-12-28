@@ -14,7 +14,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, READ_CONTROL, ReadFile, VOLUME_NAME_DOS, WRITE_DAC,
+    CreateDirectoryW, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
 };
 use windows_sys::core::w;
 use zeroize::{Zeroize, Zeroizing};
@@ -188,22 +188,15 @@ pub fn verify_protected_dir(dir: &Path) -> anyhow::Result<()> {
     verify_protected_dir_canonical(dir).map(|_| ())
 }
 
-struct HandleReader<'a>(&'a OwnedHandle);
-
-impl Read for HandleReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let chunk = buf.len().min(u32::MAX as usize) as u32;
-        let mut n = 0u32;
-        // SAFETY: `self.0` is a valid synchronous file handle opened for reading and `buf` is writable for `chunk` bytes.
-        let ok = unsafe { ReadFile(self.0.as_raw(), buf.as_mut_ptr(), chunk, &mut n, null_mut()) };
-        if ok == 0 {
-            return Err(last_os_error());
-        }
-        Ok(n as usize)
-    }
+pub(crate) fn open_protected_dir_optional(dir: &Path) -> anyhow::Result<Option<VerifiedDir>> {
+    let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
+    let pinned = match open_verified_dir_with_access(&abs_dir, false, false, 0) {
+        Ok(p) => p,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening protected directory {}", abs_dir.display())),
+    };
+    verify_dir_handle(pinned.handle(), &abs_dir)?;
+    Ok(Some(pinned))
 }
 
 fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHandle, u64, PathBuf)>> {
@@ -272,7 +265,7 @@ pub fn read_protected_file_optional(path: &Path, max_bytes: usize) -> anyhow::Re
     };
     ensure!(file_size <= max_bytes as u64, "{} exceeds maximum size of {max_bytes} bytes", abs_path.display());
     let mut buf = Vec::with_capacity((file_size as usize).min(max_bytes).saturating_add(1));
-    HandleReader(&handle)
+    std::fs::File::from(handle)
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .with_context(|| format!("reading protected file {}", abs_path.display()))?;
@@ -293,9 +286,12 @@ pub fn read_protected_secret_optional(path: &Path, max_bytes: usize) -> anyhow::
         return Ok(None);
     };
     ensure!(file_size <= max_bytes as u64, "{} exceeds maximum size of {max_bytes} bytes", abs_path.display());
-    let buf =
-        strata_proto::fs::read_bounded_secret_from(HandleReader(&handle), max_bytes, &abs_path.display().to_string())
-            .with_context(|| format!("reading protected file {}", abs_path.display()))?;
+    let buf = strata_proto::fs::read_bounded_secret_from(
+        std::fs::File::from(handle),
+        max_bytes,
+        &abs_path.display().to_string(),
+    )
+    .with_context(|| format!("reading protected file {}", abs_path.display()))?;
     Ok(Some(buf))
 }
 

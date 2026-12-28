@@ -587,13 +587,19 @@ fn cmd_browse(
         None => {
             let mut rnd = [0u8; 8];
             getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("CSPRNG failure creating temp VHDX name: {e}"))?;
-            let file_name = format!("strata-browse-{source}-{}.vhdx", hex::encode(rnd));
+            let file_name = strata_svc::recovery::format_browse_auto_vhdx_name(
+                keep,
+                std::process::id(),
+                &source,
+                &hex::encode(rnd),
+            );
             #[cfg(windows)]
             let temp_dir = {
                 use anyhow::Context as _;
                 let dir = strata_svc::config::default_data_dir().join("browse-tmp");
                 strata_svc::win::dpapi::ensure_protected_dir(&dir)
                     .with_context(|| format!("preparing protected temporary VHDX directory {}", dir.display()))?;
+                strata_svc::recovery::sweep_stale_browse_tmp(None);
                 dir
             };
             #[cfg(not(windows))]
@@ -1532,7 +1538,9 @@ mod win_cli {
     }
 
     pub fn cmd_export_recovery(config_path: &Path, to: &Path, no_drivers: bool) -> anyhow::Result<()> {
-        let res = export_recovery_bundle(config_path, to, !no_drivers)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ctrl = ConsoleCtrlGuard::install(Arc::clone(&cancel));
+        let res = export_recovery_bundle(config_path, to, !no_drivers, Some(&cancel))?;
         println!("Exported recovery bundle to {}:", res.dest_dir.display());
         println!("  restore tool:  {}", res.restore_exe.display());
         println!("  recovery.json: {}", res.recovery_json.display());

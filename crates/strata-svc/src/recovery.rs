@@ -9,6 +9,8 @@ use std::io::ErrorKind;
 #[cfg(not(windows))]
 use std::path::Component;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(windows, test))]
 use anyhow::bail;
@@ -199,6 +201,10 @@ const WIN32_MAX_PATH: usize = 260;
 const MAX_DRIVER_COPY_DEPTH: usize = 16;
 #[cfg(windows)]
 const MAX_DRIVER_COPY_FILES: usize = 65_536;
+#[cfg(windows)]
+const MAX_SWEEP_ENTRIES: usize = 256;
+#[cfg(windows)]
+const PNPUTIL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn portable_parent(path: &Path) -> Option<PathBuf> {
     if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -457,48 +463,383 @@ pub fn resolve_sibling_restore_exe() -> anyhow::Result<PathBuf> {
     Ok(candidate)
 }
 
+fn valid_temp_tail(tail: &str) -> bool {
+    !tail.is_empty() && !tail.bytes().any(|b| matches!(b, b'\\' | b'/' | b':' | 0))
+}
+
+pub fn parse_export_staging_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("export-")?;
+    let (pid_str, tail) = rest.split_once('-')?;
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) || !valid_temp_tail(tail) {
+        return None;
+    }
+    let pid: u32 = pid_str.parse().ok()?;
+    (pid != 0).then_some(pid)
+}
+
+pub fn format_browse_auto_vhdx_name(keep: bool, pid: u32, source: &str, rand_hex: &str) -> String {
+    let kind = if keep { "keep" } else { "tmp" };
+    format!("strata-browse-{kind}-{pid}-{source}-{rand_hex}.vhdx")
+}
+
+pub fn parse_browse_tmp_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("strata-browse-tmp-")?;
+    let body = rest.strip_suffix(".vhdx")?;
+    let (pid_str, tail) = body.split_once('-')?;
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) || !valid_temp_tail(tail) {
+        return None;
+    }
+    let pid: u32 = pid_str.parse().ok()?;
+    (pid != 0).then_some(pid)
+}
+
 #[cfg(windows)]
-// On Windows `set_readonly(false)` only clears `FILE_ATTRIBUTE_READONLY` (never NTFS DACLs).
-#[allow(clippy::permissions_set_readonly_false)]
-fn remove_staging_tree(dir: &Path, depth: usize) {
-    if depth > MAX_DRIVER_COPY_DEPTH + 1 {
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` and `bInheritHandle = 0`
+    // has no memory-safety preconditions and returns null or an owned process handle.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    // `OpenProcess` returns `ERROR_INVALID_PARAMETER` when no process with `pid` exists;
+    // `ERROR_ACCESS_DENIED` (and any other error) fails conservatively as alive.
+    // SAFETY: `OpenProcess` returns null on failure or a newly owned kernel process handle.
+    let Some(proc_h) = (unsafe { crate::win::OwnedHandle::from_raw(raw) }) else {
+        return crate::win::last_win32_error() != ERROR_INVALID_PARAMETER;
+    };
+    let mut exit_code = 0u32;
+    // SAFETY: `proc_h` is open with `PROCESS_QUERY_LIMITED_INFORMATION` and `exit_code` is writable.
+    if unsafe { GetExitCodeProcess(proc_h.as_raw(), &mut exit_code) } == 0 {
+        return true;
+    }
+    exit_code == STILL_ACTIVE as u32
+}
+
+#[cfg(windows)]
+fn clear_readonly_on_handle(handle: &crate::win::OwnedHandle, attrs: u32) -> std::io::Result<()> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
+    };
+
+    if (attrs & FILE_ATTRIBUTE_READONLY) == 0 {
+        return Ok(());
+    }
+    let cleared = attrs & !FILE_ATTRIBUTE_READONLY;
+    // `SetFileInformationByHandle(FileBasicInfo)` ignores `FileAttributes == 0`.
+    let next_attrs = if cleared == 0 { FILE_ATTRIBUTE_NORMAL } else { cleared };
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: next_attrs,
+    };
+    // SAFETY: `handle` is open with `FILE_WRITE_ATTRIBUTES` and `info` matches `FileBasicInfo`.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw(),
+            FileBasicInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(crate::win::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn mark_handle_for_deletion(handle: &crate::win::OwnedHandle) -> std::io::Result<()> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `handle` is open with `DELETE` and `info` matches `FileDispositionInfo`.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(crate::win::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_empty_subdir_by_canonical_path(canon_path: &Path, attrs: u32) {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_READONLY, RemoveDirectoryW, SetFileAttributesW};
+
+    let wide = crate::win::to_wide_os(canon_path.as_os_str());
+    if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+        // SAFETY: `wide` is a NUL-terminated canonical volume path of a verified non-reparse directory.
+        unsafe {
+            SetFileAttributesW(wide.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY);
+        }
+    }
+    // SAFETY: `wide` is a NUL-terminated canonical volume path; `RemoveDirectoryW` never follows
+    // reparse points and only removes an empty directory.
+    unsafe {
+        RemoveDirectoryW(wide.as_ptr());
+    }
+}
+
+#[cfg(windows)]
+fn delete_dir_contents_handle_relative(
+    dir: &crate::win::VerifiedDir,
+    depth: usize,
+    remaining_items: &mut usize,
+    cancel: Option<&AtomicBool>,
+) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, WIN32_FIND_DATAW,
+    };
+
+    if depth > MAX_DRIVER_COPY_DEPTH + 1 || *remaining_items == 0 || is_cancelled(cancel) {
         return;
     }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
+    let Some(dir_str) = dir.canonical_path().to_str() else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    let pattern = format!("{}\\*", dir_str.trim_end_matches('\\'));
+    let mut find_data = WIN32_FIND_DATAW::default();
+    let Ok(find) = crate::win::FindHandle::open(&pattern, &mut find_data) else {
+        return;
+    };
+
+    loop {
+        if *remaining_items == 0 || is_cancelled(cancel) {
+            break;
+        }
+        let name = crate::win::from_wide(&find_data.cFileName);
+        if name != "." && name != ".." {
+            *remaining_items -= 1;
+            let attrs = find_data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                log::warn!("skipping unexpected reparse point {name:?} in staging directory {dir_str}");
+            } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                if let Ok(child) = crate::win::open_child_dir_pinned_in_dir(dir, &name, false) {
+                    delete_dir_contents_handle_relative(&child, depth + 1, remaining_items, cancel);
+                    let child_canon = child.canonical_path().to_path_buf();
+                    // Release the non-`FILE_SHARE_DELETE` child pin before removing the empty subdir.
+                    drop(child);
+                    remove_empty_subdir_by_canonical_path(&child_canon, attrs);
+                }
+            } else if let Ok(file_h) = crate::win::open_regular_file_in_dir(
+                dir,
+                &name,
+                DELETE | FILE_WRITE_ATTRIBUTES,
+                crate::win::FILE_SHARE_ALL,
+                false,
+                0,
+            ) {
+                // DriverStore copies can retain `FILE_ATTRIBUTE_READONLY`, which blocks deletion.
+                let _ = clear_readonly_on_handle(&file_h, attrs);
+                let _ = mark_handle_for_deletion(&file_h);
+            }
+        }
+        if !matches!(find.next(&mut find_data), Ok(true)) {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn sweep_stale_export_tmp(cancel: Option<&AtomicBool>) {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_ATTRIBUTES, WIN32_FIND_DATAW,
+    };
+
+    if is_cancelled(cancel) {
         return;
     }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() {
-                remove_staging_tree(&path, depth + 1);
-            } else if ft.is_file() {
-                // DriverStore copies can retain `FILE_ATTRIBUTE_READONLY`, which blocks `DeleteFileW`.
-                if let Ok(m) = entry.metadata()
-                    && m.permissions().readonly()
-                {
-                    let mut perms = m.permissions();
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(&path, perms);
+    let export_root = crate::config::default_data_dir().join("export-tmp");
+    let root_dir = match crate::win::dpapi::open_protected_dir_optional(&export_root) {
+        Ok(Some(d)) => d,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("skipping stale export-tmp sweep for {}: {e:#}", export_root.display());
+            return;
+        }
+    };
+    let Some(root_str) = root_dir.canonical_path().to_str() else {
+        return;
+    };
+    let pattern = format!("{}\\*", root_str.trim_end_matches('\\'));
+    let mut find_data = WIN32_FIND_DATAW::default();
+    let find = match crate::win::FindHandle::open(&pattern, &mut find_data) {
+        Ok(h) => h,
+        Err(ERROR_FILE_NOT_FOUND) => return,
+        Err(err) => {
+            log::debug!(
+                "enumerating {} for stale export sweep failed: {}",
+                export_root.display(),
+                crate::win::win32_io_error(err)
+            );
+            return;
+        }
+    };
+
+    let mut inspected = 0usize;
+    let mut remaining_items = MAX_DRIVER_COPY_FILES;
+    let mut removed = 0usize;
+    loop {
+        if is_cancelled(cancel) || inspected >= MAX_SWEEP_ENTRIES || remaining_items == 0 {
+            break;
+        }
+        let name = crate::win::from_wide(&find_data.cFileName);
+        if name != "." && name != ".." {
+            inspected += 1;
+            let attrs = find_data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                && let Some(pid) = parse_export_staging_pid(&name)
+                && !is_process_alive(pid)
+            {
+                let child_path = root_dir.canonical_path().join(&name);
+                // Requesting `DELETE` fails with `ERROR_SHARING_VIOLATION` whenever a live
+                // `StagingDirGuard` holds its non-`FILE_SHARE_DELETE` `VerifiedDir` pin.
+                match crate::win::open_verified_dir_with_access(
+                    &child_path,
+                    false,
+                    false,
+                    DELETE | FILE_WRITE_ATTRIBUTES,
+                ) {
+                    Ok(stage_dir) => {
+                        if crate::win::verify_handle_admin_owner(
+                            stage_dir.handle(),
+                            false,
+                            &format!("stale export staging dir {name}"),
+                        )
+                        .is_ok()
+                        {
+                            delete_dir_contents_handle_relative(&stage_dir, 0, &mut remaining_items, cancel);
+                            let _ = clear_readonly_on_handle(stage_dir.handle(), attrs);
+                            if mark_handle_for_deletion(stage_dir.handle()).is_ok() {
+                                removed += 1;
+                            }
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == ErrorKind::NotFound
+                            || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {}
+                    Err(e) => {
+                        log::debug!("skipping stale export staging dir {name:?}: {e}");
+                    }
                 }
-                let _ = fs::remove_file(&path);
-            } else {
-                let _ = fs::remove_dir(&path).or_else(|_| fs::remove_file(&path));
+            }
+        }
+        match find.next(&mut find_data) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                log::debug!("continuing export-tmp sweep failed: {}", crate::win::win32_io_error(err));
+                break;
             }
         }
     }
-    if meta.permissions().readonly() {
-        let mut perms = meta.permissions();
-        perms.set_readonly(false);
-        let _ = fs::set_permissions(dir, perms);
+    if removed > 0 {
+        log::info!("swept {removed} stale driver staging dir(s) from {}", export_root.display());
     }
-    let _ = fs::remove_dir(dir);
+}
+
+#[cfg(windows)]
+pub fn sweep_stale_browse_tmp(cancel: Option<&AtomicBool>) {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+    };
+
+    if is_cancelled(cancel) {
+        return;
+    }
+    let browse_root = crate::config::default_data_dir().join("browse-tmp");
+    let browse_dir = match crate::win::dpapi::open_protected_dir_optional(&browse_root) {
+        Ok(Some(d)) => d,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("skipping stale browse-tmp sweep for {}: {e:#}", browse_root.display());
+            return;
+        }
+    };
+    let Some(root_str) = browse_dir.canonical_path().to_str() else {
+        return;
+    };
+    let pattern = format!("{}\\*", root_str.trim_end_matches('\\'));
+    let mut find_data = WIN32_FIND_DATAW::default();
+    let find = match crate::win::FindHandle::open(&pattern, &mut find_data) {
+        Ok(h) => h,
+        Err(ERROR_FILE_NOT_FOUND) => return,
+        Err(err) => {
+            log::debug!(
+                "enumerating {} for stale browse sweep failed: {}",
+                browse_root.display(),
+                crate::win::win32_io_error(err)
+            );
+            return;
+        }
+    };
+
+    let mut inspected = 0usize;
+    let mut removed = 0usize;
+    loop {
+        if is_cancelled(cancel) || inspected >= MAX_SWEEP_ENTRIES {
+            break;
+        }
+        let name = crate::win::from_wide(&find_data.cFileName);
+        if name != "." && name != ".." {
+            inspected += 1;
+            let attrs = find_data.dwFileAttributes;
+            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0
+                && let Some(pid) = parse_browse_tmp_pid(&name)
+                && !is_process_alive(pid)
+            {
+                // Active/attached VHDXs omit `FILE_SHARE_DELETE`, failing safely with `SharingViolation`.
+                match crate::win::delete_regular_file_in_dir(&browse_dir, &name) {
+                    Ok(()) => removed += 1,
+                    Err(e)
+                        if e.kind() == ErrorKind::NotFound
+                            || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {}
+                    Err(e) => {
+                        log::debug!("skipping stale temp VHDX {name:?}: {e}");
+                    }
+                }
+            }
+        }
+        match find.next(&mut find_data) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                log::debug!("continuing browse-tmp sweep failed: {}", crate::win::win32_io_error(err));
+                break;
+            }
+        }
+    }
+    if removed > 0 {
+        log::info!("swept {removed} stale temporary VHDX file(s) from {}", browse_root.display());
+    }
+}
+
+#[cfg(windows)]
+pub fn sweep_stale_temp_artifacts(cancel: Option<&AtomicBool>) {
+    sweep_stale_export_tmp(cancel);
+    sweep_stale_browse_tmp(cancel);
 }
 
 #[cfg(windows)]
@@ -510,20 +851,28 @@ struct StagingDirGuard {
 #[cfg(windows)]
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        // Release the non-`FILE_SHARE_DELETE` pin before deleting the staging directory tree.
-        drop(self.pin.take());
-        remove_staging_tree(&self.path, 0);
+        if let Some(pin) = self.pin.take() {
+            let mut budget = usize::MAX;
+            delete_dir_contents_handle_relative(&pin, 0, &mut budget, None);
+            let canon = pin.canonical_path().to_path_buf();
+            // Release the non-`FILE_SHARE_DELETE` pin before removing the empty staging directory.
+            drop(pin);
+            remove_empty_subdir_by_canonical_path(&canon, 0);
+        }
     }
 }
 
 #[cfg(windows)]
-fn create_protected_staging_dir() -> anyhow::Result<StagingDirGuard> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+fn create_protected_staging_dir(cancel: Option<&AtomicBool>) -> anyhow::Result<StagingDirGuard> {
+    use std::sync::atomic::AtomicU64;
     static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
     let staging_root = crate::config::default_data_dir().join("export-tmp");
     crate::win::dpapi::ensure_protected_dir(&staging_root)
         .with_context(|| format!("preparing protected driver staging root {}", staging_root.display()))?;
+    sweep_stale_export_tmp(cancel);
+    ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
     let root_pin = crate::win::open_verified_dir(&staging_root, false, false)
         .with_context(|| format!("pinning protected driver staging root {}", staging_root.display()))?;
     let pid = std::process::id();
@@ -550,17 +899,54 @@ fn create_protected_staging_dir() -> anyhow::Result<StagingDirGuard> {
 }
 
 #[cfg(windows)]
+struct ChildReapGuard(Option<std::process::Child>);
+
+#[cfg(windows)]
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_bounded_pipe_drain<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let mut pipe = pipe?;
+    Some(std::thread::spawn(move || {
+        const MAX_CAPTURE: usize = 8192;
+        let mut captured = Vec::new();
+        let mut scratch = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut scratch) {
+            if n == 0 {
+                break;
+            }
+            let rem = MAX_CAPTURE.saturating_sub(captured.len());
+            if rem > 0 {
+                captured.extend_from_slice(&scratch[..n.min(rem)]);
+            }
+        }
+        captured
+    }))
+}
+
+#[cfg(windows)]
 fn copy_dir_tree_handle_relative(
     src_dir: &crate::win::VerifiedDir,
     dst_dir: &crate::win::VerifiedDir,
     depth: usize,
     copied_files: &mut usize,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<()> {
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, WIN32_FIND_DATAW,
     };
 
+    ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
     ensure!(
         depth <= MAX_DRIVER_COPY_DEPTH,
         "driver export exceeded maximum directory nesting depth ({MAX_DRIVER_COPY_DEPTH})"
@@ -582,6 +968,7 @@ fn copy_dir_tree_handle_relative(
     };
 
     loop {
+        ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
         let name = crate::win::from_wide(&find_data.cFileName);
         if name != "." && name != ".." {
             let attrs = find_data.dwFileAttributes;
@@ -594,7 +981,7 @@ fn copy_dir_tree_handle_relative(
                     .with_context(|| format!("opening staged driver subdirectory {name:?}"))?;
                 let next_dst = crate::win::open_child_dir_pinned_in_dir(dst_dir, &name, true)
                     .with_context(|| format!("opening/creating driver export subdirectory {name:?}"))?;
-                copy_dir_tree_handle_relative(&next_src, &next_dst, depth + 1, copied_files)?;
+                copy_dir_tree_handle_relative(&next_src, &next_dst, depth + 1, copied_files, cancel)?;
             } else {
                 *copied_files += 1;
                 ensure!(
@@ -631,10 +1018,12 @@ fn copy_dir_tree_handle_relative(
 fn export_windows_drivers_into(
     dest_pin: &crate::win::VerifiedDir,
     dest_display: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<(PathBuf, Option<String>)> {
     use std::process::{Command, Stdio};
     use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 
+    ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
     let drivers_pin =
         crate::win::open_child_dir_pinned_in_dir(dest_pin, RECOVERY_DRIVERS_DIR, true).with_context(|| {
             format!("verifying/creating drivers export directory {}", dest_display.join(RECOVERY_DRIVERS_DIR).display())
@@ -644,30 +1033,61 @@ fn export_windows_drivers_into(
     // Stage elevated `pnputil.exe /export-driver *` strictly inside an admin-only directory
     // protected with `PROTECTED_DIR_SDDL`, then copy into `drivers_pin` purely handle-relative so
     // pre-planted child junctions under `<dest>\drivers` are rejected and never followed.
-    let staging = create_protected_staging_dir()?;
+    let staging = create_protected_staging_dir(cancel)?;
     let pnputil = strata_disk::win::raw_io::system32_exe("pnputil.exe");
-    let output = Command::new(&pnputil)
+    let mut child = Command::new(&pnputil)
         .arg("/export-driver")
         .arg("*")
         .arg(&staging.path)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("spawning {}", pnputil.display()))?;
+    // Drain stdout/stderr concurrently so `pnputil.exe` never deadlocks on a full pipe buffer
+    // while we poll `try_wait()`, and declare `child_guard` after `staging` so `pnputil.exe` is
+    // killed and reaped before `StagingDirGuard::drop` removes the staging tree.
+    let stdout_drain = spawn_bounded_pipe_drain(child.stdout.take());
+    let stderr_drain = spawn_bounded_pipe_drain(child.stderr.take());
+    let mut child_guard = ChildReapGuard(Some(child));
 
-    let code = output.status.code();
+    let status = loop {
+        if is_cancelled(cancel) {
+            drop(child_guard);
+            bail!("recovery driver export cancelled");
+        }
+        match child_guard
+            .0
+            .as_mut()
+            .expect("pnputil child active")
+            .try_wait()
+            .with_context(|| format!("waiting for {}", pnputil.display()))?
+        {
+            Some(st) => {
+                child_guard.0 = None;
+                break st;
+            }
+            None => std::thread::sleep(PNPUTIL_POLL_INTERVAL),
+        }
+    };
+    ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
+
+    let code = status.code();
     // `pnputil /export-driver *` returns `ERROR_NO_MORE_ITEMS` (259) when no third-party OEM
     // driver packages are installed in the Windows Driver Store (common on clean Hyper-V VMs).
     if code == Some(ERROR_NO_MORE_ITEMS as i32) {
         return Ok((verified_drivers_dos, Some("no third-party OEM drivers present in Driver Store".to_string())));
     }
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let stdout_bytes = stdout_drain.and_then(|h| h.join().ok()).unwrap_or_default();
+        let stderr_bytes = stderr_drain.and_then(|h| h.join().ok()).unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         bail!(
             "{} /export-driver * {} failed with {} (stdout: {stdout:?}, stderr: {stderr:?})",
             pnputil.display(),
             staging.path.display(),
-            output.status
+            status
         );
     }
 
@@ -677,6 +1097,7 @@ fn export_windows_drivers_into(
         &drivers_pin,
         0,
         &mut copied_files,
+        cancel,
     )?;
     drop(drivers_pin);
     drop(staging);
@@ -684,30 +1105,18 @@ fn export_windows_drivers_into(
 }
 
 #[cfg(windows)]
-pub fn export_windows_drivers(dest_dir: &Path) -> anyhow::Result<(PathBuf, Option<String>)> {
-    let raw_dest = dest_dir.as_os_str().as_encoded_bytes();
-    ensure!(
-        !raw_dest.is_empty() && !raw_dest.contains(&0),
-        "drivers export destination path must be non-empty and contain no NUL"
-    );
-    let abs_dest = std::path::absolute(dest_dir)
-        .with_context(|| format!("resolving drivers export parent {}", dest_dir.display()))?;
-    let dest_pin = crate::win::open_verified_dir(&abs_dest, true, false)
-        .with_context(|| format!("verifying/creating drivers export parent {}", abs_dest.display()))?;
-    export_windows_drivers_into(&dest_pin, &abs_dest)
-}
-
-#[cfg(windows)]
 pub fn export_recovery_bundle(
     config_path: &Path,
     dest_dir: &Path,
     include_drivers: bool,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<RecoveryExportResult> {
+    ensure!(!is_cancelled(cancel), "recovery export cancelled");
     let cfg = SvcConfig::load_protected(config_path)?;
     let restore_src = resolve_sibling_restore_exe()?;
     let (mut res, dest_pin) = export_recovery_files_pinned(&cfg, config_path, &restore_src, dest_dir)?;
     if include_drivers {
-        let (drivers_dir, note) = export_windows_drivers_into(&dest_pin, &res.dest_dir)?;
+        let (drivers_dir, note) = export_windows_drivers_into(&dest_pin, &res.dest_dir, cancel)?;
         res.drivers_dir = Some(drivers_dir);
         res.drivers_note = note;
     }
@@ -930,6 +1339,47 @@ mod tests {
         ] {
             assert!(format_verified_dos_path(bad, "dest", true, false).is_err(), "expected refusal for {bad}");
             assert!(format_verified_dos_path(bad, "mnt", false, true).is_err(), "expected refusal for {bad}");
+        }
+    }
+
+    #[test]
+    fn temp_artifact_pid_parsers_match_and_protect_keep_outputs() {
+        assert_eq!(parse_export_staging_pid("export-4242-0-deadbeef"), Some(4242));
+        assert_eq!(parse_export_staging_pid("export-1-99-00000000"), Some(1));
+        for bad in [
+            "export-0-0-deadbeef",
+            "export-4242",
+            "export-4242-",
+            "export-+4242-0-deadbeef",
+            "export-abc-0-deadbeef",
+            "export-4294967296-0-deadbeef",
+            "export-42-0-a:b",
+            "export-42-0-a\\b",
+            "other-42-0-deadbeef",
+        ] {
+            assert_eq!(parse_export_staging_pid(bad), None, "expected None for {bad}");
+        }
+
+        let tmp_name = format_browse_auto_vhdx_name(false, 8080, "winvol", "0123456789abcdef");
+        let keep_name = format_browse_auto_vhdx_name(true, 8080, "winvol", "0123456789abcdef");
+        assert_eq!(tmp_name, "strata-browse-tmp-8080-winvol-0123456789abcdef.vhdx");
+        assert_eq!(keep_name, "strata-browse-keep-8080-winvol-0123456789abcdef.vhdx");
+        assert_eq!(parse_browse_tmp_pid(&tmp_name), Some(8080));
+        // `--keep` outputs must never match the stale-temp sweeper.
+        assert_eq!(parse_browse_tmp_pid(&keep_name), None);
+
+        for bad in [
+            "strata-browse-winvol-0123456789abcdef.vhdx",
+            "strata-browse-tmp-0-winvol-0123456789abcdef.vhdx",
+            "strata-browse-tmp-8080-.vhdx",
+            "strata-browse-tmp-8080.vhdx",
+            "strata-browse-tmp-+8080-winvol-abcd.vhdx",
+            "strata-browse-tmp-8080-winvol-abcd.vhd",
+            "strata-browse-tmp-8080-winvol-abcd.vhdx.bak",
+            "strata-browse-tmp-4294967296-winvol-abcd.vhdx",
+            "strata-browse-tmp-8080-winvol:ads.vhdx",
+        ] {
+            assert_eq!(parse_browse_tmp_pid(bad), None, "expected None for {bad}");
         }
     }
 }

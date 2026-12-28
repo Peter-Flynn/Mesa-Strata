@@ -130,13 +130,13 @@ impl Drop for EnvBlockGuard {
     }
 }
 
-struct ProcThreadAttrList {
+pub struct ProcThreadAttrList {
     // Pointer-aligned backing buffer for `LPPROC_THREAD_ATTRIBUTE_LIST`.
     buf: Vec<usize>,
 }
 
 impl ProcThreadAttrList {
-    fn new(count: u32) -> anyhow::Result<Self> {
+    pub fn new(count: u32) -> anyhow::Result<Self> {
         let mut size = 0usize;
         // SAFETY: Sizing query with null buffer returns `ERROR_INSUFFICIENT_BUFFER` and sets `size`.
         let ok = unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
@@ -155,7 +155,7 @@ impl ProcThreadAttrList {
         Ok(Self { buf })
     }
 
-    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.buf.as_mut_ptr().cast()
     }
 
@@ -164,8 +164,13 @@ impl ProcThreadAttrList {
     /// # Safety
     ///
     /// `value` must remain valid, unmoved, and readable for `size` bytes until after
-    /// `CreateProcessAsUserW` returns and this `ProcThreadAttrList` is dropped.
-    unsafe fn update(&mut self, attribute: u32, value: *const core::ffi::c_void, size: usize) -> anyhow::Result<()> {
+    /// `CreateProcessW` / `CreateProcessAsUserW` returns and this `ProcThreadAttrList` is dropped.
+    pub unsafe fn update(
+        &mut self,
+        attribute: u32,
+        value: *const core::ffi::c_void,
+        size: usize,
+    ) -> anyhow::Result<()> {
         // SAFETY: Caller guarantees `value` outlives `self` and matches the ABI of `attribute`.
         let ok =
             unsafe { UpdateProcThreadAttribute(self.as_ptr(), 0, attribute as usize, value, size, null_mut(), null()) };

@@ -18,6 +18,7 @@ pub mod scm;
 pub mod vhdx_mount;
 pub mod vss;
 
+pub use appcontainer::ProcThreadAttrList;
 pub use strata_disk::win::raw_io::{
     ConsoleCtrlGuard, FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT,
     MAX_SECTOR_SIZE, OwnedHandle, OwnedRegKey, PageAlignedBuf, VerifiedDir, atomic_copy_file_in_dir,
@@ -25,8 +26,8 @@ pub use strata_disk::win::raw_io::{
     from_wide_ptr, ioctl_no_data, last_os_error, last_win32_error, open_child_dir_no_follow,
     open_child_dir_pinned_in_dir, open_device, open_existing_raw, open_non_reparse_file_under_root, open_process_token,
     open_regular_file_in_dir, open_verified_dir, open_verified_dir_with_access, open_verified_parent_and_leaf,
-    query_disk_length, query_sector_size, read_reparse_mount_target, to_wide, to_wide_os, verify_handle_admin_owner,
-    win32_io_error,
+    query_disk_length, query_sector_size, read_reparse_mount_target, system_windows_directory, to_wide, to_wide_os,
+    verify_handle_admin_or_current_user_owner, verify_handle_admin_owner, volume_has_persistent_acls, win32_io_error,
 };
 pub use strata_disk::win::{FindHandle, final_path_by_handle, query_storage_property};
 

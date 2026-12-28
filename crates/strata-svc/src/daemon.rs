@@ -1813,6 +1813,11 @@ mod win_daemon {
         let active_cli = AtomicUsize::new(0);
         let active_status = AtomicUsize::new(0);
         std::thread::scope(|scope| {
+            let sweep_cancel = &runtime.cancel;
+            scope.spawn(move || {
+                crate::recovery::sweep_stale_temp_artifacts(Some(sweep_cancel));
+            });
+
             let refresh_rt = &runtime;
             scope.spawn(move || {
                 refresh_rt.driver_cache.run_refresh_loop(&refresh_rt.cancel, SCHEDULER_POLL_MAX, || {
