@@ -22,27 +22,30 @@ use strata_blockio::hash::MAX_EXTENT_BYTES;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
     ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_MR_MID_NOT_FOUND, ERROR_NO_MORE_FILES,
-    ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LUID, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_ACCESS_DENIED,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
+    ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+    STATUS_ACCESS_DENIED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetSidIdentifierAuthority,
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, IsWellKnownSid, LUID_AND_ATTRIBUTES,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, AdjustTokenPrivileges,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetKernelObjectSecurity, GetLengthSid,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetSidIdentifierAuthority, GetSidSubAuthority,
+    GetSidSubAuthorityCount, GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid, IsWellKnownSid, LUID_AND_ATTRIBUTES,
     LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSID, SE_PRIVILEGE_ENABLED, SECURITY_NT_AUTHORITY,
     SECURITY_QUALITY_OF_SERVICE, SECURITY_STATIC_TRACKING, SecurityAnonymous, TOKEN_PRIVILEGES, TOKEN_QUERY,
     TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_TYPE_DISK, FIND_FIRST_EX_LARGE_FETCH, FileDispositionInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, FlushFileBuffers, GetFileInformationByHandle, GetFileType,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile,
-    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID, WIN32_FIND_DATAW, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FIND_FIRST_EX_LARGE_FETCH,
+    FileDispositionInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    FlushFileBuffers, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW, WRITE_DAC,
+    WRITE_OWNER, WriteFile,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED};
@@ -67,7 +70,8 @@ pub use crate::layout::MAX_SECTOR_SIZE;
 use crate::layout::{read_u32_le, read_u64_le, valid_logical_sector_size};
 pub(crate) use crate::plan::RzatTrimGeometry;
 use crate::plan::{
-    IO_REPARSE_TAG_MOUNT_POINT, MAX_WIN_PATH_COMPONENTS, ParsedReparsePoint, WinLocalPath,
+    IO_REPARSE_TAG_MOUNT_POINT, MAX_WIN_PATH_COMPONENTS, ParsedReparsePoint, WIN_DACL_UNTRUSTED_WRITE_MASK,
+    WIN_INHERIT_ONLY_ACE, WinLocalPath, ace_flags_inherit_only, dacl_mask_grants_write,
     final_path_matches_verified_parent, has_win_device_prefix, is_allowed_compact_os_wof_reparse_buffer,
     parse_reparse_data_buffer, parse_win_local_abs_path, reject_unsafe_win_file_prefix, validate_win_path_component,
 };
@@ -95,6 +99,31 @@ const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
 // (`SECURITY_NT_AUTHORITY` + `SECURITY_SERVICE_ID_BASE_RID = 80` + SHA-1("TRUSTEDINSTALLER")).
 const TRUSTED_INSTALLER_SUB_AUTHORITIES: [u32; 6] =
     [80, 956_008_885, 3_418_522_649, 1_831_038_044, 1_853_292_631, 2_271_478_464];
+
+// Windows `winnt.h` DACL ACE type codes and minimum 8-byte Win32 `SID` header size.
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
+const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
+const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 12;
+const MIN_WIN32_SID_BYTES: usize = 8;
+
+const _: () = {
+    assert!(
+        WIN_DACL_UNTRUSTED_WRITE_MASK
+            == (FILE_WRITE_DATA
+                | FILE_APPEND_DATA
+                | FILE_WRITE_EA
+                | FILE_WRITE_ATTRIBUTES
+                | FILE_DELETE_CHILD
+                | DELETE
+                | WRITE_DAC
+                | WRITE_OWNER
+                | GENERIC_WRITE
+                | GENERIC_ALL)
+    );
+    assert!(WIN_INHERIT_ONLY_ACE == INHERIT_ONLY_ACE as u8);
+};
 
 // Windows WDK `wdm.h` `NtCreateFile` dispositions, `IO_STATUS_BLOCK.Information` values, create
 // options, and `NtSetInformationFile` classes.
@@ -811,6 +840,15 @@ impl TokenUserSid {
         // SAFETY: Both `TokenUserSid` values remain live and `Self::query` validated both SIDs.
         unsafe { EqualSid(self.sid(), other.sid()) != 0 }
     }
+
+    /// # Safety
+    ///
+    /// `other_sid` must be a valid non-null Win32 `SID` (`IsValidSid(other_sid) != 0`) backed by live memory.
+    unsafe fn matches_raw(&self, other_sid: PSID) -> bool {
+        // SAFETY: `self.sid()` was validated in `Self::query` inside live `self.buf`, and caller
+        // guarantees `other_sid` is a valid live SID.
+        unsafe { EqualSid(self.sid(), other_sid) != 0 }
+    }
 }
 
 /// # Safety
@@ -818,23 +856,14 @@ impl TokenUserSid {
 /// `owner_sid` must be a valid non-null Win32 `SID` (`IsValidSid(owner_sid) != 0`) backed by live memory.
 unsafe fn is_current_process_user_sid(owner_sid: PSID) -> io::Result<bool> {
     let cur = TokenUserSid::query_current_process()?;
-    // SAFETY: Caller guarantees `owner_sid` is valid and live; `TokenUserSid::query_current_process`
-    // validated `cur.sid()` inside live `cur.buf`.
-    Ok(unsafe { EqualSid(owner_sid, cur.sid()) } != 0)
+    // SAFETY: Caller guarantees `owner_sid` is valid and live.
+    Ok(unsafe { cur.matches_raw(owner_sid) })
 }
 
-// `allow_trusted_installer` permits `NT SERVICE\TrustedInstaller` alongside `SYSTEM` and
-// `BUILTIN\Administrators` for OS ancestor directories (`C:\`, `C:\Program Files`) while keeping
-// strict `SYSTEM | Administrators` checks available for DPAPI/pipe custody.
-fn is_handle_trusted_owner(
-    handle: &OwnedHandle,
-    allow_trusted_installer: bool,
-    allow_current_user: bool,
-) -> io::Result<bool> {
+fn query_kernel_object_security(handle: &OwnedHandle, info: u32) -> io::Result<Vec<u64>> {
     let mut needed = 0u32;
     // SAFETY: `handle` is open with `READ_CONTROL`; sizing query passes null buffer with length 0.
-    let ok =
-        unsafe { GetKernelObjectSecurity(handle.as_raw(), OWNER_SECURITY_INFORMATION, null_mut(), 0, &mut needed) };
+    let ok = unsafe { GetKernelObjectSecurity(handle.as_raw(), info, null_mut(), 0, &mut needed) };
     if ok != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -853,24 +882,16 @@ fn is_handle_trusted_owner(
     }
 
     let mut buf: Vec<u64> = Vec::new();
-    let mut fetched = false;
     for _ in 0..MAX_SECURITY_QUERY_RETRIES {
         let words = (needed as usize).div_ceil(size_of::<u64>());
         buf.resize(words, 0);
         let buf_bytes = buf.len() * size_of::<u64>();
         // SAFETY: `handle` is open with `READ_CONTROL` and `buf` is 8-byte aligned and writable for `buf_bytes`.
         let ok = unsafe {
-            GetKernelObjectSecurity(
-                handle.as_raw(),
-                OWNER_SECURITY_INFORMATION,
-                buf.as_mut_ptr().cast(),
-                buf_bytes as u32,
-                &mut needed,
-            )
+            GetKernelObjectSecurity(handle.as_raw(), info, buf.as_mut_ptr().cast(), buf_bytes as u32, &mut needed)
         };
         if ok != 0 {
-            fetched = true;
-            break;
+            return Ok(buf);
         }
         let err = last_win32_error();
         if err == ERROR_INSUFFICIENT_BUFFER && needed > 0 && (needed as usize) <= MAX_SECURITY_DESCRIPTOR_BYTES {
@@ -878,12 +899,18 @@ fn is_handle_trusted_owner(
         }
         return Err(win32_io_error(err));
     }
-    if !fetched {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "GetKernelObjectSecurity failed to converge after retries",
-        ));
-    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "GetKernelObjectSecurity failed to converge after retries"))
+}
+
+// `allow_trusted_installer` permits `NT SERVICE\TrustedInstaller` alongside `SYSTEM` and
+// `BUILTIN\Administrators` for OS ancestor directories (`C:\`, `C:\Program Files`) while keeping
+// strict `SYSTEM | Administrators` checks available for DPAPI/pipe custody.
+fn is_handle_trusted_owner(
+    handle: &OwnedHandle,
+    allow_trusted_installer: bool,
+    allow_current_user: bool,
+) -> io::Result<bool> {
+    let mut buf = query_kernel_object_security(handle, OWNER_SECURITY_INFORMATION)?;
 
     let mut owner_sid: PSID = null_mut();
     let mut defaulted = 0i32;
@@ -940,6 +967,145 @@ pub fn verify_handle_admin_or_current_user_owner(
         "LocalSystem, Administrators, or current user"
     };
     Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing {label}: owner is not {allowed}")))
+}
+
+pub fn verify_handle_no_untrusted_write_dacl(
+    handle: &OwnedHandle,
+    allow_trusted_installer: bool,
+    label: &str,
+) -> io::Result<()> {
+    let mut buf = query_kernel_object_security(handle, DACL_SECURITY_INFORMATION)?;
+
+    let mut dacl_present = 0i32;
+    let mut dacl: *mut ACL = null_mut();
+    let mut dacl_defaulted = 0i32;
+    // SAFETY: `buf` holds a valid self-relative `SECURITY_DESCRIPTOR` from `GetKernelObjectSecurity`.
+    if unsafe { GetSecurityDescriptorDacl(buf.as_mut_ptr().cast(), &mut dacl_present, &mut dacl, &mut dacl_defaulted) }
+        == 0
+    {
+        return Err(last_os_error());
+    }
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start + buf.len() * size_of::<u64>();
+    // A NULL or absent DACL grants Everyone Full Control on Windows.
+    if dacl_present == 0 || dacl.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: object has NULL or absent DACL"),
+        ));
+    }
+    let dacl_addr = dacl as usize;
+    if dacl_addr < buf_start || dacl_addr.checked_add(size_of::<ACL>()).is_none_or(|e| e > buf_end) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing {label}: DACL pointer out of security descriptor bounds"),
+        ));
+    }
+
+    let mut size_info = ACL_SIZE_INFORMATION::default();
+    // SAFETY: `dacl` points to a live `ACL` inside `buf` and `size_info` is writable for `ACL_SIZE_INFORMATION`.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut size_info).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(last_os_error());
+    }
+
+    let current_user = TokenUserSid::query_current_process()?;
+    let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+    let mask_offset = offset_of!(ACCESS_ALLOWED_ACE, Mask);
+    for i in 0..size_info.AceCount {
+        let mut ace_ptr: *mut c_void = null_mut();
+        // SAFETY: `dacl` is a valid live `ACL` in `buf` and `i < size_info.AceCount`.
+        if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 {
+            return Err(last_os_error());
+        }
+        let ace_addr = ace_ptr as usize;
+        if ace_ptr.is_null()
+            || ace_addr < buf_start
+            || ace_addr.checked_add(size_of::<ACE_HEADER>()).is_none_or(|e| e > buf_end)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing {label}: DACL ACE[{i}] pointer out of bounds"),
+            ));
+        }
+        // SAFETY: `ace_ptr` is within `[buf_start, buf_end - size_of::<ACE_HEADER>()]` in live `buf`.
+        let header = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<ACE_HEADER>()) };
+        let ace_size = usize::from(header.AceSize);
+        if ace_size < size_of::<ACE_HEADER>() || ace_addr.checked_add(ace_size).is_none_or(|e| e > buf_end) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing {label}: DACL ACE[{i}] size {ace_size} out of bounds"),
+            ));
+        }
+        if ace_flags_inherit_only(header.AceFlags) {
+            continue;
+        }
+        match header.AceType {
+            ACCESS_DENIED_ACE_TYPE
+            | ACCESS_DENIED_OBJECT_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => continue,
+            ACCESS_ALLOWED_ACE_TYPE => {
+                if ace_size < sid_offset + MIN_WIN32_SID_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing {label}: truncated ACCESS_ALLOWED_ACE[{i}] (size {ace_size})"),
+                    ));
+                }
+                // SAFETY: `mask_offset + size_of::<u32>() <= sid_offset < ace_size` inside live `buf`.
+                let mask = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<u8>().add(mask_offset).cast::<u32>()) };
+                if !dacl_mask_grants_write(mask) {
+                    continue;
+                }
+                // SAFETY: `sid_offset + MIN_WIN32_SID_BYTES <= ace_size` inside live `buf`.
+                let sid: PSID = unsafe { ace_ptr.cast::<u8>().add(sid_offset).cast::<c_void>() };
+                // SAFETY: At least 8 bytes (SID header) are live at `sid` inside `buf`.
+                if unsafe { IsValidSid(sid) } == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing {label}: DACL ACE[{i}] carries invalid SID"),
+                    ));
+                }
+                // SAFETY: `IsValidSid(sid)` succeeded; `GetLengthSid` reads only the validated header.
+                let sid_len = unsafe { GetLengthSid(sid) } as usize;
+                if sid_offset.checked_add(sid_len).is_none_or(|n| n > ace_size) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing {label}: DACL ACE[{i}] SID length {sid_len} exceeds ACE size {ace_size}"),
+                    ));
+                }
+                // SAFETY: `sid` passed `IsValidSid` and `sid_len` bytes fit inside the live ACE in `buf`.
+                let trusted = unsafe {
+                    IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                        || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                        || (allow_trusted_installer && is_trusted_installer_sid(sid))
+                        || current_user.matches_raw(sid)
+                };
+                if !trusted {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing {label}: DACL grants write/delete/ACL-modify access (mask 0x{mask:08X}) to untrusted principal"
+                        ),
+                    ));
+                }
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing {label}: unsupported DACL ACE type {other}"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn volume_has_persistent_acls(handle: &OwnedHandle) -> io::Result<bool> {

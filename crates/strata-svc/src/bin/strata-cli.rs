@@ -1483,7 +1483,12 @@ mod win_cli {
                             if !no_bcd {
                                 let post_layout =
                                     if mode == DiskRestoreMode::Full { &st.applied_layout } else { &layout };
-                                strata_disk::win::post_restore::run_post_restore(*disk_num, post_layout, &cancel)?;
+                                strata_disk::win::post_restore::run_post_restore(
+                                    *disk_num,
+                                    post_layout,
+                                    &cancel,
+                                    strata_disk::win::post_restore::PostRestoreMode::LiveSecondary,
+                                )?;
                             }
 
                             if replace {

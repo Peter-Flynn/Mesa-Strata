@@ -702,16 +702,14 @@ impl RawDiskBackend for FileDiskBackend {
 /// untrusted Windows ancestor reparse points and without pre-verification truncation.
 #[cfg(windows)]
 pub fn open_regular_target_file(path: &Path, create: bool) -> io::Result<File> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ};
 
     let (parent, leaf) = crate::win::raw_io::open_verified_parent_and_leaf(path, create)?;
     let handle = crate::win::raw_io::open_regular_file_in_dir(
         &parent,
         &leaf,
         FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ,
         create,
         0,
     )?;
@@ -1169,6 +1167,90 @@ pub(crate) fn is_fat_filesystem(fs: Option<&str>) -> bool {
             || f.eq_ignore_ascii_case("FAT16")
             || f.eq_ignore_ascii_case("FAT32")
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostRestoreMode {
+    BareMetalWinRe,
+    LiveSecondary,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_bcdboot_args(
+    os_letter: char,
+    boot_letter: char,
+    style: PartitionStyle,
+    mode: PostRestoreMode,
+) -> Vec<String> {
+    let firmware = match style {
+        PartitionStyle::Gpt => "UEFI",
+        PartitionStyle::Mbr => "BIOS",
+    };
+    let mut args = vec![
+        format!("{os_letter}:\\Windows"),
+        "/s".to_string(),
+        format!("{boot_letter}:"),
+        "/f".to_string(),
+        firmware.to_string(),
+    ];
+    // Preserve the live host's UEFI `BootOrder` NVRAM when repairing a secondary disk outside WinRE.
+    if mode == PostRestoreMode::LiveSecondary && style == PartitionStyle::Gpt {
+        args.push("/d".to_string());
+    }
+    args
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn validate_post_restore_boot_fs(
+    style: PartitionStyle,
+    mode: PostRestoreMode,
+    boot_vol_guid: &str,
+    boot_fs: Option<&str>,
+) -> anyhow::Result<bool> {
+    let boot_is_fat = is_fat_filesystem(boot_fs);
+    if style == PartitionStyle::Gpt {
+        ensure!(
+            boot_is_fat,
+            "GPT ESP volume {boot_vol_guid} reports non-FAT filesystem {boot_fs:?}; refusing post-restore boot repair"
+        );
+    }
+    if mode == PostRestoreMode::LiveSecondary && style == PartitionStyle::Mbr && boot_is_fat {
+        bail!(
+            "refusing post-restore boot repair on live host for MBR FAT boot volume {boot_vol_guid} ({boot_fs:?}): \
+             FAT filesystems lack persistent ACLs so assigning a temporary drive letter exposes the boot partition \
+             to unprivileged local users (rerun with --no-bcd or restore from WinRE)"
+        );
+    }
+    Ok(boot_is_fat)
+}
+
+// Windows `winnt.h` file/object write, delete, and ACL-modification access mask bits:
+// `FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES
+//  | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL`.
+// Deliberately omits `STANDARD_RIGHTS_WRITE` (`0x0002_0000`), which aliases `READ_CONTROL`.
+#[cfg(any(windows, test))]
+pub(crate) const WIN_DACL_UNTRUSTED_WRITE_MASK: u32 = 0x0000_0002
+    | 0x0000_0004
+    | 0x0000_0010
+    | 0x0000_0040
+    | 0x0000_0100
+    | 0x0001_0000
+    | 0x0004_0000
+    | 0x0008_0000
+    | 0x4000_0000
+    | 0x1000_0000;
+// Windows `winnt.h` `INHERIT_ONLY_ACE` (`0x08`).
+#[cfg(any(windows, test))]
+pub(crate) const WIN_INHERIT_ONLY_ACE: u8 = 0x08;
+
+#[cfg(any(windows, test))]
+pub(crate) const fn dacl_mask_grants_write(mask: u32) -> bool {
+    (mask & WIN_DACL_UNTRUSTED_WRITE_MASK) != 0
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const fn ace_flags_inherit_only(flags: u8) -> bool {
+    (flags & WIN_INHERIT_ONLY_ACE) != 0
 }
 
 #[cfg(any(windows, test))]
@@ -2595,5 +2677,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dacl_write_mask_and_inherit_only_helpers() {
+        // Read + Execute + READ_CONTROL (== STANDARD_RIGHTS_WRITE) + SYNCHRONIZE + GENERIC_READ/EXECUTE
+        // must never trip the write mask.
+        assert!(!dacl_mask_grants_write(0));
+        assert!(!dacl_mask_grants_write(0x0012_0089)); // FILE_GENERIC_READ
+        assert!(!dacl_mask_grants_write(0x0012_00A9)); // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        assert!(!dacl_mask_grants_write(0x8000_0000 | 0x2000_0000)); // GENERIC_READ | GENERIC_EXECUTE
+        assert!(!dacl_mask_grants_write(0x0002_0000)); // READ_CONTROL / STANDARD_RIGHTS_WRITE
+
+        for bit in [
+            0x0000_0002, // FILE_WRITE_DATA / FILE_ADD_FILE
+            0x0000_0004, // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+            0x0000_0010, // FILE_WRITE_EA
+            0x0000_0040, // FILE_DELETE_CHILD
+            0x0000_0100, // FILE_WRITE_ATTRIBUTES
+            0x0001_0000, // DELETE
+            0x0004_0000, // WRITE_DAC
+            0x0008_0000, // WRITE_OWNER
+            0x4000_0000, // GENERIC_WRITE
+            0x1000_0000, // GENERIC_ALL
+        ] {
+            assert!(dacl_mask_grants_write(bit), "expected write bit 0x{bit:08X} to match");
+        }
+
+        assert!(!ace_flags_inherit_only(0x00));
+        assert!(!ace_flags_inherit_only(0x03)); // OBJECT_INHERIT | CONTAINER_INHERIT
+        assert!(ace_flags_inherit_only(WIN_INHERIT_ONLY_ACE));
+        assert!(ace_flags_inherit_only(0x03 | WIN_INHERIT_ONLY_ACE));
+    }
+
+    #[test]
+    fn post_restore_mode_bcdboot_args_and_boot_fs_policy() {
+        assert_eq!(
+            build_bcdboot_args('W', 'S', PartitionStyle::Gpt, PostRestoreMode::LiveSecondary),
+            vec!["W:\\Windows", "/s", "S:", "/f", "UEFI", "/d"]
+        );
+        assert_eq!(
+            build_bcdboot_args('W', 'S', PartitionStyle::Gpt, PostRestoreMode::BareMetalWinRe),
+            vec!["W:\\Windows", "/s", "S:", "/f", "UEFI"]
+        );
+        assert_eq!(
+            build_bcdboot_args('W', 'S', PartitionStyle::Mbr, PostRestoreMode::LiveSecondary),
+            vec!["W:\\Windows", "/s", "S:", "/f", "BIOS"]
+        );
+        assert_eq!(
+            build_bcdboot_args('W', 'S', PartitionStyle::Mbr, PostRestoreMode::BareMetalWinRe),
+            vec!["W:\\Windows", "/s", "S:", "/f", "BIOS"]
+        );
+
+        let vol = r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}\";
+        // GPT requires FAT ESP in both modes.
+        assert!(
+            validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::BareMetalWinRe, vol, Some("FAT32"))
+                .unwrap()
+        );
+        assert!(
+            validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::LiveSecondary, vol, Some("FAT32"))
+                .unwrap()
+        );
+        assert!(
+            validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::BareMetalWinRe, vol, Some("NTFS"))
+                .is_err()
+        );
+        assert!(
+            validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::LiveSecondary, vol, Some("NTFS"))
+                .is_err()
+        );
+
+        // LiveSecondary rejects MBR FAT32 (no persistent ACLs), allows MBR NTFS; BareMetalWinRe allows both.
+        for fat in ["FAT", "FAT16", "FAT32"] {
+            let err =
+                validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::LiveSecondary, vol, Some(fat))
+                    .expect_err("LiveSecondary must reject MBR FAT boot volume");
+            assert!(err.to_string().contains("persistent ACLs"), "unexpected error: {err:#}");
+            assert!(
+                validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::BareMetalWinRe, vol, Some(fat))
+                    .unwrap()
+            );
+        }
+        assert!(
+            !validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::LiveSecondary, vol, Some("NTFS"))
+                .unwrap()
+        );
+        assert!(
+            !validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::BareMetalWinRe, vol, Some("NTFS"))
+                .unwrap()
+        );
     }
 }

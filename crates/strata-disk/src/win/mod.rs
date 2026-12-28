@@ -14,7 +14,7 @@ pub mod raw_io;
 pub mod volume_target;
 
 pub use disk_target::WinRawDiskBackend;
-pub use post_restore::run_post_restore;
+pub use post_restore::{PostRestoreMode, run_post_restore};
 pub use probe::{
     DiskExtent, DiskInfo, ProbedDisk, VolumeOnDisk, detect_boot_disk_numbers, enumerate_physical_disks,
     enumerate_volumes_on_disk, probe_disk_layout, query_volume_mount_points,

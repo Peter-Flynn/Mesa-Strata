@@ -32,7 +32,11 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
-use crate::plan::{IO_REPARSE_TAG_WOF, final_path_within_volume_guid, is_fat_filesystem, win_volume_drive_letter};
+pub use crate::plan::PostRestoreMode;
+use crate::plan::{
+    IO_REPARSE_TAG_WOF, build_bcdboot_args, final_path_within_volume_guid, validate_post_restore_boot_fs,
+    win_volume_drive_letter,
+};
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
@@ -790,7 +794,12 @@ fn clear_offline_if_set(target_disk_number: u32) -> anyhow::Result<()> {
     update_disk_properties(&handle, &device_path)
 }
 
-pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &AtomicBool) -> anyhow::Result<()> {
+pub fn run_post_restore(
+    target_disk_number: u32,
+    layout: &DiskLayout,
+    cancel: &AtomicBool,
+    mode: PostRestoreMode,
+) -> anyhow::Result<()> {
     let Some(os_part) = layout.partitions.iter().find(|p| p.role == PartitionRole::WindowsOs) else {
         log::info!("layout has no WindowsOs partition; skipping MountedDevices clear and bcdboot");
         return Ok(());
@@ -815,15 +824,8 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     let (os_vol, boot_vol) =
         poll_restored_volumes(target_disk_number, os_part.start_offset, boot_part.start_offset, cancel)?;
 
-    let boot_is_fat = is_fat_filesystem(boot_vol.filesystem.as_deref());
-    if layout.style == PartitionStyle::Gpt {
-        ensure!(
-            boot_is_fat,
-            "GPT ESP volume {} reports non-FAT filesystem {:?}; refusing post-restore boot repair",
-            boot_vol.volume_guid,
-            boot_vol.filesystem
-        );
-    }
+    let boot_is_fat =
+        validate_post_restore_boot_fs(layout.style, mode, &boot_vol.volume_guid, boot_vol.filesystem.as_deref())?;
 
     let mut reserved_mask = 0u32;
     let os_slot = DriveSlot::acquire(&os_vol, &mut reserved_mask)?;
@@ -856,19 +858,10 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     }
     verify_dest_bcd_hive(boot_letter, &boot_vol.volume_guid, layout.style, cancel)?;
 
-    let firmware = match layout.style {
-        PartitionStyle::Gpt => "UEFI",
-        PartitionStyle::Mbr => "BIOS",
-    };
+    let bcdboot_args = build_bcdboot_args(os_letter, boot_letter, layout.style, mode);
     let bcdboot = system32_exe("bcdboot.exe");
     let output = Command::new(&bcdboot)
-        .args([
-            format!("{os_letter}:\\Windows"),
-            "/s".to_string(),
-            format!("{boot_letter}:"),
-            "/f".to_string(),
-            firmware.to_string(),
-        ])
+        .args(&bcdboot_args)
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("spawning {}", bcdboot.display()))?;
@@ -881,7 +874,10 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
         bcdboot.display(),
         output.status
     );
-    log::info!("bcdboot ({firmware}) succeeded for {os_letter}:\\Windows -> {boot_letter}: (stdout: {stdout:?})");
+    log::info!(
+        "bcdboot ({:?}, {mode:?}) succeeded for {os_letter}:\\Windows -> {boot_letter}: (stdout: {stdout:?})",
+        layout.style
+    );
 
     drop(boot_slot);
     drop(os_slot);
