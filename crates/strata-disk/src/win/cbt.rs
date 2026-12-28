@@ -17,8 +17,9 @@ use crate::cbt_ioctl::{
     IOCTL_STRATA_ACK_EPOCH, IOCTL_STRATA_ARM_SNAPSHOT, IOCTL_STRATA_CHECKIN, IOCTL_STRATA_FREEZE_EPOCH,
     IOCTL_STRATA_GET_DRIVER_INFO, IOCTL_STRATA_QUERY_VOLUME, IOCTL_STRATA_READ_BITMAP, IOCTL_STRATA_STORE_CONTROL,
     STRATA_ACK_RESET_BASELINE, STRATA_ACK_SUPPRESS_START, STRATA_CBT_ABI_VERSION, STRATA_CBT_USER_PATH,
-    STRATA_DRV_FLAG_PASSTHROUGH, STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn, StrataArmOut, StrataDriverInfoOut,
-    StrataFreezeIn, StrataFreezeOut, StrataReadBitmapIn, StrataStoreControlIn, StrataVolumeInfoOut, StrataVolumeNameIn,
+    STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_CONFIGURED, STRATA_STORE_ACTION_INVALIDATE,
+    STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn, StrataArmOut, StrataDriverInfoOut, StrataFreezeIn,
+    StrataFreezeOut, StrataReadBitmapIn, StrataStoreControlIn, StrataVolumeInfoOut, StrataVolumeNameIn,
     encode_nt_device_name,
 };
 use crate::win::raw_io::{
@@ -271,6 +272,23 @@ impl KernelCbtClient {
         })?;
         Ok(())
     }
+}
+
+// Closes `strata-drv`'s boot-load window, frees unconsumed `PendingEntries`, and invalidates any
+// Model 1B store slots before raw disk writes so restored volumes arriving later (e.g. via
+// `--keep-guids` or `--delta` on an offline disk) cannot merge stale pre-restore CBT state.
+pub fn invalidate_cbt_store_if_configured() -> anyhow::Result<()> {
+    // `IOCTL_STRATA_STORE_CONTROL` requires `FILE_READ_ACCESS | FILE_WRITE_ACCESS`.
+    let Some(client) = KernelCbtClient::open_optional(false)? else {
+        return Ok(());
+    };
+    let info = client.driver_info()?;
+    if (info.driver_flags & STRATA_DRV_FLAG_STORE_CONFIGURED) == 0 {
+        return Ok(());
+    }
+    let _ =
+        client.store_control(STRATA_STORE_ACTION_INVALIDATE, [0u8; 16]).context("invalidating Model 1B CBT store")?;
+    Ok(())
 }
 
 // Holds a dedicated `\\.\MesaStrataCbt` handle while restore writes are suppressed so dropping

@@ -14,7 +14,7 @@ pub mod probe;
 pub mod raw_io;
 pub mod volume_target;
 
-pub use cbt::{KernelCbtClient, RestoreSuppressionGuard};
+pub use cbt::{KernelCbtClient, RestoreSuppressionGuard, invalidate_cbt_store_if_configured};
 pub use disk_target::WinRawDiskBackend;
 pub use post_restore::{PostRestoreMode, run_post_restore};
 pub use probe::{

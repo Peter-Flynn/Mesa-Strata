@@ -1930,11 +1930,7 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
             } else if (!g_Global.StoreConfigured) {
                 status = STATUS_OBJECT_NAME_NOT_FOUND;
             } else {
-                status = StrataWriteStoreInvalidatedFlag(1u);
-                if (NT_SUCCESS(status)) {
-                    g_Global.StoreInvalidatedByPassthrough = TRUE;
-                    WriteRelease(&g_Global.StoreInvalidatedRegDirty, 0);
-                }
+                status = StrataStorePersistInvalidatedLocked(TRUE);
             }
             g_Store.LastStatus = status;
             StrataUnlockStore();
@@ -1946,40 +1942,70 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
         StrataLockStore();
         if (ReadAcquire(&g_Global.ShuttingDown) != 0) {
             status = STATUS_SHUTDOWN_IN_PROGRESS;
-        } else if (!g_Global.StoreConfigured) {
+            g_Store.LastStatus = status;
+            StrataUnlockStore();
+            return status;
+        }
+        if (!g_Global.StoreConfigured) {
             status = STATUS_OBJECT_NAME_NOT_FOUND;
-        } else if (g_Store.ActiveBinding == NULL) {
+            g_Store.LastStatus = status;
+            StrataUnlockStore();
+            return status;
+        }
+        /*
+         * Close the boot-load window and drop unconsumed PendingEntries before scanning outside
+         * g_Store.Lock so concurrent auto-bind or late-arriving volumes cannot merge stale state.
+         */
+        g_Store.BootLoadAttempted = TRUE;
+        StrataStoreFreePendingLocked();
+        if (g_Store.ActiveBinding == NULL) {
             RtlCopyMemory(targetGuid, g_Global.StorePartitionGuid, sizeof(targetGuid));
             needScan = TRUE;
-            status = STATUS_SUCCESS;
-        } else {
-            status = STATUS_SUCCESS;
         }
         StrataUnlockStore();
 
+        NTSTATUS scanError = STATUS_SUCCESS;
         if (needScan) {
-            status = StrataStoreScanAndBind(targetGuid, FALSE);
+            NTSTATUS scanStatus = StrataStoreScanAndBind(targetGuid, FALSE);
+            if (!NT_SUCCESS(scanStatus)) {
+                scanError = scanStatus;
+            }
         }
 
         StrataLockStore();
         if (ReadAcquire(&g_Global.ShuttingDown) != 0) {
             status = STATUS_SHUTDOWN_IN_PROGRESS;
-        } else if (NT_SUCCESS(status)) {
-            if (!g_Global.StoreConfigured) {
-                status = STATUS_OBJECT_NAME_NOT_FOUND;
-            } else if (g_Store.ActiveBinding == NULL) {
-                status = STATUS_DEVICE_NOT_READY;
-            } else {
+            g_Store.LastStatus = status;
+        } else if (!g_Global.StoreConfigured) {
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
+            g_Store.LastStatus = status;
+        } else {
+            g_Store.BootLoadAttempted = TRUE;
+            StrataStoreFreePendingLocked();
+            if (g_Store.ActiveBinding != NULL) {
                 status = StrataStoreWriteConsumedSlotsLocked(
                     g_Store.ActiveBinding, STRATA_STORE_SLOT_MASK_BOTH, g_Store.SlotSeq,
                     g_Global.StorePartitionGuid);
-                StrataStoreFreePendingLocked();
                 if (NT_SUCCESS(status)) {
                     StrataStoreSetInvalidatedLocked(FALSE);
+                } else {
+                    NTSTATUS persistStatus = StrataStorePersistInvalidatedLocked(TRUE);
+                    if (!NT_SUCCESS(persistStatus)) {
+                        status = persistStatus;
+                    }
                 }
+                g_Store.LastStatus = status;
+            } else {
+                /*
+                 * Store partition detached or failed to bind: persist
+                 * StoreInvalidatedByPassthrough=1 (matching passthrough mode) so a late-arriving
+                 * store partition or subsequent boot fails closed to Model 1A.
+                 */
+                status = StrataStorePersistInvalidatedLocked(TRUE);
+                g_Store.LastStatus =
+                    (NT_SUCCESS(status) && !NT_SUCCESS(scanError)) ? scanError : status;
             }
         }
-        g_Store.LastStatus = status;
         StrataUnlockStore();
         return status;
     }

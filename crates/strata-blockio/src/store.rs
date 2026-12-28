@@ -153,6 +153,7 @@ pub struct BlockStore {
     hashes: File,
     hashes_l1: File,
     readonly: bool,
+    #[cfg(unix)]
     direct_io: bool,
     // True only for a freshly initialized store with no non-zero blocks written yet.
     all_zero: bool,
@@ -242,7 +243,7 @@ impl BlockStore {
                         }
                         Err(e) => return Err(Error::Io(e)),
                     };
-                Self::open_existing(data, hashes, hashes_l1, readonly, false)
+                Self::open_existing(data, hashes, hashes_l1, readonly)
             } else {
                 let Some((logical_size, block_size)) = create_if_missing else {
                     return Err(Error::Io(io::Error::new(io::ErrorKind::NotFound, "hashes manifest not found")));
@@ -258,7 +259,7 @@ impl BlockStore {
                     .open(&hashes_path)?;
                 let hashes_l1 =
                     std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&l1_path)?;
-                Self::init_new(data, hashes, hashes_l1, false, logical_size, block_size)
+                Self::init_new(data, hashes, hashes_l1, logical_size, block_size)
             }
         }
     }
@@ -267,7 +268,7 @@ impl BlockStore {
         data: File,
         hashes: File,
         hashes_l1: File,
-        direct_io: bool,
+        #[cfg(unix)] direct_io: bool,
         logical_size: u64,
         block_size: u32,
     ) -> Result<Self> {
@@ -295,6 +296,7 @@ impl BlockStore {
             hashes,
             hashes_l1,
             readonly: false,
+            #[cfg(unix)]
             direct_io,
             all_zero: true,
             logical_size,
@@ -307,13 +309,20 @@ impl BlockStore {
         })
     }
 
-    fn open_existing(data: File, hashes: File, hashes_l1: File, readonly: bool, direct_io: bool) -> Result<Self> {
+    fn open_existing(
+        data: File,
+        hashes: File,
+        hashes_l1: File,
+        readonly: bool,
+        #[cfg(unix)] direct_io: bool,
+    ) -> Result<Self> {
         let l0_hdr = validate_manifest_files(&data, &hashes, &hashes_l1, readonly)?;
         Ok(Self {
             data,
             hashes,
             hashes_l1,
             readonly,
+            #[cfg(unix)]
             direct_io,
             all_zero: false,
             logical_size: l0_hdr.logical_size,
@@ -344,10 +353,6 @@ impl BlockStore {
 
     pub fn group_count(&self) -> u64 {
         group_count(self.block_count(), self.group_blocks)
-    }
-
-    pub fn direct_io(&self) -> bool {
-        self.direct_io
     }
 
     pub fn set_writable(&self, writable: bool) -> Result<()> {

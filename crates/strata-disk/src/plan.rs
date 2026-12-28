@@ -1460,6 +1460,85 @@ pub(crate) fn parse_hive_base_block(header: &[u8]) -> Option<HiveBaseBlockSummar
 }
 
 #[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HiveBaseBlockCheck {
+    pub(crate) dirty_checksum: bool,
+    pub(crate) needs_log_recovery: bool,
+    pub(crate) warn_pending_txr: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn validate_hive_base_block(
+    summary: &HiveBaseBlockSummary,
+    label: &str,
+    verbatim_path: &str,
+    reject_pending_txr: bool,
+    require_clean_checksum: bool,
+    has_standard_log: bool,
+) -> anyhow::Result<HiveBaseBlockCheck> {
+    let must_be_clean = require_clean_checksum || !has_standard_log;
+    if must_be_clean {
+        ensure!(
+            summary.has_regf_signature(),
+            "offline registry hive {label} ({verbatim_path:?}) has invalid regf signature {:02X?}",
+            summary.signature
+        );
+        ensure!(
+            summary.checksum_valid,
+            "offline registry hive {label} ({verbatim_path:?}) failed _HBASE_BLOCK checksum{}",
+            if require_clean_checksum { "" } else { " with no standard log companion for recovery" }
+        );
+        ensure!(
+            summary.is_clean_sequence(),
+            "offline registry hive {label} ({verbatim_path:?}) has mismatched sequences ({} != {}){}",
+            summary.sequence1,
+            summary.sequence2,
+            if require_clean_checksum { "" } else { " with no standard log companion for recovery" }
+        );
+        ensure!(
+            !summary.is_differencing(),
+            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Major={}, Minor={}, Flags=0x{:08X})",
+            summary.file_type,
+            summary.major,
+            summary.minor,
+            summary.flags
+        );
+    } else if summary.checksum_valid {
+        ensure!(
+            summary.has_regf_signature(),
+            "offline registry hive {label} ({verbatim_path:?}) has invalid regf signature {:02X?}",
+            summary.signature
+        );
+        ensure!(
+            !summary.is_differencing(),
+            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Major={}, Minor={}, Flags=0x{:08X})",
+            summary.file_type,
+            summary.major,
+            summary.minor,
+            summary.flags
+        );
+    }
+
+    let warn_pending_txr = if summary.checksum_valid && summary.has_regf_signature() && summary.has_pending_txr() {
+        if reject_pending_txr {
+            bail!(
+                "refusing offline registry hive {label} ({verbatim_path:?}): _HBASE_BLOCK marks pending KTM/TxR transactions (Flags=0x{:08X})",
+                summary.flags
+            );
+        }
+        true
+    } else {
+        false
+    };
+
+    Ok(HiveBaseBlockCheck {
+        dirty_checksum: !summary.checksum_valid,
+        needs_log_recovery: !summary.checksum_valid || !summary.is_clean_sequence(),
+        warn_pending_txr,
+    })
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn final_path_within_volume_guid(final_path: &str, volume_guid: &str) -> bool {
     if final_path.is_empty() || final_path.contains('\0') {
         return false;
@@ -3181,6 +3260,43 @@ mod tests {
         bad[0x1FC] ^= 0x01;
         let s = parse_hive_base_block(&bad).unwrap();
         assert!(!s.checksum_valid && !s.is_clean_sequence());
+
+        // `BCD-Template` (`require_clean_checksum = true, reject_pending_txr = true`) fails closed
+        // on corrupt checksum, mismatched sequence, differencing hive, or pending TxR even if logs exist.
+        let clean_s = parse_hive_base_block(&clean).unwrap();
+        let pending_s = parse_hive_base_block(&pending).unwrap();
+        let diff_s = parse_hive_base_block(&diff_flag).unwrap();
+        let dirty_seq_s = parse_hive_base_block(&make_header(10, 9, 1, 5, 0, 0, *b"rmtm")).unwrap();
+        assert_eq!(
+            validate_hive_base_block(&clean_s, "BCD-Template", "tpl", true, true, false).unwrap(),
+            HiveBaseBlockCheck { dirty_checksum: false, needs_log_recovery: false, warn_pending_txr: false }
+        );
+        assert!(validate_hive_base_block(&s, "BCD-Template", "tpl", true, true, true).is_err());
+        assert!(validate_hive_base_block(&dirty_seq_s, "BCD-Template", "tpl", true, true, true).is_err());
+        assert!(validate_hive_base_block(&pending_s, "BCD-Template", "tpl", true, true, false).is_err());
+        assert!(validate_hive_base_block(&diff_s, "BCD-Template", "tpl", true, true, true).is_err());
+
+        // Pre-load `SYSTEM` / `BCD` fails closed on corrupt checksum or mismatched sequence when no
+        // standard `.LOG`/`.LOG1`/`.LOG2` companion exists, and requests recovery only when one exists.
+        assert!(validate_hive_base_block(&s, "BCD", "bcd", false, false, false).is_err());
+        assert!(validate_hive_base_block(&dirty_seq_s, "BCD", "bcd", false, false, false).is_err());
+        assert_eq!(
+            validate_hive_base_block(&s, "BCD", "bcd", false, false, true).unwrap(),
+            HiveBaseBlockCheck { dirty_checksum: true, needs_log_recovery: true, warn_pending_txr: false }
+        );
+        assert_eq!(
+            validate_hive_base_block(&dirty_seq_s, "BCD", "bcd", false, false, true).unwrap(),
+            HiveBaseBlockCheck { dirty_checksum: false, needs_log_recovery: true, warn_pending_txr: false }
+        );
+        // Valid checksum with mismatched sequence still rejects differencing hives before log recovery.
+        let dirty_diff_s =
+            parse_hive_base_block(&make_header(10, 9, 1, 6, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm")).unwrap();
+        assert!(validate_hive_base_block(&dirty_diff_s, "BCD", "bcd", false, false, true).is_err());
+        // Post-flush `SYSTEM`/`BCD` (`require_clean_checksum = true, reject_pending_txr = false`) warns on TxR.
+        assert_eq!(
+            validate_hive_base_block(&pending_s, "SYSTEM", "sys", false, true, false).unwrap(),
+            HiveBaseBlockCheck { dirty_checksum: false, needs_log_recovery: false, warn_pending_txr: true }
+        );
     }
 
     #[test]

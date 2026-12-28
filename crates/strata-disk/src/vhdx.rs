@@ -505,7 +505,6 @@ pub struct VhdxFile {
     file: File,
     virtual_disk_size: u64,
     logical_sector_size: u32,
-    physical_sector_size: u32,
     block_size: u32,
     chunk_ratio: u64,
     bat_offset: u64,
@@ -601,7 +600,6 @@ impl VhdxFile {
             file,
             virtual_disk_size,
             logical_sector_size,
-            physical_sector_size,
             block_size,
             chunk_ratio,
             bat_offset: BAT_OFFSET,
@@ -782,7 +780,6 @@ impl VhdxFile {
             file,
             virtual_disk_size: meta.virtual_disk_size,
             logical_sector_size: meta.logical_sector_size,
-            physical_sector_size: meta.physical_sector_size,
             block_size: meta.block_size,
             chunk_ratio,
             bat_offset: bat_region.file_offset,
@@ -802,10 +799,6 @@ impl VhdxFile {
 
     pub fn logical_sector_size(&self) -> u32 {
         self.logical_sector_size
-    }
-
-    pub fn physical_sector_size(&self) -> u32 {
-        self.physical_sector_size
     }
 
     pub fn block_size(&self) -> u32 {

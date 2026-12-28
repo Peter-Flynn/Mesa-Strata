@@ -24,7 +24,7 @@ use crate::layout::{DiskLayout, PartitionRecord};
 use crate::plan::{
     DiskRestoreMode, PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, gpt_wipe_ranges, write_layout_tables,
 };
-use crate::win::cbt::RestoreSuppressionGuard;
+use crate::win::cbt::{RestoreSuppressionGuard, invalidate_cbt_store_if_configured};
 use crate::win::post_restore::{detect_post_restore_mode, run_post_restore};
 use crate::win::probe::{detect_boot_disk_numbers, enumerate_volumes_on_disk, query_sector_sizes};
 use crate::win::raw_io::{
@@ -143,6 +143,9 @@ impl WinRawDiskBackend {
                 backend.cbt_guards.push((vol_guid.clone(), guard));
             }
         }
+        invalidate_cbt_store_if_configured().with_context(|| {
+            format!("invalidating strata-drv Model 1B CBT store before restoring PhysicalDrive{disk_number}")
+        })?;
 
         Ok(backend)
     }

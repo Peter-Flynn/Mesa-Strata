@@ -38,10 +38,11 @@ use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use crate::layout::{DiskLayout, GPT_TYPE_ESP, PartitionRole, PartitionStyle};
 pub use crate::plan::PostRestoreMode;
 use crate::plan::{
-    HIVE_BASE_BLOCK_HEADER_BYTES, HiveCompanionKind, IO_REPARSE_TAG_WOF, WIN_DACL_UNTRUSTED_WRITE_MASK,
-    WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, build_bcdboot_args, classify_hive_companion_names,
-    final_path_within_volume_guid, parse_hive_base_block, single_volume_mbr_root_allows_os_acl,
-    validate_post_restore_boot_fs, validate_post_restore_os_fs, win_volume_drive_letter,
+    HIVE_BASE_BLOCK_HEADER_BYTES, HiveBaseBlockCheck, HiveCompanionKind, IO_REPARSE_TAG_WOF,
+    WIN_DACL_UNTRUSTED_WRITE_MASK, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, build_bcdboot_args,
+    classify_hive_companion_names, final_path_within_volume_guid, parse_hive_base_block,
+    single_volume_mbr_root_allows_os_acl, validate_hive_base_block, validate_post_restore_boot_fs,
+    validate_post_restore_os_fs, win_volume_drive_letter,
 };
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points, verify_volume_is_gpt_esp};
@@ -247,7 +248,7 @@ fn sweep_and_clean_hive_companions(
     expected_vol_guid: &str,
     entry_acl: AclCheck,
     cancel: &AtomicBool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let pattern = format!(r"{dir_verbatim}\{stem}*");
     let mut data = WIN32_FIND_DATAW::default();
     let mut matches: Vec<(String, HiveCompanionKind)> = Vec::new();
@@ -295,6 +296,7 @@ fn sweep_and_clean_hive_companions(
         Err(err) => return Err(win32_io_error(err)).with_context(|| format!("FindFirstFileExW({pattern})")),
     }
 
+    let mut has_standard_log = false;
     for (name, kind) in matches {
         if cancel.load(Ordering::Acquire) {
             bail!("post-restore cancelled while verifying {stem} companion {name:?}");
@@ -307,6 +309,7 @@ fn sweep_and_clean_hive_companions(
                 else {
                     bail!("hive companion {path:?} disappeared during post-restore verification");
                 };
+                has_standard_log = true;
             }
             HiveCompanionKind::OtherDotted => {
                 let EntryCheck::Present { .. } =
@@ -330,9 +333,14 @@ fn sweep_and_clean_hive_companions(
             bail!("post-restore cancelled while verifying {stem}.{ext} in {dir_verbatim:?}");
         }
         let path = format!(r"{dir_verbatim}\{stem}.{ext}");
-        let _ = verify_non_reparse_entry(&path, expected_vol_guid, Some(false), false, entry_acl)?;
+        if matches!(
+            verify_non_reparse_entry(&path, expected_vol_guid, Some(false), false, entry_acl)?,
+            EntryCheck::Present { .. }
+        ) {
+            has_standard_log = true;
+        }
     }
-    Ok(())
+    Ok(has_standard_log)
 }
 
 fn verify_hive_base_block(
@@ -342,7 +350,8 @@ fn verify_hive_base_block(
     label: &str,
     reject_pending_txr: bool,
     require_clean_checksum: bool,
-) -> anyhow::Result<()> {
+    has_standard_log: bool,
+) -> anyhow::Result<HiveBaseBlockCheck> {
     let mut desired_access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
     if acl_check != AclCheck::None {
         desired_access |= READ_CONTROL;
@@ -386,63 +395,26 @@ fn verify_hive_base_block(
     );
 
     let summary = parse_hive_base_block(&hdr).expect("512-byte header buffer");
-    if require_clean_checksum {
-        ensure!(
-            summary.has_regf_signature(),
-            "offline registry hive {label} ({verbatim_path:?}) has invalid regf signature {:02X?}",
-            summary.signature
-        );
-        ensure!(
-            summary.checksum_valid,
-            "offline registry hive {label} ({verbatim_path:?}) failed _HBASE_BLOCK checksum after flush"
-        );
-        ensure!(
-            summary.is_clean_sequence(),
-            "offline registry hive {label} ({verbatim_path:?}) has mismatched sequences ({} != {}) after flush",
-            summary.sequence1,
-            summary.sequence2
-        );
-        ensure!(
-            !summary.is_differencing(),
-            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Major={}, Minor={}, Flags=0x{:08X})",
-            summary.file_type,
-            summary.major,
-            summary.minor,
-            summary.flags
-        );
-    } else if summary.checksum_valid {
-        ensure!(
-            summary.has_regf_signature(),
-            "offline registry hive {label} ({verbatim_path:?}) has invalid regf signature {:02X?}",
-            summary.signature
-        );
-        ensure!(
-            !summary.is_differencing(),
-            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Major={}, Minor={}, Flags=0x{:08X})",
-            summary.file_type,
-            summary.major,
-            summary.minor,
-            summary.flags
-        );
-    } else {
+    let check = validate_hive_base_block(
+        &summary,
+        label,
+        verbatim_path,
+        reject_pending_txr,
+        require_clean_checksum,
+        has_standard_log,
+    )?;
+    if check.dirty_checksum {
         log::warn!(
             "offline registry hive {label} ({verbatim_path:?}) base block checksum is dirty before log recovery"
         );
     }
-
-    if summary.checksum_valid && summary.has_regf_signature() && summary.has_pending_txr() {
-        if reject_pending_txr {
-            bail!(
-                "refusing offline registry hive {label} ({verbatim_path:?}): _HBASE_BLOCK marks pending KTM/TxR transactions (Flags=0x{:08X})",
-                summary.flags
-            );
-        }
+    if check.warn_pending_txr {
         log::warn!(
             "offline registry hive {label} ({verbatim_path:?}) retains pending-TxR flag (0x{:08X}); TxR/CLFS companions were purged, continuing without untrusted CLFS logs",
             summary.flags
         );
     }
-    Ok(())
+    Ok(check)
 }
 
 fn verify_volume_root(drive_letter: char, expected_vol_guid: &str, acl_check: AclCheck) -> anyhow::Result<()> {
@@ -478,10 +450,11 @@ fn verify_offline_hive_path(
         bail!("required offline registry hive {hive_verbatim:?} is missing");
     }
 
-    sweep_and_clean_hive_companions(&cur, "SYSTEM", os_vol_guid, acl.entry, cancel)?;
+    let has_standard_log = sweep_and_clean_hive_companions(&cur, "SYSTEM", os_vol_guid, acl.entry, cancel)?;
     // Live VSS-captured `SYSTEM` legitimately retains `Flags & 0x1` (mounted under the system RM),
     // and prior Setup/DISM/bcdboot offline mounts leave stale `SYSTEM{*}` files that were purged above.
-    verify_hive_base_block(&hive_verbatim, os_vol_guid, acl.entry, "SYSTEM", false, false)
+    let _ = verify_hive_base_block(&hive_verbatim, os_vol_guid, acl.entry, "SYSTEM", false, false, has_standard_log)?;
+    Ok(())
 }
 
 struct BcdbootSourceInfo {
@@ -503,10 +476,11 @@ fn verify_bcdboot_source_files(
         verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false), false, entry_acl)?,
         EntryCheck::Present { .. }
     );
-    sweep_and_clean_hive_companions(&config_dir, "BCD-Template", os_vol_guid, entry_acl, cancel)?;
+    let _ = sweep_and_clean_hive_companions(&config_dir, "BCD-Template", os_vol_guid, entry_acl, cancel)?;
     if has_bcd_template {
-        // `BCD-Template` is a static offline template file and is never mounted live.
-        verify_hive_base_block(&tpl_path, os_vol_guid, entry_acl, "BCD-Template", true, false)?;
+        // `BCD-Template` is a static offline template file never mounted live, so its checksum and
+        // sequence numbers must already be clean.
+        let _ = verify_hive_base_block(&tpl_path, os_vol_guid, entry_acl, "BCD-Template", true, true, false)?;
     }
     for rel in [
         r"Windows\System32\winload.efi",
@@ -923,11 +897,16 @@ impl HiveWalk<'_> {
     }
 }
 
-fn verify_offline_hive_no_links(hive_label: &str, hive_path: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
+fn verify_offline_hive_no_links(
+    hive_label: &str,
+    hive_path: &str,
+    read_only: bool,
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
     if cancel.load(Ordering::Acquire) {
         bail!("post-restore cancelled before scanning offline hive {hive_path:?}");
     }
-    let hive = PrivateAppHive::load(hive_path, true)?;
+    let hive = PrivateAppHive::load(hive_path, read_only)?;
 
     let scan_res = (|| -> anyhow::Result<()> {
         reject_symbolic_link_value(hive.root(), hive_label)?;
@@ -945,7 +924,7 @@ fn verify_offline_hive_no_links(hive_label: &str, hive_path: &str, cancel: &Atom
 
     // Every child `OwnedRegKey` was dropped when the closure returned, strictly before closing the
     // app-hive root handle and waiting on the kernel unload event.
-    let unload_res = hive.unload(false);
+    let unload_res = hive.unload(!read_only && scan_res.is_ok());
     if let Err(err) = scan_res {
         if let Err(uerr) = unload_res {
             log::warn!("private app hive {hive_label} ({hive_path:?}) unload failed after scan error: {uerr:#}");
@@ -1021,17 +1000,26 @@ fn verify_dest_bcd_hive(
         verify_non_reparse_entry(&bcd_verbatim, boot_vol_guid, Some(false), false, entry_acl)?,
         EntryCheck::Present { .. }
     );
-    sweep_and_clean_hive_companions(&cur, "BCD", boot_vol_guid, entry_acl, cancel)?;
+    let has_standard_log = sweep_and_clean_hive_companions(&cur, "BCD", boot_vol_guid, entry_acl, cancel)?;
     if bcd_present {
         // `bcd.dll` opens `BCD` via `NtLoadKey` (which cannot pass `REG_HIVE_NO_RM`), so live or
         // offline-edited `BCD` hives can retain `Flags & 0x1`; all TxR/CLFS companions were purged
         // above so `CmpStartRMLog` starts with a fresh log and never parses untrusted CLFS files.
-        verify_hive_base_block(&bcd_verbatim, boot_vol_guid, entry_acl, "BCD", false, false)?;
+        let check =
+            verify_hive_base_block(&bcd_verbatim, boot_vol_guid, entry_acl, "BCD", false, false, has_standard_log)?;
         let hive_path = match style {
             PartitionStyle::Gpt => format!("{boot_letter}:\\EFI\\Microsoft\\Boot\\BCD"),
             PartitionStyle::Mbr => format!("{boot_letter}:\\Boot\\BCD"),
         };
-        verify_offline_hive_no_links("BCD", &hive_path, cancel)?;
+        if check.needs_log_recovery {
+            // Dirty primary header with a standard `.LOG*` companion: load RW once under
+            // `REG_HIVE_NO_RM` to replay logs, scan for `REG_LINK`, flush cleanly, and re-verify
+            // the flushed `_HBASE_BLOCK` before `bcdboot.exe` opens `BCD`.
+            verify_offline_hive_no_links("BCD", &hive_path, false, cancel)?;
+            let _ = verify_hive_base_block(&bcd_verbatim, boot_vol_guid, entry_acl, "BCD", false, true, false)?;
+        } else {
+            verify_offline_hive_no_links("BCD", &hive_path, true, cancel)?;
+        }
     }
     Ok(())
 }
@@ -1138,7 +1126,7 @@ fn clear_offline_mounted_devices(
             let hive_verbatim = format!(r"\\?\{os_letter}:\Windows\System32\config\SYSTEM");
             // `REG_HIVE_NO_RM` skips KTM RM initialization, so `Flags & 0x1` from live capture
             // remains set across flush/unload while `CheckSum` and `Sequence1 == Sequence2` are updated.
-            verify_hive_base_block(&hive_verbatim, os_vol_guid, os_acl.entry, "SYSTEM", false, true)?;
+            let _ = verify_hive_base_block(&hive_verbatim, os_vol_guid, os_acl.entry, "SYSTEM", false, true, false)?;
             Ok(deleted)
         }
         Err(err) => {
@@ -1291,7 +1279,7 @@ pub fn run_post_restore(
     let src_info = verify_bcdboot_source_files(os_letter, &os_vol.volume_guid, os_acl.entry, cancel)?;
     if src_info.has_bcd_template {
         let tpl_path = format!("{os_letter}:\\Windows\\System32\\config\\BCD-Template");
-        verify_offline_hive_no_links("BCD-Template", &tpl_path, cancel)?;
+        verify_offline_hive_no_links("BCD-Template", &tpl_path, true, cancel)?;
     }
     if !boot_is_fat {
         let probe_root_acl = if !live {
