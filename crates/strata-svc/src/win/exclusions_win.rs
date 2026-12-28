@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::mem::{offset_of, size_of};
 use std::ops::Range;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::bail;
@@ -23,10 +23,7 @@ use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_GET_RETRIEVAL_POINTERS, RETRIEVAL_POINTERS_BUFFER, RETRIEVAL_POINTERS_BUFFER_0, STARTING_VCN_INPUT_BUFFER,
 };
-use windows_sys::Win32::System::Registry::{
-    REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegEnumKeyExW, RegEnumValueW, RegQueryValueExW,
-};
-use windows_sys::core::{PCWSTR, w};
+use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegEnumValueW};
 
 use crate::exclusions::{
     BUILTIN_VOLUME_EXCLUSIONS, ExclusionSet, SnapshotExclusionRule, parse_files_not_to_snapshot_entry,
@@ -41,6 +38,7 @@ use crate::win::{
 const MAX_WALK_DEPTH: usize = 64;
 // 64 KiB, 8-byte aligned for `RETRIEVAL_POINTERS_BUFFER`.
 const RETRIEVAL_BUF_WORDS: usize = 8_192;
+const MAX_PROFILE_SUBKEY_CHARS: usize = 4_096;
 
 fn expand_env_string(raw: &str) -> Option<String> {
     let wide = to_wide(raw);
@@ -85,40 +83,9 @@ fn parse_reg_multi_sz(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-fn query_reg_dword(key: &OwnedRegKey, value_name: PCWSTR) -> Option<u32> {
-    let mut val_type = 0u32;
-    let mut val = 0u32;
-    let mut cb = size_of::<u32>() as u32;
-    // SAFETY: `key` is an open `HKEY`, `value_name` is NUL-terminated UTF-16, and `val`/`val_type`/`cb`
-    // are writable stack locals (`cb == size_of::<u32>()`).
-    let status =
-        unsafe { RegQueryValueExW(key.as_raw(), value_name, null(), &mut val_type, (&raw mut val).cast(), &mut cb) };
-    if status == ERROR_SUCCESS && val_type == REG_DWORD && cb == 4 { Some(val) } else { None }
-}
-
-fn query_reg_string(key: &OwnedRegKey, value_name: PCWSTR) -> Option<String> {
-    let mut val_type = 0u32;
-    let mut cb = 0u32;
-    // SAFETY: `key` is an open `HKEY`, `value_name` is NUL-terminated UTF-16, `lpData` is null
-    // for a sizing query, and `val_type`/`cb` are writable stack locals.
-    let status = unsafe { RegQueryValueExW(key.as_raw(), value_name, null(), &mut val_type, null_mut(), &mut cb) };
-    if status != ERROR_SUCCESS || cb == 0 || cb > 65_536 || !matches!(val_type, REG_SZ | REG_EXPAND_SZ) {
-        return None;
-    }
-    let mut buf = vec![0u8; cb as usize];
-    // SAFETY: `key` is open, `value_name` is NUL-terminated UTF-16, and `buf` is writable for `cb` bytes.
-    let status =
-        unsafe { RegQueryValueExW(key.as_raw(), value_name, null(), &mut val_type, buf.as_mut_ptr(), &mut cb) };
-    if status != ERROR_SUCCESS || !matches!(val_type, REG_SZ | REG_EXPAND_SZ) {
-        return None;
-    }
-    let s = from_wide(&decode_utf16_bytes(&buf[..(cb as usize).min(buf.len())]));
-    if val_type == REG_EXPAND_SZ || s.contains('%') { expand_env_string(&s).or(Some(s)) } else { Some(s) }
-}
-
 fn collect_user_profiles() -> Vec<String> {
     if let Some(settings) = OwnedRegKey::open_hklm_read(r"SYSTEM\CurrentControlSet\Services\Vss\Settings")
-        && query_reg_dword(&settings, w!("DisableUserProfileExpansion")).unwrap_or(0) != 0
+        && settings.query_dword("DisableUserProfileExpansion").ok().flatten().unwrap_or(0) != 0
     {
         return Vec::new();
     }
@@ -129,44 +96,27 @@ fn collect_user_profiles() -> Vec<String> {
     };
 
     let mut profiles = Vec::new();
-    let mut idx = 0u32;
-    let mut name_buf = vec![0u16; 256];
+    let mut name_buf = Vec::new();
 
-    loop {
-        let mut name_len = name_buf.len() as u32;
-        // SAFETY: `profile_list` is an open `HKEY` and `name_buf` is writable for `name_len` UTF-16 units.
-        let status = unsafe {
-            RegEnumKeyExW(
-                profile_list.as_raw(),
-                idx,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                null(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        if status == ERROR_NO_MORE_ITEMS {
-            break;
+    for idx in 0..=u32::MAX {
+        match profile_list.enum_subkey_into(idx, &mut name_buf, MAX_PROFILE_SUBKEY_CHARS) {
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(ERROR_MORE_DATA) => continue,
+            Err(_) => break,
         }
-        if status == ERROR_MORE_DATA && name_buf.len() < 4096 {
-            name_buf.resize(name_buf.len() * 2, 0);
-            continue;
-        }
-        idx += 1;
-        if status != ERROR_SUCCESS {
-            continue;
-        }
-        let subkey_len = (name_len as usize).min(name_buf.len().saturating_sub(1));
-        let mut subkey_wide = Vec::with_capacity(subkey_len + 1);
-        subkey_wide.extend_from_slice(&name_buf[..subkey_len]);
-        subkey_wide.push(0);
-        if let Some(sub) = profile_list.open_subkey_read(&subkey_wide)
-            && let Some(path) = query_reg_string(&sub, w!("ProfileImagePath"))
-            && !path.is_empty()
+        if let Some(sub) = profile_list.open_subkey_read(&name_buf)
+            && let Some(reg) = sub.query_string("ProfileImagePath").ok().flatten()
+            && !reg.value.is_empty()
         {
-            profiles.push(path);
+            let path = if reg.expand_sz || reg.value.contains('%') {
+                expand_env_string(&reg.value).unwrap_or(reg.value)
+            } else {
+                reg.value
+            };
+            if !path.is_empty() {
+                profiles.push(path);
+            }
         }
     }
     profiles
