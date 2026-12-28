@@ -4,9 +4,9 @@
 //! `DiskRestoreTransport` traits, shared `PartitionSliceTarget`, positioned sparse file I/O
 //! helpers, and `FileDiskBackend` / `FileRestoreTarget`.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -737,6 +737,66 @@ impl RawDiskBackend for FileDiskBackend {
     }
 }
 
+/// Opens (or creates when `create` is true) a regular target file without following symlinks or
+/// untrusted Windows ancestor reparse points and without pre-verification truncation.
+#[cfg(windows)]
+pub fn open_regular_target_file(path: &Path, create: bool) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let (parent, leaf) = crate::win::raw_io::open_verified_parent_and_leaf(path, create)?;
+    let handle = crate::win::raw_io::open_regular_file_in_dir(
+        &parent,
+        &leaf,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        create,
+        0,
+    )?;
+    Ok(File::from(handle))
+}
+
+#[cfg(not(windows))]
+pub fn open_regular_target_file(path: &Path, create: bool) -> io::Result<File> {
+    use std::fs::OpenOptions;
+
+    if create
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if create {
+            opts.mode(0o600);
+        }
+        #[cfg(target_os = "linux")]
+        opts.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing symlink target {}", path.display()),
+        ));
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("target {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(f)
+}
+
 /// Portable sparse-aware regular-file `RestoreTarget` for single-volume and single-partition restores.
 pub struct FileRestoreTarget {
     path: PathBuf,
@@ -765,97 +825,16 @@ impl FileRestoreTarget {
 impl RestoreTarget for FileRestoreTarget {
     fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
         self.check_cancel()?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-
-            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
-
-            let raw_bytes = self.path.as_os_str().as_encoded_bytes();
-            if raw_bytes.is_empty() || raw_bytes.contains(&0) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "restore file path must be non-empty and contain no NUL",
-                )
-                .into());
-            }
-            if matches!(raw_bytes.last().copied(), Some(b'\\' | b'/')) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing restore file path {} with trailing separator", self.path.display()),
-                )
-                .into());
-            }
-            let (canon_parent, leaf_name) =
-                crate::win::raw_io::ensure_parent_dirs_and_leaf_no_untrusted_reparse(&self.path)?;
-            let open_path = canon_parent.join(&leaf_name);
-
-            let mut opts = OpenOptions::new();
-            opts.read(true)
-                .write(true)
-                .create(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-            let f = opts.open(&open_path)?;
-            crate::win::raw_io::verify_regular_file(
-                &f,
-                &canon_parent,
-                Some(&leaf_name),
-                &open_path.display().to_string(),
-            )?;
-            if !delta {
-                f.set_len(0)?;
-            }
-            self.sparse = enable_file_sparse(&f)?;
-            if !delta {
-                f.set_len(size_bytes)?;
-            }
-            self.file = Some(f);
-            Ok(())
+        let f = open_regular_target_file(&self.path, true)?;
+        if !delta {
+            f.set_len(0)?;
         }
-        #[cfg(not(windows))]
-        {
-            if let Some(parent) = self.path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).create(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-                #[cfg(target_os = "linux")]
-                opts.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
-            }
-            #[cfg(all(unix, not(target_os = "linux")))]
-            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
-                && meta.file_type().is_symlink()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing symlink restore target {}", self.path.display()),
-                )
-                .into());
-            }
-            let f = opts.open(&self.path)?;
-            if !f.metadata()?.file_type().is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("restore target {} is not a regular file", self.path.display()),
-                )
-                .into());
-            }
-            if !delta {
-                f.set_len(0)?;
-            }
-            self.sparse = enable_file_sparse(&f)?;
-            if !delta {
-                f.set_len(size_bytes)?;
-            }
-            self.file = Some(f);
-            Ok(())
+        self.sparse = enable_file_sparse(&f)?;
+        if !delta {
+            f.set_len(size_bytes)?;
         }
+        self.file = Some(f);
+        Ok(())
     }
 
     fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
@@ -920,6 +899,73 @@ pub fn parse_physical_drive_number(spec: &str) -> Option<u32> {
     parse_bare_physical_drive(rest)
 }
 
+// Parses a leading `Volume{<36-char-uuid>}` prefix (case-insensitive) into
+// `(canonical_root_with_backslash, remaining_tail)`.
+fn parse_volume_guid_prefix(s: &str) -> Option<Result<(String, &str), ()>> {
+    if !s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{")) {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b.len() < 44 || b[43] != b'}' {
+        return Some(Err(()));
+    }
+    let uuid = &s[7..43];
+    if uuid.len() != 36 || parse_guid(uuid).is_err() {
+        return Some(Err(()));
+    }
+    Some(Ok((format!(r"\\?\Volume{{{}}}\", uuid.to_ascii_lowercase()), &s[44..])))
+}
+
+fn split_win_verbatim_root(raw: &str, allow_bare_root: bool) -> io::Result<(String, String)> {
+    let Some(raw_tail) = raw.strip_prefix(r"\\?\") else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing non-verbatim Win32/NT device path {raw:?}"),
+        ));
+    };
+    let tail = raw_tail.replace('/', "\\");
+    if tail.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing UNC network path {raw:?}: target must reside on a local volume"),
+        ));
+    }
+    if tail.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(r"Pipe\")) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing Win32 pipe path {raw:?}: target must reside on a local volume"),
+        ));
+    }
+    let tb = tail.as_bytes();
+    if tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':' {
+        let drive = (tb[0] as char).to_ascii_uppercase();
+        let rest = if tb.len() == 2 && allow_bare_root {
+            String::new()
+        } else if tb.get(2) == Some(&b'\\') {
+            tail[3..].to_string()
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid verbatim drive path {raw:?}")));
+        };
+        return Ok((format!(r"\\?\{drive}:\"), rest));
+    }
+    if let Some(res) = parse_volume_guid_prefix(&tail) {
+        let (root, after) =
+            res.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid volume GUID path {raw:?}")))?;
+        let rest = if after.is_empty() && allow_bare_root {
+            String::new()
+        } else if let Some(rest) = after.strip_prefix('\\') {
+            rest.to_string()
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid volume GUID path {raw:?}")));
+        };
+        return Ok((root, rest));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("refusing unsupported Win32 extended/device path {raw:?}"),
+    ))
+}
+
 pub fn normalize_win_volume_root(raw: &str) -> anyhow::Result<String> {
     if raw.is_empty() || raw.contains('\0') {
         bail!("volume path must be non-empty and contain no NUL");
@@ -934,14 +980,8 @@ pub fn normalize_win_volume_root(raw: &str) -> anyhow::Result<String> {
 
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         let rest = rest.strip_suffix('\\').unwrap_or(rest);
-        if rest.len() == "Volume{".len() + 36 + 1
-            && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
-            && rest.ends_with('}')
-        {
-            let uuid = &rest[7..rest.len() - 1];
-            if uuid.len() == 36 && parse_guid(uuid).is_ok() {
-                return Ok(format!(r"\\?\Volume{{{}}}\", uuid.to_ascii_lowercase()));
-            }
+        if let Some(Ok((root, ""))) = parse_volume_guid_prefix(rest) {
+            return Ok(root);
         }
     }
 
@@ -1058,34 +1098,9 @@ pub fn normalize_win_verbatim_file_path(raw: &str) -> anyhow::Result<String> {
     if raw.contains('\0') {
         bail!("file path must be non-empty and contain no NUL");
     }
-    let Some(tail) = raw.strip_prefix(r"\\?\") else {
-        bail!("refusing non-verbatim Win32/NT device path {raw:?}");
-    };
-    let rest = tail.replace('/', "\\");
-    if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
-        bail!("refusing UNC network path {raw:?}");
-    }
-    if rest.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(r"Pipe\")) {
-        bail!("refusing Win32 pipe device path {raw:?}");
-    }
-    let rb = rest.as_bytes();
-    if rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == b'\\' {
-        let rel = validate_win_file_rel(raw, &rest[3..])?;
-        let drive = (rb[0] as char).to_ascii_uppercase();
-        return Ok(format!(r"\\?\{drive}:\{rel}"));
-    }
-    if rest.len() > "Volume{".len() + 36 + 2
-        && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
-        && rest.as_bytes().get(7 + 36) == Some(&b'}')
-        && rest.as_bytes().get(7 + 37) == Some(&b'\\')
-    {
-        let uuid = &rest[7..7 + 36];
-        if uuid.len() == 36 && parse_guid(uuid).is_ok() {
-            let rel = validate_win_file_rel(raw, &rest[7 + 38..])?;
-            return Ok(format!(r"\\?\Volume{{{}}}\{rel}", uuid.to_ascii_lowercase()));
-        }
-    }
-    bail!("refusing Win32 extended/device path {raw:?}: expected local drive or Volume{{uuid}} file path")
+    let (root, rest) = split_win_verbatim_root(raw, false).map_err(anyhow::Error::new)?;
+    let rel = validate_win_file_rel(raw, &rest)?;
+    Ok(format!("{root}{rel}"))
 }
 
 pub fn normalize_win_file_path(raw: &str) -> anyhow::Result<String> {
@@ -1169,9 +1184,18 @@ pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 #[cfg(any(windows, test))]
 pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 #[cfg(any(windows, test))]
+pub(crate) const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+#[cfg(any(windows, test))]
 pub(crate) const REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
 #[cfg(any(windows, test))]
 pub(crate) const SYMLINK_FLAG_RELATIVE: u32 = 0x0000_0001;
+
+// Windows 11 CompactOS marks regular OS boot files with `IO_REPARSE_TAG_WOF` (`0x8000_0017`);
+// post-restore verification allows only this tag on non-hive regular files and rejects all others.
+#[cfg(any(windows, test))]
+pub(crate) fn is_allowed_post_restore_file_reparse_tag(tag: u32) -> bool {
+    tag == IO_REPARSE_TAG_WOF
+}
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1188,56 +1212,8 @@ pub(crate) fn parse_win_local_abs_path(abs: &str, allow_bare_root: bool) -> io::
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "path must be non-empty and contain no NUL"));
     }
 
-    let (root, rest) = if let Some(raw_tail) = abs.strip_prefix(r"\\?\") {
-        let tail = raw_tail.replace('/', "\\");
-        if tail.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing UNC network path {abs:?}: target must reside on a local volume"),
-            ));
-        }
-        if tail.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(r"Pipe\")) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing Win32 pipe path {abs:?}: target must reside on a local volume"),
-            ));
-        }
-        let tb = tail.as_bytes();
-        if tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':' {
-            let drive = (tb[0] as char).to_ascii_uppercase();
-            let rest = if tb.len() == 2 && allow_bare_root {
-                String::new()
-            } else if tb.get(2) == Some(&b'\\') {
-                tail[3..].to_string()
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid verbatim drive path {abs:?}"),
-                ));
-            };
-            (format!(r"\\?\{drive}:\"), rest)
-        } else if tail.len() >= 44
-            && tail.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
-            && tb.get(43) == Some(&b'}')
-        {
-            let uuid = &tail[7..43];
-            if uuid.len() != 36 || parse_guid(uuid).is_err() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid volume GUID path {abs:?}")));
-            }
-            let rest = if tail.len() == 44 && allow_bare_root {
-                String::new()
-            } else if tb.get(44) == Some(&b'\\') {
-                tail[45..].to_string()
-            } else {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid volume GUID path {abs:?}")));
-            };
-            (format!(r"\\?\Volume{{{}}}\", uuid.to_ascii_lowercase()), rest)
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing unsupported Win32 extended/device path {abs:?}"),
-            ));
-        }
+    let (root, rest) = if abs.starts_with(r"\\?\") {
+        split_win_verbatim_root(abs, allow_bare_root)?
     } else {
         let norm = reject_unsafe_win_file_prefix(abs)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:#}")))?;
@@ -2460,6 +2436,23 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn post_restore_wof_reparse_tag_predicate_allows_only_wof() {
+        assert!(is_allowed_post_restore_file_reparse_tag(IO_REPARSE_TAG_WOF));
+        for rejected in [
+            0u32,
+            IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_SYMLINK,
+            0x8000_0008, // IO_REPARSE_TAG_WIM
+            0x9000_001A, // IO_REPARSE_TAG_CLOUD
+            0x8000_001B, // IO_REPARSE_TAG_APPEXECLINK
+            0xA000_001D, // IO_REPARSE_TAG_LX_SYMLINK
+            u32::MAX,
+        ] {
+            assert!(!is_allowed_post_restore_file_reparse_tag(rejected), "unexpectedly allowed tag 0x{rejected:08X}");
         }
     }
 }

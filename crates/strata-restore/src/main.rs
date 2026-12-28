@@ -5,7 +5,6 @@
 mod net;
 mod wizard;
 
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -13,7 +12,10 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use strata_blockio::restore::{RestoreTarget, restore_delta, restore_full, verify_target};
-use strata_disk::plan::{DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, FileDiskBackend, FileRestoreTarget};
+use strata_disk::plan::{
+    DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, FileDiskBackend, FileRestoreTarget,
+    open_regular_target_file,
+};
 #[cfg(any(windows, test))]
 use strata_disk::plan::{WinRestoreTarget, classify_win_restore_target, win_volume_device_path};
 use strata_disk::recovery::{RECOVERY_JSON_NAME, RecoveryConfig};
@@ -303,42 +305,27 @@ fn open_file_disk_backend(
     cancel: Arc<AtomicBool>,
 ) -> anyhow::Result<FileDiskBackend> {
     let min_bytes = layout.required_min_disk_bytes()?;
-    let (file, target_size) = match mode {
+    let create = matches!(mode, DiskRestoreMode::Full);
+    let file = open_regular_target_file(path, create).with_context(|| match mode {
+        DiskRestoreMode::Full => format!("opening target image {}", path.display()),
+        DiskRestoreMode::Delta => format!("opening existing disk image {} for delta restore", path.display()),
+    })?;
+    let existing_len = file.metadata().with_context(|| format!("stat {}", path.display()))?.len();
+    let target_size = match mode {
         DiskRestoreMode::Full => {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-            }
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).create(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let f = opts.open(path).with_context(|| format!("opening target image {}", path.display()))?;
-            let existing_len = f.metadata().with_context(|| format!("stat {}", path.display()))?.len();
             let sector = u64::from(layout.logical_sector_size);
             let aligned_existing = existing_len.checked_next_multiple_of(sector).ok_or_else(|| {
                 anyhow::anyhow!("aligning target image size {existing_len} to {sector} overflows u64")
             })?;
-            let size = aligned_existing.max(layout.disk_size_bytes.max(min_bytes));
-            (f, size)
+            aligned_existing.max(layout.disk_size_bytes.max(min_bytes))
         }
         DiskRestoreMode::Delta => {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .with_context(|| format!("opening existing disk image {} for delta restore", path.display()))?;
-            let existing_len = f.metadata().with_context(|| format!("stat {}", path.display()))?.len();
             ensure!(
                 existing_len >= min_bytes,
                 "existing image {} ({existing_len} bytes) is smaller than required minimum {min_bytes} bytes",
                 path.display()
             );
-            (f, existing_len)
+            existing_len
         }
     };
     FileDiskBackend::new(file, target_size, layout.logical_sector_size, cancel)

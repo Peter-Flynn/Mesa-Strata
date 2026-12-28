@@ -16,14 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, bail, ensure};
 use strata_blockio::resync::ResyncSource;
 use strata_disk::win::probe::volume_guid_for_mount_point;
-use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, GENERIC_READ,
-};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, GetDiskFreeSpaceW, GetFileInformationByHandle, GetFileType,
-    GetVolumePathNameW, ReadFile, VOLUME_NAME_DOS, VOLUME_NAME_NT,
+    FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, GetDiskFreeSpaceW, GetFileInformationByHandle,
+    GetVolumePathNameW, ReadFile, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Ioctl::{
@@ -35,8 +32,9 @@ use crate::bitmap::BlockMask;
 use crate::config::{normalize_file_path, normalize_volume, reject_unsafe_file_prefix};
 use crate::file_cbt::FileIdentity;
 use crate::win::{
-    FILE_SHARE_ALL, OwnedHandle, device_io_control, final_path_by_handle, from_wide, last_os_error, last_win32_error,
-    open_existing_raw, refusals, to_wide, verify_ancestors_no_untrusted_reparse, verify_regular_file_handle,
+    FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT, OwnedHandle,
+    device_io_control, final_path_by_handle, from_wide, last_os_error, last_win32_error,
+    open_non_reparse_file_under_root, open_regular_file_in_dir, open_verified_parent_and_leaf, refusals, to_wide,
     win32_io_error,
 };
 
@@ -272,9 +270,10 @@ pub fn query_valid_data_length(handle: &OwnedHandle, file_size: u64) -> anyhow::
     bail!("FSCTL_QUERY_FILE_REGIONS failed to converge after buffer growth")
 }
 
-/// Lightweight read-only file location resolution (prefix checks + untrusted-ancestor reparse
-/// rejection + `FILE_FLAG_OPEN_REPARSE_POINT` regular-file verification + mount-point cross-check)
-/// without WMI or raw-disk refusal probes, suitable for status-pipe polling and source dedup.
+/// Lightweight read-only file location resolution (prefix checks + handle-relative pinned
+/// untrusted-ancestor reparse rejection + handle-relative regular-file open + mount-point
+/// cross-check) without WMI or raw-disk refusal probes, suitable for status-pipe polling and
+/// source dedup.
 pub fn resolve_file_location(path: &Path) -> anyhow::Result<ResolvedFileLocation> {
     let raw_str = path.to_str().context("file path is not valid UTF-8")?;
     reject_unsafe_file_prefix(raw_str)?;
@@ -283,36 +282,32 @@ pub fn resolve_file_location(path: &Path) -> anyhow::Result<ResolvedFileLocation
     let abs_str = abs.to_str().context("resolved file path is not valid UTF-8")?;
     let stored_path = normalize_file_path(abs_str)?;
 
-    // Reject unprivileged intermediate junctions/symlinks before opening the leaf, while
-    // preserving admin-created NTFS volume mount points and junctions.
-    let verified_parent = verify_ancestors_no_untrusted_reparse(Path::new(&stored_path), false)
+    // Walk and pin the parent directory handle-relative (omitting `FILE_SHARE_DELETE`), then open
+    // the leaf relative to that pinned handle so ancestor swaps, leaf symlinks, and named pipes
+    // cannot race between ancestor checks and leaf open.
+    let (parent, leaf) = open_verified_parent_and_leaf(Path::new(&stored_path), false)
         .with_context(|| format!("verifying ancestor directories for {stored_path}"))?;
-    let (_, expected_leaf) = stored_path
-        .rsplit_once('\\')
-        .filter(|(_, leaf)| !leaf.is_empty())
-        .with_context(|| format!("file path {stored_path:?} has no leaf file name"))?;
-    let open_path = verified_parent.join(expected_leaf);
-    let open_path_str =
-        open_path.to_str().with_context(|| format!("verified file path {} is not valid UTF-8", open_path.display()))?;
 
-    // Open with `FILE_FLAG_OPEN_REPARSE_POINT` so leaf file symlinks and reparse points are never
-    // followed, using `FILE_READ_ATTRIBUTES` so locked VM images (Hyper-V / WSL2 VHDX) succeed.
-    let handle = open_existing_raw(
-        open_path_str,
-        FILE_READ_ATTRIBUTES,
+    // `FILE_READ_ATTRIBUTES` allows locked VM images (Hyper-V / WSL2 VHDX) to be resolved;
+    // `FILE_OPEN_FOR_BACKUP_INTENT` lets LocalSystem with `SeBackupPrivilege` traverse user ACLs.
+    let handle = open_regular_file_in_dir(
+        &parent,
+        &leaf,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         FILE_SHARE_ALL,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        false,
+        FILE_OPEN_FOR_BACKUP_INTENT,
     )
-    .map_err(|err| anyhow::Error::new(win32_io_error(err)).context(format!("opening file {stored_path}")))?;
-
-    let final_guid_path = verify_regular_file_handle(&handle, &verified_parent, Some(expected_leaf), &stored_path)
-        .with_context(|| format!("verifying regular file handle for {stored_path}"))?;
+    .with_context(|| format!("opening verified regular file {stored_path}"))?;
+    drop(parent);
 
     let info = query_file_info(&handle)?;
     if (info.file_attributes & FILE_ATTRIBUTE_ENCRYPTED) != 0 {
         bail!("refusing EFS-encrypted file {stored_path:?} (FILE_ATTRIBUTE_ENCRYPTED)");
     }
 
+    let final_guid_path = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, &stored_path)
+        .with_context(|| format!("resolving VOLUME_NAME_GUID path for {stored_path}"))?;
     let (guid_from_handle, vol_rel_path) = parse_guid_final_path(&final_guid_path)?;
 
     // Cross-check hosting volume via `GetVolumePathNameW` + `GetVolumeNameForVolumeMountPointW`
@@ -353,16 +348,27 @@ pub fn resolve_file_hosting_volume(path: &Path) -> anyhow::Result<ResolvedFileSo
 }
 
 pub fn open_shadow_file(shadow_dev: &str, vol_rel_path: &str) -> anyhow::Result<(OwnedHandle, ShadowFileInfo)> {
-    let shadow_path = format!(r"{}\{}", shadow_dev.trim_end_matches('\\'), vol_rel_path.trim_start_matches('\\'));
-    // `FILE_FLAG_OPEN_REPARSE_POINT` prevents a leaf symlink replacement from escaping the shadow
-    // copy, and the `VOLUME_NAME_NT` check below closes intermediate-directory junction escapes.
-    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN;
-    let handle = open_existing_raw(&shadow_path, GENERIC_READ, FILE_SHARE_ALL, flags)
-        .map_err(|err| anyhow::Error::new(win32_io_error(err)).context(format!("opening shadow file {shadow_path}")))?;
+    let expected_dev = strip_globalroot_prefix(shadow_dev).trim_end_matches('\\');
+    ensure!(
+        expected_dev.starts_with('\\') && !expected_dev.contains('\0'),
+        "invalid shadow device path {shadow_dev:?}"
+    );
+    let shadow_root = format!(r"\\?\GLOBALROOT{expected_dev}\");
+    let rel = vol_rel_path.trim_start_matches('\\');
+    let shadow_path = format!(r"{shadow_root}{rel}");
 
-    // SAFETY: `handle` is an open Win32 file handle.
-    let file_type = unsafe { GetFileType(handle.as_raw()) };
-    ensure!(file_type == FILE_TYPE_DISK, "shadow file {shadow_path:?} is not a regular disk file");
+    // Walk every intermediate directory and the leaf handle-relative inside the shadow volume,
+    // refusing any `FILE_ATTRIBUTE_REPARSE_POINT` before `STATUS_REPARSE` can escape to
+    // `\Device\NamedPipe\` or `\Device\Mup\`. `ShadowFileReader` and `DeviceIoControl` use
+    // synchronous I/O on this handle, so `FILE_SYNCHRONOUS_IO_NONALERT` is required.
+    let handle = open_non_reparse_file_under_root(
+        &shadow_root,
+        rel,
+        FILE_GENERIC_READ,
+        FILE_SHARE_ALL,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_SEQUENTIAL_ONLY,
+    )
+    .with_context(|| format!("opening shadow file {shadow_path}"))?;
 
     let info = query_file_info(&handle)?;
     if (info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
@@ -377,8 +383,7 @@ pub fn open_shadow_file(shadow_dev: &str, vol_rel_path: &str) -> anyhow::Result<
 
     let final_nt = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_NT, &shadow_path)
         .with_context(|| format!("verifying canonical NT path for shadow file {shadow_path:?}"))?;
-    let expected_dev = strip_globalroot_prefix(shadow_dev).trim_end_matches('\\');
-    let expected_nt = format!(r"{expected_dev}\{}", vol_rel_path.trim_start_matches('\\'));
+    let expected_nt = format!(r"{expected_dev}\{rel}");
     ensure!(
         final_nt.eq_ignore_ascii_case(&expected_nt) || final_nt.to_lowercase() == expected_nt.to_lowercase(),
         "refusing shadow file {shadow_path:?}: canonical NT path {final_nt:?} does not match expected {expected_nt:?}"

@@ -32,13 +32,15 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
-use crate::plan::{final_path_within_volume_guid, is_fat_filesystem, win_volume_drive_letter};
+use crate::plan::{
+    final_path_within_volume_guid, is_allowed_post_restore_file_reparse_tag, is_fat_filesystem, win_volume_drive_letter,
+};
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
     FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, device_io_control, enable_privilege,
-    final_path_by_handle, from_wide, last_os_error, last_win32_error, open_device, open_process_token, system32_exe,
-    to_wide, win32_io_error,
+    final_path_by_handle, from_wide, last_os_error, last_win32_error, open_device, open_process_token,
+    read_reparse_tag, system32_exe, to_wide, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -63,6 +65,7 @@ fn verify_non_reparse_entry(
     verbatim_path: &str,
     expected_vol_guid: &str,
     expected_dir: Option<bool>,
+    allow_wof: bool,
 ) -> anyhow::Result<EntryCheck> {
     let wide = to_wide(verbatim_path);
     // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following junctions/symlinks; callers must omit a
@@ -93,11 +96,19 @@ fn verify_non_reparse_entry(
     if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
         return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({verbatim_path})"));
     }
+    let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        bail!("refusing reparse point {verbatim_path:?} during post-restore boot repair");
+        if !allow_wof || is_dir {
+            bail!("refusing reparse point {verbatim_path:?} during post-restore boot repair");
+        }
+        let tag = read_reparse_tag(&handle, verbatim_path)
+            .with_context(|| format!("inspecting reparse tag on {verbatim_path:?}"))?;
+        ensure!(
+            is_allowed_post_restore_file_reparse_tag(tag),
+            "refusing non-WOF reparse point (tag 0x{tag:08X}) at {verbatim_path:?} during post-restore boot repair"
+        );
     }
 
-    let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if let Some(want_dir) = expected_dir {
         ensure!(
             is_dir == want_dir,
@@ -117,7 +128,7 @@ fn verify_non_reparse_entry(
 
 fn verify_volume_root(drive_letter: char, expected_vol_guid: &str) -> anyhow::Result<()> {
     let root = format!(r"\\?\{drive_letter}:\");
-    match verify_non_reparse_entry(&root, expected_vol_guid, Some(true))? {
+    match verify_non_reparse_entry(&root, expected_vol_guid, Some(true), false)? {
         EntryCheck::Present { .. } => Ok(()),
         EntryCheck::Missing => bail!("restored volume root {root:?} is not accessible"),
     }
@@ -130,20 +141,20 @@ fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str) -> anyhow::Resul
     for dir_comp in ["Windows", "System32", "config"] {
         cur.push('\\');
         cur.push_str(dir_comp);
-        if matches!(verify_non_reparse_entry(&cur, os_vol_guid, Some(true))?, EntryCheck::Missing) {
+        if matches!(verify_non_reparse_entry(&cur, os_vol_guid, Some(true), false)?, EntryCheck::Missing) {
             bail!("required offline registry directory {cur:?} is missing");
         }
     }
 
     let hive_verbatim = format!(r"{cur}\SYSTEM");
-    if matches!(verify_non_reparse_entry(&hive_verbatim, os_vol_guid, Some(false))?, EntryCheck::Missing) {
+    if matches!(verify_non_reparse_entry(&hive_verbatim, os_vol_guid, Some(false), false)?, EntryCheck::Missing) {
         bail!("required offline registry hive {hive_verbatim:?} is missing");
     }
 
     // `RegLoadKeyW` may replay companion log files next to `SYSTEM`; ensure none is a reparse point.
     for log_name in ["SYSTEM.LOG", "SYSTEM.LOG1", "SYSTEM.LOG2"] {
         let log_path = format!(r"{cur}\{log_name}");
-        let _ = verify_non_reparse_entry(&log_path, os_vol_guid, Some(false))?;
+        let _ = verify_non_reparse_entry(&log_path, os_vol_guid, Some(false), false)?;
     }
     Ok(())
 }
@@ -153,18 +164,23 @@ fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str) -> anyhow::Re
     // `verify_offline_hive_path`; do not walk `config` because `systemprofile` has standard junctions.
     let tpl_path = format!(r"\\?\{os_letter}:\Windows\System32\config\BCD-Template");
     let has_bcd_template =
-        matches!(verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false))?, EntryCheck::Present { .. });
+        matches!(verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false), false)?, EntryCheck::Present { .. });
     for rel in [
         r"Windows\System32\config\BCD-Template.LOG",
         r"Windows\System32\config\BCD-Template.LOG1",
         r"Windows\System32\config\BCD-Template.LOG2",
+    ] {
+        let path = format!(r"\\?\{os_letter}:\{rel}");
+        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false), false)?;
+    }
+    for rel in [
         r"Windows\System32\winload.efi",
         r"Windows\System32\winload.exe",
         r"Windows\System32\winresume.efi",
         r"Windows\System32\winresume.exe",
     ] {
         let path = format!(r"\\?\{os_letter}:\{rel}");
-        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false))?;
+        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false), true)?;
     }
     Ok(has_bcd_template)
 }
@@ -172,7 +188,7 @@ fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str) -> anyhow::Re
 fn verify_boot_root_files(boot_letter: char, boot_vol_guid: &str) -> anyhow::Result<()> {
     for name in ["bootmgr", "BOOTNXT", "bootmgr.efi", "bootsect.bak"] {
         let path = format!(r"\\?\{boot_letter}:\{name}");
-        let _ = verify_non_reparse_entry(&path, boot_vol_guid, Some(false))?;
+        let _ = verify_non_reparse_entry(&path, boot_vol_guid, Some(false), false)?;
     }
     Ok(())
 }
@@ -182,6 +198,7 @@ fn verify_boot_tree(
     expected_vol_guid: &str,
     root_components: &[&str],
     allow_missing_root: bool,
+    allow_wof_files: bool,
     cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     verify_volume_root(drive_letter, expected_vol_guid)?;
@@ -195,7 +212,7 @@ fn verify_boot_tree(
         cur.push_str(comp);
         let is_last = idx + 1 == root_components.len();
         let expected_dir = if !is_last || !allow_missing_root { Some(true) } else { None };
-        match verify_non_reparse_entry(&cur, expected_vol_guid, expected_dir)? {
+        match verify_non_reparse_entry(&cur, expected_vol_guid, expected_dir, false)? {
             EntryCheck::Missing if allow_missing_root => return Ok(()),
             EntryCheck::Missing => bail!("required post-restore path {cur:?} is missing"),
             EntryCheck::Present { is_dir } if is_last && !is_dir => return Ok(()),
@@ -234,10 +251,15 @@ fn verify_boot_tree(
                     "post-restore walk under {dir_path:?} exceeded {MAX_BOOT_WALK_ENTRIES} entries"
                 );
                 let child_path = format!(r"{dir_path}\{name}");
-                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    && (!allow_wof_files
+                        || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                        || !is_allowed_post_restore_file_reparse_tag(data.dwReserved0))
+                {
                     bail!("refusing reparse point {child_path:?} during post-restore boot repair");
                 }
-                let EntryCheck::Present { is_dir } = verify_non_reparse_entry(&child_path, expected_vol_guid, None)?
+                let EntryCheck::Present { is_dir } =
+                    verify_non_reparse_entry(&child_path, expected_vol_guid, None, allow_wof_files)?
                 else {
                     bail!("directory entry {child_path:?} disappeared during post-restore verification");
                 };
@@ -593,17 +615,17 @@ fn verify_dest_bcd_hive(
         }
         cur.push('\\');
         cur.push_str(comp);
-        if matches!(verify_non_reparse_entry(&cur, boot_vol_guid, Some(true))?, EntryCheck::Missing) {
+        if matches!(verify_non_reparse_entry(&cur, boot_vol_guid, Some(true), false)?, EntryCheck::Missing) {
             return Ok(());
         }
     }
 
     let bcd_present = matches!(
-        verify_non_reparse_entry(&format!(r"{cur}\BCD"), boot_vol_guid, Some(false))?,
+        verify_non_reparse_entry(&format!(r"{cur}\BCD"), boot_vol_guid, Some(false), false)?,
         EntryCheck::Present { .. }
     );
     for log_name in ["BCD.LOG", "BCD.LOG1", "BCD.LOG2"] {
-        let _ = verify_non_reparse_entry(&format!(r"{cur}\{log_name}"), boot_vol_guid, Some(false))?;
+        let _ = verify_non_reparse_entry(&format!(r"{cur}\{log_name}"), boot_vol_guid, Some(false), false)?;
     }
     if bcd_present {
         let hive_path = match style {
@@ -822,7 +844,7 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     let boot_slot = if same_volume { None } else { Some(DriveSlot::acquire(&boot_vol, &mut reserved_mask)?) };
     let boot_letter = boot_slot.as_ref().map_or(os_letter, DriveSlot::letter);
 
-    verify_boot_tree(os_letter, &os_vol.volume_guid, &["Windows", "Boot"], false, cancel)?;
+    verify_boot_tree(os_letter, &os_vol.volume_guid, &["Windows", "Boot"], false, true, cancel)?;
     let has_bcd_template = verify_bcdboot_source_files(os_letter, &os_vol.volume_guid)?;
     if has_bcd_template {
         let tpl_path = format!("{os_letter}:\\Windows\\System32\\config\\BCD-Template");
@@ -830,8 +852,8 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     }
     verify_volume_root(boot_letter, &boot_vol.volume_guid)?;
     if !boot_is_fat {
-        verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["Boot"], true, cancel)?;
-        verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["EFI"], true, cancel)?;
+        verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["Boot"], true, false, cancel)?;
+        verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["EFI"], true, false, cancel)?;
         verify_boot_root_files(boot_letter, &boot_vol.volume_guid)?;
     }
     verify_dest_bcd_hive(boot_letter, &boot_vol.volume_guid, layout.style, cancel)?;

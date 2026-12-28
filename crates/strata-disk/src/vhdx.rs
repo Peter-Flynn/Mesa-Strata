@@ -15,7 +15,7 @@
 //!   `PAYLOAD_BLOCK_NOT_PRESENT`, achieving container-level sparseness on any host filesystem).
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use crate::layout::{
 };
 use crate::plan::{
     PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, ZERO_CHUNK, file_read_exact_at, file_write_all_at,
-    gpt_wipe_ranges, write_layout_tables,
+    gpt_wipe_ranges, open_regular_target_file, write_layout_tables,
 };
 
 pub const VHDX_DEFAULT_BLOCK_SIZE: u32 = 2 * 1024 * 1024;
@@ -539,19 +539,7 @@ impl VhdxFile {
         let bat_region_len =
             u32::try_from(bat_region_len_u64).map_err(|_| anyhow::anyhow!("VHDX BAT region length overflows u32"))?;
 
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(path).with_context(|| format!("creating VHDX {}", path.display()))?;
+        let file = open_regular_target_file(path, true).with_context(|| format!("creating VHDX {}", path.display()))?;
 
         let file_write_guid = new_guid_v4()?;
         let data_write_guid = new_guid_v4()?;
@@ -595,6 +583,7 @@ impl VhdxFile {
         let next_alloc_offset = BAT_OFFSET
             .checked_add(u64::from(bat_region_len))
             .ok_or_else(|| anyhow::anyhow!("VHDX initial file size overflow"))?;
+        file.set_len(0).with_context(|| format!("truncating VHDX {}", path.display()))?;
         file.set_len(next_alloc_offset).with_context(|| format!("sizing VHDX {}", path.display()))?;
 
         file_write_all_at(&file, 0, &file_id)?;
@@ -626,10 +615,7 @@ impl VhdxFile {
     }
 
     pub fn open_existing(path: &Path) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
+        let file = open_regular_target_file(path, false)
             .with_context(|| format!("opening existing VHDX {}", path.display()))?;
         let file_len = file.metadata().with_context(|| format!("stat {}", path.display()))?.len();
         ensure!(
@@ -1361,6 +1347,7 @@ impl RawDiskBackend for DiskVhdxBackend {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs::OpenOptions;
     use std::io::{Read, Seek, SeekFrom, Write};
 
     use strata_blockio::restore::{restore_delta, restore_full};
@@ -1911,5 +1898,30 @@ mod tests {
         assert_eq!(&buf, b"CHUNK1A");
         reopened.read_at(off2, &mut buf).unwrap();
         assert_eq!(&buf, b"CHUNK1B");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vhdx_create_and_open_refuse_leaf_symlink_without_modifying_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.bin");
+        let original = b"untouched-vhdx-symlink-target-payload";
+        std::fs::write(&victim, original).unwrap();
+
+        let link = dir.path().join("link.vhdx");
+        symlink(&victim, &link).unwrap();
+
+        assert!(VhdxFile::create(&link, 8 * ONE_MIB, 512).is_err(), "VhdxFile::create must refuse leaf symlink");
+        assert_eq!(std::fs::read(&victim).unwrap(), original, "symlink target was truncated or modified!");
+        assert!(VhdxFile::open_existing(&link).is_err(), "VhdxFile::open_existing must refuse leaf symlink");
+        assert_eq!(std::fs::read(&victim).unwrap(), original);
+
+        let dangling_dst = dir.path().join("must-not-exist.vhdx");
+        let dangling_link = dir.path().join("dangling.vhdx");
+        symlink(&dangling_dst, &dangling_link).unwrap();
+        assert!(VhdxFile::create(&dangling_link, 8 * ONE_MIB, 512).is_err());
+        assert!(!dangling_dst.exists(), "dangling symlink target must not be created");
     }
 }
