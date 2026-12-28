@@ -270,6 +270,34 @@ pub fn quote_win32_arg(arg: &str) -> String {
     out
 }
 
+pub const ADMIN_MUTEX_PREFIX: &str = r"Global\MesaStrataUiAdmin";
+pub const MAX_LAUNCH_URL_LEN: usize = 2048;
+
+pub fn format_admin_mutex_name(session_id: u32) -> String {
+    format!("{ADMIN_MUTEX_PREFIX}-{session_id}")
+}
+
+pub fn validate_loopback_launch_url(url: &str) -> bool {
+    if url.len() > MAX_LAUNCH_URL_LEN {
+        return false;
+    }
+    let Some(after_prefix) = url.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    let Some((port_str, path_and_query)) = after_prefix.split_once('/') else {
+        return false;
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) || port_str.starts_with('0') {
+        return false;
+    }
+    if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+        return false;
+    }
+    path_and_query
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'?' | b'=' | b'&' | b'-' | b'_' | b'.'))
+}
+
 pub fn validate_source_name(name: &str) -> bool {
     valid_name(name)
 }
@@ -479,5 +507,43 @@ mod tests {
         assert!(!validate_target_dir("E:\\bad\0path"));
         assert!(!validate_target_dir("E:\\bad\npath"));
         assert!(!validate_target_dir(&format!("E:\\{}", "a".repeat(MAX_TARGET_DIR_LEN))));
+    }
+
+    #[test]
+    fn admin_mutex_name_and_launch_url_validation() {
+        assert_eq!(format_admin_mutex_name(0), r"Global\MesaStrataUiAdmin-0");
+        assert_eq!(format_admin_mutex_name(1), r"Global\MesaStrataUiAdmin-1");
+        assert_eq!(format_admin_mutex_name(42), r"Global\MesaStrataUiAdmin-42");
+
+        let valid_token = "a".repeat(64);
+        assert!(validate_loopback_launch_url(&format!("http://127.0.0.1:49152/auth?token={valid_token}")));
+        assert!(validate_loopback_launch_url("http://127.0.0.1:80/"));
+        assert!(validate_loopback_launch_url("http://127.0.0.1:65535/s/abcd/index.html?a=1&b=2_3-4"));
+
+        assert!(!validate_loopback_launch_url(""));
+        assert!(!validate_loopback_launch_url("https://127.0.0.1:49152/auth?token=abc"));
+        assert!(!validate_loopback_launch_url("http://localhost:49152/auth?token=abc"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.2:49152/auth?token=abc"));
+        assert!(!validate_loopback_launch_url("http://evil.example:49152/auth?token=abc"));
+        assert!(!validate_loopback_launch_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:49152"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:0/auth"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:080/auth"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:65536/auth"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:+80/auth"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:80@evil.example/auth"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?token=abc\" --evil"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?token=abc'def"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?token=abc def"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?token=abc\tdef"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?token=abc\r\ndef"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?token=abc\0def"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?token=%COMSPEC%"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?token=%22"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth\\..\\evil"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?a=1;calc"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?a=1|calc"));
+        assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?a=\u{00A0}"));
+        assert!(!validate_loopback_launch_url(&format!("http://127.0.0.1:8080/{}", "a".repeat(MAX_LAUNCH_URL_LEN))));
     }
 }

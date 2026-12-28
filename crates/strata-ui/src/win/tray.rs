@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::ptr::{null, null_mut};
+use std::ptr::{from_ref, null, null_mut};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -15,10 +15,27 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use strata_svc::ipc::SourceRunState;
-use strata_svc::win::{OwnedHandle, last_os_error, last_win32_error, to_wide, win32_io_error};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use strata_svc::win::{
+    OwnedHandle, SecurityDescriptor, last_os_error, last_win32_error, open_process_token, to_wide,
+    verify_handle_admin_owner, win32_io_error,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows_sys::Win32::Security::{
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenSessionId,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcessId,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+    PROCESS_CREATE_PROCESS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -26,26 +43,32 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HMENU,
-    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW,
-    WS_OVERLAPPED,
+    DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetShellWindow,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HMENU, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use zeroize::Zeroizing;
 
 use crate::backend::{ActionOutcome, DashboardSnapshot, ExportJobState, UiBackend};
 use crate::http::LoopbackServer;
-use crate::state::{NotificationTracker, TrayHealth, TrayNotification, compute_health, format_tooltip};
+use crate::state::{
+    MAX_BALLOON_BODY_UTF16, MAX_BALLOON_TITLE_UTF16, NotificationTracker, TrayHealth, TrayNotification, compute_health,
+    format_admin_mutex_name, format_tooltip, truncate_utf16, validate_loopback_launch_url,
+};
 use crate::win::ComStaGuard;
 use crate::win::icon::{IconSet, system_uses_light_theme};
 
 pub const STANDARD_MUTEX_NAME: &str = r"Local\MesaStrataUi";
-pub const ADMIN_MUTEX_NAME: &str = r"Local\MesaStrataUiAdmin";
 pub const STANDARD_WINDOW_CLASS: &str = "MesaStrataUiWindow";
 pub const ADMIN_WINDOW_CLASS: &str = "MesaStrataUiAdminWindow";
 pub const ACTIVATE_MESSAGE_NAME: &str = "MesaStrataUiActivate";
+
+const ADMIN_MUTEX_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+const MAX_WIN32_PATH_UTF16: usize = 32_768;
+const MAX_TOKEN_INTEGRITY_BYTES: usize = 4096;
 
 const TRAY_ICON_ID: u32 = 1;
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -63,6 +86,17 @@ const POLL_IDLE: Duration = Duration::from_secs(15);
 const ACTIVATE_FIND_RETRIES: usize = 10;
 const ACTIVATE_FIND_SLEEP: Duration = Duration::from_millis(50);
 
+fn current_session_id() -> anyhow::Result<u32> {
+    // SAFETY: `GetCurrentProcessId` takes no pointers and always succeeds.
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut session_id = 0u32;
+    // SAFETY: `&mut session_id` is a valid writable `u32` out-pointer.
+    if unsafe { ProcessIdToSessionId(pid, &mut session_id) } == 0 {
+        return Err(last_os_error()).context("ProcessIdToSessionId(current process)");
+    }
+    Ok(session_id)
+}
+
 pub struct SingleInstance {
     _mutex: OwnedHandle,
     class_name: &'static str,
@@ -72,24 +106,38 @@ pub struct SingleInstance {
 
 impl SingleInstance {
     pub fn acquire(elevated: bool, activate_existing: bool) -> anyhow::Result<Option<Self>> {
-        let (mutex_name, class_name, window_title) = if elevated {
-            (ADMIN_MUTEX_NAME, ADMIN_WINDOW_CLASS, "MesaStrata (Admin)")
+        let (mutex_name, class_name, window_title, admin_sd) = if elevated {
+            // Medium-integrity processes lack `SeCreateGlobalPrivilege` to squat `Global\`;
+            // qualify by session ID and apply an admin-only DACL + owner check as defense-in-depth.
+            let session_id = current_session_id()?;
+            let sd = SecurityDescriptor::from_sddl(ADMIN_MUTEX_SDDL)
+                .context("building admin single-instance mutex security descriptor")?;
+            (format_admin_mutex_name(session_id), ADMIN_WINDOW_CLASS, "MesaStrata (Admin)", Some(sd))
         } else {
-            (STANDARD_MUTEX_NAME, STANDARD_WINDOW_CLASS, "MesaStrata")
+            (STANDARD_MUTEX_NAME.to_string(), STANDARD_WINDOW_CLASS, "MesaStrata", None)
         };
 
         let activate_msg_w = to_wide(ACTIVATE_MESSAGE_NAME);
         // SAFETY: `activate_msg_w` is NUL-terminated UTF-16.
         let activate_msg = unsafe { RegisterWindowMessageW(activate_msg_w.as_ptr()) };
 
-        let mutex_w = to_wide(mutex_name);
-        // SAFETY: `mutex_w` is NUL-terminated UTF-16; returned handle is adopted into `OwnedHandle`.
-        let raw_mutex = unsafe { CreateMutexW(null(), 0, mutex_w.as_ptr()) };
+        let sa = admin_sd.as_ref().map(|sd| sd.security_attributes(false));
+        let sa_ptr = sa.as_ref().map_or(null(), from_ref);
+        let mutex_w = to_wide(&mutex_name);
+        // SAFETY: `mutex_w` is NUL-terminated UTF-16; when present, `sa_ptr` points to a valid
+        // `SECURITY_ATTRIBUTES` whose descriptor stays live in `admin_sd` across the call; the
+        // returned handle is adopted into `OwnedHandle`.
+        let raw_mutex = unsafe { CreateMutexW(sa_ptr, 0, mutex_w.as_ptr()) };
         let mutex_err = last_win32_error();
         // SAFETY: `CreateMutexW` returns null on failure or an owned kernel mutex handle.
         let mutex = unsafe { OwnedHandle::from_raw(raw_mutex) }.ok_or_else(|| {
             anyhow::Error::new(win32_io_error(mutex_err)).context(format!("CreateMutexW({mutex_name})"))
         })?;
+
+        if elevated {
+            verify_handle_admin_owner(&mutex, false, &format!("admin single-instance mutex {mutex_name}"))
+                .context("verifying admin single-instance mutex owner")?;
+        }
 
         if mutex_err == ERROR_ALREADY_EXISTS {
             if activate_existing && activate_msg != 0 {
@@ -202,15 +250,312 @@ fn copy_wide_trunc(dst: &mut [u16], text: &str) {
     dst[i] = 0;
 }
 
-fn open_url_in_browser(url: &str) {
+struct ProcThreadAttrList {
+    // Pointer-aligned backing buffer for `LPPROC_THREAD_ATTRIBUTE_LIST`.
+    buf: Vec<usize>,
+}
+
+impl ProcThreadAttrList {
+    fn new(count: u32) -> anyhow::Result<Self> {
+        let mut size = 0usize;
+        // SAFETY: Sizing query with null buffer returns `ERROR_INSUFFICIENT_BUFFER` and sets `size`.
+        let ok = unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
+        if ok == 0 && last_win32_error() != ERROR_INSUFFICIENT_BUFFER {
+            return Err(last_os_error()).context("InitializeProcThreadAttributeList(size)");
+        }
+        if size == 0 {
+            bail!("InitializeProcThreadAttributeList returned size 0");
+        }
+
+        let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: `buf` is pointer-aligned and holds at least `size` bytes.
+        if unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), count, 0, &mut size) } == 0 {
+            return Err(last_os_error()).context("InitializeProcThreadAttributeList(init)");
+        }
+        Ok(Self { buf })
+    }
+
+    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buf.as_mut_ptr().cast()
+    }
+
+    /// # Safety
+    ///
+    /// `value` must remain valid, unmoved, and readable for `size` bytes until after
+    /// `CreateProcessW` returns and this `ProcThreadAttrList` is dropped.
+    unsafe fn update(&mut self, attribute: u32, value: *const core::ffi::c_void, size: usize) -> anyhow::Result<()> {
+        // SAFETY: Caller guarantees `value` outlives `self` and matches the ABI of `attribute`.
+        let ok =
+            unsafe { UpdateProcThreadAttribute(self.as_ptr(), 0, attribute as usize, value, size, null_mut(), null()) };
+        if ok == 0 {
+            return Err(last_os_error()).with_context(|| format!("UpdateProcThreadAttribute(0x{attribute:08X})"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProcThreadAttrList {
+    fn drop(&mut self) {
+        // SAFETY: `self.buf` was initialized by `InitializeProcThreadAttributeList` and has not been deleted.
+        unsafe {
+            DeleteProcThreadAttributeList(self.as_ptr());
+        }
+    }
+}
+
+fn system_windows_directory() -> anyhow::Result<String> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `buf` is writable for `buf.len()` UTF-16 code units.
+        let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 {
+            return Err(last_os_error()).context("GetSystemWindowsDirectoryW");
+        }
+        let n_usize = n as usize;
+        if n_usize < buf.len() {
+            let dir =
+                String::from_utf16(&buf[..n_usize]).context("GetSystemWindowsDirectoryW returned invalid UTF-16")?;
+            if dir.is_empty() || dir.contains(['"', '\0']) {
+                bail!("GetSystemWindowsDirectoryW returned invalid directory");
+            }
+            return Ok(dir);
+        }
+        if n_usize >= MAX_WIN32_PATH_UTF16 {
+            bail!("GetSystemWindowsDirectoryW length {n} exceeds path bound");
+        }
+        buf.resize(n_usize + 1, 0);
+    }
+}
+
+fn query_process_image_path(proc_handle: &OwnedHandle) -> anyhow::Result<String> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        let mut len = buf.len() as u32;
+        // SAFETY: `proc_handle` is open with `PROCESS_QUERY_LIMITED_INFORMATION` and `buf` is
+        // writable for `len` UTF-16 code units.
+        let ok = unsafe { QueryFullProcessImageNameW(proc_handle.as_raw(), 0, buf.as_mut_ptr(), &mut len) };
+        if ok != 0 {
+            let written = (len as usize).min(buf.len());
+            return String::from_utf16(&buf[..written]).context("QueryFullProcessImageNameW returned invalid UTF-16");
+        }
+        let err = last_win32_error();
+        if err == ERROR_INSUFFICIENT_BUFFER && buf.len() < MAX_WIN32_PATH_UTF16 {
+            buf.resize((buf.len() * 2).min(MAX_WIN32_PATH_UTF16), 0);
+            continue;
+        }
+        return Err(win32_io_error(err)).context("QueryFullProcessImageNameW");
+    }
+}
+
+fn token_session_id(token: &OwnedHandle) -> anyhow::Result<u32> {
+    let mut session_id = 0u32;
+    let mut ret_len = 0u32;
+    // SAFETY: `token` is open with `TOKEN_QUERY`; `TokenSessionId` writes a single `u32`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw(),
+            TokenSessionId,
+            (&raw mut session_id).cast(),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    if ok == 0 {
+        return Err(last_os_error()).context("GetTokenInformation(TokenSessionId)");
+    }
+    if ret_len != size_of::<u32>() as u32 {
+        bail!("GetTokenInformation(TokenSessionId) returned unexpected size {ret_len}");
+    }
+    Ok(session_id)
+}
+
+fn token_integrity_rid(token: &OwnedHandle) -> anyhow::Result<u32> {
+    let mut needed = 0u32;
+    // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
+    let ok = unsafe { GetTokenInformation(token.as_raw(), TokenIntegrityLevel, null_mut(), 0, &mut needed) };
+    if ok != 0 {
+        bail!("GetTokenInformation(TokenIntegrityLevel) unexpectedly succeeded with zero-length buffer");
+    }
+    let err = last_win32_error();
+    if err != ERROR_INSUFFICIENT_BUFFER {
+        return Err(win32_io_error(err)).context("GetTokenInformation(TokenIntegrityLevel, size)");
+    }
+    let needed_usize = needed as usize;
+    if needed_usize < size_of::<TOKEN_MANDATORY_LABEL>() || needed_usize > MAX_TOKEN_INTEGRITY_BYTES {
+        bail!("GetTokenInformation(TokenIntegrityLevel) size {needed} out of bounds");
+    }
+
+    let mut buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
+    let buf_bytes = buf.len() * size_of::<u64>();
+    let mut ret_len = 0u32;
+    // SAFETY: `token` is open with `TOKEN_QUERY` and `buf` is 8-byte aligned and writable for `buf_bytes`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw(),
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            buf_bytes as u32,
+            &mut ret_len,
+        )
+    };
+    if ok == 0 {
+        return Err(last_os_error()).context("GetTokenInformation(TokenIntegrityLevel)");
+    }
+    if (ret_len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        bail!("GetTokenInformation(TokenIntegrityLevel) returned truncated payload ({ret_len} bytes)");
+    }
+
+    // SAFETY: `buf` is 8-byte aligned (satisfying `TOKEN_MANDATORY_LABEL` alignment) and holds at
+    // least `size_of::<TOKEN_MANDATORY_LABEL>()` bytes populated by `GetTokenInformation`.
+    let label = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    let sid = label.Label.Sid;
+    if sid.is_null() {
+        bail!("TokenIntegrityLevel returned null integrity SID");
+    }
+    // SAFETY: `sid` points into `buf`, which stays live for the rest of this function.
+    if unsafe { IsValidSid(sid) } == 0 {
+        bail!("TokenIntegrityLevel returned invalid SID");
+    }
+    // SAFETY: `sid` was validated by `IsValidSid` and points into live `buf`.
+    let auth_ptr = unsafe { GetSidIdentifierAuthority(sid) };
+    if auth_ptr.is_null() {
+        bail!("GetSidIdentifierAuthority returned null");
+    }
+    // SAFETY: `auth_ptr` is non-null and points into the validated SID inside `buf`.
+    let auth = unsafe { (*auth_ptr).Value };
+    if auth != SECURITY_MANDATORY_LABEL_AUTHORITY.Value {
+        bail!("unexpected integrity SID authority {auth:?}");
+    }
+    // SAFETY: `sid` was validated by `IsValidSid` and points into live `buf`.
+    let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    if count_ptr.is_null() {
+        bail!("GetSidSubAuthorityCount returned null");
+    }
+    // SAFETY: `count_ptr` is non-null and points into the validated SID inside `buf`.
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        bail!("TokenIntegrityLevel SID has zero sub-authorities");
+    }
+    // SAFETY: `sid` is valid and `count - 1` is strictly less than its sub-authority count.
+    let rid_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        bail!("GetSidSubAuthority returned null");
+    }
+    // SAFETY: `rid_ptr` is non-null and points into the validated SID inside `buf`.
+    Ok(unsafe { *rid_ptr })
+}
+
+fn open_url_deelevated(url: &str) -> anyhow::Result<()> {
+    let win_dir = system_windows_directory()?;
+    let explorer_exe = format!("{}\\explorer.exe", win_dir.trim_end_matches('\\'));
+
+    // SAFETY: `GetShellWindow` takes no arguments and returns null or the desktop shell's `HWND`.
+    let shell_hwnd = unsafe { GetShellWindow() };
+    if shell_hwnd.is_null() {
+        bail!("cannot open dashboard de-elevated: no interactive desktop shell window");
+    }
+    let mut shell_pid = 0u32;
+    // SAFETY: `shell_hwnd` is non-null and `&mut shell_pid` is a valid writable `u32` out-pointer.
+    let shell_tid = unsafe { GetWindowThreadProcessId(shell_hwnd, &mut shell_pid) };
+    if shell_tid == 0 || shell_pid == 0 {
+        return Err(last_os_error()).context("GetWindowThreadProcessId(desktop shell)");
+    }
+
+    // SAFETY: Opening the shell process with query + parent-assignment rights; adopted into `OwnedHandle`.
+    let raw_shell_proc =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_CREATE_PROCESS, 0, shell_pid) };
+    // SAFETY: `OpenProcess` returns null on failure or an owned process handle.
+    let shell_proc = unsafe { OwnedHandle::from_raw(raw_shell_proc) }
+        .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("OpenProcess(shell pid {shell_pid})")))?;
+
+    let shell_image = query_process_image_path(&shell_proc)?;
+    if !shell_image.eq_ignore_ascii_case(&explorer_exe) {
+        bail!("refusing de-elevated launch: shell image {shell_image:?} does not match {explorer_exe:?}");
+    }
+
+    let shell_token = open_process_token(Some(&shell_proc), TOKEN_QUERY).context("OpenProcessToken(shell)")?;
+    let our_session = current_session_id()?;
+    let shell_session = token_session_id(&shell_token)?;
+    if shell_session != our_session {
+        bail!("refusing de-elevated launch: shell session {shell_session} differs from current session {our_session}");
+    }
+
+    let shell_il = token_integrity_rid(&shell_token)?;
+    let high_rid = SECURITY_MANDATORY_HIGH_RID as u32;
+    if shell_il >= high_rid {
+        bail!("refusing de-elevated launch: shell integrity RID 0x{shell_il:04X} is not below High (0x{high_rid:04X})");
+    }
+
+    let explorer_exe_w = to_wide(&explorer_exe);
+    let win_dir_w = to_wide(&win_dir);
+    let cmd_line = Zeroizing::new(format!("\"{explorer_exe}\" \"{url}\""));
+    let mut cmd_line_w = Zeroizing::new(to_wide(&cmd_line));
+
+    let shell_handle: HANDLE = shell_proc.as_raw();
+    {
+        let mut attr_list = ProcThreadAttrList::new(1)?;
+        // SAFETY: `shell_handle` outlives this block, staying live and unmoved across `CreateProcessW`
+        // and `attr_list` drop.
+        unsafe {
+            attr_list.update(
+                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                (&raw const shell_handle).cast(),
+                size_of::<HANDLE>(),
+            )?;
+        }
+
+        let mut si = STARTUPINFOEXW::default();
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.lpAttributeList = attr_list.as_ptr();
+        let mut pi = PROCESS_INFORMATION::default();
+
+        // Calling `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` and no explicit token
+        // makes `PspAllocateProcess` inherit `shell_proc`'s Medium-integrity primary token directly
+        // without `seclogon` or `SeAssignPrimaryTokenPrivilege`, avoiding High-IL `HKCU` ProgId resolution.
+        // SAFETY: `explorer_exe_w`, `cmd_line_w` (mutable per Win32 contract), and `win_dir_w` are
+        // NUL-terminated UTF-16 buffers live across the call; `si` is a valid `STARTUPINFOEXW` paired
+        // with `EXTENDED_STARTUPINFO_PRESENT`, and returned handles are adopted immediately below.
+        let ok = unsafe {
+            CreateProcessW(
+                explorer_exe_w.as_ptr(),
+                cmd_line_w.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT,
+                null(),
+                win_dir_w.as_ptr(),
+                (&raw const si).cast::<STARTUPINFOW>(),
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(last_os_error()).context("CreateProcessW(de-elevated explorer.exe)");
+        }
+        // SAFETY: `CreateProcessW` succeeded and transferred ownership of `pi.hProcess`.
+        let _child_proc = unsafe { OwnedHandle::from_raw(pi.hProcess) };
+        // SAFETY: `CreateProcessW` succeeded and transferred ownership of `pi.hThread`.
+        let _child_thread = unsafe { OwnedHandle::from_raw(pi.hThread) };
+    }
+    Ok(())
+}
+
+fn open_url_in_browser(url: &str, elevated: bool) -> anyhow::Result<()> {
+    if !validate_loopback_launch_url(url) {
+        bail!("refusing to open non-loopback or unsafe dashboard URL");
+    }
+    if elevated {
+        return open_url_deelevated(url);
+    }
     let verb_w = to_wide("open");
     let url_w = Zeroizing::new(to_wide(url));
     // SAFETY: `verb_w` and `url_w` are NUL-terminated UTF-16 buffers live across the call; null optional args are permitted.
     let rc =
         unsafe { ShellExecuteW(null_mut(), verb_w.as_ptr(), url_w.as_ptr(), null(), null(), SW_SHOWNORMAL) } as isize;
     if rc <= 32 {
-        log::warn!("ShellExecuteW(open dashboard) failed with code {rc}");
+        bail!("ShellExecuteW(open dashboard) failed with code {rc}");
     }
+    Ok(())
 }
 
 struct MenuOpenGuard<'a>(&'a RefCell<TrayMutable>);
@@ -347,13 +692,27 @@ impl TrayAppState {
         }
     }
 
-    fn open_dashboard(&self) {
+    fn show_error_balloon(&self, title: &str, body: &str) {
+        let notif = TrayNotification {
+            title: truncate_utf16(title, MAX_BALLOON_TITLE_UTF16),
+            body: truncate_utf16(body, MAX_BALLOON_BODY_UTF16),
+            is_error: true,
+        };
+        self.update_tray_icon(Some(&notif));
+    }
+
+    fn open_dashboard(&self) -> anyhow::Result<()> {
         if self.mutable.borrow().shutting_down {
-            return;
+            return Ok(());
         }
-        match self.server.launch_url() {
-            Ok(url) => open_url_in_browser(&url),
-            Err(e) => log::error!("failed to mint dashboard launch URL: {e:#}"),
+        let url = self.server.launch_url().context("minting dashboard launch URL")?;
+        open_url_in_browser(&url, self.elevated)
+    }
+
+    fn open_dashboard_or_notify(&self) {
+        if let Err(e) = self.open_dashboard() {
+            log::error!("failed to open dashboard: {e:#}");
+            self.show_error_balloon("MesaStrata could not open dashboard", &format!("{e:#}"));
         }
     }
 
@@ -505,7 +864,7 @@ impl TrayAppState {
 
         match cmd {
             0 => {}
-            CMD_OPEN => self.open_dashboard(),
+            CMD_OPEN => self.open_dashboard_or_notify(),
             CMD_RELOAD => self.spawn_tray_action("reload config".to_string(), |b| b.reload_config()),
             CMD_EXIT => {
                 // SAFETY: `self.hwnd` is live on this UI thread and `WM_CLOSE` carries no pointer payloads.
@@ -596,7 +955,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return 0;
         }
         if state.activate_msg != 0 && msg == state.activate_msg {
-            state.open_dashboard();
+            state.open_dashboard_or_notify();
             return 0;
         }
 
@@ -612,7 +971,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let menu_trigger = if version4 { event == WM_CONTEXTMENU } else { event == WM_RBUTTONUP };
 
                 if open_trigger {
-                    state.open_dashboard();
+                    state.open_dashboard_or_notify();
                 } else if menu_trigger {
                     let anchor = if version4 && event == WM_CONTEXTMENU && wparam != 0 {
                         Some(POINT {
@@ -830,8 +1189,14 @@ pub fn run_tray(
     }
     spawn_poller(SendHwnd::new(window_guard.hwnd), backend, latest_snapshot, poller_signal);
 
-    if open_on_launch {
-        window_guard.state().open_dashboard();
+    if open_on_launch && let Err(e) = window_guard.state().open_dashboard() {
+        log::error!("failed to open dashboard on launch: {e:#}");
+        let icon_added = window_guard.state().mutable.borrow().icon_added;
+        if icon_added {
+            window_guard.state().show_error_balloon("MesaStrata could not open dashboard", &format!("{e:#}"));
+        } else {
+            return Err(e);
+        }
     }
 
     let mut msg = MSG::default();
