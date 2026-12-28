@@ -30,7 +30,8 @@ pub use strata_disk::win::raw_io::{
     open_process_token, open_regular_file_in_dir, open_verified_dir, open_verified_dir_strict_admin,
     open_verified_parent_and_leaf, query_disk_length, query_sector_size, read_reparse_mount_target,
     system_windows_directory, to_wide, to_wide_os, verify_handle_admin_or_current_user_owner,
-    verify_handle_admin_owner, verify_handle_no_untrusted_write_dacl, volume_has_persistent_acls, win32_io_error,
+    verify_handle_admin_owner, verify_handle_no_untrusted_write_dacl, verify_handle_strict_admin_dacl,
+    volume_has_persistent_acls, win32_io_error,
 };
 pub use strata_disk::win::{FindHandle, final_path_by_handle, query_storage_property};
 

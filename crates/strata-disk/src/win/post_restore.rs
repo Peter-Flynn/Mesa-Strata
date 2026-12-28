@@ -47,11 +47,11 @@ use crate::plan::{
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points, verify_volume_is_gpt_esp};
 use crate::win::raw_io::{
-    FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, clear_readonly_on_handle, device_io_control,
-    enable_privilege, final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error, last_win32_error,
-    mark_handle_for_deletion, nt_load_private_app_hive, open_device, open_existing_raw, open_process_token,
-    system32_exe, to_wide, verify_handle_admin_owner, verify_handle_no_untrusted_dacl_mask, volume_has_persistent_acls,
-    win32_io_error,
+    DaclPolicy, FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, clear_readonly_on_handle,
+    device_io_control, enable_privilege, final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error,
+    last_win32_error, mark_handle_for_deletion, nt_load_private_app_hive, open_device, open_existing_raw,
+    open_process_token, system32_exe, to_wide, verify_handle_admin_owner, verify_handle_no_untrusted_dacl_mask,
+    volume_has_persistent_acls, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -114,8 +114,18 @@ fn verify_handle_acl(handle: &OwnedHandle, acl_check: AclCheck, label: &str) -> 
         AclCheck::OsRootAllowAddSubdir => (WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, true),
     };
     verify_handle_admin_owner(handle, true, label).with_context(|| format!("verifying owner of {label:?}"))?;
-    verify_handle_no_untrusted_dacl_mask(handle, true, false, allow_untrusted_inherit_only, forbidden_mask, label)
-        .with_context(|| format!("verifying DACL of {label:?}"))?;
+    verify_handle_no_untrusted_dacl_mask(
+        handle,
+        DaclPolicy {
+            allow_trusted_installer: true,
+            allow_current_user: false,
+            allow_creator_owner_inherit_only: true,
+            allow_untrusted_inherit_only,
+            forbidden_mask,
+        },
+        label,
+    )
+    .with_context(|| format!("verifying DACL of {label:?}"))?;
     Ok(())
 }
 

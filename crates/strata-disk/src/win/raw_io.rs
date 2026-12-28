@@ -1082,12 +1082,18 @@ pub fn verify_handle_admin_or_current_user_owner(
     Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing {label}: owner is not {allowed}")))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DaclPolicy {
+    pub(crate) allow_trusted_installer: bool,
+    pub(crate) allow_current_user: bool,
+    pub(crate) allow_creator_owner_inherit_only: bool,
+    pub(crate) allow_untrusted_inherit_only: bool,
+    pub(crate) forbidden_mask: u32,
+}
+
 pub(crate) fn verify_handle_no_untrusted_dacl_mask(
     handle: &OwnedHandle,
-    allow_trusted_installer: bool,
-    allow_current_user: bool,
-    allow_untrusted_inherit_only: bool,
-    forbidden_mask: u32,
+    policy: DaclPolicy,
     label: &str,
 ) -> io::Result<()> {
     let mut buf = query_kernel_object_security(handle, DACL_SECURITY_INFORMATION)?;
@@ -1132,7 +1138,7 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
         return Err(last_os_error());
     }
 
-    let current_user = if allow_current_user { Some(TokenUserSid::query_current_process()?) } else { None };
+    let current_user = if policy.allow_current_user { Some(TokenUserSid::query_current_process()?) } else { None };
     let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
     let mask_offset = offset_of!(ACCESS_ALLOWED_ACE, Mask);
     for i in 0..size_info.AceCount {
@@ -1161,7 +1167,7 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
             ));
         }
         let inherit_only = ace_flags_inherit_only(header.AceFlags);
-        if inherit_only && allow_untrusted_inherit_only {
+        if inherit_only && policy.allow_untrusted_inherit_only {
             continue;
         }
         match header.AceType {
@@ -1178,7 +1184,7 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
                 }
                 // SAFETY: `mask_offset + size_of::<u32>() <= sid_offset < ace_size` inside live `buf`.
                 let mask = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<u8>().add(mask_offset).cast::<u32>()) };
-                if !dacl_mask_matches(mask, forbidden_mask) {
+                if !dacl_mask_matches(mask, policy.forbidden_mask) {
                     continue;
                 }
                 // SAFETY: `sid_offset + MIN_WIN32_SID_BYTES <= ace_size` inside live `buf`.
@@ -1198,21 +1204,24 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
                         format!("refusing {label}: DACL ACE[{i}] SID length {sid_len} exceeds ACE size {ace_size}"),
                     ));
                 }
-                let allow_creator_owner = dacl_inherit_only_allows_creator_owner(inherit_only, forbidden_mask);
+                let allow_creator_owner = policy.allow_creator_owner_inherit_only
+                    && dacl_inherit_only_allows_creator_owner(inherit_only, policy.forbidden_mask);
                 // SAFETY: `sid` passed `IsValidSid` and `sid_len` bytes fit inside the live ACE in `buf`.
                 let trusted = unsafe {
                     IsWellKnownSid(sid, WinLocalSystemSid) != 0
                         || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
                         || (allow_creator_owner && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0)
-                        || (allow_trusted_installer && is_trusted_installer_sid(sid))
+                        || (policy.allow_trusted_installer && is_trusted_installer_sid(sid))
                         || current_user.as_ref().is_some_and(|u| u.matches_raw(sid))
                 };
                 if !trusted {
                     let scope = if inherit_only { "inherit-only DACL" } else { "DACL" };
+                    let access_desc =
+                        if policy.forbidden_mask == u32::MAX { "access" } else { "write/delete/ACL-modify access" };
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(
-                            "refusing {label}: {scope} grants write/delete/ACL-modify access (mask 0x{mask:08X}) to untrusted principal"
+                            "refusing {label}: {scope} grants {access_desc} (mask 0x{mask:08X}) to untrusted principal"
                         ),
                     ));
                 }
@@ -1235,12 +1244,34 @@ pub fn verify_handle_no_untrusted_write_dacl(
 ) -> io::Result<()> {
     verify_handle_no_untrusted_dacl_mask(
         handle,
-        allow_trusted_installer,
-        true,
-        false,
-        WIN_DACL_UNTRUSTED_WRITE_MASK,
+        DaclPolicy {
+            allow_trusted_installer,
+            allow_current_user: true,
+            allow_creator_owner_inherit_only: true,
+            allow_untrusted_inherit_only: false,
+            forbidden_mask: WIN_DACL_UNTRUSTED_WRITE_MASK,
+        },
         label,
     )
+}
+
+pub fn verify_handle_strict_admin_dacl(handle: &OwnedHandle, forbidden_mask: u32, label: &str) -> anyhow::Result<()> {
+    ensure!(
+        volume_has_persistent_acls(handle).with_context(|| format!("querying volume ACL support for {label}"))?,
+        "refusing {label}: hosting volume does not support persistent NTFS/ReFS ACLs"
+    );
+    verify_handle_no_untrusted_dacl_mask(
+        handle,
+        DaclPolicy {
+            allow_trusted_installer: false,
+            allow_current_user: false,
+            allow_creator_owner_inherit_only: false,
+            allow_untrusted_inherit_only: false,
+            forbidden_mask,
+        },
+        label,
+    )
+    .with_context(|| format!("verifying DACL of {label}"))
 }
 
 pub fn volume_has_persistent_acls(handle: &OwnedHandle) -> io::Result<bool> {

@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
-    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
-    ERROR_NO_MORE_FILES, ERROR_NOT_READY, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_FUNCTION, ERROR_MEDIA_CHANGED, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_READY,
+    ERROR_NOT_SUPPORTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
@@ -744,9 +745,28 @@ pub(crate) struct CbtStorePartitionOnDisk {
     pub(crate) partition_guid: [u8; 16],
 }
 
+fn is_benign_layout_probe_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .and_then(|ioe| ioe.raw_os_error())
+        .map(|code| code as u32)
+        .is_some_and(|code| {
+            matches!(
+                code,
+                ERROR_FILE_NOT_FOUND
+                    | ERROR_NOT_READY
+                    | ERROR_DEV_NOT_EXIST
+                    | ERROR_DEVICE_NOT_CONNECTED
+                    | ERROR_MEDIA_CHANGED
+                    | ERROR_INVALID_FUNCTION
+                    | ERROR_NOT_SUPPORTED
+            )
+        })
+}
+
 // Scans all attached GPT physical disks (including boot disks, since WinRE booted from an internal
 // recovery partition flags Disk 0 as `is_boot_medium`) strictly read-only for partitions carrying
-// `STRATA_CBT_STORE_TYPE_GUID`.
+// `STRATA_CBT_STORE_TYPE_GUID`, failing closed on unexpected layout-query errors.
 pub(crate) fn find_cbt_store_partitions(
     skip_disk: Option<u32>,
     cancel: &AtomicBool,
@@ -775,9 +795,14 @@ pub(crate) fn find_cbt_store_partitions(
         };
         let raw = match query_raw_drive_layout(&handle, disk_number) {
             Ok(r) => r,
-            Err(e) => {
+            Err(e) if is_benign_layout_probe_error(&e) => {
                 log::debug!("skipping {device_path} during Model 1B CBT store scan: {e:#}");
                 continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("querying drive layout on {device_path} while scanning for Model 1B CBT store")
+                });
             }
         };
         if raw.style != Some(PartitionStyle::Gpt) {

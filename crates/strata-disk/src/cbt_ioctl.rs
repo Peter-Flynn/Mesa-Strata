@@ -279,10 +279,35 @@ pub fn store_slot_header_offsets(partition_bytes: u64) -> Option<(u64, u64)> {
 
 // Conservative superset of `StrataStoreSelectSlot` in `drivers/strata-drv/src/cbt_store.c`:
 // only headers with `Magic[0..8] == "STRATACB"` and `SlotState[16..20] == VALID_SHUTDOWN (1)`
-// can be loaded on boot; all-zero, `CONSUMED`, or foreign headers need no invalidation write.
-pub fn slot_header_needs_invalidation(hdr: &[u8; STRATA_STORE_PAGE_SIZE]) -> bool {
-    &hdr[0..8] == b"STRATACB"
+// can be loaded on boot; returns `SlotSeq[24..32]` so dual-valid stores invalidate lower seq first.
+pub fn slot_header_valid_shutdown_seq(hdr: &[u8; STRATA_STORE_PAGE_SIZE]) -> Option<u64> {
+    if &hdr[0..8] == b"STRATACB"
         && u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) == STRATA_STORE_STATE_VALID_SHUTDOWN
+    {
+        Some(u64::from_le_bytes(hdr[24..32].try_into().expect("8-byte SlotSeq slice")))
+    } else {
+        None
+    }
+}
+
+// Plans offline slot-header zeroing offsets in safe order:
+// - Never touches `CONSUMED`, `EMPTY`, or non-Strata headers (zeroing a newer `CONSUMED` slot
+//   before an older `VALID_SHUTDOWN` slot would resurrect the older slot if interrupted).
+// - When both slots are `VALID_SHUTDOWN`, zeroes the lower-`SlotSeq` slot first so an
+//   interruption or cancellation can never expose a superseded older slot.
+pub fn plan_slot_header_invalidations(
+    slot_a_hdr: &[u8; STRATA_STORE_PAGE_SIZE],
+    slot_b_hdr: &[u8; STRATA_STORE_PAGE_SIZE],
+    slot_a_off: u64,
+    slot_b_off: u64,
+) -> Vec<u64> {
+    match (slot_header_valid_shutdown_seq(slot_a_hdr), slot_header_valid_shutdown_seq(slot_b_hdr)) {
+        (None, None) => Vec::new(),
+        (Some(_), None) => vec![slot_a_off],
+        (None, Some(_)) => vec![slot_b_off],
+        (Some(seq_a), Some(seq_b)) if seq_b < seq_a => vec![slot_b_off, slot_a_off],
+        (Some(_), Some(_)) => vec![slot_a_off, slot_b_off],
+    }
 }
 
 // Matches `StrataStoreBuildConsumedHeader` in `drivers/strata-drv/src/cbt_store.c`.
@@ -447,20 +472,41 @@ mod tests {
         check[96..128].fill(0);
         assert_eq!(&hdr[96..128], &strata_proto::crypto::sha256(&check));
 
-        assert!(!slot_header_needs_invalidation(&[0u8; STRATA_STORE_PAGE_SIZE]));
-        assert!(!slot_header_needs_invalidation(&hdr));
+        let zero = [0u8; STRATA_STORE_PAGE_SIZE];
+        assert_eq!(slot_header_valid_shutdown_seq(&zero), None);
+        assert_eq!(slot_header_valid_shutdown_seq(&hdr), None);
 
-        let mut valid_shutdown = hdr;
-        valid_shutdown[16..20].copy_from_slice(&STRATA_STORE_STATE_VALID_SHUTDOWN.to_le_bytes());
-        assert!(slot_header_needs_invalidation(&valid_shutdown));
+        let make_valid_shutdown = |seq: u64| {
+            let mut page = build_consumed_slot_header(guid, seq);
+            page[16..20].copy_from_slice(&STRATA_STORE_STATE_VALID_SHUTDOWN.to_le_bytes());
+            page
+        };
 
-        let mut wrong_magic = valid_shutdown;
+        let valid_4 = make_valid_shutdown(4);
+        assert_eq!(slot_header_valid_shutdown_seq(&valid_4), Some(4));
+
+        let mut wrong_magic = valid_4;
         wrong_magic[0] = b'X';
-        assert!(!slot_header_needs_invalidation(&wrong_magic));
+        assert_eq!(slot_header_valid_shutdown_seq(&wrong_magic), None);
 
-        let mut empty_state = valid_shutdown;
+        let mut empty_state = valid_4;
         empty_state[16..20].copy_from_slice(&0u32.to_le_bytes());
-        assert!(!slot_header_needs_invalidation(&empty_state));
+        assert_eq!(slot_header_valid_shutdown_seq(&empty_state), None);
+
+        let consumed_5 = build_consumed_slot_header(guid, 5);
+        let valid_9 = make_valid_shutdown(9);
+        let valid_10 = make_valid_shutdown(10);
+        let (off_a, off_b) = (0x1000u64, 0x80_1000u64);
+
+        // Slot A = CONSUMED (seq 5), Slot B = VALID_SHUTDOWN (seq 4) -> ONLY Slot B zeroed.
+        assert_eq!(plan_slot_header_invalidations(&consumed_5, &valid_4, off_a, off_b), vec![off_b]);
+        assert_eq!(plan_slot_header_invalidations(&valid_4, &consumed_5, off_a, off_b), vec![off_a]);
+        assert!(plan_slot_header_invalidations(&consumed_5, &zero, off_a, off_b).is_empty());
+
+        // Dual VALID_SHUTDOWN -> lower SlotSeq strictly first regardless of slot position.
+        assert_eq!(plan_slot_header_invalidations(&valid_10, &valid_9, off_a, off_b), vec![off_b, off_a]);
+        assert_eq!(plan_slot_header_invalidations(&valid_9, &valid_10, off_a, off_b), vec![off_a, off_b]);
+        assert_eq!(plan_slot_header_invalidations(&valid_10, &valid_10, off_a, off_b), vec![off_a, off_b]);
     }
 
     #[test]

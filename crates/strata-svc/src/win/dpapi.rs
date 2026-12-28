@@ -23,7 +23,8 @@ use crate::config::MAX_KEY_FILE_BYTES;
 use crate::win::{
     FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SHARE_ALL, LocalFreePtr, OwnedHandle, SecurityDescriptor,
     VerifiedDir, atomic_write_file_in_dir, final_path_by_handle, last_os_error, open_regular_file_in_dir,
-    open_verified_dir_strict_admin, verify_handle_admin_owner, win32_io_error,
+    open_verified_dir_strict_admin, verify_handle_admin_owner, verify_handle_strict_admin_dacl,
+    volume_has_persistent_acls, win32_io_error,
 };
 
 const PROTECTED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -85,7 +86,12 @@ fn verify_dir_handle(handle: &OwnedHandle, dir: &Path) -> anyhow::Result<String>
         "refusing protected directory {}: resolved path {final_dos:?} differs from expected {expected_str:?} (possible ancestor junction or symlink)",
         dir.display()
     );
-    verify_handle_admin_owner(handle, false, &format!("protected directory {}", dir.display()))?;
+    let label = format!("protected directory {}", dir.display());
+    ensure!(
+        volume_has_persistent_acls(handle).with_context(|| format!("querying volume ACL support for {label}"))?,
+        "refusing {label}: hosting volume does not support persistent NTFS/ReFS ACLs"
+    );
+    verify_handle_admin_owner(handle, false, &label)?;
     Ok(final_canon)
 }
 
@@ -98,6 +104,7 @@ fn verify_protected_dir_optional(dir: &Path) -> anyhow::Result<Option<(VerifiedD
         Err(e) => return Err(e).with_context(|| format!("opening protected directory {}", abs_dir.display())),
     };
     let canon = verify_dir_handle(pinned.handle(), &abs_dir)?;
+    verify_handle_strict_admin_dacl(pinned.handle(), u32::MAX, &format!("protected directory {}", abs_dir.display()))?;
     Ok(Some((pinned, canon)))
 }
 
@@ -214,7 +221,9 @@ fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHand
         abs_path.display()
     );
 
-    verify_handle_admin_owner(&handle, false, &format!("protected file {}", abs_path.display()))?;
+    let file_label = format!("protected file {}", abs_path.display());
+    verify_handle_admin_owner(&handle, false, &file_label)?;
+    verify_handle_strict_admin_dacl(&handle, u32::MAX, &file_label)?;
 
     let file_size = crate::win::file::query_file_info(&handle)
         .with_context(|| format!("GetFileInformationByHandle({})", abs_path.display()))?
