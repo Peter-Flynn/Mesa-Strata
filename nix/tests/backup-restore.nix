@@ -55,7 +55,7 @@ in
           mode = "0755";
           text = ''
             #!${diskPushPy}/bin/python3
-            import array, json, os, socket, struct, sys
+            import array, json, os, socket, struct, sys, time
             import xxhash
             from cryptography.hazmat.primitives import serialization
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -103,6 +103,16 @@ in
                     msg = data[5 : 5 + mlen].decode("utf-8", "replace")
                     raise RuntimeError(f"zfsd error {code}: {msg}")
                 return tag, data, list(fds)
+
+            # Tag 11 is ZResp::Busy (e.g. PendingDiskRebase::materialize detached past REBASE_SYNC_WAIT = 2s
+            # or another RPC still holds the source slot).
+            def call_retry_busy(sock, req, retries=60, delay_s=1.0):
+                for _ in range(retries):
+                    tag, data, fds = call(sock, req)
+                    if tag != 11:
+                        return tag, data, fds
+                    time.sleep(delay_s)
+                return call(sock, req)
 
             def canon_hash(chunk):
                 if not any(chunk):
@@ -192,7 +202,7 @@ in
                 sock = connect_authed("${lib.removePrefix "ed25519-priv:" clientPriv1}")
                 try:
                     body = enc_str(source, NAME_MAX) + bytes([3, 0, 0]) + struct.pack("<QI", 0, 0) + bytes([0]) + struct.pack("<Q", 0)
-                    tag, data, _ = call(sock, frame(7, body))
+                    tag, data, _ = call_retry_busy(sock, frame(7, body))
                     assert tag == 10, f"expected Ready, got {tag}"
                     srv_gen = struct.unpack_from("<Q", data, 2)[0]
                     tag, _, _ = call(sock, frame(22, enc_bytes(layout, LAYOUT_CHUNK) + bytes([1])))
@@ -226,8 +236,8 @@ in
             def rebase_disk(source, snapshot):
                 sock = connect_authed("${lib.removePrefix "ed25519-priv:" clientPriv1}")
                 try:
-                    tag, _, _ = call(sock, frame(14, enc_str(source, NAME_MAX) + enc_str(snapshot, SNAP_MAX)))
-                    assert tag == 1
+                    tag, _, _ = call_retry_busy(sock, frame(14, enc_str(source, NAME_MAX) + enc_str(snapshot, SNAP_MAX)))
+                    assert tag == 1, f"expected Ok, got {tag}"
                 finally:
                     sock.close()
 
