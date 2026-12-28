@@ -1080,9 +1080,7 @@ StrataStoreVerifyPartitionDevice(_In_ PDEVICE_OBJECT DevObj, _In_ PFILE_OBJECT F
                                      sizeof(propQuery), &devDesc, sizeof(devDesc), &bytes);
     if ((!NT_SUCCESS(status) && status != STATUS_BUFFER_OVERFLOW) ||
         bytes < RTL_SIZEOF_THROUGH_FIELD(STORAGE_DEVICE_DESCRIPTOR, BusType) ||
-        devDesc.BusType == BusTypeUsb || devDesc.BusType == BusTypeSd ||
-        devDesc.BusType == BusType1394 || devDesc.BusType == BusTypeAtapi ||
-        (devDesc.BusType == BusTypeMmc && devDesc.RemovableMedia != FALSE)) {
+        StrataIsRemovableBusDescriptor(&devDesc)) {
         return STATUS_ACCESS_DENIED;
     }
 

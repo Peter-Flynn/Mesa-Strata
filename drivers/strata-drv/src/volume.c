@@ -247,9 +247,7 @@ _IRQL_requires_(PASSIVE_LEVEL) static BOOLEAN StrataIsRemovableBus(_In_ WDFDEVIC
         bytes < RTL_SIZEOF_THROUGH_FIELD(STORAGE_DEVICE_DESCRIPTOR, BusType)) {
         return FALSE;
     }
-    return (BOOLEAN)(desc.BusType == BusTypeUsb || desc.BusType == BusTypeSd ||
-                     desc.BusType == BusType1394 || desc.BusType == BusTypeAtapi ||
-                     (desc.BusType == BusTypeMmc && desc.RemovableMedia != FALSE));
+    return StrataIsRemovableBusDescriptor(&desc);
 }
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS

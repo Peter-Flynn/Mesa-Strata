@@ -171,6 +171,16 @@ StrataUnlockReconcile(_Inout_ PSTRATA_VOLUME_CTX Vol)
     _Analysis_assume_lock_released_(Vol->ReconcileLock);
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE BOOLEAN
+StrataIsRemovableBusDescriptor(_In_ const STORAGE_DEVICE_DESCRIPTOR *Desc)
+{
+    return (Desc->BusType == BusTypeUsb || Desc->BusType == BusTypeSd ||
+            Desc->BusType == BusType1394 || Desc->BusType == BusTypeAtapi ||
+            (Desc->BusType == BusTypeMmc && Desc->RemovableMedia != FALSE))
+               ? TRUE
+               : FALSE;
+}
+
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_REINITIALIZE StrataBootReinit;
 EVT_WDF_DRIVER_DEVICE_ADD StrataEvtDeviceAdd;
