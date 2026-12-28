@@ -22,10 +22,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetLogicalDrives, READ_CONTROL,
-    SetVolumeMountPointW, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    BY_HANDLE_FILE_INFORMATION, DELETE, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_NONE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandle,
+    GetLogicalDrives, READ_CONTROL, ReadFile, SetFileInformationByHandle, SetVolumeMountPointW, VOLUME_NAME_GUID,
+    WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
@@ -37,16 +39,19 @@ use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use crate::layout::{DiskLayout, GPT_TYPE_ESP, PartitionRole, PartitionStyle};
 pub use crate::plan::PostRestoreMode;
 use crate::plan::{
-    IO_REPARSE_TAG_WOF, WIN_DACL_UNTRUSTED_WRITE_MASK, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, build_bcdboot_args,
-    final_path_within_volume_guid, validate_post_restore_boot_fs, validate_post_restore_os_fs, win_volume_drive_letter,
+    HIVE_BASE_BLOCK_HEADER_BYTES, HiveCompanionKind, IO_REPARSE_TAG_WOF, WIN_DACL_UNTRUSTED_WRITE_MASK,
+    WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, build_bcdboot_args, classify_hive_companion,
+    final_path_within_volume_guid, parse_hive_base_block, single_volume_mbr_root_allows_os_acl,
+    validate_post_restore_boot_fs, validate_post_restore_os_fs, win_volume_drive_letter,
 };
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points, verify_volume_is_gpt_esp};
 use crate::win::raw_io::{
     FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, device_io_control, enable_privilege,
     final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error, last_win32_error,
-    nt_load_private_app_hive, open_device, open_existing_raw, open_process_token, system32_exe, to_wide,
-    verify_handle_admin_owner, verify_handle_no_untrusted_dacl_mask, volume_has_persistent_acls, win32_io_error,
+    mark_handle_for_deletion, nt_load_private_app_hive, open_device, open_existing_raw, open_process_token,
+    system32_exe, to_wide, verify_handle_admin_owner, verify_handle_no_untrusted_dacl_mask, volume_has_persistent_acls,
+    win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -56,6 +61,7 @@ const HIVE_UNLOAD_TIMEOUT_MS: u32 = 15_000;
 // and crafted offline `BCD` / `BCD-Template` registry hives.
 const MAX_BOOT_WALK_DEPTH: usize = 16;
 const MAX_BOOT_WALK_ENTRIES: usize = 8_192;
+const MAX_HIVE_COMPANION_ENTRIES: usize = 256;
 const MAX_HIVE_WALK_DEPTH: usize = 16;
 const MAX_HIVE_WALK_KEYS: usize = 8_192;
 const MAX_HIVE_SUBKEY_CHARS: usize = 16_384;
@@ -102,13 +108,13 @@ fn enable_post_restore_privileges() -> anyhow::Result<()> {
 }
 
 fn verify_handle_acl(handle: &OwnedHandle, acl_check: AclCheck, label: &str) -> anyhow::Result<()> {
-    let forbidden_mask = match acl_check {
+    let (forbidden_mask, allow_untrusted_inherit_only) = match acl_check {
         AclCheck::None => return Ok(()),
-        AclCheck::StrictAdmin => WIN_DACL_UNTRUSTED_WRITE_MASK,
-        AclCheck::OsRootAllowAddSubdir => WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND,
+        AclCheck::StrictAdmin => (WIN_DACL_UNTRUSTED_WRITE_MASK, false),
+        AclCheck::OsRootAllowAddSubdir => (WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, true),
     };
     verify_handle_admin_owner(handle, true, label).with_context(|| format!("verifying owner of {label:?}"))?;
-    verify_handle_no_untrusted_dacl_mask(handle, true, false, forbidden_mask, label)
+    verify_handle_no_untrusted_dacl_mask(handle, true, false, allow_untrusted_inherit_only, forbidden_mask, label)
         .with_context(|| format!("verifying DACL of {label:?}"))?;
     Ok(())
 }
@@ -131,6 +137,50 @@ fn verify_volume_persistent_acls(volume_guid: &str, role_label: &str, root_acl: 
          volume does not support persistent NTFS/ReFS ACLs (rerun with --no-bcd or restore from WinRE)"
     );
     verify_handle_acl(&handle, root_acl, &root)
+}
+
+fn verify_open_entry_handle(
+    handle: &OwnedHandle,
+    verbatim_path: &str,
+    expected_vol_guid: &str,
+    expected_dir: Option<bool>,
+    allow_wof: bool,
+    acl_check: AclCheck,
+) -> anyhow::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
+    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({verbatim_path})"));
+    }
+    let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if !allow_wof || is_dir {
+            bail!("refusing reparse point {verbatim_path:?} during post-restore boot repair");
+        }
+        let is_compact_os = is_compact_os_wof_reparse(handle, verbatim_path)
+            .with_context(|| format!("inspecting reparse point on {verbatim_path:?}"))?;
+        ensure!(
+            is_compact_os,
+            "refusing non-CompactOS reparse point at {verbatim_path:?} during post-restore boot repair"
+        );
+    }
+
+    if let Some(want_dir) = expected_dir {
+        ensure!(
+            is_dir == want_dir,
+            "expected {} at {verbatim_path:?}, found {}",
+            if want_dir { "directory" } else { "regular file" },
+            if is_dir { "directory" } else { "regular file" }
+        );
+    }
+
+    let final_path = final_path_by_handle(handle, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, verbatim_path)?;
+    ensure!(
+        final_path_within_volume_guid(&final_path, expected_vol_guid),
+        "path {verbatim_path:?} resolved to {final_path:?}, outside target volume {expected_vol_guid:?}"
+    );
+    verify_handle_acl(handle, acl_check, verbatim_path)?;
+    Ok(info)
 }
 
 fn verify_non_reparse_entry(
@@ -157,40 +207,250 @@ fn verify_non_reparse_entry(
         Err(err) => return Err(win32_io_error(err)).with_context(|| format!("CreateFileW({verbatim_path})")),
     };
 
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
-    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
-        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({verbatim_path})"));
+    let info = verify_open_entry_handle(&handle, verbatim_path, expected_vol_guid, expected_dir, allow_wof, acl_check)?;
+    Ok(EntryCheck::Present { is_dir: (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 })
+}
+
+fn verify_and_unlink_regular_file(
+    verbatim_path: &str,
+    expected_vol_guid: &str,
+    acl_check: AclCheck,
+) -> anyhow::Result<()> {
+    let mut desired_access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE;
+    if acl_check != AclCheck::None {
+        desired_access |= READ_CONTROL;
     }
-    let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        if !allow_wof || is_dir {
-            bail!("refusing reparse point {verbatim_path:?} during post-restore boot repair");
+    // Open exclusively (`FILE_SHARE_NONE`) without following reparse points so no concurrent handle
+    // can swap the companion or defer deletion past `bcdboot.exe`.
+    let handle = open_existing_raw(
+        verbatim_path,
+        desired_access,
+        FILE_SHARE_NONE,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    )
+    .map_err(win32_io_error)
+    .with_context(|| format!("CreateFileW(unlink {verbatim_path})"))?;
+    let info = verify_open_entry_handle(&handle, verbatim_path, expected_vol_guid, Some(false), false, acl_check)?;
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 {
+        let cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY;
+        let new_attrs = if cleared == 0 { FILE_ATTRIBUTE_NORMAL } else { cleared };
+        let basic = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: new_attrs,
+        };
+        // SAFETY: `handle` is open with `FILE_WRITE_ATTRIBUTES` and `basic` is initialized for
+        // `FileBasicInfo` (zero timestamps leave existing file times unchanged).
+        if unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw(),
+                FileBasicInfo,
+                (&raw const basic).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(last_os_error())
+                .with_context(|| format!("SetFileInformationByHandle(FileBasicInfo, {verbatim_path})"));
         }
-        let is_compact_os = is_compact_os_wof_reparse(&handle, verbatim_path)
-            .with_context(|| format!("inspecting reparse point on {verbatim_path:?}"))?;
-        ensure!(
-            is_compact_os,
-            "refusing non-CompactOS reparse point at {verbatim_path:?} during post-restore boot repair"
-        );
+    }
+    mark_handle_for_deletion(&handle).with_context(|| format!("marking {verbatim_path:?} for deletion"))?;
+    Ok(())
+}
+
+// Verifies every `<stem>.*` and `<stem>{*` companion next to an offline hive and unlinks TxR/CLFS
+// companions (`.TM.blf`, `.regtrans-ms`, `<stem>{*`) so `bcdboot.exe`'s `RegLoadKeyW` /
+// `CmpStartRMLog` cannot open untrusted CLFS base logs or replay KTM containers.
+fn sweep_and_clean_hive_companions(
+    dir_verbatim: &str,
+    stem: &str,
+    expected_vol_guid: &str,
+    entry_acl: AclCheck,
+    cancel: &AtomicBool,
+) -> anyhow::Result<bool> {
+    let pattern = format!(r"{dir_verbatim}\{stem}*");
+    let mut data = WIN32_FIND_DATAW::default();
+    let mut matches: Vec<(String, HiveCompanionKind)> = Vec::new();
+    // Finish directory enumeration before unlinking any `TxrClfs` entry so deleting entries cannot
+    // disturb FAT32/NTFS enumeration order.
+    match FindHandle::open(&pattern, &mut data) {
+        Ok(find_h) => {
+            let mut seen: usize = 0;
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    bail!("post-restore cancelled while sweeping {stem} companions in {dir_verbatim:?}");
+                }
+                let name = from_wide(&data.cFileName);
+                if name != "." && name != ".." {
+                    ensure!(
+                        !name.is_empty() && !name.contains(['\\', '/', '\0']),
+                        "invalid companion entry name {name:?} under {dir_verbatim:?}"
+                    );
+                    seen += 1;
+                    ensure!(
+                        seen <= MAX_HIVE_COMPANION_ENTRIES,
+                        "offline hive companion scan for {stem} under {dir_verbatim:?} exceeded {MAX_HIVE_COMPANION_ENTRIES} entries"
+                    );
+                    let kind = classify_hive_companion(stem, &name);
+                    if !matches!(kind, HiveCompanionKind::Primary | HiveCompanionKind::Unrelated) {
+                        matches.push((name, kind));
+                    }
+                }
+                match find_h.next(&mut data) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(err) => {
+                        return Err(win32_io_error(err))
+                            .with_context(|| format!("FindNextFileW({dir_verbatim}\\{stem}*)"));
+                    }
+                }
+            }
+        }
+        Err(ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES) => return Ok(false),
+        Err(err) => return Err(win32_io_error(err)).with_context(|| format!("FindFirstFileExW({pattern})")),
     }
 
-    if let Some(want_dir) = expected_dir {
-        ensure!(
-            is_dir == want_dir,
-            "expected {} at {verbatim_path:?}, found {}",
-            if want_dir { "directory" } else { "regular file" },
-            if is_dir { "directory" } else { "regular file" }
-        );
+    let mut removed_txr = false;
+    for (name, kind) in matches {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while verifying {stem} companion {name:?}");
+        }
+        let path = format!(r"{dir_verbatim}\{name}");
+        match kind {
+            HiveCompanionKind::StandardLog => {
+                let EntryCheck::Present { .. } =
+                    verify_non_reparse_entry(&path, expected_vol_guid, Some(false), false, entry_acl)?
+                else {
+                    bail!("hive companion {path:?} disappeared during post-restore verification");
+                };
+            }
+            HiveCompanionKind::OtherDotted => {
+                let EntryCheck::Present { .. } =
+                    verify_non_reparse_entry(&path, expected_vol_guid, None, false, entry_acl)?
+                else {
+                    bail!("hive companion {path:?} disappeared during post-restore verification");
+                };
+            }
+            HiveCompanionKind::TxrClfs => {
+                verify_and_unlink_regular_file(&path, expected_vol_guid, entry_acl)?;
+                log::info!("removed offline TxR/CLFS companion {path:?} before boot repair");
+                removed_txr = true;
+            }
+            HiveCompanionKind::Primary | HiveCompanionKind::Unrelated => {}
+        }
     }
+    Ok(removed_txr)
+}
 
-    let final_path = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, verbatim_path)?;
+fn verify_hive_base_block(
+    verbatim_path: &str,
+    expected_vol_guid: &str,
+    acl_check: AclCheck,
+    label: &str,
+    reject_pending_txr: bool,
+    require_clean_checksum: bool,
+) -> anyhow::Result<()> {
+    let mut desired_access = FILE_READ_DATA | FILE_READ_ATTRIBUTES;
+    if acl_check != AclCheck::None {
+        desired_access |= READ_CONTROL;
+    }
+    let handle = open_existing_raw(
+        verbatim_path,
+        desired_access,
+        FILE_SHARE_ALL,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    )
+    .map_err(win32_io_error)
+    .with_context(|| format!("CreateFileW({verbatim_path})"))?;
+    let _ = verify_open_entry_handle(&handle, verbatim_path, expected_vol_guid, Some(false), false, acl_check)?;
+
+    let mut hdr = [0u8; HIVE_BASE_BLOCK_HEADER_BYTES];
+    let mut total = 0usize;
+    while total < hdr.len() {
+        let mut nread = 0u32;
+        // SAFETY: `handle` is open with `FILE_READ_DATA` and `hdr[total..]` is writable for its length.
+        if unsafe {
+            ReadFile(
+                handle.as_raw(),
+                hdr[total..].as_mut_ptr().cast(),
+                (hdr.len() - total) as u32,
+                &mut nread,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_os_error()).with_context(|| format!("ReadFile({verbatim_path})"));
+        }
+        if nread == 0 {
+            break;
+        }
+        total += nread as usize;
+    }
     ensure!(
-        final_path_within_volume_guid(&final_path, expected_vol_guid),
-        "path {verbatim_path:?} resolved to {final_path:?}, outside target volume {expected_vol_guid:?}"
+        total == hdr.len(),
+        "offline registry hive {label} ({verbatim_path:?}) is truncated ({total} < {} bytes)",
+        hdr.len()
     );
-    verify_handle_acl(&handle, acl_check, verbatim_path)?;
-    Ok(EntryCheck::Present { is_dir })
+
+    let summary = parse_hive_base_block(&hdr).expect("512-byte header buffer");
+    if require_clean_checksum {
+        ensure!(
+            summary.has_regf_signature(),
+            "offline registry hive {label} ({verbatim_path:?}) has invalid regf signature {:02X?}",
+            summary.signature
+        );
+        ensure!(
+            summary.checksum_valid,
+            "offline registry hive {label} ({verbatim_path:?}) failed _HBASE_BLOCK checksum after flush"
+        );
+        ensure!(
+            summary.is_clean_sequence(),
+            "offline registry hive {label} ({verbatim_path:?}) has mismatched sequences ({} != {}) after flush",
+            summary.sequence1,
+            summary.sequence2
+        );
+        ensure!(
+            !summary.is_differencing(),
+            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Minor={}, Flags=0x{:08X})",
+            summary.file_type,
+            summary.minor,
+            summary.flags
+        );
+    } else if summary.checksum_valid {
+        ensure!(
+            summary.has_regf_signature(),
+            "offline registry hive {label} ({verbatim_path:?}) has invalid regf signature {:02X?}",
+            summary.signature
+        );
+        ensure!(
+            !summary.is_differencing(),
+            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Minor={}, Flags=0x{:08X})",
+            summary.file_type,
+            summary.minor,
+            summary.flags
+        );
+    } else {
+        log::warn!(
+            "offline registry hive {label} ({verbatim_path:?}) base block checksum is dirty before log recovery"
+        );
+    }
+
+    if summary.has_regf_signature() && summary.has_pending_txr() {
+        if reject_pending_txr {
+            bail!(
+                "refusing offline registry hive {label} ({verbatim_path:?}): _HBASE_BLOCK marks pending KTM/TxR transactions (Flags=0x{:08X})",
+                summary.flags
+            );
+        }
+        log::warn!(
+            "offline registry hive {label} ({verbatim_path:?}) retains pending-TxR flag (0x{:08X}) with no TxR companions; continuing without untrusted CLFS logs",
+            summary.flags
+        );
+    }
+    Ok(())
 }
 
 fn verify_volume_root(drive_letter: char, expected_vol_guid: &str, acl_check: AclCheck) -> anyhow::Result<()> {
@@ -201,7 +461,12 @@ fn verify_volume_root(drive_letter: char, expected_vol_guid: &str, acl_check: Ac
     }
 }
 
-fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str, acl: VolumeAclPolicy) -> anyhow::Result<()> {
+fn verify_offline_hive_path(
+    os_letter: char,
+    os_vol_guid: &str,
+    acl: VolumeAclPolicy,
+    cancel: &AtomicBool,
+) -> anyhow::Result<bool> {
     verify_volume_root(os_letter, os_vol_guid, acl.root)?;
 
     let mut cur = format!(r"\\?\{os_letter}:");
@@ -221,29 +486,33 @@ fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str, acl: VolumeAclPo
         bail!("required offline registry hive {hive_verbatim:?} is missing");
     }
 
-    // `NtLoadKeyEx` may replay companion log files next to `SYSTEM`; ensure none is a reparse point.
-    for log_name in ["SYSTEM.LOG", "SYSTEM.LOG1", "SYSTEM.LOG2"] {
-        let log_path = format!(r"{cur}\{log_name}");
-        let _ = verify_non_reparse_entry(&log_path, os_vol_guid, Some(false), false, acl.entry)?;
-    }
-    Ok(())
+    let removed_txr = sweep_and_clean_hive_companions(&cur, "SYSTEM", os_vol_guid, acl.entry, cancel)?;
+    verify_hive_base_block(&hive_verbatim, os_vol_guid, acl.entry, "SYSTEM", removed_txr, false)?;
+    Ok(removed_txr)
 }
 
-fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str, entry_acl: AclCheck) -> anyhow::Result<bool> {
+struct BcdbootSourceInfo {
+    has_bcd_template: bool,
+    has_pcat_bootnxt: bool,
+}
+
+fn verify_bcdboot_source_files(
+    os_letter: char,
+    os_vol_guid: &str,
+    entry_acl: AclCheck,
+    cancel: &AtomicBool,
+) -> anyhow::Result<BcdbootSourceInfo> {
     // `Windows`, `Windows\System32`, and `Windows\System32\config` were verified non-reparse by
     // `verify_offline_hive_path`; do not walk `config` because `systemprofile` has standard junctions.
-    let tpl_path = format!(r"\\?\{os_letter}:\Windows\System32\config\BCD-Template");
+    let config_dir = format!(r"\\?\{os_letter}:\Windows\System32\config");
+    let tpl_path = format!(r"{config_dir}\BCD-Template");
     let has_bcd_template = matches!(
         verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false), false, entry_acl)?,
         EntryCheck::Present { .. }
     );
-    for rel in [
-        r"Windows\System32\config\BCD-Template.LOG",
-        r"Windows\System32\config\BCD-Template.LOG1",
-        r"Windows\System32\config\BCD-Template.LOG2",
-    ] {
-        let path = format!(r"\\?\{os_letter}:\{rel}");
-        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false), false, entry_acl)?;
+    let _ = sweep_and_clean_hive_companions(&config_dir, "BCD-Template", os_vol_guid, entry_acl, cancel)?;
+    if has_bcd_template {
+        verify_hive_base_block(&tpl_path, os_vol_guid, entry_acl, "BCD-Template", true, false)?;
     }
     for rel in [
         r"Windows\System32\winload.efi",
@@ -254,15 +523,38 @@ fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str, entry_acl: Ac
         let path = format!(r"\\?\{os_letter}:\{rel}");
         let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false), true, entry_acl)?;
     }
-    Ok(has_bcd_template)
+    let pcat_bootnxt = format!(r"\\?\{os_letter}:\Windows\Boot\PCAT\bootnxt");
+    let has_pcat_bootnxt = matches!(
+        verify_non_reparse_entry(&pcat_bootnxt, os_vol_guid, Some(false), true, entry_acl)?,
+        EntryCheck::Present { .. }
+    );
+    Ok(BcdbootSourceInfo { has_bcd_template, has_pcat_bootnxt })
 }
 
-fn verify_boot_root_files(boot_letter: char, boot_vol_guid: &str, entry_acl: AclCheck) -> anyhow::Result<()> {
+struct BootRootFiles {
+    has_bootmgr: bool,
+    has_bootnxt: bool,
+}
+
+fn verify_boot_root_files(
+    boot_letter: char,
+    boot_vol_guid: &str,
+    entry_acl: AclCheck,
+) -> anyhow::Result<BootRootFiles> {
+    let mut out = BootRootFiles { has_bootmgr: false, has_bootnxt: false };
     for name in ["bootmgr", "BOOTNXT", "bootmgr.efi", "bootsect.bak"] {
         let path = format!(r"\\?\{boot_letter}:\{name}");
-        let _ = verify_non_reparse_entry(&path, boot_vol_guid, Some(false), false, entry_acl)?;
+        let present = matches!(
+            verify_non_reparse_entry(&path, boot_vol_guid, Some(false), false, entry_acl)?,
+            EntryCheck::Present { .. }
+        );
+        if name == "bootmgr" {
+            out.has_bootmgr = present;
+        } else if name == "BOOTNXT" {
+            out.has_bootnxt = present;
+        }
     }
-    Ok(())
+    Ok(out)
 }
 
 // Returns `true` if `root_components` resolved to an existing directory whose subtree passed
@@ -730,14 +1022,14 @@ fn verify_dest_bcd_hive(
         }
     }
 
+    let bcd_verbatim = format!(r"{cur}\BCD");
     let bcd_present = matches!(
-        verify_non_reparse_entry(&format!(r"{cur}\BCD"), boot_vol_guid, Some(false), false, entry_acl)?,
+        verify_non_reparse_entry(&bcd_verbatim, boot_vol_guid, Some(false), false, entry_acl)?,
         EntryCheck::Present { .. }
     );
-    for log_name in ["BCD.LOG", "BCD.LOG1", "BCD.LOG2"] {
-        let _ = verify_non_reparse_entry(&format!(r"{cur}\{log_name}"), boot_vol_guid, Some(false), false, entry_acl)?;
-    }
+    let _ = sweep_and_clean_hive_companions(&cur, "BCD", boot_vol_guid, entry_acl, cancel)?;
     if bcd_present {
+        verify_hive_base_block(&bcd_verbatim, boot_vol_guid, entry_acl, "BCD", true, false)?;
         let hive_path = match style {
             PartitionStyle::Gpt => format!("{boot_letter}:\\EFI\\Microsoft\\Boot\\BCD"),
             PartitionStyle::Mbr => format!("{boot_letter}:\\Boot\\BCD"),
@@ -759,7 +1051,7 @@ fn clear_offline_mounted_devices(
 
     // `SeBackupPrivilege` and `SeRestorePrivilege` are enabled by `run_post_restore` before
     // `DriveSlot::acquire` so `FILE_FLAG_BACKUP_SEMANTICS` can traverse restricted system ACLs.
-    verify_offline_hive_path(os_letter, os_vol_guid, os_acl)?;
+    let removed_txr = verify_offline_hive_path(os_letter, os_vol_guid, os_acl, cancel)?;
 
     let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
     let hive = PrivateAppHive::load(&hive_path, false)?;
@@ -846,6 +1138,8 @@ fn clear_offline_mounted_devices(
     match work_res {
         Ok(deleted) => {
             unload_res?;
+            let hive_verbatim = format!(r"\\?\{os_letter}:\Windows\System32\config\SYSTEM");
+            verify_hive_base_block(&hive_verbatim, os_vol_guid, os_acl.entry, "SYSTEM", removed_txr, true)?;
             Ok(deleted)
         }
         Err(err) => {
@@ -995,8 +1289,8 @@ pub fn run_post_restore(
     let boot_letter = boot_slot.as_ref().map_or(os_letter, DriveSlot::letter);
 
     let _ = verify_boot_tree(os_letter, &os_vol.volume_guid, &["Windows", "Boot"], false, true, os_acl, cancel)?;
-    let has_bcd_template = verify_bcdboot_source_files(os_letter, &os_vol.volume_guid, os_acl.entry)?;
-    if has_bcd_template {
+    let src_info = verify_bcdboot_source_files(os_letter, &os_vol.volume_guid, os_acl.entry, cancel)?;
+    if src_info.has_bcd_template {
         let tpl_path = format!("{os_letter}:\\Windows\\System32\\config\\BCD-Template");
         verify_offline_hive_no_links("BCD-Template", &tpl_path, cancel)?;
     }
@@ -1017,12 +1311,20 @@ pub fn run_post_restore(
             VolumeAclPolicy { root: probe_root_acl, entry: boot_entry_acl },
             cancel,
         )?;
-        // On a single-volume MBR restore, tolerate stock `C:\` `Authenticated Users:(AD)` only
-        // when `\Boot` already exists with strict admin ACLs; if `\Boot` is absent, require a
-        // strictly admin-only root so an unprivileged user cannot race `bcdboot.exe` to create `\Boot`.
+        let root_files = verify_boot_root_files(boot_letter, &boot_vol.volume_guid, boot_entry_acl)?;
+        // On a single-volume MBR restore, tolerate stock `C:\` `Authenticated Users:(AD)` +
+        // inherit-only Modify only when `\Boot`, `\bootmgr`, and (if `\Windows\Boot\PCAT\bootnxt`
+        // exists) `\BOOTNXT` already exist with strict admin ACLs so `bcdboot.exe` cannot create a
+        // new root directory or boot binary inheriting untrusted write access.
         let boot_root_acl = if !live {
             AclCheck::None
-        } else if same_volume && boot_dir_present {
+        } else if single_volume_mbr_root_allows_os_acl(
+            same_volume,
+            boot_dir_present,
+            root_files.has_bootmgr,
+            src_info.has_pcat_bootnxt,
+            root_files.has_bootnxt,
+        ) {
             AclCheck::OsRootAllowAddSubdir
         } else {
             AclCheck::StrictAdmin
@@ -1037,7 +1339,6 @@ pub fn run_post_restore(
             VolumeAclPolicy { root: boot_root_acl, entry: boot_entry_acl },
             cancel,
         )?;
-        verify_boot_root_files(boot_letter, &boot_vol.volume_guid, boot_entry_acl)?;
     } else {
         verify_volume_root(boot_letter, &boot_vol.volume_guid, AclCheck::None)?;
     }

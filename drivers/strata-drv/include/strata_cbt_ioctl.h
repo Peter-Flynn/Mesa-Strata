@@ -4,9 +4,10 @@
 #define STRATA_CBT_IOCTL_H
 
 /*
- * Shared IOCTL ABI between strata_drv.sys (WDK KMDF), strata-svc (Win32),
- * and Linux host C11 unit tests. All structs are naturally aligned with
- * explicit padding and verified with compile-time size/offset assertions.
+ * Shared IOCTL ABI between strata_drv.sys (WDK KMDF), strata-disk (Win32,
+ * shared by strata-svc and strata-restore), and Linux host C11 unit tests.
+ * All structs are naturally aligned with explicit padding and verified with
+ * compile-time size/offset assertions.
  */
 
 #if defined(_KERNEL_MODE)

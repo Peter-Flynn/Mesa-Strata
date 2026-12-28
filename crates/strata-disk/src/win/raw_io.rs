@@ -33,7 +33,7 @@ use windows_sys::Win32::Security::{
     GetSidSubAuthorityCount, GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid, IsWellKnownSid, LUID_AND_ATTRIBUTES,
     LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSID, SE_PRIVILEGE_ENABLED, SECURITY_NT_AUTHORITY,
     SECURITY_QUALITY_OF_SERVICE, SECURITY_STATIC_TRACKING, SecurityAnonymous, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -72,9 +72,9 @@ pub(crate) use crate::plan::RzatTrimGeometry;
 use crate::plan::{
     IO_REPARSE_TAG_MOUNT_POINT, MAX_WIN_PATH_COMPONENTS, ParsedReparsePoint, WIN_DACL_UNTRUSTED_WRITE_MASK,
     WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, WIN_INHERIT_ONLY_ACE, WinLocalPath, ace_flags_inherit_only,
-    dacl_mask_matches, final_path_matches_verified_parent, has_win_device_prefix,
-    is_allowed_compact_os_wof_reparse_buffer, parse_reparse_data_buffer, parse_win_local_abs_path,
-    reject_unsafe_win_file_prefix, validate_win_path_component,
+    dacl_inherit_only_allows_creator_owner, dacl_mask_matches, final_path_matches_verified_parent,
+    has_win_device_prefix, is_allowed_compact_os_wof_reparse_buffer, parse_reparse_data_buffer,
+    parse_win_local_abs_path, reject_unsafe_win_file_prefix, validate_win_path_component,
 };
 
 // Win32 `VirtualAlloc` always returns memory aligned to the 64 KiB allocation granularity.
@@ -124,6 +124,7 @@ const _: () = {
                 | GENERIC_ALL)
     );
     assert!(0x0000_0004 == FILE_APPEND_DATA);
+    assert!(0x0000_0006 == (FILE_WRITE_DATA | FILE_APPEND_DATA));
     assert!(WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND == (WIN_DACL_UNTRUSTED_WRITE_MASK & !FILE_APPEND_DATA));
     assert!(WIN_INHERIT_ONLY_ACE == INHERIT_ONLY_ACE as u8);
 };
@@ -1075,6 +1076,7 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
     handle: &OwnedHandle,
     allow_trusted_installer: bool,
     allow_current_user: bool,
+    allow_untrusted_inherit_only: bool,
     forbidden_mask: u32,
     label: &str,
 ) -> io::Result<()> {
@@ -1148,7 +1150,8 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
                 format!("refusing {label}: DACL ACE[{i}] size {ace_size} out of bounds"),
             ));
         }
-        if ace_flags_inherit_only(header.AceFlags) {
+        let inherit_only = ace_flags_inherit_only(header.AceFlags);
+        if inherit_only && allow_untrusted_inherit_only {
             continue;
         }
         match header.AceType {
@@ -1185,18 +1188,21 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
                         format!("refusing {label}: DACL ACE[{i}] SID length {sid_len} exceeds ACE size {ace_size}"),
                     ));
                 }
+                let allow_creator_owner = dacl_inherit_only_allows_creator_owner(inherit_only, forbidden_mask);
                 // SAFETY: `sid` passed `IsValidSid` and `sid_len` bytes fit inside the live ACE in `buf`.
                 let trusted = unsafe {
                     IsWellKnownSid(sid, WinLocalSystemSid) != 0
                         || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                        || (allow_creator_owner && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0)
                         || (allow_trusted_installer && is_trusted_installer_sid(sid))
                         || current_user.as_ref().is_some_and(|u| u.matches_raw(sid))
                 };
                 if !trusted {
+                    let scope = if inherit_only { "inherit-only DACL" } else { "DACL" };
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(
-                            "refusing {label}: DACL grants write/delete/ACL-modify access (mask 0x{mask:08X}) to untrusted principal"
+                            "refusing {label}: {scope} grants write/delete/ACL-modify access (mask 0x{mask:08X}) to untrusted principal"
                         ),
                     ));
                 }
@@ -1217,7 +1223,14 @@ pub fn verify_handle_no_untrusted_write_dacl(
     allow_trusted_installer: bool,
     label: &str,
 ) -> io::Result<()> {
-    verify_handle_no_untrusted_dacl_mask(handle, allow_trusted_installer, true, WIN_DACL_UNTRUSTED_WRITE_MASK, label)
+    verify_handle_no_untrusted_dacl_mask(
+        handle,
+        allow_trusted_installer,
+        true,
+        false,
+        WIN_DACL_UNTRUSTED_WRITE_MASK,
+        label,
+    )
 }
 
 pub fn volume_has_persistent_acls(handle: &OwnedHandle) -> io::Result<bool> {

@@ -1290,6 +1290,150 @@ pub(crate) const fn ace_flags_inherit_only(flags: u8) -> bool {
 }
 
 #[cfg(any(windows, test))]
+pub(crate) const fn dacl_inherit_only_allows_creator_owner(inherit_only: bool, forbidden_mask: u32) -> bool {
+    // `FILE_WRITE_DATA | FILE_APPEND_DATA` (`0x0000_0006`): permit `CREATOR OWNER` (`S-1-3-0`) on
+    // inherit-only ACEs only when active ACEs forbid both file and subdirectory creation.
+    inherit_only && (forbidden_mask & 0x0000_0006) == 0x0000_0006
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const fn single_volume_mbr_root_allows_os_acl(
+    same_volume: bool,
+    boot_dir_present: bool,
+    has_bootmgr: bool,
+    has_source_bootnxt: bool,
+    has_dest_bootnxt: bool,
+) -> bool {
+    same_volume && boot_dir_present && has_bootmgr && (!has_source_bootnxt || has_dest_bootnxt)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiveCompanionKind {
+    Primary,
+    StandardLog,
+    TxrClfs,
+    OtherDotted,
+    Unrelated,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn classify_hive_companion(stem: &str, entry_name: &str) -> HiveCompanionKind {
+    if entry_name.eq_ignore_ascii_case(stem) {
+        return HiveCompanionKind::Primary;
+    }
+    let Some(prefix) = entry_name.get(..stem.len()) else {
+        return HiveCompanionKind::Unrelated;
+    };
+    if !prefix.eq_ignore_ascii_case(stem) {
+        return HiveCompanionKind::Unrelated;
+    }
+    let tail = &entry_name[stem.len()..];
+    if tail.starts_with('{') {
+        return HiveCompanionKind::TxrClfs;
+    }
+    let Some(dot_tail) = tail.strip_prefix('.') else {
+        return HiveCompanionKind::Unrelated;
+    };
+    if dot_tail.eq_ignore_ascii_case("LOG")
+        || dot_tail.eq_ignore_ascii_case("LOG1")
+        || dot_tail.eq_ignore_ascii_case("LOG2")
+    {
+        return HiveCompanionKind::StandardLog;
+    }
+    let ends_ci = |suffix: &str| {
+        let sb = dot_tail.as_bytes();
+        let suf = suffix.as_bytes();
+        sb.len() > suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf)
+    };
+    if dot_tail.eq_ignore_ascii_case("blf")
+        || dot_tail.eq_ignore_ascii_case("regtrans-ms")
+        || ends_ci(".blf")
+        || ends_ci(".regtrans-ms")
+    {
+        return HiveCompanionKind::TxrClfs;
+    }
+    HiveCompanionKind::OtherDotted
+}
+
+// Windows `regf` `_HBASE_BLOCK` header layout (offsets covered by the 508-byte XOR-32 `CheckSum`
+// at `+0x1FC`, per the `regf` specification and `HvpHeaderCheckSum`).
+#[cfg(any(windows, test))]
+pub(crate) const HIVE_BASE_BLOCK_HEADER_BYTES: usize = 512;
+#[cfg(any(windows, test))]
+pub(crate) const HIVE_FLAG_PENDING_TRANSACTIONS: u32 = 0x0000_0001;
+#[cfg(any(windows, test))]
+pub(crate) const HIVE_FLAG_DIFFERENCING: u32 = 0x0000_0002;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HiveBaseBlockSummary {
+    pub(crate) signature: [u8; 4],
+    pub(crate) sequence1: u32,
+    pub(crate) sequence2: u32,
+    pub(crate) major: u32,
+    pub(crate) minor: u32,
+    pub(crate) file_type: u32,
+    pub(crate) flags: u32,
+    pub(crate) guid_signature: [u8; 4],
+    pub(crate) checksum_valid: bool,
+}
+
+#[cfg(any(windows, test))]
+impl HiveBaseBlockSummary {
+    pub(crate) fn has_regf_signature(&self) -> bool {
+        self.signature == *b"regf"
+    }
+
+    pub(crate) fn is_clean_sequence(&self) -> bool {
+        self.sequence1 == self.sequence2
+    }
+
+    // `Flags` (`+0x90`) only carries live KTM/TxR state when `GuidSignature` (`+0xA4`) is `"rmtm"`;
+    // pre-Vista or `NtFreezeRegistry`-frozen hives can leave unrelated bytes in `0x70..0xA4`.
+    pub(crate) fn has_pending_txr(&self) -> bool {
+        self.guid_signature == *b"rmtm" && (self.flags & HIVE_FLAG_PENDING_TRANSACTIONS) != 0
+    }
+
+    pub(crate) fn is_differencing(&self) -> bool {
+        self.file_type != 0 || (self.minor >= 6 && (self.flags & HIVE_FLAG_DIFFERENCING) != 0)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn compute_hive_header_checksum(header: &[u8]) -> Option<u32> {
+    if header.len() < HIVE_BASE_BLOCK_HEADER_BYTES {
+        return None;
+    }
+    let mut xor = 0u32;
+    for &chunk in header[..0x1FC].as_chunks::<4>().0 {
+        xor ^= u32::from_le_bytes(chunk);
+    }
+    Some(match xor {
+        0xFFFF_FFFF => 0xFFFF_FFFE,
+        0 => 1,
+        v => v,
+    })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn parse_hive_base_block(header: &[u8]) -> Option<HiveBaseBlockSummary> {
+    let expected_checksum = compute_hive_header_checksum(header)?;
+    let stored_checksum = read_u32_le(header, 0x1FC);
+    Some(HiveBaseBlockSummary {
+        signature: [header[0], header[1], header[2], header[3]],
+        sequence1: read_u32_le(header, 0x004),
+        sequence2: read_u32_le(header, 0x008),
+        major: read_u32_le(header, 0x014),
+        minor: read_u32_le(header, 0x018),
+        file_type: read_u32_le(header, 0x01C),
+        flags: read_u32_le(header, 0x090),
+        guid_signature: [header[0x0A4], header[0x0A5], header[0x0A6], header[0x0A7]],
+        checksum_valid: stored_checksum == expected_checksum,
+    })
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn final_path_within_volume_guid(final_path: &str, volume_guid: &str) -> bool {
     if final_path.is_empty() || final_path.contains('\0') {
         return false;
@@ -2883,6 +3027,114 @@ mod tests {
         assert!(!ace_flags_inherit_only(0x03)); // OBJECT_INHERIT | CONTAINER_INHERIT
         assert!(ace_flags_inherit_only(WIN_INHERIT_ONLY_ACE));
         assert!(ace_flags_inherit_only(0x03 | WIN_INHERIT_ONLY_ACE));
+
+        // `CREATOR OWNER` on inherit-only ACEs is allowed only when active ACEs forbid both
+        // `FILE_WRITE_DATA` and `FILE_APPEND_DATA` (i.e. strict admin mask, never `ALLOW_APPEND`).
+        assert!(dacl_inherit_only_allows_creator_owner(true, WIN_DACL_UNTRUSTED_WRITE_MASK));
+        assert!(!dacl_inherit_only_allows_creator_owner(false, WIN_DACL_UNTRUSTED_WRITE_MASK));
+        assert!(!dacl_inherit_only_allows_creator_owner(true, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND));
+        assert!(!dacl_inherit_only_allows_creator_owner(false, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND));
+    }
+
+    #[test]
+    fn single_volume_mbr_root_os_acl_policy() {
+        // Requires same volume + existing `\Boot` + existing `\bootmgr` + existing `\BOOTNXT` when
+        // `\Windows\Boot\PCAT\bootnxt` is present.
+        assert!(single_volume_mbr_root_allows_os_acl(true, true, true, true, true));
+        assert!(single_volume_mbr_root_allows_os_acl(true, true, true, false, false));
+        assert!(!single_volume_mbr_root_allows_os_acl(false, true, true, true, true));
+        assert!(!single_volume_mbr_root_allows_os_acl(true, false, true, true, true));
+        assert!(!single_volume_mbr_root_allows_os_acl(true, true, false, true, true));
+        assert!(!single_volume_mbr_root_allows_os_acl(true, true, true, true, false));
+    }
+
+    #[test]
+    fn hive_companion_classification() {
+        assert_eq!(classify_hive_companion("SYSTEM", "system"), HiveCompanionKind::Primary);
+        assert_eq!(classify_hive_companion("SYSTEM", "SYSTEM.LOG"), HiveCompanionKind::StandardLog);
+        assert_eq!(classify_hive_companion("SYSTEM", "SYSTEM.LOG1"), HiveCompanionKind::StandardLog);
+        assert_eq!(classify_hive_companion("SYSTEM", "system.log2"), HiveCompanionKind::StandardLog);
+        assert_eq!(
+            classify_hive_companion("SYSTEM", "SYSTEM{12345678-1234-1234-1234-1234567890ab}.TM.blf"),
+            HiveCompanionKind::TxrClfs
+        );
+        assert_eq!(
+            classify_hive_companion(
+                "BCD",
+                "BCD{12345678-1234-1234-1234-1234567890ab}.TMContainer00000000000000000001.regtrans-ms"
+            ),
+            HiveCompanionKind::TxrClfs
+        );
+        assert_eq!(classify_hive_companion("BCD-Template", "bcd-template{abcd}.TM.BLF"), HiveCompanionKind::TxrClfs);
+        assert_eq!(classify_hive_companion("BCD", "BCD.custom.blf"), HiveCompanionKind::TxrClfs);
+        assert_eq!(classify_hive_companion("BCD", "BCD.regtrans-ms"), HiveCompanionKind::TxrClfs);
+        assert_eq!(classify_hive_companion("SYSTEM", "SYSTEM.SAV"), HiveCompanionKind::OtherDotted);
+        assert_eq!(classify_hive_companion("BCD", "BCD.bak"), HiveCompanionKind::OtherDotted);
+        // Non-ASCII names near suffix boundary must not panic or misclassify.
+        assert_eq!(classify_hive_companion("BCD", "BCD.éééé"), HiveCompanionKind::OtherDotted);
+        assert_eq!(classify_hive_companion("BCD", "BCD.é.blf"), HiveCompanionKind::TxrClfs);
+        // Prefix collisions without `.` or `{` must remain unrelated.
+        assert_eq!(classify_hive_companion("SYSTEM", "systemprofile"), HiveCompanionKind::Unrelated);
+        assert_eq!(classify_hive_companion("BCD", "BCD-Template"), HiveCompanionKind::Unrelated);
+        assert_eq!(classify_hive_companion("SYSTEM", "SOFTWARE"), HiveCompanionKind::Unrelated);
+    }
+
+    #[test]
+    fn hive_base_block_parsing_and_checksum() {
+        let make_header = |seq1: u32, seq2: u32, minor: u32, file_type: u32, flags: u32, guid_sig: [u8; 4]| {
+            let mut h = [0u8; HIVE_BASE_BLOCK_HEADER_BYTES];
+            h[0..4].copy_from_slice(b"regf");
+            h[0x004..0x008].copy_from_slice(&seq1.to_le_bytes());
+            h[0x008..0x00C].copy_from_slice(&seq2.to_le_bytes());
+            h[0x014..0x018].copy_from_slice(&1u32.to_le_bytes());
+            h[0x018..0x01C].copy_from_slice(&minor.to_le_bytes());
+            h[0x01C..0x020].copy_from_slice(&file_type.to_le_bytes());
+            h[0x090..0x094].copy_from_slice(&flags.to_le_bytes());
+            h[0x0A4..0x0A8].copy_from_slice(&guid_sig);
+            let sum = compute_hive_header_checksum(&h).unwrap();
+            h[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+            h
+        };
+
+        assert!(parse_hive_base_block(&[0u8; 511]).is_none());
+
+        // Checksum special values: all-zero XOR -> 1, all-ones XOR -> 0xFFFF_FFFE.
+        let zeros = [0u8; HIVE_BASE_BLOCK_HEADER_BYTES];
+        assert_eq!(compute_hive_header_checksum(&zeros), Some(1));
+        let mut all_ones = [0u8; HIVE_BASE_BLOCK_HEADER_BYTES];
+        all_ones[0..4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert_eq!(compute_hive_header_checksum(&all_ones), Some(0xFFFF_FFFE));
+
+        // Clean primary hive with active RM (`rmtm`) and no pending TxR transactions.
+        let clean = make_header(42, 42, 5, 0, 0, *b"rmtm");
+        let s = parse_hive_base_block(&clean).unwrap();
+        assert!(s.has_regf_signature() && s.checksum_valid && s.is_clean_sequence());
+        assert!(!s.has_pending_txr() && !s.is_differencing());
+
+        // Active RM (`rmtm`) with pending TxR bit (`0x01`) is detected.
+        let pending = make_header(42, 42, 5, 0, HIVE_FLAG_PENDING_TRANSACTIONS, *b"rmtm");
+        let s = parse_hive_base_block(&pending).unwrap();
+        assert!(s.checksum_valid && s.has_pending_txr() && !s.is_differencing());
+
+        // Pre-Vista or `NtFreezeRegistry`-frozen hive without `"rmtm"` ignores non-RM bytes at `+0x90`.
+        let non_rm = make_header(7, 7, 3, 0, 0x0031_0035, [0; 4]);
+        let s = parse_hive_base_block(&non_rm).unwrap();
+        assert!(s.checksum_valid && !s.has_pending_txr() && !s.is_differencing());
+
+        // Differencing hive via `FileType = 6` or Win10+ (`Minor >= 6`) `Flags & 0x02`.
+        let diff_type = make_header(1, 1, 5, 6, 0, *b"rmtm");
+        assert!(parse_hive_base_block(&diff_type).unwrap().is_differencing());
+        let diff_flag = make_header(1, 1, 6, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm");
+        assert!(parse_hive_base_block(&diff_flag).unwrap().is_differencing());
+        // Win8 (`Minor == 5`) transient defrag flag `0x02` is not a layered differencing hive.
+        let win8_defrag = make_header(1, 1, 5, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm");
+        assert!(!parse_hive_base_block(&win8_defrag).unwrap().is_differencing());
+
+        // Corrupt checksum and dirty sequence detection.
+        let mut bad = make_header(10, 9, 5, 0, 0, *b"rmtm");
+        bad[0x1FC] ^= 0x01;
+        let s = parse_hive_base_block(&bad).unwrap();
+        assert!(!s.checksum_valid && !s.is_clean_sequence());
     }
 
     #[test]

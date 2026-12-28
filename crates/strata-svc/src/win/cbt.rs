@@ -7,24 +7,18 @@
 //! carry zero `user32.dll`, `gdi32.dll`, or `shell32.dll` static imports.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem::size_of;
 use std::path::Path;
-use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use strata_disk::layout::{PartitionRole, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID, format_guid};
+pub use strata_disk::win::cbt::KernelCbtClient;
 use strata_disk::win::probe::{enumerate_physical_disks, probe_disk_layout};
 use strata_disk::win::raw_io::{PageAlignedBuf, flush_file_buffers, write_aligned};
 use strata_proto::local::sanitize_bounded;
-use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_REMOVED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE, QueryDosDeviceW,
-};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH};
 
 use crate::backup::resolve_disk_selector;
 use crate::cbt_hub::{
@@ -32,262 +26,19 @@ use crate::cbt_hub::{
     canonical_volume_key,
 };
 use crate::cbt_ioctl::{
-    IOCTL_STRATA_ACK_EPOCH, IOCTL_STRATA_ARM_SNAPSHOT, IOCTL_STRATA_CHECKIN, IOCTL_STRATA_FREEZE_EPOCH,
-    IOCTL_STRATA_GET_DRIVER_INFO, IOCTL_STRATA_QUERY_VOLUME, IOCTL_STRATA_READ_BITMAP, IOCTL_STRATA_STORE_CONTROL,
-    STRATA_ACK_ABORT_MERGE, STRATA_ACK_COMMIT, STRATA_CBT_ABI_VERSION, STRATA_CBT_BLOCK_SIZE, STRATA_CBT_USER_PATH,
-    STRATA_DRV_FLAG_DISABLED_REG, STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_BOUND,
-    STRATA_DRV_FLAG_STORE_CONFIGURED, STRATA_DRV_FLAG_STORE_LOADED_BOOT, STRATA_DRV_FLAG_STRIKE_TRIPPED,
-    STRATA_STORE_ACTION_CLEAR, STRATA_STORE_ACTION_CONFIGURE, STRATA_STORE_ACTION_INVALIDATE, STRATA_STORE_MAX_BYTES,
-    STRATA_STORE_MIN_BYTES, STRATA_STORE_PAGE_SIZE, STRATA_VOL_FLAG_NO_FLUSH_BARRIER, STRATA_VOL_FLAG_OVERFLOW,
-    STRATA_VOL_FLAG_RESYNC_REQUIRED, STRATA_VOL_FLAG_SUPPRESSED, STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn,
-    StrataArmOut, StrataDriverInfoOut, StrataFreezeIn, StrataFreezeOut, StrataReadBitmapIn, StrataStoreControlIn,
-    StrataVolumeInfoOut, StrataVolumeNameIn, build_consumed_slot_header, encode_nt_device_name, format_boot_id,
-    format_driver_flags, format_volume_flags, store_slot_bytes,
+    STRATA_ACK_ABORT_MERGE, STRATA_ACK_COMMIT, STRATA_CBT_BLOCK_SIZE, STRATA_DRV_FLAG_DISABLED_REG,
+    STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_BOUND, STRATA_DRV_FLAG_STORE_CONFIGURED,
+    STRATA_DRV_FLAG_STORE_LOADED_BOOT, STRATA_DRV_FLAG_STRIKE_TRIPPED, STRATA_STORE_ACTION_CLEAR,
+    STRATA_STORE_ACTION_CONFIGURE, STRATA_STORE_ACTION_INVALIDATE, STRATA_STORE_MAX_BYTES, STRATA_STORE_MIN_BYTES,
+    STRATA_STORE_PAGE_SIZE, STRATA_VOL_FLAG_NO_FLUSH_BARRIER, STRATA_VOL_FLAG_OVERFLOW,
+    STRATA_VOL_FLAG_RESYNC_REQUIRED, STRATA_VOL_FLAG_SUPPRESSED, STRATA_VOL_FLAG_TRACKING, StrataDriverInfoOut,
+    StrataVolumeInfoOut, build_consumed_slot_header, format_boot_id, format_driver_flags, format_volume_flags,
+    store_slot_bytes,
 };
 use crate::config::{SourceConfig, SourceTarget, SvcConfig, normalize_volume};
 use crate::ipc::{DriverSummary, DriverVolumeInfo, NAME_MAX, STATE_MAX, SUMMARY_MAX, VOLUME_MAX};
 use crate::tracker::PersistedCbtState;
-use crate::win::{
-    FILE_SHARE_ALL, OwnedHandle, device_io_control, flatten_err, is_win32_error, last_win32_error, open_device,
-    open_existing_raw, refusals, to_wide, win32_error_code, win32_io_error,
-};
-
-// 1 MiB chunk matches `strata_drv.sys`'s `METHOD_OUT_DIRECT` MDL read window.
-const READ_BITMAP_CHUNK_BYTES: usize = 1024 * 1024;
-const DOS_DEVICE_INIT_CHARS: usize = 512;
-const DOS_DEVICE_MAX_CHARS: usize = 8192;
-
-fn is_missing_device_error(code: u32) -> bool {
-    matches!(code, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
-}
-
-fn is_untracked_volume_error(code: u32) -> bool {
-    matches!(code, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND | ERROR_DEVICE_REMOVED | ERROR_DEV_NOT_EXIST)
-}
-
-pub struct KernelCbtClient {
-    handle: OwnedHandle,
-}
-
-impl KernelCbtClient {
-    pub fn open_optional(read_only: bool) -> anyhow::Result<Option<Self>> {
-        let access = if read_only { GENERIC_READ } else { GENERIC_READ | GENERIC_WRITE };
-        match open_existing_raw(STRATA_CBT_USER_PATH, access, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) {
-            Ok(handle) => Ok(Some(Self { handle })),
-            Err(err) if is_missing_device_error(err) => Ok(None),
-            Err(err) => {
-                Err(anyhow::Error::new(win32_io_error(err)).context(format!("CreateFileW({STRATA_CBT_USER_PATH})")))
-            }
-        }
-    }
-
-    fn ioctl_out<In, Out: Default>(
-        &self,
-        code: u32,
-        input: Option<&In>,
-        abi_version: impl FnOnce(&Out) -> u32,
-        op_name: &str,
-    ) -> anyhow::Result<Out> {
-        let mut out = Out::default();
-        let (in_ptr, in_len) = match input {
-            Some(v) => ((v as *const In).cast(), size_of::<In>() as u32),
-            None => (null(), 0),
-        };
-        // SAFETY: `in_ptr` is either null with `in_len == 0` or points to an initialized `#[repr(C)]` `In`;
-        // `out` is a writable `#[repr(C)]` `Out` matching the driver IOCTL contract for `code`.
-        let returned = unsafe {
-            device_io_control(&self.handle, None, code, in_ptr, in_len, (&raw mut out).cast(), size_of::<Out>() as u32)
-        }
-        .map_err(|(err, _)| anyhow::Error::new(win32_io_error(err)).context(op_name.to_string()))?;
-        ensure!(
-            returned as usize == size_of::<Out>(),
-            "{op_name} returned {returned} bytes, expected {}",
-            size_of::<Out>()
-        );
-        let got_abi = abi_version(&out);
-        ensure!(
-            got_abi == STRATA_CBT_ABI_VERSION,
-            "{op_name} ABI mismatch: driver reported {got_abi}, expected {STRATA_CBT_ABI_VERSION}"
-        );
-        Ok(out)
-    }
-
-    pub fn driver_info(&self) -> anyhow::Result<StrataDriverInfoOut> {
-        self.ioctl_out::<(), StrataDriverInfoOut>(
-            IOCTL_STRATA_GET_DRIVER_INFO,
-            None,
-            |o| o.abi_version,
-            "IOCTL_STRATA_GET_DRIVER_INFO",
-        )
-    }
-
-    pub fn checkin(&self) -> anyhow::Result<StrataDriverInfoOut> {
-        self.ioctl_out::<(), StrataDriverInfoOut>(IOCTL_STRATA_CHECKIN, None, |o| o.abi_version, "IOCTL_STRATA_CHECKIN")
-    }
-
-    pub fn store_control(&self, action: u32, store_partition_guid: [u8; 16]) -> anyhow::Result<StrataDriverInfoOut> {
-        let input =
-            StrataStoreControlIn { abi_version: STRATA_CBT_ABI_VERSION, action, reserved0: 0, store_partition_guid };
-        self.ioctl_out(
-            IOCTL_STRATA_STORE_CONTROL,
-            Some(&input),
-            |o: &StrataDriverInfoOut| o.abi_version,
-            "IOCTL_STRATA_STORE_CONTROL",
-        )
-    }
-
-    pub fn resolve_nt_device_name(volume_guid: &str) -> anyhow::Result<String> {
-        let dos_name = volume_guid
-            .strip_prefix(r"\\?\")
-            .or_else(|| volume_guid.strip_prefix(r"\\.\"))
-            .unwrap_or(volume_guid)
-            .trim_end_matches('\\');
-        ensure!(!dos_name.is_empty() && !dos_name.contains('\0'), "invalid volume GUID path {volume_guid:?}");
-        let wide_name = to_wide(dos_name);
-
-        let mut cap = DOS_DEVICE_INIT_CHARS;
-        loop {
-            let mut buf = vec![0u16; cap];
-            // SAFETY: `wide_name` is NUL-terminated UTF-16 and `buf` is writable for `buf.len()` `u16` units.
-            let n = unsafe { QueryDosDeviceW(wide_name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-            if n > 0 {
-                let raw = &buf[..n as usize];
-                let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-                let first = String::from_utf16(&raw[..end])
-                    .with_context(|| format!("QueryDosDeviceW({dos_name}) returned invalid UTF-16"))?;
-                ensure!(first.starts_with('\\'), "QueryDosDeviceW({dos_name}) returned unexpected NT target {first:?}");
-                let _ = encode_nt_device_name(&first)?;
-                return Ok(first);
-            }
-            let err = last_win32_error();
-            if err == ERROR_INSUFFICIENT_BUFFER && cap < DOS_DEVICE_MAX_CHARS {
-                cap = (cap * 2).min(DOS_DEVICE_MAX_CHARS);
-                continue;
-            }
-            return Err(anyhow::Error::new(win32_io_error(err)).context(format!("QueryDosDeviceW({dos_name})")));
-        }
-    }
-
-    pub fn query_volume_optional(&self, nt_name: &str) -> anyhow::Result<Option<StrataVolumeInfoOut>> {
-        let (pdo_name, name_chars) = encode_nt_device_name(nt_name)?;
-        let input = StrataVolumeNameIn { abi_version: STRATA_CBT_ABI_VERSION, name_chars, pdo_name };
-        let op = format!("IOCTL_STRATA_QUERY_VOLUME({nt_name})");
-        match self.ioctl_out(IOCTL_STRATA_QUERY_VOLUME, Some(&input), |o: &StrataVolumeInfoOut| o.abi_version, &op) {
-            Ok(info) => Ok(Some(info)),
-            Err(err) if win32_error_code(&err).is_some_and(is_untracked_volume_error) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    pub fn arm_snapshot(&self, nt_name: &str, expected_instance_id: u64) -> anyhow::Result<StrataArmOut> {
-        let (pdo_name, name_chars) = encode_nt_device_name(nt_name)?;
-        let input = StrataArmIn { abi_version: STRATA_CBT_ABI_VERSION, name_chars, expected_instance_id, pdo_name };
-        let op = format!("IOCTL_STRATA_ARM_SNAPSHOT({nt_name})");
-        self.ioctl_out(IOCTL_STRATA_ARM_SNAPSHOT, Some(&input), |o: &StrataArmOut| o.abi_version, &op)
-    }
-
-    pub fn freeze_epoch(
-        &self,
-        nt_name: &str,
-        expected_instance_id: u64,
-        arm_token: u64,
-    ) -> anyhow::Result<StrataFreezeOut> {
-        let (pdo_name, name_chars) = encode_nt_device_name(nt_name)?;
-        let input = StrataFreezeIn {
-            abi_version: STRATA_CBT_ABI_VERSION,
-            name_chars,
-            expected_instance_id,
-            arm_token,
-            pdo_name,
-        };
-        let op = format!("IOCTL_STRATA_FREEZE_EPOCH({nt_name})");
-        self.ioctl_out(IOCTL_STRATA_FREEZE_EPOCH, Some(&input), |o: &StrataFreezeOut| o.abi_version, &op)
-    }
-
-    pub fn read_bitmap(
-        &self,
-        nt_name: &str,
-        expected_instance_id: u64,
-        epoch_id: u64,
-        bitmap_bytes: u64,
-    ) -> anyhow::Result<Vec<u8>> {
-        let total = usize::try_from(bitmap_bytes).context("CBT bitmap size exceeds host address space")?;
-        let (pdo_name, name_chars) = encode_nt_device_name(nt_name)?;
-        let mut out = vec![0u8; total];
-        let mut offset = 0usize;
-
-        while offset < total {
-            let want = (total - offset).min(READ_BITMAP_CHUNK_BYTES);
-            let input = StrataReadBitmapIn {
-                abi_version: STRATA_CBT_ABI_VERSION,
-                name_chars,
-                expected_instance_id,
-                epoch_id,
-                byte_offset: offset as u64,
-                pdo_name,
-            };
-            // SAFETY: `input` is an initialized `StrataReadBitmapIn` and `&mut out[offset..offset + want]`
-            // is a valid writable `METHOD_OUT_DIRECT` slice of `want` bytes.
-            let returned = unsafe {
-                device_io_control(
-                    &self.handle,
-                    None,
-                    IOCTL_STRATA_READ_BITMAP,
-                    (&raw const input).cast(),
-                    size_of::<StrataReadBitmapIn>() as u32,
-                    out[offset..offset + want].as_mut_ptr().cast(),
-                    want as u32,
-                )
-            }
-            .map_err(|(err, _)| {
-                anyhow::Error::new(win32_io_error(err))
-                    .context(format!("IOCTL_STRATA_READ_BITMAP({nt_name}, offset={offset})"))
-            })?;
-            ensure!(
-                returned as usize == want,
-                "IOCTL_STRATA_READ_BITMAP({nt_name}, offset={offset}) returned {returned} bytes, expected {want}"
-            );
-            offset += want;
-        }
-        Ok(out)
-    }
-
-    pub fn ack_epoch(
-        &self,
-        nt_name: &str,
-        expected_instance_id: u64,
-        epoch_id: u64,
-        action: u32,
-    ) -> anyhow::Result<()> {
-        let (pdo_name, name_chars) = encode_nt_device_name(nt_name)?;
-        let input = StrataAckIn {
-            abi_version: STRATA_CBT_ABI_VERSION,
-            name_chars,
-            expected_instance_id,
-            epoch_id,
-            action,
-            reserved0: 0,
-            pdo_name,
-        };
-        // SAFETY: `input` is an initialized `StrataAckIn`; `IOCTL_STRATA_ACK_EPOCH` produces no output buffer.
-        unsafe {
-            device_io_control(
-                &self.handle,
-                None,
-                IOCTL_STRATA_ACK_EPOCH,
-                (&raw const input).cast(),
-                size_of::<StrataAckIn>() as u32,
-                null_mut(),
-                0,
-            )
-        }
-        .map_err(|(err, _)| {
-            anyhow::Error::new(win32_io_error(err))
-                .context(format!("IOCTL_STRATA_ACK_EPOCH({nt_name}, action={action})"))
-        })?;
-        Ok(())
-    }
-}
+use crate::win::{FILE_SHARE_ALL, flatten_err, is_win32_error, open_device, refusals};
 
 struct KernelCbtDriver {
     client: KernelCbtClient,

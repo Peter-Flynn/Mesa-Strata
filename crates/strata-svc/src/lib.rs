@@ -1,7 +1,7 @@
 pub mod backup;
 pub mod bitmap;
 pub mod cbt_hub;
-pub mod cbt_ioctl;
+pub use strata_disk::cbt_ioctl;
 pub mod coalesce;
 pub mod config;
 pub mod daemon;

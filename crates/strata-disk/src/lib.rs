@@ -3,6 +3,7 @@
 //! Portable GPT/MBR disk layout, serialization/parsing, multi-partition disk restore planner,
 //! and WinRE-safe Windows + Linux raw-disk backends shared by `strata-svc` and `strata-restore`.
 
+pub mod cbt_ioctl;
 pub mod gpt;
 pub mod layout;
 #[cfg(target_os = "linux")]

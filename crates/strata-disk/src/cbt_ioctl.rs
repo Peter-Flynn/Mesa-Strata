@@ -5,10 +5,12 @@
 //! Layout sizes, field offsets, and `CTL_CODE` hex values are asserted at compile time
 //! against the C KMDF driver ABI.
 
+use core::fmt::Write as _;
 use core::mem::{offset_of, size_of};
 
 use anyhow::ensure;
-pub use strata_disk::STRATA_CBT_STORE_TYPE_GUID;
+
+pub use crate::layout::STRATA_CBT_STORE_TYPE_GUID;
 
 pub const STRATA_CBT_ABI_VERSION: u32 = 1;
 pub const STRATA_CBT_BLOCK_SHIFT: u32 = 16;
@@ -23,8 +25,6 @@ pub const STRATA_STORE_PAGE_SIZE: usize = 4096;
 pub const STRATA_STORE_MIN_BYTES: u64 = 16 * 1024 * 1024;
 pub const STRATA_STORE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const STRATA_STORE_VERSION: u32 = 1;
-pub const STRATA_STORE_STATE_EMPTY: u32 = 0;
-pub const STRATA_STORE_STATE_VALID_SHUTDOWN: u32 = 1;
 pub const STRATA_STORE_STATE_CONSUMED: u32 = 2;
 
 // Vendor-assigned device type in the Microsoft custom range (0x8000..0xFFFF).
@@ -32,7 +32,6 @@ pub const FILE_DEVICE_STRATA_CBT: u32 = 0x837A;
 
 pub const METHOD_BUFFERED: u32 = 0;
 pub const METHOD_OUT_DIRECT: u32 = 2;
-pub const FILE_ANY_ACCESS: u32 = 0;
 pub const FILE_READ_ACCESS: u32 = 0x0001;
 pub const FILE_WRITE_ACCESS: u32 = 0x0002;
 
@@ -258,7 +257,7 @@ const _: () = {
     assert!(offset_of!(StrataStoreControlIn, store_partition_guid) == 12);
 };
 
-/// Computes the 4 KiB-aligned per-slot byte size matching `StrataStoreComputeGeometry` in `cbt_store.c`.
+// Matches `StrataStoreComputeGeometry` in `drivers/strata-drv/src/cbt_store.c`.
 pub fn store_slot_bytes(partition_bytes: u64) -> Option<u64> {
     if !(STRATA_STORE_MIN_BYTES..=STRATA_STORE_MAX_BYTES).contains(&partition_bytes) {
         return None;
@@ -266,8 +265,7 @@ pub fn store_slot_bytes(partition_bytes: u64) -> Option<u64> {
     Some((partition_bytes / 2) & !(STRATA_STORE_PAGE_SIZE as u64 - 1))
 }
 
-/// Builds a 4 KiB `STRATA_STORE_SLOT_HEADER` in `CONSUMED` state matching
-/// `StrataStoreBuildConsumedHeader` in `drivers/strata-drv/src/cbt_store.c`.
+// Matches `StrataStoreBuildConsumedHeader` in `drivers/strata-drv/src/cbt_store.c`.
 pub fn build_consumed_slot_header(store_partition_guid: [u8; 16], slot_seq: u64) -> [u8; STRATA_STORE_PAGE_SIZE] {
     let mut page = [0u8; STRATA_STORE_PAGE_SIZE];
     page[0..8].copy_from_slice(b"STRATACB");
@@ -286,8 +284,7 @@ pub fn build_consumed_slot_header(store_partition_guid: [u8; 16], slot_seq: u64)
     page
 }
 
-/// Encodes an NT device path (e.g. `\Device\HarddiskVolume3`) as a NUL-terminated UTF-16 buffer
-/// matching `StrataFindVolumeByName` in `control.c`.
+// Matches `StrataFindVolumeByName` in `drivers/strata-drv/src/control.c`.
 pub fn encode_nt_device_name(name: &str) -> anyhow::Result<([u16; STRATA_CBT_MAX_NAME_CHARS], u32)> {
     ensure!(!name.is_empty(), "NT device name must not be empty");
     let mut buf = [0u16; STRATA_CBT_MAX_NAME_CHARS];
@@ -306,8 +303,7 @@ pub fn encode_nt_device_name(name: &str) -> anyhow::Result<([u16; STRATA_CBT_MAX
     Ok((buf, len as u32))
 }
 
-/// Computes the driver's expected `(block_count, bitmap_bytes)` for `volume_size_bytes`,
-/// matching `StrataCbtComputeLayout` in `cbt_core.c`.
+// Matches `StrataCbtComputeLayout` in `drivers/strata-drv/src/cbt_core.c`.
 pub fn cbt_expected_layout(volume_size_bytes: u64) -> Option<(u64, u64)> {
     if volume_size_bytes == 0 || volume_size_bytes > STRATA_CBT_MAX_VOLUME_BYTES {
         return None;
@@ -319,7 +315,11 @@ pub fn cbt_expected_layout(volume_size_bytes: u64) -> Option<(u64, u64)> {
 }
 
 pub fn format_boot_id(boot_id: &[u8; 16]) -> String {
-    hex::encode(boot_id)
+    let mut out = String::with_capacity(boot_id.len() * 2);
+    for b in boot_id {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 pub fn driver_state_str(flags: u32) -> &'static str {
