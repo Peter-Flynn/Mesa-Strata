@@ -17,7 +17,7 @@ use strata_blockio::restore::{
 
 use crate::gpt::{build_gpt_tables, build_mbr_sector, read_partition_layout};
 use crate::layout::{
-    DiskLayout, PartitionRecord, PartitionStyle, gpt_backup_reserved_sectors, gpt_first_usable_lba,
+    DiskLayout, PartitionRecord, PartitionStyle, gpt_backup_reserved_sectors, gpt_first_usable_lba, parse_guid,
     valid_logical_sector_size,
 };
 
@@ -812,18 +812,7 @@ impl RestoreTarget for FileRestoreTarget {
     }
 }
 
-fn is_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 36 {
-        return false;
-    }
-    b.iter().enumerate().all(|(i, &c)| match i {
-        8 | 13 | 18 | 23 => c == b'-',
-        _ => c.is_ascii_hexdigit(),
-    })
-}
-
-fn parse_drive_digits(s: &str) -> Option<u32> {
+pub fn parse_drive_digits(s: &str) -> Option<u32> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -873,7 +862,7 @@ pub fn normalize_win_volume_root(raw: &str) -> anyhow::Result<String> {
             && rest.ends_with('}')
         {
             let uuid = &rest[7..rest.len() - 1];
-            if is_uuid(uuid) {
+            if uuid.len() == 36 && parse_guid(uuid).is_ok() {
                 return Ok(format!(r"\\?\Volume{{{}}}\", uuid.to_ascii_lowercase()));
             }
         }
@@ -960,9 +949,38 @@ fn validate_win_file_rel(raw: &str, rel_raw: &str) -> anyhow::Result<String> {
     Ok(rel)
 }
 
+pub fn reject_unsafe_win_file_prefix(raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() || raw.trim().is_empty() || raw.contains('\0') {
+        bail!("file path must be non-empty and contain no NUL");
+    }
+    let norm = raw.replace('/', "\\");
+    if norm.starts_with(r"\??\") {
+        bail!("refusing NT object path {raw:?}: file sources must be local filesystem paths");
+    }
+    if norm.starts_with(r"\\.\") {
+        bail!("refusing Win32 device path {raw:?}: file sources must be local filesystem paths");
+    }
+    if let Some(rest) = norm.strip_prefix(r"\\?\") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
+            bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
+        }
+        if rest.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(r"Pipe\")) {
+            bail!("refusing Win32 pipe device path {raw:?}: file sources must be local filesystem paths");
+        }
+        return Ok(norm);
+    }
+    if norm.starts_with(r"\\") {
+        bail!("refusing UNC network path {raw:?}: file sources must reside on a local volume");
+    }
+    Ok(norm)
+}
+
 // Accepts only verbatim local filesystem paths (`\\?\X:\<rel>` or `\\?\Volume{uuid}\<rel>`);
 // rejects UNC (`\\?\UNC\`), pipes (`\\?\Pipe\`), raw devices, bare roots, and ADS (`:`).
-fn normalize_win_verbatim_file_path(raw: &str) -> anyhow::Result<String> {
+pub fn normalize_win_verbatim_file_path(raw: &str) -> anyhow::Result<String> {
+    if raw.contains('\0') {
+        bail!("file path must be non-empty and contain no NUL");
+    }
     let Some(tail) = raw.strip_prefix(r"\\?\") else {
         bail!("refusing non-verbatim Win32/NT device path {raw:?}");
     };
@@ -985,12 +1003,26 @@ fn normalize_win_verbatim_file_path(raw: &str) -> anyhow::Result<String> {
         && rest.as_bytes().get(7 + 37) == Some(&b'\\')
     {
         let uuid = &rest[7..7 + 36];
-        if is_uuid(uuid) {
+        if uuid.len() == 36 && parse_guid(uuid).is_ok() {
             let rel = validate_win_file_rel(raw, &rest[7 + 38..])?;
             return Ok(format!(r"\\?\Volume{{{}}}\{rel}", uuid.to_ascii_lowercase()));
         }
     }
     bail!("refusing Win32 extended/device path {raw:?}: expected local drive or Volume{{uuid}} file path")
+}
+
+pub fn normalize_win_file_path(raw: &str) -> anyhow::Result<String> {
+    let norm = reject_unsafe_win_file_prefix(raw)?;
+    if norm.starts_with(r"\\?\") {
+        return normalize_win_verbatim_file_path(&norm);
+    }
+    let b = norm.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        let rel = validate_win_file_rel(raw, &norm[3..])?;
+        let drive = (b[0] as char).to_ascii_uppercase();
+        return Ok(format!(r"{drive}:\{rel}"));
+    }
+    bail!("invalid Windows file path {raw:?}: expected absolute local path (e.g. D:\\vms\\disk.vhdx)")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1720,5 +1752,68 @@ mod tests {
         }
         assert!(!final_path_within_volume_guid(r"\\?\C:\Windows", r"C:\"));
         assert!(!final_path_within_volume_guid(r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\Windows", ""));
+    }
+
+    #[test]
+    fn win_file_path_normalization_and_prefix_checks() {
+        assert_eq!(parse_drive_digits("0"), Some(0));
+        assert_eq!(parse_drive_digits("12"), Some(12));
+        for bad in ["", "00", "01", "-1", "1a", "999999999999"] {
+            assert_eq!(parse_drive_digits(bad), None, "expected None for {bad:?}");
+        }
+
+        // UTF-8 boundary checks on `UNC\` (4 bytes) and `Pipe\` (5 bytes) prefix slicing.
+        assert_eq!(reject_unsafe_win_file_prefix(r"\\?\abcé").unwrap(), r"\\?\abcé");
+        assert_eq!(reject_unsafe_win_file_prefix(r"\\?\abcdé").unwrap(), r"\\?\abcdé");
+        assert_eq!(reject_unsafe_win_file_prefix("relative/disk.vhdx").unwrap(), r"relative\disk.vhdx");
+
+        assert_eq!(normalize_win_file_path(r"d:/VMs//win11.vhdx").unwrap(), r"D:\VMs\win11.vhdx");
+        assert_eq!(normalize_win_file_path(r"D:\VMs\win11.vhdx\").unwrap(), r"D:\VMs\win11.vhdx");
+        assert_eq!(normalize_win_file_path(r"\\?\d:\VMs\\Win11.VHDX").unwrap(), r"\\?\D:\VMs\Win11.VHDX");
+        assert_eq!(normalize_win_file_path(r"//?/d:/VMs/Win11.VHDX").unwrap(), r"\\?\D:\VMs\Win11.VHDX");
+        assert_eq!(
+            normalize_win_file_path(r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\VMs\\disk.vhdx").unwrap(),
+            r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}\VMs\disk.vhdx"
+        );
+
+        assert_eq!(normalize_win_verbatim_file_path(r"\\?\d:\VMs/win11.vhdx").unwrap(), r"\\?\D:\VMs\win11.vhdx");
+        assert!(normalize_win_verbatim_file_path(r"//?/d:/VMs/win11.vhdx").is_err());
+        assert!(normalize_win_verbatim_file_path("\\\\?\\D:\\bad\0.vhdx").is_err());
+
+        for bad_guid in [
+            r"\\?\Volume{{1234ABCD-5678-90AB-CDEF-1234567890AB}}\",
+            r"\\?\Volume{{1234ABCD-5678-90AB-CDEF-1234567890}}\",
+        ] {
+            assert!(normalize_win_volume_root(bad_guid).is_err(), "expected GUID rejection for {bad_guid:?}");
+        }
+
+        for rejected in [
+            "",
+            "   ",
+            "D:\\VMs\\bad\0.vhdx",
+            r"\\server\share\disk.vhdx",
+            r"//server/share/disk.vhdx",
+            r"\\?\UNC\server\share\disk.vhdx",
+            r"//?/UNC/server/share/disk.vhdx",
+            r"\\.\PhysicalDrive0",
+            r"//./PhysicalDrive0",
+            r"\\?\Pipe\strata-svc",
+            r"//?/Pipe/strata-svc",
+            r"\\?\abcé\disk.vhdx",
+            r"\\?\GLOBALROOT\Device\Harddisk0\DR0",
+            r"\??\C:\disk.vhdx",
+            r"/??/C:/disk.vhdx",
+            r"D:\",
+            r"\\?\D:\",
+            r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\",
+            r"\\?\Volume{{1234ABCD-5678-90AB-CDEF-1234567890AB}}\disk.vhdx",
+            r"\\?\Volume{{1234ABCD-5678-90AB-CDEF-1234567890}}\disk.vhdx",
+            r"relative\disk.vhdx",
+            r"D:\VMs\disk.vhdx:secret",
+            r"\\?\D:\VMs\disk.vhdx:$DATA",
+            r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\VMs\disk.vhdx:ads",
+        ] {
+            assert!(normalize_win_file_path(rejected).is_err(), "expected rejection for {rejected:?}");
+        }
     }
 }

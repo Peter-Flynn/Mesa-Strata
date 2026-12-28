@@ -15,16 +15,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
-    ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE,
+    ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
 };
 use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    GetLogicalDrives, OPEN_EXISTING, SetVolumeMountPointW, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetLogicalDrives,
+    OPEN_EXISTING, SetVolumeMountPointW, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
@@ -37,75 +35,19 @@ use crate::plan::{final_path_within_volume_guid, is_fat_filesystem, win_volume_d
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
-    FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, device_io_control, enable_privilege, from_wide, last_os_error,
-    last_win32_error, open_device, open_process_token, system32_exe, to_wide, win32_io_error,
+    FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, device_io_control, enable_privilege, final_path_by_handle,
+    from_wide, last_os_error, last_win32_error, open_device, open_process_token, system32_exe, to_wide, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(250);
-// Win32 `UNICODE_STRING` extended-length path cap (UTF-16 code units).
-const MAX_FINAL_PATH_CHARS: usize = 32_768;
 // Hard bounds against crafted deep or huge directory trees under `\Windows\Boot`, `\Boot`, or `\EFI`.
 const MAX_BOOT_WALK_DEPTH: usize = 16;
 const MAX_BOOT_WALK_ENTRIES: usize = 8_192;
 
-struct FindHandle(HANDLE);
-
-impl FindHandle {
-    /// # Safety
-    ///
-    /// `raw` must be null, `INVALID_HANDLE_VALUE`, or a valid handle returned by `FindFirstFileExW`
-    /// to be closed once with `FindClose`.
-    unsafe fn from_raw(raw: HANDLE) -> Option<Self> {
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE { None } else { Some(Self(raw)) }
-    }
-
-    fn as_raw(&self) -> HANDLE {
-        self.0
-    }
-}
-
-impl Drop for FindHandle {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by `FindFirstFileExW` and is closed once.
-        unsafe {
-            FindClose(self.0);
-        }
-    }
-}
-
 enum EntryCheck {
     Missing,
     Present { is_dir: bool },
-}
-
-fn final_path_by_handle_guid(handle: &OwnedHandle, label: &str) -> anyhow::Result<String> {
-    let mut cap = 512usize;
-    loop {
-        let mut buf = vec![0u16; cap];
-        // SAFETY: `handle` is an open Win32 file/directory handle and `buf` holds `cap` writable UTF-16 units.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(
-                handle.as_raw(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_GUID,
-            )
-        };
-        if n == 0 {
-            return Err(last_os_error()).with_context(|| format!("GetFinalPathNameByHandleW({label})"));
-        }
-        let n = n as usize;
-        if n >= buf.len() {
-            ensure!(
-                n < MAX_FINAL_PATH_CHARS,
-                "GetFinalPathNameByHandleW({label}) length {n} exceeds {MAX_FINAL_PATH_CHARS} chars"
-            );
-            cap = n + 1;
-            continue;
-        }
-        return Ok(String::from_utf16_lossy(&buf[..n]));
-    }
 }
 
 fn verify_non_reparse_entry(
@@ -156,7 +98,7 @@ fn verify_non_reparse_entry(
         );
     }
 
-    let final_path = final_path_by_handle_guid(&handle, verbatim_path)?;
+    let final_path = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, verbatim_path)?;
     ensure!(
         final_path_within_volume_guid(&final_path, expected_vol_guid),
         "path {verbatim_path:?} resolved to {final_path:?}, outside target volume {expected_vol_guid:?}"
@@ -197,6 +139,33 @@ fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str) -> anyhow::Resul
     Ok(())
 }
 
+fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str) -> anyhow::Result<()> {
+    // `Windows`, `Windows\System32`, and `Windows\System32\config` were verified non-reparse by
+    // `verify_offline_hive_path`; do not walk `config` because `systemprofile` has standard junctions.
+    for rel in [
+        r"Windows\System32\config\BCD-Template",
+        r"Windows\System32\config\BCD-Template.LOG",
+        r"Windows\System32\config\BCD-Template.LOG1",
+        r"Windows\System32\config\BCD-Template.LOG2",
+        r"Windows\System32\winload.efi",
+        r"Windows\System32\winload.exe",
+        r"Windows\System32\winresume.efi",
+        r"Windows\System32\winresume.exe",
+    ] {
+        let path = format!(r"\\?\{os_letter}:\{rel}");
+        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false))?;
+    }
+    Ok(())
+}
+
+fn verify_boot_root_files(boot_letter: char, boot_vol_guid: &str) -> anyhow::Result<()> {
+    for name in ["bootmgr", "BOOTNXT", "bootmgr.efi", "bootsect.bak"] {
+        let path = format!(r"\\?\{boot_letter}:\{name}");
+        let _ = verify_non_reparse_entry(&path, boot_vol_guid, Some(false))?;
+    }
+    Ok(())
+}
+
 fn verify_boot_tree(
     drive_letter: char,
     expected_vol_guid: &str,
@@ -231,26 +200,11 @@ fn verify_boot_tree(
             bail!("post-restore cancelled while verifying {dir_path:?}");
         }
         let pattern = format!(r"{dir_path}\*");
-        let pattern_w = to_wide(&pattern);
         let mut data = WIN32_FIND_DATAW::default();
-        // SAFETY: `pattern_w` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_DATAW`.
-        let raw_find = unsafe {
-            FindFirstFileExW(
-                pattern_w.as_ptr(),
-                FindExInfoBasic,
-                (&raw mut data).cast(),
-                FindExSearchNameMatch,
-                null(),
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        };
-        // SAFETY: `raw_find` was returned by `FindFirstFileExW` and is closed by `FindHandle::drop`.
-        let Some(find_h) = (unsafe { FindHandle::from_raw(raw_find) }) else {
-            let err = last_win32_error();
-            if err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES {
-                continue;
-            }
-            return Err(win32_io_error(err)).with_context(|| format!("FindFirstFileExW({pattern})"));
+        let find_h = match FindHandle::open(&pattern, &mut data) {
+            Ok(h) => h,
+            Err(ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES) => continue,
+            Err(err) => return Err(win32_io_error(err)).with_context(|| format!("FindFirstFileExW({pattern})")),
         };
 
         loop {
@@ -285,14 +239,10 @@ fn verify_boot_tree(
                 }
             }
 
-            data = WIN32_FIND_DATAW::default();
-            // SAFETY: `find_h` is an open handle from `FindFirstFileExW` and `data` is writable.
-            if unsafe { FindNextFileW(find_h.as_raw(), &mut data) } == 0 {
-                let err = last_win32_error();
-                if err == ERROR_NO_MORE_FILES {
-                    break;
-                }
-                return Err(win32_io_error(err)).with_context(|| format!("FindNextFileW({dir_path})"));
+            match find_h.next(&mut data) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => return Err(win32_io_error(err)).with_context(|| format!("FindNextFileW({dir_path})")),
             }
         }
     }
@@ -634,10 +584,12 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     let boot_letter = boot_slot.as_ref().map_or(os_letter, DriveSlot::letter);
 
     verify_boot_tree(os_letter, &os_vol.volume_guid, &["Windows", "Boot"], false, cancel)?;
+    verify_bcdboot_source_files(os_letter, &os_vol.volume_guid)?;
     verify_volume_root(boot_letter, &boot_vol.volume_guid)?;
     if !boot_is_fat {
         verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["Boot"], true, cancel)?;
         verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["EFI"], true, cancel)?;
+        verify_boot_root_files(boot_letter, &boot_vol.volume_guid)?;
     }
 
     let firmware = match layout.style {

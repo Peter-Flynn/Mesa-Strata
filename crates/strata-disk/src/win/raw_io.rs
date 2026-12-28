@@ -18,15 +18,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::MAX_EXTENT_BYTES;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED,
-    ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA,
+    ERROR_NO_MORE_FILES, ERROR_NOT_ALL_ASSIGNED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LUID,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_PRIVILEGES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING, ReadFile,
-    WriteFile,
+    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FlushFileBuffers,
+    GetFinalPathNameByHandleW, OPEN_EXISTING, ReadFile, WIN32_FIND_DATAW, WriteFile,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
@@ -49,6 +51,8 @@ use crate::layout::valid_logical_sector_size;
 const VIRTUAL_ALLOC_GRANULARITY: usize = 65_536;
 const LOCK_RETRIES: usize = 5;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
+// Win32 `UNICODE_STRING` extended-length path cap (UTF-16 code units).
+const MAX_FINAL_PATH_CHARS: usize = 32_768;
 
 pub const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -129,6 +133,49 @@ impl Drop for OwnedRegKey {
         // SAFETY: `self.0` is a valid uniquely owned `HKEY` verified non-null on construction.
         unsafe {
             RegCloseKey(self.0);
+        }
+    }
+}
+
+pub struct FindHandle(HANDLE);
+
+impl FindHandle {
+    pub fn open(pattern: &str, data: &mut WIN32_FIND_DATAW) -> Result<Self, u32> {
+        if pattern.contains('\0') {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let pattern_w = to_wide(pattern);
+        *data = WIN32_FIND_DATAW::default();
+        // SAFETY: `pattern_w` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_DATAW`.
+        let raw = unsafe {
+            FindFirstFileExW(
+                pattern_w.as_ptr(),
+                FindExInfoBasic,
+                std::ptr::from_mut(data).cast(),
+                FindExSearchNameMatch,
+                null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE { Err(last_win32_error()) } else { Ok(Self(raw)) }
+    }
+
+    pub fn next(&self, data: &mut WIN32_FIND_DATAW) -> Result<bool, u32> {
+        *data = WIN32_FIND_DATAW::default();
+        // SAFETY: `self.0` is an open search handle from `FindFirstFileExW` and `data` is writable.
+        if unsafe { FindNextFileW(self.0, data) } != 0 {
+            return Ok(true);
+        }
+        let err = last_win32_error();
+        if err == ERROR_NO_MORE_FILES { Ok(false) } else { Err(err) }
+    }
+}
+
+impl Drop for FindHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `FindFirstFileExW` (non-null, non-invalid) and is closed once.
+        unsafe {
+            FindClose(self.0);
         }
     }
 }
@@ -316,7 +363,7 @@ pub fn ioctl_no_data(handle: &OwnedHandle, code: u32, overlapped_event: Option<&
         .map_err(|(err, _)| err)
 }
 
-pub(crate) fn query_storage_property(
+pub fn query_storage_property(
     handle: &OwnedHandle,
     property_id: STORAGE_PROPERTY_ID,
     out: &mut [u8],
@@ -340,6 +387,28 @@ pub(crate) fn query_storage_property(
         )
     }
     .map(|n| (n as usize).min(out.len()))
+}
+
+pub fn final_path_by_handle(handle: &OwnedHandle, flags: u32, label: &str) -> anyhow::Result<String> {
+    let mut cap = 512usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: `handle` is an open Win32 file/directory handle and `buf` holds `cap` writable UTF-16 units.
+        let n = unsafe { GetFinalPathNameByHandleW(handle.as_raw(), buf.as_mut_ptr(), buf.len() as u32, flags) };
+        if n == 0 {
+            return Err(last_os_error()).with_context(|| format!("GetFinalPathNameByHandleW({label})"));
+        }
+        let n = n as usize;
+        if n >= buf.len() {
+            ensure!(
+                n < MAX_FINAL_PATH_CHARS,
+                "GetFinalPathNameByHandleW({label}) length {n} exceeds {MAX_FINAL_PATH_CHARS} chars"
+            );
+            cap = n + 1;
+            continue;
+        }
+        return Ok(String::from_utf16_lossy(&buf[..n]));
+    }
 }
 
 pub fn query_disk_length(
