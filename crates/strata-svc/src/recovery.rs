@@ -523,44 +523,6 @@ fn is_process_alive(pid: u32) -> bool {
     exit_code == STILL_ACTIVE as u32
 }
 
-#[cfg(windows)]
-fn clear_readonly_on_handle(handle: &crate::win::OwnedHandle, attrs: u32) -> std::io::Result<()> {
-    use std::mem::size_of;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
-    };
-
-    if (attrs & FILE_ATTRIBUTE_READONLY) == 0 {
-        return Ok(());
-    }
-    // `wdm.h` `FILE_ATTRIBUTE_VALID_SET_FLAGS` (0x31A7) minus `FILE_ATTRIBUTE_READONLY` (0x1);
-    // masking excludes non-settable flags such as `FILE_ATTRIBUTE_DIRECTORY` or `COMPRESSED`.
-    const SETTABLE_NON_READONLY_ATTRS: u32 = 0x0000_31A6;
-    let cleared = attrs & SETTABLE_NON_READONLY_ATTRS;
-    // `SetFileInformationByHandle(FileBasicInfo)` ignores `FileAttributes == 0`.
-    let next_attrs = if cleared == 0 { FILE_ATTRIBUTE_NORMAL } else { cleared };
-    let info = FILE_BASIC_INFO {
-        CreationTime: 0,
-        LastAccessTime: 0,
-        LastWriteTime: 0,
-        ChangeTime: 0,
-        FileAttributes: next_attrs,
-    };
-    // SAFETY: `handle` is open with `FILE_WRITE_ATTRIBUTES` and `info` matches `FileBasicInfo`.
-    if unsafe {
-        SetFileInformationByHandle(
-            handle.as_raw(),
-            FileBasicInfo,
-            (&raw const info).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(crate::win::last_os_error());
-    }
-    Ok(())
-}
-
 // Byte offsets matching `windows_sys::Win32::Storage::FileSystem::FILE_FULL_DIR_INFO`, verified
 // against `offset_of!` at compile time on Windows targets.
 #[cfg(any(windows, test))]
@@ -722,7 +684,7 @@ fn delete_dir_contents_handle_relative(
                     DELETE | FILE_WRITE_ATTRIBUTES,
                 ) {
                     delete_dir_contents_handle_relative(&sub, depth + 1, remaining_items, cancel);
-                    let _ = clear_readonly_on_handle(sub.handle(), attrs);
+                    let _ = crate::win::clear_readonly_on_handle(sub.handle(), attrs);
                     let _ = crate::win::mark_handle_for_deletion(sub.handle());
                 }
             } else if let Ok(file_h) = crate::win::open_regular_file_in_dir(
@@ -734,7 +696,7 @@ fn delete_dir_contents_handle_relative(
                 0,
             ) {
                 // DriverStore copies can retain `FILE_ATTRIBUTE_READONLY`, which blocks deletion.
-                let _ = clear_readonly_on_handle(&file_h, attrs);
+                let _ = crate::win::clear_readonly_on_handle(&file_h, attrs);
                 let _ = crate::win::mark_handle_for_deletion(&file_h);
             }
             Ok(ControlFlow::Continue(()))
@@ -789,7 +751,7 @@ fn sweep_stale_export_tmp_in_dir(root_dir: &crate::win::VerifiedDir, export_root
                         .is_ok()
                         {
                             delete_dir_contents_handle_relative(&stage_dir, 0, &mut remaining_items, cancel);
-                            let _ = clear_readonly_on_handle(stage_dir.handle(), attrs);
+                            let _ = crate::win::clear_readonly_on_handle(stage_dir.handle(), attrs);
                             if crate::win::mark_handle_for_deletion(stage_dir.handle()).is_ok() {
                                 removed += 1;
                             }
@@ -924,7 +886,7 @@ impl Drop for StagingDirGuard {
                 DELETE | FILE_WRITE_ATTRIBUTES,
             ) {
                 if let Ok(info) = crate::win::file::query_file_info(del_dir.handle()) {
-                    let _ = clear_readonly_on_handle(del_dir.handle(), info.file_attributes);
+                    let _ = crate::win::clear_readonly_on_handle(del_dir.handle(), info.file_attributes);
                 }
                 let _ = crate::win::mark_handle_for_deletion(del_dir.handle());
             }

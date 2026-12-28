@@ -37,11 +37,12 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TRAVERSE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FIND_FIRST_EX_LARGE_FETCH,
-    FileDispositionInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DELETE_CHILD, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, FILE_WRITE_EA, FIND_FIRST_EX_LARGE_FETCH, FINDEX_INFO_LEVELS, FileBasicInfo, FileDispositionInfo,
+    FindClose, FindExInfoBasic, FindExInfoStandard, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     FlushFileBuffers, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
     GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
     SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW, WRITE_DAC,
@@ -555,7 +556,7 @@ pub(crate) fn nt_load_private_app_hive(
 pub struct FindHandle(HANDLE);
 
 impl FindHandle {
-    pub fn open(pattern: &str, data: &mut WIN32_FIND_DATAW) -> Result<Self, u32> {
+    fn open_with_level(pattern: &str, level: FINDEX_INFO_LEVELS, data: &mut WIN32_FIND_DATAW) -> Result<Self, u32> {
         if pattern.contains('\0') {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -565,7 +566,7 @@ impl FindHandle {
         let raw = unsafe {
             FindFirstFileExW(
                 pattern_w.as_ptr(),
-                FindExInfoBasic,
+                level,
                 std::ptr::from_mut(data).cast(),
                 FindExSearchNameMatch,
                 null(),
@@ -573,6 +574,15 @@ impl FindHandle {
             )
         };
         if raw.is_null() || raw == INVALID_HANDLE_VALUE { Err(last_win32_error()) } else { Ok(Self(raw)) }
+    }
+
+    pub fn open(pattern: &str, data: &mut WIN32_FIND_DATAW) -> Result<Self, u32> {
+        Self::open_with_level(pattern, FindExInfoBasic, data)
+    }
+
+    // Populates `cAlternateFileName` (`FILE_NAME_DOS` 8.3 alias) for security-sensitive sweeps.
+    pub fn open_standard(pattern: &str, data: &mut WIN32_FIND_DATAW) -> Result<Self, u32> {
+        Self::open_with_level(pattern, FindExInfoStandard, data)
     }
 
     pub fn next(&self, data: &mut WIN32_FIND_DATAW) -> Result<bool, u32> {
@@ -2292,6 +2302,40 @@ unsafe fn mark_raw_handle_for_deletion(handle: HANDLE) -> io::Result<()> {
 pub fn mark_handle_for_deletion(handle: &OwnedHandle) -> io::Result<()> {
     // SAFETY: `handle` is a valid open `OwnedHandle`.
     unsafe { mark_raw_handle_for_deletion(handle.as_raw()) }
+}
+
+pub fn clear_readonly_on_handle(handle: &OwnedHandle, attrs: u32) -> io::Result<()> {
+    if (attrs & FILE_ATTRIBUTE_READONLY) == 0 {
+        return Ok(());
+    }
+    // `wdm.h` `FILE_ATTRIBUTE_VALID_SET_FLAGS` (0x31A7) minus `FILE_ATTRIBUTE_READONLY` (0x1);
+    // masking excludes non-settable flags such as `FILE_ATTRIBUTE_DIRECTORY` or `COMPRESSED`.
+    const SETTABLE_NON_READONLY_ATTRS: u32 = 0x0000_31A6;
+    let cleared = attrs & SETTABLE_NON_READONLY_ATTRS;
+    // `SetFileInformationByHandle(FileBasicInfo)` ignores `FileAttributes == 0`.
+    let next_attrs = if cleared == 0 { FILE_ATTRIBUTE_NORMAL } else { cleared };
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: next_attrs,
+    };
+    // SAFETY: `handle` is a valid open `OwnedHandle` and `info` matches `FileBasicInfo`
+    // (zero timestamps leave existing file times unchanged; the kernel fails if
+    // `FILE_WRITE_ATTRIBUTES` was not granted).
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw(),
+            FileBasicInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(last_os_error());
+    }
+    Ok(())
 }
 
 /// # Safety

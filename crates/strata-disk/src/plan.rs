@@ -1318,6 +1318,19 @@ pub(crate) enum HiveCompanionKind {
 }
 
 #[cfg(any(windows, test))]
+impl HiveCompanionKind {
+    fn severity(self) -> u8 {
+        match self {
+            Self::Unrelated => 0,
+            Self::Primary => 1,
+            Self::OtherDotted => 2,
+            Self::StandardLog => 3,
+            Self::TxrClfs => 4,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn classify_hive_companion(stem: &str, entry_name: &str) -> HiveCompanionKind {
     if entry_name.eq_ignore_ascii_case(stem) {
         return HiveCompanionKind::Primary;
@@ -1354,6 +1367,19 @@ pub(crate) fn classify_hive_companion(stem: &str, entry_name: &str) -> HiveCompa
         return HiveCompanionKind::TxrClfs;
     }
     HiveCompanionKind::OtherDotted
+}
+
+// Classifies both the Win32 long name and optional 8.3 DOS short name (`cAlternateFileName`),
+// merging fail-closed by severity (`TxrClfs > StandardLog > OtherDotted > Primary > Unrelated`)
+// so a crafted 8.3 alias cannot disguise a hive log or TxR/CLFS companion.
+#[cfg(any(windows, test))]
+pub(crate) fn classify_hive_companion_names(stem: &str, name: &str, short_name: &str) -> HiveCompanionKind {
+    let primary = classify_hive_companion(stem, name);
+    if short_name.is_empty() {
+        return primary;
+    }
+    let alt = classify_hive_companion(stem, short_name);
+    if alt.severity() > primary.severity() { alt } else { primary }
 }
 
 // Windows `regf` `_HBASE_BLOCK` header layout (offsets covered by the 508-byte XOR-32 `CheckSum`
@@ -1396,7 +1422,7 @@ impl HiveBaseBlockSummary {
     }
 
     pub(crate) fn is_differencing(&self) -> bool {
-        self.file_type != 0 || (self.minor >= 6 && (self.flags & HIVE_FLAG_DIFFERENCING) != 0)
+        self.file_type != 0 || ((self.major, self.minor) >= (1, 6) && (self.flags & HIVE_FLAG_DIFFERENCING) != 0)
     }
 }
 
@@ -3077,24 +3103,40 @@ mod tests {
         assert_eq!(classify_hive_companion("SYSTEM", "systemprofile"), HiveCompanionKind::Unrelated);
         assert_eq!(classify_hive_companion("BCD", "BCD-Template"), HiveCompanionKind::Unrelated);
         assert_eq!(classify_hive_companion("SYSTEM", "SOFTWARE"), HiveCompanionKind::Unrelated);
+
+        // 8.3 DOS short-name (`cAlternateFileName`) aliases merge fail-closed by severity.
+        assert_eq!(
+            classify_hive_companion_names("SYSTEM", "innocent.dat", "SYSTEM.LOG"),
+            HiveCompanionKind::StandardLog
+        );
+        assert_eq!(classify_hive_companion_names("BCD", "innocent.dat", "BCD.BLF"), HiveCompanionKind::TxrClfs);
+        assert_eq!(classify_hive_companion_names("BCD", "innocent.dat", "BCD{1234.BLF"), HiveCompanionKind::TxrClfs);
+        assert_eq!(classify_hive_companion_names("SYSTEM", "SYSTEM", "SYSTEM.LOG"), HiveCompanionKind::StandardLog);
+        assert_eq!(classify_hive_companion_names("SYSTEM", "SYSTEM.LOG1", "SYSTEM.BLF"), HiveCompanionKind::TxrClfs);
+        assert_eq!(
+            classify_hive_companion_names("SYSTEM", "SYSTEM.SAV", "SYSTEM~1.SAV"),
+            HiveCompanionKind::OtherDotted
+        );
+        assert_eq!(classify_hive_companion_names("SYSTEM", "SYSTEM", ""), HiveCompanionKind::Primary);
     }
 
     #[test]
     fn hive_base_block_parsing_and_checksum() {
-        let make_header = |seq1: u32, seq2: u32, minor: u32, file_type: u32, flags: u32, guid_sig: [u8; 4]| {
-            let mut h = [0u8; HIVE_BASE_BLOCK_HEADER_BYTES];
-            h[0..4].copy_from_slice(b"regf");
-            h[0x004..0x008].copy_from_slice(&seq1.to_le_bytes());
-            h[0x008..0x00C].copy_from_slice(&seq2.to_le_bytes());
-            h[0x014..0x018].copy_from_slice(&1u32.to_le_bytes());
-            h[0x018..0x01C].copy_from_slice(&minor.to_le_bytes());
-            h[0x01C..0x020].copy_from_slice(&file_type.to_le_bytes());
-            h[0x090..0x094].copy_from_slice(&flags.to_le_bytes());
-            h[0x0A4..0x0A8].copy_from_slice(&guid_sig);
-            let sum = compute_hive_header_checksum(&h).unwrap();
-            h[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
-            h
-        };
+        let make_header =
+            |seq1: u32, seq2: u32, major: u32, minor: u32, file_type: u32, flags: u32, guid_sig: [u8; 4]| {
+                let mut h = [0u8; HIVE_BASE_BLOCK_HEADER_BYTES];
+                h[0..4].copy_from_slice(b"regf");
+                h[0x004..0x008].copy_from_slice(&seq1.to_le_bytes());
+                h[0x008..0x00C].copy_from_slice(&seq2.to_le_bytes());
+                h[0x014..0x018].copy_from_slice(&major.to_le_bytes());
+                h[0x018..0x01C].copy_from_slice(&minor.to_le_bytes());
+                h[0x01C..0x020].copy_from_slice(&file_type.to_le_bytes());
+                h[0x090..0x094].copy_from_slice(&flags.to_le_bytes());
+                h[0x0A4..0x0A8].copy_from_slice(&guid_sig);
+                let sum = compute_hive_header_checksum(&h).unwrap();
+                h[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+                h
+            };
 
         assert!(parse_hive_base_block(&[0u8; 511]).is_none());
 
@@ -3106,32 +3148,36 @@ mod tests {
         assert_eq!(compute_hive_header_checksum(&all_ones), Some(0xFFFF_FFFE));
 
         // Clean primary hive with active RM (`rmtm`) and no pending TxR transactions.
-        let clean = make_header(42, 42, 5, 0, 0, *b"rmtm");
+        let clean = make_header(42, 42, 1, 5, 0, 0, *b"rmtm");
         let s = parse_hive_base_block(&clean).unwrap();
         assert!(s.has_regf_signature() && s.checksum_valid && s.is_clean_sequence());
         assert!(!s.has_pending_txr() && !s.is_differencing());
 
         // Active RM (`rmtm`) with pending TxR bit (`0x01`) is detected.
-        let pending = make_header(42, 42, 5, 0, HIVE_FLAG_PENDING_TRANSACTIONS, *b"rmtm");
+        let pending = make_header(42, 42, 1, 5, 0, HIVE_FLAG_PENDING_TRANSACTIONS, *b"rmtm");
         let s = parse_hive_base_block(&pending).unwrap();
         assert!(s.checksum_valid && s.has_pending_txr() && !s.is_differencing());
 
         // Pre-Vista or `NtFreezeRegistry`-frozen hive without `"rmtm"` ignores non-RM bytes at `+0x90`.
-        let non_rm = make_header(7, 7, 3, 0, 0x0031_0035, [0; 4]);
+        let non_rm = make_header(7, 7, 1, 3, 0, 0x0031_0035, [0; 4]);
         let s = parse_hive_base_block(&non_rm).unwrap();
         assert!(s.checksum_valid && !s.has_pending_txr() && !s.is_differencing());
 
-        // Differencing hive via `FileType = 6` or Win10+ (`Minor >= 6`) `Flags & 0x02`.
-        let diff_type = make_header(1, 1, 5, 6, 0, *b"rmtm");
+        // Differencing hive via `FileType = 6` or Win10+ (`(Major, Minor) >= (1, 6)`) `Flags & 0x02`.
+        let diff_type = make_header(1, 1, 1, 5, 6, 0, *b"rmtm");
         assert!(parse_hive_base_block(&diff_type).unwrap().is_differencing());
-        let diff_flag = make_header(1, 1, 6, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm");
+        let diff_flag = make_header(1, 1, 1, 6, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm");
         assert!(parse_hive_base_block(&diff_flag).unwrap().is_differencing());
-        // Win8 (`Minor == 5`) transient defrag flag `0x02` is not a layered differencing hive.
-        let win8_defrag = make_header(1, 1, 5, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm");
+        let diff_major2 = make_header(1, 1, 2, 0, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm");
+        assert!(parse_hive_base_block(&diff_major2).unwrap().is_differencing());
+        // Win8 (`1.5`) or `Major == 0` with `Flags & 0x02` is not a v1.6+ layered differencing hive.
+        let win8_defrag = make_header(1, 1, 1, 5, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm");
         assert!(!parse_hive_base_block(&win8_defrag).unwrap().is_differencing());
+        let major0 = make_header(1, 1, 0, 6, 0, HIVE_FLAG_DIFFERENCING, *b"rmtm");
+        assert!(!parse_hive_base_block(&major0).unwrap().is_differencing());
 
         // Corrupt checksum and dirty sequence detection.
-        let mut bad = make_header(10, 9, 5, 0, 0, *b"rmtm");
+        let mut bad = make_header(10, 9, 1, 5, 0, 0, *b"rmtm");
         bad[0x1FC] ^= 0x01;
         let s = parse_hive_base_block(&bad).unwrap();
         assert!(!s.checksum_valid && !s.is_clean_sequence());

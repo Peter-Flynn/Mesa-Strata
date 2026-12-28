@@ -22,11 +22,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_NONE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandle,
-    GetLogicalDrives, READ_CONTROL, ReadFile, SetFileInformationByHandle, SetVolumeMountPointW, VOLUME_NAME_GUID,
+    BY_HANDLE_FILE_INFORMATION, DELETE, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    GetFileInformationByHandle, GetLogicalDrives, READ_CONTROL, ReadFile, SetVolumeMountPointW, VOLUME_NAME_GUID,
     WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
@@ -40,15 +39,15 @@ use crate::layout::{DiskLayout, GPT_TYPE_ESP, PartitionRole, PartitionStyle};
 pub use crate::plan::PostRestoreMode;
 use crate::plan::{
     HIVE_BASE_BLOCK_HEADER_BYTES, HiveCompanionKind, IO_REPARSE_TAG_WOF, WIN_DACL_UNTRUSTED_WRITE_MASK,
-    WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, build_bcdboot_args, classify_hive_companion,
+    WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, build_bcdboot_args, classify_hive_companion_names,
     final_path_within_volume_guid, parse_hive_base_block, single_volume_mbr_root_allows_os_acl,
     validate_post_restore_boot_fs, validate_post_restore_os_fs, win_volume_drive_letter,
 };
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points, verify_volume_is_gpt_esp};
 use crate::win::raw_io::{
-    FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, device_io_control, enable_privilege,
-    final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error, last_win32_error,
+    FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, clear_readonly_on_handle, device_io_control,
+    enable_privilege, final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error, last_win32_error,
     mark_handle_for_deletion, nt_load_private_app_hive, open_device, open_existing_raw, open_process_token,
     system32_exe, to_wide, verify_handle_admin_owner, verify_handle_no_untrusted_dacl_mask, volume_has_persistent_acls,
     win32_io_error,
@@ -232,51 +231,29 @@ fn verify_and_unlink_regular_file(
     .with_context(|| format!("CreateFileW(unlink {verbatim_path})"))?;
     let info = verify_open_entry_handle(&handle, verbatim_path, expected_vol_guid, Some(false), false, acl_check)?;
 
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 {
-        let cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY;
-        let new_attrs = if cleared == 0 { FILE_ATTRIBUTE_NORMAL } else { cleared };
-        let basic = FILE_BASIC_INFO {
-            CreationTime: 0,
-            LastAccessTime: 0,
-            LastWriteTime: 0,
-            ChangeTime: 0,
-            FileAttributes: new_attrs,
-        };
-        // SAFETY: `handle` is open with `FILE_WRITE_ATTRIBUTES` and `basic` is initialized for
-        // `FileBasicInfo` (zero timestamps leave existing file times unchanged).
-        if unsafe {
-            SetFileInformationByHandle(
-                handle.as_raw(),
-                FileBasicInfo,
-                (&raw const basic).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(last_os_error())
-                .with_context(|| format!("SetFileInformationByHandle(FileBasicInfo, {verbatim_path})"));
-        }
-    }
+    clear_readonly_on_handle(&handle, info.dwFileAttributes)
+        .with_context(|| format!("clearing read-only attribute on {verbatim_path:?}"))?;
     mark_handle_for_deletion(&handle).with_context(|| format!("marking {verbatim_path:?} for deletion"))?;
     Ok(())
 }
 
-// Verifies every `<stem>.*` and `<stem>{*` companion next to an offline hive and unlinks TxR/CLFS
-// companions (`.TM.blf`, `.regtrans-ms`, `<stem>{*`) so `bcdboot.exe`'s `RegLoadKeyW` /
-// `CmpStartRMLog` cannot open untrusted CLFS base logs or replay KTM containers.
+// Verifies every `<stem>.*` and `<stem>{*` companion next to an offline hive (matching both Win32
+// long names and 8.3 DOS short names via `FindExInfoStandard`) and unlinks TxR/CLFS companions
+// (`.TM.blf`, `.regtrans-ms`, `<stem>{*`) so `bcdboot.exe`'s `NtLoadKey` / `CmpStartRMLog` cannot
+// open untrusted CLFS base logs or replay KTM containers.
 fn sweep_and_clean_hive_companions(
     dir_verbatim: &str,
     stem: &str,
     expected_vol_guid: &str,
     entry_acl: AclCheck,
     cancel: &AtomicBool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     let pattern = format!(r"{dir_verbatim}\{stem}*");
     let mut data = WIN32_FIND_DATAW::default();
     let mut matches: Vec<(String, HiveCompanionKind)> = Vec::new();
     // Finish directory enumeration before unlinking any `TxrClfs` entry so deleting entries cannot
     // disturb FAT32/NTFS enumeration order.
-    match FindHandle::open(&pattern, &mut data) {
+    match FindHandle::open_standard(&pattern, &mut data) {
         Ok(find_h) => {
             let mut seen: usize = 0;
             loop {
@@ -284,17 +261,22 @@ fn sweep_and_clean_hive_companions(
                     bail!("post-restore cancelled while sweeping {stem} companions in {dir_verbatim:?}");
                 }
                 let name = from_wide(&data.cFileName);
-                if name != "." && name != ".." {
+                let short_name = from_wide(&data.cAlternateFileName);
+                if (name != "." && name != "..") || !short_name.is_empty() {
                     ensure!(
                         !name.is_empty() && !name.contains(['\\', '/', '\0']),
                         "invalid companion entry name {name:?} under {dir_verbatim:?}"
+                    );
+                    ensure!(
+                        !short_name.contains(['\\', '/', '\0']),
+                        "invalid companion short name {short_name:?} for {name:?} under {dir_verbatim:?}"
                     );
                     seen += 1;
                     ensure!(
                         seen <= MAX_HIVE_COMPANION_ENTRIES,
                         "offline hive companion scan for {stem} under {dir_verbatim:?} exceeded {MAX_HIVE_COMPANION_ENTRIES} entries"
                     );
-                    let kind = classify_hive_companion(stem, &name);
+                    let kind = classify_hive_companion_names(stem, &name, &short_name);
                     if !matches!(kind, HiveCompanionKind::Primary | HiveCompanionKind::Unrelated) {
                         matches.push((name, kind));
                     }
@@ -309,11 +291,10 @@ fn sweep_and_clean_hive_companions(
                 }
             }
         }
-        Err(ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES) => return Ok(false),
+        Err(ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES) => {}
         Err(err) => return Err(win32_io_error(err)).with_context(|| format!("FindFirstFileExW({pattern})")),
     }
 
-    let mut removed_txr = false;
     for (name, kind) in matches {
         if cancel.load(Ordering::Acquire) {
             bail!("post-restore cancelled while verifying {stem} companion {name:?}");
@@ -337,12 +318,21 @@ fn sweep_and_clean_hive_companions(
             HiveCompanionKind::TxrClfs => {
                 verify_and_unlink_regular_file(&path, expected_vol_guid, entry_acl)?;
                 log::info!("removed offline TxR/CLFS companion {path:?} before boot repair");
-                removed_txr = true;
             }
             HiveCompanionKind::Primary | HiveCompanionKind::Unrelated => {}
         }
     }
-    Ok(removed_txr)
+
+    // Defense-in-depth direct check of the exact standard hive log names (`NtLoadKey` /
+    // `NtLoadKeyEx` open these directly regardless of directory wildcard enumeration).
+    for ext in ["LOG", "LOG1", "LOG2"] {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while verifying {stem}.{ext} in {dir_verbatim:?}");
+        }
+        let path = format!(r"{dir_verbatim}\{stem}.{ext}");
+        let _ = verify_non_reparse_entry(&path, expected_vol_guid, Some(false), false, entry_acl)?;
+    }
+    Ok(())
 }
 
 fn verify_hive_base_block(
@@ -414,8 +404,9 @@ fn verify_hive_base_block(
         );
         ensure!(
             !summary.is_differencing(),
-            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Minor={}, Flags=0x{:08X})",
+            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Major={}, Minor={}, Flags=0x{:08X})",
             summary.file_type,
+            summary.major,
             summary.minor,
             summary.flags
         );
@@ -427,8 +418,9 @@ fn verify_hive_base_block(
         );
         ensure!(
             !summary.is_differencing(),
-            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Minor={}, Flags=0x{:08X})",
+            "refusing differencing/layered offline registry hive {label} ({verbatim_path:?}) (FileType={}, Major={}, Minor={}, Flags=0x{:08X})",
             summary.file_type,
+            summary.major,
             summary.minor,
             summary.flags
         );
@@ -438,7 +430,7 @@ fn verify_hive_base_block(
         );
     }
 
-    if summary.has_regf_signature() && summary.has_pending_txr() {
+    if summary.checksum_valid && summary.has_regf_signature() && summary.has_pending_txr() {
         if reject_pending_txr {
             bail!(
                 "refusing offline registry hive {label} ({verbatim_path:?}): _HBASE_BLOCK marks pending KTM/TxR transactions (Flags=0x{:08X})",
@@ -446,7 +438,7 @@ fn verify_hive_base_block(
             );
         }
         log::warn!(
-            "offline registry hive {label} ({verbatim_path:?}) retains pending-TxR flag (0x{:08X}) with no TxR companions; continuing without untrusted CLFS logs",
+            "offline registry hive {label} ({verbatim_path:?}) retains pending-TxR flag (0x{:08X}); TxR/CLFS companions were purged, continuing without untrusted CLFS logs",
             summary.flags
         );
     }
@@ -466,7 +458,7 @@ fn verify_offline_hive_path(
     os_vol_guid: &str,
     acl: VolumeAclPolicy,
     cancel: &AtomicBool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     verify_volume_root(os_letter, os_vol_guid, acl.root)?;
 
     let mut cur = format!(r"\\?\{os_letter}:");
@@ -486,9 +478,10 @@ fn verify_offline_hive_path(
         bail!("required offline registry hive {hive_verbatim:?} is missing");
     }
 
-    let removed_txr = sweep_and_clean_hive_companions(&cur, "SYSTEM", os_vol_guid, acl.entry, cancel)?;
-    verify_hive_base_block(&hive_verbatim, os_vol_guid, acl.entry, "SYSTEM", removed_txr, false)?;
-    Ok(removed_txr)
+    sweep_and_clean_hive_companions(&cur, "SYSTEM", os_vol_guid, acl.entry, cancel)?;
+    // Live VSS-captured `SYSTEM` legitimately retains `Flags & 0x1` (mounted under the system RM),
+    // and prior Setup/DISM/bcdboot offline mounts leave stale `SYSTEM{*}` files that were purged above.
+    verify_hive_base_block(&hive_verbatim, os_vol_guid, acl.entry, "SYSTEM", false, false)
 }
 
 struct BcdbootSourceInfo {
@@ -510,8 +503,9 @@ fn verify_bcdboot_source_files(
         verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false), false, entry_acl)?,
         EntryCheck::Present { .. }
     );
-    let _ = sweep_and_clean_hive_companions(&config_dir, "BCD-Template", os_vol_guid, entry_acl, cancel)?;
+    sweep_and_clean_hive_companions(&config_dir, "BCD-Template", os_vol_guid, entry_acl, cancel)?;
     if has_bcd_template {
+        // `BCD-Template` is a static offline template file and is never mounted live.
         verify_hive_base_block(&tpl_path, os_vol_guid, entry_acl, "BCD-Template", true, false)?;
     }
     for rel in [
@@ -1027,9 +1021,12 @@ fn verify_dest_bcd_hive(
         verify_non_reparse_entry(&bcd_verbatim, boot_vol_guid, Some(false), false, entry_acl)?,
         EntryCheck::Present { .. }
     );
-    let _ = sweep_and_clean_hive_companions(&cur, "BCD", boot_vol_guid, entry_acl, cancel)?;
+    sweep_and_clean_hive_companions(&cur, "BCD", boot_vol_guid, entry_acl, cancel)?;
     if bcd_present {
-        verify_hive_base_block(&bcd_verbatim, boot_vol_guid, entry_acl, "BCD", true, false)?;
+        // `bcd.dll` opens `BCD` via `NtLoadKey` (which cannot pass `REG_HIVE_NO_RM`), so live or
+        // offline-edited `BCD` hives can retain `Flags & 0x1`; all TxR/CLFS companions were purged
+        // above so `CmpStartRMLog` starts with a fresh log and never parses untrusted CLFS files.
+        verify_hive_base_block(&bcd_verbatim, boot_vol_guid, entry_acl, "BCD", false, false)?;
         let hive_path = match style {
             PartitionStyle::Gpt => format!("{boot_letter}:\\EFI\\Microsoft\\Boot\\BCD"),
             PartitionStyle::Mbr => format!("{boot_letter}:\\Boot\\BCD"),
@@ -1051,7 +1048,7 @@ fn clear_offline_mounted_devices(
 
     // `SeBackupPrivilege` and `SeRestorePrivilege` are enabled by `run_post_restore` before
     // `DriveSlot::acquire` so `FILE_FLAG_BACKUP_SEMANTICS` can traverse restricted system ACLs.
-    let removed_txr = verify_offline_hive_path(os_letter, os_vol_guid, os_acl, cancel)?;
+    verify_offline_hive_path(os_letter, os_vol_guid, os_acl, cancel)?;
 
     let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
     let hive = PrivateAppHive::load(&hive_path, false)?;
@@ -1139,7 +1136,9 @@ fn clear_offline_mounted_devices(
         Ok(deleted) => {
             unload_res?;
             let hive_verbatim = format!(r"\\?\{os_letter}:\Windows\System32\config\SYSTEM");
-            verify_hive_base_block(&hive_verbatim, os_vol_guid, os_acl.entry, "SYSTEM", removed_txr, true)?;
+            // `REG_HIVE_NO_RM` skips KTM RM initialization, so `Flags & 0x1` from live capture
+            // remains set across flush/unload while `CheckSum` and `Sequence1 == Sequence2` are updated.
+            verify_hive_base_block(&hive_verbatim, os_vol_guid, os_acl.entry, "SYSTEM", false, true)?;
             Ok(deleted)
         }
         Err(err) => {
