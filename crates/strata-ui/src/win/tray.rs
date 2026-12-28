@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use strata_svc::ipc::SourceRunState;
 use strata_svc::win::{
     OwnedHandle, ProcThreadAttrList, SecurityDescriptor, TokenUserSid, is_win32_error, last_os_error, last_win32_error,
@@ -24,7 +24,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{
     GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-    SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenSessionId,
+    SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_ELEVATION_TYPE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevationType,
+    TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel, TokenSessionId,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -53,8 +54,10 @@ use zeroize::Zeroizing;
 use crate::backend::{ActionOutcome, DashboardSnapshot, ExportJobState, UiBackend};
 use crate::http::LoopbackServer;
 use crate::state::{
-    MAX_BALLOON_BODY_UTF16, MAX_BALLOON_TITLE_UTF16, NotificationTracker, TrayHealth, TrayNotification, compute_health,
-    format_admin_mutex_name, format_tooltip, truncate_utf16, validate_loopback_launch_url,
+    MANDATORY_HIGH_RID, MAX_BALLOON_BODY_UTF16, MAX_BALLOON_TITLE_UTF16, NotificationTracker,
+    TOKEN_ELEVATION_TYPE_DEFAULT, TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_LIMITED, TrayHealth,
+    TrayNotification, compute_health, format_admin_mutex_name, format_tooltip, shell_integrity_allowed, truncate_utf16,
+    validate_loopback_launch_url,
 };
 use crate::win::ComStaGuard;
 use crate::win::icon::{IconSet, system_uses_light_theme};
@@ -67,9 +70,13 @@ pub const ACTIVATE_MESSAGE_NAME: &str = "MesaStrataUiActivate";
 const ADMIN_MUTEX_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 const MAX_WIN32_PATH_UTF16: usize = 32_768;
 const MAX_TOKEN_INFO_BYTES: usize = 4096;
-const ADMIN_DASHBOARD_SAME_USER_ERR: &str = "Admin Mode dashboard requires a split-token Administrator desktop session (refusing to hand an Admin auth token across a user-SID boundary). Use the standard dashboard for read-only status and individual UAC actions, or sign in as an Administrator.";
+const ADMIN_DASHBOARD_SAME_USER_ERR: &str = "Admin Mode dashboard requires a same-user Administrator desktop session (refusing to hand an Admin auth token across a user-SID boundary). Use the standard dashboard for read-only status and individual UAC actions, or sign in as an Administrator.";
 const _: () =
     assert!(ADMIN_DASHBOARD_SAME_USER_ERR.is_ascii() && ADMIN_DASHBOARD_SAME_USER_ERR.len() <= MAX_BALLOON_BODY_UTF16);
+const _: () = assert!(TOKEN_ELEVATION_TYPE_DEFAULT == TokenElevationTypeDefault);
+const _: () = assert!(TOKEN_ELEVATION_TYPE_FULL == TokenElevationTypeFull);
+const _: () = assert!(TOKEN_ELEVATION_TYPE_LIMITED == TokenElevationTypeLimited);
+const _: () = assert!(MANDATORY_HIGH_RID == SECURITY_MANDATORY_HIGH_RID as u32);
 
 const TRAY_ICON_ID: u32 = 1;
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -86,6 +93,8 @@ const POLL_FAST: Duration = Duration::from_millis(1500);
 const POLL_IDLE: Duration = Duration::from_secs(15);
 const ACTIVATE_FIND_RETRIES: usize = 10;
 const ACTIVATE_FIND_SLEEP: Duration = Duration::from_millis(50);
+const SHELL_PREFLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const SHELL_PREFLIGHT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 fn current_session_id() -> anyhow::Result<u32> {
     // SAFETY: `GetCurrentProcessId` takes no pointers and always succeeds.
@@ -293,6 +302,28 @@ fn token_session_id(token: &OwnedHandle) -> anyhow::Result<u32> {
     Ok(session_id)
 }
 
+fn token_elevation_type(token: &OwnedHandle) -> anyhow::Result<TOKEN_ELEVATION_TYPE> {
+    let mut elevation_type: TOKEN_ELEVATION_TYPE = 0;
+    let mut ret_len = 0u32;
+    // SAFETY: `token` is open with `TOKEN_QUERY`; `TokenElevationType` writes a single `TOKEN_ELEVATION_TYPE`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw(),
+            TokenElevationType,
+            (&raw mut elevation_type).cast(),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut ret_len,
+        )
+    };
+    if ok == 0 {
+        return Err(last_os_error()).context("GetTokenInformation(TokenElevationType)");
+    }
+    if ret_len != size_of::<TOKEN_ELEVATION_TYPE>() as u32 {
+        bail!("GetTokenInformation(TokenElevationType) returned unexpected size {ret_len}");
+    }
+    Ok(elevation_type)
+}
+
 fn token_integrity_rid(token: &OwnedHandle) -> anyhow::Result<u32> {
     let mut needed = 0u32;
     // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
@@ -379,15 +410,25 @@ pub fn show_error_dialog(title: &str, body: &str) {
     }
 }
 
-pub fn verify_same_user_desktop_shell() -> anyhow::Result<(String, OwnedHandle)> {
+#[derive(Debug)]
+pub enum ShellPreflightError {
+    NoShellWindow,
+    Rejected(anyhow::Error),
+}
+
+impl ShellPreflightError {
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::NoShellWindow => anyhow!("cannot start Admin Mode: no interactive desktop shell window"),
+            Self::Rejected(err) => err,
+        }
+    }
+}
+
+fn verify_desktop_shell_hwnd(shell_hwnd: HWND) -> anyhow::Result<(String, OwnedHandle)> {
     let win_dir = system_windows_directory()?;
     let explorer_exe = format!("{}\\explorer.exe", win_dir.trim_end_matches('\\'));
 
-    // SAFETY: `GetShellWindow` takes no arguments and returns null or the desktop shell's `HWND`.
-    let shell_hwnd = unsafe { GetShellWindow() };
-    if shell_hwnd.is_null() {
-        bail!("cannot start Admin Mode: no interactive desktop shell window");
-    }
     let mut shell_pid = 0u32;
     // SAFETY: `shell_hwnd` is non-null and `&mut shell_pid` is a valid writable `u32` out-pointer.
     let shell_tid = unsafe { GetWindowThreadProcessId(shell_hwnd, &mut shell_pid) };
@@ -422,26 +463,60 @@ pub fn verify_same_user_desktop_shell() -> anyhow::Result<(String, OwnedHandle)>
         bail!("refusing Admin Mode: shell session {shell_session} differs from current session {our_session}");
     }
 
-    // Same-user split-token UAC shares an identical `TokenUser` SID; cross-user Over-the-Shoulder
-    // UAC runs Explorer under a different user and must fail closed instead of exposing an Admin
-    // tray or handing an Admin launch token across a user-SID boundary.
-    let our_user = TokenUserSid::query_current_process().context("querying current process TokenUser")?;
+    // Same-user sessions (split-token UAC, built-in Administrator, or `EnableLUA=0`) share an
+    // identical `TokenUser` SID; cross-user Over-the-Shoulder UAC runs Explorer under a different
+    // user and must fail closed instead of exposing an Admin tray or handing an Admin launch token
+    // across a user-SID boundary.
+    let our_token = open_process_token(None, TOKEN_QUERY).context("OpenProcessToken(current process)")?;
+    let our_user = TokenUserSid::query(&our_token).context("querying current process TokenUser")?;
     let shell_user = TokenUserSid::query(&shell_token).context("querying shell process TokenUser")?;
     if !our_user.matches(&shell_user) {
         bail!("{ADMIN_DASHBOARD_SAME_USER_ERR}");
     }
 
+    let our_elevation_type = token_elevation_type(&our_token)?;
+    let shell_elevation_type = token_elevation_type(&shell_token)?;
     let shell_il = token_integrity_rid(&shell_token)?;
-    let high_rid = SECURITY_MANDATORY_HIGH_RID as u32;
-    if shell_il >= high_rid {
-        bail!("refusing Admin Mode: shell integrity RID 0x{shell_il:04X} is not below High (0x{high_rid:04X})");
+    if !shell_integrity_allowed(shell_il, our_elevation_type, shell_elevation_type) {
+        bail!(
+            "refusing Admin Mode: shell integrity RID 0x{shell_il:04X} not allowed for elevation types (ours={our_elevation_type}, shell={shell_elevation_type})"
+        );
     }
 
     Ok((explorer_exe, shell_proc))
 }
 
+pub fn verify_same_user_desktop_shell() -> Result<(String, OwnedHandle), ShellPreflightError> {
+    // SAFETY: `GetShellWindow` takes no arguments and returns null or the desktop shell's `HWND`.
+    let shell_hwnd = unsafe { GetShellWindow() };
+    if shell_hwnd.is_null() {
+        return Err(ShellPreflightError::NoShellWindow);
+    }
+    verify_desktop_shell_hwnd(shell_hwnd).map_err(ShellPreflightError::Rejected)
+}
+
+pub fn verify_same_user_desktop_shell_with_retry(wait_for_shell: bool) -> anyhow::Result<(String, OwnedHandle)> {
+    let deadline = wait_for_shell.then(|| Instant::now() + SHELL_PREFLIGHT_WAIT_TIMEOUT);
+    loop {
+        match verify_same_user_desktop_shell() {
+            Ok(shell) => return Ok(shell),
+            Err(ShellPreflightError::NoShellWindow) => {
+                let Some(deadline) = deadline else {
+                    return Err(ShellPreflightError::NoShellWindow.into_anyhow());
+                };
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(ShellPreflightError::NoShellWindow.into_anyhow());
+                }
+                thread::sleep(SHELL_PREFLIGHT_POLL_INTERVAL.min(deadline - now));
+            }
+            Err(ShellPreflightError::Rejected(err)) => return Err(err),
+        }
+    }
+}
+
 fn open_url_deelevated(url: &str) -> anyhow::Result<()> {
-    let (explorer_exe, shell_proc) = verify_same_user_desktop_shell()?;
+    let (explorer_exe, shell_proc) = verify_same_user_desktop_shell().map_err(ShellPreflightError::into_anyhow)?;
     let win_dir = explorer_exe
         .strip_suffix("\\explorer.exe")
         .filter(|d| !d.is_empty())
@@ -471,8 +546,9 @@ fn open_url_deelevated(url: &str) -> anyhow::Result<()> {
         let mut pi = PROCESS_INFORMATION::default();
 
         // Calling `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` and no explicit token
-        // makes `PspAllocateProcess` inherit `shell_proc`'s Medium-integrity primary token directly
-        // without `seclogon` or `SeAssignPrimaryTokenPrivilege`, avoiding High-IL `HKCU` ProgId resolution.
+        // makes `PspAllocateProcess` inherit `shell_proc`'s primary token directly (Medium-IL under
+        // split-token UAC, or the session's non-split token when `TokenElevationTypeDefault` applies)
+        // without `seclogon` or `SeAssignPrimaryTokenPrivilege`.
         // SAFETY: `explorer_exe_w`, `cmd_line_w` (mutable per Win32 contract), and `win_dir_w` are
         // NUL-terminated UTF-16 buffers live across the call; `si` is a valid `STARTUPINFOEXW` paired
         // with `EXTENDED_STARTUPINFO_PRESENT`, and returned handles are adopted immediately below.

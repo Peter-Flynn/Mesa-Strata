@@ -273,6 +273,26 @@ pub fn quote_win32_arg(arg: &str) -> String {
 pub const ADMIN_MUTEX_PREFIX: &str = r"Global\MesaStrataUiAdmin";
 pub const MAX_LAUNCH_URL_LEN: usize = 2048;
 
+// Win32 `TOKEN_ELEVATION_TYPE` (`TokenElevationType*`) and `SECURITY_MANDATORY_HIGH_RID`
+// mirrored portably for Linux tests and verified at compile time against `windows-sys` in `win::tray`.
+pub const TOKEN_ELEVATION_TYPE_DEFAULT: i32 = 1;
+pub const TOKEN_ELEVATION_TYPE_FULL: i32 = 2;
+pub const TOKEN_ELEVATION_TYPE_LIMITED: i32 = 3;
+pub const MANDATORY_HIGH_RID: u32 = 0x3000;
+
+pub fn shell_integrity_allowed(shell_rid: u32, our_elevation_type: i32, shell_elevation_type: i32) -> bool {
+    if shell_rid > MANDATORY_HIGH_RID {
+        return false;
+    }
+    match (our_elevation_type, shell_elevation_type) {
+        (TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_LIMITED | TOKEN_ELEVATION_TYPE_DEFAULT) => {
+            shell_rid < MANDATORY_HIGH_RID
+        }
+        (TOKEN_ELEVATION_TYPE_DEFAULT, TOKEN_ELEVATION_TYPE_DEFAULT) => true,
+        _ => false,
+    }
+}
+
 pub fn format_admin_mutex_name(session_id: u32) -> String {
     format!("{ADMIN_MUTEX_PREFIX}-{session_id}")
 }
@@ -545,5 +565,38 @@ mod tests {
         assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?a=1|calc"));
         assert!(!validate_loopback_launch_url("http://127.0.0.1:8080/auth?a=\u{00A0}"));
         assert!(!validate_loopback_launch_url(&format!("http://127.0.0.1:8080/{}", "a".repeat(MAX_LAUNCH_URL_LEN))));
+    }
+
+    #[test]
+    fn shell_integrity_policy_enforces_elevation_types_and_bounds() {
+        const LOW_RID: u32 = 0x1000;
+        const MEDIUM_RID: u32 = 0x2000;
+        const SYSTEM_RID: u32 = 0x4000;
+
+        // Split-token UAC: elevated `Full` process must strictly de-elevate below High IL.
+        assert!(shell_integrity_allowed(MEDIUM_RID, TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_LIMITED));
+        assert!(shell_integrity_allowed(LOW_RID, TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_LIMITED));
+        assert!(shell_integrity_allowed(MEDIUM_RID, TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_DEFAULT));
+        assert!(!shell_integrity_allowed(MANDATORY_HIGH_RID, TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_LIMITED));
+        assert!(!shell_integrity_allowed(MANDATORY_HIGH_RID, TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_FULL));
+        assert!(!shell_integrity_allowed(MEDIUM_RID, TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_FULL));
+        assert!(!shell_integrity_allowed(SYSTEM_RID, TOKEN_ELEVATION_TYPE_FULL, TOKEN_ELEVATION_TYPE_LIMITED));
+
+        // Non-split-token built-in Administrator (`FilterAdministratorToken=0`) or `EnableLUA=0`.
+        assert!(shell_integrity_allowed(
+            MANDATORY_HIGH_RID,
+            TOKEN_ELEVATION_TYPE_DEFAULT,
+            TOKEN_ELEVATION_TYPE_DEFAULT
+        ));
+        assert!(shell_integrity_allowed(MEDIUM_RID, TOKEN_ELEVATION_TYPE_DEFAULT, TOKEN_ELEVATION_TYPE_DEFAULT));
+        assert!(!shell_integrity_allowed(SYSTEM_RID, TOKEN_ELEVATION_TYPE_DEFAULT, TOKEN_ELEVATION_TYPE_DEFAULT));
+        assert!(!shell_integrity_allowed(MANDATORY_HIGH_RID, TOKEN_ELEVATION_TYPE_DEFAULT, TOKEN_ELEVATION_TYPE_FULL));
+        assert!(!shell_integrity_allowed(MEDIUM_RID, TOKEN_ELEVATION_TYPE_DEFAULT, TOKEN_ELEVATION_TYPE_LIMITED));
+
+        // Unexpected or invalid elevation types always fail closed.
+        assert!(!shell_integrity_allowed(MEDIUM_RID, TOKEN_ELEVATION_TYPE_LIMITED, TOKEN_ELEVATION_TYPE_LIMITED));
+        assert!(!shell_integrity_allowed(MEDIUM_RID, 0, TOKEN_ELEVATION_TYPE_LIMITED));
+        assert!(!shell_integrity_allowed(MEDIUM_RID, TOKEN_ELEVATION_TYPE_FULL, 99));
+        assert!(!shell_integrity_allowed(MANDATORY_HIGH_RID, 99, 99));
     }
 }
