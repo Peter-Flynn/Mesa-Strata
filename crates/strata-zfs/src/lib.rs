@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use fake::Fake;
+pub use fake::{Fake, WrappedZfs, ZfsWrap};
 pub use real::Real;
 pub use zvalidate::{ZValidate, ZValidateOpts, ZValidateStatus};
 

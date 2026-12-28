@@ -1417,6 +1417,260 @@ impl Zfs for Fake {
     }
 }
 
+pub trait ZfsWrap: Send + Sync {
+    fn inner(&self) -> &dyn Zfs;
+
+    fn exists(&self, ds: &str) -> Result<bool> {
+        self.inner().exists(ds)
+    }
+    fn dataset_type(&self, ds: &str) -> Result<DsType> {
+        self.inner().dataset_type(ds)
+    }
+    fn children(&self, ds: &str) -> Result<Vec<String>> {
+        self.inner().children(ds)
+    }
+    fn children_props(&self, ds: &str, props: &[&str]) -> Result<Vec<(String, Vec<Option<String>>)>> {
+        self.inner().children_props(ds, props)
+    }
+    fn snapshots(&self, ds: &str, user_props: &[&str]) -> Result<Vec<Snap>> {
+        self.inner().snapshots(ds, user_props)
+    }
+    fn bookmarks(&self, ds: &str) -> Result<Vec<Bookmark>> {
+        self.inner().bookmarks(ds)
+    }
+    fn get_prop(&self, ds: &str, prop: &str) -> Result<Option<String>> {
+        self.inner().get_prop(ds, prop)
+    }
+    fn get_props(&self, ds: &str, props: &[&str]) -> Result<Vec<Option<String>>> {
+        self.inner().get_props(ds, props)
+    }
+    fn set_props(&self, target: &str, props: &[(&str, &str)]) -> Result<()> {
+        self.inner().set_props(target, props)
+    }
+    fn create(&self, ds: &str, props: &[(&str, &str)]) -> Result<()> {
+        self.inner().create(ds, props)
+    }
+    fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> Result<()> {
+        self.inner().snapshot(snaps, props)
+    }
+    fn hold(&self, snap: &str, tag: &str) -> Result<()> {
+        self.inner().hold(snap, tag)
+    }
+    fn release(&self, snap: &str, tag: &str) -> Result<()> {
+        self.inner().release(snap, tag)
+    }
+    fn holds(&self, snap: &str) -> Result<Vec<String>> {
+        self.inner().holds(snap)
+    }
+    fn destroy_snapshots(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
+        self.inner().destroy_snapshots(snaps)
+    }
+    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()> {
+        self.inner().destroy_snapshots_atomic(snaps)
+    }
+    fn bookmark(&self, snap: &str, bookmark: &str) -> Result<()> {
+        self.inner().bookmark(snap, bookmark)
+    }
+    fn destroy_bookmarks(&self, bookmarks: &[String]) -> Result<()> {
+        self.inner().destroy_bookmarks(bookmarks)
+    }
+    fn send(
+        &self,
+        snap: &str,
+        from: Option<&str>,
+        flags: SendFlags,
+        resume: Option<(u64, u64)>,
+        out: OwnedFd,
+    ) -> Result<Job> {
+        self.inner().send(snap, from, flags, resume, out)
+    }
+    fn receive(&self, target: &str, opts: &RecvOpts) -> Result<Receiving> {
+        self.inner().receive(target, opts)
+    }
+    fn receive_abort(&self, ds: &str) -> Result<()> {
+        self.inner().receive_abort(ds)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.inner().rename(from, to)
+    }
+    fn mount(&self, ds: &str) -> Result<()> {
+        self.inner().mount(ds)
+    }
+    fn promote(&self, ds: &str) -> Result<()> {
+        self.inner().promote(ds)
+    }
+    fn inherit(&self, ds: &str, prop: &str) -> Result<()> {
+        self.inner().inherit(ds, prop)
+    }
+    fn destroy(&self, ds: &str) -> Result<()> {
+        self.inner().destroy(ds)
+    }
+    fn unmount(&self, ds: &str) -> Result<()> {
+        self.inner().unmount(ds)
+    }
+    fn local_props(&self, ds: &str) -> Result<Vec<(String, String)>> {
+        self.inner().local_props(ds)
+    }
+    fn destroy_recursive(&self, ds: &str) -> Result<()> {
+        self.inner().destroy_recursive(ds)
+    }
+    fn allow(&self, user: &str, perms: &str, ds: &str) -> Result<()> {
+        self.inner().allow(user, perms, ds)
+    }
+    fn local_allows(&self, ds: &str) -> Result<Vec<Delegation>> {
+        self.inner().local_allows(ds)
+    }
+    fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> Result<()> {
+        self.inner().apply_delegation(ds, deleg)
+    }
+    fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> Result<()> {
+        self.inner().clone_snapshot(origin_snap, target_ds, props)
+    }
+    fn rollback(&self, ds: &str) -> Result<()> {
+        self.inner().rollback(ds)
+    }
+    fn pool_scrub_status(&self, pool: &str) -> Result<PoolScrubStatus> {
+        self.inner().pool_scrub_status(pool)
+    }
+    fn dataset_dir(&self, ds: &str) -> Option<PathBuf> {
+        self.inner().dataset_dir(ds)
+    }
+}
+
+pub struct WrappedZfs<T>(pub T);
+
+impl<T> std::ops::Deref for WrappedZfs<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for WrappedZfs<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: ZfsWrap> Zfs for WrappedZfs<T> {
+    fn exists(&self, ds: &str) -> Result<bool> {
+        self.0.exists(ds)
+    }
+    fn dataset_type(&self, ds: &str) -> Result<DsType> {
+        self.0.dataset_type(ds)
+    }
+    fn children(&self, ds: &str) -> Result<Vec<String>> {
+        self.0.children(ds)
+    }
+    fn children_props(&self, ds: &str, props: &[&str]) -> Result<Vec<(String, Vec<Option<String>>)>> {
+        self.0.children_props(ds, props)
+    }
+    fn snapshots(&self, ds: &str, user_props: &[&str]) -> Result<Vec<Snap>> {
+        self.0.snapshots(ds, user_props)
+    }
+    fn bookmarks(&self, ds: &str) -> Result<Vec<Bookmark>> {
+        self.0.bookmarks(ds)
+    }
+    fn get_prop(&self, ds: &str, prop: &str) -> Result<Option<String>> {
+        self.0.get_prop(ds, prop)
+    }
+    fn get_props(&self, ds: &str, props: &[&str]) -> Result<Vec<Option<String>>> {
+        self.0.get_props(ds, props)
+    }
+    fn set_props(&self, target: &str, props: &[(&str, &str)]) -> Result<()> {
+        self.0.set_props(target, props)
+    }
+    fn create(&self, ds: &str, props: &[(&str, &str)]) -> Result<()> {
+        self.0.create(ds, props)
+    }
+    fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> Result<()> {
+        self.0.snapshot(snaps, props)
+    }
+    fn hold(&self, snap: &str, tag: &str) -> Result<()> {
+        self.0.hold(snap, tag)
+    }
+    fn release(&self, snap: &str, tag: &str) -> Result<()> {
+        self.0.release(snap, tag)
+    }
+    fn holds(&self, snap: &str) -> Result<Vec<String>> {
+        self.0.holds(snap)
+    }
+    fn destroy_snapshots(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
+        self.0.destroy_snapshots(snaps)
+    }
+    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()> {
+        self.0.destroy_snapshots_atomic(snaps)
+    }
+    fn bookmark(&self, snap: &str, bookmark: &str) -> Result<()> {
+        self.0.bookmark(snap, bookmark)
+    }
+    fn destroy_bookmarks(&self, bookmarks: &[String]) -> Result<()> {
+        self.0.destroy_bookmarks(bookmarks)
+    }
+    fn send(
+        &self,
+        snap: &str,
+        from: Option<&str>,
+        flags: SendFlags,
+        resume: Option<(u64, u64)>,
+        out: OwnedFd,
+    ) -> Result<Job> {
+        self.0.send(snap, from, flags, resume, out)
+    }
+    fn receive(&self, target: &str, opts: &RecvOpts) -> Result<Receiving> {
+        self.0.receive(target, opts)
+    }
+    fn receive_abort(&self, ds: &str) -> Result<()> {
+        self.0.receive_abort(ds)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.0.rename(from, to)
+    }
+    fn mount(&self, ds: &str) -> Result<()> {
+        self.0.mount(ds)
+    }
+    fn promote(&self, ds: &str) -> Result<()> {
+        self.0.promote(ds)
+    }
+    fn inherit(&self, ds: &str, prop: &str) -> Result<()> {
+        self.0.inherit(ds, prop)
+    }
+    fn destroy(&self, ds: &str) -> Result<()> {
+        self.0.destroy(ds)
+    }
+    fn unmount(&self, ds: &str) -> Result<()> {
+        self.0.unmount(ds)
+    }
+    fn local_props(&self, ds: &str) -> Result<Vec<(String, String)>> {
+        self.0.local_props(ds)
+    }
+    fn destroy_recursive(&self, ds: &str) -> Result<()> {
+        self.0.destroy_recursive(ds)
+    }
+    fn allow(&self, user: &str, perms: &str, ds: &str) -> Result<()> {
+        self.0.allow(user, perms, ds)
+    }
+    fn local_allows(&self, ds: &str) -> Result<Vec<Delegation>> {
+        self.0.local_allows(ds)
+    }
+    fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> Result<()> {
+        self.0.apply_delegation(ds, deleg)
+    }
+    fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> Result<()> {
+        self.0.clone_snapshot(origin_snap, target_ds, props)
+    }
+    fn rollback(&self, ds: &str) -> Result<()> {
+        self.0.rollback(ds)
+    }
+    fn pool_scrub_status(&self, pool: &str) -> Result<PoolScrubStatus> {
+        self.0.pool_scrub_status(pool)
+    }
+    fn dataset_dir(&self, ds: &str) -> Option<PathBuf> {
+        self.0.dataset_dir(ds)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1648,5 +1902,46 @@ mod tests {
             vec![Some("aes-256-gcm".into()), Some("tank/enc_root/raw".into())]
         );
         assert_eq!(dst.content("tank/enc_root/raw@s1").unwrap(), src.content("rpool/data@s1").unwrap());
+    }
+
+    #[test]
+    fn wrapped_zfs_forwards_all_methods_and_applies_overrides() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OverrideZfs {
+            inner: Fake,
+            prop_hits: AtomicUsize,
+        }
+
+        impl ZfsWrap for OverrideZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
+            }
+
+            fn get_prop(&self, ds: &str, prop: &str) -> Result<Option<String>> {
+                self.prop_hits.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_prop(ds, prop)
+            }
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let fake = Fake::open(t.path()).unwrap();
+        fake.create_pool("tank").unwrap();
+        let w = Arc::new(WrappedZfs(OverrideZfs { inner: fake, prop_hits: AtomicUsize::new(0) }));
+        let z: &dyn Zfs = &*w;
+
+        z.create("tank/blk", &[("strata:kind", "block")]).unwrap();
+        assert_eq!(z.get_prop("tank/blk", "strata:kind").unwrap().as_deref(), Some("block"));
+        assert_eq!(w.prop_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            z.get_props("tank/blk", &["strata:kind", "type"]).unwrap(),
+            vec![Some("block".into()), Some("filesystem".into())]
+        );
+        assert_eq!(
+            z.children_props("tank", &["strata:kind"]).unwrap(),
+            vec![("tank/blk".into(), vec![Some("block".into())])]
+        );
+        assert!(z.dataset_dir("tank/blk").is_some());
     }
 }

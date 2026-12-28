@@ -41,6 +41,16 @@ pub fn valid_block_size(block_size: u32) -> bool {
     block_size.is_power_of_two() && (MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size)
 }
 
+pub fn validate_block_geometry(size_bytes: u64, block_size: u32) -> Result<()> {
+    if !valid_block_size(block_size) {
+        return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
+    }
+    if size_bytes > MAX_BLOCK_SIZE_BYTES {
+        return Err(Error::InvalidGeometry(format!("size_bytes {size_bytes} exceeds maximum {MAX_BLOCK_SIZE_BYTES}")));
+    }
+    Ok(())
+}
+
 pub fn is_all_zero(buf: &[u8]) -> bool {
     let (chunks, rem) = buf.as_chunks::<16>();
     chunks.iter().all(|c| u128::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
@@ -339,5 +349,21 @@ mod tests {
         let mut bad_cache = L1HashCache::new(4);
         let err = bad_cache.get_range(0, 4, |_, _| Ok(vec![[1; 16]; 3])).unwrap_err();
         assert!(matches!(err, Error::Transport(ref m) if m.contains("truncated L1 HashRangeReply")));
+    }
+
+    #[test]
+    fn validate_block_geometry_enforces_block_size_and_max_size() {
+        validate_block_geometry(0, MIN_BLOCK_SIZE).unwrap();
+        validate_block_geometry(MAX_BLOCK_SIZE_BYTES, MAX_BLOCK_SIZE).unwrap();
+
+        for bad_bs in [0, MIN_BLOCK_SIZE - 1, 12_345, MAX_BLOCK_SIZE * 2] {
+            let err = validate_block_geometry(DEFAULT_BLOCK_SIZE as u64, bad_bs).unwrap_err();
+            assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("block_size")), "{err:?}");
+        }
+        let err = validate_block_geometry(MAX_BLOCK_SIZE_BYTES + 1, DEFAULT_BLOCK_SIZE).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidGeometry(ref m) if m.contains("size_bytes") && m.contains("exceeds")),
+            "{err:?}"
+        );
     }
 }

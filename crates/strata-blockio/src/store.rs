@@ -25,14 +25,14 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use crate::hash::{
     GROUP_BLOCKS, HASH_LEN, HASH_ZERO, HEADER_LEN, MAGIC_L0, MAGIC_L1, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES,
     MAX_EXTENT_BYTES, ManifestHeader, block_count, block_len, canonical_hash, group_count, group_hash,
-    valid_block_size, validate_block_range,
+    validate_block_geometry, validate_block_range,
 };
 use crate::{Error, Result};
 
 // 4 KiB matches Linux O_DIRECT buffer/sector alignment and ZFS ashift=12.
 pub const DIRECT_ALIGN: usize = 4096;
 const REBUILD_CHUNK_GROUPS: u64 = 4096;
-// Auto-checkpoints dirty_l0 at ~3 MiB RAM even on multi-TiB rebases or checkpoint-less clients.
+// Bounds dirty_l0 RAM at ~3 MiB by auto-checkpointing live writes and flushing nosync during copy_to.
 const MAX_DIRTY_L0: usize = 65_536;
 // Caps retained mismatch indices per report so massively corrupt images stay bounded in RAM.
 pub const MAX_VERIFY_MISMATCHES: usize = 64;
@@ -190,14 +190,7 @@ impl BlockStore {
                 let Some((logical_size, block_size)) = create_if_missing else {
                     return Err(Error::Io(e));
                 };
-                if !valid_block_size(block_size) {
-                    return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
-                }
-                if logical_size > MAX_BLOCK_SIZE_BYTES {
-                    return Err(Error::InvalidGeometry(format!(
-                        "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}"
-                    )));
-                }
+                validate_block_geometry(logical_size, block_size)?;
                 let (data, direct_io) = open_file_at(dir_fd, "data", false, true, true)?;
                 let (hashes, _) = open_file_at(dir_fd, "hashes", false, true, false)?;
                 let (hashes_l1, _) = open_file_at(dir_fd, "hashes.l1", false, true, false)?;
@@ -249,14 +242,7 @@ impl BlockStore {
                 let Some((logical_size, block_size)) = create_if_missing else {
                     return Err(Error::Io(io::Error::new(ErrorKind::NotFound, "hashes manifest not found")));
                 };
-                if !valid_block_size(block_size) {
-                    return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
-                }
-                if logical_size > MAX_BLOCK_SIZE_BYTES {
-                    return Err(Error::InvalidGeometry(format!(
-                        "logical_size {logical_size} exceeds maximum {MAX_BLOCK_SIZE_BYTES}"
-                    )));
-                }
+                validate_block_geometry(logical_size, block_size)?;
                 let data =
                     std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&data_path)?;
                 let hashes = std::fs::OpenOptions::new()
@@ -455,7 +441,7 @@ impl BlockStore {
     }
 
     pub fn write_extent(&mut self, offset: u64, data: &[u8], expected_hashes: &[[u8; 16]]) -> Result<()> {
-        self.write_extent_inner(offset, data, expected_hashes, true)
+        self.write_extent_inner(offset, data, expected_hashes, true, true)
     }
 
     fn write_extent_inner(
@@ -464,6 +450,7 @@ impl BlockStore {
         data: &[u8],
         expected_hashes: &[[u8; 16]],
         verify_hashes: bool,
+        sync_flush: bool,
     ) -> Result<()> {
         self.require_writable()?;
         if data.len() > MAX_EXTENT_BYTES {
@@ -519,12 +506,20 @@ impl BlockStore {
             self.dirty_l0.insert(first_block + i as u64, h);
         }
         if self.dirty_l0.len() >= MAX_DIRTY_L0 {
-            self.checkpoint()?;
+            if sync_flush {
+                self.checkpoint()?;
+            } else {
+                self.flush_dirty_nosync()?;
+            }
         }
         Ok(())
     }
 
     pub fn discard(&mut self, offset: u64, len: u64) -> Result<()> {
+        self.discard_inner(offset, len, true)
+    }
+
+    fn discard_inner(&mut self, offset: u64, len: u64, sync_flush: bool) -> Result<()> {
         self.require_writable()?;
         if len > MAX_DISCARD_BYTES {
             return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_DISCARD_BYTES}")));
@@ -535,19 +530,33 @@ impl BlockStore {
             self.dirty_l0.insert(first_block + i, HASH_ZERO);
         }
         if self.dirty_l0.len() >= MAX_DIRTY_L0 {
-            self.checkpoint()?;
+            if sync_flush {
+                self.checkpoint()?;
+            } else {
+                self.flush_dirty_nosync()?;
+            }
         }
         Ok(())
     }
 
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.flush_dirty(true)
+    }
+
+    fn flush_dirty_nosync(&mut self) -> Result<()> {
+        self.flush_dirty(false)
+    }
+
+    fn flush_dirty(&mut self, sync: bool) -> Result<()> {
         self.require_writable()?;
-        if self.dirty_l0.is_empty() && self.dirty_l1_groups.is_empty() && !self.header_dirty {
+        if self.dirty_l0.is_empty() && self.dirty_l1_groups.is_empty() && !(sync && self.header_dirty) {
             return Ok(());
         }
 
-        // Strict crash-safety order: data -> L0 hashes -> L1 group hashes.
-        file_datasync(&self.data)?;
+        if sync {
+            // Strict crash-safety order: data -> L0 hashes -> L1 group hashes.
+            file_datasync(&self.data)?;
+        }
 
         let gb = self.group_blocks as u64;
         let mut affected_groups = self.dirty_l1_groups.clone();
@@ -577,9 +586,11 @@ impl BlockStore {
         if let Some(s) = run_start {
             pwrite_all(&self.hashes, HEADER_LEN as u64 + s * HASH_LEN as u64, &run_bytes)?;
         }
-        let l0_hdr = ManifestHeader::new_l0(self.block_size, self.group_blocks, self.logical_size);
-        pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
-        file_datasync(&self.hashes)?;
+        if sync {
+            let l0_hdr = ManifestHeader::new_l0(self.block_size, self.group_blocks, self.logical_size);
+            pwrite_all(&self.hashes, 0, &l0_hdr.encode())?;
+            file_datasync(&self.hashes)?;
+        }
 
         let n_blocks = self.block_count();
         let n_groups = group_count(n_blocks, self.group_blocks);
@@ -602,13 +613,17 @@ impl BlockStore {
         if let Some((s, len)) = l1_run {
             self.recompute_l1_range(s, len, n_blocks, &mut l0_buf, &mut l1_buf)?;
         }
-        let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
-        pwrite_all(&self.hashes_l1, 0, &l1_hdr.encode())?;
-        file_datasync(&self.hashes_l1)?;
+        if sync {
+            let l1_hdr = ManifestHeader::new_l1(self.block_size, self.group_blocks, self.logical_size);
+            pwrite_all(&self.hashes_l1, 0, &l1_hdr.encode())?;
+            file_datasync(&self.hashes_l1)?;
+        }
 
         self.dirty_l0.clear();
         self.dirty_l1_groups.clear();
-        self.header_dirty = false;
+        // Keep `header_dirty` set after a nosync flush so the final `checkpoint()` still
+        // fdatasyncs `data`, `hashes`, and `hashes.l1` even if no further blocks are dirtied.
+        self.header_dirty = !sync;
         Ok(())
     }
 
@@ -864,7 +879,7 @@ impl BlockStore {
         let discard_chunked = |dst: &mut BlockStore, mut off: u64, mut len: u64| -> Result<()> {
             while len > 0 {
                 let take = len.min(MAX_DISCARD_BYTES);
-                dst.discard(off, take)?;
+                dst.discard_inner(off, take, false)?;
                 off += take;
                 len -= take;
             }
@@ -934,7 +949,7 @@ impl BlockStore {
                         let blk = run_start_b + run_start as u64;
                         let hashes = &src_l0[run_start..i];
                         let data = self.read_extent_slice(blk, hashes)?;
-                        dst.write_extent_inner(blk * bs, data, hashes, false)?;
+                        dst.write_extent_inner(blk * bs, data, hashes, false, false)?;
                     }
                 }
             }
@@ -1868,5 +1883,56 @@ mod tests {
         rw_resize.resize(bs as u64).unwrap();
         drop(rw_resize);
         assert!(matches!(ro_big.verify(VerifyMode::Metadata), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn copy_to_and_flush_dirty_nosync_produce_verify_clean_store() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        // 33 full blocks + partial tail spans 3 L1 groups with mid-group nosync flushes.
+        let size = bs as u64 * 33 + 513;
+
+        let mut src = BlockStore::open_path(src_dir.path(), false, Some((size, bs))).unwrap();
+        let b0 = vec![0x11u8; bs_u];
+        let b1 = vec![0x22u8; bs_u];
+        let b16 = vec![0x33u8; bs_u];
+        let tail = vec![0x44u8; 513];
+        src.write_extent(0, &b0, &[canonical_hash(&b0)]).unwrap();
+        src.flush_dirty_nosync().unwrap();
+        assert!(src.dirty_l0.is_empty());
+        assert!(src.header_dirty, "nosync flush must keep header_dirty set until checkpoint");
+        assert!(matches!(src.verify(VerifyMode::Metadata), Err(Error::InvalidGeometry(_))));
+
+        // Second half of group 0 + group 1 + partial tail, then exact-boundary nosync flush before checkpoint.
+        src.write_extent(bs as u64, &b1, &[canonical_hash(&b1)]).unwrap();
+        src.write_extent(bs as u64 * 16, &b16, &[canonical_hash(&b16)]).unwrap();
+        src.write_extent(bs as u64 * 33, &tail, &[canonical_hash(&tail)]).unwrap();
+        src.flush_dirty_nosync().unwrap();
+        assert!(src.dirty_l0.is_empty() && src.header_dirty);
+        src.checkpoint().unwrap();
+        assert!(!src.header_dirty);
+        let src_rep = src.verify(VerifyMode::FullData).unwrap();
+        assert!(src_rep.is_ok(), "{src_rep:?}");
+
+        // Seed dst with stale blocks so copy_to exercises both writes and discards.
+        let mut dst = BlockStore::open_path(dst_dir.path(), false, Some((size, bs))).unwrap();
+        let stale = vec![0xEEu8; bs_u];
+        let h_stale = canonical_hash(&stale);
+        dst.write_extent(bs as u64 * 2, &stale, &[h_stale]).unwrap();
+        dst.write_extent(bs as u64 * 17, &stale, &[h_stale]).unwrap();
+        dst.checkpoint().unwrap();
+
+        src.copy_to(&mut dst).unwrap();
+        assert!(!dst.header_dirty);
+        let dst_rep = dst.verify(VerifyMode::FullData).unwrap();
+        assert_eq!(dst_rep, src_rep);
+        assert_eq!(dst.read_hash_range(0, 0, 34).unwrap(), src.read_hash_range(0, 0, 34).unwrap());
+        assert_eq!(dst.read_hash_range(1, 0, 3).unwrap(), src.read_hash_range(1, 0, 3).unwrap());
+
+        drop(dst);
+        let mut ro_dst = BlockStore::open_path(dst_dir.path(), true, None).unwrap();
+        assert_eq!(ro_dst.verify(VerifyMode::FullData).unwrap(), src_rep);
     }
 }

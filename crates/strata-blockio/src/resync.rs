@@ -9,8 +9,8 @@
 //!    `Discard`, emitting `Checkpoint` every `checkpoint_bytes` (default 256 MiB).
 
 use crate::hash::{
-    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES,
-    MAX_EXTENT_BYTES, MAX_HASH_RANGE, block_count, canonical_hash, group_count, group_hash, valid_block_size,
+    DEFAULT_BLOCK_SIZE, GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE,
+    block_count, canonical_hash, group_count, group_hash, valid_block_size, validate_block_geometry,
 };
 use crate::{Error, Result};
 
@@ -396,15 +396,7 @@ impl<S: BlockWriteSink + ?Sized> WindowBatcher<'_, '_, S> {
 }
 
 pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &ResyncConfig) -> Result<ResyncStats> {
-    if !valid_block_size(cfg.block_size) {
-        return Err(Error::InvalidGeometry(format!("invalid block_size {}", cfg.block_size)));
-    }
-    if cfg.logical_size > MAX_BLOCK_SIZE_BYTES {
-        return Err(Error::InvalidGeometry(format!(
-            "logical_size {} exceeds maximum {MAX_BLOCK_SIZE_BYTES}",
-            cfg.logical_size
-        )));
-    }
+    validate_block_geometry(cfg.logical_size, cfg.block_size)?;
     if cfg.logical_size == 0 {
         return Ok(ResyncStats::default());
     }
@@ -559,7 +551,7 @@ pub fn resync(src: &mut impl ResyncSource, sink: &mut impl ResyncSink, cfg: &Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::MIN_BLOCK_SIZE;
+    use crate::hash::{MAX_BLOCK_SIZE_BYTES, MIN_BLOCK_SIZE};
     use crate::store::BlockStore;
 
     struct SliceSource<'a> {

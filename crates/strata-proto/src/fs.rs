@@ -15,15 +15,11 @@ use zeroize::Zeroizing;
 #[cfg(unix)]
 pub const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
 
-/// Writes `data` to a unique sibling temp file, applies `fchmod`/`fchown` (Unix), fsyncs the
-/// file, atomically replaces `path` (`rename` + parent-dir fsync on Unix, `MoveFileExW` with
-/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows).
-pub fn atomic_write_file_opts(
+fn atomic_stage_and_replace<T>(
     path: &Path,
-    data: &[u8],
-    #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
-    #[cfg_attr(not(unix), allow(unused_variables))] owner: Option<(u32, u32)>,
-) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_variables))] initial_mode: Option<u32>,
+    populate: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|e| io::Error::other(format!("getrandom failed: {e}")))?;
@@ -33,31 +29,24 @@ pub fn atomic_write_file_opts(
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(mode);
+    if let Some(mode) = initial_mode {
+        opts.mode(mode);
+    }
 
-    let write_res: io::Result<()> = (|| {
+    let write_res: io::Result<T> = (|| {
         let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        #[cfg(unix)]
-        {
-            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            if let Some((uid, gid)) = owner {
-                rustix::fs::fchown(
-                    &f,
-                    Some(rustix::process::Uid::from_raw(uid)),
-                    Some(rustix::process::Gid::from_raw(gid)),
-                )
-                .map_err(io::Error::from)?;
-            }
-        }
+        let out = populate(&mut f)?;
         f.sync_all()?;
-        Ok(())
+        Ok(out)
     })();
 
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let out = match write_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
 
     if let Err(e) = replace_file(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -67,11 +56,56 @@ pub fn atomic_write_file_opts(
     #[cfg(unix)]
     sync_parent_dir(parent)?;
 
-    Ok(())
+    Ok(out)
+}
+
+/// Writes `data` to a unique sibling temp file, applies `fchmod`/`fchown` (Unix), fsyncs the
+/// file, atomically replaces `path` (`rename` + parent-dir fsync on Unix, `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows).
+pub fn atomic_write_file_opts(
+    path: &Path,
+    data: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
+    #[cfg_attr(not(unix), allow(unused_variables))] owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    atomic_stage_and_replace(path, Some(mode), |f| {
+        f.write_all(data)?;
+        #[cfg(unix)]
+        {
+            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            if let Some((uid, gid)) = owner {
+                rustix::fs::fchown(
+                    &*f,
+                    Some(rustix::process::Uid::from_raw(uid)),
+                    Some(rustix::process::Gid::from_raw(gid)),
+                )
+                .map_err(io::Error::from)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 pub fn atomic_write_file(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     atomic_write_file_opts(path, data, mode, None)
+}
+
+pub fn atomic_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
+    let mut src_file = File::open(src)?;
+    #[cfg(unix)]
+    let src_mode = src_file.metadata().ok().map(|m| m.permissions().mode() & 0o777);
+    #[cfg(not(unix))]
+    let src_mode: Option<u32> = None;
+
+    atomic_stage_and_replace(dst, src_mode, |tmp| {
+        let copied = io::copy(&mut src_file, tmp)?;
+        #[cfg(unix)]
+        if let Some(mode) = src_mode {
+            // Best-effort: removable FAT/exFAT targets reject fchmod while still accepting writes.
+            let _ = tmp.set_permissions(std::fs::Permissions::from_mode(mode));
+        }
+        Ok(copied)
+    })
 }
 
 pub(crate) fn read_exact_bounded(mut reader: impl Read, dst: &mut [u8]) -> io::Result<Option<usize>> {
@@ -209,5 +243,32 @@ mod tests {
         assert_eq!(vars.get("TZ"), Some(&"UTC"));
         assert!(vars.get("PATH").is_some_and(|p| !p.is_empty()));
         assert!(!vars.contains_key("HOME"));
+    }
+
+    #[test]
+    fn atomic_copy_file_replaces_preserves_mode_and_leaves_no_temps() {
+        let dir = std::env::temp_dir().join(format!("strata-proto-fs-copy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+
+        atomic_write_file(&src, b"payload-v1", 0o755).unwrap();
+        assert_eq!(atomic_copy_file(&src, &dst).unwrap(), 10);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-v1");
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o755);
+
+        atomic_write_file(&src, b"payload-v2-longer", 0o640).unwrap();
+        assert_eq!(atomic_copy_file(&src, &dst).unwrap(), 17);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-v2-longer");
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
+
+        let err = atomic_copy_file(&dir.join("missing"), &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-v2-longer");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temp files should remain");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

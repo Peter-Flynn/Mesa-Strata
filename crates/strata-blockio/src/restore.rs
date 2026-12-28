@@ -12,9 +12,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hash::{
-    GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE,
-    MAX_RESTORE_RANGES, block_count, block_len, canonical_hash, group_count, group_hash, valid_block_size,
-    validate_block_range,
+    GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE, MAX_RESTORE_RANGES,
+    block_count, block_len, canonical_hash, group_count, group_hash, validate_block_geometry, validate_block_range,
 };
 use crate::pipe::ReadOp;
 use crate::{Error, Result};
@@ -63,16 +62,6 @@ pub trait RestoreTransport {
         ranges: &[(u64, u32)],
         on_event: &mut dyn FnMut(RestoreEvent) -> Result<()>,
     ) -> Result<()>;
-}
-
-fn validate_geometry(size_bytes: u64, block_size: u32) -> Result<()> {
-    if !valid_block_size(block_size) {
-        return Err(Error::InvalidGeometry(format!("invalid block_size {block_size}")));
-    }
-    if size_bytes > MAX_BLOCK_SIZE_BYTES {
-        return Err(Error::InvalidGeometry(format!("image size {size_bytes} exceeds maximum {MAX_BLOCK_SIZE_BYTES}")));
-    }
-    Ok(())
 }
 
 pub fn apply_extent<T: RestoreTarget + ?Sized>(
@@ -182,7 +171,7 @@ pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             if prepared {
                 return Err(Error::Transport("duplicate Ready event during full restore".into()));
             }
-            validate_geometry(size_bytes, block_size)?;
+            validate_block_geometry(size_bytes, block_size)?;
             target.prepare(size_bytes, false)?;
             stats.size_bytes = size_bytes;
             stats.block_size = block_size;
@@ -415,7 +404,7 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     let mut probed: Option<(u64, u32)> = None;
     transport.stream_ranges(&[], &mut |ev| match ev {
         RestoreEvent::Ready { size_bytes, block_size } => {
-            validate_geometry(size_bytes, block_size)?;
+            validate_block_geometry(size_bytes, block_size)?;
             probed = Some((size_bytes, block_size));
             Ok(())
         }
@@ -559,7 +548,7 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     block_size: u32,
     cancel: &AtomicBool,
 ) -> Result<BlockVerifyStats> {
-    validate_geometry(logical_size, block_size)?;
+    validate_block_geometry(logical_size, block_size)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }

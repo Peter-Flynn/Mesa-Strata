@@ -1415,7 +1415,7 @@ impl Session {
         self.reader.recv()
     }
 
-    fn try_recover_remote_err(&mut self, err: &Error) -> Option<(ErrorCode, String)> {
+    pub fn try_recover_remote_err(&mut self, err: &Error) -> Option<(ErrorCode, String)> {
         let broken = matches!(
             err,
             Error::Io(ioe)
@@ -1469,13 +1469,24 @@ impl Session {
 
     pub fn forward_restore_stream<E>(
         &mut self,
-        mut on_chunk: impl FnMut(RestoreChunk) -> std::result::Result<(), E>,
+        on_chunk: impl FnMut(RestoreChunk) -> std::result::Result<(), E>,
     ) -> Result<RestoreStreamOutcome<E>> {
+        self.forward_restore_stream_with(|r| r.recv(), on_chunk)
+    }
+
+    pub fn forward_restore_stream_with<R, E>(
+        &mut self,
+        mut recv_fn: impl FnMut(&mut MsgReader) -> std::result::Result<Msg, R>,
+        mut on_chunk: impl FnMut(RestoreChunk) -> std::result::Result<(), E>,
+    ) -> std::result::Result<RestoreStreamOutcome<E>, R>
+    where
+        R: From<Error>,
+    {
         loop {
-            match self.reader.recv()? {
+            match recv_fn(&mut self.reader)? {
                 Msg::Extent { offset, data, hashes } => {
                     if data.is_empty() || hashes.is_empty() {
-                        return Err(Error::Protocol("zero-length restore extent".into()));
+                        return Err(Error::Protocol("zero-length restore extent".into()).into());
                     }
                     if let Err(e) = on_chunk(RestoreChunk::Extent { offset, data, hashes }) {
                         return Ok(RestoreStreamOutcome::SinkError(e));
@@ -1483,7 +1494,7 @@ impl Session {
                 }
                 Msg::Discard { offset, len } => {
                     if len == 0 {
-                        return Err(Error::Protocol("zero-length restore discard".into()));
+                        return Err(Error::Protocol("zero-length restore discard".into()).into());
                     }
                     if let Err(e) = on_chunk(RestoreChunk::Discard { offset, len }) {
                         return Ok(RestoreStreamOutcome::SinkError(e));
@@ -1528,6 +1539,25 @@ impl BusyBackoff {
         self.attempt += 1;
         let jitter = crate::crypto::random32()[0] as f64 / 255.0 * self.jitter_fraction;
         Some(Duration::from_secs_f64(base_ms as f64 / 1000.0 * (1.0 + jitter) * self.scale))
+    }
+
+    pub fn retry<T, E>(
+        &mut self,
+        mut attempt: impl FnMut() -> std::result::Result<std::result::Result<T, u32>, E>,
+        mut on_wait: impl FnMut(Duration, u32) -> std::result::Result<(), E>,
+        on_exhausted: impl FnOnce(u32) -> E,
+    ) -> std::result::Result<T, E> {
+        loop {
+            match attempt()? {
+                Ok(v) => return Ok(v),
+                Err(retry_after_ms) => {
+                    let Some(wait) = self.next_delay(retry_after_ms) else {
+                        return Err(on_exhausted(retry_after_ms));
+                    };
+                    on_wait(wait, self.attempt)?;
+                }
+            }
+        }
     }
 }
 
@@ -1932,6 +1962,126 @@ mod tests {
             .unwrap();
         assert!(matches!(out, RestoreStreamOutcome::Done));
         assert_eq!(forwarded, 1);
+        drop(peer.join().unwrap());
+    }
+
+    #[test]
+    fn busy_backoff_retry_handles_success_cancel_and_exhaustion() {
+        let mut calls = 0u32;
+        let mut waits = Vec::new();
+        let mut b = BusyBackoff::restore(0.0);
+        let val = b
+            .retry(
+                || -> std::result::Result<std::result::Result<&str, u32>, String> {
+                    calls += 1;
+                    if calls < 3 { Ok(Err(100)) } else { Ok(Ok("ready")) }
+                },
+                |wait, attempt| {
+                    waits.push((wait, attempt));
+                    Ok(())
+                },
+                |ms| format!("exhausted:{ms}"),
+            )
+            .unwrap();
+        assert_eq!(val, "ready");
+        assert_eq!(b.attempt(), 2);
+        assert_eq!(waits, vec![(Duration::ZERO, 1), (Duration::ZERO, 2)]);
+
+        // Fallible on_wait aborts immediately without retrying further.
+        let mut aborted_calls = 0u32;
+        let err = BusyBackoff::backup(0.0)
+            .retry::<(), &str>(
+                || {
+                    aborted_calls += 1;
+                    Ok(Err(500))
+                },
+                |_, _| Err("cancelled"),
+                |_| "exhausted",
+            )
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert_eq!(aborted_calls, 1);
+
+        // Exhaustion surfaces the last retry_after_ms.
+        let mut ex_calls = 0u32;
+        let err = BusyBackoff::restore(0.0)
+            .retry::<(), u32>(
+                || {
+                    ex_calls += 1;
+                    Ok(Err(1000 + ex_calls))
+                },
+                |_, _| Ok(()),
+                |ms| ms,
+            )
+            .unwrap_err();
+        assert_eq!(ex_calls, 21);
+        assert_eq!(err, 1021);
+    }
+
+    #[test]
+    fn forward_restore_stream_with_and_try_recover_remote_err() {
+        let (mut c, mut s) = tls_pair(Compression::Off, Compression::Off);
+        let peer = std::thread::spawn(move || {
+            s.writer.send_now(&Msg::Error { code: ErrorCode::NotFound, message: "gone".into() }).unwrap();
+            s.writer.send_now(&Msg::Discard { offset: 0, len: 0 }).unwrap();
+            s.writer.send_now(&Msg::Discard { offset: 4096, len: 4096 }).unwrap();
+            s.writer.send_now(&Msg::RestoreDone).unwrap();
+            s
+        });
+
+        let recovered = c.try_recover_remote_err(&Error::Io(io::Error::new(ErrorKind::BrokenPipe, "eof")));
+        assert_eq!(recovered, Some((ErrorCode::NotFound, "gone".into())));
+
+        #[derive(Debug)]
+        enum CustomErr {
+            Proto(Error),
+            Cancelled,
+        }
+        impl From<Error> for CustomErr {
+            fn from(e: Error) -> Self {
+                Self::Proto(e)
+            }
+        }
+
+        let mut seen = 0usize;
+        let err = c
+            .forward_restore_stream_with(
+                |_| -> std::result::Result<Msg, CustomErr> { Err(CustomErr::Cancelled) },
+                |_| -> std::result::Result<(), ()> {
+                    seen += 1;
+                    Ok(())
+                },
+            )
+            .err()
+            .expect("custom recv error should propagate");
+        assert!(matches!(err, CustomErr::Cancelled));
+        assert_eq!(seen, 0);
+
+        let err = c
+            .forward_restore_stream_with(
+                |r| r.recv_timeout(Duration::from_secs(2)).map_err(CustomErr::from),
+                |_| -> std::result::Result<(), ()> {
+                    seen += 1;
+                    Ok(())
+                },
+            )
+            .err()
+            .expect("zero-length chunk must convert via From<Error>");
+        assert!(matches!(err, CustomErr::Proto(Error::Protocol(ref m)) if m.contains("zero-length")), "{err:?}");
+        assert_eq!(seen, 0);
+
+        let out = c
+            .forward_restore_stream_with(
+                |r| r.recv_timeout(Duration::from_secs(2)).map_err(CustomErr::from),
+                |chunk| -> std::result::Result<(), ()> {
+                    assert!(matches!(chunk, RestoreChunk::Discard { offset: 4096, len: 4096 }));
+                    seen += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(matches!(out, RestoreStreamOutcome::Done));
+        assert_eq!(seen, 1);
         drop(peer.join().unwrap());
     }
 }
