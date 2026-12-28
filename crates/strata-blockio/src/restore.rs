@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::hash::{
     GROUP_BLOCKS, HASH_ZERO, L1HashCache, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES, MAX_EXTENT_BYTES, MAX_HASH_RANGE,
@@ -23,6 +24,10 @@ use crate::{Error, Result};
 // + remote_l0 (64 KiB) + expected_blocks keeps delta scan RAM strictly below 1 MiB.
 const DELTA_READ_BUF_BYTES: usize = 256 * 1024;
 const DELTA_WINDOW_GROUPS: u64 = (MAX_HASH_RANGE / GROUP_BLOCKS) as u64;
+// Defer >= 1 GiB discards until after `stream_full` drains so slow zero-writes cannot stall the
+// server restore pipe past `DEFAULT_IDLE_TIMEOUT` (15 min); chunk <= 1 GiB and keepalive every 5 min.
+const DEFER_DISCARD_THRESHOLD: u64 = 1024 * 1024 * 1024;
+const DISCARD_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BlockRestoreStats {
@@ -129,6 +134,13 @@ pub fn apply_extent<T: RestoreTarget + ?Sized>(
     Ok(n_blocks as u64)
 }
 
+fn validate_discard(size_bytes: u64, block_size: u32, offset: u64, len: u64) -> Result<(u64, u64)> {
+    if len > MAX_BLOCK_SIZE_BYTES {
+        return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_BLOCK_SIZE_BYTES}")));
+    }
+    validate_block_range(offset, len, size_bytes, block_size, "discard")
+}
+
 pub fn apply_discard<T: RestoreTarget + ?Sized>(
     target: &mut T,
     size_bytes: u64,
@@ -137,10 +149,7 @@ pub fn apply_discard<T: RestoreTarget + ?Sized>(
     len: u64,
     expected_blocks: Option<&mut BTreeMap<u64, [u8; 16]>>,
 ) -> Result<u64> {
-    if len > MAX_BLOCK_SIZE_BYTES {
-        return Err(Error::InvalidGeometry(format!("discard length {len} exceeds {MAX_BLOCK_SIZE_BYTES}")));
-    }
-    let (first_block, n_blocks) = validate_block_range(offset, len, size_bytes, block_size, "discard")?;
+    let (first_block, n_blocks) = validate_discard(size_bytes, block_size, offset, len)?;
     if let Some(exp) = expected_blocks {
         if n_blocks > exp.len() as u64 {
             return Err(Error::Transport(format!(
@@ -169,9 +178,23 @@ pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     transport: &mut X,
     target: &mut T,
 ) -> Result<BlockRestoreStats> {
+    restore_full_with_thresholds(transport, target, None, DEFER_DISCARD_THRESHOLD, DISCARD_KEEPALIVE_INTERVAL)
+}
+
+fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
+    transport: &mut X,
+    target: &mut T,
+    cancel: Option<&AtomicBool>,
+    defer_threshold: u64,
+    keepalive_interval: Duration,
+) -> Result<BlockRestoreStats> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(Error::Cancelled);
+    }
     let mut stats = BlockRestoreStats::default();
     let mut prepared = false;
     let mut next_offset = 0u64;
+    let mut deferred_discards: Vec<(u64, u64)> = Vec::new();
 
     transport.stream_full(&mut |ev| match ev {
         RestoreEvent::Ready { size_bytes, block_size } => {
@@ -207,9 +230,19 @@ pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
                             "non-contiguous full restore discard at offset {offset}, expected {next_offset}"
                         )));
                     }
-                    let n = apply_discard(target, stats.size_bytes, stats.block_size, offset, len, None)?;
-                    next_offset += len;
-                    stats.blocks_discarded += n;
+                    if len >= defer_threshold {
+                        let (_, n) = validate_discard(stats.size_bytes, stats.block_size, offset, len)?;
+                        match deferred_discards.last_mut() {
+                            Some((last_off, last_len)) if *last_off + *last_len == offset => *last_len += len,
+                            _ => deferred_discards.push((offset, len)),
+                        }
+                        next_offset += len;
+                        stats.blocks_discarded += n;
+                    } else {
+                        let n = apply_discard(target, stats.size_bytes, stats.block_size, offset, len, None)?;
+                        next_offset += len;
+                        stats.blocks_discarded += n;
+                    }
                 }
                 ReadOp::Done => {}
             }
@@ -225,6 +258,38 @@ pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             "incomplete full restore: received {next_offset} of {} bytes",
             stats.size_bytes
         )));
+    }
+
+    // Stream ops are strictly contiguous and non-overlapping, so zeroing deferred large holes
+    // after `stream_full` drains cannot overlap any `Extent` already written to `target`.
+    if !deferred_discards.is_empty() {
+        let bs = u64::from(stats.block_size);
+        let chunk_max = (defer_threshold - (defer_threshold % bs)).max(bs);
+        let mut last_keepalive = Instant::now();
+        for (off, len) in deferred_discards {
+            let mut cur = off;
+            let mut rem = len;
+            while rem > 0 {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(Error::Cancelled);
+                }
+                let step = rem.min(chunk_max);
+                target.zero_range(cur, step)?;
+                cur += step;
+                rem -= step;
+                if last_keepalive.elapsed() >= keepalive_interval {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(Error::Cancelled);
+                    }
+                    let _ = transport.hash_range(1, 0, 1)?;
+                    last_keepalive = Instant::now();
+                }
+            }
+        }
+    }
+
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(Error::Cancelled);
     }
     target.finish(stats.size_bytes)?;
     Ok(stats)
@@ -1135,5 +1200,197 @@ mod tests {
         let err = apply_discard(&mut target, size, bs, 0, MAX_BLOCK_SIZE_BYTES, Some(&mut expected)).unwrap_err();
         assert!(matches!(err, Error::Transport(ref m) if m.contains("exceeding")), "{err:?}");
         assert_eq!(expected.len(), 1);
+    }
+
+    #[test]
+    fn restore_full_defers_large_discards_chunks_keepalives_and_honors_cancel() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Trace {
+            Write(u64, usize),
+            Zero(u64, u64),
+            StreamDone,
+            Keepalive(u8, u64, u32),
+            Finish(u64),
+        }
+
+        struct TracingTransport {
+            size: u64,
+            bs: u32,
+            ops: Vec<ReadOp>,
+            log: Rc<RefCell<Vec<Trace>>>,
+        }
+
+        impl RestoreTransport for TracingTransport {
+            fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> Result<Vec<[u8; 16]>> {
+                self.log.borrow_mut().push(Trace::Keepalive(level, start_index, count));
+                Ok(vec![HASH_ZERO; count as usize])
+            }
+            fn stream_full(&mut self, on_event: &mut dyn FnMut(RestoreEvent) -> Result<()>) -> Result<()> {
+                on_event(RestoreEvent::Ready { size_bytes: self.size, block_size: self.bs })?;
+                for op in std::mem::take(&mut self.ops) {
+                    on_event(RestoreEvent::Op(op))?;
+                }
+                self.log.borrow_mut().push(Trace::StreamDone);
+                Ok(())
+            }
+            fn stream_ranges(&mut self, _: &[(u64, u32)], _: &mut dyn FnMut(RestoreEvent) -> Result<()>) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        struct TracingTarget {
+            mem: MemTarget,
+            log: Rc<RefCell<Vec<Trace>>>,
+            cancel_on_zero: Option<(u64, Rc<AtomicBool>)>,
+            fail_on_zero: Option<u64>,
+        }
+
+        impl RestoreTarget for TracingTarget {
+            fn prepare(&mut self, sz: u64, d: bool) -> Result<()> {
+                self.mem.prepare(sz, d)
+            }
+            fn read_padded(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
+                self.mem.read_padded(off, buf)
+            }
+            fn write_at(&mut self, off: u64, data: &[u8]) -> Result<()> {
+                self.log.borrow_mut().push(Trace::Write(off, data.len()));
+                self.mem.write_at(off, data)
+            }
+            fn zero_range(&mut self, off: u64, len: u64) -> Result<()> {
+                self.log.borrow_mut().push(Trace::Zero(off, len));
+                if self.fail_on_zero == Some(off) {
+                    return Err(Error::Io(std::io::Error::other("injected zero failure")));
+                }
+                self.mem.zero_range(off, len)?;
+                if let Some((trigger_off, flag)) = &self.cancel_on_zero
+                    && *trigger_off == off
+                {
+                    flag.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+            fn finish(&mut self, sz: u64) -> Result<()> {
+                self.log.borrow_mut().push(Trace::Finish(sz));
+                self.mem.finish(sz)
+            }
+        }
+
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        let threshold: u64 = 128 * 1024;
+        let b_head = vec![0x11u8; bs_u];
+        let b_mid = vec![0x22u8; bs_u];
+        let small_off = u64::from(bs);
+        let small_len = 2 * u64::from(bs);
+        let hole1_off = small_off + small_len; // 12 KiB
+        let hole1_len = 2 * threshold; // 256 KiB -> 2 chunks
+        let mid_off = hole1_off + hole1_len; // 268 KiB
+        let hole2_off = mid_off + u64::from(bs); // 272 KiB
+        let hole2_len = threshold + 500; // 128 KiB + 500-byte unaligned tail -> 2 chunks
+        let total_size = hole2_off + hole2_len;
+
+        let make_ops = || {
+            vec![
+                ReadOp::Extent { offset: 0, hashes: vec![canonical_hash(&b_head)], data: b_head.clone() },
+                ReadOp::Discard { offset: small_off, len: small_len },
+                ReadOp::Discard { offset: hole1_off, len: hole1_len },
+                ReadOp::Extent { offset: mid_off, hashes: vec![canonical_hash(&b_mid)], data: b_mid.clone() },
+                ReadOp::Discard { offset: hole2_off, len: hole2_len },
+            ]
+        };
+
+        let mut expected = vec![0u8; total_size as usize];
+        expected[..bs_u].copy_from_slice(&b_head);
+        expected[mid_off as usize..mid_off as usize + bs_u].copy_from_slice(&b_mid);
+
+        // (a, b, c) 0ms keepalive interval: trailing extent drains before deferred holes, chunks are
+        // bounded by threshold, keepalive(1, 0, 1) fires between chunks, and finish runs last.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut tx = TracingTransport { size: total_size, bs, ops: make_ops(), log: Rc::clone(&log) };
+        let mut tgt = TracingTarget {
+            mem: MemTarget(vec![0xEE; total_size as usize]),
+            log: Rc::clone(&log),
+            cancel_on_zero: None,
+            fail_on_zero: None,
+        };
+        let stats = restore_full_with_thresholds(&mut tx, &mut tgt, None, threshold, Duration::ZERO).unwrap();
+        assert_eq!(tgt.mem.0, expected);
+        assert_eq!(stats.blocks_written, 2);
+        assert_eq!(stats.blocks_discarded, 2 + (hole1_len / u64::from(bs)) + hole2_len.div_ceil(u64::from(bs)));
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                Trace::Write(0, bs_u),
+                Trace::Zero(small_off, small_len),
+                Trace::Write(mid_off, bs_u),
+                Trace::StreamDone,
+                Trace::Zero(hole1_off, threshold),
+                Trace::Keepalive(1, 0, 1),
+                Trace::Zero(hole1_off + threshold, threshold),
+                Trace::Keepalive(1, 0, 1),
+                Trace::Zero(hole2_off, threshold),
+                Trace::Keepalive(1, 0, 1),
+                Trace::Zero(hole2_off + threshold, 500),
+                Trace::Keepalive(1, 0, 1),
+                Trace::Finish(total_size),
+            ]
+        );
+
+        // (c) Large keepalive interval: zero keepalive RPCs when elapsed < interval.
+        let log_quiet = Rc::new(RefCell::new(Vec::new()));
+        let mut tx_quiet = TracingTransport { size: total_size, bs, ops: make_ops(), log: Rc::clone(&log_quiet) };
+        let mut tgt_quiet = TracingTarget {
+            mem: MemTarget(vec![0xEE; total_size as usize]),
+            log: Rc::clone(&log_quiet),
+            cancel_on_zero: None,
+            fail_on_zero: None,
+        };
+        restore_full_with_thresholds(&mut tx_quiet, &mut tgt_quiet, None, threshold, Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(tgt_quiet.mem.0, expected);
+        assert!(!log_quiet.borrow().iter().any(|e| matches!(e, Trace::Keepalive(..))));
+        assert_eq!(log_quiet.borrow().last(), Some(&Trace::Finish(total_size)));
+
+        // (d) Cancellation between deferred chunks aborts promptly without keepalive or finish.
+        let cancel = Rc::new(AtomicBool::new(false));
+        let log_cancel = Rc::new(RefCell::new(Vec::new()));
+        let mut tx_cancel = TracingTransport { size: total_size, bs, ops: make_ops(), log: Rc::clone(&log_cancel) };
+        let mut tgt_cancel = TracingTarget {
+            mem: MemTarget(vec![0xEE; total_size as usize]),
+            log: Rc::clone(&log_cancel),
+            cancel_on_zero: Some((hole1_off, Rc::clone(&cancel))),
+            fail_on_zero: None,
+        };
+        let err =
+            restore_full_with_thresholds(&mut tx_cancel, &mut tgt_cancel, Some(&cancel), threshold, Duration::ZERO)
+                .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert_eq!(
+            *log_cancel.borrow(),
+            vec![
+                Trace::Write(0, bs_u),
+                Trace::Zero(small_off, small_len),
+                Trace::Write(mid_off, bs_u),
+                Trace::StreamDone,
+                Trace::Zero(hole1_off, threshold),
+            ]
+        );
+
+        // Deferred zero_range error aborts before finish.
+        let log_err = Rc::new(RefCell::new(Vec::new()));
+        let mut tx_err = TracingTransport { size: total_size, bs, ops: make_ops(), log: Rc::clone(&log_err) };
+        let mut tgt_err = TracingTarget {
+            mem: MemTarget(vec![0xEE; total_size as usize]),
+            log: Rc::clone(&log_err),
+            cancel_on_zero: None,
+            fail_on_zero: Some(hole1_off + threshold),
+        };
+        let err = restore_full_with_thresholds(&mut tx_err, &mut tgt_err, None, threshold, Duration::from_secs(3600))
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert!(!log_err.borrow().iter().any(|e| matches!(e, Trace::Finish(_))));
     }
 }

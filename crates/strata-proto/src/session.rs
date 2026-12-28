@@ -732,6 +732,8 @@ unsafe impl zstd::zstd_safe::WriteBuf for BoundedWriteBuf<'_> {
         unsafe { self.buf.as_mut_ptr().add(self.start) }
     }
 
+    /// # Safety
+    /// Callers must have initialized `self.start..self.start + n` with `n <= self.max_len`.
     unsafe fn filled_until(&mut self, n: usize) {
         assert!(n <= self.max_len, "zstd filled past BoundedWriteBuf limit");
         // SAFETY: Prefix `0..self.start` was already initialized before construction, the

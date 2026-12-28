@@ -38,6 +38,8 @@ const MAX_DIRTY_L0: usize = 65_536;
 // Caps retained mismatch indices per report so massively corrupt images stay bounded in RAM.
 pub const MAX_VERIFY_MISMATCHES: usize = 64;
 const VERIFY_L1_CHUNK_GROUPS: u64 = 256;
+// Bounds pre-copy L1 non-hole extent cache at 128 KiB before falling back to sequential scan.
+const MAX_DST_L1_RANGES: usize = 8192;
 #[cfg(target_os = "linux")]
 const VERIFY_HOLE_L0_CHUNK: u64 = 4096;
 
@@ -152,6 +154,8 @@ pub struct BlockStore {
     hashes_l1: File,
     readonly: bool,
     direct_io: bool,
+    // True only for a freshly initialized store with no non-zero blocks written yet.
+    all_zero: bool,
     logical_size: u64,
     block_size: u32,
     group_blocks: u32,
@@ -292,6 +296,7 @@ impl BlockStore {
             hashes_l1,
             readonly: false,
             direct_io,
+            all_zero: true,
             logical_size,
             block_size,
             group_blocks: GROUP_BLOCKS,
@@ -310,6 +315,7 @@ impl BlockStore {
             hashes_l1,
             readonly,
             direct_io,
+            all_zero: false,
             logical_size: l0_hdr.logical_size,
             block_size: l0_hdr.block_size,
             group_blocks: l0_hdr.group_blocks,
@@ -499,6 +505,7 @@ impl BlockStore {
                 let byte_start = run_start * bs_usize;
                 let byte_end = (i * bs_usize).min(data.len());
                 let slice = &data[byte_start..byte_end];
+                self.all_zero = false;
                 self.pwrite_data(offset + byte_start as u64, slice)?;
             }
         }
@@ -736,6 +743,7 @@ impl BlockStore {
         self.dirty_l0.clear();
         self.dirty_l1_groups.clear();
         self.header_dirty = false;
+        self.all_zero = false;
 
         // Durably invalidate hashes.l1 before mutating hashes or data so any mid-rebuild
         // cancellation or crash fails strict open and forces recovery.
@@ -956,6 +964,15 @@ impl BlockStore {
     }
 
     pub fn copy_to(&mut self, dst: &mut BlockStore, cancel: Option<&AtomicBool>) -> Result<()> {
+        self.copy_to_inner(dst, cancel, MAX_DST_L1_RANGES)
+    }
+
+    fn copy_to_inner(
+        &mut self,
+        dst: &mut BlockStore,
+        cancel: Option<&AtomicBool>,
+        max_dst_l1_ranges: usize,
+    ) -> Result<()> {
         check_cancel(cancel)?;
         if self.block_size != dst.block_size {
             return Err(Error::InvalidGeometry(format!(
@@ -983,23 +1000,31 @@ impl BlockStore {
             Ok(())
         };
 
+        // Snapshot clean dst L1 extents once before writing so mid-copy `flush_dirty_nosync` never
+        // triggers OpenZFS `lseek(SEEK_DATA)` -> `txg_wait_synced()` stalls on dirty `dst.hashes_l1`.
+        let mut dst_cursor = DstL1Cursor::build(dst, max_dst_l1_ranges, cancel)?;
+
         let mut g = 0u64;
         while g < n_groups {
             check_cancel(cancel)?;
             // Take min across both src and dst so stale non-zero groups in dst over a sparse hole
             // in src are still discarded rather than skipped.
-            let Some(next_g) = min_opt(self.next_l1_data_group(g)?, dst.next_l1_data_group(g)?) else {
+            let Some(next_g) = min_opt(self.next_l1_data_group(g)?, dst_cursor.next_group(g, n_groups)) else {
                 break;
             };
             g = next_g;
             let chunk = (n_groups - g).min(256) as u32;
             let src_l1 = self.read_hash_range(1, g, chunk)?;
-            let dst_l1 = dst.read_hash_range(1, g, chunk)?;
+            let dst_l1 = if dst_cursor.intersects(g, g + u64::from(chunk)) {
+                Some(dst.read_hash_range(1, g, chunk)?)
+            } else {
+                None
+            };
             let mut gi = 0usize;
             while gi < src_l1.len() {
                 check_cancel(cancel)?;
                 let sh = src_l1[gi];
-                let dh = dst_l1[gi];
+                let dh = dst_l1.as_ref().map_or(HASH_ZERO, |v| v[gi]);
                 if sh == dh {
                     gi += 1;
                     continue;
@@ -1014,7 +1039,10 @@ impl BlockStore {
                     continue;
                 }
                 let run_g_start = gi;
-                while gi < src_l1.len() && src_l1[gi] != HASH_ZERO && src_l1[gi] != dst_l1[gi] {
+                while gi < src_l1.len()
+                    && src_l1[gi] != HASH_ZERO
+                    && src_l1[gi] != dst_l1.as_ref().map_or(HASH_ZERO, |v| v[gi])
+                {
                     gi += 1;
                 }
                 let run_start_b = (g + run_g_start as u64) * gb;
@@ -1028,7 +1056,7 @@ impl BlockStore {
                         let mut z_off: Option<(u64, u64)> = None;
                         while i < src_l0.len() && src_l0[i] == HASH_ZERO {
                             let b = run_start_b + i as u64;
-                            if dst_l1[(b / gb - g) as usize] != HASH_ZERO {
+                            if dst_l1.as_ref().is_some_and(|v| v[(b / gb - g) as usize] != HASH_ZERO) {
                                 let off = b * bs;
                                 let len = block_len(self.logical_size, self.block_size, b) as u64;
                                 match &mut z_off {
@@ -1059,7 +1087,7 @@ impl BlockStore {
                     }
                 }
             }
-            g += chunk as u64;
+            g += u64::from(chunk);
         }
         check_cancel(cancel)?;
         dst.checkpoint()
@@ -1397,6 +1425,125 @@ impl BlockStore {
             rem -= n as u64;
         }
         Ok(())
+    }
+}
+
+enum DstL1Cursor {
+    AllZero,
+    Ranges { ranges: Vec<(u64, u64)>, idx: usize },
+    Sequential,
+}
+
+impl DstL1Cursor {
+    fn build(dst: &BlockStore, max_ranges: usize, cancel: Option<&AtomicBool>) -> Result<Self> {
+        if dst.all_zero {
+            return Ok(Self::AllZero);
+        }
+        let n_blocks = dst.block_count();
+        let n_groups = group_count(n_blocks, dst.group_blocks);
+        let l1_file_len = HEADER_LEN as u64 + n_groups * HASH_LEN as u64;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut cur_g = 0u64;
+        while cur_g < n_groups {
+            check_cancel(cancel)?;
+            let l1_off = HEADER_LEN as u64 + cur_g * HASH_LEN as u64;
+            let Some(pos) = seek_data_offset(&dst.hashes_l1, l1_off, l1_file_len)? else {
+                break;
+            };
+            // Align DOWN to enclosing L1 entry and UP at hole end so no boundary group is skipped.
+            let start_g = ((pos - HEADER_LEN as u64) / HASH_LEN as u64).max(cur_g);
+            let hole_pos = seek_hole_offset(&dst.hashes_l1, pos, l1_file_len)?;
+            let end_g = (hole_pos - HEADER_LEN as u64).div_ceil(HASH_LEN as u64).min(n_groups);
+            if let Some(last) = ranges.last_mut()
+                && start_g <= last.1
+            {
+                last.1 = last.1.max(end_g);
+            } else {
+                if ranges.len() >= max_ranges {
+                    return Ok(Self::Sequential);
+                }
+                ranges.push((start_g, end_g));
+            }
+            cur_g = end_g;
+        }
+        if !dst.dirty_l1_groups.is_empty() || !dst.dirty_l0.is_empty() {
+            let gb = u64::from(dst.group_blocks);
+            let dirty_cap = max_ranges.saturating_mul(2).max(1);
+            let mut push_dirty_runs = |groups: &mut dyn Iterator<Item = u64>| -> bool {
+                let mut run: Option<(u64, u64)> = None;
+                for g in groups {
+                    if g >= n_groups {
+                        break;
+                    }
+                    match &mut run {
+                        Some((_, e)) if *e == g => *e = g + 1,
+                        Some((_, e)) if g < *e => {}
+                        Some(_) => {
+                            if ranges.len() >= dirty_cap {
+                                return false;
+                            }
+                            ranges.push(run.take().unwrap());
+                            run = Some((g, g + 1));
+                        }
+                        None => run = Some((g, g + 1)),
+                    }
+                }
+                if let Some(r) = run {
+                    if ranges.len() >= dirty_cap {
+                        return false;
+                    }
+                    ranges.push(r);
+                }
+                true
+            };
+            if !push_dirty_runs(&mut dst.dirty_l1_groups.iter().copied())
+                || !push_dirty_runs(&mut dst.dirty_l0.keys().map(|&b| b / gb))
+            {
+                return Ok(Self::Sequential);
+            }
+            ranges.sort_unstable_by_key(|&(s, _)| s);
+            let mut write = 0usize;
+            for i in 0..ranges.len() {
+                let (s, e) = ranges[i];
+                if write > 0 && s <= ranges[write - 1].1 {
+                    ranges[write - 1].1 = ranges[write - 1].1.max(e);
+                } else {
+                    ranges[write] = (s, e);
+                    write += 1;
+                }
+            }
+            ranges.truncate(write);
+            if ranges.len() > max_ranges {
+                return Ok(Self::Sequential);
+            }
+        }
+        Ok(Self::Ranges { ranges, idx: 0 })
+    }
+
+    fn next_group(&mut self, from_group: u64, n_groups: u64) -> Option<u64> {
+        match self {
+            Self::AllZero => None,
+            Self::Ranges { ranges, idx } => {
+                while *idx < ranges.len() && ranges[*idx].1 <= from_group {
+                    *idx += 1;
+                }
+                ranges.get(*idx).map(|&(s, _)| s.max(from_group))
+            }
+            Self::Sequential => (from_group < n_groups).then_some(from_group),
+        }
+    }
+
+    fn intersects(&mut self, start_g: u64, end_g: u64) -> bool {
+        match self {
+            Self::AllZero => false,
+            Self::Ranges { ranges, idx } => {
+                while *idx < ranges.len() && ranges[*idx].1 <= start_g {
+                    *idx += 1;
+                }
+                ranges.get(*idx).is_some_and(|&(s, _)| s < end_g)
+            }
+            Self::Sequential => true,
+        }
     }
 }
 
@@ -2442,5 +2589,72 @@ mod tests {
         drop(recovered);
         let mut strict = BlockStore::open_path(dir.path(), true, None).unwrap();
         assert!(strict.verify(VerifyMode::FullData).unwrap().is_ok());
+    }
+
+    #[test]
+    fn copy_to_all_zero_fast_path_dirty_dst_and_sequential_fallback() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        let gb = u64::from(GROUP_BLOCKS);
+        let n_groups = 1024u64;
+        let size = n_groups * gb * u64::from(bs);
+
+        let mut src = BlockStore::open_path(src_dir.path(), false, Some((size, bs))).unwrap();
+        assert!(src.all_zero);
+        let b_src = vec![0x3Au8; bs_u];
+        let h_src = canonical_hash(&b_src);
+        src.write_extent(0, &b_src, &[h_src]).unwrap();
+        assert!(!src.all_zero);
+        src.checkpoint().unwrap();
+
+        // Fresh init_new -> resize (grow + shrink + grow) + discard preserves all_zero fast path.
+        let mut dst = BlockStore::open_path(dst_dir.path(), false, Some((0, bs))).unwrap();
+        assert!(dst.all_zero);
+        dst.resize(size + u64::from(bs)).unwrap();
+        dst.resize(size).unwrap();
+        dst.discard(0, u64::from(bs)).unwrap();
+        assert!(dst.all_zero);
+        assert!(matches!(DstL1Cursor::build(&dst, MAX_DST_L1_RANGES, None).unwrap(), DstL1Cursor::AllZero));
+
+        src.copy_to(&mut dst, None).unwrap();
+        assert!(!dst.all_zero);
+        assert!(dst.verify(VerifyMode::FullData).unwrap().is_ok());
+
+        // Reopen existing -> all_zero is false; seed both on-disk and unflushed dirty_l0 stale groups
+        // spaced > 4 KiB apart in hashes.l1 so both Ranges and cap-triggered Sequential paths execute.
+        drop(dst);
+        let mut dst2 = BlockStore::open_path(dst_dir.path(), false, None).unwrap();
+        assert!(!dst2.all_zero);
+        let stale = vec![0xCCu8; bs_u];
+        let h_stale = canonical_hash(&stale);
+        let stale_groups = [300u64, 600, 900];
+        for &g in &stale_groups[..2] {
+            dst2.write_extent(g * gb * u64::from(bs), &stale, &[h_stale]).unwrap();
+        }
+        dst2.checkpoint().unwrap();
+        // Leave group 900 unflushed in dirty_l0 so pre-copy collection must include it too.
+        dst2.write_extent(stale_groups[2] * gb * u64::from(bs), &stale, &[h_stale]).unwrap();
+
+        assert!(matches!(DstL1Cursor::build(&dst2, MAX_DST_L1_RANGES, None).unwrap(), DstL1Cursor::Ranges { .. }));
+        assert!(matches!(DstL1Cursor::build(&dst2, 0, None).unwrap(), DstL1Cursor::Sequential));
+        #[cfg(target_os = "linux")]
+        assert!(matches!(DstL1Cursor::build(&dst2, 1, None).unwrap(), DstL1Cursor::Sequential));
+
+        // First verify Sequential fallback discards all three stale groups.
+        src.copy_to_inner(&mut dst2, None, 0).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(dst2.read_block(0, &mut out).unwrap(), h_src);
+        for &g in &stale_groups {
+            assert_eq!(dst2.read_block(g * gb, &mut out).unwrap(), HASH_ZERO);
+        }
+        assert!(dst2.verify(VerifyMode::FullData).unwrap().is_ok());
+
+        // Re-seed unflushed dirty_l0 stale group and verify Ranges path discards it too.
+        dst2.write_extent(stale_groups[2] * gb * u64::from(bs), &stale, &[h_stale]).unwrap();
+        src.copy_to(&mut dst2, None).unwrap();
+        assert_eq!(dst2.read_block(stale_groups[2] * gb, &mut out).unwrap(), HASH_ZERO);
+        assert!(dst2.verify(VerifyMode::FullData).unwrap().is_ok());
     }
 }
