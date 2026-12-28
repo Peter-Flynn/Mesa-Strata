@@ -465,6 +465,73 @@ _Use_decl_annotations_ void StrataStoreSelectSlot(const STRATA_STORE_SLOT_HEADER
     }
 }
 
+_Use_decl_annotations_ void
+StrataStorePlanConsumedMasks(const STRATA_STORE_SLOT_HEADER *SlotA, STRATA_BOOL SlotAReadOk,
+                             const STRATA_STORE_SLOT_HEADER *SlotB, STRATA_BOOL SlotBReadOk,
+                             const STRATA_U8 ExpectedStoreGuid[16], STRATA_U64 SlotBytes,
+                             STRATA_U32 *OutFirstMask, STRATA_U32 *OutSecondMask,
+                             STRATA_U64 *OutSeq)
+{
+    *OutFirstMask = 0u;
+    *OutSecondMask = 0u;
+    *OutSeq = 0ULL;
+
+    STRATA_BOOL hasA = (SlotAReadOk && SlotA != NULL) ? STRATA_TRUE : STRATA_FALSE;
+    STRATA_BOOL hasB = (SlotBReadOk && SlotB != NULL) ? STRATA_TRUE : STRATA_FALSE;
+    if ((!hasA && !hasB) || SlotBytes < (2ULL * (STRATA_U64)STRATA_STORE_PAGE_SIZE) ||
+        StrataStoreGuidIsZero(ExpectedStoreGuid)) {
+        return;
+    }
+
+    STRATA_BOOL validShutdownA = STRATA_FALSE;
+    STRATA_U64 seqA = 0ULL;
+    if (SlotAReadOk && SlotA != NULL &&
+        StrataStoreValidateHeader(SlotA, ExpectedStoreGuid, SlotBytes)) {
+        seqA = SlotA->SlotSeq;
+        if (SlotA->SlotState == STRATA_STORE_STATE_VALID_SHUTDOWN) {
+            validShutdownA = STRATA_TRUE;
+        }
+    }
+
+    STRATA_BOOL validShutdownB = STRATA_FALSE;
+    STRATA_U64 seqB = 0ULL;
+    if (SlotBReadOk && SlotB != NULL &&
+        StrataStoreValidateHeader(SlotB, ExpectedStoreGuid, SlotBytes)) {
+        seqB = SlotB->SlotSeq;
+        if (SlotB->SlotState == STRATA_STORE_STATE_VALID_SHUTDOWN) {
+            validShutdownB = STRATA_TRUE;
+        }
+    }
+
+    if (hasA && !hasB) {
+        *OutFirstMask = STRATA_STORE_SLOT_MASK_B;
+        *OutSecondMask = STRATA_STORE_SLOT_MASK_A;
+        *OutSeq = seqA;
+        return;
+    }
+    if (!hasA && hasB) {
+        *OutFirstMask = STRATA_STORE_SLOT_MASK_A;
+        *OutSecondMask = STRATA_STORE_SLOT_MASK_B;
+        *OutSeq = seqB;
+        return;
+    }
+
+    *OutSeq = (seqA >= seqB) ? seqA : seqB;
+    if (validShutdownA && validShutdownB) {
+        if (seqB < seqA) {
+            *OutFirstMask = STRATA_STORE_SLOT_MASK_B;
+            *OutSecondMask = STRATA_STORE_SLOT_MASK_A;
+        } else {
+            *OutFirstMask = STRATA_STORE_SLOT_MASK_A;
+            *OutSecondMask = STRATA_STORE_SLOT_MASK_B;
+        }
+    } else if (validShutdownA) {
+        *OutFirstMask = STRATA_STORE_SLOT_MASK_A;
+    } else if (validShutdownB) {
+        *OutFirstMask = STRATA_STORE_SLOT_MASK_B;
+    }
+}
+
 _Use_decl_annotations_ STRATA_BOOL StrataStoreValidateDirectory(const STRATA_U8 *DirBuf,
                                                                 STRATA_U64 DirectoryBytes,
                                                                 STRATA_U32 VolumeCount,

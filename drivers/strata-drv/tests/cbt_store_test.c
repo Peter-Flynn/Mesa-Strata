@@ -489,6 +489,235 @@ static void test_epoch_and_token_wrap_nonzero(void)
     free(backing);
 }
 
+static void test_plan_consumed_masks_and_power_cut_invariants(void)
+{
+    const uint64_t slot_bytes = 8ULL * 1024ULL * 1024ULL;
+    const uint8_t store_guid[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const uint8_t zero_guid[16] = {0};
+    const uint8_t wrong_guid[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 99};
+    uint8_t empty_sha[32];
+    StrataSha256OneShot(NULL, 0, empty_sha);
+
+    STRATA_STORE_SLOT_HEADER slot_a;
+    STRATA_STORE_SLOT_HEADER slot_b;
+    STRATA_STORE_SLOT_HEADER empty_hdr;
+    memset(&empty_hdr, 0, sizeof(empty_hdr));
+
+    uint32_t first_mask = 99u;
+    uint32_t second_mask = 99u;
+    uint64_t out_seq = 99ULL;
+
+    /* Both reads failed -> (0, 0, 0): caller must detach without downgrading Slot A to seq 0. */
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 10ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStoreBuildConsumedHeader(&slot_b, 9ULL, store_guid);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_FALSE, &slot_b, STRATA_FALSE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == 0u && second_mask == 0u && out_seq == 0ULL);
+
+    StrataStorePlanConsumedMasks(NULL, STRATA_TRUE, NULL, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == 0u && second_mask == 0u && out_seq == 0ULL);
+
+    /* Invalid geometry or zero GUID -> (0, 0, 0). */
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, zero_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == 0u && second_mask == 0u && out_seq == 0ULL);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, 4096ULL,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == 0u && second_mask == 0u && out_seq == 0ULL);
+
+    /* Single read failure: Slot A failed, Slot B valid CONSUMED(10) -> failed A first, B second. */
+    StrataStoreBuildConsumedHeader(&slot_b, 10ULL, store_guid);
+    StrataStorePlanConsumedMasks(&empty_hdr, STRATA_FALSE, &slot_b, STRATA_TRUE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == STRATA_STORE_SLOT_MASK_B &&
+                out_seq == 10ULL);
+
+    /* Single read failure: Slot A failed, Slot B valid VALID_SHUTDOWN(7) -> A first, B second. */
+    StrataStoreBuildHeader(&slot_b, STRATA_STORE_STATE_VALID_SHUTDOWN, 7ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&empty_hdr, STRATA_FALSE, &slot_b, STRATA_TRUE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == STRATA_STORE_SLOT_MASK_B &&
+                out_seq == 7ULL);
+    /* After flushing CONSUMED(7) to failed Slot A, equal-seq tie with Slot B fails closed. */
+    STRATA_STORE_SLOT_HEADER sim_a;
+    StrataStoreBuildConsumedHeader(&sim_a, out_seq, store_guid);
+    int32_t load_slot = 99;
+    int32_t last_slot = 99;
+    uint64_t max_seq = 99ULL;
+    StrataStoreSelectSlot(&sim_a, &slot_b, store_guid, slot_bytes, &load_slot, &last_slot,
+                          &max_seq);
+    TEST_ASSERT(load_slot == -1 && max_seq == 7ULL);
+    /* Torn second write on Slot B still fails closed because Slot A is durably CONSUMED(7). */
+    StrataStoreSelectSlot(&sim_a, &empty_hdr, store_guid, slot_bytes, &load_slot, &last_slot,
+                          &max_seq);
+    TEST_ASSERT(load_slot == -1 && max_seq == 7ULL);
+
+    /* Single read failure: Slot A failed, Slot B invalid -> A first, B second, seq 0. */
+    StrataStorePlanConsumedMasks(&empty_hdr, STRATA_FALSE, &empty_hdr, STRATA_TRUE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == STRATA_STORE_SLOT_MASK_B &&
+                out_seq == 0ULL);
+
+    /* Symmetric single read failure: Slot B failed, Slot A valid CONSUMED(12) / VALID_SHUTDOWN /
+     * invalid. */
+    StrataStoreBuildConsumedHeader(&slot_a, 12ULL, store_guid);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &empty_hdr, STRATA_FALSE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_B && second_mask == STRATA_STORE_SLOT_MASK_A &&
+                out_seq == 12ULL);
+
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 9ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, NULL, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_B && second_mask == STRATA_STORE_SLOT_MASK_A &&
+                out_seq == 9ULL);
+
+    StrataStorePlanConsumedMasks(&empty_hdr, STRATA_TRUE, &empty_hdr, STRATA_FALSE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_B && second_mask == STRATA_STORE_SLOT_MASK_A &&
+                out_seq == 0ULL);
+
+    /* Normal boot: winning VALID_SHUTDOWN vs alternate CONSUMED -> single-slot write (0 extra I/O).
+     */
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 5ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStoreBuildConsumedHeader(&slot_b, 4ULL, store_guid);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == 0u && out_seq == 5ULL);
+
+    StrataStoreBuildConsumedHeader(&slot_a, 5ULL, store_guid);
+    StrataStoreBuildHeader(&slot_b, STRATA_STORE_STATE_VALID_SHUTDOWN, 6ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_B && second_mask == 0u && out_seq == 6ULL);
+
+    /* Single VALID_SHUTDOWN vs empty/corrupt alternate -> single-slot write. */
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 3ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &empty_hdr, STRATA_TRUE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == 0u && out_seq == 3ULL);
+    StrataStorePlanConsumedMasks(&empty_hdr, STRATA_TRUE, &slot_a, STRATA_TRUE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_B && second_mask == 0u && out_seq == 3ULL);
+
+    /* Dormant non-winning VALID_SHUTDOWN (below newer CONSUMED) -> clear only dormant slot with
+     * maxSeq. */
+    StrataStoreBuildConsumedHeader(&slot_a, 10ULL, store_guid);
+    StrataStoreBuildHeader(&slot_b, STRATA_STORE_STATE_VALID_SHUTDOWN, 9ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_B && second_mask == 0u && out_seq == 10ULL);
+
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 9ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStoreBuildConsumedHeader(&slot_b, 10ULL, store_guid);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == 0u && out_seq == 10ULL);
+
+    /* Equal seq CONSUMED + VALID_SHUTDOWN -> clear only the VALID_SHUTDOWN slot. */
+    StrataStoreBuildConsumedHeader(&slot_a, 10ULL, store_guid);
+    StrataStoreBuildHeader(&slot_b, STRATA_STORE_STATE_VALID_SHUTDOWN, 10ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_B && second_mask == 0u && out_seq == 10ULL);
+    StrataStorePlanConsumedMasks(&slot_b, STRATA_TRUE, &slot_a, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == 0u && out_seq == 10ULL);
+
+    /* Dual VALID_SHUTDOWN (Slot A seq 10, Slot B seq 9): lower seq B first, higher seq A second. */
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 10ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStoreBuildHeader(&slot_b, STRATA_STORE_STATE_VALID_SHUTDOWN, 9ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_B && second_mask == STRATA_STORE_SLOT_MASK_A &&
+                out_seq == 10ULL);
+
+    /* Power-cut simulation for dual VALID_SHUTDOWN (A=10, B=9):
+     * 1. Torn write on first (B): stale B(9) cannot resurrect; A(10) stays winner.
+     * 2. After first (B) flushed as CONSUMED(10): equal-seq tie fails closed (-1).
+     * 3. Torn write on second (A): B=CONSUMED(10) fails closed (-1).
+     * 4. Final state (both CONSUMED(10)): fails closed (-1, maxSeq=10). */
+    StrataStoreSelectSlot(&slot_a, &empty_hdr, store_guid, slot_bytes, &load_slot, &last_slot,
+                          &max_seq);
+    TEST_ASSERT(load_slot == 0 && max_seq == 10ULL);
+
+    STRATA_STORE_SLOT_HEADER sim_b;
+    StrataStoreBuildConsumedHeader(&sim_b, out_seq, store_guid);
+    StrataStoreSelectSlot(&slot_a, &sim_b, store_guid, slot_bytes, &load_slot, &last_slot,
+                          &max_seq);
+    TEST_ASSERT(load_slot == -1 && max_seq == 10ULL);
+
+    StrataStoreSelectSlot(&empty_hdr, &sim_b, store_guid, slot_bytes, &load_slot, &last_slot,
+                          &max_seq);
+    TEST_ASSERT(load_slot == -1 && max_seq == 10ULL);
+
+    StrataStoreBuildConsumedHeader(&sim_a, out_seq, store_guid);
+    StrataStoreSelectSlot(&sim_a, &sim_b, store_guid, slot_bytes, &load_slot, &last_slot, &max_seq);
+    TEST_ASSERT(load_slot == -1 && max_seq == 10ULL);
+
+    /* Symmetric dual VALID_SHUTDOWN (Slot A seq 9, Slot B seq 10): A first, B second. */
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 9ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStoreBuildHeader(&slot_b, STRATA_STORE_STATE_VALID_SHUTDOWN, 10ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == STRATA_STORE_SLOT_MASK_B &&
+                out_seq == 10ULL);
+    StrataStoreBuildConsumedHeader(&sim_a, out_seq, store_guid);
+    StrataStoreSelectSlot(&sim_a, &slot_b, store_guid, slot_bytes, &load_slot, &last_slot,
+                          &max_seq);
+    TEST_ASSERT(load_slot == -1 && max_seq == 10ULL);
+    StrataStoreSelectSlot(&sim_a, &empty_hdr, store_guid, slot_bytes, &load_slot, &last_slot,
+                          &max_seq);
+    TEST_ASSERT(load_slot == -1 && max_seq == 10ULL);
+
+    /* Equal-seq dual VALID_SHUTDOWN (both seq 8): A first, B second, fail-closed once A flushes. */
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 8ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStoreBuildHeader(&slot_b, STRATA_STORE_STATE_VALID_SHUTDOWN, 8ULL, store_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == STRATA_STORE_SLOT_MASK_A && second_mask == STRATA_STORE_SLOT_MASK_B &&
+                out_seq == 8ULL);
+    StrataStoreBuildConsumedHeader(&sim_a, out_seq, store_guid);
+    StrataStoreSelectSlot(&sim_a, &slot_b, store_guid, slot_bytes, &load_slot, &last_slot,
+                          &max_seq);
+    TEST_ASSERT(load_slot == -1 && max_seq == 8ULL);
+
+    /* No VALID_SHUTDOWN slots (both CONSUMED, both empty, or wrong GUID) -> (0, 0, maxSeq). */
+    StrataStoreBuildConsumedHeader(&slot_a, 10ULL, store_guid);
+    StrataStoreBuildConsumedHeader(&slot_b, 9ULL, store_guid);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == 0u && second_mask == 0u && out_seq == 10ULL);
+
+    StrataStoreBuildConsumedHeader(&slot_a, 0ULL, store_guid);
+    StrataStoreBuildConsumedHeader(&slot_b, 0ULL, store_guid);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &slot_b, STRATA_TRUE, store_guid, slot_bytes,
+                                 &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == 0u && second_mask == 0u && out_seq == 0ULL);
+
+    StrataStoreBuildHeader(&slot_a, STRATA_STORE_STATE_VALID_SHUTDOWN, 11ULL, wrong_guid, 1u, 4096u,
+                           4096u, empty_sha);
+    StrataStorePlanConsumedMasks(&slot_a, STRATA_TRUE, &empty_hdr, STRATA_TRUE, store_guid,
+                                 slot_bytes, &first_mask, &second_mask, &out_seq);
+    TEST_ASSERT(first_mask == 0u && second_mask == 0u && out_seq == 0ULL);
+}
+
 int main(void)
 {
     test_abi_and_guid();
@@ -497,6 +726,7 @@ int main(void)
     test_directory_all_zero_and_capacity_omission();
     test_merge_persisted_and_concurrency();
     test_epoch_and_token_wrap_nonzero();
+    test_plan_consumed_masks_and_power_cut_invariants();
     printf("cbt_store_test: all tests passed\n");
     return 0;
 }

@@ -24,10 +24,6 @@
 #define STRATA_STORE_IO_CHUNK (64u * 1024u)
 #define STRATA_STORE_VOL_BATCH 32u
 
-#define STRATA_STORE_SLOT_MASK_A (1u << 0)
-#define STRATA_STORE_SLOT_MASK_B (1u << 1)
-#define STRATA_STORE_SLOT_MASK_BOTH (STRATA_STORE_SLOT_MASK_A | STRATA_STORE_SLOT_MASK_B)
-
 C_ASSERT(STRATA_STORE_MAX_DIR_BYTES >= (2u * STRATA_STORE_PAGE_SIZE));
 C_ASSERT(STRATA_STORE_MAX_DIR_BYTES <= STRATA_STORE_IO_CHUNK);
 C_ASSERT((STRATA_STORE_PAGE_SIZE + (STRATA_STORE_MAX_VOLUMES * sizeof(STRATA_STORE_VOL_ENTRY))) <=
@@ -495,34 +491,80 @@ StrataStoreDetachPendingRemoveListLocked(_Inout_ PLIST_ENTRY OutLocalList)
     }
 }
 
+_IRQL_requires_max_(DISPATCH_LEVEL) static VOID
+StrataStoreOrderNonLastFirst(_In_ LONG LastSlot, _Out_ STRATA_U32 *OutFirstMask,
+                             _Out_ STRATA_U32 *OutSecondMask)
+{
+    if (LastSlot == 0) {
+        *OutFirstMask = STRATA_STORE_SLOT_MASK_B;
+        *OutSecondMask = STRATA_STORE_SLOT_MASK_A;
+    } else {
+        *OutFirstMask = STRATA_STORE_SLOT_MASK_A;
+        *OutSecondMask = STRATA_STORE_SLOT_MASK_B;
+    }
+}
+
+/*
+ * Writes CONSUMED(SlotSeq) to up to two single-slot masks strictly in order with an
+ * IRP_MJ_FLUSH_BUFFERS barrier after each slot, returning immediately on error so a failed
+ * first-slot write/flush never touches or downgrades the second slot. Zero allocations, zero
+ * file/registry I/O (LastChanceShutdown-safe).
+ */
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreWriteConsumedSlotsLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ ULONG SlotMask,
-                                    _In_ ULONG64 SlotSeq,
-                                    _In_reads_bytes_(16) const UCHAR StoreGuid[16])
+StrataStoreWriteConsumedOrderedLocked(_In_ PSTRATA_STORE_BINDING Binding,
+                                      _In_ STRATA_U32 FirstSlotMask, _In_ STRATA_U32 SecondSlotMask,
+                                      _In_ ULONG64 SlotSeq,
+                                      _In_reads_bytes_(16) const UCHAR StoreGuid[16])
 {
-    if (!StrataStoreBindingReady(Binding) || SlotMask == 0u ||
-        (SlotMask & ~STRATA_STORE_SLOT_MASK_BOTH) != 0u) {
+    if (!StrataStoreBindingReady(Binding)) {
         return STATUS_DEVICE_NOT_READY;
+    }
+    BOOLEAN firstOk = (FirstSlotMask == 0u || FirstSlotMask == STRATA_STORE_SLOT_MASK_A ||
+                       FirstSlotMask == STRATA_STORE_SLOT_MASK_B)
+                          ? TRUE
+                          : FALSE;
+    BOOLEAN secondOk = (SecondSlotMask == 0u || SecondSlotMask == STRATA_STORE_SLOT_MASK_A ||
+                        SecondSlotMask == STRATA_STORE_SLOT_MASK_B)
+                           ? TRUE
+                           : FALSE;
+    if (!firstOk || !secondOk || (FirstSlotMask == 0u && SecondSlotMask == 0u) ||
+        (FirstSlotMask & SecondSlotMask) != 0u) {
+        return STATUS_INVALID_PARAMETER;
     }
 
     ULONG64 safeSeq = (SlotSeq == STRATA_U64_MAX) ? 0ULL : SlotSeq;
     StrataStoreBuildConsumedHeader((STRATA_STORE_SLOT_HEADER *)(PVOID)Binding->BounceBuffer,
                                    safeSeq, StoreGuid);
 
-    NTSTATUS status = STATUS_SUCCESS;
-    if ((SlotMask & STRATA_STORE_SLOT_MASK_A) != 0u) {
-        status =
-            StrataStoreTransferBounceLocked(Binding, IRP_MJ_WRITE, STRATA_STORE_PAGE_SIZE, 0ULL);
+    if (FirstSlotMask != 0u) {
+        ULONG64 firstOff = (FirstSlotMask == STRATA_STORE_SLOT_MASK_A) ? 0ULL : Binding->SlotBytes;
+        NTSTATUS status = StrataStoreTransferBounceLocked(Binding, IRP_MJ_WRITE,
+                                                          STRATA_STORE_PAGE_SIZE, firstOff);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        status = StrataStoreFlushLocked(Binding);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
     }
-    if (NT_SUCCESS(status) && (SlotMask & STRATA_STORE_SLOT_MASK_B) != 0u) {
-        status = StrataStoreTransferBounceLocked(Binding, IRP_MJ_WRITE, STRATA_STORE_PAGE_SIZE,
-                                                 Binding->SlotBytes);
+
+    if (SecondSlotMask != 0u) {
+        ULONG64 secondOff =
+            (SecondSlotMask == STRATA_STORE_SLOT_MASK_A) ? 0ULL : Binding->SlotBytes;
+        NTSTATUS status = StrataStoreTransferBounceLocked(Binding, IRP_MJ_WRITE,
+                                                          STRATA_STORE_PAGE_SIZE, secondOff);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        status = StrataStoreFlushLocked(Binding);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
     }
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    return StrataStoreFlushLocked(Binding);
+
+    return STATUS_SUCCESS;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(g_Store.Lock) static BOOLEAN
@@ -616,48 +658,59 @@ StrataStoreMergeAttachedVolumesLocked(VOID)
 }
 
 /*
- * Reads both A/B slot headers into preallocated Binding->DirStage (+0 / +4096)
- * via BounceBuffer and fails closed if EITHER slot header read fails.
+ * Independently reads both A/B slot headers into preallocated Binding->DirStage (+0 / +4096)
+ * via BounceBuffer without short-circuiting Slot B on a Slot A read error.
  */
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreReadBothHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding)
+StrataStoreReadBothHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding, _Out_ PNTSTATUS OutStatusA,
+                                 _Out_ PNTSTATUS OutStatusB)
 {
+    *OutStatusA = STATUS_DEVICE_NOT_READY;
+    *OutStatusB = STATUS_DEVICE_NOT_READY;
     if (!StrataStoreBindingReady(Binding)) {
         return STATUS_DEVICE_NOT_READY;
     }
 
     RtlZeroMemory(Binding->DirStage, 2u * STRATA_STORE_PAGE_SIZE);
 
-    NTSTATUS status =
+    NTSTATUS statusA =
         StrataStoreTransferBounceLocked(Binding, IRP_MJ_READ, STRATA_STORE_PAGE_SIZE, 0ULL);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (NT_SUCCESS(statusA)) {
+        RtlCopyMemory(Binding->DirStage, Binding->BounceBuffer, STRATA_STORE_PAGE_SIZE);
     }
-    RtlCopyMemory(Binding->DirStage, Binding->BounceBuffer, STRATA_STORE_PAGE_SIZE);
 
-    status = StrataStoreTransferBounceLocked(Binding, IRP_MJ_READ, STRATA_STORE_PAGE_SIZE,
-                                             Binding->SlotBytes);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    NTSTATUS statusB = StrataStoreTransferBounceLocked(Binding, IRP_MJ_READ, STRATA_STORE_PAGE_SIZE,
+                                                       Binding->SlotBytes);
+    if (NT_SUCCESS(statusB)) {
+        RtlCopyMemory(Binding->DirStage + STRATA_STORE_PAGE_SIZE, Binding->BounceBuffer,
+                      STRATA_STORE_PAGE_SIZE);
     }
-    RtlCopyMemory(Binding->DirStage + STRATA_STORE_PAGE_SIZE, Binding->BounceBuffer,
-                  STRATA_STORE_PAGE_SIZE);
-    return STATUS_SUCCESS;
+
+    *OutStatusA = statusA;
+    *OutStatusB = statusB;
+    if (!NT_SUCCESS(statusA)) {
+        return statusA;
+    }
+    return statusB;
 }
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static NTSTATUS
 StrataStoreInspectBindingHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding,
                                        _In_reads_bytes_(16) const UCHAR ExpectedStoreGuid[16],
-                                       _Out_ PLONG OutLoadSlot, _Out_ PULONG64 OutMaxSeq,
+                                       _Out_ STRATA_U32 *OutFirstMask,
+                                       _Out_ STRATA_U32 *OutSecondMask, _Out_ PULONG64 OutMaxSeq,
                                        _Out_ PLONG OutLastSlot)
 {
-    *OutLoadSlot = -1;
+    *OutFirstMask = 0u;
+    *OutSecondMask = 0u;
     *OutMaxSeq = 0ULL;
     *OutLastSlot = -1;
 
-    NTSTATUS status = StrataStoreReadBothHeadersLocked(Binding);
+    NTSTATUS statusA = STATUS_UNSUCCESSFUL;
+    NTSTATUS statusB = STATUS_UNSUCCESSFUL;
+    NTSTATUS status = StrataStoreReadBothHeadersLocked(Binding, &statusA, &statusB);
     if (NT_SUCCESS(status)) {
         const STRATA_STORE_SLOT_HEADER *hdrA =
             (const STRATA_STORE_SLOT_HEADER *)(PVOID)Binding->DirStage;
@@ -668,7 +721,15 @@ StrataStoreInspectBindingHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding,
         STRATA_U64 maxSeq = 0ULL;
         StrataStoreSelectSlot(hdrA, hdrB, ExpectedStoreGuid, Binding->SlotBytes, &loadSlot,
                               &lastSlot, &maxSeq);
-        *OutLoadSlot = loadSlot;
+        STRATA_U32 firstMask = 0u;
+        STRATA_U32 secondMask = 0u;
+        STRATA_U64 planSeq = 0ULL;
+        StrataStorePlanConsumedMasks(hdrA, STRATA_TRUE, hdrB, STRATA_TRUE, ExpectedStoreGuid,
+                                     Binding->SlotBytes, &firstMask, &secondMask, &planSeq);
+        UNREFERENCED_PARAMETER(loadSlot);
+        UNREFERENCED_PARAMETER(planSeq);
+        *OutFirstMask = firstMask;
+        *OutSecondMask = secondMask;
         *OutMaxSeq = maxSeq;
         *OutLastSlot = lastSlot;
     }
@@ -678,7 +739,7 @@ StrataStoreInspectBindingHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding,
 /*
  * Reads and reconciles A/B slot headers on g_Store.ActiveBinding. Returns a detached
  * binding to retire strictly outside g_Store.Lock if headers could not be read and
- * both-slot invalidation also failed.
+ * ordered recovery invalidation could not complete safely.
  */
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static PSTRATA_STORE_BINDING
@@ -689,35 +750,55 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
         return NULL;
     }
 
-    NTSTATUS readStatus = StrataStoreReadBothHeadersLocked(binding);
+    NTSTATUS statusA = STATUS_UNSUCCESSFUL;
+    NTSTATUS statusB = STATUS_UNSUCCESSFUL;
+    NTSTATUS readStatus = StrataStoreReadBothHeadersLocked(binding, &statusA, &statusB);
+    STRATA_BOOL readOkA = NT_SUCCESS(statusA) ? STRATA_TRUE : STRATA_FALSE;
+    STRATA_BOOL readOkB = NT_SUCCESS(statusB) ? STRATA_TRUE : STRATA_FALSE;
+
+    const STRATA_STORE_SLOT_HEADER *hdrA =
+        (const STRATA_STORE_SLOT_HEADER *)(PVOID)binding->DirStage;
+    const STRATA_STORE_SLOT_HEADER *hdrB =
+        (const STRATA_STORE_SLOT_HEADER *)(PVOID)(binding->DirStage + STRATA_STORE_PAGE_SIZE);
+
+    STRATA_U32 planFirstMask = 0u;
+    STRATA_U32 planSecondMask = 0u;
+    STRATA_U64 planSeq = 0ULL;
+    StrataStorePlanConsumedMasks(hdrA, readOkA, hdrB, readOkB, g_Global.StorePartitionGuid,
+                                 binding->SlotBytes, &planFirstMask, &planSecondMask, &planSeq);
+
     if (!NT_SUCCESS(readStatus)) {
         PSTRATA_STORE_BINDING detached = NULL;
         if (AllowBootLoad) {
             g_Store.BootLoadAttempted = TRUE;
         }
         /*
-         * Unknown on-disk slots cannot stay bound with SlotSeq=0 because LastChanceShutdown would
-         * write SlotSeq=1 below a higher on-disk seq. Invalidate both slots; if that fails, detach
-         * ActiveBinding so shutdown stays safe.
+         * If exactly one slot read failed, overwrite + flush the failed slot FIRST (preserving the
+         * readable slot's SlotSeq if valid) and touch the readable slot ONLY if that succeeds; if
+         * both reads failed or recovery fails, detach without downgrading unknown slots.
          */
-        NTSTATUS invSt = StrataStoreWriteConsumedSlotsLocked(binding, STRATA_STORE_SLOT_MASK_BOTH,
-                                                             0ULL, g_Global.StorePartitionGuid);
-        g_Store.SlotSeq = 0ULL;
-        g_Store.LastSlot = -1;
-        if (NT_SUCCESS(invSt)) {
-            StrataStoreSetInvalidatedLocked(FALSE);
+        if (planFirstMask != 0u) {
+            NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
+                binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
+            if (NT_SUCCESS(invSt)) {
+                g_Store.SlotSeq = planSeq;
+                g_Store.LastSlot = (planSeq == 0ULL) ? -1 : 1;
+                StrataStoreSetInvalidatedLocked(FALSE);
+            } else {
+                g_Store.SlotSeq = 0ULL;
+                g_Store.LastSlot = -1;
+                StrataStoreSetInvalidatedLocked(TRUE);
+                detached = StrataStoreDetachActiveLocked();
+            }
         } else {
+            g_Store.SlotSeq = 0ULL;
+            g_Store.LastSlot = -1;
             StrataStoreSetInvalidatedLocked(TRUE);
             detached = StrataStoreDetachActiveLocked();
         }
         g_Store.LastStatus = readStatus;
         return detached;
     }
-
-    const STRATA_STORE_SLOT_HEADER *hdrA =
-        (const STRATA_STORE_SLOT_HEADER *)(PVOID)binding->DirStage;
-    const STRATA_STORE_SLOT_HEADER *hdrB =
-        (const STRATA_STORE_SLOT_HEADER *)(PVOID)(binding->DirStage + STRATA_STORE_PAGE_SIZE);
 
     STRATA_I32 loadSlot = -1;
     STRATA_I32 lastSlot = -1;
@@ -729,15 +810,18 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
 
     /*
      * Passthrough round-trip guard: evaluated BEFORE AllowBootLoad/BootLoadAttempted so a
-     * late-arriving store partition still invalidates BOTH A/B slot headers + flushes media
-     * and clears StoreInvalidatedByPassthrough before failing closed to Model 1A.
+     * late-arriving store partition clears any VALID_SHUTDOWN slots lower-SlotSeq-first with
+     * per-slot flush before clearing StoreInvalidatedByPassthrough and failing closed to Model 1A.
      */
     if (g_Global.StoreInvalidatedByPassthrough) {
         if (AllowBootLoad) {
             g_Store.BootLoadAttempted = TRUE;
         }
-        NTSTATUS invStatus = StrataStoreWriteConsumedSlotsLocked(
-            binding, STRATA_STORE_SLOT_MASK_BOTH, maxSeq, g_Global.StorePartitionGuid);
+        NTSTATUS invStatus = STATUS_SUCCESS;
+        if (planFirstMask != 0u || planSecondMask != 0u) {
+            invStatus = StrataStoreWriteConsumedOrderedLocked(
+                binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
+        }
         g_Store.LastStatus = invStatus;
         if (NT_SUCCESS(invStatus)) {
             StrataStoreSetInvalidatedLocked(FALSE);
@@ -748,11 +832,9 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
     }
 
     if (!AllowBootLoad || g_Store.BootLoadAttempted) {
-        if (loadSlot >= 0) {
-            const STRATA_STORE_SLOT_HEADER *staleHdr = (loadSlot == 0) ? hdrA : hdrB;
-            ULONG staleMask = (loadSlot == 0) ? STRATA_STORE_SLOT_MASK_A : STRATA_STORE_SLOT_MASK_B;
-            NTSTATUS invSt = StrataStoreWriteConsumedSlotsLocked(
-                binding, staleMask, staleHdr->SlotSeq, g_Global.StorePartitionGuid);
+        if (planFirstMask != 0u || planSecondMask != 0u) {
+            NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
+                binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
             if (!NT_SUCCESS(invSt)) {
                 StrataStoreSetInvalidatedLocked(TRUE);
             }
@@ -765,15 +847,22 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
     g_Store.BootLoadAttempted = TRUE;
 
     if (loadSlot < 0) {
-        g_Store.LastStatus = STATUS_SUCCESS;
+        if (planFirstMask != 0u || planSecondMask != 0u) {
+            NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
+                binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
+            if (!NT_SUCCESS(invSt)) {
+                StrataStoreSetInvalidatedLocked(TRUE);
+            }
+            g_Store.LastStatus = invSt;
+        } else {
+            g_Store.LastStatus = STATUS_SUCCESS;
+        }
         return NULL;
     }
 
     /* Snapshot winning header fields before DirStage is reused for the Directory read. */
     const STRATA_STORE_SLOT_HEADER *winHdr = (loadSlot == 0) ? hdrA : hdrB;
-    ULONG loadSlotMask = (loadSlot == 0) ? STRATA_STORE_SLOT_MASK_A : STRATA_STORE_SLOT_MASK_B;
     ULONG64 slotBase = (loadSlot == 0) ? 0ULL : binding->SlotBytes;
-    ULONG64 winSlotSeq = winHdr->SlotSeq;
     ULONG winVolumeCount = winHdr->VolumeCount;
     ULONG64 winDirBytes = winHdr->DirectoryBytes;
     ULONG64 winPayloadBytes = winHdr->PayloadBytes;
@@ -781,8 +870,8 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
     RtlCopyMemory(winPayloadSha256, winHdr->PayloadSha256, sizeof(winPayloadSha256));
 
     if (winVolumeCount == 0u) {
-        NTSTATUS invSt = StrataStoreWriteConsumedSlotsLocked(binding, loadSlotMask, winSlotSeq,
-                                                             g_Global.StorePartitionGuid);
+        NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
+            binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
         if (!NT_SUCCESS(invSt)) {
             StrataStoreSetInvalidatedLocked(TRUE);
         }
@@ -836,7 +925,7 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
         goto FailInvalidate;
     }
 
-    /* Stage parsed past page 0 so WriteConsumedSlotsLocked can reuse BounceBuffer[0..4096). */
+    /* Stage parsed past page 0 so WriteConsumedOrderedLocked can reuse BounceBuffer[0..4096). */
     STRATA_STORE_VOL_ENTRY *parsed =
         (STRATA_STORE_VOL_ENTRY *)(PVOID)(binding->BounceBuffer + STRATA_STORE_PAGE_SIZE);
     if (!StrataStoreValidateDirectory(binding->DirStage, winDirBytes, winVolumeCount,
@@ -846,12 +935,13 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
     }
 
     /*
-     * MANDATORY FAIL-CLOSED BARRIER: synchronously overwrite the active slot header to CONSUMED
-     * and flush media BEFORE clearing RESYNC_REQUIRED on any volume. If invalidation fails, abort
-     * load completely so every volume stays on Model 1A resync.
+     * MANDATORY FAIL-CLOSED BARRIER: synchronously overwrite + flush any dormant lower-SlotSeq
+     * VALID_SHUTDOWN slot strictly before overwriting + flushing loadSlot to CONSUMED, BEFORE
+     * clearing RESYNC_REQUIRED on any volume. If invalidation fails, abort load completely so
+     * every volume stays on Model 1A resync.
      */
-    status = StrataStoreWriteConsumedSlotsLocked(binding, loadSlotMask, winSlotSeq,
-                                                 g_Global.StorePartitionGuid);
+    status = StrataStoreWriteConsumedOrderedLocked(binding, planFirstMask, planSecondMask, planSeq,
+                                                   g_Global.StorePartitionGuid);
     if (!NT_SUCCESS(status)) {
         if (payloadBuf != NULL) {
             ExFreePoolWithTag(payloadBuf, STRATA_POOL_TAG);
@@ -877,8 +967,8 @@ FailInvalidate:
         ExFreePoolWithTag(payloadBuf, STRATA_POOL_TAG);
     }
     {
-        NTSTATUS invSt = StrataStoreWriteConsumedSlotsLocked(binding, loadSlotMask, winSlotSeq,
-                                                             g_Global.StorePartitionGuid);
+        NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
+            binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
         if (!NT_SUCCESS(invSt)) {
             StrataStoreSetInvalidatedLocked(TRUE);
         }
@@ -1811,16 +1901,20 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
         } else if (!StrataStoreBindingReady(newBinding)) {
             status = STATUS_DEVICE_REMOVED;
         } else {
-            LONG newLoadSlot = -1;
+            STRATA_U32 newFirstMask = 0u;
+            STRATA_U32 newSecondMask = 0u;
             ULONG64 newSlotSeq = 0ULL;
             LONG newLastSlot = -1;
-            status = StrataStoreInspectBindingHeadersLocked(
-                newBinding, In->StorePartitionGuid, &newLoadSlot, &newSlotSeq, &newLastSlot);
-            if (NT_SUCCESS(status) &&
-                (newLoadSlot >= 0 || g_Global.StoreInvalidatedByPassthrough)) {
-                /* Clear stale VALID_SHUTDOWN or passthrough-invalidated slots on the new store. */
-                status = StrataStoreWriteConsumedSlotsLocked(
-                    newBinding, STRATA_STORE_SLOT_MASK_BOTH, newSlotSeq, In->StorePartitionGuid);
+            status = StrataStoreInspectBindingHeadersLocked(newBinding, In->StorePartitionGuid,
+                                                            &newFirstMask, &newSecondMask,
+                                                            &newSlotSeq, &newLastSlot);
+            if (NT_SUCCESS(status) && (newFirstMask != 0u || newSecondMask != 0u)) {
+                /*
+                 * Clear any winning or dormant VALID_SHUTDOWN slots lower-SlotSeq-first with
+                 * per-slot flush before clearing StoreInvalidatedByPassthrough = 0 in registry.
+                 */
+                status = StrataStoreWriteConsumedOrderedLocked(
+                    newBinding, newFirstMask, newSecondMask, newSlotSeq, In->StorePartitionGuid);
             }
             if (NT_SUCCESS(status)) {
                 status = StrataWriteStorePartitionGuid(In->StorePartitionGuid, 0u);
@@ -1831,8 +1925,12 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
                     if (g_Global.StoreInvalidatedByPassthrough &&
                         !StrataStoreGuidEquals(g_Global.StorePartitionGuid,
                                                In->StorePartitionGuid)) {
-                        oldInvStatus = StrataStoreWriteConsumedSlotsLocked(
-                            g_Store.ActiveBinding, STRATA_STORE_SLOT_MASK_BOTH, g_Store.SlotSeq,
+                        STRATA_U32 oldFirstMask = 0u;
+                        STRATA_U32 oldSecondMask = 0u;
+                        StrataStoreOrderNonLastFirst(g_Store.LastSlot, &oldFirstMask,
+                                                     &oldSecondMask);
+                        oldInvStatus = StrataStoreWriteConsumedOrderedLocked(
+                            g_Store.ActiveBinding, oldFirstMask, oldSecondMask, g_Store.SlotSeq,
                             g_Global.StorePartitionGuid);
                     }
                     retireBinding = StrataStoreDetachActiveLocked();
@@ -1886,9 +1984,12 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
         } else {
             NTSTATUS invStatus = STATUS_SUCCESS;
             if (g_Store.ActiveBinding != NULL && !g_Global.PassthroughMode) {
-                invStatus = StrataStoreWriteConsumedSlotsLocked(
-                    g_Store.ActiveBinding, STRATA_STORE_SLOT_MASK_BOTH, g_Store.SlotSeq,
-                    g_Global.StorePartitionGuid);
+                STRATA_U32 firstMask = 0u;
+                STRATA_U32 secondMask = 0u;
+                StrataStoreOrderNonLastFirst(g_Store.LastSlot, &firstMask, &secondMask);
+                invStatus = StrataStoreWriteConsumedOrderedLocked(g_Store.ActiveBinding, firstMask,
+                                                                  secondMask, g_Store.SlotSeq,
+                                                                  g_Global.StorePartitionGuid);
             }
             /* Delete registry params before mutating RAM; stay fail-closed if delete fails. */
             status = StrataDeleteStoreParams();
@@ -1983,9 +2084,12 @@ _Use_decl_annotations_ NTSTATUS StrataStoreControl(const STRATA_STORE_CONTROL_IN
             g_Store.BootLoadAttempted = TRUE;
             StrataStoreFreePendingLocked();
             if (g_Store.ActiveBinding != NULL) {
-                status = StrataStoreWriteConsumedSlotsLocked(
-                    g_Store.ActiveBinding, STRATA_STORE_SLOT_MASK_BOTH, g_Store.SlotSeq,
-                    g_Global.StorePartitionGuid);
+                STRATA_U32 firstMask = 0u;
+                STRATA_U32 secondMask = 0u;
+                StrataStoreOrderNonLastFirst(g_Store.LastSlot, &firstMask, &secondMask);
+                status = StrataStoreWriteConsumedOrderedLocked(g_Store.ActiveBinding, firstMask,
+                                                               secondMask, g_Store.SlotSeq,
+                                                               g_Global.StorePartitionGuid);
                 if (NT_SUCCESS(status)) {
                     StrataStoreSetInvalidatedLocked(FALSE);
                 } else {
@@ -2109,10 +2213,28 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         return;
     }
 
+    /*
+     * Never emit a new VALID_SHUTDOWN while StoreInvalidatedByPassthrough is set (e.g., after an
+     * earlier invalidation failure): clear 1 - LastSlot then LastSlot to CONSUMED(SlotSeq) with
+     * per-slot flush (zero alloc, zero file/registry I/O) so the next boot fails closed cleanly.
+     */
+    if (g_Global.StoreInvalidatedByPassthrough) {
+        STRATA_U32 firstMask = 0u;
+        STRATA_U32 secondMask = 0u;
+        StrataStoreOrderNonLastFirst(g_Store.LastSlot, &firstMask, &secondMask);
+        g_Store.LastStatus = StrataStoreWriteConsumedOrderedLocked(
+            binding, firstMask, secondMask, g_Store.SlotSeq, g_Global.StorePartitionGuid);
+        StrataUnlockStore();
+        return;
+    }
+
     /* Guard against SlotSeq wrap or producing rejected SlotSeq == UINT64_MAX. */
     if (g_Store.SlotSeq >= STRATA_U64_MAX - 1ULL) {
-        NTSTATUS invSt = StrataStoreWriteConsumedSlotsLocked(binding, STRATA_STORE_SLOT_MASK_BOTH,
-                                                             0ULL, g_Global.StorePartitionGuid);
+        STRATA_U32 firstMask = 0u;
+        STRATA_U32 secondMask = 0u;
+        StrataStoreOrderNonLastFirst(g_Store.LastSlot, &firstMask, &secondMask);
+        NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(binding, firstMask, secondMask, 0ULL,
+                                                               g_Global.StorePartitionGuid);
         if (NT_SUCCESS(invSt)) {
             g_Store.SlotSeq = 0ULL;
             g_Store.LastSlot = -1;
@@ -2123,7 +2245,8 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
     }
 
     LONG targetSlot = (g_Store.LastSlot == 0) ? 1 : 0;
-    ULONG targetSlotMask = (targetSlot == 0) ? STRATA_STORE_SLOT_MASK_A : STRATA_STORE_SLOT_MASK_B;
+    STRATA_U32 targetSlotMask =
+        (targetSlot == 0) ? STRATA_STORE_SLOT_MASK_A : STRATA_STORE_SLOT_MASK_B;
     ULONG64 nextSeq = g_Store.SlotSeq + 1ULL;
     ULONG64 slotBase = (targetSlot == 0) ? 0ULL : binding->SlotBytes;
 
@@ -2213,8 +2336,8 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
 
     /* Even with zero eligible volumes, supersede any prior VALID_SHUTDOWN slot with CONSUMED. */
     if (acceptedCount == 0u) {
-        NTSTATUS cStatus = StrataStoreWriteConsumedSlotsLocked(binding, targetSlotMask, nextSeq,
-                                                               g_Global.StorePartitionGuid);
+        NTSTATUS cStatus = StrataStoreWriteConsumedOrderedLocked(
+            binding, targetSlotMask, 0u, nextSeq, g_Global.StorePartitionGuid);
         if (NT_SUCCESS(cStatus)) {
             g_Store.SlotSeq = nextSeq;
             g_Store.LastSlot = targetSlot;
@@ -2324,8 +2447,8 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         g_Store.LastSlot = targetSlot;
     } else {
         /* Fail closed: supersede any earlier boot's VALID_SHUTDOWN slot with CONSUMED + flush. */
-        NTSTATUS cStatus = StrataStoreWriteConsumedSlotsLocked(binding, targetSlotMask, nextSeq,
-                                                               g_Global.StorePartitionGuid);
+        NTSTATUS cStatus = StrataStoreWriteConsumedOrderedLocked(
+            binding, targetSlotMask, 0u, nextSeq, g_Global.StorePartitionGuid);
         if (NT_SUCCESS(cStatus)) {
             g_Store.SlotSeq = nextSeq;
             g_Store.LastSlot = targetSlot;

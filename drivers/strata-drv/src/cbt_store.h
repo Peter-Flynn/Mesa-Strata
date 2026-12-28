@@ -36,6 +36,9 @@ extern "C" {
 #define STRATA_STORE_STATE_VALID_SHUTDOWN 1u
 #define STRATA_STORE_STATE_CONSUMED 2u
 
+#define STRATA_STORE_SLOT_MASK_A (1u << 0)
+#define STRATA_STORE_SLOT_MASK_B (1u << 1)
+
 #define STRATA_STORE_VOL_ALL_ZERO (1u << 0)
 
 typedef struct _STRATA_SHA256_CTX {
@@ -185,6 +188,24 @@ _IRQL_requires_max_(DISPATCH_LEVEL) void StrataStoreSelectSlot(
     _In_ const STRATA_STORE_SLOT_HEADER *SlotA, _In_ const STRATA_STORE_SLOT_HEADER *SlotB,
     _In_reads_bytes_(16) const STRATA_U8 ExpectedStoreGuid[16], _In_ STRATA_U64 SlotBytes,
     _Out_ STRATA_I32 *OutLoadSlot, _Out_ STRATA_I32 *OutLastSlot, _Out_ STRATA_U64 *OutMaxSeq);
+
+/*
+ * Plans ordered CONSUMED invalidation masks for A/B slot headers:
+ * - Both reads valid: invalidates only VALID_SHUTDOWN slots (zero extra I/O when the alternate
+ *   slot is already CONSUMED/empty/invalid). When both hold VALID_SHUTDOWN, orders the lower-
+ *   SlotSeq slot in OutFirstMask strictly before the higher-SlotSeq slot in OutSecondMask with
+ *   OutSeq = max(seqA, seqB) so equal-SlotSeq tie-breaking in StrataStoreSelectSlot fails closed
+ *   across any intermediate power cut.
+ * - Exactly one read failed: orders the failed slot in OutFirstMask strictly before the readable
+ *   slot in OutSecondMask using the readable slot's valid SlotSeq (or 0 if invalid).
+ * - Both reads failed (or invalid geometry/GUID): returns (0, 0, 0) so the caller detaches and
+ *   persists StoreInvalidatedByPassthrough without downgrading unreadable slots.
+ */
+_IRQL_requires_max_(DISPATCH_LEVEL) void StrataStorePlanConsumedMasks(
+    _In_opt_ const STRATA_STORE_SLOT_HEADER *SlotA, _In_ STRATA_BOOL SlotAReadOk,
+    _In_opt_ const STRATA_STORE_SLOT_HEADER *SlotB, _In_ STRATA_BOOL SlotBReadOk,
+    _In_reads_bytes_(16) const STRATA_U8 ExpectedStoreGuid[16], _In_ STRATA_U64 SlotBytes,
+    _Out_ STRATA_U32 *OutFirstMask, _Out_ STRATA_U32 *OutSecondMask, _Out_ STRATA_U64 *OutSeq);
 
 _Success_(return != STRATA_FALSE) _Must_inspect_result_
 _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_BOOL
