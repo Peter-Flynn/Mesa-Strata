@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
-use strata_blockio::store::{BlockStore, MAX_VERIFY_MISMATCHES, VerifyMode};
+use strata_blockio::store::{BlockStore, BlockVerifyReport, MAX_VERIFY_MISMATCHES, VerifyMode};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::fs::{atomic_write_file, read_bounded_secret_from};
 use strata_proto::local::LocalSock;
@@ -481,11 +481,9 @@ pub enum ScrubVerifyMode {
     Data,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PartitionVerifyStatus {
-    pub partition: String,
-    pub ok: bool,
+pub struct VerifyCounters {
     pub blocks_checked: u64,
     pub groups_checked: u64,
     pub allocated_blocks: u64,
@@ -494,6 +492,65 @@ pub struct PartitionVerifyStatus {
     pub data_mismatch_count: u64,
     pub l1_mismatches: Vec<u64>,
     pub data_mismatches: Vec<u64>,
+}
+
+impl From<BlockVerifyReport> for VerifyCounters {
+    fn from(r: BlockVerifyReport) -> Self {
+        let BlockVerifyReport {
+            blocks_checked,
+            groups_checked,
+            allocated_blocks,
+            zero_blocks,
+            l1_mismatch_count,
+            data_mismatch_count,
+            l1_mismatches,
+            data_mismatches,
+        } = r;
+        Self {
+            blocks_checked,
+            groups_checked,
+            allocated_blocks,
+            zero_blocks,
+            l1_mismatch_count,
+            data_mismatch_count,
+            l1_mismatches,
+            data_mismatches,
+        }
+    }
+}
+
+impl VerifyCounters {
+    fn accumulate(&mut self, r: &BlockVerifyReport) {
+        let BlockVerifyReport {
+            blocks_checked,
+            groups_checked,
+            allocated_blocks,
+            zero_blocks,
+            l1_mismatch_count,
+            data_mismatch_count,
+            l1_mismatches,
+            data_mismatches,
+        } = r;
+        self.blocks_checked = self.blocks_checked.saturating_add(*blocks_checked);
+        self.groups_checked = self.groups_checked.saturating_add(*groups_checked);
+        self.allocated_blocks = self.allocated_blocks.saturating_add(*allocated_blocks);
+        self.zero_blocks = self.zero_blocks.saturating_add(*zero_blocks);
+        self.l1_mismatch_count = self.l1_mismatch_count.saturating_add(*l1_mismatch_count);
+        self.data_mismatch_count = self.data_mismatch_count.saturating_add(*data_mismatch_count);
+        let l1_rem = MAX_VERIFY_MISMATCHES.saturating_sub(self.l1_mismatches.len());
+        self.l1_mismatches.extend(l1_mismatches.iter().copied().take(l1_rem));
+        let data_rem = MAX_VERIFY_MISMATCHES.saturating_sub(self.data_mismatches.len());
+        self.data_mismatches.extend(data_mismatches.iter().copied().take(data_rem));
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionVerifyStatus {
+    pub partition: String,
+    pub ok: bool,
+    #[serde(flatten)]
+    pub counters: VerifyCounters,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -506,14 +563,8 @@ pub struct ManifestVerifyStatus {
     pub kind: String,
     pub snapshot: String,
     pub ok: bool,
-    pub blocks_checked: u64,
-    pub groups_checked: u64,
-    pub allocated_blocks: u64,
-    pub zero_blocks: u64,
-    pub l1_mismatch_count: u64,
-    pub data_mismatch_count: u64,
-    pub l1_mismatches: Vec<u64>,
-    pub data_mismatches: Vec<u64>,
+    #[serde(flatten)]
+    pub counters: VerifyCounters,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub partitions: Vec<PartitionVerifyStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -534,14 +585,7 @@ impl ManifestVerifyStatus {
             kind: kind.into(),
             snapshot: snapshot.into(),
             ok: false,
-            blocks_checked: 0,
-            groups_checked: 0,
-            allocated_blocks: 0,
-            zero_blocks: 0,
-            l1_mismatch_count: 0,
-            data_mismatch_count: 0,
-            l1_mismatches: Vec::new(),
-            data_mismatches: Vec::new(),
+            counters: VerifyCounters::default(),
             partitions: Vec::new(),
             error: Some(error.into()),
         }
@@ -569,7 +613,7 @@ fn verify_block_snapshot(
     clones_root: &str,
     origin_snap: &str,
     mode: VerifyMode,
-) -> anyhow::Result<strata_blockio::store::BlockVerifyReport> {
+) -> anyhow::Result<BlockVerifyReport> {
     let ro = RoCloneGuard::create(zfs, mount, clones_root, CloneOwner::Scrub, origin_snap)?;
     let mut store = BlockStore::open_at(ro.dir_fd(), true, None)?;
     Ok(store.verify(mode)?)
@@ -619,14 +663,7 @@ fn verify_blk_source(
                     kind: "block".into(),
                     snapshot: snap_name,
                     ok,
-                    blocks_checked: rep.blocks_checked,
-                    groups_checked: rep.groups_checked,
-                    allocated_blocks: rep.allocated_blocks,
-                    zero_blocks: rep.zero_blocks,
-                    l1_mismatch_count: rep.l1_mismatch_count,
-                    data_mismatch_count: rep.data_mismatch_count,
-                    l1_mismatches: rep.l1_mismatches,
-                    data_mismatches: rep.data_mismatches,
+                    counters: VerifyCounters::from(rep),
                     partitions: Vec::new(),
                     error: None,
                 }
@@ -658,14 +695,7 @@ fn verify_blk_source(
         kind: "disk".into(),
         snapshot: snap_name.clone(),
         ok: true,
-        blocks_checked: 0,
-        groups_checked: 0,
-        allocated_blocks: 0,
-        zero_blocks: 0,
-        l1_mismatch_count: 0,
-        data_mismatch_count: 0,
-        l1_mismatches: Vec::new(),
-        data_mismatches: Vec::new(),
+        counters: VerifyCounters::default(),
         partitions: Vec::with_capacity(expected_parts.len()),
         error: None,
     };
@@ -682,33 +712,11 @@ fn verify_blk_source(
                         rep.l1_mismatch_count, rep.data_mismatch_count
                     ));
                 }
-                status.blocks_checked = status.blocks_checked.saturating_add(rep.blocks_checked);
-                status.groups_checked = status.groups_checked.saturating_add(rep.groups_checked);
-                status.allocated_blocks = status.allocated_blocks.saturating_add(rep.allocated_blocks);
-                status.zero_blocks = status.zero_blocks.saturating_add(rep.zero_blocks);
-                status.l1_mismatch_count = status.l1_mismatch_count.saturating_add(rep.l1_mismatch_count);
-                status.data_mismatch_count = status.data_mismatch_count.saturating_add(rep.data_mismatch_count);
-                for g in &rep.l1_mismatches {
-                    if status.l1_mismatches.len() < MAX_VERIFY_MISMATCHES {
-                        status.l1_mismatches.push(*g);
-                    }
-                }
-                for b in &rep.data_mismatches {
-                    if status.data_mismatches.len() < MAX_VERIFY_MISMATCHES {
-                        status.data_mismatches.push(*b);
-                    }
-                }
+                status.counters.accumulate(&rep);
                 status.partitions.push(PartitionVerifyStatus {
                     partition: part,
                     ok: p_ok,
-                    blocks_checked: rep.blocks_checked,
-                    groups_checked: rep.groups_checked,
-                    allocated_blocks: rep.allocated_blocks,
-                    zero_blocks: rep.zero_blocks,
-                    l1_mismatch_count: rep.l1_mismatch_count,
-                    data_mismatch_count: rep.data_mismatch_count,
-                    l1_mismatches: rep.l1_mismatches,
-                    data_mismatches: rep.data_mismatches,
+                    counters: VerifyCounters::from(rep),
                     error: None,
                 });
             }
@@ -718,14 +726,7 @@ fn verify_blk_source(
                 status.partitions.push(PartitionVerifyStatus {
                     partition: part,
                     ok: false,
-                    blocks_checked: 0,
-                    groups_checked: 0,
-                    allocated_blocks: 0,
-                    zero_blocks: 0,
-                    l1_mismatch_count: 0,
-                    data_mismatch_count: 0,
-                    l1_mismatches: Vec::new(),
-                    data_mismatches: Vec::new(),
+                    counters: VerifyCounters::default(),
                     error: Some(e.to_string()),
                 });
             }
@@ -963,12 +964,12 @@ pub fn scrub_report_text(report: &ScrubReport, now: i64) -> String {
             "CLIENT", "SOURCE", "KIND", "GROUPS", "BLOCKS", "MISMATCH"
         );
         for m in &report.manifests {
-            let mm = m.l1_mismatch_count.saturating_add(m.data_mismatch_count);
+            let mm = m.counters.l1_mismatch_count.saturating_add(m.counters.data_mismatch_count);
             let res = if m.ok { "ok" } else { "FAILED" };
             let _ = writeln!(
                 s,
                 "{:<16} {:<16} {:<6} {:>8} {:>8} {:>8}  {res}",
-                m.client, m.source, m.kind, m.groups_checked, m.blocks_checked, mm
+                m.client, m.source, m.kind, m.counters.groups_checked, m.counters.blocks_checked, mm
             );
         }
     }
@@ -1348,7 +1349,7 @@ mod tests {
         assert!(!rep.ok);
         let vm1_res = rep.manifests.iter().find(|m| m.source == "vm1").unwrap();
         let sys_res = rep.manifests.iter().find(|m| m.source == "sysdisk").unwrap();
-        assert!(!vm1_res.ok && vm1_res.l1_mismatch_count == 1);
+        assert!(!vm1_res.ok && vm1_res.counters.l1_mismatch_count == 1);
         assert!(sys_res.ok);
         assert!(z.children("tank/strata/_clones").unwrap().is_empty());
 
@@ -1372,9 +1373,29 @@ mod tests {
         let rep = run_scrub_report(&cfg, &z, &mount, 35 * 86_400, ScrubVerifyMode::Data, now).unwrap();
         assert!(!rep.ok);
         let sys_res = rep.manifests.iter().find(|m| m.source == "sysdisk").unwrap();
-        assert!(!sys_res.ok && sys_res.data_mismatch_count == 1);
+        assert!(!sys_res.ok && sys_res.counters.data_mismatch_count == 1);
         assert!(sys_res.partitions.iter().find(|p| p.partition == "p1_esp").unwrap().ok);
         assert!(!sys_res.partitions.iter().find(|p| p.partition == "p2_os").unwrap().ok);
         assert!(z.children("tank/strata/_clones").unwrap().is_empty());
+        assert_eq!(
+            serde_json::to_value(sys_res).unwrap(),
+            serde_json::json!({
+                "client": "nas", "source": "sysdisk", "kind": "disk", "snapshot": snap2, "ok": false,
+                "blocksChecked": 8, "groupsChecked": 2, "allocatedBlocks": 2, "zeroBlocks": 6,
+                "l1MismatchCount": 0, "dataMismatchCount": 1, "l1Mismatches": [], "dataMismatches": [0],
+                "partitions": [
+                    {
+                        "partition": "p1_esp", "ok": true,
+                        "blocksChecked": 4, "groupsChecked": 1, "allocatedBlocks": 1, "zeroBlocks": 3,
+                        "l1MismatchCount": 0, "dataMismatchCount": 0, "l1Mismatches": [], "dataMismatches": [],
+                    },
+                    {
+                        "partition": "p2_os", "ok": false,
+                        "blocksChecked": 4, "groupsChecked": 1, "allocatedBlocks": 1, "zeroBlocks": 3,
+                        "l1MismatchCount": 0, "dataMismatchCount": 1, "l1Mismatches": [], "dataMismatches": [0],
+                    },
+                ],
+            })
+        );
     }
 }
