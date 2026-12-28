@@ -15,7 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use strata_blockio::restore::{RestoreTarget, restore_delta, restore_full, verify_target};
 use strata_disk::plan::{DiskRestoreEngine, DiskRestoreMode, DiskRestoreOptions, FileDiskBackend, FileRestoreTarget};
 #[cfg(any(windows, test))]
-use strata_disk::plan::{has_win_device_prefix, parse_physical_drive_number};
+use strata_disk::plan::{WinRestoreTarget, classify_win_restore_target, win_volume_device_path};
 use strata_disk::recovery::{RECOVERY_JSON_NAME, RecoveryConfig};
 use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, RestoreToken};
 use strata_proto::msg::{SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
@@ -237,42 +237,37 @@ fn is_linux_block_target(path: &Path) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WinVolumeTargetKind {
     RawVolume(String),
-    File,
+    File(PathBuf),
 }
 
 #[cfg(any(windows, test))]
 fn classify_win_volume_target(spec: &str) -> anyhow::Result<WinVolumeTargetKind> {
-    if parse_physical_drive_number(spec).is_some() {
-        bail!("refusing {spec:?} for volume restore; use `strata-restore disk` for PhysicalDrive targets");
+    match classify_win_restore_target(spec)? {
+        WinRestoreTarget::Disk(_) => {
+            bail!("refusing {spec:?} for volume restore; use `strata-restore disk` for PhysicalDrive targets")
+        }
+        WinRestoreTarget::Volume(vol) => Ok(WinVolumeTargetKind::RawVolume(win_volume_device_path(&vol)?)),
+        WinRestoreTarget::File(path) => Ok(WinVolumeTargetKind::File(path)),
     }
-    if let Some(dev) = strata_disk::normalize_win_volume_device(spec) {
-        return Ok(WinVolumeTargetKind::RawVolume(dev));
-    }
-    if has_win_device_prefix(spec) {
-        bail!("unrecognized Windows device path {spec:?}");
-    }
-    Ok(WinVolumeTargetKind::File)
 }
 
 #[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum WinDiskTargetKind {
     PhysicalDrive(u32),
-    File,
+    File(PathBuf),
 }
 
 #[cfg(any(windows, test))]
 fn classify_win_disk_target(spec: &str, allow_file: bool) -> anyhow::Result<WinDiskTargetKind> {
-    if let Some(disk_num) = parse_physical_drive_number(spec) {
-        return Ok(WinDiskTargetKind::PhysicalDrive(disk_num));
-    }
-    if allow_file {
-        if has_win_device_prefix(spec) || strata_disk::normalize_win_volume_device(spec).is_some() {
-            bail!("unrecognized Windows disk target {spec:?} (expected \\\\.\\PhysicalDriveN or a file path)");
+    match classify_win_restore_target(spec)? {
+        WinRestoreTarget::Disk(disk_num) => Ok(WinDiskTargetKind::PhysicalDrive(disk_num)),
+        WinRestoreTarget::Volume(_) => {
+            bail!("unrecognized Windows disk target {spec:?} (expected \\\\.\\PhysicalDriveN or a file path)")
         }
-        return Ok(WinDiskTargetKind::File);
+        WinRestoreTarget::File(path) if allow_file => Ok(WinDiskTargetKind::File(path)),
+        WinRestoreTarget::File(_) => bail!("invalid Windows physical disk target {spec:?}"),
     }
-    bail!("invalid Windows physical disk target {spec:?}")
 }
 
 fn open_volume_target(spec: &str, cancel: Arc<AtomicBool>) -> anyhow::Result<Box<dyn RestoreTarget>> {
@@ -283,7 +278,7 @@ fn open_volume_target(spec: &str, cancel: Arc<AtomicBool>) -> anyhow::Result<Box
                 let t = strata_disk::win::WinVolumeRestoreTarget::open_with_device(dev, cancel)?;
                 Ok(Box::new(t))
             }
-            WinVolumeTargetKind::File => Ok(Box::new(FileRestoreTarget::new(spec, cancel))),
+            WinVolumeTargetKind::File(path) => Ok(Box::new(FileRestoreTarget::new(path, cancel))),
         }
     }
     #[cfg(target_os = "linux")]
@@ -377,9 +372,8 @@ pub(crate) fn execute_raw_disk_restore(
                     let mut backend = strata_disk::win::WinRawDiskBackend::open(disk_num, Arc::clone(&cancel))?;
                     DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &win_opts, &cancel)?
                 }
-                WinDiskTargetKind::File => {
-                    let mut backend =
-                        open_file_disk_backend(Path::new(target_spec), layout, mode, Arc::clone(&cancel))?;
+                WinDiskTargetKind::File(path) => {
+                    let mut backend = open_file_disk_backend(&path, layout, mode, Arc::clone(&cancel))?;
                     DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &opts, &cancel)?
                 }
             }
@@ -851,40 +845,74 @@ mod tests {
 
     #[test]
     fn windows_drive_and_volume_path_helpers() {
-        assert_eq!(parse_physical_drive_number(r"\\.\PhysicalDrive0"), Some(0));
-        assert_eq!(parse_physical_drive_number("physicaldrive12"), Some(12));
-        assert_eq!(parse_physical_drive_number(r"\\.\PhysicalDrive"), None);
-        assert_eq!(parse_physical_drive_number("/tmp/disk.img"), None);
-
-        assert_eq!(strata_disk::normalize_win_volume_device("e:\\"), Some(r"\\.\E:".into()));
-        assert_eq!(strata_disk::normalize_win_volume_device(r"\\.\E:"), Some(r"\\.\E:".into()));
-        assert_eq!(
-            strata_disk::normalize_win_volume_device(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\"),
-            Some(r"\\?\Volume{11111111-2222-3333-4444-555555555555}".into())
-        );
-        assert_eq!(strata_disk::normalize_win_volume_device(r"\\.\PhysicalDrive1"), None);
-        assert_eq!(strata_disk::normalize_win_volume_device("/tmp/vol.img"), None);
+        let vol_guid = r"\\?\Volume{11111111-2222-3333-4444-555555555555}";
+        let vol_guid_root = r"\\?\Volume{11111111-2222-3333-4444-555555555555}\";
+        let verbatim_drive_file = r"\\?\d:\backups\disk.img";
+        let verbatim_drive_norm = PathBuf::from(r"\\?\D:\backups\disk.img");
+        let verbatim_vol_file = r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\backups\disk.img";
+        let verbatim_vol_norm = PathBuf::from(r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}\backups\disk.img");
 
         assert_eq!(classify_win_volume_target(r"E:\").unwrap(), WinVolumeTargetKind::RawVolume(r"\\.\E:".into()));
+        assert_eq!(classify_win_volume_target(r"\\.\e:").unwrap(), WinVolumeTargetKind::RawVolume(r"\\.\E:".into()));
+        assert_eq!(classify_win_volume_target(vol_guid_root).unwrap(), WinVolumeTargetKind::RawVolume(vol_guid.into()));
         assert_eq!(
-            classify_win_volume_target(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\").unwrap(),
-            WinVolumeTargetKind::RawVolume(r"\\?\Volume{11111111-2222-3333-4444-555555555555}".into())
+            classify_win_volume_target(r"C:\backups\vol.img").unwrap(),
+            WinVolumeTargetKind::File(PathBuf::from(r"C:\backups\vol.img"))
         );
-        assert_eq!(classify_win_volume_target(r"C:\backups\vol.img").unwrap(), WinVolumeTargetKind::File);
+        assert_eq!(
+            classify_win_volume_target(verbatim_drive_file).unwrap(),
+            WinVolumeTargetKind::File(verbatim_drive_norm.clone())
+        );
+        assert_eq!(
+            classify_win_volume_target(verbatim_vol_file).unwrap(),
+            WinVolumeTargetKind::File(verbatim_vol_norm.clone())
+        );
         assert!(classify_win_volume_target(r"\\.\PhysicalDrive0").is_err());
 
         assert_eq!(classify_win_disk_target(r"\\.\PhysicalDrive0", true).unwrap(), WinDiskTargetKind::PhysicalDrive(0));
-        assert_eq!(classify_win_disk_target(r"C:\backups\disk.img", true).unwrap(), WinDiskTargetKind::File);
+        assert_eq!(
+            classify_win_disk_target(r"\\.\physicaldrive12", false).unwrap(),
+            WinDiskTargetKind::PhysicalDrive(12)
+        );
+        assert_eq!(
+            classify_win_disk_target(r"C:\backups\disk.img", true).unwrap(),
+            WinDiskTargetKind::File(PathBuf::from(r"C:\backups\disk.img"))
+        );
+        assert_eq!(
+            classify_win_disk_target(verbatim_drive_file, true).unwrap(),
+            WinDiskTargetKind::File(verbatim_drive_norm)
+        );
+        assert_eq!(
+            classify_win_disk_target(verbatim_vol_file, true).unwrap(),
+            WinDiskTargetKind::File(verbatim_vol_norm)
+        );
         assert!(classify_win_disk_target(r"C:\backups\disk.img", false).is_err());
+        assert!(classify_win_disk_target(verbatim_drive_file, false).is_err());
+        assert!(classify_win_disk_target(verbatim_vol_file, false).is_err());
         assert!(classify_win_disk_target(r"E:\", true).is_err());
+        assert!(classify_win_disk_target(vol_guid_root, true).is_err());
 
         for bypass in [
+            "",
+            "   ",
+            "C:\\bad\0.img",
+            r"\\.\HarddiskVolume1",
+            r"\\.\PhysicalDrive0\",
+            r"\\.\PhysicalDrive00",
             "//./PhysicalDrive0",
             "//./C:",
-            "//?/Volume{11111111-2222-3333-4444-555555555555}",
-            "//?/GLOBALROOT/Device/Harddisk0/DR0",
             r"\??\PhysicalDrive0",
             "/??/PhysicalDrive0",
+            r"\\?\UNC\server\share\disk.img",
+            r"\\?\Pipe\strata-svc",
+            r"\\?\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\Harddisk0\DR0",
+            "//?/GLOBALROOT/Device/Harddisk0/DR0",
+            "//?/Volume{11111111-2222-3333-4444-555555555555}",
+            "//?/D:/backups/disk.img",
+            r"\\?\D:\",
+            r"\\?\D:\backups\disk.img:ads",
+            r"\\?\Volume{11111111-2222-3333-4444-555555555555}\backups\disk.img:ads",
         ] {
             assert!(
                 classify_win_volume_target(bypass).is_err(),

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use strata_blockio::hash::{MAX_BLOCK_SIZE_BYTES, valid_block_size};
+use strata_blockio::hash::validate_block_geometry;
 use strata_blockio::pipe::ReadOp;
 use strata_blockio::restore::{RestoreEvent, RestoreTransport};
 use strata_disk::DiskLayout;
@@ -18,10 +18,11 @@ use strata_proto::crypto::{Ed25519PublicKey, Ed25519Seed, Role, client_auth_mess
 use strata_proto::hs;
 use strata_proto::local::{MAX_LIST_SNAPSHOTS, MAX_LIST_SOURCES};
 use strata_proto::msg::{Msg, RestoreMode, SnapshotInfo, SourceInfo};
-use strata_proto::session::{BusyBackoff, Compression, DEFAULT_IDLE_TIMEOUT, Session};
+use strata_proto::session::{
+    BusyBackoff, Compression, DEFAULT_IDLE_TIMEOUT, MsgReader, RestoreChunk, RestoreStreamOutcome, Session,
+};
 
 const SLEEP_SLICE: Duration = Duration::from_millis(100);
-const RECOVER_ERR_TIMEOUT: Duration = Duration::from_secs(2);
 
 const _: () = assert!(
     strata_blockio::hash::MAX_HASH_RANGE <= strata_proto::local::MAX_CLIENT_HASH_RANGE,
@@ -163,6 +164,33 @@ fn check_cancel(cancel: &AtomicBool) -> strata_blockio::Result<()> {
     Ok(())
 }
 
+struct TransportErr(strata_blockio::Error);
+
+impl From<strata_proto::Error> for TransportErr {
+    fn from(e: strata_proto::Error) -> Self {
+        Self(strata_blockio::Error::Transport(e.to_string()))
+    }
+}
+
+fn recv_msg_cancellable(reader: &mut MsgReader, cancel: &AtomicBool) -> strata_blockio::Result<Msg> {
+    let deadline = Instant::now() + DEFAULT_IDLE_TIMEOUT;
+    loop {
+        check_cancel(cancel)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(strata_blockio::Error::Transport(format!(
+                "timed out waiting for server reply after {}s",
+                DEFAULT_IDLE_TIMEOUT.as_secs()
+            )));
+        }
+        match reader.recv_timeout(rem.min(SLEEP_SLICE)) {
+            Ok(msg) => return Ok(msg),
+            Err(strata_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(e) => return Err(strata_blockio::Error::Transport(e.to_string())),
+        }
+    }
+}
+
 pub struct DirectClient {
     session: Session,
     role: Role,
@@ -205,47 +233,15 @@ impl DirectClient {
         self.role
     }
 
-    fn recv_cancellable(&mut self) -> strata_blockio::Result<Msg> {
-        let deadline = Instant::now() + DEFAULT_IDLE_TIMEOUT;
-        loop {
-            check_cancel(&self.cancel)?;
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(strata_blockio::Error::Transport(format!(
-                    "timed out waiting for server reply after {}s",
-                    DEFAULT_IDLE_TIMEOUT.as_secs()
-                )));
-            }
-            match self.session.reader.recv_timeout(rem.min(SLEEP_SLICE)) {
-                Ok(msg) => return Ok(msg),
-                Err(strata_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => continue,
-                Err(e) => return Err(strata_blockio::Error::Transport(e.to_string())),
-            }
-        }
-    }
-
     fn call_cancellable(&mut self, req: &Msg) -> strata_blockio::Result<Msg> {
         check_cancel(&self.cancel)?;
         if let Err(err) = self.session.writer.send_now(req) {
-            let peer_closed = matches!(
-                &err,
-                strata_proto::Error::Io(ioe)
-                    if matches!(
-                        ioe.kind(),
-                        std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::UnexpectedEof
-                    )
-            );
-            if peer_closed
-                && let Ok(Msg::Error { code, message }) = self.session.reader.recv_timeout(RECOVER_ERR_TIMEOUT)
-            {
+            if let Some((code, message)) = self.session.try_recover_remote_err(&err) {
                 return Err(strata_blockio::Error::Transport(format!("server error ({code:?}): {message}")));
             }
             return Err(strata_blockio::Error::Transport(err.to_string()));
         }
-        let msg = match self.recv_cancellable()? {
+        let msg = match recv_msg_cancellable(&mut self.session.reader, &self.cancel)? {
             Msg::Error { code, message } => {
                 return Err(strata_blockio::Error::Transport(format!("server error ({code:?}): {message}")));
             }
@@ -343,78 +339,57 @@ impl DirectBlockTransport<'_> {
         mode: RestoreMode,
         on_event: &mut dyn FnMut(RestoreEvent) -> strata_blockio::Result<()>,
     ) -> strata_blockio::Result<()> {
-        let mut backoff = BusyBackoff::restore(1.0);
-        let (size_bytes, block_size) = loop {
-            check_cancel(&self.client.cancel)?;
-            let req = match &self.partition {
-                Some(part) => Msg::BeginPartitionRestore {
-                    source: self.source.to_string(),
-                    snapshot: self.snapshot.to_string(),
-                    part: part.clone(),
-                    mode: mode.clone(),
-                },
-                None => Msg::BeginRestore {
-                    source: self.source.to_string(),
-                    snapshot: self.snapshot.to_string(),
-                    mode: mode.clone(),
-                },
-            };
-            let reply = self.client.call_cancellable(&req)?;
-            match reply {
-                Msg::BlockRestoreReady { size_bytes, block_size } => {
-                    if !valid_block_size(block_size) {
-                        return Err(strata_blockio::Error::Transport(format!(
-                            "server sent invalid block_size {block_size}"
-                        )));
-                    }
-                    if size_bytes > MAX_BLOCK_SIZE_BYTES {
-                        return Err(strata_blockio::Error::Transport(format!(
-                            "server sent size_bytes {size_bytes} exceeding maximum {MAX_BLOCK_SIZE_BYTES}"
-                        )));
-                    }
-                    break (size_bytes, block_size);
-                }
-                Msg::Busy { retry_after_ms } => {
-                    let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                        return Err(strata_blockio::Error::Transport("server stayed busy during restore".into()));
-                    };
-                    log::info!("server busy; retrying restore in {:.1?} (attempt {})", wait, backoff.attempt());
-                    strata_blockio::sleep_cancellable(wait, &self.client.cancel)?;
-                }
-                other => {
-                    return Err(strata_blockio::Error::Transport(format!(
-                        "unexpected reply to restore start: {other:?}"
-                    )));
-                }
-            }
+        let req = match &self.partition {
+            Some(part) => Msg::BeginPartitionRestore {
+                source: self.source.to_string(),
+                snapshot: self.snapshot.to_string(),
+                part: part.clone(),
+                mode,
+            },
+            None => Msg::BeginRestore { source: self.source.to_string(), snapshot: self.snapshot.to_string(), mode },
         };
+        let cancel = Arc::clone(&self.client.cancel);
+        let (size_bytes, block_size) = BusyBackoff::restore(1.0).retry(
+            || match self.client.call_cancellable(&req)? {
+                Msg::BlockRestoreReady { size_bytes, block_size } => {
+                    validate_block_geometry(size_bytes, block_size)?;
+                    Ok(Ok((size_bytes, block_size)))
+                }
+                Msg::Busy { retry_after_ms } => Ok(Err(retry_after_ms)),
+                other => Err(strata_blockio::Error::Transport(format!("unexpected reply to restore start: {other:?}"))),
+            },
+            |wait, attempt| {
+                log::info!("server busy; retrying restore in {wait:.1?} (attempt {attempt})");
+                strata_blockio::sleep_cancellable(wait, &cancel)
+            },
+            |_| strata_blockio::Error::Transport("server stayed busy during restore".into()),
+        )?;
 
         on_event(RestoreEvent::Ready { size_bytes, block_size })?;
 
-        loop {
-            let msg = self.client.recv_cancellable()?;
-            match msg {
-                Msg::Extent { offset, data, hashes } => {
-                    if data.is_empty() || hashes.is_empty() {
-                        return Err(strata_blockio::Error::Transport("zero-length restore extent".into()));
-                    }
-                    on_event(RestoreEvent::Op(ReadOp::Extent { offset, hashes, data }))?;
-                }
-                Msg::Discard { offset, len } => {
-                    if len == 0 {
-                        return Err(strata_blockio::Error::Transport("zero-length restore discard".into()));
-                    }
-                    on_event(RestoreEvent::Op(ReadOp::Discard { offset, len }))?;
-                }
-                Msg::RestoreDone => return Ok(()),
-                Msg::Error { code, message } => {
-                    return Err(strata_blockio::Error::Transport(format!("server error ({code:?}): {message}")));
-                }
-                other => {
-                    return Err(strata_blockio::Error::Transport(format!(
-                        "unexpected message in restore stream: {other:?}"
-                    )));
-                }
+        let outcome = self
+            .client
+            .session
+            .forward_restore_stream_with(
+                |reader| recv_msg_cancellable(reader, &cancel).map_err(TransportErr),
+                |chunk| {
+                    let op = match chunk {
+                        RestoreChunk::Extent { offset, data, hashes } => ReadOp::Extent { offset, hashes, data },
+                        RestoreChunk::Discard { offset, len } => ReadOp::Discard { offset, len },
+                    };
+                    on_event(RestoreEvent::Op(op))
+                },
+            )
+            .map_err(|e| e.0)?;
+
+        match outcome {
+            RestoreStreamOutcome::Done => Ok(()),
+            RestoreStreamOutcome::SinkError(e) => Err(e),
+            RestoreStreamOutcome::Unexpected(Msg::Error { code, message }) => {
+                Err(strata_blockio::Error::Transport(format!("server error ({code:?}): {message}")))
+            }
+            RestoreStreamOutcome::Unexpected(other) => {
+                Err(strata_blockio::Error::Transport(format!("unexpected message in restore stream: {other:?}")))
             }
         }
     }
@@ -473,6 +448,7 @@ impl RestoreTransport for DirectBlockTransport<'_> {
 mod tests {
     use std::net::TcpListener;
 
+    use strata_blockio::hash::MAX_BLOCK_SIZE_BYTES;
     use strata_proto::msg::{ErrorCode, SourceKind};
 
     use super::*;
@@ -596,8 +572,18 @@ mod tests {
 
             assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
             server.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
+            server.writer.send_now(&Msg::Error { code: ErrorCode::Internal, message: "stream boom".into() }).unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server.writer.send_now(&Msg::Busy { retry_after_ms: 50 }).unwrap();
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
             server.writer.send_now(&Msg::Extent { offset: 0, data: vec![0xBB; 4], hashes: vec![[2; 16]] }).unwrap();
             server.writer.send_now(&Msg::RestoreDone).unwrap();
+
+            assert!(matches!(server.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+            server.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
+            let _ = server.reader.recv_timeout(Duration::from_secs(3));
             server
         });
 
@@ -610,11 +596,13 @@ mod tests {
                     Ok(())
                 })
                 .unwrap_err();
-            assert!(matches!(err, strata_blockio::Error::Transport(ref m) if m.contains(want)), "{err:?}");
+            assert!(matches!(err, strata_blockio::Error::InvalidGeometry(ref m) if m.contains(want)), "{err:?}");
             assert_eq!(events, 0, "invalid BlockRestoreReady must fail before on_event");
         }
 
-        for want in ["zero-length restore extent", "zero-length restore extent", "zero-length restore discard"] {
+        for want in
+            ["zero-length restore extent", "zero-length restore extent", "zero-length restore discard", "stream boom"]
+        {
             let mut ops = 0usize;
             let err = tx
                 .stream_full(&mut |ev| {
@@ -625,7 +613,7 @@ mod tests {
                 })
                 .unwrap_err();
             assert!(matches!(err, strata_blockio::Error::Transport(ref m) if m.contains(want)), "{err:?}");
-            assert_eq!(ops, 0, "zero-length chunk must fail before reaching on_event");
+            assert_eq!(ops, 0, "failed stream chunk must fail before reaching on_event");
         }
 
         let mut ops = 0usize;
@@ -638,6 +626,15 @@ mod tests {
         .unwrap();
         assert_eq!(ops, 1);
 
+        let cancel_bg = Arc::clone(&cancel);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let err = tx.stream_full(&mut |_| Ok(())).unwrap_err();
+        assert!(matches!(err, strata_blockio::Error::Cancelled), "{err:?}");
+
+        flipper.join().unwrap();
         drop(client);
         drop(srv.join().unwrap());
     }
