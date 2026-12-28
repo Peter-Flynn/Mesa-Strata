@@ -203,6 +203,22 @@ fn zero_range_chunked<T: RestoreTarget + ?Sized>(
     Ok(())
 }
 
+fn maybe_send_keepalive<X: RestoreTransport + ?Sized>(
+    transport: &mut X,
+    last_wire_activity: &mut Instant,
+    keepalive_interval: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    if last_wire_activity.elapsed() >= keepalive_interval {
+        if is_cancelled(cancel) {
+            return Err(Error::Cancelled);
+        }
+        let _ = transport.hash_range(1, 0, 1)?;
+        *last_wire_activity = Instant::now();
+    }
+    Ok(())
+}
+
 pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     transport: &mut X,
     target: &mut T,
@@ -352,13 +368,7 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
                 target.zero_range(cur, step)?;
                 cur += step;
                 rem -= step;
-                if last_keepalive.elapsed() >= keepalive_interval {
-                    if is_cancelled(cancel) {
-                        return Err(Error::Cancelled);
-                    }
-                    let _ = transport.hash_range(1, 0, 1)?;
-                    last_keepalive = Instant::now();
-                }
+                maybe_send_keepalive(transport, &mut last_keepalive, keepalive_interval, cancel)?;
             }
         }
     }
@@ -413,7 +423,7 @@ fn fetch_delta_ranges<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     expected_blocks: &mut BTreeMap<u64, [u8; 16]>,
     stats: &mut BlockRestoreStats,
     cancel: Option<&AtomicBool>,
-) -> Result<()> {
+) -> Result<bool> {
     if is_cancelled(cancel) {
         return Err(Error::Cancelled);
     }
@@ -421,7 +431,7 @@ fn fetch_delta_ranges<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
         if !expected_blocks.is_empty() {
             return Err(Error::Transport("expected_blocks non-empty with no diff ranges".into()));
         }
-        return Ok(());
+        return Ok(false);
     }
     for chunk in diff_ranges.chunks(MAX_RESTORE_RANGES) {
         if is_cancelled(cancel) {
@@ -481,7 +491,7 @@ fn fetch_delta_ranges<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
         )));
     }
     diff_ranges.clear();
-    Ok(())
+    Ok(true)
 }
 
 struct WindowScanner {
@@ -560,6 +570,15 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     target: &mut T,
     cancel: Option<&AtomicBool>,
 ) -> Result<BlockRestoreStats> {
+    restore_delta_with_keepalive(transport, target, cancel, DISCARD_KEEPALIVE_INTERVAL)
+}
+
+fn restore_delta_with_keepalive<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
+    transport: &mut X,
+    target: &mut T,
+    cancel: Option<&AtomicBool>,
+    keepalive_interval: Duration,
+) -> Result<BlockRestoreStats> {
     if is_cancelled(cancel) {
         return Err(Error::Cancelled);
     }
@@ -581,6 +600,7 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             }
         }
     })?;
+    let mut last_wire_activity = Instant::now();
     let (size_bytes, block_size) =
         probed.ok_or_else(|| Error::Transport("geometry probe ended without Ready event".into()))?;
     if is_cancelled(cancel) {
@@ -622,8 +642,11 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
         if is_cancelled(cancel) {
             return Err(Error::Cancelled);
         }
-        let remote_l1 =
-            remote_l1_cache.get_range(win_start_g, g_count, |start, count| transport.hash_range(1, start, count))?;
+        let remote_l1 = remote_l1_cache.get_range(win_start_g, g_count, |start, count| {
+            let hashes = transport.hash_range(1, start, count)?;
+            last_wire_activity = Instant::now();
+            Ok(hashes)
+        })?;
 
         let mut gi = 0usize;
         while gi < g_count {
@@ -666,6 +689,7 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             let run_b_rel_end = (run_g_end * gb_u).min(scanner.local_l0.len());
             let run_b_count = run_b_rel_end - b_rel_start;
             let remote_l0 = transport.hash_range(0, group_start_b, run_b_count as u32)?;
+            last_wire_activity = Instant::now();
             if remote_l0.len() != run_b_count {
                 return Err(Error::Transport(format!(
                     "truncated L0 HashRangeReply from server: expected {run_b_count} entries, got {}",
@@ -692,7 +716,7 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
                     );
                     if !coalesced && diff_ranges.len() >= MAX_RESTORE_RANGES {
                         flush_zero_run(target, &mut pending_zero)?;
-                        fetch_delta_ranges(
+                        if fetch_delta_ranges(
                             transport,
                             target,
                             size_bytes,
@@ -701,7 +725,9 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
                             &mut expected_blocks,
                             &mut stats,
                             cancel,
-                        )?;
+                        )? {
+                            last_wire_activity = Instant::now();
+                        }
                     }
                     expected_blocks.insert(b, r_h);
                     match diff_ranges.last_mut() {
@@ -717,7 +743,7 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             return Err(Error::Cancelled);
         }
         flush_zero_run(target, &mut pending_zero)?;
-        fetch_delta_ranges(
+        if fetch_delta_ranges(
             transport,
             target,
             size_bytes,
@@ -726,7 +752,12 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             &mut expected_blocks,
             &mut stats,
             cancel,
-        )?;
+        )? {
+            last_wire_activity = Instant::now();
+        }
+        // A single `L1HashCache` prefetch covers 16 windows (4–8 GiB); all-matching or remote-zero
+        // spans emit no wire RPCs and would otherwise trip `DEFAULT_IDLE_TIMEOUT` on slow targets.
+        maybe_send_keepalive(transport, &mut last_wire_activity, keepalive_interval, cancel)?;
         win_start_g = win_end_g;
     }
 
@@ -743,6 +774,17 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     logical_size: u64,
     block_size: u32,
     cancel: &AtomicBool,
+) -> Result<BlockVerifyStats> {
+    verify_target_with_keepalive(transport, target, logical_size, block_size, cancel, DISCARD_KEEPALIVE_INTERVAL)
+}
+
+fn verify_target_with_keepalive<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
+    transport: &mut X,
+    target: &mut T,
+    logical_size: u64,
+    block_size: u32,
+    cancel: &AtomicBool,
+    keepalive_interval: Duration,
 ) -> Result<BlockVerifyStats> {
     validate_block_geometry(logical_size, block_size)?;
     if cancel.load(Ordering::Relaxed) {
@@ -761,6 +803,7 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     let mut scanner = WindowScanner::new(logical_size, block_size, n_blocks);
     let mut remote_l1_cache = L1HashCache::new(n_groups);
     let mut stats = BlockVerifyStats::default();
+    let mut last_wire_activity = Instant::now();
 
     let mut win_start_g = 0u64;
     while win_start_g < n_groups {
@@ -772,8 +815,11 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
         let g_count = (win_end_g - win_start_g) as usize;
         scanner.scan_window(target, win_start_g, win_end_g, Some(cancel))?;
 
-        let remote_l1 =
-            remote_l1_cache.get_range(win_start_g, g_count, |start, count| transport.hash_range(1, start, count))?;
+        let remote_l1 = remote_l1_cache.get_range(win_start_g, g_count, |start, count| {
+            let hashes = transport.hash_range(1, start, count)?;
+            last_wire_activity = Instant::now();
+            Ok(hashes)
+        })?;
 
         for gi in 0..g_count {
             if cancel.load(Ordering::Relaxed) {
@@ -812,6 +858,7 @@ pub fn verify_target<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             stats.blocks_checked += b_count as u64;
             stats.bytes_checked += group_end_bytes - group_start_b * bs;
         }
+        maybe_send_keepalive(transport, &mut last_wire_activity, keepalive_interval, Some(cancel))?;
         win_start_g = win_end_g;
     }
 
@@ -1739,5 +1786,114 @@ mod tests {
         assert!(matches!(restore_full(&mut tx, &mut tgt_fmid, Some(&cancel_full)), Err(Error::Cancelled)));
         assert_eq!(tgt_fmid.writes, 1);
         assert!(!tgt_fmid.finished);
+    }
+
+    #[test]
+    fn delta_and_verify_emit_keepalive_across_cached_l1_windows() {
+        struct RecordingZeroTransport {
+            size: u64,
+            bs: u32,
+            hash_calls: Vec<(u8, u64, u32)>,
+            range_calls: Vec<Vec<(u64, u32)>>,
+        }
+
+        impl RestoreTransport for RecordingZeroTransport {
+            fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> Result<Vec<[u8; 16]>> {
+                self.hash_calls.push((level, start_index, count));
+                Ok(vec![HASH_ZERO; count as usize])
+            }
+
+            fn stream_full(&mut self, _on_event: &mut dyn FnMut(RestoreEvent) -> Result<()>) -> Result<()> {
+                unreachable!("stream_full not used")
+            }
+
+            fn stream_ranges(
+                &mut self,
+                ranges: &[(u64, u32)],
+                on_event: &mut dyn FnMut(RestoreEvent) -> Result<()>,
+            ) -> Result<()> {
+                self.range_calls.push(ranges.to_vec());
+                on_event(RestoreEvent::Ready { size_bytes: self.size, block_size: self.bs })?;
+                on_event(RestoreEvent::Op(ReadOp::Done))
+            }
+        }
+
+        struct PatternTarget {
+            byte: u8,
+            zeroed_bytes: u64,
+            finished: bool,
+        }
+
+        impl RestoreTarget for PatternTarget {
+            fn prepare(&mut self, _size_bytes: u64, _delta: bool) -> Result<()> {
+                Ok(())
+            }
+            fn read_padded(&mut self, _offset: u64, buf: &mut [u8]) -> Result<()> {
+                buf.fill(self.byte);
+                Ok(())
+            }
+            fn write_at(&mut self, _offset: u64, _data: &[u8]) -> Result<()> {
+                unreachable!("all-zero remote must not write extents")
+            }
+            fn zero_range(&mut self, _offset: u64, len: u64) -> Result<()> {
+                self.zeroed_bytes += len;
+                Ok(())
+            }
+            fn finish(&mut self, _size_bytes: u64) -> Result<()> {
+                self.finished = true;
+                Ok(())
+            }
+        }
+
+        // 257 groups spans 2 windows (256 + 1) served by a single 4,096-group `L1HashCache` prefetch.
+        let n_groups = DELTA_WINDOW_GROUPS + 1;
+        let bs = MIN_BLOCK_SIZE;
+        let n_blocks = n_groups * u64::from(GROUP_BLOCKS);
+        let size = n_blocks * u64::from(bs);
+
+        let mut tx = RecordingZeroTransport { size, bs, hash_calls: Vec::new(), range_calls: Vec::new() };
+        let mut tgt_match = PatternTarget { byte: 0x00, zeroed_bytes: 0, finished: false };
+        let st_match = restore_delta_with_keepalive(&mut tx, &mut tgt_match, None, Duration::ZERO).unwrap();
+        assert_eq!(st_match.blocks_unchanged, n_blocks);
+        assert_eq!(st_match.blocks_discarded, 0);
+        assert!(tgt_match.finished);
+        assert_eq!(tx.range_calls, vec![vec![]]);
+        assert_eq!(tx.hash_calls, vec![(1, 0, n_groups as u32), (1, 0, 1), (1, 0, 1)]);
+
+        let mut tx_zero = RecordingZeroTransport { size, bs, hash_calls: Vec::new(), range_calls: Vec::new() };
+        let mut tgt_dirty = PatternTarget { byte: 0xAA, zeroed_bytes: 0, finished: false };
+        let st_zero = restore_delta_with_keepalive(&mut tx_zero, &mut tgt_dirty, None, Duration::ZERO).unwrap();
+        assert_eq!(st_zero.blocks_discarded, n_blocks);
+        assert_eq!(tgt_dirty.zeroed_bytes, size);
+        assert!(tgt_dirty.finished);
+        assert_eq!(tx_zero.range_calls, vec![vec![]]);
+        assert_eq!(tx_zero.hash_calls, vec![(1, 0, n_groups as u32), (1, 0, 1), (1, 0, 1)]);
+
+        let mut tx_quiet = RecordingZeroTransport { size, bs, hash_calls: Vec::new(), range_calls: Vec::new() };
+        let mut tgt_quiet = PatternTarget { byte: 0x00, zeroed_bytes: 0, finished: false };
+        restore_delta_with_keepalive(&mut tx_quiet, &mut tgt_quiet, None, Duration::from_secs(3600)).unwrap();
+        assert_eq!(tx_quiet.hash_calls, vec![(1, 0, n_groups as u32)]);
+
+        let cancel = AtomicBool::new(false);
+        let mut tx_ver = RecordingZeroTransport { size, bs, hash_calls: Vec::new(), range_calls: Vec::new() };
+        let mut tgt_ver = PatternTarget { byte: 0x00, zeroed_bytes: 0, finished: false };
+        let vst = verify_target_with_keepalive(&mut tx_ver, &mut tgt_ver, size, bs, &cancel, Duration::ZERO).unwrap();
+        assert_eq!(vst.l1_groups_checked, n_groups);
+        assert_eq!(vst.blocks_checked, n_blocks);
+        assert_eq!(vst.bytes_checked, size);
+        assert_eq!(tx_ver.hash_calls, vec![(1, 0, n_groups as u32), (1, 0, 1), (1, 0, 1)]);
+
+        let mut tx_ver_quiet = RecordingZeroTransport { size, bs, hash_calls: Vec::new(), range_calls: Vec::new() };
+        let mut tgt_ver_quiet = PatternTarget { byte: 0x00, zeroed_bytes: 0, finished: false };
+        verify_target_with_keepalive(
+            &mut tx_ver_quiet,
+            &mut tgt_ver_quiet,
+            size,
+            bs,
+            &cancel,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        assert_eq!(tx_ver_quiet.hash_calls, vec![(1, 0, n_groups as u32)]);
     }
 }
