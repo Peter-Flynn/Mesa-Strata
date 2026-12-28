@@ -89,7 +89,7 @@ fn verify_dir_handle(handle: &OwnedHandle, dir: &Path) -> anyhow::Result<String>
         "refusing protected directory {}: resolved path {final_dos:?} differs from expected {expected_str:?} (possible ancestor junction or symlink)",
         dir.display()
     );
-    verify_handle_admin_owner(handle, SE_FILE_OBJECT, &format!("protected directory {}", dir.display()))?;
+    verify_handle_admin_owner(handle, false, &format!("protected directory {}", dir.display()))?;
     Ok(final_canon)
 }
 
@@ -279,7 +279,7 @@ fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHand
         abs_path.display()
     );
 
-    verify_handle_admin_owner(&handle, SE_FILE_OBJECT, &format!("protected file {}", abs_path.display()))?;
+    verify_handle_admin_owner(&handle, false, &format!("protected file {}", abs_path.display()))?;
 
     let file_size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
     Ok(Some((handle, file_size, abs_path)))

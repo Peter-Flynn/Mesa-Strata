@@ -873,9 +873,10 @@ Latest result: not run yet.
 
 Verifies Windows File sources backed by `FSCTL_GET_RETRIEVAL_POINTERS` + `FSCTL_QUERY_FILE_REGIONS` + persisted `<state_dir>\extents-<source>.bin` diff intersected with `strata-drv` CBT and userspace per-volume `VolumeCbtHub` sharing on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because Win32 `GetFinalPathNameByHandleW`, `FSCTL_GET_RETRIEVAL_POINTERS`, `FSCTL_QUERY_FILE_REGIONS`, NTFS/ReFS sparse/compressed/MFT-resident/block-cloning/VDL attributes, VSS shadow copies, and `strata_drv.sys` are Windows-only):
 
-1. **Admission refusals & canonical mount-point/junction dedup:**
+1. **Admission refusals, untrusted reparse-point rejection & canonical mount-point/junction dedup:**
    - Reject UNC paths (`\\server\share\a.vhdx`), Win32 device paths (`\\.\PhysicalDrive0`, `\\?\Pipe\...`), Alternate Data Streams (`D:\VMs\dev.img:ads`), WOF/Cloud/reparse-point files, directories (`D:\VMs`), EFS-encrypted files (`cipher /e`), `--exclude` on `--file`, and files hosted on refused volumes (BitLocker / removable USB/SD / TCG Opal).
-   - Mount `D:\` at an NTFS directory mount point `C:\MntD` (or create a junction `C:\LinkVMs -> D:\VMs`): verify `strata add vm1 --file C:\MntD\vm.vhdx --interval 15m` resolves the true hosting volume `D:\` (inheriting `D:\`'s refusal checks and CBT tracking), and `strata add vm1dup --file D:\vm.vhdx --interval 15m` is rejected as a duplicate while co-locating `data` (`--volume D:\`) and `vm1` (`--file D:\vm.vhdx`) succeeds.
+   - Mount `D:\` at an admin-created NTFS directory mount point `C:\MntD` (or create an admin-owned junction `C:\LinkVMs -> D:\VMs`): verify `strata add vm1 --file C:\MntD\vm.vhdx --interval 15m` resolves the true hosting volume `D:\` (inheriting `D:\`'s refusal checks and CBT tracking), and `strata add vm1dup --file D:\vm.vhdx --interval 15m` is rejected as a duplicate while co-locating `data` (`--volume D:\`) and `vm1` (`--file D:\vm.vhdx`) succeeds.
+   - Replace a parent directory with an unprivileged-user-owned NTFS junction (`mklink /J D:\Users\<stduser>\junc C:\Windows\System32\config`, owned by a standard user) and replace/point a leaf file via symlink (`mklink D:\VMs\sym.img D:\VMs\dev.img`): verify `strata add`, `strata backup`, `strata status` / `strata driver status` (reports `resolve-error`), and `strata restore --replace --yes` all reject both untrusted parent junctions and leaf file symlinks without following or truncating the target, while an admin-created NTFS volume mount point (`C:\MntD`) / junction (`C:\LinkVMs`) continues to resolve, back up, and restore cleanly.
 2. **Co-located Volume + File alternating CBT backups (`VolumeCbtHub`):**
    - Run baseline `mode=resync` on both `data` (`--volume D:\`) and `vm1` (`--file D:\vm.vhdx`), confirm `strata driver status` shows both sources in `tracking` state on the same NT volume device and `<state_dir>\extents-vm1.bin` is written.
    - Alternate writes + backups (`mutate D:\other.bin` -> `backup data` -> `mutate D:\vm.vhdx` -> `backup vm1` -> `mutate both` -> `backup data` -> `backup vm1`): verify EVERY subsequent backup of both sources completes in `mode=cbt` with zero ping-pong resyncs and exact restored SHA-256 hashes (including writes that occurred before the sibling's backup).
@@ -918,13 +919,28 @@ for ($i = 0; $i -lt 16; $i++) { Fill-Bytes $buf ([byte](0x20 + $i)); $fs.Positio
 $fs.Dispose()
 Invoke-Native { fsutil sparse setrange D:\VMs\dev.img 131072 131072 } | Out-Null
 
-# 1. Admission checks + co-location with Volume source 'data':
+# 1. Admission checks, untrusted reparse rejection, admin junction support & co-location with Volume source 'data':
 Invoke-Native -ExpectFail { & "$bin\strata.exe" add bad1 --file \\server\share\x.img --interval 15m 2>$null } | Out-Null
 Invoke-Native -ExpectFail { & "$bin\strata.exe" add bad2 --file D:\VMs --interval 15m 2>$null } | Out-Null
 Invoke-Native -ExpectFail { & "$bin\strata.exe" add bad3 --file D:\VMs\dev.img --exclude '*.tmp' --interval 15m 2>$null } | Out-Null
 Invoke-Native -ExpectFail { & "$bin\strata.exe" add bad4 --file D:\VMs\dev.img:ads --interval 15m 2>$null } | Out-Null
+Invoke-Native { cmd /c mklink D:\VMs\sym.img D:\VMs\dev.img } | Out-Null
+Invoke-Native { cmd /c mklink /J D:\VMs\unpriv-junc C:\Windows\System32\config } | Out-Null
+Invoke-Native { icacls D:\VMs\unpriv-junc /setowner Users /L } | Out-Null
+Invoke-Native { cmd /c mklink /J C:\LinkVMs D:\VMs } | Out-Null
+try {
+    Invoke-Native -ExpectFail { & "$bin\strata.exe" add badsym --file D:\VMs\sym.img --interval 15m 2>$null } | Out-Null
+    Invoke-Native -ExpectFail { & "$bin\strata.exe" add badjunc --file D:\VMs\unpriv-junc\SYSTEM --interval 15m 2>$null } | Out-Null
+    Invoke-Native { & "$bin\strata.exe" add vmfile --file C:\LinkVMs\dev.img --interval 15m } | Out-Host
+    Invoke-Native -ExpectFail { & "$bin\strata.exe" add vmdup --file D:\VMs\dev.img --interval 15m 2>$null } | Out-Null
+    Invoke-Native { & "$bin\strata.exe" driver status } | Out-Host   # Both 'data' and 'vmfile' show STATE=tracking on D:\
+} finally {
+    Remove-Item D:\VMs\sym.img -Force -ErrorAction SilentlyContinue
+    Invoke-Native { cmd /c rmdir D:\VMs\unpriv-junc } -OkCodes @(0, 2) | Out-Null
+    Invoke-Native { cmd /c rmdir C:\LinkVMs } -OkCodes @(0, 2) | Out-Null
+}
+Invoke-Native { & "$bin\strata.exe" remove vmfile } | Out-Null
 Invoke-Native { & "$bin\strata.exe" add vmfile --file D:\VMs\dev.img --interval 15m } | Out-Host
-Invoke-Native { & "$bin\strata.exe" driver status } | Out-Host   # Both 'data' and 'vmfile' show STATE=tracking on D:\
 
 # 2. Alternating Volume + File CBT backups (no ping-pong resyncs):
 Invoke-Native { & "$bin\strata.exe" backup data } | Out-Host     # Baseline or CBT
@@ -933,6 +949,18 @@ Set-Content D:\other.txt "vol-change-1"
 $bVol = Invoke-Native { & "$bin\strata.exe" backup data }; if ($bVol -notmatch 'mode=cbt') { throw "Expected mode=cbt on data: $bVol" }
 $fs = [IO.File]::OpenWrite('D:\VMs\dev.img'); Fill-Bytes $buf 0xAA; $fs.Position = 65536; $fs.Write($buf, 0, $buf.Length); $fs.Dispose()
 $bFile = Invoke-Native { & "$bin\strata.exe" backup vmfile }; if ($bFile -notmatch 'mode=cbt') { throw "Expected mode=cbt on vmfile: $bFile" }
+
+# 2b. Post-add symlink/unprivileged-junction swap rejected by backup, driver status & restore --replace without target mutation:
+Move-Item D:\VMs\dev.img D:\VMs\dev.img.real
+Invoke-Native { cmd /c mklink D:\VMs\dev.img D:\VMs\dev.img.real } | Out-Null
+try {
+    Invoke-Native -ExpectFail { & "$bin\strata.exe" backup vmfile 2>$null } | Out-Null
+    $ds = Invoke-Native { & "$bin\strata.exe" driver status }; if ($ds -notmatch 'resolve-error') { throw "Expected resolve-error on symlink: $ds" }
+    Invoke-Native -ExpectFail { & "$bin\strata.exe" restore vmfile latest --replace --yes 2>$null } | Out-Null
+} finally {
+    Remove-Item D:\VMs\dev.img -Force -ErrorAction SilentlyContinue
+    Move-Item D:\VMs\dev.img.real D:\VMs\dev.img -Force
+}
 
 # 3. Sparse-hole punch (CBT discard) + atomic replace (fail-closed resync):
 Invoke-Native { fsutil sparse setrange D:\VMs\dev.img 262144 131072 } | Out-Null
@@ -951,7 +979,7 @@ $snaps = Invoke-Native { & "$bin\strata.exe" snapshots vmfile }
 # Invoke-Native { & "$bin\strata.exe" restore vmfile <gen1-snap> --replace --yes } | Out-Host
 ```
 
-Expected: admission rejects UNC/device/ADS/reparse/directory/EFS/`--exclude`/duplicates across mount points while permitting Volume + File co-location; alternating Volume and File backups stay in `mode=cbt` with zero ping-pong resyncs and zero missed dirty bits; moved runs deduplicate to `blocks_sent=0`, ReFS block clones and `ValidDataLength < FileSize` ranges reconcile cleanly via `extents-<source>.bin` diff + `FSCTL_QUERY_FILE_REGIONS`; newly punched sparse holes emit `Discard` in `mode=cbt`; compressed, MFT-resident, missing-extent-map, and atomically replaced files fail closed to `mode=resync`; and file restores preserve sparse ranges, accept `\\?\` file paths, allow beside-original without `--yes`, enforce `--yes` on overwrite, and default `--to` to the configured file path under `--replace`.
+Expected: admission rejects UNC/device/ADS/reparse/directory/EFS/`--exclude`/duplicates across mount points while permitting Volume + File co-location and admin-created NTFS volume mount points / junctions; unprivileged-user-owned intermediate NTFS junctions and leaf file symlinks are rejected across `strata add`, `backup`, `status` / `driver status`, and `restore --replace --yes` without following or truncating targets; alternating Volume and File backups stay in `mode=cbt` with zero ping-pong resyncs and zero missed dirty bits; moved runs deduplicate to `blocks_sent=0`, ReFS block clones and `ValidDataLength < FileSize` ranges reconcile cleanly via `extents-<source>.bin` diff + `FSCTL_QUERY_FILE_REGIONS`; newly punched sparse holes emit `Discard` in `mode=cbt`; compressed, MFT-resident, missing-extent-map, and atomically replaced files fail closed to `mode=resync`; and file restores preserve sparse ranges, accept `\\?\` file paths, allow beside-original without `--yes`, enforce `--yes` on overwrite, and default `--to` to the configured file path under `--replace`.
 
 Latest result: not run yet.
 

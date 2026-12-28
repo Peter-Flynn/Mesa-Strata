@@ -18,7 +18,6 @@ use windows_sys::Win32::Foundation::{
     ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetHandleInformation,
     HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
@@ -57,7 +56,7 @@ pub const STATUS_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;
 // `GENERIC_READ | GENERIC_WRITE`: Windows maps `GENERIC_WRITE` to `FILE_GENERIC_WRITE`, which
 // includes `FILE_CREATE_PIPE_INSTANCE` (`0x0004`) and would fail with `ERROR_ACCESS_DENIED` for
 // non-admin interactive users connecting under `STATUS_PIPE_SDDL`. `READ_CONTROL` permits
-// verifying the server pipe's owner SID via `GetSecurityInfo`.
+// verifying the server pipe's owner SID via `GetKernelObjectSecurity`.
 const CLIENT_PIPE_ACCESS: u32 =
     FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 const ADMIN_PIPE_BUF_SIZE: u32 = 64 * 1024;
@@ -620,7 +619,7 @@ pub fn connect_pipe_named_until(name: &str, deadline: Option<Instant>) -> anyhow
         };
         // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned pipe handle.
         if let Some(handle) = unsafe { OwnedHandle::from_raw(raw) } {
-            verify_handle_admin_owner(&handle, SE_KERNEL_OBJECT, &format!("named pipe {name}"))?;
+            verify_handle_admin_owner(&handle, false, &format!("named pipe {name}"))?;
             return PipeEnd::from_handle(handle).with_context(|| format!("initializing PipeEnd({name})"));
         }
         let err = last_win32_error();

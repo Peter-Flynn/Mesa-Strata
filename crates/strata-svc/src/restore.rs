@@ -39,12 +39,6 @@ fn pump_restore_stream<C: Read + Write, D: Read + Write>(
                 saw_done = true;
                 break;
             }
-            ReadOp::Extent { ref data, ref hashes, .. } if data.is_empty() || hashes.is_empty() => {
-                return Err(strata_blockio::Error::InvalidGeometry("zero-length restore extent".into()));
-            }
-            ReadOp::Discard { len: 0, .. } => {
-                return Err(strata_blockio::Error::InvalidGeometry("zero-length restore discard".into()));
-            }
             op => on_event(RestoreEvent::Op(op))?,
         }
     }
@@ -607,7 +601,7 @@ mod tests {
             .unwrap_err();
             assert!(!saw_op, "{label}: zero-length op must not reach restore handler");
             assert!(
-                matches!(&err, strata_blockio::Error::Pipe(m) | strata_blockio::Error::InvalidGeometry(m) if m.contains("zero-length")),
+                matches!(&err, strata_blockio::Error::Pipe(m) if m.contains("zero-length")),
                 "{label}: unexpected error {err:?}"
             );
             drop(sess);

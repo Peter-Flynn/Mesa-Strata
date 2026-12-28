@@ -1790,7 +1790,7 @@ mod win_backup {
             let max_chunk = (self.io_buf.len() / self.sector) * self.sector;
             while !dst.is_empty() {
                 if self.cancel.load(Ordering::Acquire) {
-                    return Err(strata_blockio::Error::Io(std::io::Error::other("backup cancelled")));
+                    return Err(strata_blockio::Error::Cancelled);
                 }
                 let want = dst.len().min(max_chunk);
                 let aligned = want.next_multiple_of(self.sector);

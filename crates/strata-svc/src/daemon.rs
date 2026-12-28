@@ -1460,22 +1460,9 @@ mod win_daemon {
 
         fn reload_config(&self) -> anyhow::Result<()> {
             let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let abs_config = std::path::absolute(&self.config_path)
-                .with_context(|| format!("resolving absolute path for {}", self.config_path.display()))?;
-            let config_dir = abs_config
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .context("config path must include a parent directory")?;
-            dpapi::ensure_protected_dir(config_dir)?;
+            let abs_config = ensure_config_dir(&self.config_path)?;
             let new_cfg = SvcConfig::load_protected(&abs_config)?;
-            dpapi::ensure_protected_dir(&new_cfg.state_dir)?;
-            let key_parent = new_cfg
-                .key_file
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .context("key file path must include a parent directory")?;
-            dpapi::verify_protected_dir(key_parent)?;
-            let new_seed = dpapi::load_key_file(&new_cfg.key_file)?;
+            let new_seed = load_protected_state_and_key(&new_cfg)?;
             let was_standby = !self.inner.lock().unwrap_or_else(|e| e.into_inner()).state.is_configured();
             let (persisted, should_persist, load_err) = prepare_reload_persisted(was_standby, &new_cfg.state_dir);
             if let Some(e) = load_err {
@@ -1702,6 +1689,28 @@ mod win_daemon {
         }
     }
 
+    fn ensure_config_dir(config_path: &Path) -> anyhow::Result<PathBuf> {
+        let abs_config = std::path::absolute(config_path)
+            .with_context(|| format!("resolving absolute path for {}", config_path.display()))?;
+        let config_dir = abs_config
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("config path must include a parent directory")?;
+        dpapi::ensure_protected_dir(config_dir)?;
+        Ok(abs_config)
+    }
+
+    fn load_protected_state_and_key(cfg: &SvcConfig) -> anyhow::Result<Ed25519Seed> {
+        dpapi::ensure_protected_dir(&cfg.state_dir)?;
+        let key_parent = cfg
+            .key_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("key file path must include a parent directory")?;
+        dpapi::verify_protected_dir(key_parent)?;
+        dpapi::load_key_file(&cfg.key_file)
+    }
+
     pub fn run_daemon(
         config_path: &Path,
         cancel: Arc<AtomicBool>,
@@ -1713,25 +1722,12 @@ mod win_daemon {
 
         // Claim and ACL-lock `config_dir` unconditionally BEFORE the Standby check so an
         // unprivileged user cannot pre-create `C:\ProgramData\Strata` while the service awaits `strata init`.
-        let abs_config = std::path::absolute(config_path)
-            .with_context(|| format!("resolving absolute path for {}", config_path.display()))?;
-        let config_dir = abs_config
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .context("config path must include a parent directory")?;
-        dpapi::ensure_protected_dir(config_dir)?;
+        let abs_config = ensure_config_dir(config_path)?;
 
         let now = unix_now();
         let (mut state, seed, schedule_unreadable) = match SvcConfig::load_protected_optional(&abs_config)? {
             Some(cfg) => {
-                dpapi::ensure_protected_dir(&cfg.state_dir)?;
-                let key_parent = cfg
-                    .key_file
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .context("key file path must include a parent directory")?;
-                dpapi::verify_protected_dir(key_parent)?;
-                let seed = dpapi::load_key_file(&cfg.key_file)?;
+                let seed = load_protected_state_and_key(&cfg)?;
                 let (persisted, unreadable) = match PersistedScheduleState::load_protected(&cfg.state_dir) {
                     Ok(st) => (st, false),
                     Err(e) => {

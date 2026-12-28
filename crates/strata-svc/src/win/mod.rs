@@ -22,7 +22,8 @@ pub use strata_disk::win::raw_io::{
     ConsoleCtrlGuard, FILE_SHARE_ALL, MAX_SECTOR_SIZE, OwnedHandle, OwnedRegKey, PageAlignedBuf,
     create_manual_reset_event, device_io_control, device_io_control_raw, from_wide, from_wide_ptr, ioctl_no_data,
     last_os_error, last_win32_error, open_device, open_existing_raw, open_process_token, query_disk_length,
-    query_sector_size, to_wide, to_wide_os, win32_io_error,
+    query_sector_size, to_wide, to_wide_os, verify_ancestors_no_untrusted_reparse, verify_handle_admin_owner,
+    verify_regular_file_handle, win32_io_error,
 };
 pub use strata_disk::win::{FindHandle, final_path_by_handle, query_storage_property};
 
@@ -36,16 +37,16 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK,
-    SysAllocString, SysFreeString,
+    ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString,
+    SysFreeString,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_OBJECT_TYPE,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateWellKnownSid, GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACL, CreateWellKnownSid, GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid, PSECURITY_DESCRIPTOR,
+    PSID, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -282,42 +283,6 @@ pub fn open_non_reparse_dir(dir: &Path, access: u32) -> anyhow::Result<OwnedHand
         bail!("path {} is not a directory", dir.display());
     }
     Ok(handle)
-}
-
-/// Verifies that the kernel object opened with `READ_CONTROL` is owned by `LocalSystem` or
-/// `BUILTIN\Administrators`.
-pub fn verify_handle_admin_owner(handle: &OwnedHandle, object_type: SE_OBJECT_TYPE, label: &str) -> anyhow::Result<()> {
-    let mut owner_sid: PSID = null_mut();
-    let mut raw_sd: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: `handle` is open with `READ_CONTROL`; `raw_sd` is freed via `LocalFreePtr` below.
-    let status = unsafe {
-        GetSecurityInfo(
-            handle.as_raw(),
-            object_type,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner_sid,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &mut raw_sd,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(win32_io_error(status)).with_context(|| format!("GetSecurityInfo({label})"));
-    }
-    // SAFETY: `GetSecurityInfo` succeeded and allocated `raw_sd` via `LocalAlloc`; `owner_sid` points inside `raw_sd`.
-    let _owner_sd_guard = unsafe { LocalFreePtr::from_raw(raw_sd) };
-    if owner_sid.is_null() {
-        bail!("{label} has null owner SID");
-    }
-    // SAFETY: `owner_sid` is a non-null SID inside live `raw_sd`.
-    let trusted = unsafe {
-        IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0 || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
-    };
-    if !trusted {
-        bail!("refusing {label}: owner is neither LocalSystem nor Administrators");
-    }
-    Ok(())
 }
 
 pub fn resolve_svc_exe_path() -> anyhow::Result<std::path::PathBuf> {
