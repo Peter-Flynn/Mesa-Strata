@@ -38,7 +38,7 @@ const EXTENT_MAP_ENTRY_LEN: usize = 24;
 const EXTENT_MAP_CHECKSUM_LEN: usize = 16;
 const LCN_SPARSE_SENTINEL: u64 = u64::MAX;
 // Caps memory at ~96 MiB on load while covering heavily fragmented multi-TiB VHDX files.
-const MAX_EXTENT_MAP_ENTRIES: usize = 4_000_000;
+pub const MAX_EXTENT_MAP_ENTRIES: usize = 4_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetrievalExtent {

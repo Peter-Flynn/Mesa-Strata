@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::mem::{offset_of, size_of};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,13 +29,17 @@ use crate::exclusions::{
     BUILTIN_VOLUME_EXCLUSIONS, ExclusionSet, SnapshotExclusionRule, parse_files_not_to_snapshot_entry,
     wildcard_match_ci,
 };
-use crate::file_cbt::{RetrievalExtent, RetrievalExtents};
+use crate::file_cbt::{MAX_EXTENT_MAP_ENTRIES, RetrievalExtent, RetrievalExtents};
 use crate::win::{
     FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, device_io_control, from_wide, last_win32_error,
     open_existing_raw, to_wide, win32_io_error,
 };
 
 const MAX_WALK_DEPTH: usize = 64;
+// Bound optional `FilesNotToSnapshot` / `excludeGlobs` traversal so hostile or heavily fragmented
+// user-writable directories cannot stall an open VSS snapshot or spike RAM (~16 MiB at 1M ranges).
+const MAX_EXCLUSION_WALK_ENTRIES: usize = 100_000;
+const MAX_EXCLUSION_RANGES: usize = 1_000_000;
 // 64 KiB, 8-byte aligned for `RETRIEVAL_POINTERS_BUFFER`.
 const RETRIEVAL_BUF_WORDS: usize = 8_192;
 const MAX_PROFILE_SUBKEY_CHARS: usize = 4_096;
@@ -192,12 +196,18 @@ enum RetrievalErr {
     Win32(u32),
 }
 
+enum RetrievalOutcome {
+    Complete,
+    EmptyFirstPage,
+    StoppedEarly,
+}
+
 fn query_retrieval_pointers_raw(
     handle: &OwnedHandle,
     scratch: &mut [u64],
     cancel: Option<&AtomicBool>,
-    mut on_extent: impl FnMut(RetrievalExtent),
-) -> Result<bool, RetrievalErr> {
+    mut on_extent: impl FnMut(RetrievalExtent) -> ControlFlow<()>,
+) -> Result<RetrievalOutcome, RetrievalErr> {
     let header_len = offset_of!(RETRIEVAL_POINTERS_BUFFER, Extents);
     let elem_len = size_of::<RETRIEVAL_POINTERS_BUFFER_0>();
     let buf_bytes = std::mem::size_of_val(scratch);
@@ -221,7 +231,9 @@ fn query_retrieval_pointers_raw(
             )
         } {
             Ok(n) => (n, false),
-            Err((ERROR_HANDLE_EOF, _)) => return Ok(!saw_any_page),
+            Err((ERROR_HANDLE_EOF, _)) => {
+                return Ok(if saw_any_page { RetrievalOutcome::Complete } else { RetrievalOutcome::EmptyFirstPage });
+            }
             Err((ERROR_MORE_DATA, n)) => (n, true),
             Err((err, _)) => return Err(RetrievalErr::Win32(err)),
         };
@@ -256,7 +268,11 @@ fn query_retrieval_pointers_raw(
             let run_clusters = ext.NextVcn - prev_vcn;
             if run_clusters > 0 {
                 let lcn = if ext.Lcn < 0 { None } else { Some(ext.Lcn as u64) };
-                on_extent(RetrievalExtent { vcn_start: prev_vcn as u64, cluster_count: run_clusters as u64, lcn });
+                if on_extent(RetrievalExtent { vcn_start: prev_vcn as u64, cluster_count: run_clusters as u64, lcn })
+                    .is_break()
+                {
+                    return Ok(RetrievalOutcome::StoppedEarly);
+                }
             }
             prev_vcn = ext.NextVcn;
         }
@@ -269,7 +285,7 @@ fn query_retrieval_pointers_raw(
         }
         input.StartingVcn = prev_vcn;
     }
-    Ok(false)
+    Ok(RetrievalOutcome::Complete)
 }
 
 pub fn query_retrieval_extents_cancellable(
@@ -279,9 +295,21 @@ pub fn query_retrieval_extents_cancellable(
 ) -> anyhow::Result<RetrievalExtents> {
     let mut scratch = vec![0u64; RETRIEVAL_BUF_WORDS];
     let mut extents = Vec::new();
-    match query_retrieval_pointers_raw(handle, &mut scratch, Some(cancel), |ext| extents.push(ext)) {
-        Ok(true) if file_size > 0 => Ok(RetrievalExtents::Resident),
-        Ok(_) => Ok(RetrievalExtents::Mapped(extents)),
+    match query_retrieval_pointers_raw(handle, &mut scratch, Some(cancel), |ext| {
+        if extents.len() >= MAX_EXTENT_MAP_ENTRIES {
+            return ControlFlow::Break(());
+        }
+        extents.push(ext);
+        ControlFlow::Continue(())
+    }) {
+        Ok(RetrievalOutcome::StoppedEarly) => {
+            log::warn!(
+                "FSCTL_GET_RETRIEVAL_POINTERS exceeded {MAX_EXTENT_MAP_ENTRIES} extents; failing closed to full checksum resync"
+            );
+            Ok(RetrievalExtents::Unsupported)
+        }
+        Ok(RetrievalOutcome::EmptyFirstPage) if file_size > 0 => Ok(RetrievalExtents::Resident),
+        Ok(RetrievalOutcome::EmptyFirstPage | RetrievalOutcome::Complete) => Ok(RetrievalExtents::Mapped(extents)),
         Err(RetrievalErr::Cancelled) => bail!("file retrieval extent query cancelled"),
         Err(RetrievalErr::Truncated) => {
             log::warn!(
@@ -296,17 +324,35 @@ pub fn query_retrieval_extents_cancellable(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ExclusionLimit {
+    WalkEntries,
+    Ranges,
+}
+
 struct ExclusionCollector<'a> {
     shadow_root: &'a str,
     cluster_bytes: u64,
     scratch: Vec<u64>,
     ranges: Vec<Range<u64>>,
     cancel: &'a AtomicBool,
+    enforce_limits: bool,
+    walk_entries: usize,
+    limit_hit: Option<ExclusionLimit>,
 }
 
 impl<'a> ExclusionCollector<'a> {
     fn new(shadow_root: &'a str, cluster_bytes: u64, cancel: &'a AtomicBool) -> Self {
-        Self { shadow_root, cluster_bytes, scratch: vec![0u64; RETRIEVAL_BUF_WORDS], ranges: Vec::new(), cancel }
+        Self {
+            shadow_root,
+            cluster_bytes,
+            scratch: vec![0u64; RETRIEVAL_BUF_WORDS],
+            ranges: Vec::new(),
+            cancel,
+            enforce_limits: false,
+            walk_entries: 0,
+            limit_hit: None,
+        }
     }
 
     fn check_cancel(&self) -> anyhow::Result<()> {
@@ -316,19 +362,49 @@ impl<'a> ExclusionCollector<'a> {
         Ok(())
     }
 
+    fn is_capped(&self) -> bool {
+        self.enforce_limits && self.limit_hit.is_some()
+    }
+
+    fn consume_walk_entry(&mut self) -> bool {
+        if !self.enforce_limits {
+            return true;
+        }
+        if self.limit_hit.is_some() {
+            return false;
+        }
+        if self.walk_entries >= MAX_EXCLUSION_WALK_ENTRIES {
+            self.limit_hit = Some(ExclusionLimit::WalkEntries);
+            return false;
+        }
+        self.walk_entries += 1;
+        true
+    }
+
     fn query_retrieval_pointers(&mut self, handle: &OwnedHandle) -> Result<(), RetrievalErr> {
         let cluster_bytes = self.cluster_bytes;
+        let enforce_limits = self.enforce_limits;
         let ranges = &mut self.ranges;
-        query_retrieval_pointers_raw(handle, &mut self.scratch, Some(self.cancel), |ext| {
+        let ranges_before = ranges.len();
+        let outcome = query_retrieval_pointers_raw(handle, &mut self.scratch, Some(self.cancel), |ext| {
             if let Some(lcn) = ext.lcn {
                 let start = lcn.saturating_mul(cluster_bytes);
                 let len = ext.cluster_count.saturating_mul(cluster_bytes);
                 let end = start.saturating_add(len);
                 if end > start {
+                    if enforce_limits && ranges.len() >= MAX_EXCLUSION_RANGES {
+                        return ControlFlow::Break(());
+                    }
                     ranges.push(start..end);
                 }
             }
+            ControlFlow::Continue(())
         })?;
+        if matches!(outcome, RetrievalOutcome::StoppedEarly) {
+            // Drop partial extents from the capped file so it is backed up intact rather than half-zeroed.
+            ranges.truncate(ranges_before);
+            self.limit_hit = Some(ExclusionLimit::Ranges);
+        }
         Ok(())
     }
 
@@ -374,6 +450,9 @@ impl<'a> ExclusionCollector<'a> {
 
     fn collect_file_extents(&mut self, full_path: &str) -> anyhow::Result<()> {
         self.check_cancel()?;
+        if self.is_capped() {
+            return Ok(());
+        }
         // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following symlinks/junctions out of the shadow copy.
         let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
         let open_res = open_existing_raw(full_path, GENERIC_READ, FILE_SHARE_ALL, flags).or_else(|err| {
@@ -429,7 +508,7 @@ impl<'a> ExclusionCollector<'a> {
 
     fn walk_all_files(&mut self, rel_dir: &str, depth: usize) -> anyhow::Result<()> {
         self.check_cancel()?;
-        if depth >= MAX_WALK_DEPTH {
+        if self.is_capped() || depth >= MAX_WALK_DEPTH {
             return Ok(());
         }
         let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
@@ -440,13 +519,24 @@ impl<'a> ExclusionCollector<'a> {
 
         loop {
             self.check_cancel()?;
+            if self.is_capped() {
+                break;
+            }
             let name = from_wide(&data.cFileName);
-            if name != "." && name != ".." && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                let child_rel = join_rel(rel_dir, &name);
-                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                    self.walk_all_files(&child_rel, depth + 1)?;
-                } else {
-                    self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
+            if name != "." && name != ".." {
+                if !self.consume_walk_entry() {
+                    break;
+                }
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                    let child_rel = join_rel(rel_dir, &name);
+                    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        self.walk_all_files(&child_rel, depth + 1)?;
+                    } else {
+                        self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
+                    }
+                    if self.is_capped() {
+                        break;
+                    }
                 }
             }
             match find.next(&mut data) {
@@ -463,14 +553,20 @@ impl<'a> ExclusionCollector<'a> {
 
     fn walk_leaf(&mut self, rel_dir: &str, leaf: &str, recursive: bool, depth: usize) -> anyhow::Result<()> {
         self.check_cancel()?;
-        if depth >= MAX_WALK_DEPTH {
+        if self.is_capped() || depth >= MAX_WALK_DEPTH {
             return Ok(());
         }
         if !recursive && !has_wildcard(leaf) {
+            if !self.consume_walk_entry() {
+                return Ok(());
+            }
             let target = join_shadow(self.shadow_root, &join_rel(rel_dir, leaf));
             return self.collect_file_extents(&target);
         }
 
+        if !self.consume_walk_entry() {
+            return Ok(());
+        }
         let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
         let mut data = WIN32_FIND_DATAW::default();
         let Ok(find) = FindHandle::open(&pattern, &mut data) else {
@@ -479,20 +575,31 @@ impl<'a> ExclusionCollector<'a> {
 
         loop {
             self.check_cancel()?;
+            if self.is_capped() {
+                break;
+            }
             let name = from_wide(&data.cFileName);
-            if name != "." && name != ".." && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-                let child_rel = join_rel(rel_dir, &name);
-                let matches = leaf == "*.*" || wildcard_match_ci(leaf, &name);
-                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                    if recursive {
-                        if leaf == "*" || leaf == "*.*" || matches {
-                            self.walk_all_files(&child_rel, depth + 1)?;
-                        } else {
-                            self.walk_leaf(&child_rel, leaf, true, depth + 1)?;
+            if name != "." && name != ".." {
+                if !self.consume_walk_entry() {
+                    break;
+                }
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                    let child_rel = join_rel(rel_dir, &name);
+                    let matches = leaf == "*.*" || wildcard_match_ci(leaf, &name);
+                    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        if recursive {
+                            if leaf == "*" || leaf == "*.*" || matches {
+                                self.walk_all_files(&child_rel, depth + 1)?;
+                            } else {
+                                self.walk_leaf(&child_rel, leaf, true, depth + 1)?;
+                            }
                         }
+                    } else if matches {
+                        self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
                     }
-                } else if matches {
-                    self.collect_file_extents(&join_shadow(self.shadow_root, &child_rel))?;
+                    if self.is_capped() {
+                        break;
+                    }
                 }
             }
             if !matches!(find.next(&mut data), Ok(true)) {
@@ -504,7 +611,7 @@ impl<'a> ExclusionCollector<'a> {
 
     fn walk_rule(&mut self, rel_dir: &str, segs: &[&str], recursive: bool, depth: usize) -> anyhow::Result<()> {
         self.check_cancel()?;
-        if depth >= MAX_WALK_DEPTH || segs.is_empty() {
+        if self.is_capped() || depth >= MAX_WALK_DEPTH || segs.is_empty() {
             return Ok(());
         }
         if segs.len() == 1 {
@@ -514,6 +621,9 @@ impl<'a> ExclusionCollector<'a> {
         let seg = segs[0];
         let rest = &segs[1..];
         if !has_wildcard(seg) {
+            if !self.consume_walk_entry() {
+                return Ok(());
+            }
             let next_rel = join_rel(rel_dir, seg);
             let full = join_shadow(self.shadow_root, &next_rel);
             let wide = to_wide(&full);
@@ -528,6 +638,9 @@ impl<'a> ExclusionCollector<'a> {
             return Ok(());
         }
 
+        if !self.consume_walk_entry() {
+            return Ok(());
+        }
         let pattern = format!(r"{}\*", join_shadow(self.shadow_root, rel_dir));
         let mut data = WIN32_FIND_DATAW::default();
         let Ok(find) = FindHandle::open(&pattern, &mut data) else {
@@ -535,15 +648,24 @@ impl<'a> ExclusionCollector<'a> {
         };
         loop {
             self.check_cancel()?;
+            if self.is_capped() {
+                break;
+            }
             let name = from_wide(&data.cFileName);
-            if name != "."
-                && name != ".."
-                && (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-                && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-                && wildcard_match_ci(seg, &name)
-            {
-                let next_rel = join_rel(rel_dir, &name);
-                self.walk_rule(&next_rel, rest, recursive, depth + 1)?;
+            if name != "." && name != ".." {
+                if !self.consume_walk_entry() {
+                    break;
+                }
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                    && wildcard_match_ci(seg, &name)
+                {
+                    let next_rel = join_rel(rel_dir, &name);
+                    self.walk_rule(&next_rel, rest, recursive, depth + 1)?;
+                    if self.is_capped() {
+                        break;
+                    }
+                }
             }
             if !matches!(find.next(&mut data), Ok(true)) {
                 break;
@@ -607,12 +729,20 @@ pub fn collect_volume_exclusions(
     }
     let shadow_root = shadow_dev.trim_end_matches('\\');
     let mut collector = ExclusionCollector::new(shadow_root, cluster_bytes, cancel);
-    collector.collect_bad_clusters(volume_guid)?;
+    let mut seen: BTreeSet<(String, bool)> = BTreeSet::new();
 
-    let mut rules: Vec<SnapshotExclusionRule> = BUILTIN_VOLUME_EXCLUSIONS
-        .iter()
-        .map(|&pat| SnapshotExclusionRule { relative_pattern: pat.to_string(), recursive: false })
-        .collect();
+    // Collect required `$BadClus:$Bad` media-error masking and core OS/VSS exclusions before
+    // enforcing optional traversal/range limits so user-writable directories cannot starve them.
+    collector.collect_bad_clusters(volume_guid)?;
+    for &pat in BUILTIN_VOLUME_EXCLUSIONS {
+        collector.check_cancel()?;
+        let key = (pat.to_ascii_lowercase(), false);
+        if !seen.insert(key) {
+            continue;
+        }
+        let segs: Vec<&str> = pat.split('\\').filter(|s| !s.is_empty()).collect();
+        collector.walk_rule("", &segs, false, 0)?;
+    }
 
     // Resolve mounted drive letters from `volume_guid` so `\\?\Volume{uuid}\` sources still match
     // `%SystemRoot%`, `%SystemDrive%`, `%ProgramData%`, and `$UserProfile$` rules.
@@ -625,24 +755,43 @@ pub fn collect_volume_exclusions(
 
     let user_profiles = collect_user_profiles();
     let fnts_entries = read_files_not_to_snapshot_entries();
+    let mut optional_rules = Vec::new();
     for &dl in &drive_targets {
         for entry in &fnts_entries {
-            rules.extend(parse_files_not_to_snapshot_entry(entry, dl, &user_profiles, expand_single_env_var));
+            optional_rules.extend(parse_files_not_to_snapshot_entry(entry, dl, &user_profiles, expand_single_env_var));
         }
         for glob in extra_globs {
-            rules.extend(parse_extra_glob(glob, dl, &user_profiles));
+            optional_rules.extend(parse_extra_glob(glob, dl, &user_profiles));
         }
     }
 
-    let mut seen: BTreeSet<(String, bool)> = BTreeSet::new();
-    for rule in rules {
+    collector.enforce_limits = true;
+    for rule in optional_rules {
         collector.check_cancel()?;
+        if collector.is_capped() {
+            break;
+        }
         let key = (rule.relative_pattern.to_ascii_lowercase(), rule.recursive);
         if !seen.insert(key) {
             continue;
         }
+        if collector.ranges.len() >= MAX_EXCLUSION_RANGES {
+            collector.limit_hit = Some(ExclusionLimit::Ranges);
+            break;
+        }
         let segs: Vec<&str> = rule.relative_pattern.split('\\').filter(|s| !s.is_empty()).collect();
         collector.walk_rule("", &segs, rule.recursive, 0)?;
+    }
+
+    if let Some(limit) = collector.limit_hit {
+        match limit {
+            ExclusionLimit::WalkEntries => log::warn!(
+                "volume {volume_guid}: optional exclusion walk reached {MAX_EXCLUSION_WALK_ENTRIES} entries; skipping remaining optional exclusions and backing up remaining files intact"
+            ),
+            ExclusionLimit::Ranges => log::warn!(
+                "volume {volume_guid}: optional exclusion extent count reached {MAX_EXCLUSION_RANGES} ranges; skipping remaining optional exclusions and backing up remaining files intact"
+            ),
+        }
     }
 
     Ok(ExclusionSet::from_ranges(collector.ranges, logical_size))

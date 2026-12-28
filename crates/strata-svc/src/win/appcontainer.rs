@@ -31,7 +31,6 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_UILIMIT_ALL, SE_GROUP_ENABLED};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
@@ -46,7 +45,7 @@ use crate::backup::{ClientAuth, DynPipe, NetSession};
 use crate::win::pipe::{PipeEnd, create_session_pipe_pair};
 use crate::win::{
     OwnedHandle, WellKnownSid, format_hresult, last_os_error, last_win32_error, open_process_token,
-    resolve_svc_exe_path, to_wide_os,
+    resolve_svc_exe_path, system_windows_directory, to_wide_os,
 };
 
 const CTL_PIPE_BUF_BYTES: u32 = 64 * 1024;
@@ -337,27 +336,6 @@ impl Drop for NetChildHandle {
     }
 }
 
-fn system32_dir_wide() -> anyhow::Result<Vec<u16>> {
-    let mut buf = vec![0u16; 260];
-    loop {
-        // SAFETY: `buf` is writable for `buf.len()` UTF-16 code units.
-        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        if len == 0 {
-            return Err(last_os_error()).context("GetSystemDirectoryW");
-        }
-        if len >= buf.len() {
-            if len > 32_768 {
-                bail!("GetSystemDirectoryW returned excessive length {len}");
-            }
-            buf.resize(len + 1, 0);
-            continue;
-        }
-        buf.truncate(len + 1);
-        buf[len] = 0;
-        return Ok(buf);
-    }
-}
-
 pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     {
         let proc_token = strata_disk::win::raw_io::open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)
@@ -411,7 +389,7 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     let env_block = EnvBlockGuard::create(&h_ls)?;
     // `%SystemRoot%\System32` grants `ALL APPLICATION PACKAGES` RX on all Windows installations,
     // unlike hardcoded `C:\`.
-    let cwd_w = system32_dir_wide()?;
+    let cwd_w = to_wide_os(std::path::PathBuf::from(system_windows_directory()?).join("System32").as_os_str());
 
     let handle_list = [ctl_client.as_raw(), data_client.as_raw()];
     let job_list = [job.as_raw()];
