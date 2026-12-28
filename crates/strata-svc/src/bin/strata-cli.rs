@@ -613,7 +613,7 @@ fn cmd_browse(
     {
         let attached = strata_svc::win::vhdx_mount::AttachedVhdx::attach(
             res.vhdx_path.clone(),
-            validated_mount_dir.as_deref(),
+            validated_mount_dir,
             keep_file,
             res.expected_volumes,
             &cancel,

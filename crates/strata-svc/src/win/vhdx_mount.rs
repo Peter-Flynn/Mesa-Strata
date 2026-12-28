@@ -14,10 +14,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use strata_blockio::sleep_cancellable;
-use strata_disk::plan::parse_physical_drive_number;
+use strata_disk::plan::{normalize_win_volume_root, parse_physical_drive_number};
 use strata_disk::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE};
-use windows_sys::Win32::Storage::FileSystem::{DeleteVolumeMountPointW, FILE_READ_ATTRIBUTES, SetVolumeMountPointW};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, GetFileInformationByHandle, SetVolumeMountPointW, VOLUME_NAME_DOS,
+};
 use windows_sys::Win32::Storage::Vhd::{
     ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY, ATTACH_VIRTUAL_DISK_PARAMETERS,
     ATTACH_VIRTUAL_DISK_VERSION_1, AttachVirtualDisk, DETACH_VIRTUAL_DISK_FLAG_NONE, DetachVirtualDisk,
@@ -27,12 +30,18 @@ use windows_sys::Win32::Storage::Vhd::{
 };
 use windows_sys::core::GUID;
 
-use crate::win::{OwnedHandle, from_wide, last_os_error, open_non_reparse_dir, to_wide, to_wide_os, win32_io_error};
+use crate::win::{
+    OwnedHandle, VerifiedDir, final_path_by_handle, from_wide, last_os_error, open_child_dir_no_follow,
+    open_verified_parent_and_leaf, read_reparse_mount_target, to_wide, to_wide_os, win32_io_error,
+};
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const DELETE_RETRY_ATTEMPTS: usize = 10;
 const DELETE_RETRY_WAIT: Duration = Duration::from_millis(100);
+// Win32 `MAX_PATH` UTF-16 code units (including NUL); `SetVolumeMountPointW` /
+// `DeleteVolumeMountPointW` require a standard DOS path without `\\?\` below this limit.
+const WIN32_MAX_PATH: usize = 260;
 
 // `SetVolumeMountPointW` and `DeleteVolumeMountPointW` require a trailing backslash.
 fn mount_dir_wide_with_trailing_sep(dir: &Path) -> Vec<u16> {
@@ -48,6 +57,161 @@ fn mount_dir_wide_with_trailing_sep(dir: &Path) -> Vec<u16> {
     wide.push(u16::from(b'\\'));
     wide.push(0);
     wide
+}
+
+// Strip non-root trailing separators before `open_verified_parent_and_leaf`, which rejects
+// trailing separators so callers never traverse a trailing-slash leaf reparse point.
+fn strip_non_root_trailing_seps(dir: &Path) -> anyhow::Result<PathBuf> {
+    let raw = dir.to_str().ok_or_else(|| anyhow::anyhow!("--mount-dir {} is not valid UTF-8", dir.display()))?;
+    ensure!(!raw.is_empty() && !raw.contains('\0'), "--mount-dir path must be non-empty and contain no NUL");
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let had_trailing = trimmed.len() < raw.len();
+    let tb = trimmed.as_bytes();
+    let is_bare_drive = tb.len() == 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':';
+    let is_bare_verbatim_drive = tb.len() == 6 && &tb[..4] == br"\\?\" && tb[4].is_ascii_alphabetic() && tb[5] == b':';
+    let is_bare_volume_guid = tb.len() == 48
+        && trimmed.get(..11).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\Volume{"))
+        && trimmed.ends_with('}');
+    if had_trailing && (is_bare_drive || is_bare_verbatim_drive || is_bare_volume_guid) {
+        bail!("--mount-dir {} must be an empty subdirectory, not a volume root", dir.display());
+    }
+    if trimmed.is_empty() || is_bare_drive || is_bare_verbatim_drive || is_bare_volume_guid || trimmed == r"\\?\" {
+        return Ok(PathBuf::from(raw));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn format_mount_dos_path(dos_raw: &str, label: &str) -> anyhow::Result<PathBuf> {
+    if dos_raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        bail!("refusing {label}: resolved path {dos_raw:?} is on a UNC network share");
+    }
+    let stripped = dos_raw.strip_prefix(r"\\?\").ok_or_else(|| {
+        anyhow::anyhow!("refusing {label}: resolved path {dos_raw:?} has no local DOS drive-letter path")
+    })?;
+    let b = stripped.as_bytes();
+    ensure!(
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\',
+        "refusing {label}: resolved path {dos_raw:?} has no local DOS drive-letter path"
+    );
+    let trimmed = stripped.trim_end_matches('\\');
+    ensure!(trimmed.len() > 2, "refusing {label}: resolved path {dos_raw:?} is a bare drive root");
+    // Reserve 2 UTF-16 units for the trailing `\` and NUL passed to `SetVolumeMountPointW`.
+    if trimmed.encode_utf16().count() + 2 <= WIN32_MAX_PATH {
+        Ok(PathBuf::from(trimmed))
+    } else {
+        Ok(PathBuf::from(dos_raw.trim_end_matches('\\')))
+    }
+}
+
+fn volume_relative_tail(canonical_dir: &Path) -> Option<&str> {
+    let s = canonical_dir.to_str()?;
+    let rest = s.strip_prefix(r"\\?\")?;
+    let b = rest.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return Some(rest[3..].trim_end_matches('\\'));
+    }
+    if rest.len() >= 45 && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{")) {
+        let sep = rest.find('\\')?;
+        return Some(rest[sep + 1..].trim_end_matches('\\'));
+    }
+    None
+}
+
+fn dos_parent_relative_tail(dos_leaf: &Path) -> Option<&str> {
+    let s = dos_leaf.to_str()?;
+    let no_prefix = s.strip_prefix(r"\\?\").unwrap_or(s);
+    let b = no_prefix.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let after_drive = no_prefix[3..].trim_end_matches('\\');
+    match after_drive.rsplit_once('\\') {
+        Some((parent_tail, _)) => Some(parent_tail),
+        None => Some(""),
+    }
+}
+
+fn verify_non_reparse_empty_leaf(
+    parent: &VerifiedDir,
+    leaf: &str,
+    expected_dos: Option<&Path>,
+    label: &str,
+) -> anyhow::Result<PathBuf> {
+    let leaf_h = open_child_dir_no_follow(parent, leaf)
+        .with_context(|| format!("--mount-dir {label} must be an existing non-reparse directory"))?;
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `leaf_h` is open with `FILE_READ_ATTRIBUTES` and `info` is a writable stack local.
+    if unsafe { GetFileInformationByHandle(leaf_h.as_raw(), &mut info) } == 0 {
+        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({label})"));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        bail!("refusing reparse point / junction / symlink --mount-dir {label}");
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        bail!("--mount-dir {label} is not a directory");
+    }
+
+    let dos_raw = final_path_by_handle(&leaf_h, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label)?;
+    let dos_path = format_mount_dos_path(&dos_raw, label)?;
+
+    // When `VOLUME_NAME_DOS` resolves through a mounted-folder prefix (volume without a drive
+    // letter), verify every ancestor along `dos_path` is admin-owned and resolves to `parent`.
+    let direct_drive = volume_relative_tail(parent.canonical_path())
+        .zip(dos_parent_relative_tail(&dos_path))
+        .is_some_and(|(vol_tail, dos_tail)| vol_tail.eq_ignore_ascii_case(dos_tail));
+    if !direct_drive {
+        let (dos_parent, _) = open_verified_parent_and_leaf(&dos_path, false)
+            .with_context(|| format!("verifying canonical DOS mount path {}", dos_path.display()))?;
+        let p1 = parent.canonical_path().to_str().unwrap_or("");
+        let p2 = dos_parent.canonical_path().to_str().unwrap_or("");
+        ensure!(
+            !p1.is_empty() && p1.eq_ignore_ascii_case(p2),
+            "refusing --mount-dir {label}: canonical DOS path {} does not resolve to pinned parent {}",
+            dos_path.display(),
+            parent.canonical_path().display()
+        );
+    }
+
+    if let Some(exp) = expected_dos {
+        let exp_s = exp.to_str().unwrap_or("");
+        let got_s = dos_path.to_str().unwrap_or("");
+        ensure!(
+            !exp_s.is_empty() && exp_s.eq_ignore_ascii_case(got_s),
+            "refusing --mount-dir {label}: canonical DOS path changed from {} to {}",
+            exp.display(),
+            dos_path.display()
+        );
+    }
+
+    // Enumerate via `parent`'s canonical volume path while `leaf_h` (non-`FILE_SHARE_DELETE`)
+    // pins the leaf directory against concurrent rename or swap.
+    let canonical_leaf = parent.canonical_path().join(leaf);
+    let mut entries =
+        std::fs::read_dir(&canonical_leaf).with_context(|| format!("reading --mount-dir {}", dos_path.display()))?;
+    if entries.next().transpose().with_context(|| format!("reading --mount-dir {}", dos_path.display()))?.is_some() {
+        bail!("--mount-dir {} must be an empty directory", dos_path.display());
+    }
+
+    // Release `leaf_h` before returning so `SetVolumeMountPointW` does not hit a sharing conflict
+    // on the leaf while `parent` keeps all ancestors pinned.
+    drop(leaf_h);
+    Ok(dos_path)
+}
+
+/// Verified empty mount-point target holding a pinned non-`FILE_SHARE_DELETE` handle on the parent
+/// directory (pinning all ancestors on NTFS without blocking `SetVolumeMountPointW` /
+/// `DeleteVolumeMountPointW` on the leaf).
+pub struct VerifiedMountDir {
+    parent: VerifiedDir,
+    leaf: String,
+    dos_path: PathBuf,
+    dos_wide: Vec<u16>,
+}
+
+struct BoundMountPoint {
+    pinned: VerifiedMountDir,
+    volume_guid: String,
 }
 
 pub fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
@@ -68,19 +232,15 @@ pub fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn validate_mount_dir(dir: &Path) -> anyhow::Result<PathBuf> {
-    let abs = std::path::absolute(dir).with_context(|| format!("resolving --mount-dir {}", dir.display()))?;
-    ensure!(abs.parent().is_some(), "--mount-dir {} must be an empty subdirectory, not a drive root", abs.display());
-
-    let handle = open_non_reparse_dir(&abs, FILE_READ_ATTRIBUTES)
-        .with_context(|| format!("--mount-dir {} must be an existing non-reparse directory", abs.display()))?;
-    drop(handle);
-
-    let mut entries = std::fs::read_dir(&abs).with_context(|| format!("reading --mount-dir {}", abs.display()))?;
-    if entries.next().transpose().with_context(|| format!("reading --mount-dir {}", abs.display()))?.is_some() {
-        bail!("--mount-dir {} must be an empty directory", abs.display());
-    }
-    Ok(abs)
+pub fn validate_mount_dir(dir: &Path) -> anyhow::Result<VerifiedMountDir> {
+    let cleaned = strip_non_root_trailing_seps(dir)?;
+    let (parent, raw_leaf) = open_verified_parent_and_leaf(&cleaned, false)
+        .with_context(|| format!("verifying --mount-dir {}", dir.display()))?;
+    let label = dir.display().to_string();
+    let dos_path = verify_non_reparse_empty_leaf(&parent, &raw_leaf, None, &label)?;
+    let leaf = dos_path.file_name().and_then(|n| n.to_str()).unwrap_or(&raw_leaf).to_string();
+    let dos_wide = mount_dir_wide_with_trailing_sep(&dos_path);
+    Ok(VerifiedMountDir { parent, leaf, dos_path, dos_wide })
 }
 
 fn select_mount_volume(volumes: &[VolumeOnDisk]) -> Option<&VolumeOnDisk> {
@@ -151,16 +311,14 @@ pub struct AttachedVhdx {
     vhdx_path: PathBuf,
     physical_path: String,
     volumes: Vec<VolumeOnDisk>,
-    mount_dir: Option<PathBuf>,
-    mount_dir_wide: Option<Vec<u16>>,
-    mounted_volume_guid: Option<String>,
+    bound_mount: Option<BoundMountPoint>,
     keep_file: bool,
 }
 
 impl AttachedVhdx {
     pub fn attach(
         vhdx_path: PathBuf,
-        mount_dir: Option<&Path>,
+        mount_dir: Option<VerifiedMountDir>,
         keep_file: bool,
         expected_volumes: usize,
         cancel: &AtomicBool,
@@ -170,7 +328,6 @@ impl AttachedVhdx {
         }
         let abs_vhdx =
             std::path::absolute(&vhdx_path).with_context(|| format!("resolving VHDX path {}", vhdx_path.display()))?;
-        let validated_mount = mount_dir.map(validate_mount_dir).transpose()?;
 
         let storage_type = VIRTUAL_STORAGE_TYPE {
             DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
@@ -203,7 +360,7 @@ impl AttachedVhdx {
             .context("OpenVirtualDisk succeeded but returned a null handle")?;
 
         let mut attach_flags = ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY;
-        if validated_mount.is_some() {
+        if mount_dir.is_some() {
             attach_flags |= ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER;
         }
         // Never set `ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME`: handle-scoped lifetime ensures
@@ -224,9 +381,7 @@ impl AttachedVhdx {
             vhdx_path: abs_vhdx,
             physical_path: String::new(),
             volumes: Vec::new(),
-            mount_dir: None,
-            mount_dir_wide: None,
-            mounted_volume_guid: None,
+            bound_mount: None,
             keep_file: true,
         };
 
@@ -235,29 +390,29 @@ impl AttachedVhdx {
             .ok_or_else(|| anyhow::anyhow!("GetVirtualDiskPhysicalPath returned unexpected path {physical_path:?}"))?;
         guard.physical_path = physical_path;
 
-        let volumes = poll_attached_volumes(disk_number, validated_mount.is_none(), expected_volumes, cancel)?;
+        let volumes = poll_attached_volumes(disk_number, mount_dir.is_none(), expected_volumes, cancel)?;
         guard.volumes = volumes;
 
-        if let Some(dir) = validated_mount {
-            let dir = validate_mount_dir(&dir)?;
+        if let Some(pinned) = mount_dir {
             let selected = select_mount_volume(&guard.volumes).ok_or_else(|| {
                 anyhow::anyhow!(
                     "no volume appeared on {} (PhysicalDrive{disk_number}) to bind at {}",
                     guard.physical_path,
-                    dir.display()
+                    pinned.dos_path.display()
                 )
             })?;
-            let vol_guid = selected.volume_guid.clone();
-            let dir_wide = mount_dir_wide_with_trailing_sep(&dir);
+            let vol_guid = normalize_win_volume_root(&selected.volume_guid).with_context(|| {
+                format!("unexpected volume GUID {:?} on {}", selected.volume_guid, guard.physical_path)
+            })?;
             let vol_wide = to_wide(&vol_guid);
-            // SAFETY: Both `dir_wide` and `vol_wide` are NUL-terminated UTF-16 paths with trailing backslashes.
-            if unsafe { SetVolumeMountPointW(dir_wide.as_ptr(), vol_wide.as_ptr()) } == 0 {
+            let label = pinned.dos_path.display().to_string();
+            verify_non_reparse_empty_leaf(&pinned.parent, &pinned.leaf, Some(&pinned.dos_path), &label)?;
+            // SAFETY: Both `dos_wide` and `vol_wide` are NUL-terminated UTF-16 paths with trailing backslashes.
+            if unsafe { SetVolumeMountPointW(pinned.dos_wide.as_ptr(), vol_wide.as_ptr()) } == 0 {
                 return Err(last_os_error())
-                    .with_context(|| format!("SetVolumeMountPointW({}, {vol_guid})", dir.display()));
+                    .with_context(|| format!("SetVolumeMountPointW({}, {vol_guid})", pinned.dos_path.display()));
             }
-            guard.mount_dir = Some(dir);
-            guard.mount_dir_wide = Some(dir_wide);
-            guard.mounted_volume_guid = Some(vol_guid);
+            guard.bound_mount = Some(BoundMountPoint { pinned, volume_guid: vol_guid });
         }
 
         guard.keep_file = keep_file;
@@ -277,24 +432,67 @@ impl AttachedVhdx {
     }
 
     pub fn mount_dir(&self) -> Option<&Path> {
-        self.mount_dir.as_deref()
+        self.bound_mount.as_ref().map(|m| m.pinned.dos_path.as_path())
     }
 
     pub fn mounted_volume_guid(&self) -> Option<&str> {
-        self.mounted_volume_guid.as_deref()
+        self.bound_mount.as_ref().map(|m| m.volume_guid.as_str())
     }
 
     fn teardown(&mut self) -> anyhow::Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
 
-        if let Some(mount_wide) = self.mount_dir_wide.take() {
-            // SAFETY: `mount_wide` is a valid NUL-terminated UTF-16 mount point we bound in `attach`.
-            if unsafe { DeleteVolumeMountPointW(mount_wide.as_ptr()) } == 0 {
-                let dir_disp = self.mount_dir.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
-                let err = anyhow::Error::new(last_os_error()).context(format!("DeleteVolumeMountPointW({dir_disp})"));
+        if let Some(bound) = self.bound_mount.take() {
+            let dir_disp = bound.pinned.dos_path.display().to_string();
+            let unmount_res: anyhow::Result<()> = (|| {
+                let leaf_h = open_child_dir_no_follow(&bound.pinned.parent, &bound.pinned.leaf).with_context(|| {
+                    format!("refusing DeleteVolumeMountPointW({dir_disp}): failed to reopen pinned mount point")
+                })?;
+                let cur_dos_raw = final_path_by_handle(&leaf_h, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &dir_disp)
+                    .with_context(|| {
+                        format!("refusing DeleteVolumeMountPointW({dir_disp}): failed to resolve canonical DOS path")
+                    })?;
+                let cur_dos = format_mount_dos_path(&cur_dos_raw, &dir_disp)?;
+                let exp_s = bound.pinned.dos_path.to_str().unwrap_or("");
+                let got_s = cur_dos.to_str().unwrap_or("");
+                ensure!(
+                    !exp_s.is_empty() && exp_s.eq_ignore_ascii_case(got_s),
+                    "refusing DeleteVolumeMountPointW({dir_disp}): canonical DOS path changed to {}",
+                    cur_dos.display()
+                );
+                let target = read_reparse_mount_target(&leaf_h).with_context(|| {
+                    format!(
+                        "refusing DeleteVolumeMountPointW({dir_disp}): failed to inspect mount point reparse target"
+                    )
+                })?;
+                // Drop `leaf_h` before `DeleteVolumeMountPointW` removes the reparse point.
+                drop(leaf_h);
+                match target {
+                    Some(actual) if actual.eq_ignore_ascii_case(&bound.volume_guid) => {
+                        // SAFETY: `dos_wide` is a NUL-terminated UTF-16 canonical DOS path with
+                        // trailing backslash whose pinned leaf was just verified to target `volume_guid`.
+                        if unsafe { DeleteVolumeMountPointW(bound.pinned.dos_wide.as_ptr()) } == 0 {
+                            return Err(last_os_error())
+                                .with_context(|| format!("DeleteVolumeMountPointW({dir_disp})"));
+                        }
+                        Ok(())
+                    }
+                    Some(other) => bail!(
+                        "refusing DeleteVolumeMountPointW({dir_disp}): mount point target {other:?} does not match expected {}",
+                        bound.volume_guid
+                    ),
+                    None => bail!(
+                        "refusing DeleteVolumeMountPointW({dir_disp}): directory is no longer a volume mount point for {}",
+                        bound.volume_guid
+                    ),
+                }
+            })();
+            if let Err(err) = unmount_res {
                 log::warn!("{err:#}");
                 first_err.get_or_insert(err);
             }
+            // Drop `bound` (releasing the parent `VerifiedDir` pin) before detaching the VHDX.
+            drop(bound);
         }
 
         if self.attached {
@@ -339,5 +537,37 @@ impl AttachedVhdx {
 impl Drop for AttachedVhdx {
     fn drop(&mut self) {
         let _ = self.teardown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_dir_dos_and_trailing_sep_helpers_enforce_invariants() {
+        assert_eq!(strip_non_root_trailing_seps(Path::new(r"C:\Temp\mnt\")).unwrap(), PathBuf::from(r"C:\Temp\mnt"));
+        assert_eq!(
+            strip_non_root_trailing_seps(Path::new(r"C:\Temp\dir{1}\")).unwrap(),
+            PathBuf::from(r"C:\Temp\dir{1}")
+        );
+        assert!(strip_non_root_trailing_seps(Path::new(r"C:\")).is_err());
+        assert!(strip_non_root_trailing_seps(Path::new(r"\\?\C:\")).is_err());
+        assert!(strip_non_root_trailing_seps(Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\")).is_err());
+
+        assert_eq!(format_mount_dos_path(r"\\?\C:\Temp\mnt", "mnt").unwrap(), PathBuf::from(r"C:\Temp\mnt"));
+        assert!(format_mount_dos_path(r"\\?\C:\", "mnt").is_err());
+        assert!(format_mount_dos_path(r"\\?\UNC\server\share\mnt", "mnt").is_err());
+        assert!(format_mount_dos_path(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\mnt", "mnt").is_err());
+
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(WIN32_MAX_PATH));
+        assert_eq!(format_mount_dos_path(&long_path, "mnt").unwrap(), PathBuf::from(&long_path));
+
+        assert_eq!(
+            volume_relative_tail(Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Temp")),
+            Some("Temp")
+        );
+        assert_eq!(dos_parent_relative_tail(Path::new(r"C:\Temp\mnt")), Some("Temp"));
+        assert_eq!(dos_parent_relative_tail(Path::new(r"C:\mnt")), Some(""));
     }
 }
