@@ -175,6 +175,7 @@ fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
+    // SAFETY: `MoveFileExW` is a standard `kernel32.dll` export matching this exact Win32 ABI signature.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;

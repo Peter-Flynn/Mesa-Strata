@@ -8,6 +8,7 @@ const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
+// SAFETY: `fcntl` is a standard POSIX libc export matching this exact C ABI signature.
 unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 }

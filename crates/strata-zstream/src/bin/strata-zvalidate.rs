@@ -141,6 +141,7 @@ mod sandbox {
         filter: *const SockFilter,
     }
 
+    // SAFETY: Standard Linux libc exports matching these exact C ABI signatures.
     unsafe extern "C" {
         fn syscall(num: c_long, ...) -> c_long;
         fn prctl(option: c_int, ...) -> c_int;

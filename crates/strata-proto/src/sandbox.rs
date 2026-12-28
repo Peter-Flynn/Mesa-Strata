@@ -171,6 +171,7 @@ struct SockFprog {
     filter: *const SockFilter,
 }
 
+// SAFETY: Standard Linux libc exports matching these exact C ABI signatures.
 unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int;

@@ -15,6 +15,7 @@ mod ffi {
         _p: [u8; 0],
     }
 
+    // SAFETY: OpenZFS `libnvpair` exports matching these exact C ABI signatures and opaque handle pointers.
     #[link(name = "nvpair")]
     unsafe extern "C" {
         pub fn fnvlist_alloc() -> *mut nvlist_t;
@@ -30,6 +31,7 @@ mod ffi {
         pub fn nvpair_value_int32(nvp: *mut nvpair_t, val: *mut i32) -> c_int;
     }
 
+    // SAFETY: OpenZFS `libzfs_core` exports matching these exact C ABI signatures.
     #[link(name = "zfs_core")]
     unsafe extern "C" {
         pub fn libzfs_core_init() -> c_int;

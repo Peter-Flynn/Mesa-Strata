@@ -22,6 +22,7 @@ fn nobody() -> (u32, u32) {
 }
 
 fn drop_creds(uid: u32, gid: u32) -> io::Result<()> {
+    // SAFETY: Standard Linux libc exports matching these exact C ABI signatures (`uid_t`/`gid_t` are `u32`).
     unsafe extern "C" {
         fn setgroups(size: usize, list: *const u32) -> std::ffi::c_int;
         fn setgid(gid: u32) -> std::ffi::c_int;

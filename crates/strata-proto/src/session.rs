@@ -136,6 +136,7 @@ fn cancel_socket_io(sock: &TcpStream) {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawSocket;
 
+    // SAFETY: `CancelIoEx` is a standard `kernel32.dll` export matching this exact Win32 ABI signature.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CancelIoEx(file_handle: *mut c_void, overlapped: *mut c_void) -> i32;
@@ -157,6 +158,7 @@ struct WsaPollFd {
     revents: i16,
 }
 
+// SAFETY: `WSAPoll` is a standard `ws2_32.dll` export matching this exact Win32 ABI signature and `WSAPOLLFD` layout.
 #[cfg(windows)]
 #[link(name = "ws2_32")]
 unsafe extern "system" {
