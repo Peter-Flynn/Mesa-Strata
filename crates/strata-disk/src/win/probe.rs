@@ -731,8 +731,11 @@ pub fn query_volume_filesystem(volume_root: &str) -> Option<String> {
     if fs.is_empty() { None } else { Some(fs) }
 }
 
-pub(crate) fn query_volume_mount_points(volume_guid: &str) -> Vec<String> {
-    let vol_w = to_wide(volume_guid);
+pub fn query_volume_mount_points(vol_guid: &str) -> Vec<String> {
+    if vol_guid.is_empty() {
+        return Vec::new();
+    }
+    let vol_w = if vol_guid.ends_with('\\') { to_wide(vol_guid) } else { to_wide(&format!(r"{vol_guid}\")) };
     let mut buf = vec![0u16; 260];
     let mut needed = 0u32;
     loop {
@@ -749,8 +752,9 @@ pub(crate) fn query_volume_mount_points(volume_guid: &str) -> Vec<String> {
         }
         return Vec::new();
     }
+    let used = (needed as usize).min(buf.len());
     let mut out = Vec::new();
-    for entry in buf.split(|&c| c == 0) {
+    for entry in buf[..used].split(|&c| c == 0) {
         if entry.is_empty() {
             break;
         }

@@ -15,11 +15,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
+    ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
-    DeleteVolumeMountPointW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetLogicalDrives, SetVolumeMountPointW,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    GetLogicalDrives, OPEN_EXISTING, SetVolumeMountPointW, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
@@ -28,15 +33,272 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
+use crate::plan::{final_path_within_volume_guid, is_fat_filesystem, win_volume_drive_letter};
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
-    OwnedRegKey, device_io_control, enable_privilege, last_os_error, last_win32_error, open_device, open_process_token,
-    system32_exe, to_wide, win32_io_error,
+    FILE_SHARE_ALL, OwnedHandle, OwnedRegKey, device_io_control, enable_privilege, from_wide, last_os_error,
+    last_win32_error, open_device, open_process_token, system32_exe, to_wide, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(250);
+// Win32 `UNICODE_STRING` extended-length path cap (UTF-16 code units).
+const MAX_FINAL_PATH_CHARS: usize = 32_768;
+// Hard bounds against crafted deep or huge directory trees under `\Windows\Boot`, `\Boot`, or `\EFI`.
+const MAX_BOOT_WALK_DEPTH: usize = 16;
+const MAX_BOOT_WALK_ENTRIES: usize = 8_192;
+
+struct FindHandle(HANDLE);
+
+impl FindHandle {
+    /// # Safety
+    ///
+    /// `raw` must be null, `INVALID_HANDLE_VALUE`, or a valid handle returned by `FindFirstFileExW`
+    /// to be closed once with `FindClose`.
+    unsafe fn from_raw(raw: HANDLE) -> Option<Self> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE { None } else { Some(Self(raw)) }
+    }
+
+    fn as_raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for FindHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `FindFirstFileExW` and is closed once.
+        unsafe {
+            FindClose(self.0);
+        }
+    }
+}
+
+enum EntryCheck {
+    Missing,
+    Present { is_dir: bool },
+}
+
+fn final_path_by_handle_guid(handle: &OwnedHandle, label: &str) -> anyhow::Result<String> {
+    let mut cap = 512usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: `handle` is an open Win32 file/directory handle and `buf` holds `cap` writable UTF-16 units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.as_raw(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_GUID,
+            )
+        };
+        if n == 0 {
+            return Err(last_os_error()).with_context(|| format!("GetFinalPathNameByHandleW({label})"));
+        }
+        let n = n as usize;
+        if n >= buf.len() {
+            ensure!(
+                n < MAX_FINAL_PATH_CHARS,
+                "GetFinalPathNameByHandleW({label}) length {n} exceeds {MAX_FINAL_PATH_CHARS} chars"
+            );
+            cap = n + 1;
+            continue;
+        }
+        return Ok(String::from_utf16_lossy(&buf[..n]));
+    }
+}
+
+fn verify_non_reparse_entry(
+    verbatim_path: &str,
+    expected_vol_guid: &str,
+    expected_dir: Option<bool>,
+) -> anyhow::Result<EntryCheck> {
+    let wide = to_wide(verbatim_path);
+    // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following junctions/symlinks; callers must omit a
+    // trailing backslash on non-root paths or Win32 traverses the reparse point anyway.
+    // SAFETY: `wide` is NUL-terminated UTF-16; no security attributes or template handle are passed.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned handle.
+    let Some(handle) = (unsafe { OwnedHandle::from_raw(raw) }) else {
+        let err = last_win32_error();
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(EntryCheck::Missing);
+        }
+        return Err(win32_io_error(err)).with_context(|| format!("CreateFileW({verbatim_path})"));
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
+    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({verbatim_path})"));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        bail!("refusing reparse point {verbatim_path:?} during post-restore boot repair");
+    }
+
+    let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if let Some(want_dir) = expected_dir {
+        ensure!(
+            is_dir == want_dir,
+            "expected {} at {verbatim_path:?}, found {}",
+            if want_dir { "directory" } else { "regular file" },
+            if is_dir { "directory" } else { "regular file" }
+        );
+    }
+
+    let final_path = final_path_by_handle_guid(&handle, verbatim_path)?;
+    ensure!(
+        final_path_within_volume_guid(&final_path, expected_vol_guid),
+        "path {verbatim_path:?} resolved to {final_path:?}, outside target volume {expected_vol_guid:?}"
+    );
+    Ok(EntryCheck::Present { is_dir })
+}
+
+fn verify_volume_root(drive_letter: char, expected_vol_guid: &str) -> anyhow::Result<()> {
+    let root = format!(r"\\?\{drive_letter}:\");
+    match verify_non_reparse_entry(&root, expected_vol_guid, Some(true))? {
+        EntryCheck::Present { .. } => Ok(()),
+        EntryCheck::Missing => bail!("restored volume root {root:?} is not accessible"),
+    }
+}
+
+fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str) -> anyhow::Result<()> {
+    verify_volume_root(os_letter, os_vol_guid)?;
+
+    let mut cur = format!(r"\\?\{os_letter}:");
+    for dir_comp in ["Windows", "System32", "config"] {
+        cur.push('\\');
+        cur.push_str(dir_comp);
+        if matches!(verify_non_reparse_entry(&cur, os_vol_guid, Some(true))?, EntryCheck::Missing) {
+            bail!("required offline registry directory {cur:?} is missing");
+        }
+    }
+
+    let hive_verbatim = format!(r"{cur}\SYSTEM");
+    if matches!(verify_non_reparse_entry(&hive_verbatim, os_vol_guid, Some(false))?, EntryCheck::Missing) {
+        bail!("required offline registry hive {hive_verbatim:?} is missing");
+    }
+
+    // `RegLoadKeyW` may replay companion log files next to `SYSTEM`; ensure none is a reparse point.
+    for log_name in ["SYSTEM.LOG", "SYSTEM.LOG1", "SYSTEM.LOG2"] {
+        let log_path = format!(r"{cur}\{log_name}");
+        let _ = verify_non_reparse_entry(&log_path, os_vol_guid, Some(false))?;
+    }
+    Ok(())
+}
+
+fn verify_boot_tree(
+    drive_letter: char,
+    expected_vol_guid: &str,
+    root_components: &[&str],
+    allow_missing_root: bool,
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
+    verify_volume_root(drive_letter, expected_vol_guid)?;
+
+    let mut cur = format!(r"\\?\{drive_letter}:");
+    for (idx, comp) in root_components.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while verifying {cur:?}");
+        }
+        cur.push('\\');
+        cur.push_str(comp);
+        let is_last = idx + 1 == root_components.len();
+        let expected_dir = if !is_last || !allow_missing_root { Some(true) } else { None };
+        match verify_non_reparse_entry(&cur, expected_vol_guid, expected_dir)? {
+            EntryCheck::Missing if allow_missing_root => return Ok(()),
+            EntryCheck::Missing => bail!("required post-restore path {cur:?} is missing"),
+            EntryCheck::Present { is_dir } if is_last && !is_dir => return Ok(()),
+            EntryCheck::Present { .. } => {}
+        }
+    }
+
+    let mut stack: Vec<(String, usize)> = vec![(cur, 0)];
+    let mut visited: usize = 0;
+
+    while let Some((dir_path, depth)) = stack.pop() {
+        if cancel.load(Ordering::Acquire) {
+            bail!("post-restore cancelled while verifying {dir_path:?}");
+        }
+        let pattern = format!(r"{dir_path}\*");
+        let pattern_w = to_wide(&pattern);
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `pattern_w` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_DATAW`.
+        let raw_find = unsafe {
+            FindFirstFileExW(
+                pattern_w.as_ptr(),
+                FindExInfoBasic,
+                (&raw mut data).cast(),
+                FindExSearchNameMatch,
+                null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        // SAFETY: `raw_find` was returned by `FindFirstFileExW` and is closed by `FindHandle::drop`.
+        let Some(find_h) = (unsafe { FindHandle::from_raw(raw_find) }) else {
+            let err = last_win32_error();
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES {
+                continue;
+            }
+            return Err(win32_io_error(err)).with_context(|| format!("FindFirstFileExW({pattern})"));
+        };
+
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                bail!("post-restore cancelled while verifying {dir_path:?}");
+            }
+            let name = from_wide(&data.cFileName);
+            if name != "." && name != ".." {
+                ensure!(
+                    !name.is_empty() && !name.contains(['\\', '/', '\0']),
+                    "invalid directory entry name {name:?} under {dir_path:?}"
+                );
+                visited += 1;
+                ensure!(
+                    visited <= MAX_BOOT_WALK_ENTRIES,
+                    "post-restore walk under {dir_path:?} exceeded {MAX_BOOT_WALK_ENTRIES} entries"
+                );
+                let child_path = format!(r"{dir_path}\{name}");
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    bail!("refusing reparse point {child_path:?} during post-restore boot repair");
+                }
+                let EntryCheck::Present { is_dir } = verify_non_reparse_entry(&child_path, expected_vol_guid, None)?
+                else {
+                    bail!("directory entry {child_path:?} disappeared during post-restore verification");
+                };
+                if is_dir {
+                    ensure!(
+                        depth < MAX_BOOT_WALK_DEPTH,
+                        "post-restore directory nesting at {child_path:?} exceeded depth {MAX_BOOT_WALK_DEPTH}"
+                    );
+                    stack.push((child_path, depth + 1));
+                }
+            }
+
+            data = WIN32_FIND_DATAW::default();
+            // SAFETY: `find_h` is an open handle from `FindFirstFileExW` and `data` is writable.
+            if unsafe { FindNextFileW(find_h.as_raw(), &mut data) } == 0 {
+                let err = last_win32_error();
+                if err == ERROR_NO_MORE_FILES {
+                    break;
+                }
+                return Err(win32_io_error(err)).with_context(|| format!("FindNextFileW({dir_path})"));
+            }
+        }
+    }
+
+    Ok(())
+}
 
 struct LoadedHiveGuard {
     subkey_name: String,
@@ -98,13 +360,7 @@ impl Drop for TempDriveMount {
 }
 
 fn extract_drive_letter(mount_points: &[String]) -> Option<char> {
-    for mp in mount_points {
-        let b = mp.as_bytes();
-        if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
-            return Some((b[0] as char).to_ascii_uppercase());
-        }
-    }
-    None
+    mount_points.iter().find_map(|mp| win_volume_drive_letter(mp))
 }
 
 enum DriveSlot {
@@ -199,10 +455,14 @@ fn poll_restored_volumes(
     }
 }
 
-fn clear_offline_mounted_devices(os_letter: char) -> anyhow::Result<usize> {
+fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str) -> anyhow::Result<usize> {
     let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
     enable_privilege(&token, "SeBackupPrivilege")?;
     enable_privilege(&token, "SeRestorePrivilege")?;
+
+    // Verify every component stays non-reparse inside `os_vol_guid` after enabling `SeBackupPrivilege`
+    // so `FILE_FLAG_BACKUP_SEMANTICS` can traverse restricted system ACLs.
+    verify_offline_hive_path(os_letter, os_vol_guid)?;
 
     let subkey = format!("StrataRestoreSys_{}", std::process::id());
     let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
@@ -346,11 +606,21 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     let (os_vol, boot_vol) =
         poll_restored_volumes(target_disk_number, os_part.start_offset, boot_part.start_offset, cancel)?;
 
+    let boot_is_fat = is_fat_filesystem(boot_vol.filesystem.as_deref());
+    if layout.style == PartitionStyle::Gpt {
+        ensure!(
+            boot_is_fat,
+            "GPT ESP volume {} reports non-FAT filesystem {:?}; refusing post-restore boot repair",
+            boot_vol.volume_guid,
+            boot_vol.filesystem
+        );
+    }
+
     let mut reserved_mask = 0u32;
     let os_slot = DriveSlot::acquire(&os_vol, &mut reserved_mask)?;
     let os_letter = os_slot.letter();
 
-    let cleared = clear_offline_mounted_devices(os_letter)?;
+    let cleared = clear_offline_mounted_devices(os_letter, &os_vol.volume_guid)?;
     log::info!(
         "cleared {cleared} MountedDevices entries in restored offline SYSTEM hive on PhysicalDrive{target_disk_number}"
     );
@@ -362,6 +632,13 @@ pub fn run_post_restore(target_disk_number: u32, layout: &DiskLayout, cancel: &A
     let same_volume = os_vol.volume_guid.eq_ignore_ascii_case(&boot_vol.volume_guid);
     let boot_slot = if same_volume { None } else { Some(DriveSlot::acquire(&boot_vol, &mut reserved_mask)?) };
     let boot_letter = boot_slot.as_ref().map_or(os_letter, DriveSlot::letter);
+
+    verify_boot_tree(os_letter, &os_vol.volume_guid, &["Windows", "Boot"], false, cancel)?;
+    verify_volume_root(boot_letter, &boot_vol.volume_guid)?;
+    if !boot_is_fat {
+        verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["Boot"], true, cancel)?;
+        verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["EFI"], true, cancel)?;
+    }
 
     let firmware = match layout.style {
         PartitionStyle::Gpt => "UEFI",

@@ -812,46 +812,109 @@ impl RestoreTarget for FileRestoreTarget {
     }
 }
 
-/// Parses `\\.\PhysicalDriveN`, `\\?\PhysicalDriveN`, or `PhysicalDriveN` (ASCII case-insensitive).
-pub fn parse_physical_drive_number(spec: &str) -> Option<u32> {
-    let trimmed = spec.trim();
-    let rest = trimmed.strip_prefix(r"\\.\").or_else(|| trimmed.strip_prefix(r"\\?\")).unwrap_or(trimmed);
-    let prefix = "PhysicalDrive";
-    if rest.len() <= prefix.len() || !rest.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
-        return None;
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
     }
-    let digits = &rest[prefix.len()..];
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u32>().ok()
+    b.iter().enumerate().all(|(i, &c)| match i {
+        8 | 13 | 18 | 23 => c == b'-',
+        _ => c.is_ascii_hexdigit(),
+    })
 }
 
-/// Normalizes a Windows volume path (`E:`, `E:\`, `\\.\E:`, `\\?\E:`, or `\\?\Volume{uuid}[\]`)
-/// into the raw Win32 device path (`\\.\E:` or `\\?\Volume{uuid}`) without a trailing backslash.
-pub fn normalize_win_volume_device(spec: &str) -> Option<String> {
-    let trimmed = spec.trim();
-    let bare = trimmed.strip_prefix(r"\\.\").or_else(|| trimmed.strip_prefix(r"\\?\"));
+fn parse_drive_digits(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
 
-    if let Some(rest) = bare
-        && rest.len() >= 8
-        && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
+fn parse_bare_physical_drive(rest: &str) -> Option<u32> {
+    const PREFIX: &str = "PhysicalDrive";
+    if rest.len() <= PREFIX.len() || !rest.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    parse_drive_digits(&rest[PREFIX.len()..])
+}
+
+pub fn parse_physical_drive_path(spec: &str) -> Option<u32> {
+    let rest = spec.strip_prefix(r"\\.\")?;
+    parse_bare_physical_drive(rest)
+}
+
+// Accepts `\\.\PhysicalDrive<N>` and bare `PhysicalDrive<N>` (as returned by `QueryDosDeviceW`),
+// while rejecting leading zeros and `\\?\` / forward-slash variants.
+pub fn parse_physical_drive_number(spec: &str) -> Option<u32> {
+    let trimmed = spec.trim();
+    let rest = trimmed.strip_prefix(r"\\.\").unwrap_or(trimmed);
+    parse_bare_physical_drive(rest)
+}
+
+pub fn normalize_win_volume_root(raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        bail!("volume path must be non-empty and contain no NUL");
+    }
+    let bytes = raw.as_bytes();
+    if (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
     {
-        let no_slash = rest.strip_suffix('\\').unwrap_or(rest);
-        let guid_str = no_slash.get(6..)?;
-        if crate::layout::parse_guid(guid_str).is_ok() {
-            return Some(format!(r"\\?\Volume{}", guid_str.to_ascii_lowercase()));
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        return Ok(format!("{drive}:\\"));
+    }
+
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let rest = rest.strip_suffix('\\').unwrap_or(rest);
+        if rest.len() == "Volume{".len() + 36 + 1
+            && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
+            && rest.ends_with('}')
+        {
+            let uuid = &rest[7..rest.len() - 1];
+            if is_uuid(uuid) {
+                return Ok(format!(r"\\?\Volume{{{}}}\", uuid.to_ascii_lowercase()));
+            }
+        }
+    }
+
+    bail!("invalid Windows volume {raw:?}: expected drive root (e.g. C:\\) or \\\\?\\Volume{{uuid}}\\")
+}
+
+pub fn win_volume_drive_letter(normalized_volume: &str) -> Option<char> {
+    let b = normalized_volume.as_bytes();
+    if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        Some((b[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+pub fn win_volume_device_path(volume: &str) -> anyhow::Result<String> {
+    let norm = normalize_win_volume_root(volume)?;
+    if let Some(drive) = win_volume_drive_letter(&norm) {
+        Ok(format!(r"\\.\{drive}:"))
+    } else {
+        Ok(norm.trim_end_matches('\\').to_string())
+    }
+}
+
+fn parse_win_volume_target(raw: &str) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix(r"\\.\") {
+        let trimmed = rest.strip_suffix(['\\', '/']).unwrap_or(rest);
+        let b = trimmed.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return normalize_win_volume_root(trimmed).ok();
         }
         return None;
     }
+    normalize_win_volume_root(raw).ok()
+}
 
-    let drive = bare.unwrap_or(trimmed);
-    let b = drive.as_bytes();
-    if (b.len() == 2 || (b.len() == 3 && matches!(b[2], b'\\' | b'/'))) && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        let letter = (b[0] as char).to_ascii_uppercase();
-        return Some(format!(r"\\.\{letter}:"));
-    }
-    None
+pub fn normalize_win_volume_device(spec: &str) -> Option<String> {
+    let root = parse_win_volume_target(spec.trim())?;
+    win_volume_device_path(&root).ok()
 }
 
 // Win32 `CreateFileW` normalizes `/` to `\` in device namespace prefixes; checking `\\.\`, `\\?\`,
@@ -865,6 +928,128 @@ pub fn has_win_device_prefix(spec: &str) -> bool {
     let sep = |c: u8| matches!(c, b'\\' | b'/');
     (sep(b[0]) && sep(b[1]) && matches!(b[2], b'.' | b'?') && sep(b[3]))
         || (sep(b[0]) && b[1] == b'?' && b[2] == b'?' && sep(b[3]))
+}
+
+fn collapse_rel_backslashes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch == '\\' {
+            if !prev_sep && !out.is_empty() {
+                out.push('\\');
+            }
+            prev_sep = true;
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    while out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+fn validate_win_file_rel(raw: &str, rel_raw: &str) -> anyhow::Result<String> {
+    let rel = collapse_rel_backslashes(rel_raw);
+    ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
+    ensure!(
+        !rel.contains(':'),
+        "refusing Alternate Data Stream path {raw:?}: file target must use the default data stream"
+    );
+    Ok(rel)
+}
+
+// Accepts only verbatim local filesystem paths (`\\?\X:\<rel>` or `\\?\Volume{uuid}\<rel>`);
+// rejects UNC (`\\?\UNC\`), pipes (`\\?\Pipe\`), raw devices, bare roots, and ADS (`:`).
+fn normalize_win_verbatim_file_path(raw: &str) -> anyhow::Result<String> {
+    let Some(tail) = raw.strip_prefix(r"\\?\") else {
+        bail!("refusing non-verbatim Win32/NT device path {raw:?}");
+    };
+    let rest = tail.replace('/', "\\");
+    if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
+        bail!("refusing UNC network path {raw:?}");
+    }
+    if rest.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(r"Pipe\")) {
+        bail!("refusing Win32 pipe device path {raw:?}");
+    }
+    let rb = rest.as_bytes();
+    if rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == b'\\' {
+        let rel = validate_win_file_rel(raw, &rest[3..])?;
+        let drive = (rb[0] as char).to_ascii_uppercase();
+        return Ok(format!(r"\\?\{drive}:\{rel}"));
+    }
+    if rest.len() > "Volume{".len() + 36 + 2
+        && rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
+        && rest.as_bytes().get(7 + 36) == Some(&b'}')
+        && rest.as_bytes().get(7 + 37) == Some(&b'\\')
+    {
+        let uuid = &rest[7..7 + 36];
+        if is_uuid(uuid) {
+            let rel = validate_win_file_rel(raw, &rest[7 + 38..])?;
+            return Ok(format!(r"\\?\Volume{{{}}}\{rel}", uuid.to_ascii_lowercase()));
+        }
+    }
+    bail!("refusing Win32 extended/device path {raw:?}: expected local drive or Volume{{uuid}} file path")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WinRestoreTarget {
+    Disk(u32),
+    Volume(String),
+    File(PathBuf),
+}
+
+pub fn classify_win_restore_target(raw: &str) -> anyhow::Result<WinRestoreTarget> {
+    if raw.is_empty() || raw.trim().is_empty() || raw.contains('\0') {
+        bail!("restore target must be non-empty and contain no NUL");
+    }
+    if let Some(disk_num) = parse_physical_drive_path(raw) {
+        return Ok(WinRestoreTarget::Disk(disk_num));
+    }
+    if let Some(vol) = parse_win_volume_target(raw) {
+        return Ok(WinRestoreTarget::Volume(vol));
+    }
+    if has_win_device_prefix(raw) {
+        if let Ok(file_path) = normalize_win_verbatim_file_path(raw) {
+            return Ok(WinRestoreTarget::File(PathBuf::from(file_path)));
+        }
+        bail!(
+            "unrecognized Windows device path {raw:?}: raw restore targets must be a drive root (E:\\), \\\\.\\X:, \\\\?\\Volume{{uuid}}\\, or \\\\.\\PhysicalDrive<N>"
+        );
+    }
+    Ok(WinRestoreTarget::File(PathBuf::from(raw)))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_fat_filesystem(fs: Option<&str>) -> bool {
+    fs.is_some_and(|f| {
+        f.eq_ignore_ascii_case("FAT")
+            || f.eq_ignore_ascii_case("FAT12")
+            || f.eq_ignore_ascii_case("FAT16")
+            || f.eq_ignore_ascii_case("FAT32")
+    })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn final_path_within_volume_guid(final_path: &str, volume_guid: &str) -> bool {
+    if final_path.is_empty() || final_path.contains('\0') {
+        return false;
+    }
+    let Ok(expected_root) = normalize_win_volume_root(volume_guid) else {
+        return false;
+    };
+    if !expected_root.starts_with(r"\\?\Volume{") {
+        return false;
+    }
+    let Some(prefix) = final_path.get(..expected_root.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(&expected_root) {
+        return false;
+    }
+    let tail = &final_path[expected_root.len()..];
+    !tail.contains('/') && !tail.split('\\').any(|seg| seg == "..")
 }
 
 #[cfg(test)]
@@ -1418,5 +1603,122 @@ mod tests {
         target2.prepare(65_536, false).unwrap();
         target2.finish(65_536).unwrap();
         assert_eq!(std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn windows_drive_volume_and_restore_target_classification() {
+        assert_eq!(parse_physical_drive_number(r"\\.\PhysicalDrive0"), Some(0));
+        assert_eq!(parse_physical_drive_number("physicaldrive12"), Some(12));
+        assert_eq!(parse_physical_drive_path(r"\\.\PhysicalDrive0"), Some(0));
+        assert_eq!(parse_physical_drive_path(r"\\.\physicaldrive12"), Some(12));
+        assert_eq!(parse_physical_drive_path("PhysicalDrive0"), None);
+        for bad in [
+            r"\\.\PhysicalDrive",
+            r"\\.\PhysicalDrive00",
+            r"\\.\PhysicalDrive01",
+            "PhysicalDrive00",
+            "PhysicalDrive01",
+            r"\\?\PhysicalDrive0",
+            r"//./PhysicalDrive0",
+            r"\\.\PhysicalDrive0\",
+            r"\\.\PhysicalDrive999999999999",
+            "/tmp/disk.img",
+        ] {
+            assert_eq!(parse_physical_drive_number(bad), None, "expected None for {bad:?}");
+            assert_eq!(parse_physical_drive_path(bad), None, "expected None for {bad:?}");
+        }
+
+        let guid = r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}";
+        let norm_guid = r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}\";
+        assert_eq!(normalize_win_volume_root("c:").unwrap(), r"C:\");
+        assert_eq!(normalize_win_volume_root(r"C:\").unwrap(), r"C:\");
+        assert_eq!(normalize_win_volume_root("d:/").unwrap(), r"D:\");
+        assert_eq!(normalize_win_volume_root(guid).unwrap(), norm_guid);
+        assert_eq!(win_volume_device_path("c:").unwrap(), r"\\.\C:");
+        assert_eq!(win_volume_device_path(norm_guid).unwrap(), r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}");
+        assert_eq!(win_volume_drive_letter(r"C:\"), Some('C'));
+        assert_eq!(win_volume_drive_letter(norm_guid), None);
+        assert!(normalize_win_volume_root(r"C:\Windows").is_err());
+        assert!(normalize_win_volume_root(r"\\.\C:").is_err());
+        assert!(normalize_win_volume_root(r"\\?\C:\").is_err());
+        assert!(normalize_win_volume_root(r"\\?\Volume{not-a-guid}\").is_err());
+
+        assert_eq!(classify_win_restore_target(r"\\.\PhysicalDrive0").unwrap(), WinRestoreTarget::Disk(0));
+        assert_eq!(classify_win_restore_target(r"\\.\physicaldrive12").unwrap(), WinRestoreTarget::Disk(12));
+        assert_eq!(classify_win_restore_target(r"E:\").unwrap(), WinRestoreTarget::Volume(r"E:\".into()));
+        assert_eq!(classify_win_restore_target(r"\\.\e:").unwrap(), WinRestoreTarget::Volume(r"E:\".into()));
+        assert_eq!(classify_win_restore_target(guid).unwrap(), WinRestoreTarget::Volume(norm_guid.into()));
+        assert_eq!(
+            classify_win_restore_target(r"C:\restore\disk.img").unwrap(),
+            WinRestoreTarget::File(PathBuf::from(r"C:\restore\disk.img"))
+        );
+        assert_eq!(
+            classify_win_restore_target(r"\\?\d:\VMs\disk.img").unwrap(),
+            WinRestoreTarget::File(PathBuf::from(r"\\?\D:\VMs\disk.img"))
+        );
+        assert_eq!(
+            classify_win_restore_target(r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\VMs\disk.img").unwrap(),
+            WinRestoreTarget::File(PathBuf::from(r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}\VMs\disk.img"))
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "C:\\bad\0.img",
+            r"//./PhysicalDrive0",
+            r"\\.\PhysicalDrive0\",
+            r"\\.\PhysicalDrive00",
+            r"\\?\PhysicalDrive0",
+            r"\\?\UNC\server\share\disk.img",
+            r"\\?\Pipe\strata-svc",
+            r"\\?\GLOBALROOT\Device\Harddisk0\DR0",
+            r"\\?\Volume{not-a-guid}\",
+            r"\\?\D:\",
+            r"\\?\D:\VMs\disk.img:ads",
+            r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\VMs\disk.img:ads",
+            r"//?/D:/VMs/disk.img",
+            r"//?/Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}",
+            r"\??\PhysicalDrive0",
+            r"/??/PhysicalDrive0",
+            r"\\.\HarddiskVolume1",
+        ] {
+            assert!(classify_win_restore_target(rejected).is_err(), "expected rejection for {rejected:?}");
+        }
+    }
+
+    #[test]
+    fn post_restore_fat_and_volume_guid_containment_helpers() {
+        for fs in ["FAT", "fat", "FAT12", "fat16", "FAT32", "Fat32"] {
+            assert!(is_fat_filesystem(Some(fs)), "expected FAT for {fs:?}");
+        }
+        for fs in [None, Some(""), Some("NTFS"), Some("ReFS"), Some("exFAT"), Some("RAW")] {
+            assert!(!is_fat_filesystem(fs), "unexpected FAT match for {fs:?}");
+        }
+
+        let vol = r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\";
+        let vol_no_slash = r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}";
+        assert!(final_path_within_volume_guid(vol, vol));
+        assert!(final_path_within_volume_guid(
+            r"\\?\volume{1234abcd-5678-90ab-cdef-1234567890ab}\Windows\System32\config\SYSTEM",
+            vol
+        ));
+        assert!(final_path_within_volume_guid(
+            r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\Windows\Boot\EFI",
+            vol_no_slash
+        ));
+
+        for escaped in [
+            "",
+            r"\\?\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\Windows\System32\config\SYSTEM",
+            r"\\?\C:\Windows\System32\config\SYSTEM",
+            r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}",
+            r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}evil\Windows",
+            r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\Windows\..\System32",
+            r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\Windows/Boot",
+        ] {
+            assert!(!final_path_within_volume_guid(escaped, vol), "expected containment failure for {escaped:?}");
+        }
+        assert!(!final_path_within_volume_guid(r"\\?\C:\Windows", r"C:\"));
+        assert!(!final_path_within_volume_guid(r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\Windows", ""));
     }
 }

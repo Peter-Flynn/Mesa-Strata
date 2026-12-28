@@ -66,39 +66,93 @@ fn parse_maj_min(text: &str) -> Option<(u32, u32)> {
     Some((maj.parse().ok()?, min.parse().ok()?))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntry {
+    pub major: u32,
+    pub minor: u32,
+    pub root: String,
+    pub mount_point: PathBuf,
+    pub fs_type: String,
+    pub mount_source: String,
+}
+
+pub fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && (b'0'..=b'3').contains(&b[i + 1])
+            && (b'0'..=b'7').contains(&b[i + 2])
+            && (b'0'..=b'7').contains(&b[i + 3])
+        {
+            let v = ((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() < 9 {
+            continue;
+        }
+        let Some((major, minor)) = parse_maj_min(fields[2]) else {
+            continue;
+        };
+        // Optional fields begin at index 6; scanning from index 6 avoids misinterpreting a
+        // literal `-` in root/mountpoint/options fields as the separator.
+        let Some(sep) = fields.iter().skip(6).position(|&f| f == "-").map(|p| p + 6) else {
+            continue;
+        };
+        if sep + 2 >= fields.len() {
+            continue;
+        }
+        entries.push(MountEntry {
+            major,
+            minor,
+            root: unescape_mountinfo(fields[3]),
+            mount_point: PathBuf::from(unescape_mountinfo(fields[4])),
+            fs_type: unescape_mountinfo(fields[sep + 1]),
+            mount_source: unescape_mountinfo(fields[sep + 2]),
+        });
+    }
+    entries
+}
+
+pub fn read_mountinfo() -> io::Result<Vec<MountEntry>> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(parse_mountinfo(&text))
+}
+
 #[derive(Default)]
 struct MountedSet {
     devs: BTreeSet<(u32, u32)>,
     sources: BTreeSet<String>,
 }
 
-fn parse_mountinfo(mountinfo: &str, stat_sources: bool) -> MountedSet {
+fn mounted_set_from_entries(entries: &[MountEntry], stat_sources: bool) -> MountedSet {
     let mut out = MountedSet::default();
-    for line in mountinfo.lines() {
-        let mut fields = line.split_whitespace();
-        let _mount_id = fields.next();
-        let _parent_id = fields.next();
-        if let Some(maj_min) = fields.next()
-            && let Some(pair) = parse_maj_min(maj_min)
-        {
-            out.devs.insert(pair);
-        }
-        if let Some((_, after)) = line.split_once(" - ") {
-            let mut post = after.split_whitespace();
-            let _fstype = post.next();
-            if let Some(source) = post.next()
-                && source.starts_with("/dev/")
-            {
-                out.sources.insert(source.to_string());
-                if stat_sources {
-                    if let Ok(canon) = std::fs::canonicalize(source) {
-                        out.sources.insert(canon.to_string_lossy().into_owned());
-                    }
-                    if let Ok(st) = rustix::fs::stat(source)
-                        && FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice
-                    {
-                        out.devs.insert((rustix::fs::major(st.st_rdev), rustix::fs::minor(st.st_rdev)));
-                    }
+    for entry in entries {
+        out.devs.insert((entry.major, entry.minor));
+        if entry.mount_source.starts_with("/dev/") {
+            out.sources.insert(entry.mount_source.clone());
+            if stat_sources {
+                if let Ok(canon) = std::fs::canonicalize(&entry.mount_source) {
+                    out.sources.insert(canon.to_string_lossy().into_owned());
+                }
+                if let Ok(st) = rustix::fs::stat(&entry.mount_source)
+                    && FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice
+                {
+                    out.devs.insert((rustix::fs::major(st.st_rdev), rustix::fs::minor(st.st_rdev)));
                 }
             }
         }
@@ -156,12 +210,16 @@ fn is_sys_block_mounted(disk_dir: &Path, mounted: &MountedSet) -> bool {
     names.iter().any(|n| mounted.sources.contains(&format!("/dev/{n}")))
 }
 
-fn enumerate_physical_disks_at(sys_block: &Path, mountinfo: &str, stat_sources: bool) -> anyhow::Result<Vec<DiskInfo>> {
-    let mounted = parse_mountinfo(mountinfo, stat_sources);
+fn enumerate_physical_disks_with_entries(
+    sys_block: &Path,
+    entries: &[MountEntry],
+    stat_sources: bool,
+) -> anyhow::Result<Vec<DiskInfo>> {
+    let mounted = mounted_set_from_entries(entries, stat_sources);
     let mut disks = Vec::new();
-    let entries = std::fs::read_dir(sys_block).with_context(|| format!("reading {}", sys_block.display()))?;
+    let dir_entries = std::fs::read_dir(sys_block).with_context(|| format!("reading {}", sys_block.display()))?;
 
-    for entry in entries {
+    for entry in dir_entries {
         let entry = entry.with_context(|| format!("listing {}", sys_block.display()))?;
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
@@ -210,38 +268,48 @@ fn enumerate_physical_disks_at(sys_block: &Path, mountinfo: &str, stat_sources: 
     Ok(disks)
 }
 
-pub fn enumerate_physical_disks() -> anyhow::Result<Vec<DiskInfo>> {
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").context("reading /proc/self/mountinfo")?;
-    enumerate_physical_disks_at(Path::new("/sys/block"), &mountinfo, true)
+#[cfg(test)]
+fn enumerate_physical_disks_at(sys_block: &Path, mountinfo: &str, stat_sources: bool) -> anyhow::Result<Vec<DiskInfo>> {
+    let entries = parse_mountinfo(mountinfo);
+    enumerate_physical_disks_with_entries(sys_block, &entries, stat_sources)
 }
 
-fn ioctl_blkgetsize64(fd: BorrowedFd<'_>) -> io::Result<u64> {
-    // SAFETY: Linux `BLKGETSIZE64` writes one `u64` byte size into the out pointer.
+pub fn enumerate_physical_disks() -> anyhow::Result<Vec<DiskInfo>> {
+    let entries = read_mountinfo().context("reading /proc/self/mountinfo")?;
+    enumerate_physical_disks_with_entries(Path::new("/sys/block"), &entries, true)
+}
+
+pub fn ioctl_blkgetsize64(fd: BorrowedFd<'_>) -> io::Result<u64> {
+    // SAFETY: Linux `BLKGETSIZE64` (`_IOR(0x12, 114, size_t)`) writes one `u64` byte size into the out pointer.
     unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Getter::<BLKGETSIZE64_OPCODE, u64>::new()) }
         .map_err(io::Error::from)
 }
 
-fn ioctl_blksszget(fd: BorrowedFd<'_>) -> io::Result<u32> {
+pub fn ioctl_blksszget(fd: BorrowedFd<'_>) -> io::Result<u32> {
     // SAFETY: Linux `BLKSSZGET` (`_IO(0x12, 104)`) writes one `c_int` sector size into the out pointer.
     let raw = unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Getter::<BLKSSZGET_OPCODE, i32>::new()) }
         .map_err(io::Error::from)?;
     u32::try_from(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("negative sector size {raw}")))
 }
 
-fn ioctl_blkzeroout(fd: BorrowedFd<'_>, offset: u64, len: u64) -> rustix::io::Result<()> {
+fn ioctl_blkzeroout_raw(fd: BorrowedFd<'_>, offset: u64, len: u64) -> rustix::io::Result<()> {
     let range: [u64; 2] = [offset, len];
-    // SAFETY: Linux `BLKZEROOUT` (`0x127f`) reads a `[u64; 2]` (`[offset, len]`) pair from userspace.
+    // SAFETY: Linux `BLKZEROOUT` (`_IO(0x12, 127)`) reads a `[u64; 2]` (`[offset, len]`) pair from userspace.
     unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Setter::<BLKZEROOUT_OPCODE, [u64; 2]>::new(range)) }
 }
 
-fn ioctl_blkrrpart(fd: BorrowedFd<'_>) -> rustix::io::Result<()> {
-    // SAFETY: Linux `BLKRRPART` (`0x125f`) takes no argument and asks the kernel to rescan partitions.
-    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::NoArg::<BLKRRPART_OPCODE>::new()) }
+pub fn ioctl_blkzeroout(fd: BorrowedFd<'_>, offset: u64, len: u64) -> io::Result<()> {
+    ioctl_blkzeroout_raw(fd, offset, len).map_err(io::Error::from)
 }
 
-fn ioctl_blkflsbuf(fd: BorrowedFd<'_>) -> rustix::io::Result<()> {
-    // SAFETY: Linux `BLKFLSBUF` (`0x1261`) takes no argument and flushes the block device buffer cache.
-    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::NoArg::<BLKFLSBUF_OPCODE>::new()) }
+pub fn ioctl_blkrrpart(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: Linux `BLKRRPART` (`_IO(0x12, 95)`) takes no argument and asks the kernel to rescan partitions.
+    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::NoArg::<BLKRRPART_OPCODE>::new()) }.map_err(io::Error::from)
+}
+
+pub fn ioctl_blkflsbuf(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: Linux `BLKFLSBUF` (`_IO(0x12, 97)`) takes no argument and flushes the block device buffer cache.
+    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::NoArg::<BLKFLSBUF_OPCODE>::new()) }.map_err(io::Error::from)
 }
 
 fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8], cancel: &AtomicBool) -> strata_blockio::Result<()> {
@@ -264,9 +332,14 @@ fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8], cancel: &Atomic
     Ok(())
 }
 
-fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8], cancel: &AtomicBool) -> strata_blockio::Result<()> {
+fn pwrite_all_opt(
+    file: &File,
+    mut offset: u64,
+    mut buf: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> strata_blockio::Result<()> {
     while !buf.is_empty() {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(strata_blockio::Error::Cancelled);
         }
         match rustix::io::pwrite(file, buf, offset) {
@@ -280,6 +353,71 @@ fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8], cancel: &AtomicBool)
         }
     }
     Ok(())
+}
+
+fn pwrite_all(file: &File, offset: u64, buf: &[u8], cancel: &AtomicBool) -> strata_blockio::Result<()> {
+    pwrite_all_opt(file, offset, buf, Some(cancel))
+}
+
+fn write_zeros_opt(
+    file: &File,
+    mut offset: u64,
+    mut len: u64,
+    cancel: Option<&AtomicBool>,
+) -> strata_blockio::Result<()> {
+    while len > 0 {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(strata_blockio::Error::Cancelled);
+        }
+        let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
+        pwrite_all_opt(file, offset, &ZERO_CHUNK[..n], cancel)?;
+        offset += n as u64;
+        len -= n as u64;
+    }
+    Ok(())
+}
+
+pub fn blkzeroout_or_write_zeros(
+    file: &File,
+    sector_size: u32,
+    zeroout_supported: &mut bool,
+    mut offset: u64,
+    mut len: u64,
+    cancel: Option<&AtomicBool>,
+) -> strata_blockio::Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(strata_blockio::Error::Cancelled);
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    // Only `BLKZEROOUT` guarantees deterministic zero reads; `BLKDISCARD` can leave stale data.
+    let sector = u64::from(sector_size);
+    if *zeroout_supported && sector > 0 && offset.is_multiple_of(sector) && len.is_multiple_of(sector) {
+        let chunk_cap = (BLKZEROOUT_CHUNK_BYTES / sector).max(1) * sector;
+        while len > 0 {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(strata_blockio::Error::Cancelled);
+            }
+            let step = len.min(chunk_cap);
+            match ioctl_blkzeroout_raw(file.as_fd(), offset, step) {
+                Ok(()) => {
+                    offset += step;
+                    len -= step;
+                }
+                Err(Errno::INTR) => continue,
+                Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL | Errno::NOTTY) => {
+                    *zeroout_supported = false;
+                    break;
+                }
+                Err(e) => return Err(io::Error::from(e).into()),
+            }
+        }
+        if len == 0 {
+            return Ok(());
+        }
+    }
+    write_zeros_opt(file, offset, len, cancel)
 }
 
 pub struct LinuxRawDiskBackend {
@@ -303,8 +441,8 @@ impl LinuxRawDiskBackend {
             canon.display()
         );
 
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").context("reading /proc/self/mountinfo")?;
-        let mounted = parse_mountinfo(&mountinfo, true);
+        let entries = read_mountinfo().context("reading /proc/self/mountinfo")?;
+        let mounted = mounted_set_from_entries(&entries, true);
         let maj = rustix::fs::major(st.st_rdev);
         let min = rustix::fs::minor(st.st_rdev);
         let sys_dev = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
@@ -348,53 +486,19 @@ impl LinuxRawDiskBackend {
         Ok(())
     }
 
-    fn write_zeros(&self, mut offset: u64, mut len: u64) -> strata_blockio::Result<()> {
-        while len > 0 {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(strata_blockio::Error::Cancelled);
-            }
-            let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
-            pwrite_all(&self.file, offset, &ZERO_CHUNK[..n], &self.cancel)?;
-            offset += n as u64;
-            len -= n as u64;
-        }
-        Ok(())
+    fn write_zeros(&self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        write_zeros_opt(&self.file, offset, len, Some(&self.cancel))
     }
 
-    fn discard_or_zero(&mut self, mut offset: u64, mut len: u64) -> strata_blockio::Result<()> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(strata_blockio::Error::Cancelled);
-        }
-        if len == 0 {
-            return Ok(());
-        }
-        // Only `BLKZEROOUT` guarantees deterministic zero reads; `BLKDISCARD` can leave stale data.
-        let sector = u64::from(self.logical_sector_size);
-        if self.zeroout_supported && offset.is_multiple_of(sector) && len.is_multiple_of(sector) {
-            let chunk_cap = (BLKZEROOUT_CHUNK_BYTES / sector).max(1) * sector;
-            while len > 0 {
-                if self.cancel.load(Ordering::Acquire) {
-                    return Err(strata_blockio::Error::Cancelled);
-                }
-                let step = len.min(chunk_cap);
-                match ioctl_blkzeroout(self.file.as_fd(), offset, step) {
-                    Ok(()) => {
-                        offset += step;
-                        len -= step;
-                    }
-                    Err(Errno::INTR) => continue,
-                    Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL | Errno::NOTTY) => {
-                        self.zeroout_supported = false;
-                        break;
-                    }
-                    Err(e) => return Err(io::Error::from(e).into()),
-                }
-            }
-            if len == 0 {
-                return Ok(());
-            }
-        }
-        self.write_zeros(offset, len)
+    fn discard_or_zero(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
+        blkzeroout_or_write_zeros(
+            &self.file,
+            self.logical_sector_size,
+            &mut self.zeroout_supported,
+            offset,
+            len,
+            Some(&self.cancel),
+        )
     }
 }
 
@@ -456,11 +560,11 @@ impl RawDiskBackend for LinuxRawDiskBackend {
         self.flush()?;
         match ioctl_blkrrpart(self.file.as_fd()) {
             Ok(()) => {}
-            Err(Errno::INVAL | Errno::NOTTY) => {
+            Err(e) if matches!(Errno::from_io_error(&e), Some(Errno::INVAL | Errno::NOTTY)) => {
                 log::warn!("BLKRRPART({}) unsupported on target device", self.device_path.display());
             }
             Err(e) => {
-                return Err(io::Error::from(e)).with_context(|| format!("BLKRRPART({})", self.device_path.display()));
+                return Err(e).with_context(|| format!("BLKRRPART({})", self.device_path.display()));
             }
         }
         Ok(())
@@ -603,5 +707,58 @@ mod tests {
         assert_eq!(disks[1].name, "sdb");
         assert_eq!(disks[1].logical_sector_size, 4096);
         assert!(!disks[1].is_boot_medium);
+    }
+
+    #[test]
+    fn parse_mountinfo_unescapes_octal_and_scans_separator_from_field_6() {
+        let sample = "\
+36 1 0:44 /sub\\040dir /tank/my\\040vms\\011tab\\012nl\\134bs rw,noatime - zfs rpool/my\\040vms rw,xattr
+42 1 259:1 / /mnt/a\\040-\\040b rw,relatime shared:1 master:2 - ext4 /dev/nvme0n1p1 rw
+43 1 8:17 / - rw,relatime shared:3 - xfs /dev/sdb1 rw
+";
+        let entries = parse_mountinfo(sample);
+        assert_eq!(entries.len(), 3);
+
+        assert_eq!(entries[0].major, 0);
+        assert_eq!(entries[0].minor, 44);
+        assert_eq!(entries[0].root, "/sub dir");
+        assert_eq!(entries[0].mount_point, PathBuf::from("/tank/my vms\ttab\nnl\\bs"));
+        assert_eq!(entries[0].fs_type, "zfs");
+        assert_eq!(entries[0].mount_source, "rpool/my vms");
+
+        assert_eq!(entries[1].mount_point, PathBuf::from("/mnt/a - b"));
+        assert_eq!(entries[1].fs_type, "ext4");
+        assert_eq!(entries[1].mount_source, "/dev/nvme0n1p1");
+
+        // Literal `-` in field 4 must not confuse the optional-field separator at index >= 6.
+        assert_eq!(entries[2].mount_point, PathBuf::from("-"));
+        assert_eq!(entries[2].fs_type, "xfs");
+        assert_eq!(entries[2].mount_source, "/dev/sdb1");
+
+        // Octal escapes above 0377 stay literal rather than overflowing u8.
+        assert_eq!(unescape_mountinfo(r"/a\040b\400c\777d"), r"/a b\400c\777d");
+    }
+
+    #[test]
+    fn blkzeroout_or_write_zeros_falls_back_on_regular_file_and_honors_cancel() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&[0xABu8; 4096]).unwrap();
+
+        let mut supported = true;
+        blkzeroout_or_write_zeros(&f, 512, &mut supported, 512, 1024, None).unwrap();
+        assert!(!supported, "ENOTTY on regular file must disable BLKZEROOUT sticky flag");
+
+        let mut buf = [0u8; 4096];
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        assert!(buf[..512].iter().all(|&b| b == 0xAB));
+        assert!(buf[512..1536].iter().all(|&b| b == 0));
+        assert!(buf[1536..].iter().all(|&b| b == 0xAB));
+
+        let cancelled = AtomicBool::new(true);
+        let err = blkzeroout_or_write_zeros(&f, 512, &mut supported, 0, 512, Some(&cancelled)).unwrap_err();
+        assert!(matches!(err, strata_blockio::Error::Cancelled));
     }
 }
