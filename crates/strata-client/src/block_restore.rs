@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
-use rustix::fs::{AtFlags, FallocateFlags, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::process::{Gid, Uid};
 use strata_blockio::hash::validate_block_geometry;
 use strata_blockio::pipe::ReadOp;
@@ -18,6 +18,7 @@ use strata_disk::layout::valid_logical_sector_size;
 use strata_disk::linux::{
     blkzeroout_or_write_zeros, ioctl_blkflsbuf, ioctl_blkgetsize64, ioctl_blksszget, read_mountinfo,
 };
+use strata_disk::plan::{file_read_padded_at, sparse_zero_file};
 use strata_proto::BusyBackoff;
 use strata_proto::crypto::Role;
 
@@ -43,55 +44,6 @@ pub struct BlockRestoreOpts {
     pub yes: bool,
     pub full: bool,
     pub state_dir: Option<PathBuf>,
-}
-
-fn pread_padded(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        match rustix::io::pread(file, &mut *buf, offset) {
-            Ok(0) => {
-                buf.fill(0);
-                return Ok(());
-            }
-            Ok(n) => {
-                offset += n as u64;
-                buf = &mut buf[n..];
-            }
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
-fn punch_or_zero(
-    file: &File,
-    is_device: bool,
-    sector_size: u32,
-    zeroout_supported: &mut bool,
-    offset: u64,
-    len: u64,
-) -> strata_blockio::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    if is_device {
-        return blkzeroout_or_write_zeros(file, sector_size, zeroout_supported, offset, len, None);
-    }
-    match rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len) {
-        Ok(()) => return Ok(()),
-        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {}
-        Err(e) => return Err(io::Error::from(e).into()),
-    }
-    static ZEROS: [u8; 65_536] = [0u8; 65_536];
-    let mut pos = offset;
-    let mut rem = len;
-    while rem > 0 {
-        let n = usize::try_from(rem.min(ZEROS.len() as u64)).unwrap_or(ZEROS.len());
-        pwrite_all(file, pos, &ZEROS[..n])?;
-        pos += n as u64;
-        rem -= n as u64;
-    }
-    Ok(())
 }
 
 fn mounted_at(resolved: &Path, rdev: u64) -> Option<PathBuf> {
@@ -320,8 +272,7 @@ impl RestoreTarget for UnixRestoreTarget {
     }
 
     fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        pread_padded(self.file()?, offset, buf)?;
-        Ok(())
+        file_read_padded_at(self.file()?, offset, buf, None)
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
@@ -334,7 +285,11 @@ impl RestoreTarget for UnixRestoreTarget {
             .file
             .as_ref()
             .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("UnixRestoreTarget not prepared")))?;
-        punch_or_zero(file, self.is_device, self.logical_sector_size, &mut self.zeroout_supported, offset, len)
+        if self.is_device {
+            blkzeroout_or_write_zeros(file, self.logical_sector_size, &mut self.zeroout_supported, offset, len, None)
+        } else {
+            sparse_zero_file(file, &mut self.zeroout_supported, offset, len, None)
+        }
     }
 
     fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
