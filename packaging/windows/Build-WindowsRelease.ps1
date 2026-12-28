@@ -168,10 +168,8 @@ function Assert-DllImports {
 }
 
 $targetTriple = 'x86_64-pc-windows-msvc'
-$defaultTargetDir = Join-Path $repoRoot 'target'
-$winreTargetDir = Join-Path $repoRoot 'target-winre'
-$svcReleaseDir = Join-Path (Join-Path $defaultTargetDir $targetTriple) 'release'
-$winreReleaseDir = Join-Path (Join-Path $winreTargetDir $targetTriple) 'release'
+$targetDir = Join-Path $repoRoot 'target'
+$releaseDir = Join-Path (Join-Path $targetDir $targetTriple) 'release'
 
 if (-not $SkipBuild) {
     if ($null -eq (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -180,7 +178,8 @@ if (-not $SkipBuild) {
 
     Push-Location -LiteralPath $repoRoot
     try {
-        # Clear all Cargo rustflags env vars so +crt-static applies exclusively to strata-restore.
+        # Clear inherited Cargo rustflags env vars so nothing overrides +crt-static;
+        # clean Windows 11 VMs lack VCRUNTIME140.dll inbox, so all four binaries link CRT statically.
         $rustFlagsVars = @(
             'RUSTFLAGS',
             'CARGO_ENCODED_RUSTFLAGS',
@@ -195,15 +194,10 @@ if (-not $SkipBuild) {
             foreach ($varName in $rustFlagsVars) {
                 [Environment]::SetEnvironmentVariable($varName, $null, 'Process')
             }
-            Write-Host "Building strata-svc, strata-cli, and strata-ui (--release, $targetTriple, target-dir=$defaultTargetDir)..."
-            Invoke-External -Label 'cargo build (strata-svc, strata-ui)' -Command {
-                & cargo build --release --target $targetTriple --target-dir $defaultTargetDir -p strata-svc -p strata-ui
-            }
-
-            Write-Host "Building strata-restore (--release, +crt-static, target-dir=$winreTargetDir)..."
             [Environment]::SetEnvironmentVariable('RUSTFLAGS', '-C target-feature=+crt-static', 'Process')
-            Invoke-External -Label 'cargo build (strata-restore static WinRE)' -Command {
-                & cargo build --release --target $targetTriple --target-dir $winreTargetDir -p strata-restore
+            Write-Host "Building strata-svc, strata-cli, strata-ui, and strata-restore (--release, +crt-static, $targetTriple, target-dir=$targetDir)..."
+            Invoke-External -Label 'cargo build (strata-svc, strata-ui, strata-restore static CRT)' -Command {
+                & cargo build --release --target $targetTriple --target-dir $targetDir -p strata-svc -p strata-ui -p strata-restore
             }
         } finally {
             foreach ($varName in $rustFlagsVars) {
@@ -215,10 +209,10 @@ if (-not $SkipBuild) {
     }
 }
 
-$svcExe = Join-Path $svcReleaseDir 'strata-svc.exe'
-$cliExe = Join-Path $svcReleaseDir 'strata-cli.exe'
-$uiExe = Join-Path $svcReleaseDir 'strata-ui.exe'
-$restoreExe = Join-Path $winreReleaseDir 'strata-restore.exe'
+$svcExe = Join-Path $releaseDir 'strata-svc.exe'
+$cliExe = Join-Path $releaseDir 'strata-cli.exe'
+$uiExe = Join-Path $releaseDir 'strata-ui.exe'
+$restoreExe = Join-Path $releaseDir 'strata-restore.exe'
 
 foreach ($bin in @($svcExe, $cliExe, $uiExe, $restoreExe)) {
     if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
@@ -228,11 +222,14 @@ foreach ($bin in @($svcExe, $cliExe, $uiExe, $restoreExe)) {
 
 $dumpbinPath = Resolve-DumpbinPath
 
-$session0Forbidden = '^(user32|gdi32|shell32)\.dll$'
-$winreForbidden = '^(vcruntime.*|ucrtbase.*|api-ms-win-crt-.*|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|virtdisk|user32|gdi32|shell32|rpcrt4)\.dll$'
+$crtForbidden = 'vcruntime.*|ucrtbase.*|api-ms-win-crt-.*'
+$uiForbidden = '^(' + $crtForbidden + ')\.dll$'
+$session0Forbidden = '^(' + $crtForbidden + '|user32|gdi32|shell32)\.dll$'
+$winreForbidden = '^(' + $crtForbidden + '|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|virtdisk|user32|gdi32|shell32|rpcrt4)\.dll$'
 
-Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $svcExe -ForbiddenPattern $session0Forbidden -ProfileName 'Session-0'
-Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $cliExe -ForbiddenPattern $session0Forbidden -ProfileName 'CLI'
+Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $svcExe -ForbiddenPattern $session0Forbidden -ProfileName 'Session-0 static'
+Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $cliExe -ForbiddenPattern $session0Forbidden -ProfileName 'CLI static'
+Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $uiExe -ForbiddenPattern $uiForbidden -ProfileName 'UI static'
 Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $restoreExe -ForbiddenPattern $winreForbidden -ProfileName 'WinRE static'
 
 $scriptsSrcDir = Join-Path $PSScriptRoot 'scripts'
@@ -248,7 +245,7 @@ foreach ($scriptName in $driverScriptNames) {
     }
 }
 
-$stageDir = Join-Path $defaultTargetDir 'msi-stage'
+$stageDir = Join-Path $targetDir 'msi-stage'
 $stageScriptsDir = Join-Path $stageDir 'scripts'
 if (Test-Path -LiteralPath $stageDir) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force
@@ -269,7 +266,7 @@ if ($null -eq (Get-Command dotnet -ErrorAction SilentlyContinue)) {
 
 $wixprojPath = Join-Path $PSScriptRoot 'MesaStrata.wixproj'
 $outputName = "MesaStrata-$Version-x64"
-$msiWorkOut = Join-Path (Join-Path $repoRoot 'target') 'msi-out'
+$msiWorkOut = Join-Path $targetDir 'msi-out'
 if (Test-Path -LiteralPath $msiWorkOut) {
     Remove-Item -LiteralPath $msiWorkOut -Recurse -Force
 }
