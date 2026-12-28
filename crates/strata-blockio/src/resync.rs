@@ -21,6 +21,10 @@ pub const DEFAULT_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
 // Emit a 1-entry L1 `HashRange` keepalive well before `strata-netd`'s `DEFAULT_IDLE_TIMEOUT`
 // (15 min) when scanning large zero regions produces no wire round-trips.
 const RESYNC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+// Weight discarded bytes at 1/16 against `checkpoint_bytes` (256 MiB -> 4 GiB of pure discards,
+// matching `BlockStore::MAX_DIRTY_L0 = 65_536` @ 64 KiB) so large TRIM/sparse runs avoid a
+// synchronous ZFS checkpoint every 256 MiB while bounding server dirty-L0 memory.
+const DISCARD_CHECKPOINT_DIVISOR: u64 = 16;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResyncConfig {
@@ -76,7 +80,8 @@ pub trait ResyncSink: BlockWriteSink {
 
 /// Coalesces adjacent changed blocks into `Extent` (`<= MAX_EXTENT_BYTES`) and zero/freed runs
 /// into `Discard` (`<= MAX_DISCARD_BYTES`), routing `HASH_ZERO` blocks to `Discard` and issuing
-/// monotonic `checkpoint(seq)` calls every `checkpoint_bytes`.
+/// monotonic `checkpoint(seq)` calls every `checkpoint_bytes` (with discards weighted 1/16) or
+/// when `keepalive_interval` elapses with uncheckpointed writes.
 ///
 /// Supports both reusable-buffer sparse uploads (`push_block_into` / `push_block`, allocating
 /// the 512 KiB extent buffer lazily on first use) and zero-copy borrowed-window slicing via
@@ -87,6 +92,8 @@ pub struct BlockWriteBatcher<'a, S: BlockWriteSink + ?Sized> {
     checkpoint_bytes: u64,
     bytes_since_cp: u64,
     cp_seq: u64,
+    last_wire_roundtrip: Instant,
+    keepalive_interval: Duration,
     stats: ResyncStats,
     discard_pending: Option<(u64, u64)>,
     extent_buf: Vec<u8>,
@@ -106,6 +113,8 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
             checkpoint_bytes,
             bytes_since_cp: 0,
             cp_seq: 0,
+            last_wire_roundtrip: Instant::now(),
+            keepalive_interval: RESYNC_KEEPALIVE_INTERVAL,
             stats: ResyncStats { total_blocks, ..Default::default() },
             discard_pending: None,
             extent_buf: Vec::new(),
@@ -113,6 +122,15 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
             extent_len: 0,
             extent_hashes: Vec::new(),
         })
+    }
+
+    pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
+        self.keepalive_interval = interval;
+        self
+    }
+
+    pub fn note_wire_roundtrip(&mut self) {
+        self.last_wire_roundtrip = Instant::now();
     }
 
     pub fn sink_mut(&mut self) -> &mut S {
@@ -127,20 +145,42 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
         &mut self.stats
     }
 
+    fn keepalive_elapsed(&self) -> bool {
+        self.checkpoint_bytes > 0 && self.last_wire_roundtrip.elapsed() >= self.keepalive_interval
+    }
+
     fn maybe_checkpoint(&mut self) -> Result<()> {
-        if self.checkpoint_bytes > 0 && self.bytes_since_cp >= self.checkpoint_bytes {
+        if self.checkpoint_bytes == 0 {
+            return Ok(());
+        }
+        let bytes_due = self.bytes_since_cp >= self.checkpoint_bytes;
+        let keepalive_due = self.bytes_since_cp > 0 && self.keepalive_elapsed();
+        if bytes_due || keepalive_due {
             self.cp_seq += 1;
             self.sink.checkpoint(self.cp_seq)?;
             self.stats.checkpoints += 1;
             self.bytes_since_cp = 0;
+            self.last_wire_roundtrip = Instant::now();
         }
         Ok(())
+    }
+
+    pub fn maybe_keepalive(&mut self) -> Result<bool> {
+        if !self.keepalive_elapsed() {
+            return Ok(false);
+        }
+        let prev = self.stats.checkpoints;
+        self.flush()?;
+        if self.stats.checkpoints == prev && self.bytes_since_cp > 0 {
+            self.maybe_checkpoint()?;
+        }
+        Ok(self.stats.checkpoints > prev)
     }
 
     fn record_extent_written(&mut self, blocks: u64, bytes: u64) -> Result<()> {
         self.stats.blocks_sent += blocks;
         self.stats.bytes_sent += bytes;
-        self.bytes_since_cp += bytes;
+        self.bytes_since_cp = self.bytes_since_cp.saturating_add(bytes);
         self.maybe_checkpoint()
     }
 
@@ -170,7 +210,7 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
         if let Some((offset, len)) = self.discard_pending.take() {
             self.sink.discard(offset, len)?;
             self.stats.blocks_discarded += len.div_ceil(self.bs);
-            self.bytes_since_cp += len;
+            self.bytes_since_cp = self.bytes_since_cp.saturating_add((len / DISCARD_CHECKPOINT_DIVISOR).max(1));
             self.maybe_checkpoint()?;
         }
         Ok(())
@@ -208,6 +248,9 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
                     len -= take;
                 }
             }
+        }
+        if self.discard_pending.is_some() && self.keepalive_elapsed() {
+            self.flush_discard()?;
         }
         Ok(())
     }
@@ -250,6 +293,9 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
             }
             self.extent_len += len;
             self.extent_hashes.push(hash);
+            if self.keepalive_elapsed() {
+                self.flush_extent()?;
+            }
             Ok(())
         }
     }
@@ -291,6 +337,9 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
         self.extent_buf[self.extent_len..self.extent_len + data.len()].copy_from_slice(data);
         self.extent_len += data.len();
         self.extent_hashes.push(hash);
+        if self.keepalive_elapsed() {
+            self.flush_extent()?;
+        }
         Ok(())
     }
 
@@ -332,6 +381,10 @@ impl<S: BlockWriteSink + ?Sized> WindowBatcher<'_, '_, S> {
 
     pub fn stats_mut(&mut self) -> &mut ResyncStats {
         self.batcher.stats_mut()
+    }
+
+    pub fn note_wire_roundtrip(&mut self) {
+        self.batcher.note_wire_roundtrip();
     }
 
     pub fn flush_extent(&mut self) -> Result<()> {
@@ -474,6 +527,7 @@ fn resync_with_keepalive(
         let remote_l1: Option<&[[u8; 16]]> = if cfg.server_has_data {
             Some(remote_l1_cache.get_range(win_start_g, g_count, |start, count| {
                 let hashes = batcher.sink_mut().hash_range(1, start, count)?;
+                batcher.note_wire_roundtrip();
                 last_wire_activity = Instant::now();
                 window_wire_activity = true;
                 Ok(hashes)
@@ -524,6 +578,7 @@ fn resync_with_keepalive(
                     win.stats_mut().groups_compared += (run_g_end - run_g_start) as u64;
                     win.stats_mut().l0_queries += 1;
                     let v = win.sink_mut().hash_range(0, win_start_b + b_rel_start as u64, run_b_count as u32)?;
+                    win.note_wire_roundtrip();
                     last_wire_activity = Instant::now();
                     window_wire_activity = true;
                     if v.len() != run_b_count {
@@ -572,6 +627,7 @@ fn resync_with_keepalive(
         // (valid whenever `n_groups >= 1`) if no wire round-trip occurred within `keepalive_interval`.
         if !window_wire_activity && last_wire_activity.elapsed() >= keepalive_interval {
             let _ = batcher.sink_mut().hash_range(1, 0, 1)?;
+            batcher.note_wire_roundtrip();
             last_wire_activity = Instant::now();
         }
         win_start_g = win_end_g;
@@ -894,6 +950,82 @@ mod tests {
         assert_eq!(st.blocks_sent, 10);
         assert_eq!(st.blocks_discarded, (MAX_DISCARD_BYTES / bs_u64) + 2);
         assert_eq!(st.blocks_unchanged, 2000 - st.blocks_sent - st.blocks_discarded);
+
+        // Verify 1/16 discard weighting: at checkpoint_bytes = MAX_DISCARD_BYTES / 16 (4 MiB),
+        // 32 MiB of pure discards must emit 0 checkpoints, while 64 MiB emits exactly 1.
+        let discard_cp_bytes = MAX_DISCARD_BYTES / DISCARD_CHECKPOINT_DIVISOR;
+        let mut wsink = RecSink::default();
+        let mut wb = BlockWriteBatcher::new(&mut wsink, bs, 4096, discard_cp_bytes).unwrap();
+        wb.push_discard(0, MAX_DISCARD_BYTES / 2).unwrap();
+        wb.flush_discard().unwrap();
+        assert!(wb.sink_mut().checkpoints.is_empty(), "32 MiB discard (weight 2 MiB) must not hit 4 MiB checkpoint");
+        wb.push_discard(MAX_DISCARD_BYTES / 2, MAX_DISCARD_BYTES / 2).unwrap();
+        wb.flush_discard().unwrap();
+        assert_eq!(wb.sink_mut().checkpoints, vec![1], "64 MiB discard (weight 4 MiB) must hit exactly 1 checkpoint");
+        // Sub-divisor tail discard still makes nonzero progress (.max(1)).
+        wb.push_discard(MAX_DISCARD_BYTES, 8).unwrap();
+        wb.flush_discard().unwrap();
+        assert_eq!(wb.bytes_since_cp, 1);
+        wb.finish().unwrap();
+        assert_eq!(wsink.checkpoints, vec![1]);
+
+        // Verify elapsed-time keepalive checkpoints: sub-threshold writes trigger a checkpoint
+        // once `keepalive_interval` elapses, `note_wire_roundtrip` suppresses it, and
+        // `checkpoint_bytes == 0` disables it.
+        let mut ksink = RecSink::default();
+        let mut kb = BlockWriteBatcher::new(&mut ksink, bs, 100, DEFAULT_CHECKPOINT_BYTES)
+            .unwrap()
+            .with_keepalive_interval(Duration::from_secs(1));
+        kb.last_wire_roundtrip -= Duration::from_secs(2);
+        // Idle `maybe_keepalive` with no written/pending data emits no empty checkpoint.
+        assert!(!kb.maybe_keepalive().unwrap());
+        assert!(kb.sink_mut().checkpoints.is_empty());
+
+        // `note_wire_roundtrip` resets the clock and suppresses keepalive checkpointing.
+        kb.note_wire_roundtrip();
+        kb.push_discard(0, bs_u64).unwrap();
+        assert!(!kb.maybe_keepalive().unwrap());
+        assert!(kb.sink_mut().checkpoints.is_empty());
+
+        // After interval elapses, `push_discard` flushes and checkpoints even below `checkpoint_bytes`.
+        kb.last_wire_roundtrip -= Duration::from_secs(2);
+        kb.push_discard(bs_u64, bs_u64).unwrap();
+        assert_eq!(kb.sink_mut().checkpoints, vec![1]);
+
+        // After interval elapses, `push_block_into` flushes and checkpoints sub-threshold extents too.
+        kb.last_wire_roundtrip -= Duration::from_secs(2);
+        kb.push_block_into(2 * bs_u64, bs_u, |slot| {
+            slot.fill(0x42);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(kb.sink_mut().checkpoints, vec![1, 2]);
+
+        // `maybe_keepalive` flushes buffered data when elapsed before the next push arrives.
+        kb.push_block_into(3 * bs_u64, bs_u, |slot| {
+            slot.fill(0x43);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(kb.sink_mut().checkpoints, vec![1, 2]);
+        kb.last_wire_roundtrip -= Duration::from_secs(2);
+        assert!(kb.maybe_keepalive().unwrap());
+        assert_eq!(kb.sink_mut().checkpoints, vec![1, 2, 3]);
+        kb.finish().unwrap();
+        assert_eq!(ksink.checkpoints, vec![1, 2, 3]);
+
+        // `checkpoint_bytes == 0` disables elapsed-time checkpoints.
+        let mut zsink = RecSink::default();
+        let mut zb = BlockWriteBatcher::new(&mut zsink, bs, 10, 0).unwrap().with_keepalive_interval(Duration::ZERO);
+        zb.push_discard(0, bs_u64).unwrap();
+        zb.push_block_into(bs_u64, bs_u, |slot| {
+            slot.fill(0x77);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!zb.maybe_keepalive().unwrap());
+        zb.finish().unwrap();
+        assert!(zsink.checkpoints.is_empty());
     }
 
     #[test]
