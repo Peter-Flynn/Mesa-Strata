@@ -16,25 +16,24 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use strata_svc::ipc::SourceRunState;
 use strata_svc::win::{
-    OwnedHandle, SecurityDescriptor, last_os_error, last_win32_error, open_process_token, to_wide,
-    verify_handle_admin_owner, win32_io_error,
+    OwnedHandle, ProcThreadAttrList, SecurityDescriptor, is_win32_error, last_os_error, last_win32_error,
+    open_process_token, system_windows_directory, to_wide, verify_handle_admin_owner, win32_io_error,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Security::{
-    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-    SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenSessionId,
+    EqualSid, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    PSID, SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
+    TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcessId,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
-    PROCESS_CREATE_PROCESS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    CreateMutexW, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcessId, OpenProcess,
+    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, STARTUPINFOEXW, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -68,7 +67,10 @@ pub const ACTIVATE_MESSAGE_NAME: &str = "MesaStrataUiActivate";
 
 const ADMIN_MUTEX_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 const MAX_WIN32_PATH_UTF16: usize = 32_768;
-const MAX_TOKEN_INTEGRITY_BYTES: usize = 4096;
+const MAX_TOKEN_INFO_BYTES: usize = 4096;
+const ADMIN_DASHBOARD_SAME_USER_ERR: &str = "Admin Mode dashboard requires a split-token Administrator desktop session (refusing to hand an Admin auth token across a user-SID boundary). Use the standard dashboard for read-only status and individual UAC actions, or sign in as an Administrator.";
+const _: () =
+    assert!(ADMIN_DASHBOARD_SAME_USER_ERR.is_ascii() && ADMIN_DASHBOARD_SAME_USER_ERR.len() <= MAX_BALLOON_BODY_UTF16);
 
 const TRAY_ICON_ID: u32 = 1;
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -250,83 +252,6 @@ fn copy_wide_trunc(dst: &mut [u16], text: &str) {
     dst[i] = 0;
 }
 
-struct ProcThreadAttrList {
-    // Pointer-aligned backing buffer for `LPPROC_THREAD_ATTRIBUTE_LIST`.
-    buf: Vec<usize>,
-}
-
-impl ProcThreadAttrList {
-    fn new(count: u32) -> anyhow::Result<Self> {
-        let mut size = 0usize;
-        // SAFETY: Sizing query with null buffer returns `ERROR_INSUFFICIENT_BUFFER` and sets `size`.
-        let ok = unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
-        if ok == 0 && last_win32_error() != ERROR_INSUFFICIENT_BUFFER {
-            return Err(last_os_error()).context("InitializeProcThreadAttributeList(size)");
-        }
-        if size == 0 {
-            bail!("InitializeProcThreadAttributeList returned size 0");
-        }
-
-        let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
-        // SAFETY: `buf` is pointer-aligned and holds at least `size` bytes.
-        if unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), count, 0, &mut size) } == 0 {
-            return Err(last_os_error()).context("InitializeProcThreadAttributeList(init)");
-        }
-        Ok(Self { buf })
-    }
-
-    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.buf.as_mut_ptr().cast()
-    }
-
-    /// # Safety
-    ///
-    /// `value` must remain valid, unmoved, and readable for `size` bytes until after
-    /// `CreateProcessW` returns and this `ProcThreadAttrList` is dropped.
-    unsafe fn update(&mut self, attribute: u32, value: *const core::ffi::c_void, size: usize) -> anyhow::Result<()> {
-        // SAFETY: Caller guarantees `value` outlives `self` and matches the ABI of `attribute`.
-        let ok =
-            unsafe { UpdateProcThreadAttribute(self.as_ptr(), 0, attribute as usize, value, size, null_mut(), null()) };
-        if ok == 0 {
-            return Err(last_os_error()).with_context(|| format!("UpdateProcThreadAttribute(0x{attribute:08X})"));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ProcThreadAttrList {
-    fn drop(&mut self) {
-        // SAFETY: `self.buf` was initialized by `InitializeProcThreadAttributeList` and has not been deleted.
-        unsafe {
-            DeleteProcThreadAttributeList(self.as_ptr());
-        }
-    }
-}
-
-fn system_windows_directory() -> anyhow::Result<String> {
-    let mut buf = vec![0u16; 260];
-    loop {
-        // SAFETY: `buf` is writable for `buf.len()` UTF-16 code units.
-        let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
-        if n == 0 {
-            return Err(last_os_error()).context("GetSystemWindowsDirectoryW");
-        }
-        let n_usize = n as usize;
-        if n_usize < buf.len() {
-            let dir =
-                String::from_utf16(&buf[..n_usize]).context("GetSystemWindowsDirectoryW returned invalid UTF-16")?;
-            if dir.is_empty() || dir.contains(['"', '\0']) {
-                bail!("GetSystemWindowsDirectoryW returned invalid directory");
-            }
-            return Ok(dir);
-        }
-        if n_usize >= MAX_WIN32_PATH_UTF16 {
-            bail!("GetSystemWindowsDirectoryW length {n} exceeds path bound");
-        }
-        buf.resize(n_usize + 1, 0);
-    }
-}
-
 fn query_process_image_path(proc_handle: &OwnedHandle) -> anyhow::Result<String> {
     let mut buf = vec![0u16; 260];
     loop {
@@ -345,6 +270,69 @@ fn query_process_image_path(proc_handle: &OwnedHandle) -> anyhow::Result<String>
         }
         return Err(win32_io_error(err)).context("QueryFullProcessImageNameW");
     }
+}
+
+struct TokenUserBuf {
+    // 8-byte aligned backing storage for `TOKEN_USER` and its trailing SID.
+    buf: Vec<u64>,
+}
+
+impl TokenUserBuf {
+    fn query(token: &OwnedHandle) -> anyhow::Result<Self> {
+        let mut needed = 0u32;
+        // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
+        let ok = unsafe { GetTokenInformation(token.as_raw(), TokenUser, null_mut(), 0, &mut needed) };
+        if ok != 0 {
+            bail!("GetTokenInformation(TokenUser) unexpectedly succeeded with zero-length buffer");
+        }
+        let err = last_win32_error();
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return Err(win32_io_error(err)).context("GetTokenInformation(TokenUser, size)");
+        }
+        let needed_usize = needed as usize;
+        if needed_usize < size_of::<TOKEN_USER>() || needed_usize > MAX_TOKEN_INFO_BYTES {
+            bail!("GetTokenInformation(TokenUser) size {needed} out of bounds");
+        }
+
+        let mut buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
+        let buf_bytes = buf.len() * size_of::<u64>();
+        let mut ret_len = 0u32;
+        // SAFETY: `token` is open with `TOKEN_QUERY` and `buf` is 8-byte aligned and writable for `buf_bytes`.
+        let ok = unsafe {
+            GetTokenInformation(token.as_raw(), TokenUser, buf.as_mut_ptr().cast(), buf_bytes as u32, &mut ret_len)
+        };
+        if ok == 0 {
+            return Err(last_os_error()).context("GetTokenInformation(TokenUser)");
+        }
+        if (ret_len as usize) < size_of::<TOKEN_USER>() {
+            bail!("GetTokenInformation(TokenUser) returned truncated payload ({ret_len} bytes)");
+        }
+
+        let user = Self { buf };
+        let sid = user.sid();
+        if sid.is_null() {
+            bail!("TokenUser returned null user SID");
+        }
+        // SAFETY: `sid` points into live `user.buf`.
+        if unsafe { IsValidSid(sid) } == 0 {
+            bail!("TokenUser returned invalid user SID");
+        }
+        Ok(user)
+    }
+
+    fn sid(&self) -> PSID {
+        // SAFETY: `self.buf` is 8-byte aligned (satisfying `TOKEN_USER` alignment) and holds at
+        // least `size_of::<TOKEN_USER>()` bytes initialized by `GetTokenInformation(TokenUser)`.
+        unsafe { (*self.buf.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
+fn tokens_share_user_sid(our_token: &OwnedHandle, shell_token: &OwnedHandle) -> anyhow::Result<bool> {
+    let our_user = TokenUserBuf::query(our_token).context("querying current process TokenUser")?;
+    let shell_user = TokenUserBuf::query(shell_token).context("querying shell process TokenUser")?;
+    // SAFETY: Both `TokenUserBuf` values remain live across `EqualSid` and `TokenUserBuf::query`
+    // validated both `User.Sid` pointers via `IsValidSid`.
+    Ok(unsafe { EqualSid(our_user.sid(), shell_user.sid()) } != 0)
 }
 
 fn token_session_id(token: &OwnedHandle) -> anyhow::Result<u32> {
@@ -381,7 +369,7 @@ fn token_integrity_rid(token: &OwnedHandle) -> anyhow::Result<u32> {
         return Err(win32_io_error(err)).context("GetTokenInformation(TokenIntegrityLevel, size)");
     }
     let needed_usize = needed as usize;
-    if needed_usize < size_of::<TOKEN_MANDATORY_LABEL>() || needed_usize > MAX_TOKEN_INTEGRITY_BYTES {
+    if needed_usize < size_of::<TOKEN_MANDATORY_LABEL>() || needed_usize > MAX_TOKEN_INFO_BYTES {
         bail!("GetTokenInformation(TokenIntegrityLevel) size {needed} out of bounds");
     }
 
@@ -464,20 +452,36 @@ fn open_url_deelevated(url: &str) -> anyhow::Result<()> {
     // SAFETY: Opening the shell process with query + parent-assignment rights; adopted into `OwnedHandle`.
     let raw_shell_proc =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_CREATE_PROCESS, 0, shell_pid) };
+    let open_err = last_win32_error();
     // SAFETY: `OpenProcess` returns null on failure or an owned process handle.
-    let shell_proc = unsafe { OwnedHandle::from_raw(raw_shell_proc) }
-        .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("OpenProcess(shell pid {shell_pid})")))?;
+    let shell_proc = match unsafe { OwnedHandle::from_raw(raw_shell_proc) } {
+        Some(h) => h,
+        None if open_err == ERROR_ACCESS_DENIED => bail!("{ADMIN_DASHBOARD_SAME_USER_ERR}"),
+        None => return Err(win32_io_error(open_err)).context(format!("OpenProcess(shell pid {shell_pid})")),
+    };
 
     let shell_image = query_process_image_path(&shell_proc)?;
     if !shell_image.eq_ignore_ascii_case(&explorer_exe) {
         bail!("refusing de-elevated launch: shell image {shell_image:?} does not match {explorer_exe:?}");
     }
 
-    let shell_token = open_process_token(Some(&shell_proc), TOKEN_QUERY).context("OpenProcessToken(shell)")?;
+    let shell_token = match open_process_token(Some(&shell_proc), TOKEN_QUERY) {
+        Ok(token) => token,
+        Err(err) if is_win32_error(&err, ERROR_ACCESS_DENIED) => bail!("{ADMIN_DASHBOARD_SAME_USER_ERR}"),
+        Err(err) => return Err(err).context("OpenProcessToken(shell)"),
+    };
     let our_session = current_session_id()?;
     let shell_session = token_session_id(&shell_token)?;
     if shell_session != our_session {
         bail!("refusing de-elevated launch: shell session {shell_session} differs from current session {our_session}");
+    }
+
+    // Same-user split-token UAC shares an identical `TokenUser` SID; cross-user Over-the-Shoulder
+    // UAC runs Explorer under a different user and must fail closed instead of handing an Admin
+    // launch token across a user-SID boundary.
+    let our_token = open_process_token(None, TOKEN_QUERY).context("OpenProcessToken(current process)")?;
+    if !tokens_share_user_sid(&our_token, &shell_token)? {
+        bail!("{ADMIN_DASHBOARD_SAME_USER_ERR}");
     }
 
     let shell_il = token_integrity_rid(&shell_token)?;
