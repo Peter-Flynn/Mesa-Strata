@@ -33,7 +33,7 @@ use strata_proto::crypto::{
     Ed25519PublicKey, Ed25519Seed, Role, TlsEkm, client_auth_message, is_valid_tls13_server_verify,
 };
 use strata_proto::fault;
-use strata_proto::local::{ConnPermit, ConnSemaphore, LocalListener, LocalSock};
+use strata_proto::local::{ConnPermit, ConnSemaphore, LocalListener, LocalSock, Received};
 use strata_proto::msg::{
     BlockGeometry, ErrorCode, MAX_LAYOUT_BYTES, PROTOCOL_VERSION, RejectReason, ResumePoint, SourceInfo, SourceKind,
 };
@@ -1872,35 +1872,40 @@ impl Conn {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let req = ZReq::decode(&rcv.msg)?;
-            let was_authed = self.authed.is_some();
-            let replies = match self.handle(req, rcv.fds) {
-                Ok(r) | Err(HandleErr::Reply(r)) => r,
-                Err(HandleErr::Revoked) => {
-                    let _ = self.send(ZResp::error(ErrorCode::Forbidden, "restore token revoked"), None);
-                    anyhow::bail!("restore token revoked");
-                }
-                Err(HandleErr::Fatal(msg)) => {
-                    let _ = self.send(ZResp::error(ErrorCode::BadRequest, msg.clone()), None);
-                    anyhow::bail!("protocol violation: {msg}");
-                }
-            };
-            if self.is_ephemeral_revoked() {
-                drop(replies);
-                self.abort_restore();
-                self.clear_ro_clones();
-                let resp = if was_authed {
-                    ZResp::error(ErrorCode::Forbidden, "restore token revoked")
-                } else {
-                    ZResp::Reject { reason: RejectReason::AuthFailed }
-                };
-                let _ = self.send(resp, None);
+            self.dispatch_received(rcv)?;
+            last_activity = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn dispatch_received(&mut self, rcv: Received) -> anyhow::Result<()> {
+        let req = ZReq::decode(&rcv.msg)?;
+        let was_authed = self.authed.is_some();
+        let replies = match self.handle(req, rcv.fds) {
+            Ok(r) | Err(HandleErr::Reply(r)) => r,
+            Err(HandleErr::Revoked) => {
+                let _ = self.send(ZResp::error(ErrorCode::Forbidden, "restore token revoked"), None);
                 anyhow::bail!("restore token revoked");
             }
-            for (resp, fd) in replies {
-                self.send(resp, fd)?;
+            Err(HandleErr::Fatal(msg)) => {
+                let _ = self.send(ZResp::error(ErrorCode::BadRequest, msg.clone()), None);
+                anyhow::bail!("protocol violation: {msg}");
             }
-            last_activity = Instant::now();
+        };
+        if self.is_ephemeral_revoked() {
+            drop(replies);
+            self.abort_restore();
+            self.clear_ro_clones();
+            let resp = if was_authed {
+                ZResp::error(ErrorCode::Forbidden, "restore token revoked")
+            } else {
+                ZResp::Reject { reason: RejectReason::AuthFailed }
+            };
+            let _ = self.send(resp, None);
+            anyhow::bail!("restore token revoked");
+        }
+        for (resp, fd) in replies {
+            self.send(resp, fd)?;
         }
         Ok(())
     }
@@ -6293,7 +6298,8 @@ mod tests {
         drop(retry);
         retry_t.join().unwrap();
 
-        // Register a fresh token at the new epoch; test direct epoch-mismatch Forbidden reply on RPC.
+        // Register a fresh token at the new epoch; drive Conn::dispatch_received synchronously to
+        // exercise Conn::handle's Forbidden reply without racing Conn::run's top-of-loop check.
         let tok_a2 = Ed25519Seed::generate();
         assert_eq!(
             admin_rpc(
@@ -6302,21 +6308,51 @@ mod tests {
             ),
             ZResp::Ok
         );
-        let (eph_a2, eph_a2_t) = spawn_conn(&srv);
+        let (eph_a2, eph_a2_srv) = LocalSock::pair().unwrap();
+        let mut eph_a2_conn = Conn::new(srv.clone(), eph_a2_srv);
+        let sync_rpc = |conn: &mut Conn, req: &ZReq| -> anyhow::Result<ZResp> {
+            eph_a2.send(&req.encode().unwrap(), &[]).unwrap();
+            let rcv = conn.sock.recv().unwrap().unwrap();
+            let res = conn.dispatch_received(rcv);
+            let resp = ZResp::decode(&eph_a2.recv().unwrap().unwrap().msg).unwrap();
+            res.map(|()| resp)
+        };
+        let ZResp::ServerKey { pubkey: spk } = sync_rpc(&mut eph_a2_conn, &ZReq::GetServerKey).unwrap() else {
+            panic!("ServerKey");
+        };
+        let ZResp::Challenge { nonce } = sync_rpc(&mut eph_a2_conn, &ZReq::Challenge).unwrap() else {
+            panic!("Challenge");
+        };
+        let ekm = TlsEkm([0x33; 32]);
+        let msg = client_auth_message(&Ed25519PublicKey(spk), &ekm, &nonce);
+        let sig = tok_a2.sign(msg.as_slice());
         assert_eq!(
-            auth_on_sock(&eph_a2, "client_a", &tok_a2),
+            sync_rpc(
+                &mut eph_a2_conn,
+                &ZReq::VerifyClient {
+                    version: 1,
+                    client: "client_a".into(),
+                    tls_ekm: ekm,
+                    pubkey: tok_a2.public_key().0,
+                    sig,
+                },
+            )
+            .unwrap(),
             ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
         );
-        assert_eq!(rpc(&eph_a2, &ZReq::ListSources), ZResp::ListEnd);
-        // Bump epoch without shutting down the socket first to exercise Conn::handle's Forbidden path.
+        assert_eq!(sync_rpc(&mut eph_a2_conn, &ZReq::ListSources).unwrap(), ZResp::ListEnd);
         srv.auth.lock().unwrap().revoke_restore_tokens("client_a");
-        let resp = rpc(&eph_a2, &ZReq::ListSources);
+        eph_a2.send(&ZReq::ListSources.encode().unwrap(), &[]).unwrap();
+        let rcv = eph_a2_conn.sock.recv().unwrap().unwrap();
+        let err = eph_a2_conn.dispatch_received(rcv).unwrap_err();
+        assert!(err.to_string().contains("revoked"), "expected revoked error, got {err}");
+        let resp = ZResp::decode(&eph_a2.recv().unwrap().unwrap().msg).unwrap();
         assert!(
             matches!(resp, ZResp::Error { code: ErrorCode::Forbidden, ref message } if message.contains("revoked")),
             "expected Forbidden revoked error, got {resp:?}"
         );
-        eph_a2_t.join().unwrap();
-        drop(eph_a2);
+        eph_a2_conn.cleanup();
+        drop((eph_a2_conn, eph_a2));
 
         // Live ephemeral sessions survive natural token TTL expiry (long WinRE restores), yet explicit
         // revocation after expiry still advances the epoch and terminates the session immediately.
@@ -6324,7 +6360,7 @@ mod tests {
         assert_eq!(
             admin_rpc(
                 &srv,
-                &ZReq::RegisterRestoreToken { client: "client_a".into(), pubkey: tok_a3.public_key().0, ttl_secs: 1 },
+                &ZReq::RegisterRestoreToken { client: "client_a".into(), pubkey: tok_a3.public_key().0, ttl_secs: 60 },
             ),
             ZResp::Ok
         );
@@ -6337,7 +6373,7 @@ mod tests {
         assert!(!srv.auth.lock().unwrap().has_restore_token(
             "client_a",
             tok_a3.public_key(),
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(120),
         ));
         assert_eq!(rpc(&eph_a3, &ZReq::ListSources), ZResp::ListEnd);
         let t1 = Instant::now();
