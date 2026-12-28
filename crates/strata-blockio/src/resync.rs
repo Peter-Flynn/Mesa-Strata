@@ -124,7 +124,8 @@ impl<'a, S: BlockWriteSink + ?Sized> BlockWriteBatcher<'a, S> {
         })
     }
 
-    pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
+    #[cfg(test)]
+    fn with_keepalive_interval(mut self, interval: Duration) -> Self {
         self.keepalive_interval = interval;
         self
     }

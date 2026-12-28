@@ -828,6 +828,7 @@ in
         assert client.succeed("systemctl show -p RuntimeDirectoryPreserve --value strata-open.service").strip() == "yes"
         assert client.succeed("stat -c '%U:%G %a' /run/strata-open").strip() == "root:root 700"
         assert client.succeed("systemctl show -p LoadCredential --value strata-client-net@0.service").strip() == ""
+        assert client.succeed("systemctl show -p Nice --value strata-client-net@0.service").strip() == "10"
 
     with subtest("wrong key and wrong server pin fail without lockout, rotation works, RestoreOnly enforced"):
         client.succeed("strata-server keygen --out /tmp/bad.key")

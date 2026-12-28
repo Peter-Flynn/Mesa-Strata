@@ -43,7 +43,8 @@ impl Real {
         Real { zfs: zfs.into(), zpool: PathBuf::from("zpool") }
     }
 
-    pub fn with_zpool(mut self, zpool: impl Into<PathBuf>) -> Real {
+    #[cfg(test)]
+    fn with_zpool(mut self, zpool: impl Into<PathBuf>) -> Real {
         self.zpool = zpool.into();
         self
     }

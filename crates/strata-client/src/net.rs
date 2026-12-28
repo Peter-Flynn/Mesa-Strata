@@ -845,7 +845,8 @@ impl NetClient {
         NetClient { sock, role: OnceLock::new(), retry_scale: 1.0 }
     }
 
-    pub fn with_retry_scale(mut self, retry_scale: f64) -> Self {
+    #[cfg(test)]
+    fn with_retry_scale(mut self, retry_scale: f64) -> Self {
         self.retry_scale = retry_scale;
         self
     }

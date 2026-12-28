@@ -276,7 +276,8 @@ impl RestoreToken {
         Self(raw)
     }
 
-    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+    #[cfg(test)]
+    fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
     }
 

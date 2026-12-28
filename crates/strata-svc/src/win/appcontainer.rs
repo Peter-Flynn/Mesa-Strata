@@ -33,7 +33,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_UILIMIT_ALL, SE_GROUP_ENABLED};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
@@ -336,7 +336,7 @@ impl Drop for NetChildHandle {
     }
 }
 
-pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
+pub fn spawn_net_child(low_priority: bool) -> anyhow::Result<NetChildHandle> {
     {
         let proc_token = strata_disk::win::raw_io::open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)
             .context("OpenProcessToken(current) for AppContainer launch privileges")?;
@@ -429,6 +429,13 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
         si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         si.lpAttributeList = attr_list.as_ptr();
         let mut pi = PROCESS_INFORMATION::default();
+        // CPU priority only (`BELOW_NORMAL_PRIORITY_CLASS`): avoids `PROCESS_MODE_BACKGROUND_BEGIN`
+        // I/O starvation while keeping backup compression/TLS work below interactive foreground tasks.
+        let mut creation_flags =
+            CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        if low_priority {
+            creation_flags |= BELOW_NORMAL_PRIORITY_CLASS;
+        }
 
         // SAFETY: `h_ls` is a valid primary token, `exe_w`/`cmdline_w`/`cwd_w` are NUL-terminated UTF-16
         // (`cmdline_w` mutable as required by Win32), `env_block` is a valid Unicode environment,
@@ -441,7 +448,7 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
                 null(),
                 null(),
                 1,
-                CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                creation_flags,
                 env_block.as_ptr(),
                 cwd_w.as_ptr(),
                 &si.StartupInfo,
@@ -485,16 +492,18 @@ pub fn spawn_net_child() -> anyhow::Result<NetChildHandle> {
     Ok(NetChildHandle { process, job: Some(job), ctl: Some(ctl_server), data: Some(data_server), cancel: None })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn with_net_session<T>(
     server: &str,
     server_pubkey: Ed25519PublicKey,
     client: &str,
     compression: Compression,
     auth: &ClientAuth,
+    low_priority: bool,
     cancel: Arc<AtomicBool>,
     f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let mut child = spawn_net_child()?.with_cancel(Arc::clone(&cancel));
+    let mut child = spawn_net_child(low_priority)?.with_cancel(Arc::clone(&cancel));
     let (ctl, data) = child.pipes_mut();
     let mut session =
         NetSession::connect(DynPipe(ctl), DynPipe(data), server, server_pubkey, client, compression, auth)?;

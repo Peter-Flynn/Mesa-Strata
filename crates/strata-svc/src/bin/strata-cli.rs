@@ -427,6 +427,7 @@ fn with_direct_session<T>(
             &conn.client,
             conn.compression,
             &conn.auth,
+            false,
             cancel,
             f,
         );

@@ -780,7 +780,12 @@ pub fn open_regular_target_file(path: &Path, create: bool) -> io::Result<File> {
     Ok(File::from(handle))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn open_regular_target_file(path: &Path, create: bool) -> io::Result<File> {
+    crate::linux::open_regular_target_file(path, create)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn open_regular_target_file(path: &Path, create: bool) -> io::Result<File> {
     use std::fs::OpenOptions;
 
@@ -798,17 +803,14 @@ pub fn open_regular_target_file(path: &Path, create: bool) -> io::Result<File> {
         if create {
             opts.mode(0o600);
         }
-        #[cfg(target_os = "linux")]
-        opts.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing symlink target {}", path.display()),
-        ));
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing symlink target {}", path.display()),
+            ));
+        }
     }
     let f = opts.open(path)?;
     if !f.metadata()?.file_type().is_file() {

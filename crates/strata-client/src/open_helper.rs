@@ -7,12 +7,11 @@
 //! copies), passes 1 RO fd over `SCM_RIGHTS`, and holds the connection open until the client
 //! closes it so `CaptureGuard::drop` unconditionally unmounts and destroys temporary snapshots.
 
-use std::collections::{HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -23,7 +22,10 @@ use rustix::fs::{AtFlags, FileType, MemfdFlags, Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use strata_blockio::store::AlignedBuf;
-use strata_disk::linux::{MountEntry, ioctl_blkflsbuf, ioctl_blkgetsize64, read_mountinfo};
+use strata_disk::linux::{
+    MountEntry, ResolvedPath, WalkOpts, check_trusted_dir_stat, clear_nonblock, ioctl_blkflsbuf, ioctl_blkgetsize64,
+    read_mountinfo, resolve_path_nofollow,
+};
 use strata_proto::fs::clean_tool_command;
 pub use strata_proto::fs::{ZFS_SUPER_MAGIC, lookup_user};
 use strata_proto::local::{
@@ -54,8 +56,6 @@ const FIFREEZE_FORBIDDEN_PREFIXES: &[&str] = &["/var", "/run", "/etc", "/usr"];
 const OPEN_MOUNT_ROOT: &str = "/run/strata-open";
 const OPEN_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OPEN_CONNS: usize = 32;
-// Linux `SYMLOOP_MAX` / `MAXSYMLINKS` (40).
-const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStatMeta {
@@ -182,14 +182,6 @@ impl OpenResp {
         d.finish()?;
         Ok(r)
     }
-}
-
-pub(crate) fn clear_nonblock(fd: BorrowedFd<'_>) -> io::Result<()> {
-    let fl = rustix::fs::fcntl_getfl(fd).map_err(io::Error::from)?;
-    if fl.contains(OFlags::NONBLOCK) {
-        rustix::fs::fcntl_setfl(fd, fl - OFlags::NONBLOCK).map_err(io::Error::from)?;
-    }
-    Ok(())
 }
 
 fn pwrite_sparse_blocks(out: &File, base_offset: u64, data: &[u8]) -> io::Result<()> {
@@ -377,18 +369,6 @@ impl Drop for MountGuard {
         // Strictly non-recursive remove_dir so a failed unmount can never recurse into mounted data.
         let _ = std::fs::remove_dir(&self.path);
     }
-}
-
-fn check_trusted_dir_stat_uid(fd: BorrowedFd<'_>, path: &Path, expected_uid: u32) -> anyhow::Result<()> {
-    let st = rustix::fs::fstat(fd).map_err(io::Error::from)?;
-    if st.st_uid != expected_uid || (st.st_mode & 0o022) != 0 {
-        bail!("refusing untrusted directory {} (uid={}, mode={:04o})", path.display(), st.st_uid, st.st_mode & 0o7777);
-    }
-    Ok(())
-}
-
-fn check_trusted_dir_stat(fd: BorrowedFd<'_>, path: &Path) -> anyhow::Result<()> {
-    check_trusted_dir_stat_uid(fd, path, 0)
 }
 
 fn open_trusted_root_dir(path: &Path) -> anyhow::Result<OwnedFd> {
@@ -1142,277 +1122,6 @@ fn capture_live_device(
     })
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct WalkOpts {
-    pub allow_relative: bool,
-    pub create_parents: bool,
-    pub follow_trusted_leaf_symlink: bool,
-}
-
-pub(crate) struct ResolvedPath {
-    pub parent_fd: OwnedFd,
-    pub leaf: OsString,
-    pub resolved: PathBuf,
-    pub followed_leaf_symlink: bool,
-}
-
-enum WalkComp {
-    Root,
-    Parent,
-    Normal(OsString),
-}
-
-fn check_trusted_ancestor_chain(
-    root_fd: BorrowedFd<'_>,
-    stack: &[(OsString, OwnedFd)],
-    expected_uid: u32,
-) -> anyhow::Result<()> {
-    let mut cur_path = PathBuf::from("/");
-    check_trusted_dir_stat_uid(root_fd, &cur_path, expected_uid)?;
-    for (seg, fd) in stack {
-        cur_path.push(seg);
-        check_trusted_dir_stat_uid(fd.as_fd(), &cur_path, expected_uid)?;
-    }
-    Ok(())
-}
-
-fn normalize_input_segs(path: &Path, allow_relative: bool) -> anyhow::Result<Vec<OsString>> {
-    let raw = path.as_os_str().as_bytes();
-    if raw.is_empty() {
-        bail!("path must not be empty");
-    }
-    if raw.contains(&0) {
-        bail!("path {} contains NUL byte", path.display());
-    }
-    if raw == b"." || raw.ends_with(b"/") || raw.ends_with(b"/.") {
-        bail!("path {} must name a file, not a directory", path.display());
-    }
-    if !path.is_absolute() && !allow_relative {
-        bail!("path {} must be absolute", path.display());
-    }
-    let mut input_segs = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(s) => input_segs.push(s.to_os_string()),
-            Component::ParentDir | Component::Prefix(_) => {
-                bail!("refusing non-normalized path component in {}", path.display());
-            }
-        }
-    }
-    if input_segs.is_empty() {
-        bail!("path {} has no file name", path.display());
-    }
-    let mut segs = Vec::new();
-    if !path.is_absolute() {
-        let cwd = std::env::current_dir().context("determining current working directory")?;
-        if cwd.as_os_str().as_bytes().contains(&0) || !cwd.is_absolute() {
-            bail!("invalid current working directory {}", cwd.display());
-        }
-        for c in cwd.components() {
-            match c {
-                Component::RootDir | Component::CurDir => {}
-                Component::Normal(s) => segs.push(s.to_os_string()),
-                Component::ParentDir | Component::Prefix(_) => {
-                    bail!("refusing non-normalized current working directory {}", cwd.display());
-                }
-            }
-        }
-    }
-    segs.extend(input_segs);
-    Ok(segs)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expand_trusted_symlink(
-    root_fd: BorrowedFd<'_>,
-    stack: &[(OsString, OwnedFd)],
-    seg: &OsStr,
-    link_st: &rustix::fs::Stat,
-    orig_path: &Path,
-    trusted_uid: u32,
-    is_leaf: bool,
-    hops: &mut usize,
-    pending: &mut VecDeque<WalkComp>,
-) -> anyhow::Result<()> {
-    let kind = if is_leaf { "leaf" } else { "component" };
-    if link_st.st_uid != trusted_uid {
-        bail!(
-            "refusing symlink {kind} {:?} owned by uid {} while resolving {}",
-            seg,
-            link_st.st_uid,
-            orig_path.display()
-        );
-    }
-    // Every ancestor from `/` through `cur_fd` must be root-owned and non-group/world-writable;
-    // checking only `cur_fd` would allow a root-owned dir/symlink inside a user- or world-writable parent.
-    check_trusted_ancestor_chain(root_fd, stack, trusted_uid)
-        .with_context(|| format!("refusing symlink {kind} {:?} while resolving {}", seg, orig_path.display()))?;
-    *hops += 1;
-    if *hops > MAX_SYMLINK_HOPS {
-        bail!("too many levels of symbolic links resolving {}", orig_path.display());
-    }
-    let cur_fd = stack.last().map_or(root_fd, |(_, fd)| fd.as_fd());
-    let target = rustix::fs::readlinkat(cur_fd, seg, Vec::new())
-        .map_err(io::Error::from)
-        .with_context(|| format!("reading symlink {:?} in {}", seg, orig_path.display()))?;
-    let target_bytes = target.as_bytes();
-    if target_bytes.is_empty() {
-        bail!("empty symlink target for {:?} in {}", seg, orig_path.display());
-    }
-    if is_leaf && (target_bytes == b"." || target_bytes.ends_with(b"/") || target_bytes.ends_with(b"/.")) {
-        bail!("symlink leaf {:?} in {} points to a directory", seg, orig_path.display());
-    }
-    let target_path = Path::new(OsStr::from_bytes(target_bytes));
-    let mut expanded = Vec::new();
-    for tc in target_path.components() {
-        match tc {
-            Component::RootDir => expanded.push(WalkComp::Root),
-            Component::CurDir => {}
-            Component::ParentDir => expanded.push(WalkComp::Parent),
-            Component::Normal(s) => expanded.push(WalkComp::Normal(s.to_os_string())),
-            Component::Prefix(_) => bail!("invalid symlink target in {}", orig_path.display()),
-        }
-    }
-    if is_leaf && !matches!(expanded.last(), Some(WalkComp::Normal(_))) {
-        bail!("symlink leaf {:?} in {} has no file name", seg, orig_path.display());
-    }
-    for tc in expanded.into_iter().rev() {
-        pending.push_front(tc);
-    }
-    Ok(())
-}
-
-// Walks `segs` from `root_fd` component-by-component with `O_NOFOLLOW`, permitting symlink
-// expansion ONLY when `link_st.st_uid == trusted_uid` AND every ancestor from `root_fd`
-// through `cur_fd` passes `check_trusted_dir_stat_uid`. Non-symlink user directories are
-// traversed normally without requiring root ownership.
-fn walk_from_root(
-    root_fd: OwnedFd,
-    segs: Vec<OsString>,
-    orig_path: &Path,
-    opts: WalkOpts,
-    allow_missing_parent: bool,
-    trusted_uid: u32,
-) -> anyhow::Result<Option<ResolvedPath>> {
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut stack: Vec<(OsString, OwnedFd)> = Vec::new();
-    let mut pending: VecDeque<WalkComp> = segs.into_iter().map(WalkComp::Normal).collect();
-    let mut hops = 0usize;
-    let mut followed_leaf_symlink = false;
-
-    while let Some(comp) = pending.pop_front() {
-        match comp {
-            WalkComp::Root => stack.clear(),
-            WalkComp::Parent => {
-                stack.pop();
-            }
-            WalkComp::Normal(seg) => {
-                let cur_fd = stack.last().map_or(root_fd.as_fd(), |(_, fd)| fd.as_fd());
-                if pending.is_empty() {
-                    if opts.follow_trusted_leaf_symlink {
-                        match rustix::fs::statat(cur_fd, &seg, AtFlags::SYMLINK_NOFOLLOW) {
-                            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
-                                expand_trusted_symlink(
-                                    root_fd.as_fd(),
-                                    &stack,
-                                    &seg,
-                                    &st,
-                                    orig_path,
-                                    trusted_uid,
-                                    true,
-                                    &mut hops,
-                                    &mut pending,
-                                )?;
-                                followed_leaf_symlink = true;
-                                continue;
-                            }
-                            Ok(_) | Err(Errno::NOENT) => {}
-                            Err(e) => {
-                                return Err(io::Error::from(e)).with_context(|| {
-                                    format!("stat {:?} while resolving {}", seg, orig_path.display())
-                                });
-                            }
-                        }
-                    }
-                    let mut resolved = PathBuf::from("/");
-                    for (s, _) in &stack {
-                        resolved.push(s);
-                    }
-                    resolved.push(&seg);
-                    let parent_fd = match stack.pop() {
-                        Some((_, fd)) => fd,
-                        None => root_fd,
-                    };
-                    return Ok(Some(ResolvedPath { parent_fd, leaf: seg, resolved, followed_leaf_symlink }));
-                }
-
-                let open_res = match rustix::fs::openat(cur_fd, &seg, dir_flags, Mode::empty()) {
-                    Err(Errno::NOENT) if opts.create_parents => {
-                        match rustix::fs::mkdirat(cur_fd, &seg, Mode::from_raw_mode(0o755)) {
-                            Ok(()) | Err(Errno::EXIST) => {}
-                            Err(e) => {
-                                return Err(io::Error::from(e)).with_context(|| {
-                                    format!("creating directory {:?} while resolving {}", seg, orig_path.display())
-                                });
-                            }
-                        }
-                        rustix::fs::openat(cur_fd, &seg, dir_flags, Mode::empty())
-                    }
-                    other => other,
-                };
-                match open_res {
-                    Ok(next_fd) => stack.push((seg, next_fd)),
-                    Err(Errno::NOENT) if allow_missing_parent => return Ok(None),
-                    Err(Errno::LOOP | Errno::NOTDIR) => {
-                        let link_st = rustix::fs::statat(cur_fd, &seg, AtFlags::SYMLINK_NOFOLLOW)
-                            .map_err(io::Error::from)
-                            .with_context(|| format!("stat {:?} while resolving {}", seg, orig_path.display()))?;
-                        if FileType::from_raw_mode(link_st.st_mode) != FileType::Symlink {
-                            bail!("{:?} in {} is not a directory", seg, orig_path.display());
-                        }
-                        expand_trusted_symlink(
-                            root_fd.as_fd(),
-                            &stack,
-                            &seg,
-                            &link_st,
-                            orig_path,
-                            trusted_uid,
-                            false,
-                            &mut hops,
-                            &mut pending,
-                        )?;
-                    }
-                    Err(e) => {
-                        return Err(io::Error::from(e))
-                            .with_context(|| format!("traversing {:?} while resolving {}", seg, orig_path.display()));
-                    }
-                }
-            }
-        }
-    }
-    bail!("path {} has no file name", orig_path.display())
-}
-
-fn open_root_dir() -> anyhow::Result<OwnedFd> {
-    rustix::fs::open("/", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-        .map_err(io::Error::from)
-        .context("opening /")
-}
-
-pub(crate) fn probe_path_nofollow(path: &Path, opts: WalkOpts) -> anyhow::Result<Option<ResolvedPath>> {
-    let segs = normalize_input_segs(path, opts.allow_relative)?;
-    let root_fd = open_root_dir()?;
-    walk_from_root(root_fd, segs, path, opts, true, 0)
-}
-
-pub(crate) fn resolve_path_nofollow(path: &Path, opts: WalkOpts) -> anyhow::Result<ResolvedPath> {
-    let segs = normalize_input_segs(path, opts.allow_relative)?;
-    let root_fd = open_root_dir()?;
-    walk_from_root(root_fd, segs, path, opts, false, 0)?
-        .with_context(|| format!("parent directory missing for {}", path.display()))
-}
-
 fn open_regular_leaf_ro(
     resolved: ResolvedPath,
     orig_path: &Path,
@@ -2007,6 +1716,7 @@ rpool/vms@strata-file-zz
 
     #[test]
     fn open_live_file_blocks_leaf_and_untrusted_intermediate_symlinks() {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2035,12 +1745,6 @@ rpool/vms@strata-file-zz
         assert!(open_live_file(&sub.join("../outside/secret.img")).is_err(), ".. must be rejected");
         assert!(open_live_file(Path::new("relative/disk.img")).is_err(), "relative path must be rejected");
         assert!(open_live_file(Path::new(OsStr::from_bytes(b"/tmp/bad\0name"))).is_err(), "NUL byte must be rejected");
-        assert!(normalize_input_segs(Path::new("."), true).is_err());
-        assert!(normalize_input_segs(Path::new("a/"), true).is_err());
-        assert!(normalize_input_segs(Path::new("a/."), true).is_err());
-        assert!(normalize_input_segs(Path::new("../x.img"), true).is_err());
-        let rel_segs = normalize_input_segs(Path::new("./sub/out.img"), true).unwrap();
-        assert_eq!(rel_segs.last().map(OsString::as_os_str), Some(OsStr::new("out.img")));
         if std::fs::symlink_metadata("/bin").is_ok_and(|m| m.file_type().is_symlink())
             && rustix::fs::stat("/").is_ok_and(|st| st.st_uid == 0 && (st.st_mode & 0o022) == 0)
             && Path::new("/bin/true").is_file()
@@ -2054,70 +1758,6 @@ rpool/vms@strata-file-zz
         assert!(p.is_dir());
         drop(guard);
         assert!(!p.exists(), "MountGuard::drop must remove empty mount dir");
-    }
-
-    #[test]
-    fn open_live_file_nofollow_enforces_full_ancestor_trust_chain() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let dir = tempfile::tempdir().unwrap();
-        let sim_root = dir.path().join("root");
-        let target_dir = sim_root.join("target");
-        let trusted_parent = sim_root.join("trusted_anc/tight_parent");
-        let world_anc = sim_root.join("world_anc");
-        let world_parent = world_anc.join("tight_parent");
-        let group_anc = sim_root.join("group_anc");
-        let group_parent = group_anc.join("tight_parent");
-        for d in [&target_dir, &trusted_parent, &world_parent, &group_parent] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        std::fs::write(target_dir.join("disk.img"), b"ok").unwrap();
-        std::fs::write(world_parent.join("plain.img"), b"plain").unwrap();
-        symlink("/target", trusted_parent.join("link")).unwrap();
-        symlink("/target/disk.img", trusted_parent.join("leaf_link")).unwrap();
-        symlink("/target", world_parent.join("link")).unwrap();
-        symlink("/target", group_parent.join("link")).unwrap();
-
-        for d in [&sim_root, &target_dir, &sim_root.join("trusted_anc"), &trusted_parent, &world_parent, &group_parent]
-        {
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        std::fs::set_permissions(&world_anc, std::fs::Permissions::from_mode(0o777)).unwrap();
-        std::fs::set_permissions(&group_anc, std::fs::Permissions::from_mode(0o775)).unwrap();
-
-        let my_uid = rustix::process::geteuid().as_raw();
-        let open_under_sim = |p: &str| -> anyhow::Result<PathBuf> {
-            let root_fd = rustix::fs::open(
-                &sim_root,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(io::Error::from)?;
-            let path = Path::new(p);
-            let segs = normalize_input_segs(path, false)?;
-            let resolved = walk_from_root(root_fd, segs, path, WalkOpts::default(), false, my_uid)?.unwrap();
-            let (_fd, _st, out) = open_regular_leaf_ro(resolved, path)?;
-            Ok(out)
-        };
-
-        assert_eq!(
-            open_under_sim("/trusted_anc/tight_parent/link/disk.img").unwrap(),
-            PathBuf::from("/target/disk.img")
-        );
-        // Even though `tight_parent` is 0755 and owned by `trusted_uid`, a writable ancestor blocks symlink expansion.
-        let err = open_under_sim("/world_anc/tight_parent/link/disk.img").unwrap_err();
-        assert!(format!("{err:#}").contains("refusing untrusted directory /world_anc"), "{err:#}");
-        let err = open_under_sim("/group_anc/tight_parent/link/disk.img").unwrap_err();
-        assert!(format!("{err:#}").contains("refusing untrusted directory /group_anc"), "{err:#}");
-        // Normal non-symlink files inside writable user directories remain allowed.
-        assert_eq!(
-            open_under_sim("/world_anc/tight_parent/plain.img").unwrap(),
-            PathBuf::from("/world_anc/tight_parent/plain.img")
-        );
-        // Leaf symlinks are always rejected for regular files even inside a fully trusted chain.
-        assert!(open_under_sim("/trusted_anc/tight_parent/leaf_link").is_err());
-        // Real root-anchored walker also rejects the symlink under /tmp (1777) / user dirs.
-        assert!(open_live_file_nofollow(&world_parent.join("link/disk.img")).is_err());
     }
 
     #[test]

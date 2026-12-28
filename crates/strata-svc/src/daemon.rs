@@ -20,7 +20,9 @@ use crate::backup::BlockBackupOutcome;
 use crate::cbt_hub::VolumeCbtHub;
 #[cfg(not(windows))]
 use crate::config::atomic_write_bytes;
-use crate::config::{MAX_CONFIG_BYTES, SourceConfig, SvcConfig, read_bounded_bytes};
+#[cfg(any(not(windows), test))]
+use crate::config::read_bounded_bytes;
+use crate::config::{MAX_CONFIG_BYTES, SourceConfig, SvcConfig};
 use crate::ipc::{
     ActivityEvent, ActivityLevel, BackupDoneInfo, BackupProgress, CliReq, CliResp, DriverSummary, DriverVolumeInfo,
     MODE_MAX, NAME_MAX, SNAP_MAX, SUMMARY_MAX, ServiceSummary, SourceRunState, SourceStatus, VOLUME_MAX,
@@ -213,7 +215,8 @@ pub struct PersistedScheduleState {
 }
 
 impl PersistedScheduleState {
-    pub fn load(state_dir: &Path) -> anyhow::Result<Self> {
+    #[cfg(any(not(windows), test))]
+    fn load(state_dir: &Path) -> anyhow::Result<Self> {
         let path = state_dir.join(SCHEDULE_STATE_FILE);
         match read_bounded_bytes(&path, MAX_CONFIG_BYTES) {
             Ok(bytes) => {
@@ -392,11 +395,13 @@ impl ServiceState {
         }
     }
 
-    pub fn new(cfg: SvcConfig, now_unix: i64) -> anyhow::Result<Self> {
+    #[cfg(test)]
+    fn new(cfg: SvcConfig, now_unix: i64) -> anyhow::Result<Self> {
         Self::with_persisted(cfg, &PersistedScheduleState::default(), now_unix)
     }
 
-    pub fn with_persisted(cfg: SvcConfig, persisted: &PersistedScheduleState, now_unix: i64) -> anyhow::Result<Self> {
+    #[cfg(test)]
+    fn with_persisted(cfg: SvcConfig, persisted: &PersistedScheduleState, now_unix: i64) -> anyhow::Result<Self> {
         Ok(Self::with_persisted_reconciled(cfg, persisted, now_unix)?.0)
     }
 
@@ -1426,6 +1431,7 @@ mod win_daemon {
                 &name,
                 compression,
                 &auth,
+                false,
                 Arc::clone(&self.cancel),
                 f,
             )

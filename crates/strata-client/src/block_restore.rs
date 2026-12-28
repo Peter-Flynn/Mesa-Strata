@@ -17,7 +17,8 @@ use strata_blockio::restore::{RestoreEvent, RestoreTarget, RestoreTransport, res
 use strata_blockio::write_all_at;
 use strata_disk::layout::valid_logical_sector_size;
 use strata_disk::linux::{
-    blkzeroout_or_write_zeros, ioctl_blkflsbuf, ioctl_blkgetsize64, ioctl_blksszget, read_mountinfo,
+    ResolvedPath, WalkOpts, blkzeroout_or_write_zeros, clear_nonblock, ioctl_blkflsbuf, ioctl_blkgetsize64,
+    ioctl_blksszget, probe_path_nofollow, read_mountinfo, resolve_path_nofollow,
 };
 use strata_disk::plan::{file_read_padded_at, sparse_zero_file};
 use strata_proto::BusyBackoff;
@@ -27,10 +28,7 @@ use crate::block_backup::remove_stat_cache;
 use crate::config::{SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp, RestoreMode};
 use crate::net::{NetClient, retry_busy};
-use crate::open_helper::{
-    ResolvedPath, WalkOpts, clear_nonblock, find_mounts_for_device, probe_path_nofollow, random_hex,
-    resolve_path_nofollow,
-};
+use crate::open_helper::{find_mounts_for_device, random_hex};
 use crate::restore::{confirm, list_snapshots, select_snapshot};
 
 // Linux `NAME_MAX` (255 bytes); clamp temp filename prefix so rename staging never hits ENAMETOOLONG.

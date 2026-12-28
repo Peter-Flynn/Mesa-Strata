@@ -3,16 +3,18 @@
 //! Linux `/sys/block` disk enumeration and raw block-device restore backend (`O_RDWR | O_EXCL`,
 //! `BLKZEROOUT` with zero-write fallback, `fsync`, and `BLKRRPART` partition reload).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail, ensure};
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use strata_blockio::restore::RestoreTarget;
 
@@ -34,6 +36,8 @@ const BLKGETSIZE64_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read::
 const BLKZEROOUT_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 127);
 
 const BLKZEROOUT_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+// Linux `SYMLOOP_MAX` / `MAXSYMLINKS` (40).
+const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskInfo {
@@ -637,6 +641,379 @@ fn invalidate_offline_cbt_stores(
     invalidate_offline_cbt_stores_on_disks(&disks, Path::new("/sys/block"), skip_disk_dev, open_target, cancel)
 }
 
+pub fn clear_nonblock(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let fl = rustix::fs::fcntl_getfl(fd).map_err(io::Error::from)?;
+    if fl.contains(OFlags::NONBLOCK) {
+        rustix::fs::fcntl_setfl(fd, fl - OFlags::NONBLOCK).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
+pub fn check_trusted_dir_stat_uid(fd: BorrowedFd<'_>, path: &Path, expected_uid: u32) -> anyhow::Result<()> {
+    let st = rustix::fs::fstat(fd).map_err(io::Error::from)?;
+    if st.st_uid != expected_uid || (st.st_mode & 0o022) != 0 {
+        bail!("refusing untrusted directory {} (uid={}, mode={:04o})", path.display(), st.st_uid, st.st_mode & 0o7777);
+    }
+    Ok(())
+}
+
+pub fn check_trusted_dir_stat(fd: BorrowedFd<'_>, path: &Path) -> anyhow::Result<()> {
+    check_trusted_dir_stat_uid(fd, path, 0)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WalkOpts {
+    pub allow_relative: bool,
+    pub create_parents: bool,
+    pub follow_trusted_leaf_symlink: bool,
+}
+
+pub struct ResolvedPath {
+    pub parent_fd: OwnedFd,
+    pub leaf: OsString,
+    pub resolved: PathBuf,
+    pub followed_leaf_symlink: bool,
+}
+
+enum WalkComp {
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn check_trusted_ancestor_chain(
+    root_fd: BorrowedFd<'_>,
+    stack: &[(OsString, OwnedFd)],
+    expected_uid: u32,
+) -> anyhow::Result<()> {
+    let mut cur_path = PathBuf::from("/");
+    check_trusted_dir_stat_uid(root_fd, &cur_path, expected_uid)?;
+    for (seg, fd) in stack {
+        cur_path.push(seg);
+        check_trusted_dir_stat_uid(fd.as_fd(), &cur_path, expected_uid)?;
+    }
+    Ok(())
+}
+
+fn normalize_input_segs(path: &Path, allow_relative: bool) -> anyhow::Result<Vec<OsString>> {
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty() {
+        bail!("path must not be empty");
+    }
+    if raw.contains(&0) {
+        bail!("path {} contains NUL byte", path.display());
+    }
+    if raw == b"." || raw.ends_with(b"/") || raw.ends_with(b"/.") {
+        bail!("path {} must name a file, not a directory", path.display());
+    }
+    if !path.is_absolute() && !allow_relative {
+        bail!("path {} must be absolute", path.display());
+    }
+    let mut input_segs = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(s) => input_segs.push(s.to_os_string()),
+            Component::ParentDir | Component::Prefix(_) => {
+                bail!("refusing non-normalized path component in {}", path.display());
+            }
+        }
+    }
+    if input_segs.is_empty() {
+        bail!("path {} has no file name", path.display());
+    }
+    let mut segs = Vec::new();
+    if !path.is_absolute() {
+        let cwd = std::env::current_dir().context("determining current working directory")?;
+        if cwd.as_os_str().as_bytes().contains(&0) || !cwd.is_absolute() {
+            bail!("invalid current working directory {}", cwd.display());
+        }
+        for c in cwd.components() {
+            match c {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(s) => segs.push(s.to_os_string()),
+                Component::ParentDir | Component::Prefix(_) => {
+                    bail!("refusing non-normalized current working directory {}", cwd.display());
+                }
+            }
+        }
+    }
+    segs.extend(input_segs);
+    Ok(segs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_trusted_symlink(
+    root_fd: BorrowedFd<'_>,
+    stack: &[(OsString, OwnedFd)],
+    seg: &OsStr,
+    link_st: &rustix::fs::Stat,
+    orig_path: &Path,
+    trusted_uid: u32,
+    is_leaf: bool,
+    hops: &mut usize,
+    pending: &mut VecDeque<WalkComp>,
+) -> anyhow::Result<()> {
+    let kind = if is_leaf { "leaf" } else { "component" };
+    if link_st.st_uid != trusted_uid {
+        bail!(
+            "refusing symlink {kind} {:?} owned by uid {} while resolving {}",
+            seg,
+            link_st.st_uid,
+            orig_path.display()
+        );
+    }
+    // Every ancestor from `/` through `cur_fd` must be root-owned and non-group/world-writable;
+    // checking only `cur_fd` would allow a root-owned dir/symlink inside a user- or world-writable parent.
+    check_trusted_ancestor_chain(root_fd, stack, trusted_uid)
+        .with_context(|| format!("refusing symlink {kind} {:?} while resolving {}", seg, orig_path.display()))?;
+    *hops += 1;
+    if *hops > MAX_SYMLINK_HOPS {
+        bail!("too many levels of symbolic links resolving {}", orig_path.display());
+    }
+    let cur_fd = stack.last().map_or(root_fd, |(_, fd)| fd.as_fd());
+    let target = rustix::fs::readlinkat(cur_fd, seg, Vec::new())
+        .map_err(io::Error::from)
+        .with_context(|| format!("reading symlink {:?} in {}", seg, orig_path.display()))?;
+    let target_bytes = target.as_bytes();
+    if target_bytes.is_empty() {
+        bail!("empty symlink target for {:?} in {}", seg, orig_path.display());
+    }
+    if is_leaf && (target_bytes == b"." || target_bytes.ends_with(b"/") || target_bytes.ends_with(b"/.")) {
+        bail!("symlink leaf {:?} in {} points to a directory", seg, orig_path.display());
+    }
+    let target_path = Path::new(OsStr::from_bytes(target_bytes));
+    let mut expanded = Vec::new();
+    for tc in target_path.components() {
+        match tc {
+            Component::RootDir => expanded.push(WalkComp::Root),
+            Component::CurDir => {}
+            Component::ParentDir => expanded.push(WalkComp::Parent),
+            Component::Normal(s) => expanded.push(WalkComp::Normal(s.to_os_string())),
+            Component::Prefix(_) => bail!("invalid symlink target in {}", orig_path.display()),
+        }
+    }
+    if is_leaf && !matches!(expanded.last(), Some(WalkComp::Normal(_))) {
+        bail!("symlink leaf {:?} in {} has no file name", seg, orig_path.display());
+    }
+    for tc in expanded.into_iter().rev() {
+        pending.push_front(tc);
+    }
+    Ok(())
+}
+
+// Walks `segs` from `root_fd` component-by-component with `O_NOFOLLOW`, permitting symlink
+// expansion ONLY when `link_st.st_uid == trusted_uid` AND every ancestor from `root_fd`
+// through `cur_fd` passes `check_trusted_dir_stat_uid`. Non-symlink user directories are
+// traversed normally without requiring root ownership.
+fn walk_from_root(
+    root_fd: OwnedFd,
+    segs: Vec<OsString>,
+    orig_path: &Path,
+    opts: WalkOpts,
+    allow_missing_parent: bool,
+    trusted_uid: u32,
+) -> anyhow::Result<Option<ResolvedPath>> {
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut stack: Vec<(OsString, OwnedFd)> = Vec::new();
+    let mut pending: VecDeque<WalkComp> = segs.into_iter().map(WalkComp::Normal).collect();
+    let mut hops = 0usize;
+    let mut followed_leaf_symlink = false;
+
+    while let Some(comp) = pending.pop_front() {
+        match comp {
+            WalkComp::Root => stack.clear(),
+            WalkComp::Parent => {
+                stack.pop();
+            }
+            WalkComp::Normal(seg) => {
+                let cur_fd = stack.last().map_or(root_fd.as_fd(), |(_, fd)| fd.as_fd());
+                if pending.is_empty() {
+                    if opts.follow_trusted_leaf_symlink {
+                        match rustix::fs::statat(cur_fd, &seg, AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                                expand_trusted_symlink(
+                                    root_fd.as_fd(),
+                                    &stack,
+                                    &seg,
+                                    &st,
+                                    orig_path,
+                                    trusted_uid,
+                                    true,
+                                    &mut hops,
+                                    &mut pending,
+                                )?;
+                                followed_leaf_symlink = true;
+                                continue;
+                            }
+                            Ok(_) | Err(Errno::NOENT) => {}
+                            Err(e) => {
+                                return Err(io::Error::from(e)).with_context(|| {
+                                    format!("stat {:?} while resolving {}", seg, orig_path.display())
+                                });
+                            }
+                        }
+                    }
+                    let mut resolved = PathBuf::from("/");
+                    for (s, _) in &stack {
+                        resolved.push(s);
+                    }
+                    resolved.push(&seg);
+                    let parent_fd = match stack.pop() {
+                        Some((_, fd)) => fd,
+                        None => root_fd,
+                    };
+                    return Ok(Some(ResolvedPath { parent_fd, leaf: seg, resolved, followed_leaf_symlink }));
+                }
+
+                let open_res = match rustix::fs::openat(cur_fd, &seg, dir_flags, Mode::empty()) {
+                    Err(Errno::NOENT) if opts.create_parents => {
+                        match rustix::fs::mkdirat(cur_fd, &seg, Mode::from_raw_mode(0o755)) {
+                            Ok(()) | Err(Errno::EXIST) => {}
+                            Err(e) => {
+                                return Err(io::Error::from(e)).with_context(|| {
+                                    format!("creating directory {:?} while resolving {}", seg, orig_path.display())
+                                });
+                            }
+                        }
+                        rustix::fs::openat(cur_fd, &seg, dir_flags, Mode::empty())
+                    }
+                    other => other,
+                };
+                match open_res {
+                    Ok(next_fd) => stack.push((seg, next_fd)),
+                    Err(Errno::NOENT) if allow_missing_parent => return Ok(None),
+                    Err(Errno::LOOP | Errno::NOTDIR) => {
+                        let link_st = rustix::fs::statat(cur_fd, &seg, AtFlags::SYMLINK_NOFOLLOW)
+                            .map_err(io::Error::from)
+                            .with_context(|| format!("stat {:?} while resolving {}", seg, orig_path.display()))?;
+                        if FileType::from_raw_mode(link_st.st_mode) != FileType::Symlink {
+                            bail!("{:?} in {} is not a directory", seg, orig_path.display());
+                        }
+                        expand_trusted_symlink(
+                            root_fd.as_fd(),
+                            &stack,
+                            &seg,
+                            &link_st,
+                            orig_path,
+                            trusted_uid,
+                            false,
+                            &mut hops,
+                            &mut pending,
+                        )?;
+                    }
+                    Err(e) => {
+                        return Err(io::Error::from(e))
+                            .with_context(|| format!("traversing {:?} while resolving {}", seg, orig_path.display()));
+                    }
+                }
+            }
+        }
+    }
+    bail!("path {} has no file name", orig_path.display())
+}
+
+fn open_root_dir() -> anyhow::Result<OwnedFd> {
+    rustix::fs::open("/", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+        .map_err(io::Error::from)
+        .context("opening /")
+}
+
+pub fn probe_path_nofollow(path: &Path, opts: WalkOpts) -> anyhow::Result<Option<ResolvedPath>> {
+    let segs = normalize_input_segs(path, opts.allow_relative)?;
+    let root_fd = open_root_dir()?;
+    walk_from_root(root_fd, segs, path, opts, true, 0)
+}
+
+pub fn resolve_path_nofollow(path: &Path, opts: WalkOpts) -> anyhow::Result<ResolvedPath> {
+    let segs = normalize_input_segs(path, opts.allow_relative)?;
+    let root_fd = open_root_dir()?;
+    walk_from_root(root_fd, segs, path, opts, false, 0)?
+        .with_context(|| format!("parent directory missing for {}", path.display()))
+}
+
+pub(crate) fn open_regular_target_file(path: &Path, create: bool) -> io::Result<File> {
+    let pinned = resolve_path_nofollow(
+        path,
+        WalkOpts { allow_relative: true, create_parents: create, follow_trusted_leaf_symlink: false },
+    )
+    .map_err(|e| {
+        let kind = e
+            .chain()
+            .find_map(|c| c.downcast_ref::<io::Error>())
+            .map_or(io::ErrorKind::PermissionDenied, io::Error::kind);
+        io::Error::new(kind, format!("{e:#}"))
+    })?;
+    let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if create {
+        flags |= OFlags::CREATE;
+    }
+    let fd = rustix::fs::openat(&pinned.parent_fd, &pinned.leaf, flags, Mode::from_raw_mode(0o600))
+        .map_err(io::Error::from)?;
+    let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("target {} is not a regular file", path.display()),
+        ));
+    }
+    clear_nonblock(fd.as_fd())?;
+    Ok(File::from(fd))
+}
+
+pub fn probe_is_block_device(path: &Path) -> anyhow::Result<bool> {
+    let Some(res) = probe_path_nofollow(
+        path,
+        WalkOpts { allow_relative: true, create_parents: false, follow_trusted_leaf_symlink: true },
+    )?
+    else {
+        if path.starts_with("/dev") && !path.starts_with("/dev/shm") {
+            bail!("block device target {} does not exist", path.display());
+        }
+        return Ok(false);
+    };
+    match rustix::fs::statat(&res.parent_fd, &res.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice => Ok(true),
+        Ok(_) => {
+            if res.followed_leaf_symlink {
+                bail!("refusing symlink target {} (not a block device)", path.display());
+            }
+            Ok(false)
+        }
+        Err(Errno::NOENT) => {
+            if res.followed_leaf_symlink {
+                bail!("refusing symlink target {} (target does not exist)", path.display());
+            }
+            if res.resolved.starts_with("/dev") && !res.resolved.starts_with("/dev/shm") {
+                bail!("block device target {} does not exist", path.display());
+            }
+            Ok(false)
+        }
+        Err(e) => Err(io::Error::from(e)).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+fn check_block_device_not_mounted(resolved: &Path, rdev: u64) -> anyhow::Result<()> {
+    let entries = read_mountinfo().context("reading /proc/self/mountinfo")?;
+    let mounted = mounted_set_from_entries(&entries, true);
+    let maj = rustix::fs::major(rdev);
+    let min = rustix::fs::minor(rdev);
+    if mounted.devs.contains(&(maj, min)) || mounted.sources.contains(resolved.to_string_lossy().as_ref()) {
+        bail!("refusing {}: disk or one of its partitions/holders is currently mounted", resolved.display());
+    }
+    let sys_dev = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
+    if sys_dev.exists() && is_sys_block_mounted(&sys_dev, &mounted) {
+        bail!("refusing {}: disk or one of its partitions/holders is currently mounted", resolved.display());
+    }
+    if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
+        let sys_blk = Path::new("/sys/block").join(name);
+        if sys_blk.exists() && is_sys_block_mounted(&sys_blk, &mounted) {
+            bail!("refusing {}: disk or one of its partitions/holders is currently mounted", resolved.display());
+        }
+    }
+    Ok(())
+}
+
 pub struct LinuxRawDiskBackend {
     device_path: PathBuf,
     file: File,
@@ -648,46 +1025,58 @@ pub struct LinuxRawDiskBackend {
 
 impl LinuxRawDiskBackend {
     fn open_raw(device_path: &Path, cancel: Arc<AtomicBool>) -> anyhow::Result<Self> {
-        let canon = std::fs::canonicalize(device_path)
-            .with_context(|| format!("resolving block device {}", device_path.display()))?;
-        let st =
-            rustix::fs::stat(&canon).map_err(io::Error::from).with_context(|| format!("stat({})", canon.display()))?;
+        let resolved = resolve_path_nofollow(
+            device_path,
+            WalkOpts { allow_relative: true, create_parents: false, follow_trusted_leaf_symlink: true },
+        )
+        .with_context(|| format!("resolving block device {}", device_path.display()))?;
+
+        let fd = match rustix::fs::openat(
+            &resolved.parent_fd,
+            &resolved.leaf,
+            OFlags::RDWR | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::BUSY) => {
+                if let Ok(st) = rustix::fs::statat(&resolved.parent_fd, &resolved.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                    && FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice
+                {
+                    check_block_device_not_mounted(&resolved.resolved, st.st_rdev)?;
+                }
+                return Err(io::Error::from(Errno::BUSY))
+                    .with_context(|| format!("opening {} exclusively (O_RDWR | O_EXCL)", resolved.resolved.display()));
+            }
+            Err(e) => {
+                return Err(io::Error::from(e))
+                    .with_context(|| format!("opening {} exclusively (O_RDWR | O_EXCL)", resolved.resolved.display()));
+            }
+        };
+
+        let st = rustix::fs::fstat(&fd)
+            .map_err(io::Error::from)
+            .with_context(|| format!("fstat({})", resolved.resolved.display()))?;
         ensure!(
             FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice,
             "{} is not a block device",
-            canon.display()
+            resolved.resolved.display()
         );
+        clear_nonblock(fd.as_fd())
+            .with_context(|| format!("clearing O_NONBLOCK on {}", resolved.resolved.display()))?;
+        check_block_device_not_mounted(&resolved.resolved, st.st_rdev)?;
 
-        let entries = read_mountinfo().context("reading /proc/self/mountinfo")?;
-        let mounted = mounted_set_from_entries(&entries, true);
-        let maj = rustix::fs::major(st.st_rdev);
-        let min = rustix::fs::minor(st.st_rdev);
-        let sys_dev = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
-        if sys_dev.exists() && is_sys_block_mounted(&sys_dev, &mounted) {
-            bail!("refusing {}: disk or one of its partitions/holders is currently mounted", canon.display());
-        }
-        if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
-            let sys_blk = Path::new("/sys/block").join(name);
-            if sys_blk.exists() && is_sys_block_mounted(&sys_blk, &mounted) {
-                bail!("refusing {}: disk or one of its partitions is currently mounted", canon.display());
-            }
-        }
-
-        let fd = rustix::fs::open(&canon, OFlags::RDWR | OFlags::EXCL | OFlags::CLOEXEC, Mode::empty())
-            .map_err(io::Error::from)
-            .with_context(|| format!("opening {} exclusively (O_RDWR | O_EXCL)", canon.display()))?;
         let disk_size_bytes =
-            ioctl_blkgetsize64(fd.as_fd()).with_context(|| format!("BLKGETSIZE64({})", canon.display()))?;
+            ioctl_blkgetsize64(fd.as_fd()).with_context(|| format!("BLKGETSIZE64({})", resolved.resolved.display()))?;
         let logical_sector_size =
-            ioctl_blksszget(fd.as_fd()).with_context(|| format!("BLKSSZGET({})", canon.display()))?;
+            ioctl_blksszget(fd.as_fd()).with_context(|| format!("BLKSSZGET({})", resolved.resolved.display()))?;
         ensure!(
             valid_logical_sector_size(logical_sector_size),
             "{}: unsupported logical sector size {logical_sector_size}",
-            canon.display()
+            resolved.resolved.display()
         );
 
         Ok(Self {
-            device_path: canon,
+            device_path: resolved.resolved,
             file: File::from(fd),
             disk_size_bytes,
             logical_sector_size,
@@ -1197,5 +1586,183 @@ mod tests {
             invalidate_offline_cbt_stores_on_disks(&corrupt_disks, &empty_sys, None, None, &cancel).is_err(),
             "corrupt 0xEE GPT disk with invalid primary & backup headers must fail closed"
         );
+    }
+
+    #[test]
+    fn walk_from_root_enforces_full_ancestor_trust_chain_and_normalization() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        assert!(normalize_input_segs(Path::new("."), true).is_err());
+        assert!(normalize_input_segs(Path::new("a/"), true).is_err());
+        assert!(normalize_input_segs(Path::new("a/."), true).is_err());
+        assert!(normalize_input_segs(Path::new("../x.img"), true).is_err());
+        assert!(normalize_input_segs(Path::new(OsStr::from_bytes(b"/tmp/bad\0name")), true).is_err());
+        let rel_segs = normalize_input_segs(Path::new("./sub/out.img"), true).unwrap();
+        assert_eq!(rel_segs.last().map(OsString::as_os_str), Some(OsStr::new("out.img")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sim_root = dir.path().join("root");
+        let target_dir = sim_root.join("target");
+        let trusted_parent = sim_root.join("trusted_anc/tight_parent");
+        let world_anc = sim_root.join("world_anc");
+        let world_parent = world_anc.join("tight_parent");
+        let group_anc = sim_root.join("group_anc");
+        let group_parent = group_anc.join("tight_parent");
+        for d in [&target_dir, &trusted_parent, &world_parent, &group_parent] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(target_dir.join("disk.img"), b"ok").unwrap();
+        std::fs::write(world_parent.join("plain.img"), b"plain").unwrap();
+        symlink("/target", trusted_parent.join("link")).unwrap();
+        symlink("/target/disk.img", trusted_parent.join("leaf_link")).unwrap();
+        symlink("/target", world_parent.join("link")).unwrap();
+        symlink("/target", group_parent.join("link")).unwrap();
+
+        for d in [&sim_root, &target_dir, &sim_root.join("trusted_anc"), &trusted_parent, &world_parent, &group_parent]
+        {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&world_anc, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&group_anc, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        let my_uid = rustix::process::geteuid().as_raw();
+        let resolve_under_sim = |p: &str, follow_leaf: bool| -> anyhow::Result<ResolvedPath> {
+            let root_fd = rustix::fs::open(
+                &sim_root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            let path = Path::new(p);
+            let segs = normalize_input_segs(path, false)?;
+            let opts =
+                WalkOpts { allow_relative: false, create_parents: false, follow_trusted_leaf_symlink: follow_leaf };
+            Ok(walk_from_root(root_fd, segs, path, opts, false, my_uid)?.unwrap())
+        };
+
+        assert_eq!(
+            resolve_under_sim("/trusted_anc/tight_parent/link/disk.img", false).unwrap().resolved,
+            PathBuf::from("/target/disk.img")
+        );
+        let leaf_res = resolve_under_sim("/trusted_anc/tight_parent/leaf_link", true).unwrap();
+        assert_eq!(leaf_res.resolved, PathBuf::from("/target/disk.img"));
+        assert!(leaf_res.followed_leaf_symlink);
+
+        // A group- or world-writable ancestor blocks symlink expansion even when the immediate parent is 0755.
+        let err = resolve_under_sim("/world_anc/tight_parent/link/disk.img", false).err().unwrap();
+        assert!(format!("{err:#}").contains("refusing untrusted directory /world_anc"), "{err:#}");
+        let err = resolve_under_sim("/group_anc/tight_parent/link/disk.img", false).err().unwrap();
+        assert!(format!("{err:#}").contains("refusing untrusted directory /group_anc"), "{err:#}");
+
+        // Plain non-symlink paths inside writable user directories remain allowed.
+        assert_eq!(
+            resolve_under_sim("/world_anc/tight_parent/plain.img", false).unwrap().resolved,
+            PathBuf::from("/world_anc/tight_parent/plain.img")
+        );
+    }
+
+    #[test]
+    fn open_regular_target_file_rejects_untrusted_intermediate_and_leaf_symlinks_and_fifos() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("secret.img");
+        std::fs::write(&secret, b"precious").unwrap();
+
+        let linkdir = dir.path().join("linkdir");
+        symlink(&outside, &linkdir).unwrap();
+
+        // Untrusted intermediate directory symlink must fail without touching or creating anything in `outside`.
+        for create in [false, true] {
+            let err = open_regular_target_file(&linkdir.join("secret.img"), create).unwrap_err();
+            assert!(err.to_string().contains("refusing symlink"), "create={create}: {err}");
+            assert_eq!(std::fs::read(&secret).unwrap(), b"precious");
+        }
+        let err = open_regular_target_file(&linkdir.join("newsub/created.img"), true).unwrap_err();
+        assert!(err.to_string().contains("refusing symlink"), "{err}");
+        assert!(!outside.join("newsub").exists());
+
+        // Leaf symlinks and FIFOs must fail without blocking.
+        let leaf_link = dir.path().join("leaf.img");
+        symlink(&secret, &leaf_link).unwrap();
+        assert!(open_regular_target_file(&leaf_link, false).is_err());
+        assert!(open_regular_target_file(&leaf_link, true).is_err());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"precious");
+
+        let fifo = dir.path().join("pipe.fifo");
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+        assert!(open_regular_target_file(&fifo, false).is_err());
+        assert!(open_regular_target_file(&fifo, true).is_err());
+
+        // Safe nested creation under /tmp works as non-root with 0600 mode and clears O_NONBLOCK.
+        let nested = dir.path().join("nested/sub/out.img");
+        let f = open_regular_target_file(&nested, true).unwrap();
+        assert!(!rustix::fs::fcntl_getfl(&f).unwrap().contains(OFlags::NONBLOCK));
+        drop(f);
+        assert_eq!(std::fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn probe_is_block_device_and_open_raw_fail_closed_on_untrusted_symlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reg = dir.path().join("file.img");
+        std::fs::write(&reg, b"data").unwrap();
+
+        // Untrusted leaf symlink to /dev/null or a regular file must fail closed in both probe and open_raw.
+        let link_dev_null = dir.path().join("evil-dev-null");
+        symlink("/dev/null", &link_dev_null).unwrap();
+        let err = probe_is_block_device(&link_dev_null).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing symlink"), "{err:#}");
+        let err = LinuxRawDiskBackend::open_raw(&link_dev_null, Arc::clone(&cancel)).err().unwrap();
+        assert!(format!("{err:#}").contains("refusing symlink"), "{err:#}");
+
+        let link_reg = dir.path().join("evil-reg");
+        symlink(&reg, &link_reg).unwrap();
+        let err = probe_is_block_device(&link_reg).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing symlink"), "{err:#}");
+        let err = LinuxRawDiskBackend::open_raw(&link_reg, Arc::clone(&cancel)).err().unwrap();
+        assert!(format!("{err:#}").contains("refusing symlink"), "{err:#}");
+
+        // Untrusted intermediate directory symlink pointing to /dev must fail closed.
+        let link_dev_dir = dir.path().join("evil-dev");
+        symlink("/dev", &link_dev_dir).unwrap();
+        let err = probe_is_block_device(&link_dev_dir.join("null")).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing symlink"), "{err:#}");
+        let err = LinuxRawDiskBackend::open_raw(&link_dev_dir.join("null"), Arc::clone(&cancel)).err().unwrap();
+        assert!(format!("{err:#}").contains("refusing symlink"), "{err:#}");
+
+        // FIFOs and regular files are rejected by open_raw without blocking.
+        let fifo = dir.path().join("pipe.fifo");
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+        assert!(LinuxRawDiskBackend::open_raw(&fifo, Arc::clone(&cancel)).is_err());
+        assert!(LinuxRawDiskBackend::open_raw(&reg, Arc::clone(&cancel)).is_err());
+
+        // Non-existent paths and regular files outside /dev return Ok(false); non-existent /dev targets fail closed.
+        assert!(!probe_is_block_device(&reg).unwrap());
+        assert!(!probe_is_block_device(&dir.path().join("new.img")).unwrap());
+        assert!(!probe_is_block_device(&dir.path().join("missing-parent/new.img")).unwrap());
+        assert!(probe_is_block_device(Path::new("/dev/strata-definitely-nonexistent-bdev")).is_err());
+
+        // Trusted root-owned block-device symlinks under /dev/disk/by-* resolve cleanly to Ok(true) when present.
+        let trusted_dev_link = ["/dev/disk/by-id", "/dev/disk/by-uuid"].iter().find_map(|d| {
+            std::fs::read_dir(d).ok()?.flatten().find_map(|e| {
+                let p = e.path();
+                let is_link = std::fs::symlink_metadata(&p).ok()?.file_type().is_symlink();
+                let is_blk = rustix::fs::stat(&p)
+                    .ok()
+                    .is_some_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice);
+                (is_link && is_blk).then_some(p)
+            })
+        });
+        if let Some(trusted_link) = trusted_dev_link
+            && rustix::fs::stat("/").is_ok_and(|st| st.st_uid == 0 && (st.st_mode & 0o022) == 0)
+        {
+            assert!(probe_is_block_device(&trusted_link).unwrap());
+        }
     }
 }

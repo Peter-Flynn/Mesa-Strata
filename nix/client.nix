@@ -312,6 +312,7 @@ in
         ExecStart = "${cfg.package}/bin/strata --config /etc/strata/client.json net";
         DynamicUser = true;
         PrivateDevices = true;
+        Nice = cfg.nice;
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"

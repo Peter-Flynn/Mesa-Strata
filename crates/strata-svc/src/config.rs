@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(not(windows), test))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -265,6 +266,7 @@ pub fn read_bounded_key_file(path: &Path, max_bytes: usize) -> anyhow::Result<Ze
     Ok(raw)
 }
 
+#[cfg(any(not(windows), test))]
 pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
@@ -286,13 +288,15 @@ fn parse_config_bytes(path: &Path, bytes: Vec<u8>) -> anyhow::Result<SvcConfig> 
 }
 
 impl SvcConfig {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
+    #[cfg(any(not(windows), test))]
+    fn load(path: &Path) -> anyhow::Result<Self> {
         let bytes =
             read_bounded_bytes(path, MAX_CONFIG_BYTES).with_context(|| format!("reading {}", path.display()))?;
         parse_config_bytes(path, bytes)
     }
 
-    pub fn load_optional(path: &Path) -> anyhow::Result<Option<Self>> {
+    #[cfg(any(not(windows), test))]
+    fn load_optional(path: &Path) -> anyhow::Result<Option<Self>> {
         match read_bounded_bytes(path, MAX_CONFIG_BYTES) {
             Ok(bytes) => Ok(Some(parse_config_bytes(path, bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -302,11 +306,14 @@ impl SvcConfig {
 
     pub fn load_protected(path: &Path) -> anyhow::Result<Self> {
         #[cfg(windows)]
-        let bytes = crate::win::dpapi::read_protected_file(path, MAX_CONFIG_BYTES)?;
+        {
+            let bytes = crate::win::dpapi::read_protected_file(path, MAX_CONFIG_BYTES)?;
+            parse_config_bytes(path, bytes)
+        }
         #[cfg(not(windows))]
-        let bytes =
-            read_bounded_bytes(path, MAX_CONFIG_BYTES).with_context(|| format!("reading {}", path.display()))?;
-        parse_config_bytes(path, bytes)
+        {
+            Self::load(path)
+        }
     }
 
     pub fn load_protected_optional(path: &Path) -> anyhow::Result<Option<Self>> {

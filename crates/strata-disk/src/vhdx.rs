@@ -809,7 +809,8 @@ impl VhdxFile {
         self.header.data_write_guid
     }
 
-    pub fn allocated_block_count(&self) -> usize {
+    #[cfg(test)]
+    fn allocated_block_count(&self) -> usize {
         self.bat.iter().filter(|&&e| (e & BAT_STATE_MASK) == PAYLOAD_BLOCK_FULLY_PRESENT).count()
     }
 

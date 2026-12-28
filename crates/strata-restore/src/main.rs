@@ -226,15 +226,6 @@ fn validate_cli_cmd(cmd: &Cmd, conn: &GlobalConnArgs) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn is_linux_block_target(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    if let Ok(meta) = std::fs::metadata(path) {
-        return meta.file_type().is_block_device();
-    }
-    path.starts_with("/dev")
-}
-
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WinVolumeTargetKind {
@@ -286,7 +277,7 @@ fn open_volume_target(spec: &str, cancel: Arc<AtomicBool>) -> anyhow::Result<Box
     #[cfg(target_os = "linux")]
     {
         let path = Path::new(spec);
-        if is_linux_block_target(path) {
+        if strata_disk::linux::probe_is_block_device(path)? {
             let t = strata_disk::linux::LinuxRawVolumeTarget::open(path, cancel)?;
             return Ok(Box::new(t));
         }
@@ -369,7 +360,7 @@ pub(crate) fn execute_raw_disk_restore(
         {
             let _ = no_bcd;
             let path = Path::new(target_spec);
-            if is_linux_block_target(path) {
+            if strata_disk::linux::probe_is_block_device(path)? {
                 linux_raw_disk = true;
                 let mut backend = strata_disk::linux::LinuxRawDiskBackend::open(path, Arc::clone(&cancel))?;
                 DiskRestoreEngine::restore(&mut backend, &mut transport, layout, &opts, &cancel)?

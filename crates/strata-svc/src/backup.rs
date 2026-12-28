@@ -1849,6 +1849,7 @@ mod win_backup {
             &cfg.name,
             cfg.compression,
             &auth,
+            true,
             Arc::clone(cancel),
             f,
         )

@@ -4,11 +4,15 @@
 //! with `strata-restore.exe`, non-secret `recovery.json` (matching `strata-restore`'s exact
 //! `RecoveryConfig` schema), and optional Windows third-party driver export via `pnputil.exe`.
 
+#[cfg(any(windows, test))]
 use std::fs;
+#[cfg(any(windows, test))]
 use std::io::ErrorKind;
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 use std::path::Component;
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,6 +21,7 @@ use anyhow::bail;
 use anyhow::{Context, ensure};
 pub use strata_disk::recovery::{RECOVERY_JSON_NAME, RecoveryConfig};
 
+#[cfg(any(windows, test))]
 use crate::config::SvcConfig;
 
 pub const RESTORE_EXE_NAME: &str = "strata-restore.exe";
@@ -31,16 +36,19 @@ pub struct RecoveryExportResult {
     pub drivers_note: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 fn strip_win_verbatim(s: &str) -> &str {
     s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"//?/")).unwrap_or(s)
 }
 
+#[cfg(any(windows, test))]
 fn has_windows_drive_prefix(s: &str) -> bool {
     let s = strip_win_verbatim(s);
     let b = s.as_bytes();
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
+#[cfg(any(windows, test))]
 fn is_unc_or_device_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     let b = raw.as_bytes();
@@ -48,7 +56,7 @@ fn is_unc_or_device_path(path: &Path) -> bool {
         || strata_disk::plan::has_win_device_prefix(&raw)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn strip_trailing_seps(path: &Path) -> PathBuf {
     let mut out: PathBuf = path.components().collect();
     if out.as_os_str().is_empty() {
@@ -67,6 +75,7 @@ fn strip_trailing_seps(path: &Path) -> PathBuf {
     out
 }
 
+#[cfg(any(windows, test))]
 fn resolve_existing_ancestors(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     // Preserve Windows drive paths verbatim when tested on non-Windows hosts.
@@ -96,6 +105,7 @@ fn resolve_existing_ancestors(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg(any(windows, test))]
 fn normalized_components(path: &Path) -> (bool, Vec<String>) {
     let raw = path.to_string_lossy();
     let stripped = strip_win_verbatim(&raw);
@@ -137,6 +147,7 @@ fn normalized_components(path: &Path) -> (bool, Vec<String>) {
     (win_style, out)
 }
 
+#[cfg(any(windows, test))]
 fn path_is_same_or_under(candidate: &Path, forbidden: &Path) -> bool {
     let cand_res = resolve_existing_ancestors(candidate);
     let forb_res = resolve_existing_ancestors(forbidden);
@@ -148,7 +159,7 @@ fn path_is_same_or_under(candidate: &Path, forbidden: &Path) -> bool {
     cand_parts[..forb_parts.len()] == forb_parts[..]
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn check_not_symlink(path: &Path, label: &str) -> anyhow::Result<Option<fs::Metadata>> {
     // Strip trailing separators before `symlink_metadata` so `lstat` inspects the link itself
     // rather than following a trailing `/` or `\` into its target directory.
@@ -167,7 +178,7 @@ fn check_not_symlink(path: &Path, label: &str) -> anyhow::Result<Option<fs::Meta
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 fn check_dest_and_ancestors_not_symlink(dest_dir: &Path) -> anyhow::Result<()> {
     let cleaned = strip_trailing_seps(dest_dir);
     if has_windows_drive_prefix(&cleaned.to_string_lossy()) {
@@ -192,6 +203,7 @@ fn check_dest_and_ancestors_not_symlink(dest_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 const DEFAULT_WINDOWS_SYSTEM32_DIR: &str = r"C:\Windows\System32";
 // Win32 `MAX_PATH` UTF-16 code units (including NUL); `pnputil.exe` and `SetVolumeMountPointW`
 // require standard DOS paths without `\\?\` below this bound.
@@ -206,6 +218,7 @@ const MAX_SWEEP_ENTRIES: usize = 256;
 #[cfg(windows)]
 const PNPUTIL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
+#[cfg(any(windows, test))]
 fn portable_parent(path: &Path) -> Option<PathBuf> {
     if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         return Some(p.to_path_buf());
@@ -222,6 +235,7 @@ fn portable_parent(path: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(windows, test))]
 fn forbidden_export_dirs(cfg: &SvcConfig, config_path: &Path) -> Vec<(&'static str, PathBuf)> {
     let mut dirs = Vec::new();
     if let Some(p) = portable_parent(config_path) {
@@ -254,6 +268,7 @@ fn forbidden_export_dirs(cfg: &SvcConfig, config_path: &Path) -> Vec<(&'static s
     dirs
 }
 
+#[cfg(any(windows, test))]
 fn check_not_forbidden_export_dest(
     candidate: &Path,
     cfg: &SvcConfig,
@@ -328,9 +343,10 @@ fn check_leaf_absent_or_regular_in_dir(dir: &crate::win::VerifiedDir, leaf: &str
 
 #[cfg(windows)]
 type DestPin = crate::win::VerifiedDir;
-#[cfg(not(windows))]
+#[cfg(all(not(windows), test))]
 type DestPin = ();
 
+#[cfg(any(windows, test))]
 fn write_recovery_files_into(
     dest_clean: &Path,
     dest_pin: &DestPin,
@@ -375,6 +391,7 @@ fn write_recovery_files_into(
     })
 }
 
+#[cfg(any(windows, test))]
 fn export_recovery_files_pinned(
     cfg: &SvcConfig,
     config_path: &Path,
@@ -438,9 +455,8 @@ fn export_recovery_files_pinned(
     Ok((res, dest_pin))
 }
 
-/// Validates destination safety, copies `restore_exe_src` to `<dest_dir>/strata-restore.exe`, and
-/// writes non-secret `<dest_dir>/recovery.json`. Never reads or touches `cfg.key_file`.
-pub fn export_recovery_files(
+#[cfg(test)]
+fn export_recovery_files(
     cfg: &SvcConfig,
     config_path: &Path,
     restore_exe_src: &Path,
