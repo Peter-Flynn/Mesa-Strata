@@ -11,8 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
-
-use crate::open_helper::MountEntry;
+use strata_disk::linux::{MountEntry, read_mountinfo};
 
 pub fn check_not_removable_bus(dev: u64) -> anyhow::Result<()> {
     check_not_removable_bus_at(Path::new("/sys"), rustix::fs::major(dev), rustix::fs::minor(dev))
@@ -24,7 +23,7 @@ pub fn check_not_removable_bus_for_file(dev: u64, file_path: Option<&Path>) -> a
     if maj != 0 {
         return check_not_removable_bus_at_opt(Path::new("/sys"), maj, min, false);
     }
-    let mounts = crate::open_helper::read_mountinfo();
+    let mounts = read_mountinfo().unwrap_or_default();
     check_anon_dev_mounts(Path::new("/sys"), &mounts, min, file_path, stat_block_rdev)
 }
 

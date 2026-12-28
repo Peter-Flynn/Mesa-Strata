@@ -421,9 +421,8 @@ mod tests {
 
     #[test]
     fn tidy_ignores_not_found_holds_and_base_fails_when_new_cursor_vanishes() {
-        use std::os::fd::OwnedFd;
         use std::sync::Mutex;
-        use strata_zfs::{Delegation, Job, PoolScrubStatus, RecvOpts};
+        use strata_zfs::{WrappedZfs, ZfsWrap};
 
         enum ErrKind {
             None,
@@ -438,44 +437,9 @@ mod tests {
             hide_bookmarks: bool,
         }
 
-        macro_rules! fwd_zfs {
-            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
-                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
-            };
-        }
-
-        impl Zfs for RaceZfs<'_> {
-            fwd_zfs! {
-                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
-                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType>;
-                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
-                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>>;
-                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
-                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
-                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
-                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
-                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
-                fn send(&self, snap: &str, from: Option<&str>, flags: SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<Job>;
-                fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
-                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
-                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
-                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
-                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
-                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<Delegation>>;
-                fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> strata_zfs::Result<()>;
-                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<PoolScrubStatus>;
+        impl ZfsWrap for RaceZfs<'_> {
+            fn inner(&self) -> &dyn Zfs {
+                self.inner
             }
 
             fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<Bookmark>> {
@@ -508,12 +472,12 @@ mod tests {
 
         let (a, _b) = LocalSock::pair().unwrap();
         let net = NetClient::new(a);
-        let race = RaceZfs {
+        let race = WrappedZfs(RaceZfs {
             inner: &z,
             holds_err: Mutex::new(ErrKind::NotFound),
             release_err: Mutex::new(ErrKind::None),
             hide_bookmarks: true,
-        };
+        });
         let cx = Ctx {
             zfs: &race,
             net: &net,

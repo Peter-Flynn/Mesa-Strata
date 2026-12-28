@@ -25,20 +25,17 @@ use crate::ipc::{CReq, CResp};
 pub(crate) fn retry_busy<T>(
     mut backoff: BusyBackoff,
     what: &str,
-    mut attempt: impl FnMut() -> anyhow::Result<Result<T, u32>>,
+    attempt: impl FnMut() -> anyhow::Result<Result<T, u32>>,
 ) -> anyhow::Result<T> {
-    loop {
-        match attempt()? {
-            Ok(v) => return Ok(v),
-            Err(retry_after_ms) => {
-                let Some(wait) = backoff.next_delay(retry_after_ms) else {
-                    bail!("server stayed busy during {what}");
-                };
-                log::info!("server busy during {what}; retrying in {:.0?} (attempt {})", wait, backoff.attempt());
-                std::thread::sleep(wait);
-            }
-        }
-    }
+    backoff.retry(
+        attempt,
+        |wait, attempt_num| {
+            log::info!("server busy during {what}; retrying in {wait:.0?} (attempt {attempt_num})");
+            std::thread::sleep(wait);
+            Ok(())
+        },
+        |_| anyhow::anyhow!("server stayed busy during {what}"),
+    )
 }
 
 pub struct Settings {
@@ -776,17 +773,10 @@ fn block_restore(
 ) -> anyhow::Result<bool> {
     match s.call_or_recover(&Msg::BeginRestore { source, snapshot, mode }) {
         Ok(Msg::BlockRestoreReady { size_bytes, block_size }) => {
-            if !strata_blockio::hash::valid_block_size(block_size)
-                || size_bytes > strata_blockio::hash::MAX_BLOCK_SIZE_BYTES
-            {
+            if let Err(e) = strata_blockio::hash::validate_block_geometry(size_bytes, block_size) {
                 reply(
                     local,
-                    CResp::error(
-                        ErrorCode::Validation,
-                        format!(
-                            "server sent invalid block restore geometry (size_bytes={size_bytes}, block_size={block_size})"
-                        ),
-                    ),
+                    CResp::error(ErrorCode::Validation, format!("server sent invalid block restore geometry: {e}")),
                 )?;
                 return Ok(false);
             }

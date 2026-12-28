@@ -23,6 +23,7 @@ use rustix::fs::{AtFlags, FileType, MemfdFlags, Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use strata_blockio::store::AlignedBuf;
+use strata_disk::linux::{MountEntry, ioctl_blkflsbuf, ioctl_blkgetsize64, read_mountinfo};
 use strata_proto::fs::clean_tool_command;
 pub use strata_proto::fs::{ZFS_SUPER_MAGIC, lookup_user};
 use strata_proto::local::{
@@ -35,8 +36,6 @@ use crate::config::{ClientConfig, SourceConfig, SourceTarget, valid_dataset_name
 use crate::sysfs;
 
 // Linux `<linux/fs.h>` ioctl numbers and `<linux/magic.h>` superblock magics.
-const BLKFLSBUF_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 97);
-const BLKGETSIZE64_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read::<u64>(0x12, 114);
 const FIFREEZE_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read_write::<i32>(b'X', 119);
 const FITHAW_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::read_write::<i32>(b'X', 120);
 
@@ -234,17 +233,8 @@ fn pwrite_sparse_blocks(out: &File, base_offset: u64, data: &[u8]) -> io::Result
     Ok(())
 }
 
-pub fn block_device_size(fd: BorrowedFd<'_>) -> io::Result<u64> {
-    // SAFETY: `BLKGETSIZE64` writes a single `u64` byte size into the out pointer; `Getter`
-    // passes a properly aligned `&mut MaybeUninit<u64>` and only reads it on kernel success.
-    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Getter::<BLKGETSIZE64_OPCODE, u64>::new()) }
-        .map_err(io::Error::from)
-}
-
-pub(crate) fn flush_bdev_cache(fd: BorrowedFd<'_>, path: &Path) {
-    // SAFETY: Linux `BLKFLSBUF` (`0x1261`) takes no argument and invalidates the block device's
-    // buffer cache so subsequent raw reads do not see stale bdev pages.
-    if let Err(e) = unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::NoArg::<BLKFLSBUF_OPCODE>::new()) } {
+fn flush_bdev_cache(fd: BorrowedFd<'_>, path: &Path) {
+    if let Err(e) = ioctl_blkflsbuf(fd) {
         log::warn!("BLKFLSBUF on {} failed: {e}", path.display());
     }
 }
@@ -510,73 +500,6 @@ impl Drop for CaptureGuard {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MountEntry {
-    pub(crate) major: u32,
-    pub(crate) minor: u32,
-    pub(crate) root: String,
-    pub(crate) mount_point: PathBuf,
-    pub(crate) fs_type: String,
-    pub(crate) mount_source: String,
-}
-
-fn unescape_mountinfo(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\'
-            && i + 3 < b.len()
-            && (b'0'..=b'3').contains(&b[i + 1])
-            && (b'0'..=b'7').contains(&b[i + 2])
-            && (b'0'..=b'7').contains(&b[i + 3])
-        {
-            let v = ((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0');
-            out.push(v);
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
-    let mut entries = Vec::new();
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() < 10 {
-            continue;
-        }
-        let Some((maj_s, min_s)) = fields[2].split_once(':') else {
-            continue;
-        };
-        let (Ok(major), Ok(minor)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
-            continue;
-        };
-        let Some(sep) = fields.iter().skip(6).position(|&f| f == "-").map(|p| p + 6) else {
-            continue;
-        };
-        if sep + 2 >= fields.len() {
-            continue;
-        }
-        entries.push(MountEntry {
-            major,
-            minor,
-            root: unescape_mountinfo(fields[3]),
-            mount_point: PathBuf::from(unescape_mountinfo(fields[4])),
-            fs_type: unescape_mountinfo(fields[sep + 1]),
-            mount_source: unescape_mountinfo(fields[sep + 2]),
-        });
-    }
-    entries
-}
-
-pub(crate) fn read_mountinfo() -> Vec<MountEntry> {
-    std::fs::read_to_string("/proc/self/mountinfo").map(|t| parse_mountinfo(&t)).unwrap_or_default()
 }
 
 pub(crate) fn find_mounts_for_device<'a>(
@@ -992,7 +915,7 @@ fn sweep_stale_btrfs_under(mount_point: &Path) {
 fn sweep_stale_mounts() {
     let mut swept_zfs = HashSet::new();
     let mut swept_lvm = HashSet::new();
-    let mounts = read_mountinfo();
+    let mounts = read_mountinfo().unwrap_or_default();
     for entry in mounts.iter().rev() {
         let Some(kind) = stale_open_target(entry) else {
             continue;
@@ -1101,7 +1024,7 @@ fn open_checked_block_device(path: &Path, flush: bool) -> anyhow::Result<(OwnedF
     if flush {
         flush_bdev_cache(fd.as_fd(), path);
     }
-    let size_bytes = block_device_size(fd.as_fd())?;
+    let size_bytes = ioctl_blkgetsize64(fd.as_fd())?;
     Ok((fd, st.st_rdev, size_bytes, resolved))
 }
 
@@ -1121,7 +1044,7 @@ fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
     let (fd, rdev, size_bytes, resolved) = open_checked_block_device(dev_path, false)?;
     let maj = rustix::fs::major(rdev);
     let min = rustix::fs::minor(rdev);
-    let mounts = read_mountinfo();
+    let mounts = read_mountinfo().unwrap_or_default();
     let dev_mounts = find_mounts_for_device(&mounts, maj, min, &resolved.resolved);
 
     let Some(&mount) = dev_mounts.first() else {
@@ -1622,7 +1545,7 @@ fn capture_file(file_path: &Path) -> anyhow::Result<Captured> {
     let live = open_live_file(file_path)?;
     let maj = rustix::fs::major(live.meta.dev);
     let min = rustix::fs::minor(live.meta.dev);
-    let mounts = read_mountinfo();
+    let mounts = read_mountinfo().unwrap_or_default();
     let mount = find_mount_for_file(&mounts, maj, min, &live.canon);
 
     if live.f_type == ZFS_SUPER_MAGIC
@@ -2046,7 +1969,7 @@ mod tests {
 45 1 253:9 / /run/strata-open/strata-lvm-xyz ro - ext4 /dev/mapper/vg0-strata--file--deadbeef ro
 46 1 0:56 / /run/strata-open/strata-file-other ro - zfs rpool/vms@manual-snap ro
 ";
-        let entries = parse_mountinfo(sample);
+        let entries = strata_disk::linux::parse_mountinfo(sample);
         assert_eq!(entries.len(), 6);
         assert_eq!(entries[0].mount_point, PathBuf::from("/tank/my vms"));
         assert_eq!(entries[0].fs_type, "zfs");
@@ -2069,9 +1992,6 @@ mod tests {
         assert!(is_forbidden_freeze_mount(Path::new("/usr/local")));
         assert!(!is_forbidden_freeze_mount(Path::new("/mnt/ext4-test")));
         assert!(!is_forbidden_freeze_mount(Path::new("/var2")));
-
-        // Octal escapes above 0377 must stay literal rather than overflowing u8.
-        assert_eq!(unescape_mountinfo(r"/a\040b\400c\777d"), r"/a b\400c\777d");
 
         assert_eq!(parse_dm_lvm_name("vg--main-lv--vm"), Some(("vg-main".into(), "lv-vm".into())));
         assert_eq!(parse_dm_lvm_name("vg0-data"), Some(("vg0".into(), "data".into())));

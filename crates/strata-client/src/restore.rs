@@ -126,8 +126,10 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
         }
     }
     let mut base = None;
+    // OpenZFS rejects `-o origin=<snap>` across pools, so cross-pool restores must be full.
     if !o.full
         && let Some(ds) = ds
+        && ds.split('/').next() == target.split('/').next()
         && zfs.exists(ds)?
     {
         let local = zfs.snapshots(ds, &[])?;
@@ -511,9 +513,8 @@ mod tests {
 
     #[test]
     fn replace_rejects_dataset_type_mismatch_without_mutating() {
-        use std::os::fd::OwnedFd;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use strata_zfs::{Bookmark, Delegation, Job, PoolScrubStatus, Receiving, SendFlags, Snap, ZfsError};
+        use strata_zfs::{WrappedZfs, ZfsWrap};
 
         struct TypedZfs<'a> {
             inner: &'a Fake,
@@ -522,44 +523,9 @@ mod tests {
             renamed: AtomicBool,
         }
 
-        macro_rules! fwd_zfs {
-            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
-                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
-            };
-        }
-
-        impl Zfs for TypedZfs<'_> {
-            fwd_zfs! {
-                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
-                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
-                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>>;
-                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<Bookmark>>;
-                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
-                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
-                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
-                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
-                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
-                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
-                fn send(&self, snap: &str, from: Option<&str>, flags: SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<Job>;
-                fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<Receiving>;
-                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
-                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
-                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
-                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<Delegation>>;
-                fn apply_delegation(&self, ds: &str, deleg: &Delegation) -> strata_zfs::Result<()>;
-                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<PoolScrubStatus>;
+        impl ZfsWrap for TypedZfs<'_> {
+            fn inner(&self) -> &dyn Zfs {
+                self.inner
             }
 
             fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType> {
@@ -584,12 +550,12 @@ mod tests {
         z.mount("rpool/data").unwrap();
         z.create("rpool/data-restore-g1", &[]).unwrap();
 
-        let fs_to_vol = TypedZfs {
+        let fs_to_vol = WrappedZfs(TypedZfs {
             inner: &z,
             volume_ds: "rpool/data-restore-g1",
             unmounted: AtomicBool::new(false),
             renamed: AtomicBool::new(false),
-        };
+        });
         let err = replace(&fs_to_vol, "rpool/data", "rpool/data-restore-g1", false, false).err().unwrap();
         assert_eq!(
             err.to_string(),
@@ -600,12 +566,12 @@ mod tests {
         assert_eq!(z.get_prop("rpool/data", "mounted").unwrap().as_deref(), Some("yes"));
         assert_eq!(z.children("rpool").unwrap(), vec!["rpool/data", "rpool/data-restore-g1"]);
 
-        let vol_to_fs = TypedZfs {
+        let vol_to_fs = WrappedZfs(TypedZfs {
             inner: &z,
             volume_ds: "rpool/data",
             unmounted: AtomicBool::new(false),
             renamed: AtomicBool::new(false),
-        };
+        });
         let err = replace(&vol_to_fs, "rpool/data", "rpool/data-restore-g1", false, false).err().unwrap();
         assert_eq!(
             err.to_string(),
@@ -614,6 +580,124 @@ mod tests {
         assert!(!vol_to_fs.unmounted.load(Ordering::SeqCst));
         assert!(!vol_to_fs.renamed.load(Ordering::SeqCst));
         assert_eq!(z.children("rpool").unwrap(), vec!["rpool/data", "rpool/data-restore-g1"]);
+    }
+
+    #[test]
+    fn restore_target_uses_origin_only_within_same_pool() {
+        use std::sync::Mutex;
+        use strata_zfs::{Receiving, SendFlags, WrappedZfs, ZfsWrap};
+
+        struct RecordRecv<'a> {
+            inner: &'a Fake,
+            origins: Mutex<Vec<(String, Option<String>)>>,
+        }
+
+        impl ZfsWrap for RecordRecv<'_> {
+            fn inner(&self) -> &dyn Zfs {
+                self.inner
+            }
+
+            fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<Receiving> {
+                self.origins.lock().unwrap().push((target.to_string(), opts.origin.clone()));
+                self.inner.receive(target, opts)
+            }
+        }
+
+        let cli_dir = tempfile::tempdir().unwrap();
+        let srv_dir = tempfile::tempdir().unwrap();
+        let z = Fake::open(cli_dir.path()).unwrap();
+        let srv = Fake::open(srv_dir.path()).unwrap();
+        z.create_pool("rpool").unwrap();
+        z.create_pool("altpool").unwrap();
+        z.create("rpool/home", &[]).unwrap();
+        z.write_object("rpool/home", 1, b"v1").unwrap();
+        z.snapshot(&["rpool/home@local-s1".into()], &[]).unwrap();
+
+        srv.create_pool("tank").unwrap();
+        let rx = srv.receive("tank/home@s1", &RecvOpts::default()).unwrap();
+        let tx = z.send("rpool/home@local-s1", None, SendFlags::standard(false), None, rx.stdin).unwrap();
+        tx.wait().unwrap();
+        rx.job.wait().unwrap();
+        srv.write_object("tank/home", 2, b"v2").unwrap();
+        srv.snapshot(&["tank/home@s2".into()], &[]).unwrap();
+
+        let srv_snaps = srv.snapshots("tank/home", &[]).unwrap();
+        assert_eq!(srv_snaps.len(), 2);
+        let infos = vec![
+            SnapshotInfo { name: "s1".into(), guid: srv_snaps[0].guid, generation: 1, unix_time: 100, used_bytes: 0 },
+            SnapshotInfo { name: "s2".into(), guid: srv_snaps[1].guid, generation: 2, unix_time: 200, used_bytes: 0 },
+        ];
+
+        let (a, b) = LocalSock::pair().unwrap();
+        let srv_for_peer = srv.clone();
+        let peer = std::thread::spawn(move || {
+            let mut froms = Vec::new();
+            while let Some(m) = b.recv().unwrap() {
+                match CReq::decode(&m.msg).unwrap() {
+                    CReq::ListSnapshots { .. } => {
+                        for s in &infos {
+                            b.send(&CResp::Snapshot(s.clone()).encode().unwrap(), &[]).unwrap();
+                        }
+                        b.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();
+                    }
+                    CReq::Restore { snapshot, from, .. } => {
+                        froms.push(from.clone());
+                        let fd = m.fds.into_iter().next().unwrap();
+                        let base = from.as_deref().map(|f| format!("tank/home@{f}"));
+                        let job = srv_for_peer
+                            .send(
+                                &format!("tank/home@{snapshot}"),
+                                base.as_deref(),
+                                SendFlags::standard(false),
+                                None,
+                                fd,
+                            )
+                            .unwrap();
+                        job.wait().unwrap();
+                        b.send(&CResp::Restored.encode().unwrap(), &[]).unwrap();
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+            froms
+        });
+
+        let rec = WrappedZfs(RecordRecv { inner: &z, origins: Mutex::new(Vec::new()) });
+        let net = NetClient::new(a);
+        let src = SourceConfig {
+            dataset: Some("rpool/home".into()),
+            file: None,
+            device: None,
+            interval: None,
+            randomized_delay_sec: None,
+            stale_after: None,
+            create_snapshots: true,
+            snapshot_pattern: None,
+            raw: false,
+        };
+
+        for target in ["altpool/restored", "rpool/restored"] {
+            let opts = RestoreOpts {
+                source: "home".into(),
+                snapshot: Some("s2".into()),
+                target: Some(target.into()),
+                replace: false,
+                yes: true,
+                full: false,
+            };
+            assert_eq!(restore(&rec, &net, Some(&src), &opts).unwrap(), target);
+            let got = z.content(target).unwrap();
+            assert_eq!(got.get(&1).map(Vec::as_slice), Some(b"v1".as_slice()));
+            assert_eq!(got.get(&2).map(Vec::as_slice), Some(b"v2".as_slice()));
+        }
+
+        drop(net);
+        let froms = peer.join().unwrap();
+        assert_eq!(froms, vec![None, Some("s1".into())]);
+        assert_eq!(
+            *rec.origins.lock().unwrap(),
+            vec![("altpool/restored".into(), None), ("rpool/restored".into(), Some("rpool/home@local-s1".into()))]
+        );
     }
 
     #[test]

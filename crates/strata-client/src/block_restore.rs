@@ -10,10 +10,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail, ensure};
 use rustix::fs::{AtFlags, FallocateFlags, FileType, Mode, OFlags};
 use rustix::process::{Gid, Uid};
-use strata_blockio::hash::{MAX_BLOCK_SIZE_BYTES, valid_block_size};
+use strata_blockio::hash::validate_block_geometry;
 use strata_blockio::pipe::ReadOp;
 pub use strata_blockio::restore::BlockRestoreStats;
 use strata_blockio::restore::{RestoreEvent, RestoreTarget, RestoreTransport, restore_delta, restore_full};
+use strata_disk::layout::valid_logical_sector_size;
+use strata_disk::linux::{
+    blkzeroout_or_write_zeros, ioctl_blkflsbuf, ioctl_blkgetsize64, ioctl_blksszget, read_mountinfo,
+};
 use strata_proto::BusyBackoff;
 use strata_proto::crypto::Role;
 
@@ -22,13 +26,11 @@ use crate::config::{SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp, RestoreMode};
 use crate::net::{NetClient, retry_busy};
 use crate::open_helper::{
-    ResolvedPath, WalkOpts, block_device_size, clear_nonblock, find_mounts_for_device, flush_bdev_cache,
-    probe_path_nofollow, pwrite_all, random_hex, read_mountinfo, resolve_path_nofollow,
+    ResolvedPath, WalkOpts, clear_nonblock, find_mounts_for_device, probe_path_nofollow, pwrite_all, random_hex,
+    resolve_path_nofollow,
 };
 use crate::restore::{confirm, list_snapshots, select_snapshot};
 
-// Linux `<linux/fs.h>` `BLKZEROOUT` = `_IO(0x12, 127)` = `0x127f`, takes `[u64; 2]` (`[offset, len]`).
-const BLKZEROOUT_OPCODE: rustix::ioctl::Opcode = rustix::ioctl::opcode::none(0x12, 127);
 // Linux `NAME_MAX` (255 bytes); clamp temp filename prefix so rename staging never hits ENAMETOOLONG.
 const LINUX_NAME_MAX: usize = 255;
 
@@ -61,36 +63,24 @@ fn pread_padded(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<
     Ok(())
 }
 
-fn ioctl_blkzeroout(fd: BorrowedFd<'_>, offset: u64, len: u64) -> rustix::io::Result<()> {
-    let range: [u64; 2] = [offset, len];
-    // SAFETY: Linux `BLKZEROOUT` (`0x127f`) reads a `[u64; 2]` (`[offset, len]`) pair from the
-    // pointer argument on a writable block device fd without writing back to userspace memory.
-    unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Setter::<BLKZEROOUT_OPCODE, [u64; 2]>::new(range)) }
-}
-
-fn punch_or_zero(file: &File, is_device: bool, offset: u64, len: u64) -> io::Result<()> {
+fn punch_or_zero(
+    file: &File,
+    is_device: bool,
+    sector_size: u32,
+    zeroout_supported: &mut bool,
+    offset: u64,
+    len: u64,
+) -> strata_blockio::Result<()> {
     if len == 0 {
         return Ok(());
     }
     if is_device {
-        if offset.is_multiple_of(512) && len.is_multiple_of(512) {
-            match ioctl_blkzeroout(file.as_fd(), offset, len) {
-                Ok(()) => return Ok(()),
-                Err(
-                    rustix::io::Errno::OPNOTSUPP
-                    | rustix::io::Errno::NOSYS
-                    | rustix::io::Errno::INVAL
-                    | rustix::io::Errno::NOTTY,
-                ) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-    } else {
-        match rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len) {
-            Ok(()) => return Ok(()),
-            Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {}
-            Err(e) => return Err(e.into()),
-        }
+        return blkzeroout_or_write_zeros(file, sector_size, zeroout_supported, offset, len, None);
+    }
+    match rustix::fs::fallocate(file, FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE, offset, len) {
+        Ok(()) => return Ok(()),
+        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {}
+        Err(e) => return Err(io::Error::from(e).into()),
     }
     static ZEROS: [u8; 65_536] = [0u8; 65_536];
     let mut pos = offset;
@@ -105,7 +95,7 @@ fn punch_or_zero(file: &File, is_device: bool, offset: u64, len: u64) -> io::Res
 }
 
 fn mounted_at(resolved: &Path, rdev: u64) -> Option<PathBuf> {
-    let mounts = read_mountinfo();
+    let mounts = read_mountinfo().unwrap_or_default();
     find_mounts_for_device(&mounts, rustix::fs::major(rdev), rustix::fs::minor(rdev), resolved)
         .first()
         .map(|m| m.mount_point.clone())
@@ -117,7 +107,7 @@ fn open_device_rw_at(
     display_path: &Path,
     resolved_path: &Path,
     required_size: u64,
-) -> anyhow::Result<File> {
+) -> anyhow::Result<(File, u32)> {
     let fd = match rustix::fs::openat(
         parent_fd,
         leaf,
@@ -156,14 +146,17 @@ fn open_device_rw_at(
             mp.display()
         );
     }
-    let dev_size = block_device_size(fd.as_fd())?;
+    let dev_size = ioctl_blkgetsize64(fd.as_fd())?;
     ensure!(
         dev_size >= required_size,
         "target block device {} ({dev_size} bytes) is smaller than snapshot ({required_size} bytes)",
         display_path.display()
     );
-    flush_bdev_cache(fd.as_fd(), display_path);
-    Ok(File::from(fd))
+    let logical_sector_size = ioctl_blksszget(fd.as_fd()).ok().filter(|&s| valid_logical_sector_size(s)).unwrap_or(512);
+    if let Err(e) = ioctl_blkflsbuf(fd.as_fd()) {
+        log::warn!("BLKFLSBUF on {} failed: {e}", display_path.display());
+    }
+    Ok((File::from(fd), logical_sector_size))
 }
 
 #[cfg(test)]
@@ -173,6 +166,7 @@ fn open_device_rw(path: &Path, required_size: u64) -> anyhow::Result<File> {
         WalkOpts { allow_relative: true, create_parents: false, follow_trusted_leaf_symlink: true },
     )?;
     open_device_rw_at(resolved.parent_fd.as_fd(), &resolved.leaf, path, &resolved.resolved, required_size)
+        .map(|(f, _)| f)
 }
 
 fn open_regular_rw_at(
@@ -222,6 +216,8 @@ struct UnixRestoreTarget {
     atomic_sibling: bool,
     pinned: Option<ResolvedPath>,
     file: Option<File>,
+    logical_sector_size: u32,
+    zeroout_supported: bool,
     pending_tmp: Option<OsString>,
     target_meta: Option<(u32, u32, u32)>,
 }
@@ -242,7 +238,17 @@ impl UnixRestoreTarget {
     }
 
     fn with_pinned(target_path: PathBuf, is_device: bool, atomic_sibling: bool, pinned: Option<ResolvedPath>) -> Self {
-        Self { target_path, is_device, atomic_sibling, pinned, file: None, pending_tmp: None, target_meta: None }
+        Self {
+            target_path,
+            is_device,
+            atomic_sibling,
+            pinned,
+            file: None,
+            logical_sector_size: 512,
+            zeroout_supported: true,
+            pending_tmp: None,
+            target_meta: None,
+        }
     }
 
     fn file(&self) -> strata_blockio::Result<&File> {
@@ -253,6 +259,8 @@ impl UnixRestoreTarget {
 impl RestoreTarget for UnixRestoreTarget {
     fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
         self.target_meta = None;
+        self.logical_sector_size = 512;
+        self.zeroout_supported = true;
         if self.pinned.is_none() {
             let resolved = resolve_path_nofollow(
                 &self.target_path,
@@ -267,8 +275,16 @@ impl RestoreTarget for UnixRestoreTarget {
         }
         let pinned = self.pinned.as_ref().unwrap();
         let file = if self.is_device {
-            open_device_rw_at(pinned.parent_fd.as_fd(), &pinned.leaf, &self.target_path, &pinned.resolved, size_bytes)
-                .map_err(|e| strata_blockio::Error::Io(io::Error::other(format!("{e:#}"))))?
+            let (f, sector_size) = open_device_rw_at(
+                pinned.parent_fd.as_fd(),
+                &pinned.leaf,
+                &self.target_path,
+                &pinned.resolved,
+                size_bytes,
+            )
+            .map_err(|e| strata_blockio::Error::Io(io::Error::other(format!("{e:#}"))))?;
+            self.logical_sector_size = sector_size;
+            f
         } else if delta {
             open_regular_rw_at(pinned.parent_fd.as_fd(), &pinned.leaf, &self.target_path, None)?
         } else if self.atomic_sibling {
@@ -314,8 +330,11 @@ impl RestoreTarget for UnixRestoreTarget {
     }
 
     fn zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<()> {
-        punch_or_zero(self.file()?, self.is_device, offset, len)?;
-        Ok(())
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("UnixRestoreTarget not prepared")))?;
+        punch_or_zero(file, self.is_device, self.logical_sector_size, &mut self.zeroout_supported, offset, len)
     }
 
     fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
@@ -360,10 +379,7 @@ fn start_restore_stream(
     let req = CReq::StartBlockRestore { source: source.to_string(), snapshot: snapshot.to_string(), mode };
     retry_busy(BusyBackoff::restore(net.retry_scale()), "restore", || match net.call_with_fd(&req, None)? {
         (CResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
-            ensure!(
-                valid_block_size(block_size) && size_bytes <= MAX_BLOCK_SIZE_BYTES,
-                "server sent invalid block restore geometry (size_bytes={size_bytes}, block_size={block_size})"
-            );
+            validate_block_geometry(size_bytes, block_size).context("server sent invalid block restore geometry")?;
             Ok(Ok((size_bytes, block_size, fd)))
         }
         (CResp::BlockRestoreReady { .. }, None) => {
