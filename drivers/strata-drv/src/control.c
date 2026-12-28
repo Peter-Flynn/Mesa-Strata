@@ -332,8 +332,14 @@ StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Ou
         return status;
     }
 
-    if ((IoControlCode == IOCTL_STRATA_QUERY_VOLUME ||
-         IoControlCode == IOCTL_STRATA_ARM_SNAPSHOT) &&
+    /*
+     * Read-only QUERY_VOLUME skips StrataReconcileVolumeSize (synchronous 5s-timeout
+     * IOCTL_DISK_GET_LENGTH_INFO down the storage stack) while ResizePending == 0 so periodic
+     * status polls neither wake sleeping disks nor stall 2s status-pipe deadlines; ARM_SNAPSHOT
+     * still reconciles unconditionally before arming a backup.
+     */
+    if ((IoControlCode == IOCTL_STRATA_ARM_SNAPSHOT ||
+         (IoControlCode == IOCTL_STRATA_QUERY_VOLUME && ReadAcquire(&vol->ResizePending) != 0)) &&
         ReadAcquire(&g_Global.ShuttingDown) == 0 && ReadPointerAcquire(&vol->ActiveState) != NULL) {
         StrataReconcileVolumeSize(vol);
     }
