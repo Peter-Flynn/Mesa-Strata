@@ -1056,6 +1056,56 @@ fn collapse_rel_backslashes(raw: &str) -> String {
     out
 }
 
+fn is_win_reserved_dos_device_stem(stem: &str) -> bool {
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+    {
+        return true;
+    }
+    if stem.len() >= 4 && stem.is_char_boundary(3) {
+        let (prefix, suffix) = stem.split_at(3);
+        if prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT") {
+            let mut chars = suffix.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                // Windows `RtlIsDosDeviceName_U` also matches Unicode superscripts ¹²³ (`U+00B9..=U+00B3`).
+                return matches!(c, '0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn validate_win_path_component(comp: &str) -> Result<(), &'static str> {
+    if comp.is_empty() {
+        return Err("empty path component");
+    }
+    if comp == "." || comp == ".." {
+        return Err("dot traversal segment");
+    }
+    if comp.contains('\0') {
+        return Err("path component contains NUL");
+    }
+    if comp.contains(['\\', '/']) {
+        return Err("path component contains separator");
+    }
+    if comp.contains(':') {
+        return Err("Alternate Data Stream or drive colon in path component");
+    }
+    // Win32 `RtlDosPathNameToNtPathName_U` strips trailing dots/spaces when `\\?\` is absent.
+    if comp.ends_with('.') || comp.ends_with(' ') {
+        return Err("path component ends with dot or space");
+    }
+    let stem = comp.split_once('.').map_or(comp, |(s, _)| s).trim_end_matches(' ');
+    if is_win_reserved_dos_device_stem(stem) {
+        return Err("reserved Win32 DOS device name");
+    }
+    Ok(())
+}
+
 fn validate_win_file_rel(raw: &str, rel_raw: &str) -> anyhow::Result<String> {
     let rel = collapse_rel_backslashes(rel_raw);
     ensure!(!rel.is_empty(), "file path {raw:?} cannot be a bare volume root");
@@ -1063,6 +1113,11 @@ fn validate_win_file_rel(raw: &str, rel_raw: &str) -> anyhow::Result<String> {
         !rel.contains(':'),
         "refusing Alternate Data Stream path {raw:?}: file target must use the default data stream"
     );
+    for seg in rel.split('\\') {
+        if let Err(reason) = validate_win_path_component(seg) {
+            bail!("refusing invalid Windows path segment {seg:?} in {raw:?}: {reason}");
+        }
+    }
     Ok(rel)
 }
 
@@ -1186,15 +1241,27 @@ pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 #[cfg(any(windows, test))]
 pub(crate) const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 #[cfg(any(windows, test))]
+pub(crate) const WOF_CURRENT_VERSION: u32 = 1;
+#[cfg(any(windows, test))]
+pub(crate) const WOF_PROVIDER_FILE: u32 = 2;
+#[cfg(any(windows, test))]
 pub(crate) const REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
 #[cfg(any(windows, test))]
 pub(crate) const SYMLINK_FLAG_RELATIVE: u32 = 0x0000_0001;
 
-// Windows 11 CompactOS marks regular OS boot files with `IO_REPARSE_TAG_WOF` (`0x8000_0017`);
-// post-restore verification allows only this tag on non-hive regular files and rejects all others.
+// Windows 11 CompactOS marks individual OS boot files with `IO_REPARSE_TAG_WOF` (`0x8000_0017`)
+// carrying `WOF_EXTERNAL_INFO { Version = 1, Provider = WOF_PROVIDER_FILE (2) }` at offset 8 of
+// `REPARSE_DATA_BUFFER`; reject `WOF_PROVIDER_WIM` (1), `WOF_PROVIDER_CLOUD` (3), and other tags.
 #[cfg(any(windows, test))]
-pub(crate) fn is_allowed_post_restore_file_reparse_tag(tag: u32) -> bool {
-    tag == IO_REPARSE_TAG_WOF
+pub(crate) fn is_allowed_compact_os_wof_reparse_buffer(buf: &[u8]) -> bool {
+    if buf.len() < 16 || read_u32_le(buf, 0) != IO_REPARSE_TAG_WOF {
+        return false;
+    }
+    let data_len = usize::from(read_u16_le(buf, 4));
+    if data_len < 8 || 8usize.checked_add(data_len).is_none_or(|end| end > buf.len()) {
+        return false;
+    }
+    read_u32_le(buf, 8) == WOF_CURRENT_VERSION && read_u32_le(buf, 12) == WOF_PROVIDER_FILE
 }
 
 #[cfg(any(windows, test))]
@@ -1202,7 +1269,7 @@ pub(crate) fn is_allowed_post_restore_file_reparse_tag(tag: u32) -> bool {
 pub(crate) struct WinLocalPath {
     /// Canonical verbatim volume root with trailing backslash (`\\?\X:\` or `\\?\Volume{uuid}\`).
     pub(crate) root: String,
-    /// Relative path components below `root` (non-empty, no `\`, `/`, `:`, `\0`, `.`, or `..`).
+    /// Validated relative path components below `root`.
     pub(crate) components: Vec<String>,
 }
 
@@ -1237,17 +1304,9 @@ pub(crate) fn parse_win_local_abs_path(abs: &str, allow_bare_root: bool) -> io::
         if seg.is_empty() {
             continue;
         }
-        if seg == "." || seg == ".." {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing dot traversal segment {seg:?} in path {abs:?}"),
-            ));
-        }
-        if seg.contains(':') {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing Alternate Data Stream segment {seg:?} in path {abs:?}"),
-            ));
+        if let Err(reason) = validate_win_path_component(seg) {
+            let kind = if seg.contains(':') { io::ErrorKind::PermissionDenied } else { io::ErrorKind::InvalidInput };
+            return Err(io::Error::new(kind, format!("refusing invalid path segment {seg:?} in {abs:?}: {reason}")));
         }
         if components.len() >= MAX_WIN_PATH_COMPONENTS {
             return Err(io::Error::new(
@@ -1360,6 +1419,12 @@ pub(crate) fn parse_reparse_data_buffer(
                             ));
                         }
                         continue;
+                    }
+                    if let Err(reason) = validate_win_path_component(seg) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("refusing relative symlink {sub:?} with invalid segment {seg:?}: {reason}"),
+                        ));
                     }
                     if comps.len() >= MAX_WIN_PATH_COMPONENTS {
                         return Err(io::Error::new(
@@ -2440,19 +2505,135 @@ mod tests {
     }
 
     #[test]
-    fn post_restore_wof_reparse_tag_predicate_allows_only_wof() {
-        assert!(is_allowed_post_restore_file_reparse_tag(IO_REPARSE_TAG_WOF));
+    fn compact_os_wof_reparse_buffer_requires_wof_provider_file() {
+        fn build_wof(tag: u32, declared_len: u16, version: u32, provider: u32, extra: &[u8]) -> Vec<u8> {
+            let mut buf = Vec::with_capacity(16 + extra.len());
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&declared_len.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&version.to_le_bytes());
+            buf.extend_from_slice(&provider.to_le_bytes());
+            buf.extend_from_slice(extra);
+            buf
+        }
+
+        // Minimal 8-byte WOF_EXTERNAL_INFO and realistic 16-byte CompactOS FILE_PROVIDER payload.
+        assert!(is_allowed_compact_os_wof_reparse_buffer(&build_wof(
+            IO_REPARSE_TAG_WOF,
+            8,
+            WOF_CURRENT_VERSION,
+            WOF_PROVIDER_FILE,
+            &[],
+        )));
+        assert!(is_allowed_compact_os_wof_reparse_buffer(&build_wof(
+            IO_REPARSE_TAG_WOF,
+            16,
+            WOF_CURRENT_VERSION,
+            WOF_PROVIDER_FILE,
+            &[1, 0, 0, 0, 0, 0, 0, 0],
+        )));
+
+        // Reject WOF_PROVIDER_WIM (1), WOF_PROVIDER_CLOUD (3), unknown providers, wrong versions,
+        // truncated/inconsistent buffers, and non-WOF reparse tags (symlinks, mount points, etc.).
         for rejected in [
-            0u32,
-            IO_REPARSE_TAG_MOUNT_POINT,
-            IO_REPARSE_TAG_SYMLINK,
-            0x8000_0008, // IO_REPARSE_TAG_WIM
-            0x9000_001A, // IO_REPARSE_TAG_CLOUD
-            0x8000_001B, // IO_REPARSE_TAG_APPEXECLINK
-            0xA000_001D, // IO_REPARSE_TAG_LX_SYMLINK
-            u32::MAX,
+            build_wof(IO_REPARSE_TAG_WOF, 8, WOF_CURRENT_VERSION, 1, &[]), // WOF_PROVIDER_WIM
+            build_wof(IO_REPARSE_TAG_WOF, 8, WOF_CURRENT_VERSION, 3, &[]), // WOF_PROVIDER_CLOUD
+            build_wof(IO_REPARSE_TAG_WOF, 8, WOF_CURRENT_VERSION, 0, &[]),
+            build_wof(IO_REPARSE_TAG_WOF, 8, 0, WOF_PROVIDER_FILE, &[]),
+            build_wof(IO_REPARSE_TAG_WOF, 8, 2, WOF_PROVIDER_FILE, &[]),
+            build_wof(IO_REPARSE_TAG_WOF, 4, WOF_CURRENT_VERSION, WOF_PROVIDER_FILE, &[]),
+            build_wof(IO_REPARSE_TAG_WOF, 16, WOF_CURRENT_VERSION, WOF_PROVIDER_FILE, &[]),
+            build_wof(IO_REPARSE_TAG_SYMLINK, 8, WOF_CURRENT_VERSION, WOF_PROVIDER_FILE, &[]),
+            build_wof(IO_REPARSE_TAG_MOUNT_POINT, 8, WOF_CURRENT_VERSION, WOF_PROVIDER_FILE, &[]),
+            build_wof(0x8000_0008, 8, WOF_CURRENT_VERSION, WOF_PROVIDER_FILE, &[]),
+            build_wof(0x9000_001A, 8, WOF_CURRENT_VERSION, WOF_PROVIDER_FILE, &[]),
+            build_wof(0x8000_001B, 8, WOF_CURRENT_VERSION, WOF_PROVIDER_FILE, &[]),
+            build_wof(0xA000_001D, 8, WOF_CURRENT_VERSION, WOF_PROVIDER_FILE, &[]),
+            vec![],
+            vec![0x17, 0x00, 0x00, 0x80, 8, 0, 0, 0],
+            vec![0x17, 0x00, 0x00, 0x80, 8, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0],
         ] {
-            assert!(!is_allowed_post_restore_file_reparse_tag(rejected), "unexpectedly allowed tag 0x{rejected:08X}");
+            assert!(
+                !is_allowed_compact_os_wof_reparse_buffer(&rejected),
+                "unexpectedly accepted reparse buffer {rejected:02X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn win_path_component_rejects_trailing_dot_space_and_dos_devices() {
+        for ok in [
+            "ext4.vhdx",
+            "console.txt",
+            ".hidden",
+            "a.b.c",
+            "com10.vhdx",
+            "lpt10",
+            "COM.txt",
+            "LPT.img",
+            "conin.txt",
+            "éé.vhdx",
+            "日本語.img",
+        ] {
+            assert!(validate_win_path_component(ok).is_ok(), "unexpectedly rejected {ok:?}");
+            assert!(
+                parse_win_local_abs_path(&format!(r"D:\VMs\{ok}"), false).is_ok(),
+                "parse_win_local_abs_path rejected valid leaf {ok:?}"
+            );
+        }
+
+        let mut bad: Vec<String> = vec![
+            "".into(),
+            ".".into(),
+            "..".into(),
+            "...".into(),
+            "a\\b".into(),
+            "a/b".into(),
+            "a:b".into(),
+            "a\0b".into(),
+            "foo.".into(),
+            "foo ".into(),
+            "foo. ".into(),
+            "foo .".into(),
+            "CON".into(),
+            "con.txt".into(),
+            "Con .vhdx".into(),
+            "PRN".into(),
+            "prn.log".into(),
+            "AUX".into(),
+            "aux.img".into(),
+            "NUL".into(),
+            "nul.vhdx".into(),
+            "NUL   .bin".into(),
+            "CONIN$".into(),
+            "conin$.txt".into(),
+            "CONOUT$".into(),
+            "conout$.log".into(),
+            "COM\u{00B9}".into(),
+            "com\u{00B2}.vhdx".into(),
+            "COM\u{00B3}".into(),
+            "LPT\u{00B9}".into(),
+            "lpt\u{00B2}.img".into(),
+            "LPT\u{00B3}".into(),
+        ];
+        for d in '0'..='9' {
+            bad.push(format!("COM{d}"));
+            bad.push(format!("com{d}.vhdx"));
+            bad.push(format!("LPT{d}"));
+            bad.push(format!("lpt{d}.img"));
+        }
+        for seg in &bad {
+            assert!(validate_win_path_component(seg).is_err(), "expected rejection for component {seg:?}");
+            if !seg.is_empty() && !seg.contains(['\\', '/', '\0']) {
+                assert!(
+                    parse_win_local_abs_path(&format!(r"D:\VMs\{seg}"), false).is_err(),
+                    "parse_win_local_abs_path unexpectedly accepted {seg:?}"
+                );
+                assert!(
+                    parse_win_local_abs_path(&format!(r"\\?\D:\{seg}\disk.vhdx"), false).is_err(),
+                    "parse_win_local_abs_path unexpectedly accepted ancestor {seg:?}"
+                );
+            }
         }
     }
 }

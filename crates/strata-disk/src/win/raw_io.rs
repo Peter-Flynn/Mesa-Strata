@@ -7,13 +7,13 @@
 use std::cell::UnsafeCell;
 use std::ffi::{OsStr, c_void};
 use std::fs::File;
-use std::io;
-use std::mem::{MaybeUninit, offset_of, size_of};
+use std::io::{self, Write};
+use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_MR_MID_NOT_FOUND, ERROR_NO_MORE_FILES,
     ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, LUID, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_ACCESS_DENIED,
-    STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetSidIdentifierAuthority,
@@ -33,13 +33,14 @@ use windows_sys::Win32::Security::{
     TOKEN_PRIVILEGES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_TYPE_DISK, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, FlushFileBuffers, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, OPEN_EXISTING,
-    READ_CONTROL, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
-    WIN32_FIND_DATAW, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_TYPE_DISK, FIND_FIRST_EX_LARGE_FETCH, FileDispositionInfo, FileRenameInfo, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FlushFileBuffers, GetFileInformationByHandle, GetFileType,
+    GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW, WriteFile,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED};
@@ -65,8 +66,8 @@ use crate::layout::{read_u32_le, read_u64_le, valid_logical_sector_size};
 pub(crate) use crate::plan::RzatTrimGeometry;
 use crate::plan::{
     IO_REPARSE_TAG_MOUNT_POINT, MAX_WIN_PATH_COMPONENTS, ParsedReparsePoint, WinLocalPath,
-    final_path_matches_verified_parent, has_win_device_prefix, parse_reparse_data_buffer, parse_win_local_abs_path,
-    reject_unsafe_win_file_prefix,
+    final_path_matches_verified_parent, has_win_device_prefix, is_allowed_compact_os_wof_reparse_buffer,
+    parse_reparse_data_buffer, parse_win_local_abs_path, reject_unsafe_win_file_prefix, validate_win_path_component,
 };
 
 // Win32 `VirtualAlloc` always returns memory aligned to the 64 KiB allocation granularity.
@@ -83,6 +84,7 @@ const MAX_REG_STRING_RETRIES: usize = 4;
 const MAX_SECURITY_DESCRIPTOR_BYTES: usize = 65_536;
 const MAX_SECURITY_QUERY_RETRIES: usize = 3;
 const MAX_REPARSE_HOPS: usize = 8;
+const MAX_TMP_CREATE_RETRIES: usize = 16;
 // Windows `winnt.h` `MAXIMUM_REPARSE_DATA_BUFFER_SIZE` (16 KiB NTFS reparse buffer limit).
 const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
 // `NT SERVICE\TrustedInstaller`: `S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`
@@ -92,6 +94,7 @@ const TRUSTED_INSTALLER_SUB_AUTHORITIES: [u32; 6] =
 
 // Windows WDK `wdm.h` `NtCreateFile` dispositions and create options.
 const FILE_OPEN: u32 = 0x0000_0001;
+const FILE_CREATE: u32 = 0x0000_0002;
 const FILE_OPEN_IF: u32 = 0x0000_0003;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
@@ -102,6 +105,8 @@ pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 pub const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 
 pub const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
 struct ObjectAttributes {
@@ -555,7 +560,7 @@ pub fn open_device(path: &str, access: u32, share_mode: u32, flags: u32) -> anyh
 /// `FILE_FLAG_OVERLAPPED` when `overlapped_event` is `Some`). `in_buf` must be null (when
 /// `in_len == 0`) or readable for `in_len` bytes, and `out_buf` must be null (when `out_len == 0`)
 /// or writable for `out_len` bytes, satisfying the layout and alignment expected by `ioctl`.
-pub unsafe fn device_io_control_raw(
+pub(crate) unsafe fn device_io_control_raw(
     handle: HANDLE,
     overlapped_event: Option<&OwnedHandle>,
     ioctl: u32,
@@ -876,10 +881,10 @@ fn ntstatus_to_io_error(status: NTSTATUS) -> io::Error {
 }
 
 fn validate_single_component(comp: &str) -> io::Result<()> {
-    if comp.is_empty() || comp == "." || comp == ".." || comp.contains(['\\', '/', ':', '\0']) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid single path component {comp:?}")));
-    }
-    Ok(())
+    validate_win_path_component(comp).map_err(|reason| {
+        let kind = if comp.contains(':') { io::ErrorKind::PermissionDenied } else { io::ErrorKind::InvalidInput };
+        io::Error::new(kind, format!("invalid single path component {comp:?}: {reason}"))
+    })
 }
 
 fn nt_create_component_status(
@@ -951,23 +956,37 @@ fn open_volume_root_dir(root: &str, access: u32) -> io::Result<OwnedHandle> {
     .map_err(win32_io_error)
 }
 
-fn open_child_dir_pinned(parent: &OwnedHandle, comp: &str, create_missing: bool) -> io::Result<OwnedHandle> {
-    // NT `IoSetShareAccess` only enforces `ShareAccess` (here omitting `FILE_SHARE_DELETE` to
-    // prevent concurrent directory rename/swap) when `DesiredAccess` includes a data right
-    // (`FILE_LIST_DIRECTORY == FILE_READ_DATA`). Fall back to metadata/traverse-only access on
-    // `STATUS_ACCESS_DENIED` so non-admin callers can still traverse traverse-only ancestor ACLs.
+fn open_child_dir_pinned(
+    parent: &OwnedHandle,
+    comp: &str,
+    create_missing: bool,
+    extra_access: u32,
+    allow_admin_traverse_fallback: bool,
+    label: &str,
+) -> io::Result<(OwnedHandle, bool)> {
+    // NT `IoSetShareAccess` only enforces `ShareAccess` (omitting `FILE_SHARE_DELETE` to prevent
+    // concurrent directory rename/swap) when `DesiredAccess` includes a data right
+    // (`FILE_LIST_DIRECTORY == FILE_READ_DATA`). Never use `FALLBACK_ACCESS` for leaf `VerifiedDir`
+    // handles or non-admin-owned directories; only admin-owned intermediate traverse-only ancestors
+    // may fall back, and only after immediate owner verification.
     const PIN_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE;
     const FALLBACK_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE;
     const DIR_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
     const DIR_OPTS: u32 =
         FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT;
 
+    let pin_access = PIN_ACCESS | extra_access;
+    let allow_fallback = allow_admin_traverse_fallback && extra_access == 0;
+
     // Try `FILE_OPEN` first so existing read-only ancestors never see `FILE_OPEN_IF`.
-    match nt_create_component_status(parent, comp, PIN_ACCESS, 0, DIR_SHARE, FILE_OPEN, DIR_OPTS)? {
-        Ok(h) => return Ok(h),
-        Err(STATUS_ACCESS_DENIED) => {
+    match nt_create_component_status(parent, comp, pin_access, 0, DIR_SHARE, FILE_OPEN, DIR_OPTS)? {
+        Ok(h) => return Ok((h, false)),
+        Err(STATUS_ACCESS_DENIED) if allow_fallback => {
             match nt_create_component_status(parent, comp, FALLBACK_ACCESS, 0, DIR_SHARE, FILE_OPEN, DIR_OPTS)? {
-                Ok(h) => return Ok(h),
+                Ok(h) => {
+                    verify_handle_admin_owner(&h, true, label)?;
+                    return Ok((h, true));
+                }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND) if create_missing => {}
                 Err(st) => return Err(ntstatus_to_io_error(st)),
             }
@@ -979,23 +998,21 @@ fn open_child_dir_pinned(parent: &OwnedHandle, comp: &str, create_missing: bool)
     match nt_create_component_status(
         parent,
         comp,
-        PIN_ACCESS,
+        pin_access,
         FILE_ATTRIBUTE_DIRECTORY,
         DIR_SHARE,
         FILE_OPEN_IF,
         DIR_OPTS,
     )? {
-        Ok(h) => Ok(h),
-        Err(STATUS_ACCESS_DENIED) => nt_create_component_status(
-            parent,
-            comp,
-            FALLBACK_ACCESS,
-            FILE_ATTRIBUTE_DIRECTORY,
-            DIR_SHARE,
-            FILE_OPEN_IF,
-            DIR_OPTS,
-        )?
-        .map_err(ntstatus_to_io_error),
+        Ok(h) => Ok((h, false)),
+        Err(STATUS_ACCESS_DENIED) if allow_fallback => {
+            // Open existing only (never create with `FALLBACK_ACCESS`) in case a racing creator
+            // materialized an admin-owned traverse-only ancestor between `FILE_OPEN` and `FILE_OPEN_IF`.
+            let h = nt_create_component_status(parent, comp, FALLBACK_ACCESS, 0, DIR_SHARE, FILE_OPEN, DIR_OPTS)?
+                .map_err(ntstatus_to_io_error)?;
+            verify_handle_admin_owner(&h, true, label)?;
+            Ok((h, true))
+        }
         Err(st) => Err(ntstatus_to_io_error(st)),
     }
 }
@@ -1066,15 +1083,9 @@ fn read_reparse_point_buffer(handle: &OwnedHandle, label: &str) -> io::Result<Ve
     Ok(buf)
 }
 
-pub(crate) fn read_reparse_tag(handle: &OwnedHandle, label: &str) -> io::Result<u32> {
+pub(crate) fn is_compact_os_wof_reparse(handle: &OwnedHandle, label: &str) -> io::Result<bool> {
     let buf = read_reparse_point_buffer(handle, label)?;
-    if buf.len() < 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("truncated reparse data buffer header for {label}"),
-        ));
-    }
-    Ok(read_u32_le(&buf, 0))
+    Ok(is_allowed_compact_os_wof_reparse_buffer(&buf))
 }
 
 /// Returns the canonical `\\?\Volume{uuid}\` target if `handle` (opened with
@@ -1122,6 +1133,15 @@ impl VerifiedDir {
     }
 }
 
+fn verified_parent_str(parent: &VerifiedDir) -> io::Result<&str> {
+    parent.canonical_path().to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("verified parent path {} is not valid UTF-8", parent.canonical_path().display()),
+        )
+    })
+}
+
 fn resolve_win_local_path(path: &Path, allow_bare_root: bool, reject_trailing_sep: bool) -> io::Result<WinLocalPath> {
     let raw_bytes = path.as_os_str().as_encoded_bytes();
     if raw_bytes.is_empty() || raw_bytes.contains(&0) {
@@ -1160,6 +1180,7 @@ fn walk_dir_chain(
     target: &WinLocalPath,
     create_missing: bool,
     allow_leaf_reparse: bool,
+    extra_leaf_access: u32,
     hops: usize,
 ) -> io::Result<VerifiedDir> {
     if hops > MAX_REPARSE_HOPS {
@@ -1169,7 +1190,12 @@ fn walk_dir_chain(
         ));
     }
 
-    let root_h = open_volume_root_dir(&target.root, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE)?;
+    let root_access = FILE_READ_ATTRIBUTES
+        | FILE_TRAVERSE
+        | READ_CONTROL
+        | SYNCHRONIZE
+        | if target.components.is_empty() { extra_leaf_access } else { 0 };
+    let root_h = open_volume_root_dir(&target.root, root_access)?;
     let root_attrs = query_dir_attributes(&root_h, &target.root)?;
     let mut verified_count = 0usize;
     if (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -1204,7 +1230,21 @@ fn walk_dir_chain(
         };
 
         let (_, parent_h, parent_canon) = ancestors.last().expect("volume root handle always present");
-        let dir_h = open_child_dir_pinned(parent_h, comp, create_missing)?;
+        let (dir_h, used_fallback) = open_child_dir_pinned(
+            parent_h,
+            comp,
+            create_missing,
+            if is_last { extra_leaf_access } else { 0 },
+            !is_last,
+            &comp_path,
+        )?;
+        let mut dir_owner_verified = used_fallback;
+        if used_fallback {
+            for (anc_path, anc_h, _) in &ancestors[verified_count..] {
+                verify_handle_admin_owner(anc_h, true, anc_path)?;
+            }
+            verified_count = ancestors.len();
+        }
         let attrs = query_dir_attributes(&dir_h, &comp_path)?;
 
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -1214,57 +1254,48 @@ fn walk_dir_chain(
                     format!("refusing reparse point / junction / symlink directory {comp_path}"),
                 ));
             }
-            verify_handle_admin_owner(&dir_h, true, &comp_path)?;
+            if !dir_owner_verified {
+                verify_handle_admin_owner(&dir_h, true, &comp_path)?;
+                dir_owner_verified = true;
+            }
             for (anc_path, anc_h, _) in &ancestors[verified_count..] {
                 verify_handle_admin_owner(anc_h, true, anc_path)?;
             }
-            verified_count = ancestors.len() + 1;
+            verified_count = ancestors.len();
 
             let raw_buf = read_reparse_point_buffer(&dir_h, &comp_path)?;
-            match parse_reparse_data_buffer(&raw_buf, &target.root, &cur_comps)? {
-                ParsedReparsePoint::NonNameSurrogate(_) => {
-                    let child_canon = final_path_matching_namespace(&dir_h, parent_canon, &comp_path)?;
-                    if !final_path_matches_verified_parent(&child_canon, parent_canon, Some(comp)) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "refusing {comp_path}: resolved path {child_canon:?} escapes verified parent {parent_canon:?}"
-                            ),
-                        ));
-                    }
-                    cur_comps.push(comp.clone());
-                    ancestors.push((comp_path, dir_h, child_canon));
+            if let ParsedReparsePoint::Redirect(redirected) =
+                parse_reparse_data_buffer(&raw_buf, &target.root, &cur_comps)?
+            {
+                // Drop pinned source handles before recursing so chained hops do not stack
+                // redundant ancestor pins; all source ancestors were already owner-verified.
+                drop(dir_h);
+                drop(ancestors);
+                if is_last {
+                    return walk_dir_chain(&redirected, false, allow_leaf_reparse, extra_leaf_access, hops + 1);
                 }
-                ParsedReparsePoint::Redirect(redirected) => {
-                    // Drop pinned source handles before recursing so chained hops do not stack
-                    // redundant ancestor pins; all source ancestors were already owner-verified.
-                    drop(dir_h);
-                    drop(ancestors);
-                    if is_last {
-                        return walk_dir_chain(&redirected, false, allow_leaf_reparse, hops + 1);
-                    }
-                    let verified_target = walk_dir_chain(&redirected, false, true, hops + 1)?;
-                    let canon_str = verified_target.canonical_path().to_str().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "resolved reparse target is not valid UTF-8")
-                    })?;
-                    let mut next_target = parse_win_local_abs_path(canon_str, true)?;
-                    drop(verified_target);
-                    next_target.components.extend(target.components[idx + 1..].iter().cloned());
-                    return walk_dir_chain(&next_target, create_missing, allow_leaf_reparse, hops + 1);
-                }
+                let verified_target = walk_dir_chain(&redirected, false, true, 0, hops + 1)?;
+                let canon_str = verified_target.canonical_path().to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "resolved reparse target is not valid UTF-8")
+                })?;
+                let mut next_target = parse_win_local_abs_path(canon_str, true)?;
+                drop(verified_target);
+                next_target.components.extend(target.components[idx + 1..].iter().cloned());
+                return walk_dir_chain(&next_target, create_missing, allow_leaf_reparse, extra_leaf_access, hops + 1);
             }
-        } else {
-            let child_canon = final_path_matching_namespace(&dir_h, parent_canon, &comp_path)?;
-            if !final_path_matches_verified_parent(&child_canon, parent_canon, Some(comp)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing {comp_path}: resolved path {child_canon:?} escapes verified parent {parent_canon:?}"
-                    ),
-                ));
-            }
-            cur_comps.push(comp.clone());
-            ancestors.push((comp_path, dir_h, child_canon));
+        }
+
+        let child_canon = final_path_matching_namespace(&dir_h, parent_canon, &comp_path)?;
+        if !final_path_matches_verified_parent(&child_canon, parent_canon, Some(comp)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing {comp_path}: resolved path {child_canon:?} escapes verified parent {parent_canon:?}"),
+            ));
+        }
+        cur_comps.push(comp.clone());
+        ancestors.push((comp_path, dir_h, child_canon));
+        if dir_owner_verified {
+            verified_count = ancestors.len();
         }
     }
 
@@ -1272,9 +1303,18 @@ fn walk_dir_chain(
     Ok(VerifiedDir { handle, canonical_path: PathBuf::from(canonical_path) })
 }
 
-pub fn open_verified_dir(path: &Path, create_missing: bool, allow_leaf_reparse: bool) -> io::Result<VerifiedDir> {
+pub fn open_verified_dir_with_access(
+    path: &Path,
+    create_missing: bool,
+    allow_leaf_reparse: bool,
+    extra_leaf_access: u32,
+) -> io::Result<VerifiedDir> {
     let target = resolve_win_local_path(path, true, false)?;
-    walk_dir_chain(&target, create_missing, allow_leaf_reparse, 0)
+    walk_dir_chain(&target, create_missing, allow_leaf_reparse, extra_leaf_access, 0)
+}
+
+pub fn open_verified_dir(path: &Path, create_missing: bool, allow_leaf_reparse: bool) -> io::Result<VerifiedDir> {
+    open_verified_dir_with_access(path, create_missing, allow_leaf_reparse, 0)
 }
 
 pub fn open_verified_parent_and_leaf(path: &Path, create_missing: bool) -> io::Result<(VerifiedDir, String)> {
@@ -1282,7 +1322,7 @@ pub fn open_verified_parent_and_leaf(path: &Path, create_missing: bool) -> io::R
     let leaf = parsed.components.pop().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no parent directory", path.display()))
     })?;
-    let parent = walk_dir_chain(&parsed, create_missing, true, 0)?;
+    let parent = walk_dir_chain(&parsed, create_missing, true, 0, 0)?;
     Ok((parent, leaf))
 }
 
@@ -1294,12 +1334,7 @@ pub fn open_regular_file_in_dir(
     create: bool,
     extra_options: u32,
 ) -> io::Result<OwnedHandle> {
-    let parent_str = parent.canonical_path().to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("verified parent path {} is not valid UTF-8", parent.canonical_path().display()),
-        )
-    })?;
+    let parent_str = verified_parent_str(parent)?;
     let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
     // `FILE_SYNCHRONOUS_IO_NONALERT` requires `SYNCHRONIZE` in `DesiredAccess`.
     let desired_access = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -1333,14 +1368,9 @@ pub fn open_regular_file_in_dir(
 /// reparse points (allowing callers such as `vhdx_mount` to inspect a bound volume mount point
 /// via `read_reparse_mount_target` before unmounting).
 pub fn open_child_dir_no_follow(parent: &VerifiedDir, leaf: &str) -> io::Result<OwnedHandle> {
-    let parent_str = parent.canonical_path().to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("verified parent path {} is not valid UTF-8", parent.canonical_path().display()),
-        )
-    })?;
+    let parent_str = verified_parent_str(parent)?;
     let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
-    let handle = open_child_dir_pinned(parent.handle(), leaf, false)?;
+    let (handle, _) = open_child_dir_pinned(parent.handle(), leaf, false, 0, false, &label)?;
     query_dir_attributes(&handle, &label)?;
     let final_path = final_path_matching_namespace(&handle, parent_str, &label)?;
     if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
@@ -1350,6 +1380,184 @@ pub fn open_child_dir_no_follow(parent: &VerifiedDir, leaf: &str) -> io::Result<
         ));
     }
     Ok(handle)
+}
+
+/// Opens or creates a non-reparse child subdirectory purely handle-relative under `parent` and
+/// returns it as a pinned `VerifiedDir` (refusing any reparse point on `leaf`).
+pub fn open_child_dir_pinned_in_dir(parent: &VerifiedDir, leaf: &str, create_missing: bool) -> io::Result<VerifiedDir> {
+    let parent_str = verified_parent_str(parent)?;
+    let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
+    let (handle, _) = open_child_dir_pinned(parent.handle(), leaf, create_missing, 0, false, &label)?;
+    let attrs = query_dir_attributes(&handle, &label)?;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing reparse point / junction / symlink directory {label}"),
+        ));
+    }
+    let final_path = final_path_matching_namespace(&handle, parent_str, &label)?;
+    if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: resolved path {final_path:?} escapes verified parent {parent_str:?}"),
+        ));
+    }
+    Ok(VerifiedDir { handle, canonical_path: PathBuf::from(final_path) })
+}
+
+/// # Safety
+///
+/// `handle` must be a valid open Win32 file handle granted `DELETE` access.
+unsafe fn mark_raw_handle_for_deletion(handle: HANDLE) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: Caller guarantees `handle` is open with `DELETE`; `info` matches `FileDispositionInfo`.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(last_os_error());
+    }
+    Ok(())
+}
+
+/// # Safety
+///
+/// `handle` must be a valid open Win32 file handle granted `DELETE` access on the same volume as `parent`.
+unsafe fn rename_handle_in_dir(handle: HANDLE, parent: &VerifiedDir, leaf: &str) -> io::Result<()> {
+    const _: () = {
+        assert!(align_of::<FILE_RENAME_INFO>() <= align_of::<u64>());
+        assert!(offset_of!(FILE_RENAME_INFO, FileName).is_multiple_of(align_of::<u16>()));
+    };
+
+    validate_single_component(leaf)?;
+    let leaf_utf16: Vec<u16> = leaf.encode_utf16().collect();
+    let name_bytes = leaf_utf16
+        .len()
+        .checked_mul(size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("file name {leaf:?} too long")))?;
+    let name_off = offset_of!(FILE_RENAME_INFO, FileName);
+    // Reserve space for a trailing NUL `u16` and satisfy `>= size_of::<FILE_RENAME_INFO>()` even for 1-char names.
+    let buf_bytes = name_off
+        .checked_add((leaf_utf16.len() + 1) * size_of::<u16>())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("file name {leaf:?} too long")))?
+        .max(size_of::<FILE_RENAME_INFO>());
+    let buf_bytes_u32 = u32::try_from(buf_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("file name {leaf:?} too long")))?;
+
+    let mut raw_buf = vec![0u64; buf_bytes.div_ceil(size_of::<u64>())];
+    let info_ptr = raw_buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `raw_buf` is 8-byte aligned (`>= align_of::<FILE_RENAME_INFO>()`), zero-initialized,
+    // and large enough for `FILE_RENAME_INFO` plus `leaf_utf16` and a trailing NUL code unit.
+    unsafe {
+        (*info_ptr).Anonymous.ReplaceIfExists = true;
+        (*info_ptr).RootDirectory = parent.handle().as_raw();
+        (*info_ptr).FileNameLength = name_bytes;
+        let dst = raw_buf.as_mut_ptr().cast::<u8>().add(name_off).cast::<u16>();
+        std::ptr::copy_nonoverlapping(leaf_utf16.as_ptr(), dst, leaf_utf16.len());
+    }
+    // SAFETY: Caller guarantees `handle` is open with `DELETE` on `parent`'s volume; `raw_buf`
+    // holds a valid `FILE_RENAME_INFO` payload of `buf_bytes_u32` bytes.
+    if unsafe { SetFileInformationByHandle(handle, FileRenameInfo, raw_buf.as_ptr().cast(), buf_bytes_u32) } == 0 {
+        return Err(last_os_error());
+    }
+    Ok(())
+}
+
+pub fn delete_regular_file_in_dir(parent: &VerifiedDir, leaf: &str) -> io::Result<()> {
+    let parent_str = verified_parent_str(parent)?;
+    let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
+    let handle = nt_create_component_status(
+        parent.handle(),
+        leaf,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        0,
+        FILE_SHARE_ALL,
+        FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+    )?
+    .map_err(ntstatus_to_io_error)?;
+    verify_regular_file_attrs(&handle, &label)?;
+    let final_path = final_path_matching_namespace(&handle, parent_str, &label)?;
+    if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: resolved path {final_path:?} escapes verified parent {parent_str:?}"),
+        ));
+    }
+    // Mark for deletion only after verifying `handle` is a regular non-reparse disk file inside `parent`.
+    // SAFETY: `handle` was opened with `DELETE` access above and stays open until return.
+    unsafe { mark_raw_handle_for_deletion(handle.as_raw()) }
+}
+
+struct TempFileCleanup {
+    file: File,
+    disarmed: bool,
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            // SAFETY: Rust drops fields after `Drop::drop`, so `self.file` is still open with `DELETE`.
+            let _ = unsafe { mark_raw_handle_for_deletion(self.file.as_raw_handle()) };
+        }
+    }
+}
+
+fn atomic_stage_and_rename_in_dir(
+    parent: &VerifiedDir,
+    leaf: &str,
+    write_fn: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    validate_single_component(leaf)?;
+    let pid = std::process::id();
+    let mut tmp_handle = None;
+    for _ in 0..MAX_TMP_CREATE_RETRIES {
+        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut rnd = [0u8; 4];
+        let tag = if getrandom::fill(&mut rnd).is_ok() { u32::from_le_bytes(rnd) } else { 0 };
+        let tmp_name = format!(".strata-tmp-{pid}-{seq}-{tag:08x}");
+        match nt_create_component_status(
+            parent.handle(),
+            &tmp_name,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_NONE,
+            FILE_CREATE,
+            FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )? {
+            Ok(h) => {
+                tmp_handle = Some(h);
+                break;
+            }
+            Err(STATUS_OBJECT_NAME_COLLISION) => continue,
+            Err(st) => return Err(ntstatus_to_io_error(st)),
+        }
+    }
+    let tmp_handle = tmp_handle.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "exhausted retries creating staging file in verified directory")
+    })?;
+
+    let mut staged = TempFileCleanup { file: File::from(tmp_handle), disarmed: false };
+    write_fn(&mut staged.file)?;
+    staged.file.sync_all()?;
+    // SAFETY: `staged.file` was created inside `parent` with `DELETE` access.
+    unsafe { rename_handle_in_dir(staged.file.as_raw_handle(), parent, leaf) }?;
+    staged.disarmed = true;
+    Ok(())
+}
+
+pub fn atomic_write_file_in_dir(parent: &VerifiedDir, leaf: &str, bytes: &[u8]) -> io::Result<()> {
+    atomic_stage_and_rename_in_dir(parent, leaf, |file| file.write_all(bytes))
+}
+
+pub fn atomic_copy_file_in_dir(parent: &VerifiedDir, leaf: &str, src: &mut File) -> io::Result<()> {
+    atomic_stage_and_rename_in_dir(parent, leaf, |file| io::copy(src, file).map(|_| ()))
 }
 
 /// Walks every intermediate directory component and opens the regular leaf file handle-relative

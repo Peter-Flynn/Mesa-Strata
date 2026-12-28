@@ -21,7 +21,7 @@ pub mod vss;
 pub use strata_disk::win::raw_io::{
     ConsoleCtrlGuard, FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT,
     MAX_SECTOR_SIZE, OwnedHandle, OwnedRegKey, PageAlignedBuf, VerifiedDir, create_manual_reset_event,
-    device_io_control, device_io_control_raw, from_wide, from_wide_ptr, ioctl_no_data, last_os_error, last_win32_error,
+    device_io_control, from_wide, from_wide_ptr, ioctl_no_data, last_os_error, last_win32_error,
     open_child_dir_no_follow, open_device, open_existing_raw, open_non_reparse_file_under_root, open_process_token,
     open_regular_file_in_dir, open_verified_dir, open_verified_parent_and_leaf, query_disk_length, query_sector_size,
     read_reparse_mount_target, to_wide, to_wide_os, verify_handle_admin_owner, win32_io_error,

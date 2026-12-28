@@ -32,15 +32,13 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
-use crate::plan::{
-    final_path_within_volume_guid, is_allowed_post_restore_file_reparse_tag, is_fat_filesystem, win_volume_drive_letter,
-};
+use crate::plan::{IO_REPARSE_TAG_WOF, final_path_within_volume_guid, is_fat_filesystem, win_volume_drive_letter};
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
     FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, device_io_control, enable_privilege,
-    final_path_by_handle, from_wide, last_os_error, last_win32_error, open_device, open_process_token,
-    read_reparse_tag, system32_exe, to_wide, win32_io_error,
+    final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error, last_win32_error, open_device,
+    open_process_token, system32_exe, to_wide, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -101,11 +99,11 @@ fn verify_non_reparse_entry(
         if !allow_wof || is_dir {
             bail!("refusing reparse point {verbatim_path:?} during post-restore boot repair");
         }
-        let tag = read_reparse_tag(&handle, verbatim_path)
-            .with_context(|| format!("inspecting reparse tag on {verbatim_path:?}"))?;
+        let is_compact_os = is_compact_os_wof_reparse(&handle, verbatim_path)
+            .with_context(|| format!("inspecting reparse point on {verbatim_path:?}"))?;
         ensure!(
-            is_allowed_post_restore_file_reparse_tag(tag),
-            "refusing non-WOF reparse point (tag 0x{tag:08X}) at {verbatim_path:?} during post-restore boot repair"
+            is_compact_os,
+            "refusing non-CompactOS reparse point at {verbatim_path:?} during post-restore boot repair"
         );
     }
 
@@ -254,7 +252,7 @@ fn verify_boot_tree(
                 if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
                     && (!allow_wof_files
                         || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-                        || !is_allowed_post_restore_file_reparse_tag(data.dwReserved0))
+                        || data.dwReserved0 != IO_REPARSE_TAG_WOF)
                 {
                     bail!("refusing reparse point {child_path:?} during post-restore boot repair");
                 }
