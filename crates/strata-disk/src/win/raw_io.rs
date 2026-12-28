@@ -67,7 +67,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, Ope
 use windows_sys::core::PCWSTR;
 
 pub use crate::layout::MAX_SECTOR_SIZE;
-use crate::layout::{read_u32_le, read_u64_le, valid_logical_sector_size};
+use crate::layout::{format_guid, new_guid_v4, read_u32_le, read_u64_le, valid_logical_sector_size};
 pub(crate) use crate::plan::RzatTrimGeometry;
 use crate::plan::{
     IO_REPARSE_TAG_MOUNT_POINT, MAX_WIN_PATH_COMPONENTS, ParsedReparsePoint, WIN_DACL_UNTRUSTED_WRITE_MASK,
@@ -143,6 +143,11 @@ pub const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
 // Windows `winnt.h` `FILE_PERSISTENT_ACLS` volume attribute flag.
 const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+// Windows `winnt.h` `NtLoadKeyEx` process-private application-hive flags.
+const REG_APP_HIVE: u32 = 0x0000_0010;
+const REG_PROCESS_PRIVATE: u32 = 0x0000_0020;
+const REG_HIVE_NO_RM: u32 = 0x0000_0100;
+const REG_APP_HIVE_OPEN_READ_ONLY: u32 = 0x0000_2000;
 
 pub const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -158,8 +163,8 @@ struct ObjectAttributes {
     security_quality_of_service: *const c_void,
 }
 
-// SAFETY: `NtCreateFile` and `NtSetInformationFile` are standard `ntdll.dll` exports matching the
-// Windows WDK ABI signatures.
+// SAFETY: `NtCreateFile`, `NtSetInformationFile`, and `NtLoadKeyEx` are standard `ntdll.dll`
+// exports matching the Windows WDK/NT ABI signatures.
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtCreateFile(
@@ -181,6 +186,16 @@ unsafe extern "system" {
         file_information: *const c_void,
         length: u32,
         file_information_class: u32,
+    ) -> NTSTATUS;
+    fn NtLoadKeyEx(
+        target_key: *const ObjectAttributes,
+        source_file: *const ObjectAttributes,
+        flags: u32,
+        trust_class_key: HANDLE,
+        event: HANDLE,
+        desired_access: u32,
+        root_handle: *mut HANDLE,
+        io_status: *mut IO_STATUS_BLOCK,
     ) -> NTSTATUS;
 }
 
@@ -450,6 +465,90 @@ impl Drop for OwnedRegKey {
             RegCloseKey(self.0);
         }
     }
+}
+
+fn encode_nt_wide_len(s: &str, label: &str) -> anyhow::Result<(Vec<u16>, u16, u16)> {
+    ensure!(!s.contains('\0'), "{label} contains embedded NUL");
+    let wide = to_wide(s);
+    let byte_len = (wide.len() - 1)
+        .checked_mul(size_of::<u16>())
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| anyhow::anyhow!("{label} exceeds UNICODE_STRING length limit"))?;
+    let max_len = byte_len
+        .checked_add(size_of::<u16>() as u16)
+        .ok_or_else(|| anyhow::anyhow!("{label} exceeds UNICODE_STRING max length"))?;
+    Ok((wide, byte_len, max_len))
+}
+
+/// Mounts `hive_file_path` as a process-private application hive under `\Registry\A\{<rand-guid>}`
+/// via `NtLoadKeyEx`, returning `(root_key, unload_event)` where `unload_event` is signaled by the
+/// kernel (`CMHIVE.UnloadEventArray`) once hive unload and backing file closure complete.
+pub(crate) fn nt_load_private_app_hive(
+    hive_file_path: &str,
+    desired_access: u32,
+    read_only: bool,
+) -> anyhow::Result<(OwnedRegKey, OwnedHandle)> {
+    let unload_event = create_manual_reset_event().context("CreateEventW(app hive unload event)")?;
+
+    let guid_bytes = new_guid_v4().context("generating GUID for private app-hive mount point")?;
+    let target_nt = format!(r"\Registry\A\{{{}}}", format_guid(&guid_bytes));
+    let source_nt = format!(r"\??\{}", hive_file_path.strip_prefix(r"\\?\").unwrap_or(hive_file_path));
+
+    let (mut target_w, target_len, target_max) = encode_nt_wide_len(&target_nt, "app-hive target key path")?;
+    let (mut source_w, source_len, source_max) = encode_nt_wide_len(&source_nt, "app-hive source file path")?;
+
+    let target_us = UNICODE_STRING { Length: target_len, MaximumLength: target_max, Buffer: target_w.as_mut_ptr() };
+    let source_us = UNICODE_STRING { Length: source_len, MaximumLength: source_max, Buffer: source_w.as_mut_ptr() };
+    let target_oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: null_mut(),
+        object_name: &raw const target_us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null(),
+        security_quality_of_service: null(),
+    };
+    let source_oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: null_mut(),
+        object_name: &raw const source_us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null(),
+        security_quality_of_service: null(),
+    };
+
+    let mut flags = REG_APP_HIVE | REG_PROCESS_PRIVATE | REG_HIVE_NO_RM;
+    if read_only {
+        flags |= REG_APP_HIVE_OPEN_READ_ONLY;
+    }
+
+    let mut root_raw: HANDLE = null_mut();
+    // SAFETY: `target_oa` and `source_oa` reference live `UNICODE_STRING` buffers for the duration
+    // of the call; `unload_event` is a valid manual-reset event handle; `root_raw` is writable;
+    // `trust_class_key` and unused `io_status` are null per the `NtLoadKeyEx` app-hive contract.
+    let status = unsafe {
+        NtLoadKeyEx(
+            &raw const target_oa,
+            &raw const source_oa,
+            flags,
+            null_mut(),
+            unload_event.as_raw(),
+            desired_access,
+            &mut root_raw,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        // SAFETY: `RtlNtStatusToDosError` is a pure status-code lookup in `ntdll.dll`.
+        let win32 = unsafe { RtlNtStatusToDosError(status) };
+        return Err(win32_io_error(win32)).with_context(|| {
+            format!("NtLoadKeyEx(app hive, {hive_file_path}, read_only={read_only}, status=0x{:08X})", status as u32)
+        });
+    }
+    // SAFETY: `NtLoadKeyEx` returned `NT_SUCCESS(status)` and populated `root_raw` with an owned
+    // registry root key handle closable via `RegCloseKey`.
+    let root_key = unsafe { OwnedRegKey::from_raw(root_raw.cast()) }
+        .with_context(|| format!("NtLoadKeyEx({hive_file_path}) succeeded with null root handle"))?;
+    Ok((root_key, unload_event))
 }
 
 pub struct FindHandle(HANDLE);
@@ -975,6 +1074,7 @@ pub fn verify_handle_admin_or_current_user_owner(
 pub(crate) fn verify_handle_no_untrusted_dacl_mask(
     handle: &OwnedHandle,
     allow_trusted_installer: bool,
+    allow_current_user: bool,
     forbidden_mask: u32,
     label: &str,
 ) -> io::Result<()> {
@@ -1020,7 +1120,7 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
         return Err(last_os_error());
     }
 
-    let current_user = TokenUserSid::query_current_process()?;
+    let current_user = if allow_current_user { Some(TokenUserSid::query_current_process()?) } else { None };
     let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
     let mask_offset = offset_of!(ACCESS_ALLOWED_ACE, Mask);
     for i in 0..size_info.AceCount {
@@ -1090,7 +1190,7 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
                     IsWellKnownSid(sid, WinLocalSystemSid) != 0
                         || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
                         || (allow_trusted_installer && is_trusted_installer_sid(sid))
-                        || current_user.matches_raw(sid)
+                        || current_user.as_ref().is_some_and(|u| u.matches_raw(sid))
                 };
                 if !trusted {
                     return Err(io::Error::new(
@@ -1117,7 +1217,7 @@ pub fn verify_handle_no_untrusted_write_dacl(
     allow_trusted_installer: bool,
     label: &str,
 ) -> io::Result<()> {
-    verify_handle_no_untrusted_dacl_mask(handle, allow_trusted_installer, WIN_DACL_UNTRUSTED_WRITE_MASK, label)
+    verify_handle_no_untrusted_dacl_mask(handle, allow_trusted_installer, true, WIN_DACL_UNTRUSTED_WRITE_MASK, label)
 }
 
 pub fn volume_has_persistent_acls(handle: &OwnedHandle) -> io::Result<bool> {

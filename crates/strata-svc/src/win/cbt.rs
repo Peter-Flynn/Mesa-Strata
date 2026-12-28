@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! Windows `strata_drv.sys` (`\\.\MesaStrataCbt`) IOCTL client, Model 1B store management,
-//! restore-suppression guard, and `VolumeCbtHub` driver capture adapters.
+//! and `VolumeCbtHub` driver capture adapters.
 //!
 //! Direct Win32 calls remain within non-GUI system DLLs so `strata-svc.exe` and `strata-cli.exe`
 //! carry zero `user32.dll`, `gdi32.dll`, or `shell32.dll` static imports.
@@ -34,12 +34,11 @@ use crate::cbt_hub::{
 use crate::cbt_ioctl::{
     IOCTL_STRATA_ACK_EPOCH, IOCTL_STRATA_ARM_SNAPSHOT, IOCTL_STRATA_CHECKIN, IOCTL_STRATA_FREEZE_EPOCH,
     IOCTL_STRATA_GET_DRIVER_INFO, IOCTL_STRATA_QUERY_VOLUME, IOCTL_STRATA_READ_BITMAP, IOCTL_STRATA_STORE_CONTROL,
-    STRATA_ACK_ABORT_MERGE, STRATA_ACK_COMMIT, STRATA_ACK_RESET_BASELINE, STRATA_ACK_SUPPRESS_START,
-    STRATA_CBT_ABI_VERSION, STRATA_CBT_BLOCK_SIZE, STRATA_CBT_USER_PATH, STRATA_DRV_FLAG_DISABLED_REG,
-    STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_BOUND, STRATA_DRV_FLAG_STORE_CONFIGURED,
-    STRATA_DRV_FLAG_STORE_LOADED_BOOT, STRATA_DRV_FLAG_STRIKE_TRIPPED, STRATA_STORE_ACTION_CLEAR,
-    STRATA_STORE_ACTION_CONFIGURE, STRATA_STORE_ACTION_INVALIDATE, STRATA_STORE_MAX_BYTES, STRATA_STORE_MIN_BYTES,
-    STRATA_STORE_PAGE_SIZE, STRATA_VOL_FLAG_NO_FLUSH_BARRIER, STRATA_VOL_FLAG_OVERFLOW,
+    STRATA_ACK_ABORT_MERGE, STRATA_ACK_COMMIT, STRATA_CBT_ABI_VERSION, STRATA_CBT_BLOCK_SIZE, STRATA_CBT_USER_PATH,
+    STRATA_DRV_FLAG_DISABLED_REG, STRATA_DRV_FLAG_PASSTHROUGH, STRATA_DRV_FLAG_STORE_BOUND,
+    STRATA_DRV_FLAG_STORE_CONFIGURED, STRATA_DRV_FLAG_STORE_LOADED_BOOT, STRATA_DRV_FLAG_STRIKE_TRIPPED,
+    STRATA_STORE_ACTION_CLEAR, STRATA_STORE_ACTION_CONFIGURE, STRATA_STORE_ACTION_INVALIDATE, STRATA_STORE_MAX_BYTES,
+    STRATA_STORE_MIN_BYTES, STRATA_STORE_PAGE_SIZE, STRATA_VOL_FLAG_NO_FLUSH_BARRIER, STRATA_VOL_FLAG_OVERFLOW,
     STRATA_VOL_FLAG_RESYNC_REQUIRED, STRATA_VOL_FLAG_SUPPRESSED, STRATA_VOL_FLAG_TRACKING, StrataAckIn, StrataArmIn,
     StrataArmOut, StrataDriverInfoOut, StrataFreezeIn, StrataFreezeOut, StrataReadBitmapIn, StrataStoreControlIn,
     StrataVolumeInfoOut, StrataVolumeNameIn, build_consumed_slot_header, encode_nt_device_name, format_boot_id,
@@ -287,53 +286,6 @@ impl KernelCbtClient {
                 .context(format!("IOCTL_STRATA_ACK_EPOCH({nt_name}, action={action})"))
         })?;
         Ok(())
-    }
-
-    pub fn begin_restore_suppression(volume_guid: &str) -> anyhow::Result<Option<RestoreSuppressionGuard>> {
-        let Some(client) = Self::open_optional(false)? else {
-            return Ok(None);
-        };
-        let info = client.driver_info()?;
-        if (info.driver_flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 {
-            return Ok(None);
-        }
-        let nt_name = Self::resolve_nt_device_name(volume_guid)?;
-        let Some(vol) = client.query_volume_optional(&nt_name)? else {
-            return Ok(None);
-        };
-        if (vol.volume_flags & STRATA_VOL_FLAG_TRACKING) == 0 {
-            return Ok(None);
-        }
-        client.ack_epoch(&nt_name, vol.instance_id, 0, STRATA_ACK_SUPPRESS_START)?;
-        Ok(Some(RestoreSuppressionGuard { client, nt_name, instance_id: vol.instance_id, finished: false }))
-    }
-}
-
-/// Holds a dedicated `\\.\MesaStrataCbt` handle while restore writes are suppressed so dropping
-/// without `finish_reset_baseline` triggers driver `EvtFileCleanup` (`RESYNC_REQUIRED`).
-pub struct RestoreSuppressionGuard {
-    client: KernelCbtClient,
-    nt_name: String,
-    instance_id: u64,
-    finished: bool,
-}
-
-impl RestoreSuppressionGuard {
-    pub fn finish_reset_baseline(mut self) -> anyhow::Result<()> {
-        self.client.ack_epoch(&self.nt_name, self.instance_id, 0, STRATA_ACK_RESET_BASELINE)?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-impl Drop for RestoreSuppressionGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            log::warn!(
-                "restore suppression guard dropped without baseline reset for {}; closing driver handle to fail closed",
-                self.nt_name
-            );
-        }
     }
 }
 

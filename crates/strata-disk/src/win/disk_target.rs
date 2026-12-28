@@ -21,7 +21,10 @@ use windows_sys::Win32::System::Ioctl::{
 
 use crate::gpt::read_partition_layout;
 use crate::layout::{DiskLayout, PartitionRecord};
-use crate::plan::{PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, gpt_wipe_ranges, write_layout_tables};
+use crate::plan::{
+    DiskRestoreMode, PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, gpt_wipe_ranges, write_layout_tables,
+};
+use crate::win::cbt::RestoreSuppressionGuard;
 use crate::win::post_restore::{detect_post_restore_mode, run_post_restore};
 use crate::win::probe::{detect_boot_disk_numbers, enumerate_volumes_on_disk, query_sector_sizes};
 use crate::win::raw_io::{
@@ -65,6 +68,9 @@ pub(crate) fn update_disk_properties(handle: &OwnedHandle, device_path: &str) ->
 pub struct WinRawDiskBackend {
     disk_number: u32,
     io: AlignedRawIo,
+    // Declared strictly before `locked_volumes` so CBT suppression handles always close before
+    // volume locks are released even during error/panic unwinding.
+    cbt_guards: Vec<(String, RestoreSuppressionGuard)>,
     locked_volumes: Vec<OwnedHandle>,
     rzat_trim: Option<RzatTrimGeometry>,
 }
@@ -111,6 +117,7 @@ impl WinRawDiskBackend {
             .with_context(|| format!("enumerating volumes on PhysicalDrive{disk_number}"))?;
         let mut seen_devs = BTreeSet::new();
         let mut locked_volumes = Vec::new();
+        let mut locked_guids = Vec::new();
         for vol in volumes {
             if seen_devs.insert(vol.volume_device.to_ascii_lowercase()) {
                 let h = open_device(
@@ -121,10 +128,29 @@ impl WinRawDiskBackend {
                 )?;
                 lock_and_dismount_handle(&h, &vol.volume_device, io.cancel())?;
                 locked_volumes.push(h);
+                locked_guids.push(vol.volume_guid);
             }
         }
 
-        Ok(Self { disk_number, io, locked_volumes, rzat_trim })
+        // Construct `backend` before acquiring suppression guards so a failure partway through
+        // unwinds via `Drop`, closing already-acquired CBT handles before unlocking volumes.
+        let mut backend =
+            Self { disk_number, io, cbt_guards: Vec::with_capacity(locked_guids.len()), locked_volumes, rzat_trim };
+        for vol_guid in &locked_guids {
+            if let Some(guard) = RestoreSuppressionGuard::acquire(vol_guid).with_context(|| {
+                format!("suppressing strata-drv CBT tracking for {vol_guid} on PhysicalDrive{disk_number}")
+            })? {
+                backend.cbt_guards.push((vol_guid.clone(), guard));
+            }
+        }
+
+        Ok(backend)
+    }
+
+    fn unlock_volumes(&mut self) {
+        for vol in self.locked_volumes.drain(..) {
+            let _ = ioctl_no_data(&vol, FSCTL_UNLOCK_VOLUME, None);
+        }
     }
 }
 
@@ -177,8 +203,9 @@ impl RawDiskBackend for WinRawDiskBackend {
         }
 
         self.io.flush()?;
-        // Drop old locked volume handles strictly before `IOCTL_DISK_UPDATE_PROPERTIES` so
-        // `partmgr` can tear down stale partition device objects during the rescan.
+        // Release CBT suppression handles (`EvtFileCleanup` -> `RESYNC_REQUIRED`) strictly before
+        // dropping old locked volume handles and rescanning with `IOCTL_DISK_UPDATE_PROPERTIES`.
+        self.cbt_guards.clear();
         self.locked_volumes.clear();
         let _ = ioctl_no_data(self.io.handle(), IOCTL_DISK_UPDATE_PROPERTIES, None);
         Ok(())
@@ -201,13 +228,34 @@ impl RawDiskBackend for WinRawDiskBackend {
         self.io.flush()
     }
 
-    fn post_restore_os(&mut self, layout: &DiskLayout, cancel: &AtomicBool) -> anyhow::Result<()> {
-        // Flush raw disk writes BEFORE unlocking and closing volume handles so Windows cannot
-        // remount and touch volumes before the final disk flush lands.
+    fn finish_restore(&mut self, mode: DiskRestoreMode) -> anyhow::Result<()> {
+        // Flush raw disk writes BEFORE resetting/releasing CBT suppression and unlocking volumes so
+        // Windows cannot remount volumes before the final disk flush and baseline rotation land.
         self.io.flush()?;
-        for vol in self.locked_volumes.drain(..) {
-            let _ = ioctl_no_data(&vol, FSCTL_UNLOCK_VOLUME, None);
+        let mut first_err: Option<anyhow::Error> = None;
+        if mode == DiskRestoreMode::Delta {
+            for (vol_guid, guard) in self.cbt_guards.drain(..) {
+                if let Err(err) = guard.finish_reset_baseline().with_context(|| {
+                    format!("resetting strata-drv CBT baseline for {vol_guid} on PhysicalDrive{}", self.disk_number)
+                }) && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+        } else {
+            self.cbt_guards.clear();
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        self.unlock_volumes();
+        Ok(())
+    }
+
+    fn post_restore_os(&mut self, layout: &DiskLayout, cancel: &AtomicBool) -> anyhow::Result<()> {
+        self.io.flush()?;
+        self.cbt_guards.clear();
+        self.unlock_volumes();
         run_post_restore(self.disk_number, layout, cancel, detect_post_restore_mode())
     }
 }
@@ -215,8 +263,7 @@ impl RawDiskBackend for WinRawDiskBackend {
 impl Drop for WinRawDiskBackend {
     fn drop(&mut self) {
         let _ = self.io.flush();
-        for vol in self.locked_volumes.drain(..) {
-            let _ = ioctl_no_data(&vol, FSCTL_UNLOCK_VOLUME, None);
-        }
+        self.cbt_guards.clear();
+        self.unlock_volumes();
     }
 }

@@ -402,6 +402,7 @@ mod win_volume {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    use strata_disk::win::RestoreSuppressionGuard;
     use strata_disk::win::volume_target::WinVolumeRestoreTarget;
 
     use super::RestoreTarget;
@@ -410,7 +411,7 @@ mod win_volume {
     pub struct VolumeRestoreTarget {
         inner: WinVolumeRestoreTarget,
         volume_guid: Option<String>,
-        suppression: Option<crate::win::cbt::RestoreSuppressionGuard>,
+        suppression: Option<RestoreSuppressionGuard>,
     }
 
     impl VolumeRestoreTarget {
@@ -450,7 +451,7 @@ mod win_volume {
             if self.suppression.is_none()
                 && let Some(guid) = &self.volume_guid
             {
-                match crate::win::cbt::KernelCbtClient::begin_restore_suppression(guid) {
+                match RestoreSuppressionGuard::acquire(guid) {
                     Ok(guard) => {
                         if guard.is_some() {
                             log::info!(

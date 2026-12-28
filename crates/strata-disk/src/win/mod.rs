@@ -7,12 +7,14 @@
 //! against `strata-disk` run cleanly in unmodified Windows 11 Setup USB / WinRE with zero
 //! COM/WMI/GUI DLL dependencies.
 
+pub mod cbt;
 pub mod disk_target;
 pub mod post_restore;
 pub mod probe;
 pub mod raw_io;
 pub mod volume_target;
 
+pub use cbt::RestoreSuppressionGuard;
 pub use disk_target::WinRawDiskBackend;
 pub use post_restore::{PostRestoreMode, run_post_restore};
 pub use probe::{

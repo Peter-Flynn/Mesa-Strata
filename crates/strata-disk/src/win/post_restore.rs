@@ -3,8 +3,9 @@
 //! Non-mutating Windows post-restore OS boot repair: verifies OS + ESP/boot partitions, clears
 //! `DISK_ATTRIBUTE_OFFLINE` on offline OS target disks, locates the restored volumes strictly by
 //! `(target_disk_number, starting_offset)`, clears `MountedDevices` inside the restored offline
-//! `SYSTEM` registry hive via `RegLoadKeyW`, and runs native `bcdboot.exe` using temporary unused
-//! drive letters so any untouched original disk is never modified.
+//! `SYSTEM` registry hive via a process-private `NtLoadKeyEx` app hive, and runs native
+//! `bcdboot.exe` using temporary unused drive letters so any untouched original disk is never
+//! modified.
 
 use std::collections::BTreeSet;
 use std::mem::size_of;
@@ -17,6 +18,7 @@ use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
     ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -27,27 +29,29 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW,
-    RegLoadKeyW, RegOpenKeyExW, RegUnLoadKeyW,
+    HKEY, KEY_READ, KEY_SET_VALUE, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW, RegFlushKey,
+    RegOpenKeyExW,
 };
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
+use crate::layout::{DiskLayout, GPT_TYPE_ESP, PartitionRole, PartitionStyle};
 pub use crate::plan::PostRestoreMode;
 use crate::plan::{
     IO_REPARSE_TAG_WOF, WIN_DACL_UNTRUSTED_WRITE_MASK, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, build_bcdboot_args,
     final_path_within_volume_guid, validate_post_restore_boot_fs, validate_post_restore_os_fs, win_volume_drive_letter,
 };
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
-use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
+use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points, verify_volume_is_gpt_esp};
 use crate::win::raw_io::{
     FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, device_io_control, enable_privilege,
-    final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error, last_win32_error, open_device,
-    open_existing_raw, open_process_token, system32_exe, to_wide, verify_handle_admin_owner,
-    verify_handle_no_untrusted_dacl_mask, volume_has_persistent_acls, win32_io_error,
+    final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error, last_win32_error,
+    nt_load_private_app_hive, open_device, open_existing_raw, open_process_token, system32_exe, to_wide,
+    verify_handle_admin_owner, verify_handle_no_untrusted_dacl_mask, volume_has_persistent_acls, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const HIVE_UNLOAD_TIMEOUT_MS: u32 = 15_000;
 // Hard bounds against crafted deep or huge directory trees under `\Windows\Boot`, `\Boot`, or `\EFI`,
 // and crafted offline `BCD` / `BCD-Template` registry hives.
 const MAX_BOOT_WALK_DEPTH: usize = 16;
@@ -104,7 +108,7 @@ fn verify_handle_acl(handle: &OwnedHandle, acl_check: AclCheck, label: &str) -> 
         AclCheck::OsRootAllowAddSubdir => WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND,
     };
     verify_handle_admin_owner(handle, true, label).with_context(|| format!("verifying owner of {label:?}"))?;
-    verify_handle_no_untrusted_dacl_mask(handle, true, forbidden_mask, label)
+    verify_handle_no_untrusted_dacl_mask(handle, true, false, forbidden_mask, label)
         .with_context(|| format!("verifying DACL of {label:?}"))?;
     Ok(())
 }
@@ -217,7 +221,7 @@ fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str, acl: VolumeAclPo
         bail!("required offline registry hive {hive_verbatim:?} is missing");
     }
 
-    // `RegLoadKeyW` may replay companion log files next to `SYSTEM`; ensure none is a reparse point.
+    // `NtLoadKeyEx` may replay companion log files next to `SYSTEM`; ensure none is a reparse point.
     for log_name in ["SYSTEM.LOG", "SYSTEM.LOG1", "SYSTEM.LOG2"] {
         let log_path = format!(r"{cur}\{log_name}");
         let _ = verify_non_reparse_entry(&log_path, os_vol_guid, Some(false), false, acl.entry)?;
@@ -354,46 +358,72 @@ fn verify_boot_tree(
     Ok(true)
 }
 
-struct LoadedHiveGuard {
-    subkey_name: String,
-    subkey_wide: Vec<u16>,
-    loaded: bool,
+struct PrivateAppHive {
+    root: Option<OwnedRegKey>,
+    unload_event: OwnedHandle,
+    hive_path: String,
+    read_only: bool,
 }
 
-impl LoadedHiveGuard {
-    fn load(subkey_name: String, hive_file_path: &str) -> anyhow::Result<Self> {
-        let subkey_wide = to_wide(&subkey_name);
-        let hive_wide = to_wide(hive_file_path);
-        // SAFETY: `HKEY_LOCAL_MACHINE` is a predefined root handle and both paths are NUL-terminated UTF-16.
-        let st = unsafe { RegLoadKeyW(HKEY_LOCAL_MACHINE, subkey_wide.as_ptr(), hive_wide.as_ptr()) };
-        if st != ERROR_SUCCESS {
-            return Err(win32_io_error(st))
-                .with_context(|| format!("RegLoadKeyW(HKLM\\{subkey_name}, {hive_file_path})"));
-        }
-        Ok(Self { subkey_name, subkey_wide, loaded: true })
+impl PrivateAppHive {
+    fn load(hive_file_path: &str, read_only: bool) -> anyhow::Result<Self> {
+        let desired_access = if read_only { KEY_READ } else { KEY_READ | KEY_SET_VALUE };
+        let (root, unload_event) = nt_load_private_app_hive(hive_file_path, desired_access, read_only)?;
+        Ok(Self { root: Some(root), unload_event, hive_path: hive_file_path.to_string(), read_only })
     }
 
-    fn unload(mut self) -> anyhow::Result<()> {
-        if self.loaded {
-            self.loaded = false;
-            // SAFETY: Caller has closed all subkey handles under `HKLM\{subkey_name}` before unloading.
-            let st = unsafe { RegUnLoadKeyW(HKEY_LOCAL_MACHINE, self.subkey_wide.as_ptr()) };
-            if st != ERROR_SUCCESS {
-                return Err(win32_io_error(st)).with_context(|| format!("RegUnLoadKeyW(HKLM\\{})", self.subkey_name));
-            }
+    fn root(&self) -> &OwnedRegKey {
+        self.root.as_ref().expect("PrivateAppHive root handle closed before unload")
+    }
+
+    fn wait_unloaded(&self) -> anyhow::Result<()> {
+        // App hives may unload asynchronously via `CmpLateUnloadHiveWorker` after the last key
+        // handle closes; waiting on `CMHIVE.UnloadEventArray` ensures the kernel closes backing
+        // hive file handles before `bcdboot.exe` or `DriveSlot::drop` runs.
+        // SAFETY: `self.unload_event` is a valid open manual-reset Win32 event handle.
+        let rc = unsafe { WaitForSingleObject(self.unload_event.as_raw(), HIVE_UNLOAD_TIMEOUT_MS) };
+        if rc == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        if rc == WAIT_TIMEOUT {
+            bail!(
+                "timed out after {HIVE_UNLOAD_TIMEOUT_MS} ms waiting for private app hive {:?} to finish unloading",
+                self.hive_path
+            );
+        }
+        Err(last_os_error()).with_context(|| format!("WaitForSingleObject(unload {:?})", self.hive_path))
+    }
+
+    fn unload(mut self, flush: bool) -> anyhow::Result<()> {
+        if let Some(root) = self.root.take() {
+            let flush_res = if flush && !self.read_only {
+                // SAFETY: `root` is an open writable app-hive root handle.
+                let rc = unsafe { RegFlushKey(root.as_raw()) };
+                if rc == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(win32_io_error(rc)).with_context(|| format!("RegFlushKey({:?})", self.hive_path))
+                }
+            } else {
+                Ok(())
+            };
+            // Always close `root` strictly before waiting on `unload_event`, even on flush error,
+            // so the kernel always tears down the app hive and closes its backing file handle.
+            drop(root);
+            let wait_res = self.wait_unloaded();
+            flush_res?;
+            wait_res?;
         }
         Ok(())
     }
 }
 
-impl Drop for LoadedHiveGuard {
+impl Drop for PrivateAppHive {
     fn drop(&mut self) {
-        if self.loaded {
-            self.loaded = false;
-            // SAFETY: All subkeys opened after this guard were dropped first by Rust reverse drop order.
-            let st = unsafe { RegUnLoadKeyW(HKEY_LOCAL_MACHINE, self.subkey_wide.as_ptr()) };
-            if st != ERROR_SUCCESS {
-                log::warn!("RegUnLoadKeyW(HKLM\\{}) failed during cleanup: win32 error {st}", self.subkey_name);
+        if let Some(root) = self.root.take() {
+            drop(root);
+            if let Err(err) = self.wait_unloaded() {
+                log::warn!("private app hive {:?} unload cleanup failed: {err:#}", self.hive_path);
             }
         }
     }
@@ -488,7 +518,7 @@ fn poll_restored_volumes(
         let vols = enumerate_volumes_on_disk(target_disk_number)?;
         let os_vol = vols.iter().find(|v| v.starting_offset == os_offset).cloned();
         let boot_vol = vols.iter().find(|v| v.starting_offset == boot_offset).cloned();
-        // Wait until both volumes report a mounted filesystem so `RegLoadKeyW` and `bcdboot.exe`
+        // Wait until both volumes report a mounted filesystem so `NtLoadKeyEx` and `bcdboot.exe`
         // never race against NTFS/FAT32 remount completion.
         if let (Some(o), Some(b)) = (os_vol, boot_vol)
             && o.filesystem.is_some()
@@ -519,7 +549,7 @@ fn reject_symbolic_link_value(key: &OwnedRegKey, key_label: &str) -> anyhow::Res
 }
 
 fn open_reg_component_no_link(
-    parent: Option<&OwnedRegKey>,
+    parent: &OwnedRegKey,
     component: &str,
     sam: u32,
     key_label: &str,
@@ -529,13 +559,11 @@ fn open_reg_component_no_link(
         "invalid single-component registry key name {component:?} at {key_label}"
     );
     let comp_w = to_wide(component);
-    let parent_raw = parent.map_or(HKEY_LOCAL_MACHINE, OwnedRegKey::as_raw);
     let mut raw: HKEY = null_mut();
     // `REG_OPTION_OPEN_LINK` suppresses symlink traversal only on the final path component;
     // rejecting `\` in `component` guarantees strictly single-component opens without following links.
-    // SAFETY: `parent_raw` is either predefined `HKEY_LOCAL_MACHINE` or an open `OwnedRegKey`,
-    // `comp_w` is NUL-terminated UTF-16, and `raw` is writable.
-    let st = unsafe { RegOpenKeyExW(parent_raw, comp_w.as_ptr(), REG_OPTION_OPEN_LINK, sam, &mut raw) };
+    // SAFETY: `parent` is an open `OwnedRegKey`, `comp_w` is NUL-terminated UTF-16, and `raw` is writable.
+    let st = unsafe { RegOpenKeyExW(parent.as_raw(), comp_w.as_ptr(), REG_OPTION_OPEN_LINK, sam, &mut raw) };
     if st == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
@@ -564,65 +592,77 @@ fn query_reg_dword_opt(key: &OwnedRegKey, value_name: &str, key_label: &str) -> 
     }
 }
 
-fn verify_offline_hive_no_links(subkey_prefix: &str, hive_path: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
+struct HiveWalk<'a> {
+    hive_path: &'a str,
+    cancel: &'a AtomicBool,
+    name_buf: Vec<u16>,
+    visited: usize,
+    stack: Vec<(OwnedRegKey, String, usize)>,
+}
+
+impl HiveWalk<'_> {
+    fn scan_children(&mut self, key: &OwnedRegKey, label: &str, depth: usize) -> anyhow::Result<()> {
+        let mut idx = 0u32;
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                bail!("post-restore cancelled while scanning offline hive {:?}", self.hive_path);
+            }
+            let Some(name_len) = key
+                .enum_subkey_into(idx, &mut self.name_buf, MAX_HIVE_SUBKEY_CHARS)
+                .map_err(win32_io_error)
+                .with_context(|| format!("RegEnumKeyExW({label}[{idx}])"))?
+            else {
+                break;
+            };
+            let child_name = String::from_utf16(&self.name_buf[..name_len])
+                .with_context(|| format!("invalid UTF-16 subkey name under {label}[{idx}]"))?;
+            let child_label = format!("{label}\\{child_name}");
+            self.visited += 1;
+            ensure!(
+                self.visited <= MAX_HIVE_WALK_KEYS,
+                "offline hive {:?} exceeded {MAX_HIVE_WALK_KEYS} keys at {child_label}",
+                self.hive_path
+            );
+            ensure!(
+                depth < MAX_HIVE_WALK_DEPTH,
+                "offline hive {:?} exceeded depth {MAX_HIVE_WALK_DEPTH} at {child_label}",
+                self.hive_path
+            );
+            let child_key = open_reg_component_no_link(key, &child_name, KEY_READ, &child_label)?
+                .with_context(|| format!("offline hive subkey {child_label} disappeared during scan"))?;
+            self.stack.push((child_key, child_label, depth + 1));
+            idx += 1;
+        }
+        Ok(())
+    }
+}
+
+fn verify_offline_hive_no_links(hive_label: &str, hive_path: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
     if cancel.load(Ordering::Acquire) {
         bail!("post-restore cancelled before scanning offline hive {hive_path:?}");
     }
-    let subkey = format!("{subkey_prefix}_{}", std::process::id());
-    let hive = LoadedHiveGuard::load(subkey.clone(), hive_path)?;
+    let hive = PrivateAppHive::load(hive_path, true)?;
 
     let scan_res = (|| -> anyhow::Result<()> {
-        let root_label = format!("HKLM\\{subkey}");
-        let root_key = open_reg_component_no_link(None, &subkey, KEY_READ, &root_label)?
-            .with_context(|| format!("loaded offline hive root {root_label} is missing"))?;
+        reject_symbolic_link_value(hive.root(), hive_label)?;
 
-        let mut stack: Vec<(OwnedRegKey, String, usize)> = vec![(root_key, root_label, 0)];
-        let mut name_buf: Vec<u16> = Vec::new();
-        let mut visited: usize = 1;
-
-        while let Some((key, label, depth)) = stack.pop() {
+        let mut walk = HiveWalk { hive_path, cancel, name_buf: Vec::new(), visited: 1, stack: Vec::new() };
+        walk.scan_children(hive.root(), hive_label, 0)?;
+        while let Some((key, label, depth)) = walk.stack.pop() {
             if cancel.load(Ordering::Acquire) {
                 bail!("post-restore cancelled while scanning offline hive {hive_path:?}");
             }
-            let mut idx = 0u32;
-            loop {
-                if cancel.load(Ordering::Acquire) {
-                    bail!("post-restore cancelled while scanning offline hive {hive_path:?}");
-                }
-                let Some(name_len) = key
-                    .enum_subkey_into(idx, &mut name_buf, MAX_HIVE_SUBKEY_CHARS)
-                    .map_err(win32_io_error)
-                    .with_context(|| format!("RegEnumKeyExW({label}[{idx}])"))?
-                else {
-                    break;
-                };
-                let child_name = String::from_utf16(&name_buf[..name_len])
-                    .with_context(|| format!("invalid UTF-16 subkey name under {label}[{idx}]"))?;
-                let child_label = format!("{label}\\{child_name}");
-                visited += 1;
-                ensure!(
-                    visited <= MAX_HIVE_WALK_KEYS,
-                    "offline hive {hive_path:?} exceeded {MAX_HIVE_WALK_KEYS} keys at {child_label}"
-                );
-                ensure!(
-                    depth < MAX_HIVE_WALK_DEPTH,
-                    "offline hive {hive_path:?} exceeded depth {MAX_HIVE_WALK_DEPTH} at {child_label}"
-                );
-                let child_key = open_reg_component_no_link(Some(&key), &child_name, KEY_READ, &child_label)?
-                    .with_context(|| format!("offline hive subkey {child_label} disappeared during scan"))?;
-                stack.push((child_key, child_label, depth + 1));
-                idx += 1;
-            }
+            walk.scan_children(&key, &label, depth)?;
         }
         Ok(())
     })();
 
-    // Every `OwnedRegKey` (including `root_key` and all stacked child handles) was dropped when
-    // the closure above returned, strictly before unloading the hive even on error.
-    let unload_res = hive.unload();
+    // Every child `OwnedRegKey` was dropped when the closure returned, strictly before closing the
+    // app-hive root handle and waiting on the kernel unload event.
+    let unload_res = hive.unload(false);
     if let Err(err) = scan_res {
         if let Err(uerr) = unload_res {
-            log::warn!("RegUnLoadKeyW(HKLM\\{subkey}) failed after scan error: {uerr:#}");
+            log::warn!("private app hive {hive_label} ({hive_path:?}) unload failed after scan error: {uerr:#}");
         }
         return Err(err);
     }
@@ -631,21 +671,19 @@ fn verify_offline_hive_no_links(subkey_prefix: &str, hive_path: &str, cancel: &A
 
 fn verify_control_set_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cs_name: &str) -> anyhow::Result<()> {
     let cs_label = format!("{root_label}\\{cs_name}");
-    let Some(cs_key) = open_reg_component_no_link(Some(root_key), cs_name, KEY_READ, &cs_label)? else {
+    let Some(cs_key) = open_reg_component_no_link(root_key, cs_name, KEY_READ, &cs_label)? else {
         return Ok(());
     };
     let ctrl_label = format!("{cs_label}\\Control");
-    let Some(ctrl_key) = open_reg_component_no_link(Some(&cs_key), "Control", KEY_READ, &ctrl_label)? else {
+    let Some(ctrl_key) = open_reg_component_no_link(&cs_key, "Control", KEY_READ, &ctrl_label)? else {
         return Ok(());
     };
 
-    if let Some(nls_key) = open_reg_component_no_link(Some(&ctrl_key), "Nls", KEY_READ, &format!("{ctrl_label}\\Nls"))?
-    {
-        let _ =
-            open_reg_component_no_link(Some(&nls_key), "Language", KEY_READ, &format!("{ctrl_label}\\Nls\\Language"))?;
+    if let Some(nls_key) = open_reg_component_no_link(&ctrl_key, "Nls", KEY_READ, &format!("{ctrl_label}\\Nls"))? {
+        let _ = open_reg_component_no_link(&nls_key, "Language", KEY_READ, &format!("{ctrl_label}\\Nls\\Language"))?;
     }
     for leaf in ["ProductOptions", "Session Manager", "Windows", "MiniNT"] {
-        let _ = open_reg_component_no_link(Some(&ctrl_key), leaf, KEY_READ, &format!("{ctrl_label}\\{leaf}"))?;
+        let _ = open_reg_component_no_link(&ctrl_key, leaf, KEY_READ, &format!("{ctrl_label}\\{leaf}"))?;
     }
     Ok(())
 }
@@ -653,7 +691,7 @@ fn verify_control_set_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cs_
 fn verify_system_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
     let mut control_sets: BTreeSet<u32> = [1, 2, 3, 4].into_iter().collect();
     let select_label = format!("{root_label}\\Select");
-    if let Some(select_key) = open_reg_component_no_link(Some(root_key), "Select", KEY_READ, &select_label)? {
+    if let Some(select_key) = open_reg_component_no_link(root_key, "Select", KEY_READ, &select_label)? {
         for val_name in ["Default", "Current"] {
             if let Some(n) = query_reg_dword_opt(&select_key, val_name, &select_label)? {
                 control_sets.insert(n);
@@ -704,7 +742,7 @@ fn verify_dest_bcd_hive(
             PartitionStyle::Gpt => format!("{boot_letter}:\\EFI\\Microsoft\\Boot\\BCD"),
             PartitionStyle::Mbr => format!("{boot_letter}:\\Boot\\BCD"),
         };
-        verify_offline_hive_no_links("StrataRestoreBcd", &hive_path, cancel)?;
+        verify_offline_hive_no_links("BCD", &hive_path, cancel)?;
     }
     Ok(())
 }
@@ -723,21 +761,19 @@ fn clear_offline_mounted_devices(
     // `DriveSlot::acquire` so `FILE_FLAG_BACKUP_SEMANTICS` can traverse restricted system ACLs.
     verify_offline_hive_path(os_letter, os_vol_guid, os_acl)?;
 
-    let subkey = format!("StrataRestoreSys_{}", std::process::id());
     let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
-    let hive = LoadedHiveGuard::load(subkey.clone(), &hive_path)?;
+    let hive = PrivateAppHive::load(&hive_path, false)?;
 
     let work_res = (|| -> anyhow::Result<usize> {
-        let root_label = format!("HKLM\\{subkey}");
-        let root_key = open_reg_component_no_link(None, &subkey, KEY_READ, &root_label)?
-            .with_context(|| format!("loaded offline SYSTEM root {root_label} is missing"))?;
+        let root_label = "SYSTEM";
+        reject_symbolic_link_value(hive.root(), root_label)?;
 
         // Check `bcdboot.exe`-consulted `SYSTEM` subkeys before mutating `MountedDevices`.
-        verify_system_bcdboot_keys(&root_key, &root_label, cancel)?;
+        verify_system_bcdboot_keys(hive.root(), root_label, cancel)?;
 
-        let mounted_label = format!("{root_label}\\MountedDevices");
+        let mounted_label = "SYSTEM\\MountedDevices";
         let Some(key) =
-            open_reg_component_no_link(Some(&root_key), "MountedDevices", KEY_READ | KEY_SET_VALUE, &mounted_label)?
+            open_reg_component_no_link(hive.root(), "MountedDevices", KEY_READ | KEY_SET_VALUE, mounted_label)?
         else {
             return Ok(0);
         };
@@ -805,8 +841,8 @@ fn clear_offline_mounted_devices(
         Ok(names.len())
     })();
 
-    // Every subkey handle opened under `HKLM\{subkey}` was dropped when the closure returned.
-    let unload_res = hive.unload();
+    // Every subkey handle opened under the app-hive root was dropped when the closure returned.
+    let unload_res = hive.unload(work_res.is_ok());
     match work_res {
         Ok(deleted) => {
             unload_res?;
@@ -814,7 +850,7 @@ fn clear_offline_mounted_devices(
         }
         Err(err) => {
             if let Err(uerr) = unload_res {
-                log::warn!("RegUnLoadKeyW(HKLM\\{subkey}) failed after SYSTEM error: {uerr:#}");
+                log::warn!("private app hive SYSTEM ({hive_path:?}) unload failed after error: {uerr:#}");
             }
             Err(err)
         }
@@ -878,11 +914,19 @@ pub fn run_post_restore(
     };
 
     let boot_part = match layout.style {
-        PartitionStyle::Gpt => layout
-            .partitions
-            .iter()
-            .find(|p| p.role == PartitionRole::Esp)
-            .ok_or_else(|| anyhow::anyhow!("GPT Windows OS layout missing ESP partition for bcdboot"))?,
+        PartitionStyle::Gpt => {
+            let esp = layout
+                .partitions
+                .iter()
+                .find(|p| p.role == PartitionRole::Esp)
+                .ok_or_else(|| anyhow::anyhow!("GPT Windows OS layout missing ESP partition for bcdboot"))?;
+            ensure!(
+                esp.gpt_type_guid == Some(GPT_TYPE_ESP),
+                "GPT ESP partition {:?} does not carry GPT_TYPE_ESP",
+                esp.part_name
+            );
+            esp
+        }
         PartitionStyle::Mbr => layout.partitions.iter().find(|p| p.mbr_bootable).unwrap_or(os_part),
     };
 
@@ -912,7 +956,16 @@ pub fn run_post_restore(
 
     if live {
         verify_volume_persistent_acls(&os_vol.volume_guid, "OS volume", AclCheck::OsRootAllowAddSubdir)?;
-        if layout.style == PartitionStyle::Mbr && !same_volume {
+        if layout.style == PartitionStyle::Gpt {
+            ensure!(
+                !boot_vol.multi_extent,
+                "refusing post-restore boot repair on live host: GPT ESP volume {} spans multiple extents",
+                boot_vol.volume_guid
+            );
+            // Verify on-disk `GPT_TYPE_ESP` before assigning a drive letter so a spoofed BasicData
+            // FAT32 partition can never be mounted world-writable while `boot_entry_acl` is `None`.
+            verify_volume_is_gpt_esp(&boot_vol.volume_device)?;
+        } else if !same_volume {
             verify_volume_persistent_acls(&boot_vol.volume_guid, "MBR boot volume", AclCheck::StrictAdmin)?;
         }
     }
@@ -945,7 +998,7 @@ pub fn run_post_restore(
     let has_bcd_template = verify_bcdboot_source_files(os_letter, &os_vol.volume_guid, os_acl.entry)?;
     if has_bcd_template {
         let tpl_path = format!("{os_letter}:\\Windows\\System32\\config\\BCD-Template");
-        verify_offline_hive_no_links("StrataRestoreBcdTpl", &tpl_path, cancel)?;
+        verify_offline_hive_no_links("BCD-Template", &tpl_path, cancel)?;
     }
     if !boot_is_fat {
         let probe_root_acl = if !live {

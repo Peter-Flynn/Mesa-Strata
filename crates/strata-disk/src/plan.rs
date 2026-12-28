@@ -62,6 +62,10 @@ pub trait RawDiskBackend {
     fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()>;
     fn flush(&mut self) -> anyhow::Result<()>;
 
+    fn finish_restore(&mut self, _mode: DiskRestoreMode) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn post_restore_os(&mut self, _layout: &DiskLayout, _cancel: &AtomicBool) -> anyhow::Result<()> {
         Ok(())
     }
@@ -431,6 +435,9 @@ impl DiskRestoreEngine {
                 (existing, total_verify)
             }
         };
+
+        check_cancel(cancel)?;
+        backend.finish_restore(opts.mode).context("finalizing target disk restore")?;
 
         if opts.run_post_restore {
             check_cancel(cancel)?;
@@ -2114,6 +2121,123 @@ mod tests {
         let skip_opts = DiskRestoreOptions { run_post_restore: false, ..delta_opts };
         DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &skip_opts, &cancel).unwrap();
         assert!(backend.post_restore_layout.is_none());
+    }
+
+    #[test]
+    fn finish_restore_lifecycle_ordering_and_cancel_skip() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Wipe,
+            WriteTables,
+            Flush,
+            FinishRestore(DiskRestoreMode),
+            PostRestoreOs,
+        }
+
+        struct LifecycleBackend {
+            inner: FileDiskBackend,
+            events: Vec<Event>,
+            cancel_on_flush: Option<Arc<AtomicBool>>,
+        }
+
+        impl RawDiskBackend for LifecycleBackend {
+            type PartitionTarget<'a> = PartitionSliceTarget<'a, FileDiskBackend>;
+            fn disk_size_bytes(&self) -> u64 {
+                self.inner.disk_size_bytes()
+            }
+            fn logical_sector_size(&self) -> u32 {
+                self.inner.logical_sector_size()
+            }
+            fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
+                self.inner.existing_layout()
+            }
+            fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
+                self.events.push(Event::Wipe);
+                self.inner.wipe_partition_tables()
+            }
+            fn partition_target(&mut self, part: &PartitionRecord) -> anyhow::Result<Self::PartitionTarget<'_>> {
+                self.inner.partition_target(part)
+            }
+            fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
+                self.events.push(Event::WriteTables);
+                self.inner.write_partition_tables(layout)
+            }
+            fn flush(&mut self) -> anyhow::Result<()> {
+                self.events.push(Event::Flush);
+                self.inner.flush()?;
+                if let Some(flag) = self.cancel_on_flush.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            fn finish_restore(&mut self, mode: DiskRestoreMode) -> anyhow::Result<()> {
+                self.events.push(Event::FinishRestore(mode));
+                Ok(())
+            }
+            fn post_restore_os(&mut self, _layout: &DiskLayout, _cancel: &AtomicBool) -> anyhow::Result<()> {
+                self.events.push(Event::PostRestoreOs);
+                Ok(())
+            }
+        }
+
+        let (layout, mut transport) = make_test_disk();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inner = FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
+        let mut backend = LifecycleBackend { inner, events: Vec::new(), cancel_on_flush: None };
+
+        // Full + post-restore: Wipe -> Flush -> WriteTables -> Flush -> FinishRestore(Full) -> PostRestoreOs.
+        let full_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Full,
+            verify: false,
+            keep_guids: false,
+            run_post_restore: true,
+        };
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &full_opts, &cancel).unwrap();
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::Wipe,
+                Event::Flush,
+                Event::WriteTables,
+                Event::Flush,
+                Event::FinishRestore(DiskRestoreMode::Full),
+                Event::PostRestoreOs,
+            ]
+        );
+
+        // Delta + verify + post-restore: Flush -> FinishRestore(Delta) -> PostRestoreOs.
+        backend.events.clear();
+        let delta_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Delta,
+            verify: true,
+            keep_guids: false,
+            run_post_restore: true,
+        };
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
+        assert_eq!(
+            backend.events,
+            vec![Event::Flush, Event::FinishRestore(DiskRestoreMode::Delta), Event::PostRestoreOs]
+        );
+
+        // Delta + --no-bcd (run_post_restore=false): FinishRestore(Delta) still runs without PostRestoreOs.
+        backend.events.clear();
+        let no_bcd_opts = DiskRestoreOptions { run_post_restore: false, verify: false, ..delta_opts };
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &no_bcd_opts, &cancel).unwrap();
+        assert_eq!(backend.events, vec![Event::Flush, Event::FinishRestore(DiskRestoreMode::Delta)]);
+
+        // Cancel tripped right before finish_restore must skip FinishRestore and PostRestoreOs.
+        backend.events.clear();
+        backend.cancel_on_flush = Some(Arc::clone(&cancel));
+        assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &no_bcd_opts, &cancel).is_err());
+        assert_eq!(backend.events, vec![Event::Flush]);
+        cancel.store(false, Ordering::SeqCst);
+
+        // Mid-stream transport error must skip FinishRestore and PostRestoreOs.
+        backend.events.clear();
+        transport.fail_part = Some("p2_os".into());
+        assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &full_opts, &cancel).is_err());
+        assert!(!backend.events.contains(&Event::FinishRestore(DiskRestoreMode::Full)));
+        assert!(!backend.events.contains(&Event::PostRestoreOs));
     }
 
     #[test]

@@ -22,17 +22,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{
     DISK_EXTENT, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_EX_0, DRIVE_LAYOUT_INFORMATION_GPT,
-    DRIVE_LAYOUT_INFORMATION_MBR, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0,
-    PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR, PARTITION_LDM, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR,
-    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, StorageAccessAlignmentProperty,
-    StorageDeviceProperty, VOLUME_DISK_EXTENTS,
+    DRIVE_LAYOUT_INFORMATION_MBR, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_PARTITION_INFO_EX,
+    PARTITION_INFORMATION_EX, PARTITION_INFORMATION_EX_0, PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
+    PARTITION_LDM, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
+    STORAGE_DEVICE_DESCRIPTOR, StorageAccessAlignmentProperty, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
 
 use crate::layout::{
-    DISK_LAYOUT_VERSION, DiskLayout, GPT_MAX_NAME_UTF16_UNITS, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
+    DISK_LAYOUT_VERSION, DiskLayout, GPT_MAX_NAME_UTF16_UNITS, GPT_TYPE_ESP, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
     MAX_GPT_PARTITIONS, MAX_MBR_PRIMARY_PARTITIONS, MAX_PHYSICAL_SECTOR_SIZE, MBR_BOOT_CODE_LEN, PartitionRecord,
     PartitionRole, PartitionStyle, classify_gpt_role, classify_mbr_role, default_part_name, encode_mbr_boot_code,
-    read_u16_le, read_u32_le, read_u64_le, synthesize_dynamic_system_layout, valid_logical_sector_size,
+    format_guid, read_u16_le, read_u32_le, read_u64_le, synthesize_dynamic_system_layout, valid_logical_sector_size,
 };
 use crate::plan::{normalize_win_volume_device, parse_physical_drive_number};
 use crate::win::raw_io::{
@@ -497,6 +497,51 @@ pub(crate) fn query_volume_extents_by_handle(
 pub fn query_volume_extents(volume_device: &str) -> anyhow::Result<Vec<DiskExtent>> {
     let handle = open_device(volume_device, 0, FILE_SHARE_ALL, 0)?;
     query_volume_extents_by_handle(&handle, volume_device)
+}
+
+pub(crate) fn verify_volume_is_gpt_esp(volume_device: &str) -> anyhow::Result<()> {
+    let handle = open_device(volume_device, 0, FILE_SHARE_ALL, 0)?;
+    let info_len = size_of::<PARTITION_INFORMATION_EX>();
+    let mut words = vec![0u64; info_len.div_ceil(8)];
+    // SAFETY: `handle` is an open volume device handle and `words` is 8-byte aligned and
+    // writable for `info_len` bytes matching `PARTITION_INFORMATION_EX`.
+    let returned = unsafe {
+        device_io_control(
+            &handle,
+            None,
+            IOCTL_DISK_GET_PARTITION_INFO_EX,
+            null(),
+            0,
+            words.as_mut_ptr().cast(),
+            info_len as u32,
+        )
+    }
+    .map_err(|(err, _)| {
+        anyhow::Error::new(win32_io_error(err)).context(format!("IOCTL_DISK_GET_PARTITION_INFO_EX({volume_device})"))
+    })?;
+    ensure!(
+        (returned as usize) >= info_len,
+        "IOCTL_DISK_GET_PARTITION_INFO_EX({volume_device}) returned truncated buffer ({returned} < {info_len} bytes)"
+    );
+    let bytes = &words_as_bytes(&words)[..info_len];
+    let style_raw = read_u32_le(bytes, offset_of!(PARTITION_INFORMATION_EX, PartitionStyle)) as i32;
+    ensure!(
+        style_raw == PARTITION_STYLE_GPT,
+        "refusing post-restore boot repair: on-disk boot volume {volume_device} partition style is {style_raw}, \
+         expected GPT ({PARTITION_STYLE_GPT})"
+    );
+    let gpt_type_off = offset_of!(PARTITION_INFORMATION_EX, Anonymous)
+        + offset_of!(PARTITION_INFORMATION_EX_0, Gpt)
+        + offset_of!(PARTITION_INFORMATION_GPT, PartitionType);
+    let ptype = read_guid_le(bytes, gpt_type_off);
+    ensure!(
+        ptype == GPT_TYPE_ESP,
+        "refusing post-restore boot repair: on-disk boot volume {volume_device} has GPT partition type {}, \
+         expected ESP ({})",
+        format_guid(&ptype),
+        format_guid(&GPT_TYPE_ESP)
+    );
+    Ok(())
 }
 
 pub fn drive_letter_from_path(s: &str) -> Option<char> {

@@ -451,6 +451,13 @@ impl DiskLayout {
                         p.role,
                         format_guid(&ty)
                     );
+                    ensure!(
+                        (p.role == PartitionRole::Esp) == (ty == GPT_TYPE_ESP),
+                        "partition {:?} role {:?} disagrees with gptTypeGuid {} (esp requires GPT_TYPE_ESP and vice versa)",
+                        p.part_name,
+                        p.role,
+                        format_guid(&ty)
+                    );
                     let id = p
                         .gpt_part_guid
                         .ok_or_else(|| anyhow::anyhow!("GPT partition {:?} missing gptPartGuid", p.part_name))?;
@@ -965,5 +972,74 @@ mod tests {
         assert!(mbr.validate().is_ok());
         mbr.partitions[0].gpt_name = "forged".into();
         assert!(mbr.validate().is_err());
+    }
+
+    #[test]
+    fn gpt_esp_role_and_type_guid_bijection() {
+        let make = |role: PartitionRole, type_guid: [u8; 16]| DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: 64 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            disk_guid: Some(new_guid_v4().unwrap()),
+            mbr_signature: None,
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_esp".into(),
+                partition_number: 1,
+                role,
+                start_offset: ONE_MIB,
+                length_bytes: 16 * ONE_MIB,
+                filesystem: Some("FAT32".into()),
+                gpt_type_guid: Some(type_guid),
+                gpt_part_guid: Some(new_guid_v4().unwrap()),
+                gpt_attributes: 0,
+                gpt_name: "EFI system partition".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            }],
+        };
+
+        assert!(make(PartitionRole::Esp, GPT_TYPE_ESP).validate().is_ok());
+        assert!(make(PartitionRole::Esp, GPT_TYPE_BASIC_DATA).validate().is_err());
+        assert!(make(PartitionRole::Data, GPT_TYPE_ESP).validate().is_err());
+        assert!(make(PartitionRole::WindowsOs, GPT_TYPE_ESP).validate().is_err());
+        assert!(make(PartitionRole::RawOther, GPT_TYPE_ESP).validate().is_err());
+
+        let valid_json = String::from_utf8(make(PartitionRole::Esp, GPT_TYPE_ESP).to_json_bytes().unwrap()).unwrap();
+        let forged_json = valid_json.replacen(&format_guid(&GPT_TYPE_ESP), &format_guid(&GPT_TYPE_BASIC_DATA), 1);
+        assert!(DiskLayout::from_json_bytes(forged_json.as_bytes()).is_err());
+
+        // MBR 0xEF ESP partitions have no GPT type GUID and remain valid.
+        let mbr_esp = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Mbr,
+            disk_size_bytes: 64 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 512,
+            disk_guid: None,
+            mbr_signature: Some(0x5566_7788),
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_esp".into(),
+                partition_number: 1,
+                role: PartitionRole::Esp,
+                start_offset: ONE_MIB,
+                length_bytes: 16 * ONE_MIB,
+                filesystem: Some("FAT32".into()),
+                gpt_type_guid: None,
+                gpt_part_guid: None,
+                gpt_attributes: 0,
+                gpt_name: String::new(),
+                mbr_type: Some(0xef),
+                mbr_bootable: true,
+                backup_volume_guid: None,
+            }],
+        };
+        assert!(mbr_esp.validate().is_ok());
     }
 }

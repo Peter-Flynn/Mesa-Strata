@@ -783,7 +783,7 @@ fn validate_restore_guards(
 
 #[cfg(windows)]
 mod win_cli {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -794,7 +794,7 @@ mod win_cli {
     use strata_disk::layout::{format_guid, parse_guid};
     use strata_disk::plan::DiskRestoreEngine;
     use strata_disk::win::disk_target::WinRawDiskBackend;
-    use strata_disk::win::probe::{enumerate_volumes_on_disk, probe_disk_layout};
+    use strata_disk::win::probe::probe_disk_layout;
     use strata_proto::crypto::Ed25519Seed;
     use strata_proto::msg::{SnapshotInfo, SourceKind, format_snapshots_table, format_sources_table, select_snapshot};
     use strata_proto::names::{check_name, unix_now};
@@ -820,8 +820,7 @@ mod win_cli {
         VolumeRestoreTarget, ensure_replace_allowed, run_block_restore, run_partition_restore,
     };
     use strata_svc::win::cbt::{
-        KernelCbtClient, bind_cbt_store, clear_cbt_store, invalidate_cbt_store, query_cbt_store_info,
-        query_driver_status_report,
+        bind_cbt_store, clear_cbt_store, invalidate_cbt_store, query_cbt_store_info, query_driver_status_report,
     };
     use strata_svc::win::{
         ComGuard, ConsoleCtrlGuard, dpapi, enable_privileges, eventlog, file as win_file, flatten_err, pipe, refusals,
@@ -1429,67 +1428,13 @@ mod win_cli {
                             let layout = DiskLayout::from_json_bytes(&layout_bytes)?;
 
                             let _ = enable_privileges();
-                            let mut vol_guids = BTreeSet::new();
-                            for vol in enumerate_volumes_on_disk(*disk_num)
-                                .with_context(|| format!("enumerating volumes on PhysicalDrive{disk_num}"))?
-                            {
-                                vol_guids.insert(normalize_volume(&vol.volume_guid)?);
-                            }
-
-                            // Declare `backend` BEFORE `suppression_guards` so error/panic unwinding
-                            // drops the CBT suppression guards (`EvtFileCleanup` -> `RESYNC_REQUIRED`)
-                            // strictly before `backend` unlocks/remounts volumes on the disk.
-                            let mut backend = WinRawDiskBackend::open(*disk_num, Arc::clone(&cancel))?;
-                            let mut suppression_guards = Vec::with_capacity(vol_guids.len());
-                            for vol_guid in &vol_guids {
-                                if let Some(guard) = KernelCbtClient::begin_restore_suppression(vol_guid).with_context(
-                                    || format!("suppressing strata-drv CBT tracking for {vol_guid} on PhysicalDrive{disk_num}"),
-                                )? {
-                                    suppression_guards.push((vol_guid.clone(), guard));
-                                }
-                            }
-
                             let mode = if delta { DiskRestoreMode::Delta } else { DiskRestoreMode::Full };
-                            let opts = DiskRestoreOptions {
-                                mode,
-                                verify,
-                                keep_guids,
-                                // Always defer post-restore BCD/registry repair until AFTER CBT
-                                // suppression guards are finalized/released and `drop(backend)`
-                                // unlocks/remounts volumes so post-restore writes are tracked by
-                                // CBT instead of suppressed or blocked by held volume locks.
-                                run_post_restore: false,
-                            };
+                            let opts = DiskRestoreOptions { mode, verify, keep_guids, run_post_restore: !no_bcd };
                             let st = {
+                                let mut backend = WinRawDiskBackend::open(*disk_num, Arc::clone(&cancel))?;
                                 let mut transport = SessionDiskRestoreTransport::new(session, &source, &snap_name);
                                 DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &opts, &cancel)?
                             };
-
-                            // Complete CBT baseline reset (Delta) or release guards (Full, failing closed
-                            // to `RESYNC_REQUIRED` via `EvtFileCleanup`) strictly BEFORE `backend` unlocks.
-                            if mode == DiskRestoreMode::Delta {
-                                for (vol_guid, guard) in suppression_guards {
-                                    guard.finish_reset_baseline().with_context(|| {
-                                        format!(
-                                            "resetting strata-drv CBT baseline for {vol_guid} on PhysicalDrive{disk_num}"
-                                        )
-                                    })?;
-                                }
-                            } else {
-                                drop(suppression_guards);
-                            }
-                            drop(backend);
-
-                            if !no_bcd {
-                                let post_layout =
-                                    if mode == DiskRestoreMode::Full { &st.applied_layout } else { &layout };
-                                strata_disk::win::post_restore::run_post_restore(
-                                    *disk_num,
-                                    post_layout,
-                                    &cancel,
-                                    strata_disk::win::post_restore::PostRestoreMode::LiveSecondary,
-                                )?;
-                            }
 
                             if replace {
                                 session.rebase(&source, &snap_name)?;
