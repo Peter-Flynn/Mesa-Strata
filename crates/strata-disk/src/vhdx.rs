@@ -926,7 +926,12 @@ impl VhdxFile {
         Ok(())
     }
 
-    pub fn zero_range(&mut self, mut offset: u64, mut len: u64) -> io::Result<()> {
+    pub fn zero_range(
+        &mut self,
+        mut offset: u64,
+        mut len: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> strata_blockio::Result<()> {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "VHDX zero_range offset overflow"))?;
@@ -934,11 +939,18 @@ impl VhdxFile {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("VHDX zero_range {offset}..{end} exceeds virtual disk size {}", self.virtual_disk_size),
-            ));
+            )
+            .into());
         }
 
         let bs = u64::from(self.block_size);
+        let mut blocks_visited = 0u64;
         while len > 0 {
+            if (blocks_visited & 1023) == 0 {
+                check_cancelled(cancel)?;
+            }
+            blocks_visited += 1;
+
             let block_idx = offset / bs;
             let in_block = offset % bs;
             let take = (bs - in_block).min(len);
@@ -946,6 +958,7 @@ impl VhdxFile {
             let state = entry & BAT_STATE_MASK;
 
             if state == PAYLOAD_BLOCK_FULLY_PRESENT {
+                check_cancelled(cancel)?;
                 let mut file_off = (entry & BAT_OFFSET_MASK) + in_block;
                 let mut rem = take;
                 while rem > 0 {
@@ -1085,6 +1098,13 @@ fn build_synthetic_volume_layout(
     Ok(layout)
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> strata_blockio::Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(strata_blockio::Error::Cancelled);
+    }
+    Ok(())
+}
+
 fn vhdx_err(e: anyhow::Error) -> strata_blockio::Error {
     strata_blockio::Error::Io(io::Error::other(format!("{e:#}")))
 }
@@ -1119,10 +1139,7 @@ impl VolumeVhdxTarget {
     }
 
     fn check_cancel(&self) -> strata_blockio::Result<()> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(strata_blockio::Error::Cancelled);
-        }
-        Ok(())
+        check_cancelled(Some(&self.cancel))
     }
 
     fn vhdx_mut(&mut self) -> strata_blockio::Result<&mut VhdxFile> {
@@ -1219,8 +1236,11 @@ impl RestoreTarget for VolumeVhdxTarget {
         let disk_off = ONE_MIB
             .checked_add(offset)
             .ok_or_else(|| strata_blockio::Error::InvalidGeometry("VHDX volume disk offset overflow".into()))?;
-        self.vhdx_mut()?.zero_range(disk_off, len)?;
-        Ok(())
+        let vhdx = self
+            .vhdx
+            .as_mut()
+            .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("VolumeVhdxTarget not prepared")))?;
+        vhdx.zero_range(disk_off, len, Some(&self.cancel))
     }
 
     fn finish(&mut self, size_bytes: u64) -> strata_blockio::Result<()> {
@@ -1238,9 +1258,12 @@ impl RestoreTarget for VolumeVhdxTarget {
             build_synthetic_volume_layout(virtual_disk_size, part_len, logical_sector_size).map_err(vhdx_err)?;
         let tables = build_gpt_tables(&layout, virtual_disk_size).map_err(vhdx_err)?;
 
-        let vhdx = self.vhdx_mut()?;
+        let vhdx = self
+            .vhdx
+            .as_mut()
+            .ok_or_else(|| strata_blockio::Error::Io(io::Error::other("VolumeVhdxTarget not prepared")))?;
         if part_len > size_bytes {
-            vhdx.zero_range(ONE_MIB + size_bytes, part_len - size_bytes)?;
+            vhdx.zero_range(ONE_MIB + size_bytes, part_len - size_bytes, Some(&self.cancel))?;
         }
         vhdx.write_at(0, &tables.primary_region())?;
         vhdx.write_at(tables.backup_entries_offset, &tables.backup_region())?;
@@ -1294,8 +1317,7 @@ impl RawDiskSliceIo for DiskVhdxBackend {
     }
 
     fn zero_disk_slice(&mut self, disk_offset: u64, len: u64, _delta: bool) -> strata_blockio::Result<()> {
-        self.vhdx.zero_range(disk_offset, len)?;
-        Ok(())
+        self.vhdx.zero_range(disk_offset, len, Some(&self.cancel))
     }
 }
 
@@ -1316,7 +1338,7 @@ impl RawDiskBackend for DiskVhdxBackend {
 
     fn wipe_partition_tables(&mut self) -> anyhow::Result<()> {
         for (off, len) in gpt_wipe_ranges(self.vhdx.logical_sector_size(), self.vhdx.virtual_disk_size()) {
-            self.vhdx.zero_range(off, len).context("zeroing VHDX partition table region")?;
+            self.vhdx.zero_range(off, len, Some(&self.cancel)).context("zeroing VHDX partition table region")?;
         }
         self.flush()
     }
@@ -1440,12 +1462,17 @@ mod tests {
 
         // All-zero writes and zero_range into unallocated blocks must allocate zero payload blocks.
         vhdx.write_at(16 * ONE_MIB, &vec![0u8; 128 * 1024]).unwrap();
-        vhdx.zero_range(32 * ONE_MIB, 4 * ONE_MIB).unwrap();
+        vhdx.zero_range(32 * ONE_MIB, 4 * ONE_MIB, None).unwrap();
         assert_eq!(vhdx.allocated_block_count(), 0);
 
         // One non-zero write allocates exactly one 2 MiB block -> 4 MiB fixed + 2 MiB = 6 MiB on disk.
         let marker = b"MESASTRATA-SPARSE-CHECK";
         vhdx.write_at(512 * ONE_MIB + 4096, marker).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            vhdx.zero_range(512 * ONE_MIB, 4 * ONE_MIB, Some(&cancelled)),
+            Err(strata_blockio::Error::Cancelled)
+        ));
         vhdx.flush().unwrap();
 
         assert_eq!(vhdx.allocated_block_count(), 1);

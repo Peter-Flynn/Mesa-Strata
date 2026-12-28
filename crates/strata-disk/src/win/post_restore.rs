@@ -26,8 +26,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, RegDeleteValueW, RegEnumValueW, RegLoadKeyW, RegOpenKeyExW,
-    RegUnLoadKeyW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW,
+    RegLoadKeyW, RegOpenKeyExW, RegQueryValueExW, RegUnLoadKeyW,
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
@@ -405,6 +405,25 @@ fn poll_restored_volumes(
     }
 }
 
+fn reject_symbolic_link_value(key: &OwnedRegKey, key_label: &str) -> anyhow::Result<()> {
+    let sym_name = to_wide("SymbolicLinkValue");
+    let mut val_type = 0u32;
+    // SAFETY: `key` is an open registry key with `KEY_READ`, `sym_name` is NUL-terminated UTF-16,
+    // `val_type` is writable, and null `lpData` with null `lpcbData` is valid per Win32 docs.
+    let rc =
+        unsafe { RegQueryValueExW(key.as_raw(), sym_name.as_ptr(), null(), &mut val_type, null_mut(), null_mut()) };
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA {
+        if val_type == REG_LINK {
+            bail!("refusing REG_LINK registry symbolic link at {key_label}");
+        }
+        bail!("refusing unexpected SymbolicLinkValue (type {val_type}) at {key_label}");
+    }
+    Err(win32_io_error(rc)).with_context(|| format!("RegQueryValueExW({key_label}\\SymbolicLinkValue)"))
+}
+
 fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str) -> anyhow::Result<usize> {
     let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
     enable_privilege(&token, "SeBackupPrivilege")?;
@@ -419,11 +438,34 @@ fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str) -> anyhow::
     let hive = LoadedHiveGuard::load(subkey.clone(), &hive_path)?;
 
     let deleted = {
-        let mounted_path = to_wide(&format!("{subkey}\\MountedDevices"));
+        // `REG_OPTION_OPEN_LINK` suppresses symlink traversal only on the final path component;
+        // walk `HKLM\{subkey}` and `MountedDevices` in two single-component hops and reject any
+        // `SymbolicLinkValue` at each hop so a crafted offline hive cannot redirect into live `HKLM`.
+        let root_w = to_wide(&subkey);
+        let mut raw_root: HKEY = null_mut();
+        // SAFETY: `HKEY_LOCAL_MACHINE` is predefined, `root_w` is NUL-terminated UTF-16, and `raw_root` is writable.
+        let root_st = unsafe {
+            RegOpenKeyExW(HKEY_LOCAL_MACHINE, root_w.as_ptr(), REG_OPTION_OPEN_LINK, KEY_READ, &mut raw_root)
+        };
+        if root_st != ERROR_SUCCESS {
+            return Err(win32_io_error(root_st)).with_context(|| format!("RegOpenKeyExW(HKLM\\{subkey})"));
+        }
+        // SAFETY: `RegOpenKeyExW` succeeded and returned an owned registry key handle.
+        let root_key =
+            unsafe { OwnedRegKey::from_raw(raw_root) }.context("RegOpenKeyExW returned null hive root handle")?;
+        reject_symbolic_link_value(&root_key, &format!("HKLM\\{subkey}"))?;
+
+        let mounted_w = to_wide("MountedDevices");
         let mut raw_key: HKEY = null_mut();
-        // SAFETY: `HKEY_LOCAL_MACHINE` is predefined, `mounted_path` is NUL-terminated UTF-16, and `raw_key` is writable.
+        // SAFETY: `root_key` is a verified open handle, `mounted_w` is NUL-terminated UTF-16, and `raw_key` is writable.
         let st = unsafe {
-            RegOpenKeyExW(HKEY_LOCAL_MACHINE, mounted_path.as_ptr(), 0, KEY_READ | KEY_SET_VALUE, &mut raw_key)
+            RegOpenKeyExW(
+                root_key.as_raw(),
+                mounted_w.as_ptr(),
+                REG_OPTION_OPEN_LINK,
+                KEY_READ | KEY_SET_VALUE,
+                &mut raw_key,
+            )
         };
         if st == ERROR_FILE_NOT_FOUND {
             0usize
@@ -433,6 +475,7 @@ fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str) -> anyhow::
             // SAFETY: `RegOpenKeyExW` succeeded and returned an owned registry key handle.
             let key = unsafe { OwnedRegKey::from_raw(raw_key) }
                 .context("RegOpenKeyExW returned null MountedDevices handle")?;
+            reject_symbolic_link_value(&key, &format!("HKLM\\{subkey}\\MountedDevices"))?;
 
             // Collect all value names first so deleting entries never shifts enumeration indices.
             let mut names: Vec<Vec<u16>> = Vec::new();
