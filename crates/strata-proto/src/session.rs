@@ -32,11 +32,11 @@ const MIN_COMPRESS: usize = 4096;
 const RAW_PAUSE_BATCHES: u64 = 64;
 const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_CODEC_THREADS: usize = 8;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const KEEPALIVE_PROBES: u32 = 6;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const ABORT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,6 +50,14 @@ const WSAPOLL_SLICE_MS: u64 = 50;
 // winsock2.h: POLLRDNORM
 #[cfg(windows)]
 const POLLRDNORM: i16 = 0x0100;
+// mstcpip.h: SIO_KEEPALIVE_VALS = IOC_IN | IOC_VENDOR | 4
+#[cfg(windows)]
+const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+// winsock2.h / ws2ipdef.h
+#[cfg(windows)]
+const IPPROTO_TCP: i32 = 6;
+#[cfg(windows)]
+const TCP_KEEPCNT: i32 = 16;
 
 #[derive(Clone)]
 struct SharedTcp(Arc<TcpStream>);
@@ -158,11 +166,32 @@ struct WsaPollFd {
     revents: i16,
 }
 
-// SAFETY: `WSAPoll` is a standard `ws2_32.dll` export matching this exact Win32 ABI signature and `WSAPOLLFD` layout.
+#[cfg(windows)]
+#[repr(C)]
+struct TcpKeepalive {
+    onoff: u32,
+    keepalivetime: u32,
+    keepaliveinterval: u32,
+}
+
+// SAFETY: `WSAPoll`, `WSAIoctl`, and `setsockopt` are standard `ws2_32.dll` exports matching these
+// exact Win32 ABI signatures and `WSAPOLLFD` / `tcp_keepalive` layouts.
 #[cfg(windows)]
 #[link(name = "ws2_32")]
 unsafe extern "system" {
     fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+    fn WSAIoctl(
+        s: usize,
+        io_control_code: u32,
+        in_buffer: *const std::ffi::c_void,
+        in_buffer_len: u32,
+        out_buffer: *mut std::ffi::c_void,
+        out_buffer_len: u32,
+        bytes_returned: *mut u32,
+        overlapped: *mut std::ffi::c_void,
+        completion_routine: Option<unsafe extern "system" fn(u32, u32, *mut std::ffi::c_void, u32)>,
+    ) -> i32;
+    fn setsockopt(s: usize, level: i32, optname: i32, optval: *const std::ffi::c_void, optlen: i32) -> i32;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -638,16 +667,52 @@ fn apply_session_read_timeout(stream: &TcpStream, timeout: Option<Duration>) -> 
 
 fn configure_session_socket(stream: &TcpStream, read_timeout: Option<Duration>) -> io::Result<Option<Duration>> {
     stream.set_nodelay(true).ok();
+    // A peer that loses power leaves the connection half-open; keepalive probes end it
+    // within KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES (2 minutes), which
+    // frees the server's per-source session for the peer's next run and avoids stalling
+    // Windows VSS snapshots or WinRE restores for the full idle timeout.
     #[cfg(unix)]
     {
-        // A peer that loses power leaves the connection half-open; keepalive probes end it
-        // within KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES (2 minutes), which
-        // frees the server's per-source session for the peer's next run.
         use rustix::net::sockopt;
         sockopt::set_socket_keepalive(stream, true).ok();
         sockopt::set_tcp_keepidle(stream, KEEPALIVE_IDLE).ok();
         sockopt::set_tcp_keepintvl(stream, KEEPALIVE_INTERVAL).ok();
         sockopt::set_tcp_keepcnt(stream, KEEPALIVE_PROBES).ok();
+    }
+    #[cfg(windows)]
+    {
+        use std::mem::size_of;
+        use std::os::windows::io::AsRawSocket;
+        use std::ptr::null_mut;
+
+        let fd = stream.as_raw_socket() as usize;
+        let ka = TcpKeepalive {
+            onoff: 1,
+            keepalivetime: KEEPALIVE_IDLE.as_millis() as u32,
+            keepaliveinterval: KEEPALIVE_INTERVAL.as_millis() as u32,
+        };
+        let mut bytes_returned = 0u32;
+        // SAFETY: `stream` is a live TCP `SOCKET`, `ka` matches `mstcpip.h::tcp_keepalive` for
+        // `SIO_KEEPALIVE_VALS`, and `bytes_returned` is a writable out-parameter for a synchronous call.
+        unsafe {
+            WSAIoctl(
+                fd,
+                SIO_KEEPALIVE_VALS,
+                (&raw const ka).cast(),
+                size_of::<TcpKeepalive>() as u32,
+                null_mut(),
+                0,
+                &mut bytes_returned,
+                null_mut(),
+                None,
+            );
+        }
+        let keepcnt = KEEPALIVE_PROBES;
+        // Best-effort Windows 10 1703+ / Windows 11 probe count for exact 2-minute parity with Linux.
+        // SAFETY: `stream` is a live TCP `SOCKET` and `keepcnt` is a 4-byte `DWORD` for `TCP_KEEPCNT`.
+        unsafe {
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (&raw const keepcnt).cast(), size_of::<u32>() as i32);
+        }
     }
     // Keepalive probes only run while nothing is unacknowledged, and a peer that stops
     // reading keeps acknowledging. Without a send timeout the writer thread would block forever.
