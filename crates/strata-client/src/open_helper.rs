@@ -184,21 +184,6 @@ impl OpenResp {
     }
 }
 
-pub(crate) fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        match rustix::io::pwrite(file, buf, offset) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "pwrite returned 0")),
-            Ok(n) => {
-                offset += n as u64;
-                buf = &buf[n..];
-            }
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn clear_nonblock(fd: BorrowedFd<'_>) -> io::Result<()> {
     let fl = rustix::fs::fcntl_getfl(fd).map_err(io::Error::from)?;
     if fl.contains(OFlags::NONBLOCK) {
@@ -227,7 +212,7 @@ fn pwrite_sparse_blocks(out: &File, base_offset: u64, data: &[u8]) -> io::Result
             off = end;
         }
         if off > run_start {
-            pwrite_all(out, base_offset + run_start as u64, &data[run_start..off])?;
+            strata_blockio::write_all_at(out, base_offset + run_start as u64, &data[run_start..off])?;
         }
     }
     Ok(())

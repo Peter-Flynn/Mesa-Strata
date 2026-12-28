@@ -14,6 +14,7 @@ use anyhow::{Context, bail, ensure};
 use strata_blockio::restore::{
     BlockRestoreStats, BlockVerifyStats, RestoreTarget, RestoreTransport, restore_delta, restore_full, verify_target,
 };
+use strata_blockio::{read_exact_at, write_all_at};
 
 use crate::gpt::{build_gpt_tables, build_mbr_sector, read_partition_layout};
 use crate::layout::{
@@ -444,46 +445,6 @@ impl DiskRestoreEngine {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn file_read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(windows)]
-pub(crate) fn file_read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_read(buf, offset)?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF reading file"));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(crate) fn file_write_all_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(buf, offset)
-}
-
-#[cfg(windows)]
-pub(crate) fn file_write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.seek_write(buf, offset)?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"));
-        }
-        offset += n as u64;
-        buf = &buf[n..];
-    }
-    Ok(())
-}
-
 pub fn file_read_padded_at(
     file: &File,
     mut offset: u64,
@@ -644,7 +605,7 @@ pub fn sparse_zero_file(
             return Err(strata_blockio::Error::Cancelled);
         }
         let n = usize::try_from(len.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
-        file_write_all_at(file, offset, &ZERO_CHUNK[..n])?;
+        write_all_at(file, offset, &ZERO_CHUNK[..n])?;
         offset += n as u64;
         len -= n as u64;
     }
@@ -684,12 +645,12 @@ impl RawDiskSliceIo for FileDiskBackend {
     }
 
     fn read_disk_slice(&mut self, disk_offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        file_read_exact_at(&self.file, disk_offset, buf)?;
+        read_exact_at(&self.file, disk_offset, buf)?;
         Ok(())
     }
 
     fn write_disk_slice(&mut self, disk_offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-        file_write_all_at(&self.file, disk_offset, data)?;
+        write_all_at(&self.file, disk_offset, data)?;
         Ok(())
     }
 
@@ -711,7 +672,7 @@ impl RawDiskBackend for FileDiskBackend {
 
     fn existing_layout(&mut self) -> anyhow::Result<DiskLayout> {
         read_partition_layout(self.logical_sector_size, self.disk_size_bytes, |off, buf| {
-            file_read_exact_at(&self.file, off, buf)
+            read_exact_at(&self.file, off, buf)
         })
     }
 
@@ -729,7 +690,7 @@ impl RawDiskBackend for FileDiskBackend {
     }
 
     fn write_partition_tables(&mut self, layout: &DiskLayout) -> anyhow::Result<()> {
-        write_layout_tables(layout, self.disk_size_bytes, |off, data| file_write_all_at(&self.file, off, data))
+        write_layout_tables(layout, self.disk_size_bytes, |off, data| write_all_at(&self.file, off, data))
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {
@@ -846,7 +807,7 @@ impl RestoreTarget for FileRestoreTarget {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
         self.check_cancel()?;
         let f = self.file_ref()?;
-        file_write_all_at(f, offset, data)?;
+        write_all_at(f, offset, data)?;
         Ok(())
     }
 
@@ -1768,12 +1729,11 @@ mod tests {
 
         // Verify exact partition bytes on disk.
         let mut got_p2 = vec![0u8; (2 * ONE_MIB) as usize];
-        file_read_exact_at(&backend.file, 2 * ONE_MIB, &mut got_p2).unwrap();
+        read_exact_at(&backend.file, 2 * ONE_MIB, &mut got_p2).unwrap();
         assert_eq!(got_p2, transport.parts["p2_os"]);
 
         // Delta rollback: mutate one block in p2_os, run Delta restore with --verify, confirm only 1 block written.
-        file_write_all_at(&backend.file, 2 * ONE_MIB + 5 * u64::from(TEST_BS), &vec![0x55u8; TEST_BS as usize])
-            .unwrap();
+        write_all_at(&backend.file, 2 * ONE_MIB + 5 * u64::from(TEST_BS), &vec![0x55u8; TEST_BS as usize]).unwrap();
         let delta_opts = DiskRestoreOptions {
             mode: DiskRestoreMode::Delta,
             verify: true,
@@ -1788,7 +1748,7 @@ mod tests {
         assert_eq!(dstats.applied_layout.disk_guid, parsed.disk_guid);
 
         // Corrupt one non-zero block and confirm Delta fetches exactly 1 block.
-        file_write_all_at(&backend.file, 2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
+        write_all_at(&backend.file, 2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
         let dstats2 = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
         assert_eq!(dstats2.total_restore.blocks_written, 1);
 
@@ -1832,7 +1792,7 @@ mod tests {
                 self.inner.write_partition_tables(layout)
             }
             fn flush(&mut self) -> anyhow::Result<()> {
-                file_write_all_at(&self.inner.file, self.corrupt_offset, &[0xff])?;
+                write_all_at(&self.inner.file, self.corrupt_offset, &[0xff])?;
                 self.inner.flush()
             }
         }
@@ -1900,7 +1860,7 @@ mod tests {
         let mut backend =
             FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
         // Pre-fill the CBT store range with non-zero stale bytes to prove Full restore zeroes it.
-        file_write_all_at(&backend.file, 4 * ONE_MIB, &vec![0xABu8; ONE_MIB as usize]).unwrap();
+        write_all_at(&backend.file, 4 * ONE_MIB, &vec![0xABu8; ONE_MIB as usize]).unwrap();
 
         let full_opts = DiskRestoreOptions {
             mode: DiskRestoreMode::Full,
@@ -1921,12 +1881,12 @@ mod tests {
         assert_eq!(store_part.length_bytes, ONE_MIB);
 
         let mut store_bytes = vec![0xffu8; ONE_MIB as usize];
-        file_read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
+        read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
         assert!(store_bytes.iter().all(|&b| b == 0), "Full restore must zero recreated StrataCbtStore partition");
 
         // Delta restore must zero co-resident StrataCbtStore partitions (even if absent from the
         // older snapshot layout) without invoking transport so stale VALID_SHUTDOWN slots cannot survive.
-        file_write_all_at(&backend.file, 4 * ONE_MIB, &vec![0x5Au8; ONE_MIB as usize]).unwrap();
+        write_all_at(&backend.file, 4 * ONE_MIB, &vec![0x5Au8; ONE_MIB as usize]).unwrap();
         let delta_opts = DiskRestoreOptions {
             mode: DiskRestoreMode::Delta,
             verify: true,
@@ -1935,28 +1895,28 @@ mod tests {
         };
         let dstats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
         assert_eq!(dstats.partitions_restored, 2);
-        file_read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
+        read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
         assert!(store_bytes.iter().all(|&b| b == 0), "Delta restore must zero co-resident StrataCbtStore partition");
 
         // Also verify when the snapshot layout pre-dates the StrataCbtStore partition on disk.
         let mut older_layout = layout.clone();
         older_layout.partitions.retain(|p| p.role.has_backup_data());
-        file_write_all_at(&backend.file, 4 * ONE_MIB, &[0xC3u8; 4096]).unwrap();
+        write_all_at(&backend.file, 4 * ONE_MIB, &[0xC3u8; 4096]).unwrap();
         let dstats2 =
             DiskRestoreEngine::restore(&mut backend, &mut transport, &older_layout, &delta_opts, &cancel).unwrap();
         assert_eq!(dstats2.partitions_restored, 2);
         let mut head = [0xffu8; 4096];
-        file_read_exact_at(&backend.file, 4 * ONE_MIB, &mut head).unwrap();
+        read_exact_at(&backend.file, 4 * ONE_MIB, &mut head).unwrap();
         assert!(head.iter().all(|&b| b == 0), "Delta restore must zero existing StrataCbtStore absent from snapshot");
 
         // Even when a subsequent partition delta restore fails mid-stream, StrataCbtStore must
         // ALREADY be zeroed and flushed before any delta extents are written.
-        file_write_all_at(&backend.file, 4 * ONE_MIB, &vec![0xE5u8; ONE_MIB as usize]).unwrap();
-        file_write_all_at(&backend.file, 2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
+        write_all_at(&backend.file, 4 * ONE_MIB, &vec![0xE5u8; ONE_MIB as usize]).unwrap();
+        write_all_at(&backend.file, 2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
         transport.fail_part = Some("p2_os".into());
         assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).is_err());
         transport.fail_part = None;
-        file_read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
+        read_exact_at(&backend.file, 4 * ONE_MIB, &mut store_bytes).unwrap();
         assert!(
             store_bytes.iter().all(|&b| b == 0),
             "StrataCbtStore must be zeroed BEFORE restore_delta so failed Delta restores cannot leave stale slots"

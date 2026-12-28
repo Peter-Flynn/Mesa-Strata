@@ -14,6 +14,7 @@ use strata_blockio::hash::validate_block_geometry;
 use strata_blockio::pipe::ReadOp;
 pub use strata_blockio::restore::BlockRestoreStats;
 use strata_blockio::restore::{RestoreEvent, RestoreTarget, RestoreTransport, restore_delta, restore_full};
+use strata_blockio::write_all_at;
 use strata_disk::layout::valid_logical_sector_size;
 use strata_disk::linux::{
     blkzeroout_or_write_zeros, ioctl_blkflsbuf, ioctl_blkgetsize64, ioctl_blksszget, read_mountinfo,
@@ -27,7 +28,7 @@ use crate::config::{SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp, RestoreMode};
 use crate::net::{NetClient, retry_busy};
 use crate::open_helper::{
-    ResolvedPath, WalkOpts, clear_nonblock, find_mounts_for_device, probe_path_nofollow, pwrite_all, random_hex,
+    ResolvedPath, WalkOpts, clear_nonblock, find_mounts_for_device, probe_path_nofollow, random_hex,
     resolve_path_nofollow,
 };
 use crate::restore::{confirm, list_snapshots, select_snapshot};
@@ -276,7 +277,7 @@ impl RestoreTarget for UnixRestoreTarget {
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> strata_blockio::Result<()> {
-        pwrite_all(self.file()?, offset, data)?;
+        write_all_at(self.file()?, offset, data)?;
         Ok(())
     }
 

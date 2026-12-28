@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::is_all_zero;
 use strata_blockio::restore::RestoreTarget;
+use strata_blockio::{read_exact_at, write_all_at};
 
 use crate::gpt::{build_gpt_tables, read_partition_layout};
 use crate::layout::{
@@ -31,8 +32,8 @@ use crate::layout::{
     guid_from_fields, new_guid_v4, read_u16_le, read_u32_le, read_u64_le,
 };
 use crate::plan::{
-    PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, ZERO_CHUNK, file_read_exact_at, file_write_all_at,
-    gpt_wipe_ranges, open_regular_target_file, write_layout_tables,
+    PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, ZERO_CHUNK, gpt_wipe_ranges, open_regular_target_file,
+    write_layout_tables,
 };
 
 pub const VHDX_DEFAULT_BLOCK_SIZE: u32 = 2 * 1024 * 1024;
@@ -586,12 +587,12 @@ impl VhdxFile {
         file.set_len(0).with_context(|| format!("truncating VHDX {}", path.display()))?;
         file.set_len(next_alloc_offset).with_context(|| format!("sizing VHDX {}", path.display()))?;
 
-        file_write_all_at(&file, 0, &file_id)?;
-        file_write_all_at(&file, HEADER1_OFFSET, &header1.encode())?;
-        file_write_all_at(&file, HEADER2_OFFSET, &header2.encode())?;
-        file_write_all_at(&file, REGION1_OFFSET, &region_bytes)?;
-        file_write_all_at(&file, REGION2_OFFSET, &region_bytes)?;
-        file_write_all_at(&file, METADATA_OFFSET, &metadata_bytes)?;
+        write_all_at(&file, 0, &file_id)?;
+        write_all_at(&file, HEADER1_OFFSET, &header1.encode())?;
+        write_all_at(&file, HEADER2_OFFSET, &header2.encode())?;
+        write_all_at(&file, REGION1_OFFSET, &region_bytes)?;
+        write_all_at(&file, REGION2_OFFSET, &region_bytes)?;
+        write_all_at(&file, METADATA_OFFSET, &metadata_bytes)?;
 
         let total_entries_usize =
             usize::try_from(total_entries).map_err(|_| anyhow::anyhow!("VHDX BAT entry count exceeds usize"))?;
@@ -625,13 +626,13 @@ impl VhdxFile {
         );
 
         let mut sig = [0u8; 8];
-        file_read_exact_at(&file, 0, &mut sig)?;
+        read_exact_at(&file, 0, &mut sig)?;
         ensure!(&sig == FILE_ID_SIGNATURE, "{} is not a VHDX file (bad file type signature)", path.display());
 
         let mut raw_h1 = [0u8; HEADER_LEN];
-        file_read_exact_at(&file, HEADER1_OFFSET, &mut raw_h1)?;
+        read_exact_at(&file, HEADER1_OFFSET, &mut raw_h1)?;
         let mut raw_h2 = [0u8; HEADER_LEN];
-        file_read_exact_at(&file, HEADER2_OFFSET, &mut raw_h2)?;
+        read_exact_at(&file, HEADER2_OFFSET, &mut raw_h2)?;
 
         // MS-VHDX §2.3.1: select the current header strictly by higher SequenceNumber across
         // signature/CRC-valid headers BEFORE semantic validation so a newer active-log header
@@ -653,9 +654,9 @@ impl VhdxFile {
         header.validate(file_len)?;
 
         let mut raw_r1 = vec![0u8; REGION_TABLE_LEN];
-        file_read_exact_at(&file, REGION1_OFFSET, &mut raw_r1)?;
+        read_exact_at(&file, REGION1_OFFSET, &mut raw_r1)?;
         let mut raw_r2 = vec![0u8; REGION_TABLE_LEN];
-        file_read_exact_at(&file, REGION2_OFFSET, &mut raw_r2)?;
+        read_exact_at(&file, REGION2_OFFSET, &mut raw_r2)?;
 
         // Enforce raw equality across CRC-valid region tables BEFORE semantic validation so an
         // unsupported required region or bad entry in one copy cannot silently fall back to the other.
@@ -687,7 +688,7 @@ impl VhdxFile {
             .ok_or_else(|| anyhow::anyhow!("VHDX region table missing BAT Region"))?;
 
         let mut meta_raw = vec![0u8; meta_region.length as usize];
-        file_read_exact_at(&file, meta_region.file_offset, &mut meta_raw)?;
+        read_exact_at(&file, meta_region.file_offset, &mut meta_raw)?;
         let meta = parse_metadata_region(&meta_raw)?;
 
         let (chunk_ratio, _data_blocks, total_entries) =
@@ -708,7 +709,7 @@ impl VhdxFile {
             let take = (total_entries_usize - idx).min(chunk_buf.len() / 8);
             let byte_len = take * 8;
             let file_off = bat_region.file_offset + (idx as u64) * 8;
-            file_read_exact_at(&file, file_off, &mut chunk_buf[..byte_len])?;
+            read_exact_at(&file, file_off, &mut chunk_buf[..byte_len])?;
             for j in 0..take {
                 bat[idx + j] = read_u64_le(&chunk_buf, j * 8);
             }
@@ -868,7 +869,7 @@ impl VhdxFile {
             let (_, entry) = self.payload_entry(block_idx)?;
             if (entry & BAT_STATE_MASK) == PAYLOAD_BLOCK_FULLY_PRESENT {
                 let file_off = (entry & BAT_OFFSET_MASK) + in_block;
-                file_read_exact_at(&self.file, file_off, &mut buf[..take])?;
+                read_exact_at(&self.file, file_off, &mut buf[..take])?;
             } else {
                 buf[..take].fill(0);
             }
@@ -900,7 +901,7 @@ impl VhdxFile {
 
             if state == PAYLOAD_BLOCK_FULLY_PRESENT {
                 let file_off = (entry & BAT_OFFSET_MASK) + in_block;
-                file_write_all_at(&self.file, file_off, chunk)?;
+                write_all_at(&self.file, file_off, chunk)?;
                 self.data_dirty = true;
             } else if is_all_zero(chunk) {
                 if state != PAYLOAD_BLOCK_NOT_PRESENT {
@@ -910,7 +911,7 @@ impl VhdxFile {
                 }
             } else {
                 let block_off = self.allocate_block(bat_idx)?;
-                file_write_all_at(&self.file, block_off + in_block, chunk)?;
+                write_all_at(&self.file, block_off + in_block, chunk)?;
             }
 
             offset += take as u64;
@@ -956,7 +957,7 @@ impl VhdxFile {
                 let mut rem = take;
                 while rem > 0 {
                     let n = usize::try_from(rem.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
-                    file_write_all_at(&self.file, file_off, &ZERO_CHUNK[..n])?;
+                    write_all_at(&self.file, file_off, &ZERO_CHUNK[..n])?;
                     file_off += n as u64;
                     rem -= n as u64;
                 }
@@ -986,7 +987,7 @@ impl VhdxFile {
                 buf[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
             }
             let file_off = self.bat_offset + (start as u64) * 8;
-            file_write_all_at(&self.file, file_off, &buf[..slice.len() * 8])?;
+            write_all_at(&self.file, file_off, &buf[..slice.len() * 8])?;
         }
         self.dirty_bat_chunks.clear();
         Ok(())
@@ -1018,7 +1019,7 @@ impl VhdxFile {
                 let next_slot = 1 - self.active_header_slot;
                 let slot_off = if next_slot == 0 { HEADER1_OFFSET } else { HEADER2_OFFSET };
                 let encoded = self.header.encode();
-                file_write_all_at(&self.file, slot_off, &encoded)?;
+                write_all_at(&self.file, slot_off, &encoded)?;
                 self.file.sync_all().context("syncing VHDX header update")?;
                 self.active_header_slot = next_slot;
             }
@@ -1646,7 +1647,7 @@ mod tests {
         let p_bat_overlap = make_valid("bat_overlap_region.vhdx", 512);
         let f = OpenOptions::new().read(true).write(true).open(&p_bat_overlap).unwrap();
         f.set_len(6 * ONE_MIB).unwrap();
-        file_write_all_at(&f, BAT_OFFSET, &(PAYLOAD_BLOCK_FULLY_PRESENT | (3 * ONE_MIB)).to_le_bytes()).unwrap();
+        write_all_at(&f, BAT_OFFSET, &(PAYLOAD_BLOCK_FULLY_PRESENT | (3 * ONE_MIB)).to_le_bytes()).unwrap();
         drop(f);
         assert!(VhdxFile::open_existing(&p_bat_overlap).is_err());
 
@@ -1654,8 +1655,8 @@ mod tests {
         let p_blk_overlap = make_valid("bat_overlap_blocks.vhdx", 512);
         let f = OpenOptions::new().read(true).write(true).open(&p_blk_overlap).unwrap();
         f.set_len(8 * ONE_MIB).unwrap();
-        file_write_all_at(&f, BAT_OFFSET, &(PAYLOAD_BLOCK_FULLY_PRESENT | (4 * ONE_MIB)).to_le_bytes()).unwrap();
-        file_write_all_at(&f, BAT_OFFSET + 8, &(PAYLOAD_BLOCK_FULLY_PRESENT | (5 * ONE_MIB)).to_le_bytes()).unwrap();
+        write_all_at(&f, BAT_OFFSET, &(PAYLOAD_BLOCK_FULLY_PRESENT | (4 * ONE_MIB)).to_le_bytes()).unwrap();
+        write_all_at(&f, BAT_OFFSET + 8, &(PAYLOAD_BLOCK_FULLY_PRESENT | (5 * ONE_MIB)).to_le_bytes()).unwrap();
         drop(f);
         assert!(VhdxFile::open_existing(&p_blk_overlap).is_err());
     }
@@ -1921,7 +1922,7 @@ mod tests {
         f.set_len(6 * ONE_MIB).unwrap();
         let entry = (PAYLOAD_BLOCK_FULLY_PRESENT | (4 * ONE_MIB)).to_le_bytes();
         for slot in 0u64..4 {
-            file_write_all_at(&f, BAT_OFFSET + slot * 8, &entry).unwrap();
+            write_all_at(&f, BAT_OFFSET + slot * 8, &entry).unwrap();
         }
         drop(f);
 
