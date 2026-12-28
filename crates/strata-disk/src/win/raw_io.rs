@@ -6,10 +6,12 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::{OsStr, c_void};
+use std::fs::File;
 use std::io;
 use std::mem::{MaybeUninit, offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -18,23 +20,30 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::MAX_EXTENT_BYTES;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
-    ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED,
-    ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
+    ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_PRIVILEGES,
+    AdjustTokenPrivileges, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetSidIdentifierAuthority,
+    GetSidSubAuthority, GetSidSubAuthorityCount, IsValidSid, IsWellKnownSid, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSID, SE_PRIVILEGE_ENABLED, SECURITY_NT_AUTHORITY,
+    TOKEN_PRIVILEGES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, FindClose,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FIND_FIRST_EX_LARGE_FETCH, FindClose,
     FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FlushFileBuffers,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, ReadFile, WIN32_FIND_DATAW, WriteFile,
+    GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile,
+    VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW, WriteFile,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
     DEVICE_DATA_SET_RANGE, DEVICE_LB_PROVISIONING_DESCRIPTOR, DEVICE_MANAGE_DATA_SET_ATTRIBUTES, DISK_GEOMETRY,
-    FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, GET_LENGTH_INFORMATION,
+    FSCTL_DISMOUNT_VOLUME, FSCTL_GET_REPARSE_POINT, FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, GET_LENGTH_INFORMATION,
     IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
     IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
     StorageDeviceLBProvisioningProperty,
@@ -52,6 +61,10 @@ use windows_sys::core::PCWSTR;
 pub use crate::layout::MAX_SECTOR_SIZE;
 use crate::layout::{read_u32_le, read_u64_le, valid_logical_sector_size};
 pub(crate) use crate::plan::RzatTrimGeometry;
+use crate::plan::{
+    ParsedReparsePoint, WinLocalPath, final_path_matches_verified_parent, has_win_device_prefix,
+    parse_reparse_data_buffer, parse_win_local_abs_path, reject_unsafe_win_file_prefix,
+};
 
 // Win32 `VirtualAlloc` always returns memory aligned to the 64 KiB allocation granularity.
 const VIRTUAL_ALLOC_GRANULARITY: usize = 65_536;
@@ -64,6 +77,15 @@ pub const MAX_REG_VALUE_BYTES: usize = 65_536;
 // Windows registry key names cap at 255 UTF-16 code units plus the terminating NUL.
 const INITIAL_REG_SUBKEY_CHARS: usize = 256;
 const MAX_REG_STRING_RETRIES: usize = 4;
+const MAX_SECURITY_DESCRIPTOR_BYTES: usize = 65_536;
+const MAX_SECURITY_QUERY_RETRIES: usize = 3;
+const MAX_REPARSE_HOPS: usize = 8;
+// Windows `winnt.h` `MAXIMUM_REPARSE_DATA_BUFFER_SIZE` (16 KiB NTFS reparse buffer limit).
+const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+// `NT SERVICE\TrustedInstaller`: `S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`
+// (`SECURITY_NT_AUTHORITY` + `SECURITY_SERVICE_ID_BASE_RID = 80` + SHA-1("TRUSTEDINSTALLER")).
+const TRUSTED_INSTALLER_SUB_AUTHORITIES: [u32; 6] =
+    [80, 956_008_885, 3_418_522_649, 1_831_038_044, 1_853_292_631, 2_271_478_464];
 
 pub const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -577,26 +599,485 @@ pub fn query_storage_property(
     .map(|n| (n as usize).min(out.len()))
 }
 
-pub fn final_path_by_handle(handle: &OwnedHandle, flags: u32, label: &str) -> anyhow::Result<String> {
+/// # Safety
+///
+/// `handle` must be a valid open Win32 file or directory handle.
+unsafe fn final_path_by_handle_raw(handle: HANDLE, flags: u32, label: &str) -> io::Result<String> {
     let mut cap = 512usize;
     loop {
         let mut buf = vec![0u16; cap];
-        // SAFETY: `handle` is an open Win32 file/directory handle and `buf` holds `cap` writable UTF-16 units.
-        let n = unsafe { GetFinalPathNameByHandleW(handle.as_raw(), buf.as_mut_ptr(), buf.len() as u32, flags) };
+        // SAFETY: Caller guarantees `handle` is an open file/directory handle and `buf` holds `cap` writable UTF-16 units.
+        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) };
         if n == 0 {
-            return Err(last_os_error()).with_context(|| format!("GetFinalPathNameByHandleW({label})"));
+            return Err(last_os_error());
         }
         let n = n as usize;
         if n >= buf.len() {
-            ensure!(
-                n < MAX_FINAL_PATH_CHARS,
-                "GetFinalPathNameByHandleW({label}) length {n} exceeds {MAX_FINAL_PATH_CHARS} chars"
-            );
+            if n >= MAX_FINAL_PATH_CHARS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("GetFinalPathNameByHandleW({label}) length {n} exceeds {MAX_FINAL_PATH_CHARS} chars"),
+                ));
+            }
             cap = n + 1;
             continue;
         }
         return Ok(String::from_utf16_lossy(&buf[..n]));
     }
+}
+
+pub fn final_path_by_handle(handle: &OwnedHandle, flags: u32, label: &str) -> anyhow::Result<String> {
+    // SAFETY: `handle` is a valid open `OwnedHandle`.
+    unsafe { final_path_by_handle_raw(handle.as_raw(), flags, label) }
+        .with_context(|| format!("GetFinalPathNameByHandleW({label})"))
+}
+
+/// # Safety
+///
+/// `sid` must be a valid non-null Win32 `SID` (`IsValidSid(sid) != 0`) backed by live memory.
+unsafe fn is_trusted_installer_sid(sid: PSID) -> bool {
+    // SAFETY: Caller guarantees `sid` is a valid live SID.
+    let auth = unsafe { GetSidIdentifierAuthority(sid) };
+    // SAFETY: `auth` is checked non-null before dereferencing.
+    if auth.is_null() || unsafe { (*auth).Value } != SECURITY_NT_AUTHORITY.Value {
+        return false;
+    }
+    // SAFETY: Caller guarantees `sid` is a valid live SID.
+    let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    // SAFETY: `count_ptr` is checked non-null before dereferencing.
+    if count_ptr.is_null() || usize::from(unsafe { *count_ptr }) != TRUSTED_INSTALLER_SUB_AUTHORITIES.len() {
+        return false;
+    }
+    for (i, &expected) in TRUSTED_INSTALLER_SUB_AUTHORITIES.iter().enumerate() {
+        // SAFETY: `i < *count_ptr` and `sid` is a valid live SID.
+        let sub_ptr = unsafe { GetSidSubAuthority(sid, i as u32) };
+        // SAFETY: `sub_ptr` is checked non-null before dereferencing.
+        if sub_ptr.is_null() || unsafe { *sub_ptr } != expected {
+            return false;
+        }
+    }
+    true
+}
+
+// `allow_trusted_installer` permits `NT SERVICE\TrustedInstaller` alongside `SYSTEM` and
+// `BUILTIN\Administrators` for OS ancestor directories (`C:\`, `C:\Program Files`) while keeping
+// strict `SYSTEM | Administrators` checks available for DPAPI/pipe custody.
+pub fn is_handle_trusted_owner(handle: &OwnedHandle, allow_trusted_installer: bool) -> io::Result<bool> {
+    let mut needed = 0u32;
+    // SAFETY: `handle` is open with `READ_CONTROL`; sizing query passes null buffer with length 0.
+    let ok =
+        unsafe { GetKernelObjectSecurity(handle.as_raw(), OWNER_SECURITY_INFORMATION, null_mut(), 0, &mut needed) };
+    if ok != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GetKernelObjectSecurity unexpectedly succeeded with zero-length buffer",
+        ));
+    }
+    let err = last_win32_error();
+    if err != ERROR_INSUFFICIENT_BUFFER {
+        return Err(win32_io_error(err));
+    }
+    if needed == 0 || (needed as usize) > MAX_SECURITY_DESCRIPTOR_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("security descriptor size {needed} out of bounds (max {MAX_SECURITY_DESCRIPTOR_BYTES})"),
+        ));
+    }
+
+    let mut buf: Vec<u64> = Vec::new();
+    let mut fetched = false;
+    for _ in 0..MAX_SECURITY_QUERY_RETRIES {
+        let words = (needed as usize).div_ceil(size_of::<u64>());
+        buf.resize(words, 0);
+        let buf_bytes = buf.len() * size_of::<u64>();
+        // SAFETY: `handle` is open with `READ_CONTROL` and `buf` is 8-byte aligned and writable for `buf_bytes`.
+        let ok = unsafe {
+            GetKernelObjectSecurity(
+                handle.as_raw(),
+                OWNER_SECURITY_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                buf_bytes as u32,
+                &mut needed,
+            )
+        };
+        if ok != 0 {
+            fetched = true;
+            break;
+        }
+        let err = last_win32_error();
+        if err == ERROR_INSUFFICIENT_BUFFER && needed > 0 && (needed as usize) <= MAX_SECURITY_DESCRIPTOR_BYTES {
+            continue;
+        }
+        return Err(win32_io_error(err));
+    }
+    if !fetched {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GetKernelObjectSecurity failed to converge after retries",
+        ));
+    }
+
+    let mut owner_sid: PSID = null_mut();
+    let mut defaulted = 0i32;
+    // SAFETY: `buf` holds a valid self-relative `SECURITY_DESCRIPTOR` from `GetKernelObjectSecurity`.
+    if unsafe { GetSecurityDescriptorOwner(buf.as_mut_ptr().cast(), &mut owner_sid, &mut defaulted) } == 0 {
+        return Err(last_os_error());
+    }
+    if owner_sid.is_null() {
+        return Ok(false);
+    }
+    // SAFETY: `owner_sid` points inside live `buf`.
+    if unsafe { IsValidSid(owner_sid) } == 0 {
+        return Ok(false);
+    }
+    // SAFETY: `owner_sid` is validated non-null and points inside live `buf`.
+    let trusted = unsafe {
+        IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
+            || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
+            || (allow_trusted_installer && is_trusted_installer_sid(owner_sid))
+    };
+    Ok(trusted)
+}
+
+pub fn verify_handle_admin_owner(handle: &OwnedHandle, allow_trusted_installer: bool, label: &str) -> io::Result<()> {
+    if is_handle_trusted_owner(handle, allow_trusted_installer)? {
+        return Ok(());
+    }
+    let allowed = if allow_trusted_installer {
+        "LocalSystem, Administrators, or TrustedInstaller"
+    } else {
+        "LocalSystem or Administrators"
+    };
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing {label}: owner is not {allowed}")))
+}
+
+fn validate_local_dos_final_path(dos: String, label: &str) -> io::Result<String> {
+    if dos.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: resolved path {dos:?} is on a UNC network share"),
+        ));
+    }
+    let b = dos.as_bytes();
+    if b.len() >= 7 && &b[..4] == br"\\?\" && b[4].is_ascii_alphabetic() && b[5] == b':' && b[6] == b'\\' {
+        Ok(dos)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: unexpected non-local resolved path {dos:?}"),
+        ))
+    }
+}
+
+fn canonical_local_dir_path(handle: &OwnedHandle, label: &str) -> io::Result<String> {
+    // SAFETY: `handle` is a valid open directory `OwnedHandle`.
+    match unsafe { final_path_by_handle_raw(handle.as_raw(), FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, label) } {
+        Ok(p) => {
+            if p.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\UNC\")) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing {label}: resolved path {p:?} is on a UNC network share"),
+                ));
+            }
+            if p.get(..11).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\Volume{")) {
+                return Ok(p);
+            }
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing {label}: unexpected VOLUME_NAME_GUID path {p:?}"),
+            ))
+        }
+        Err(guid_err) => {
+            // Fallback to `VOLUME_NAME_DOS` only for local drive-letter volumes lacking a MountMgr GUID
+            // (e.g. subst drives or WinRE ramdisks), still rejecting `\\?\UNC\`.
+            // SAFETY: `handle` is a valid open directory `OwnedHandle`.
+            let dos =
+                unsafe { final_path_by_handle_raw(handle.as_raw(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label) }
+                    .map_err(|_| guid_err)?;
+            validate_local_dos_final_path(dos, label)
+        }
+    }
+}
+
+fn open_ancestor_dir_raw(verbatim_path: &str) -> Result<OwnedHandle, u32> {
+    open_existing_raw(
+        verbatim_path,
+        FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_ALL,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    )
+}
+
+fn query_dir_attributes(handle: &OwnedHandle, label: &str) -> io::Result<u32> {
+    // SAFETY: `handle` is an open Win32 handle.
+    let file_type = unsafe { GetFileType(handle.as_raw()) };
+    if file_type != FILE_TYPE_DISK {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing non-disk ancestor {label} (GetFileType={file_type})"),
+        ));
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is a writable stack local.
+    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+        return Err(last_os_error());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("ancestor {label} is not a directory")));
+    }
+    Ok(info.dwFileAttributes)
+}
+
+fn read_reparse_point_buffer(handle: &OwnedHandle, label: &str) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    // SAFETY: `handle` was opened with `FILE_FLAG_OPEN_REPARSE_POINT` and `buf` is writable for
+    // `MAXIMUM_REPARSE_DATA_BUFFER_SIZE` bytes (16 KiB NTFS reparse buffer limit).
+    let returned = unsafe {
+        device_io_control(handle, None, FSCTL_GET_REPARSE_POINT, null(), 0, buf.as_mut_ptr().cast(), buf.len() as u32)
+    }
+    .map_err(|(err, _)| {
+        io::Error::new(
+            win32_io_error(err).kind(),
+            format!("FSCTL_GET_REPARSE_POINT({label}) failed: {}", win32_io_error(err)),
+        )
+    })?;
+    buf.truncate((returned as usize).min(buf.len()));
+    Ok(buf)
+}
+
+fn resolve_win_local_parent_and_leaf(path: &Path) -> io::Result<(WinLocalPath, String)> {
+    let raw_bytes = path.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty() || raw_bytes.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path must be non-empty and contain no NUL"));
+    }
+    let raw_str = path.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not valid UTF-8", path.display()))
+    })?;
+
+    let mut parsed = if raw_str.starts_with(r"\\?\") {
+        parse_win_local_abs_path(raw_str, false)?
+    } else {
+        reject_unsafe_win_file_prefix(raw_str)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:#}")))?;
+        if has_win_device_prefix(raw_str) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing Win32 device path {raw_str:?}"),
+            ));
+        }
+        let abs = std::path::absolute(path)?;
+        let abs_str = abs.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("resolved path {} is not valid UTF-8", abs.display()))
+        })?;
+        parse_win_local_abs_path(abs_str, false)?
+    };
+
+    let leaf = parsed.components.pop().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no parent directory", path.display()))
+    })?;
+    Ok((parsed, leaf))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AncestorWalkMode {
+    RequireExisting,
+    ExistingOnly,
+    CreateMissing,
+}
+
+fn walk_dir_chain(target: &WinLocalPath, mode: AncestorWalkMode, hops: usize) -> io::Result<PathBuf> {
+    if hops > MAX_REPARSE_HOPS {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing path under {}: exceeded maximum of {MAX_REPARSE_HOPS} reparse hops", target.root),
+        ));
+    }
+
+    let root_h = open_ancestor_dir_raw(&target.root).map_err(win32_io_error)?;
+    let root_attrs = query_dir_attributes(&root_h, &target.root)?;
+    let mut verified_count = 0usize;
+    if (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        verify_handle_admin_owner(&root_h, true, &target.root)?;
+        let raw_buf = read_reparse_point_buffer(&root_h, &target.root)?;
+        if matches!(parse_reparse_data_buffer(&raw_buf, &target.root, &[])?, ParsedReparsePoint::Redirect(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing volume root {} with redirecting reparse point", target.root),
+            ));
+        }
+        verified_count = 1;
+    }
+
+    let mut cur_comps: Vec<String> = Vec::new();
+    let mut ancestors: Vec<(String, OwnedHandle)> = vec![(target.root.clone(), root_h)];
+
+    for (idx, comp) in target.components.iter().enumerate() {
+        let comp_path = if cur_comps.is_empty() {
+            format!("{}{comp}", target.root)
+        } else {
+            format!("{}{}\\{comp}", target.root, cur_comps.join("\\"))
+        };
+
+        let dir_h = match open_ancestor_dir_raw(&comp_path) {
+            Ok(h) => h,
+            Err(err @ (ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) => match mode {
+                AncestorWalkMode::RequireExisting => return Err(win32_io_error(err)),
+                AncestorWalkMode::ExistingOnly => {
+                    let (last_label, last_h) = ancestors.last().expect("volume root handle always present");
+                    let mut out = PathBuf::from(canonical_local_dir_path(last_h, last_label)?);
+                    for rem in &target.components[idx..] {
+                        out.push(rem);
+                    }
+                    return Ok(out);
+                }
+                AncestorWalkMode::CreateMissing => {
+                    let wide = to_wide(&comp_path);
+                    // SAFETY: `wide` is NUL-terminated UTF-16; default security attributes are passed.
+                    if unsafe { CreateDirectoryW(wide.as_ptr(), null()) } == 0 {
+                        let cerr = last_win32_error();
+                        if cerr != ERROR_ALREADY_EXISTS {
+                            return Err(win32_io_error(cerr));
+                        }
+                    }
+                    open_ancestor_dir_raw(&comp_path).map_err(win32_io_error)?
+                }
+            },
+            Err(err) => return Err(win32_io_error(err)),
+        };
+
+        let attrs = query_dir_attributes(&dir_h, &comp_path)?;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            verify_handle_admin_owner(&dir_h, true, &comp_path)?;
+            for (anc_path, anc_h) in &ancestors[verified_count..] {
+                verify_handle_admin_owner(anc_h, true, anc_path)?;
+            }
+            verified_count = ancestors.len() + 1;
+
+            let raw_buf = read_reparse_point_buffer(&dir_h, &comp_path)?;
+            match parse_reparse_data_buffer(&raw_buf, &target.root, &cur_comps)? {
+                ParsedReparsePoint::NonNameSurrogate(_) => {
+                    cur_comps.push(comp.clone());
+                    ancestors.push((comp_path, dir_h));
+                }
+                ParsedReparsePoint::Redirect(redirected) => {
+                    // Always require the reparse target itself to exist and be free of untrusted
+                    // reparse points before resolving any remaining suffix components.
+                    let canon_redirected = walk_dir_chain(&redirected, AncestorWalkMode::RequireExisting, hops + 1)?;
+                    if idx + 1 == target.components.len() {
+                        return Ok(canon_redirected);
+                    }
+                    let canon_str = canon_redirected.to_str().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "resolved reparse target is not valid UTF-8")
+                    })?;
+                    let mut next_target = parse_win_local_abs_path(canon_str, true)?;
+                    next_target.components.extend(target.components[idx + 1..].iter().cloned());
+                    return walk_dir_chain(&next_target, mode, hops + 1);
+                }
+            }
+        } else {
+            cur_comps.push(comp.clone());
+            ancestors.push((comp_path, dir_h));
+        }
+    }
+
+    let (last_label, last_h) = ancestors.last().expect("volume root handle always present");
+    Ok(PathBuf::from(canonical_local_dir_path(last_h, last_label)?))
+}
+
+pub fn verify_ancestors_no_untrusted_reparse(path: &Path, existing_only: bool) -> io::Result<PathBuf> {
+    let (parent, _leaf) = resolve_win_local_parent_and_leaf(path)?;
+    let mode = if existing_only { AncestorWalkMode::ExistingOnly } else { AncestorWalkMode::RequireExisting };
+    walk_dir_chain(&parent, mode, 0)
+}
+
+pub fn ensure_parent_dirs_no_untrusted_reparse(path: &Path) -> io::Result<PathBuf> {
+    let (parent, _leaf) = resolve_win_local_parent_and_leaf(path)?;
+    walk_dir_chain(&parent, AncestorWalkMode::CreateMissing, 0)
+}
+
+pub fn ensure_parent_dirs_and_leaf_no_untrusted_reparse(path: &Path) -> io::Result<(PathBuf, String)> {
+    let (parent, leaf) = resolve_win_local_parent_and_leaf(path)?;
+    let canon_parent = walk_dir_chain(&parent, AncestorWalkMode::CreateMissing, 0)?;
+    Ok((canon_parent, leaf))
+}
+
+/// # Safety
+///
+/// `handle` must be a valid open Win32 handle opened with `FILE_FLAG_OPEN_REPARSE_POINT` and
+/// at least `FILE_READ_ATTRIBUTES` access.
+unsafe fn verify_regular_file_raw(
+    handle: HANDLE,
+    verified_parent: &Path,
+    expected_leaf: Option<&str>,
+    label: &str,
+) -> io::Result<String> {
+    // SAFETY: Caller guarantees `handle` is a valid open Win32 handle.
+    let file_type = unsafe { GetFileType(handle) };
+    if file_type != FILE_TYPE_DISK {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing non-disk file target {label} (GetFileType={file_type})"),
+        ));
+    }
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: Caller guarantees `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(last_os_error());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing reparse point / symlink {label}"),
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {label} is a directory, expected regular file"),
+        ));
+    }
+
+    let parent_str = verified_parent.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("verified parent path {} is not valid UTF-8", verified_parent.display()),
+        )
+    })?;
+    let flags = if parent_str.get(..11).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\Volume{")) {
+        FILE_NAME_NORMALIZED | VOLUME_NAME_GUID
+    } else {
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+    };
+    // SAFETY: Caller guarantees `handle` is a valid open file handle.
+    let final_path = unsafe { final_path_by_handle_raw(handle, flags, label) }?;
+    if !final_path_matches_verified_parent(&final_path, parent_str, expected_leaf) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: resolved path {final_path:?} escapes verified parent {parent_str:?}"),
+        ));
+    }
+    Ok(final_path)
+}
+
+pub fn verify_regular_file_handle(
+    handle: &OwnedHandle,
+    verified_parent: &Path,
+    expected_leaf: Option<&str>,
+    label: &str,
+) -> io::Result<String> {
+    // SAFETY: `handle` is a valid open `OwnedHandle`.
+    unsafe { verify_regular_file_raw(handle.as_raw(), verified_parent, expected_leaf, label) }
+}
+
+pub fn verify_regular_file(
+    file: &File,
+    verified_parent: &Path,
+    expected_leaf: Option<&str>,
+    label: &str,
+) -> io::Result<String> {
+    // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle for the duration of this call.
+    unsafe { verify_regular_file_raw(file.as_raw_handle(), verified_parent, expected_leaf, label) }
 }
 
 pub fn query_disk_length(

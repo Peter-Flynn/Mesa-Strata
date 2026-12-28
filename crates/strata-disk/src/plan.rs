@@ -20,6 +20,8 @@ use crate::layout::{
     DiskLayout, PartitionRecord, PartitionStyle, gpt_backup_reserved_sectors, gpt_first_usable_lba, parse_guid,
     valid_logical_sector_size,
 };
+#[cfg(any(windows, test))]
+use crate::layout::{read_u16_le, read_u32_le};
 
 pub(crate) static ZERO_CHUNK: [u8; 65_536] = [0u8; 65_536];
 
@@ -763,25 +765,97 @@ impl FileRestoreTarget {
 impl RestoreTarget for FileRestoreTarget {
     fn prepare(&mut self, size_bytes: u64, delta: bool) -> strata_blockio::Result<()> {
         self.check_cancel()?;
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
+        #[cfg(windows)]
         {
-            std::fs::create_dir_all(parent)?;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+
+            let raw_bytes = self.path.as_os_str().as_encoded_bytes();
+            if raw_bytes.is_empty() || raw_bytes.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "restore file path must be non-empty and contain no NUL",
+                )
+                .into());
+            }
+            if matches!(raw_bytes.last().copied(), Some(b'\\' | b'/')) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing restore file path {} with trailing separator", self.path.display()),
+                )
+                .into());
+            }
+            let (canon_parent, leaf_name) =
+                crate::win::raw_io::ensure_parent_dirs_and_leaf_no_untrusted_reparse(&self.path)?;
+            let open_path = canon_parent.join(&leaf_name);
+
+            let mut opts = OpenOptions::new();
+            opts.read(true)
+                .write(true)
+                .create(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+            let f = opts.open(&open_path)?;
+            crate::win::raw_io::verify_regular_file(
+                &f,
+                &canon_parent,
+                Some(&leaf_name),
+                &open_path.display().to_string(),
+            )?;
+            if !delta {
+                f.set_len(0)?;
+            }
+            self.sparse = enable_file_sparse(&f)?;
+            if !delta {
+                f.set_len(size_bytes)?;
+            }
+            self.file = Some(f);
+            Ok(())
         }
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(!delta);
-        #[cfg(unix)]
+        #[cfg(not(windows))]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+                #[cfg(target_os = "linux")]
+                opts.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+                && meta.file_type().is_symlink()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink restore target {}", self.path.display()),
+                )
+                .into());
+            }
+            let f = opts.open(&self.path)?;
+            if !f.metadata()?.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("restore target {} is not a regular file", self.path.display()),
+                )
+                .into());
+            }
+            if !delta {
+                f.set_len(0)?;
+            }
+            self.sparse = enable_file_sparse(&f)?;
+            if !delta {
+                f.set_len(size_bytes)?;
+            }
+            self.file = Some(f);
+            Ok(())
         }
-        let f = opts.open(&self.path)?;
-        self.sparse = enable_file_sparse(&f)?;
-        if !delta {
-            f.set_len(size_bytes)?;
-        }
-        self.file = Some(f);
-        Ok(())
     }
 
     fn read_padded(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
@@ -1085,6 +1159,294 @@ pub(crate) fn final_path_within_volume_guid(final_path: &str, volume_guid: &str)
     }
     let tail = &final_path[expected_root.len()..];
     !tail.contains('/') && !tail.split('\\').any(|seg| seg == "..")
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const MAX_WIN_PATH_COMPONENTS: usize = 256;
+// Windows WDK `winnt.h` / `ntifs.h` reparse tag and buffer constants.
+#[cfg(any(windows, test))]
+pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+#[cfg(any(windows, test))]
+pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+#[cfg(any(windows, test))]
+pub(crate) const REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+#[cfg(any(windows, test))]
+pub(crate) const SYMLINK_FLAG_RELATIVE: u32 = 0x0000_0001;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WinLocalPath {
+    /// Canonical verbatim volume root with trailing backslash (`\\?\X:\` or `\\?\Volume{uuid}\`).
+    pub(crate) root: String,
+    /// Relative path components below `root` (non-empty, no `\`, `/`, `:`, `\0`, `.`, or `..`).
+    pub(crate) components: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn parse_win_local_abs_path(abs: &str, allow_bare_root: bool) -> io::Result<WinLocalPath> {
+    if abs.is_empty() || abs.trim().is_empty() || abs.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path must be non-empty and contain no NUL"));
+    }
+
+    let (root, rest) = if let Some(raw_tail) = abs.strip_prefix(r"\\?\") {
+        let tail = raw_tail.replace('/', "\\");
+        if tail.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing UNC network path {abs:?}: target must reside on a local volume"),
+            ));
+        }
+        if tail.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(r"Pipe\")) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing Win32 pipe path {abs:?}: target must reside on a local volume"),
+            ));
+        }
+        let tb = tail.as_bytes();
+        if tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':' {
+            let drive = (tb[0] as char).to_ascii_uppercase();
+            let rest = if tb.len() == 2 && allow_bare_root {
+                String::new()
+            } else if tb.get(2) == Some(&b'\\') {
+                tail[3..].to_string()
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid verbatim drive path {abs:?}"),
+                ));
+            };
+            (format!(r"\\?\{drive}:\"), rest)
+        } else if tail.len() >= 44
+            && tail.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Volume{"))
+            && tb.get(43) == Some(&b'}')
+        {
+            let uuid = &tail[7..43];
+            if uuid.len() != 36 || parse_guid(uuid).is_err() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid volume GUID path {abs:?}")));
+            }
+            let rest = if tail.len() == 44 && allow_bare_root {
+                String::new()
+            } else if tb.get(44) == Some(&b'\\') {
+                tail[45..].to_string()
+            } else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid volume GUID path {abs:?}")));
+            };
+            (format!(r"\\?\Volume{{{}}}\", uuid.to_ascii_lowercase()), rest)
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing unsupported Win32 extended/device path {abs:?}"),
+            ));
+        }
+    } else {
+        let norm = reject_unsafe_win_file_prefix(abs)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("{e:#}")))?;
+        let nb = norm.as_bytes();
+        if nb.len() >= 3 && nb[0].is_ascii_alphabetic() && nb[1] == b':' && nb[2] == b'\\' {
+            let drive = (nb[0] as char).to_ascii_uppercase();
+            (format!(r"\\?\{drive}:\"), norm[3..].to_string())
+        } else if nb.len() == 2 && nb[0].is_ascii_alphabetic() && nb[1] == b':' && allow_bare_root {
+            let drive = (nb[0] as char).to_ascii_uppercase();
+            (format!(r"\\?\{drive}:\"), String::new())
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid Windows local path {abs:?}: expected drive-letter or Volume{{uuid}} path"),
+            ));
+        }
+    };
+
+    let mut components = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing dot traversal segment {seg:?} in path {abs:?}"),
+            ));
+        }
+        if seg.contains(':') {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing Alternate Data Stream segment {seg:?} in path {abs:?}"),
+            ));
+        }
+        if components.len() >= MAX_WIN_PATH_COMPONENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path {abs:?} exceeds maximum depth of {MAX_WIN_PATH_COMPONENTS} components"),
+            ));
+        }
+        components.push(seg.to_string());
+    }
+
+    if !allow_bare_root && components.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {abs:?} cannot be a bare volume root")));
+    }
+
+    Ok(WinLocalPath { root, components })
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParsedReparsePoint {
+    Redirect(WinLocalPath),
+    NonNameSurrogate(u32),
+}
+
+#[cfg(any(windows, test))]
+fn decode_reparse_utf16(path_buf: &[u8], off: usize, len: usize) -> io::Result<String> {
+    if len == 0 || !off.is_multiple_of(2) || !len.is_multiple_of(2) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid reparse point substitute name offset/length"));
+    }
+    let end = off
+        .checked_add(len)
+        .filter(|&e| e <= path_buf.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reparse point substitute name out of bounds"))?;
+    let units: Vec<u16> = path_buf[off..end].as_chunks::<2>().0.iter().map(|&p| u16::from_le_bytes(p)).collect();
+    let s = String::from_utf16(&units)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reparse point substitute name is invalid UTF-16"))?;
+    if s.is_empty() || s.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reparse point substitute name is empty or contains NUL",
+        ));
+    }
+    Ok(s)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn parse_reparse_data_buffer(
+    buf: &[u8],
+    parent_root: &str,
+    parent_components: &[String],
+) -> io::Result<ParsedReparsePoint> {
+    if buf.len() < 8 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated reparse data buffer header"));
+    }
+    let tag = read_u32_le(buf, 0);
+    let data_len = usize::from(read_u16_le(buf, 4));
+    let payload_end = 8usize
+        .checked_add(data_len)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reparse data length exceeds buffer"))?;
+    let payload = &buf[8..payload_end];
+
+    match tag {
+        IO_REPARSE_TAG_MOUNT_POINT => {
+            if payload.len() < 8 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated mount point reparse buffer"));
+            }
+            let sub_off = usize::from(read_u16_le(payload, 0));
+            let sub_len = usize::from(read_u16_le(payload, 2));
+            let sub = decode_reparse_utf16(&payload[8..], sub_off, sub_len)?;
+            let Some(nt_tail) = sub.strip_prefix(r"\??\") else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing mount point with non-\\??\\ target {sub:?}"),
+                ));
+            };
+            let converted = format!(r"\\?\{nt_tail}");
+            Ok(ParsedReparsePoint::Redirect(parse_win_local_abs_path(&converted, true)?))
+        }
+        IO_REPARSE_TAG_SYMLINK => {
+            if payload.len() < 12 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated symlink reparse buffer"));
+            }
+            let sub_off = usize::from(read_u16_le(payload, 0));
+            let sub_len = usize::from(read_u16_le(payload, 2));
+            let flags = read_u32_le(payload, 8);
+            let sub = decode_reparse_utf16(&payload[12..], sub_off, sub_len)?;
+            if (flags & SYMLINK_FLAG_RELATIVE) != 0 {
+                let norm = sub.replace('/', "\\");
+                if norm.starts_with(r"\\") || norm.contains(':') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing relative symlink with unsafe target {sub:?}"),
+                    ));
+                }
+                let (mut comps, rel) = if let Some(rooted) = norm.strip_prefix('\\') {
+                    (Vec::new(), rooted)
+                } else {
+                    (parent_components.to_vec(), norm.as_str())
+                };
+                for seg in rel.split('\\') {
+                    if seg.is_empty() || seg == "." {
+                        continue;
+                    }
+                    if seg == ".." {
+                        if comps.pop().is_none() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("refusing relative symlink {sub:?} escaping volume root"),
+                            ));
+                        }
+                        continue;
+                    }
+                    if comps.len() >= MAX_WIN_PATH_COMPONENTS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("relative symlink {sub:?} exceeds maximum depth"),
+                        ));
+                    }
+                    comps.push(seg.to_string());
+                }
+                Ok(ParsedReparsePoint::Redirect(WinLocalPath { root: parent_root.to_string(), components: comps }))
+            } else if let Some(nt_tail) = sub.strip_prefix(r"\??\") {
+                let converted = format!(r"\\?\{nt_tail}");
+                Ok(ParsedReparsePoint::Redirect(parse_win_local_abs_path(&converted, true)?))
+            } else {
+                let b = sub.as_bytes();
+                if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+                    Ok(ParsedReparsePoint::Redirect(parse_win_local_abs_path(&sub, true)?))
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing absolute symlink with non-local target {sub:?}"),
+                    ))
+                }
+            }
+        }
+        other if (other & REPARSE_TAG_NAME_SURROGATE_BIT) != 0 => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing unsupported name-surrogate reparse tag 0x{other:08X}"),
+        )),
+        other => Ok(ParsedReparsePoint::NonNameSurrogate(other)),
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn final_path_matches_verified_parent(
+    final_path: &str,
+    verified_parent: &str,
+    expected_leaf: Option<&str>,
+) -> bool {
+    if final_path.is_empty() || final_path.contains('\0') || final_path.contains('/') {
+        return false;
+    }
+    if verified_parent.is_empty() || verified_parent.contains('\0') || verified_parent.contains('/') {
+        return false;
+    }
+    let Some((actual_parent, actual_leaf)) = final_path.rsplit_once('\\') else {
+        return false;
+    };
+    if actual_leaf.is_empty() || actual_leaf == "." || actual_leaf == ".." {
+        return false;
+    }
+    let expected_parent = verified_parent.trim_end_matches('\\');
+    if expected_parent.is_empty() || !actual_parent.eq_ignore_ascii_case(expected_parent) {
+        return false;
+    }
+    if let Some(exp) = expected_leaf
+        && !exp.contains('~')
+        && !actual_leaf.eq_ignore_ascii_case(exp)
+        && actual_leaf.to_lowercase() != exp.to_lowercase()
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(any(windows, test))]
@@ -1696,6 +2058,168 @@ mod tests {
         target2.prepare(65_536, false).unwrap();
         target2.finish(65_536).unwrap();
         assert_eq!(std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_restore_target_refuses_leaf_symlink_without_truncating_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let victim = dir.path().join("victim.bin");
+        let original = b"precious-untouched-target-payload";
+        std::fs::write(&victim, original).unwrap();
+
+        let link = dir.path().join("link.img");
+        symlink(&victim, &link).unwrap();
+
+        for delta in [false, true] {
+            let mut target = FileRestoreTarget::new(&link, Arc::clone(&cancel));
+            assert!(target.prepare(65_536, delta).is_err(), "expected symlink refusal for delta={delta}");
+            assert_eq!(std::fs::read(&victim).unwrap(), original, "symlink target was modified/truncated!");
+        }
+
+        let dangling_dst = dir.path().join("must-not-exist.bin");
+        let dangling_link = dir.path().join("dangling.img");
+        symlink(&dangling_dst, &dangling_link).unwrap();
+        let mut target_dangling = FileRestoreTarget::new(&dangling_link, Arc::clone(&cancel));
+        assert!(target_dangling.prepare(65_536, false).is_err());
+        assert!(!dangling_dst.exists(), "dangling symlink target must not be created");
+
+        // Regular files preserve full (truncate + zero-extend) vs delta (in-place) semantics.
+        let reg = dir.path().join("regular.img");
+        std::fs::write(&reg, [0xAA; 128]).unwrap();
+        let mut t_delta = FileRestoreTarget::new(&reg, Arc::clone(&cancel));
+        t_delta.prepare(64, true).unwrap();
+        let mut probe = [0u8; 64];
+        t_delta.read_padded(0, &mut probe).unwrap();
+        assert_eq!(probe, [0xAA; 64]);
+
+        let mut t_full = FileRestoreTarget::new(&reg, cancel);
+        t_full.prepare(64, false).unwrap();
+        t_full.read_padded(0, &mut probe).unwrap();
+        assert_eq!(probe, [0u8; 64]);
+        assert_eq!(std::fs::metadata(&reg).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn win_reparse_buffer_and_verified_parent_checks() {
+        fn build_reparse(tag: u32, flags: Option<u32>, sub: &str) -> Vec<u8> {
+            let sub_bytes: Vec<u8> = sub.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let hdr_extra = if flags.is_some() { 12usize } else { 8usize };
+            let data_len = hdr_extra + sub_bytes.len();
+            let mut buf = Vec::with_capacity(8 + data_len);
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&(data_len as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&(sub_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            if let Some(f) = flags {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+            buf.extend_from_slice(&sub_bytes);
+            buf
+        }
+
+        let guid = "1234abcd-5678-90ab-cdef-1234567890ab";
+        let vol_root = format!(r"\\?\Volume{{{guid}}}\");
+        assert_eq!(
+            parse_win_local_abs_path(r"d:\VMs\out.img", false).unwrap(),
+            WinLocalPath { root: r"\\?\D:\".into(), components: vec!["VMs".into(), "out.img".into()] }
+        );
+        assert_eq!(
+            parse_win_local_abs_path(&format!("{vol_root}VMs\\out.img"), false).unwrap(),
+            WinLocalPath { root: vol_root.clone(), components: vec!["VMs".into(), "out.img".into()] }
+        );
+        for bad in [
+            r"\\server\share\out.img",
+            r"\\?\UNC\server\share\out.img",
+            r"\\.\PhysicalDrive0",
+            r"\\?\Pipe\strata-svc",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\a",
+            r"\??\C:\out.img",
+            r"\\?\D:\VMs\..\out.img",
+            r"D:\VMs\out.img:ads",
+            r"D:\",
+        ] {
+            assert!(parse_win_local_abs_path(bad, false).is_err(), "expected rejection for {bad:?}");
+        }
+
+        let mp_vol = build_reparse(IO_REPARSE_TAG_MOUNT_POINT, None, &format!(r"\??\Volume{{{guid}}}\"));
+        assert_eq!(
+            parse_reparse_data_buffer(&mp_vol, r"\\?\C:\", &[]).unwrap(),
+            ParsedReparsePoint::Redirect(WinLocalPath { root: vol_root.clone(), components: vec![] })
+        );
+        let mp_junc = build_reparse(IO_REPARSE_TAG_MOUNT_POINT, None, r"\??\D:\VMs");
+        assert_eq!(
+            parse_reparse_data_buffer(&mp_junc, r"\\?\C:\", &[]).unwrap(),
+            ParsedReparsePoint::Redirect(WinLocalPath { root: r"\\?\D:\".into(), components: vec!["VMs".into()] })
+        );
+        let rel_sym = build_reparse(IO_REPARSE_TAG_SYMLINK, Some(SYMLINK_FLAG_RELATIVE), r"..\Other\Sub");
+        assert_eq!(
+            parse_reparse_data_buffer(&rel_sym, &vol_root, &["DirA".into()]).unwrap(),
+            ParsedReparsePoint::Redirect(WinLocalPath {
+                root: vol_root.clone(),
+                components: vec!["Other".into(), "Sub".into()],
+            })
+        );
+        let root_rel_sym = build_reparse(IO_REPARSE_TAG_SYMLINK, Some(SYMLINK_FLAG_RELATIVE), r"\Shared\VMs");
+        assert_eq!(
+            parse_reparse_data_buffer(&root_rel_sym, &vol_root, &["DirA".into()]).unwrap(),
+            ParsedReparsePoint::Redirect(WinLocalPath {
+                root: vol_root.clone(),
+                components: vec!["Shared".into(), "VMs".into()],
+            })
+        );
+        // Non-name-surrogate tag (e.g. WIM `0x8000_0008`) passes without redirecting; unknown name-surrogate fails.
+        let non_surr = [0x08, 0x00, 0x00, 0x80, 0, 0, 0, 0];
+        assert_eq!(
+            parse_reparse_data_buffer(&non_surr, r"\\?\C:\", &[]).unwrap(),
+            ParsedReparsePoint::NonNameSurrogate(0x8000_0008)
+        );
+        let unknown_surr = [0x1D, 0x00, 0x00, 0xA0, 0, 0, 0, 0];
+        assert!(parse_reparse_data_buffer(&unknown_surr, r"\\?\C:\", &[]).is_err());
+
+        for bad_buf in [
+            build_reparse(IO_REPARSE_TAG_MOUNT_POINT, None, r"\??\UNC\evil\share"),
+            build_reparse(IO_REPARSE_TAG_SYMLINK, Some(0), r"\??\UNC\evil\share"),
+            build_reparse(IO_REPARSE_TAG_SYMLINK, Some(0), r"\Device\HarddiskVolume1\Windows"),
+            build_reparse(IO_REPARSE_TAG_SYMLINK, Some(SYMLINK_FLAG_RELATIVE), r"..\..\escape"),
+            vec![0x03, 0x00, 0x00, 0xA0, 2, 0, 0, 0],
+        ] {
+            assert!(parse_reparse_data_buffer(&bad_buf, &vol_root, &["DirA".into()]).is_err());
+        }
+
+        assert!(final_path_matches_verified_parent(&format!("{vol_root}vm.vhdx"), &vol_root, Some("VM.VHDX")));
+        assert!(final_path_matches_verified_parent(
+            &format!("{vol_root}VMs\\vm.vhdx"),
+            &format!("{vol_root}vms"),
+            Some("vm.vhdx")
+        ));
+        assert!(final_path_matches_verified_parent(
+            &format!("{vol_root}VMs\\LongName.vhdx"),
+            &format!("{vol_root}VMs"),
+            Some("LONGNA~1.VHD")
+        ));
+        assert!(!final_path_matches_verified_parent(
+            &format!("{vol_root}Windows\\System32\\vm.vhdx"),
+            &format!("{vol_root}VMs"),
+            Some("vm.vhdx")
+        ));
+        assert!(!final_path_matches_verified_parent(
+            &format!("{vol_root}VMs_evil\\vm.vhdx"),
+            &format!("{vol_root}VMs"),
+            Some("vm.vhdx")
+        ));
+        assert!(!final_path_matches_verified_parent(
+            &format!("{vol_root}VMs\\sub\\vm.vhdx"),
+            &format!("{vol_root}VMs"),
+            Some("vm.vhdx")
+        ));
     }
 
     #[test]

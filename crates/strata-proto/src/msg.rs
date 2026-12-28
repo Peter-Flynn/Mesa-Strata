@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crypto::Role;
@@ -293,6 +295,31 @@ pub fn select_snapshot<'a>(snaps: &'a [SnapshotInfo], source: &str, want: &str) 
     }
 }
 
+fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub fn sanitize_terminal_str(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(is_unsafe_terminal_char) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(if is_unsafe_terminal_char(c) { '?' } else { c });
+    }
+    Cow::Owned(out)
+}
+
 pub fn format_sources_table(rows: &[SourceInfo]) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -301,9 +328,15 @@ pub fn format_sources_table(rows: &[SourceInfo]) -> String {
         let newest = s
             .newest
             .as_ref()
-            .map(|n| format!("{} ({})", n.name, crate::names::utc_readable(n.unix_time)))
+            .map(|n| format!("{} ({})", sanitize_terminal_str(&n.name), crate::names::utc_readable(n.unix_time)))
             .unwrap_or_else(|| "-".into());
-        let _ = writeln!(out, "{:<16} {:<8} {:>5}  {newest}", s.name, format!("{:?}", s.kind), s.snapshots);
+        let _ = writeln!(
+            out,
+            "{:<16} {:<8} {:>5}  {newest}",
+            sanitize_terminal_str(&s.name),
+            format!("{:?}", s.kind),
+            s.snapshots
+        );
     }
     out
 }
@@ -316,7 +349,7 @@ pub fn format_snapshots_table(rows: &[SnapshotInfo]) -> String {
         let _ = writeln!(
             out,
             "{:<34} {:>6} {:<22} {:>14}",
-            s.name,
+            sanitize_terminal_str(&s.name),
             s.generation,
             crate::names::utc_readable(s.unix_time),
             s.used_bytes
@@ -442,5 +475,45 @@ mod tests {
         assert_eq!(decode(&with_trailing).unwrap(), Msg::ListSources);
         with_trailing.push(0);
         assert_eq!(decode(&with_trailing).unwrap_err(), postcard::Error::DeserializeBadEncoding);
+    }
+
+    #[test]
+    fn sanitize_terminal_str_and_tables_strip_escapes_and_bidi() {
+        assert!(matches!(sanitize_terminal_str("sys_disk-1"), Cow::Borrowed("sys_disk-1")));
+        assert!(matches!(sanitize_terminal_str("Daten Ümlaut 日本語"), Cow::Borrowed("Daten Ümlaut 日本語")));
+
+        assert_eq!(sanitize_terminal_str("\x1b[31mred\x1b[0m"), "?[31mred?[0m");
+        assert_eq!(sanitize_terminal_str("\x1b]0;title\x07ok"), "?]0;title?ok");
+        assert_eq!(sanitize_terminal_str("a\rb\nc\0d\x7f"), "a?b?c?d?");
+        assert_eq!(sanitize_terminal_str("\u{009B}2J\u{009D}0;x\u{009C}"), "?2J?0;x?");
+        assert_eq!(
+            sanitize_terminal_str(
+                "x\u{061C}\u{200E}\u{200F}\u{202A}\u{202E}gpj.exe\u{202C}\u{2066}\u{2069}\u{2028}\u{2029}y"
+            ),
+            "x?????gpj.exe?????y"
+        );
+
+        let snap = SnapshotInfo {
+            name: "snap\x1b[2J\r\u{202E}\u{009B}31m".into(),
+            guid: 1,
+            generation: 1,
+            unix_time: 0,
+            used_bytes: 123,
+        };
+        let src = SourceInfo {
+            name: "src\x1b]0;pwn\x07".into(),
+            kind: SourceKind::Disk,
+            snapshots: 1,
+            newest: Some(snap.clone()),
+        };
+
+        for table in [format_sources_table(&[src]), format_snapshots_table(&[snap])] {
+            assert!(!table.contains('\x1b'));
+            assert!(!table.contains('\r'));
+            assert!(!table.contains('\x07'));
+            assert!(!table.contains('\u{009B}'));
+            assert!(!table.contains('\u{202E}'));
+            assert!(table.contains("?[2J??"));
+        }
     }
 }

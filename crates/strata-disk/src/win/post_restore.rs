@@ -50,6 +50,9 @@ const MAX_BOOT_WALK_ENTRIES: usize = 8_192;
 const MAX_HIVE_WALK_DEPTH: usize = 16;
 const MAX_HIVE_WALK_KEYS: usize = 8_192;
 const MAX_HIVE_SUBKEY_CHARS: usize = 16_384;
+const MAX_MOUNTED_DEVICES_VALUES: usize = 8_192;
+const MAX_MOUNTED_DEVICES_NAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MOUNTED_DEVICES_NAME_CHARS: usize = 16_384;
 
 enum EntryCheck {
     Missing,
@@ -645,13 +648,13 @@ fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str, cancel: &At
 
         // Collect all value names first so deleting entries never shifts enumeration indices.
         let mut names: Vec<Vec<u16>> = Vec::new();
+        let mut name_buf: Vec<u16> = vec![0u16; 256];
+        let mut total_name_bytes: usize = 0;
         let mut idx = 0u32;
-        let mut cap = 256usize;
         loop {
             if cancel.load(Ordering::Acquire) {
                 bail!("post-restore cancelled while enumerating MountedDevices");
             }
-            let mut name_buf = vec![0u16; cap];
             let mut name_len = name_buf.len() as u32;
             // SAFETY: `key` is valid; `name_buf` is writable for `name_len` UTF-16 units; data pointers are null.
             let rc = unsafe {
@@ -669,16 +672,30 @@ fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str, cancel: &At
             if rc == ERROR_NO_MORE_ITEMS {
                 break;
             }
-            if rc == ERROR_MORE_DATA && cap < 16_384 {
-                cap *= 2;
+            if rc == ERROR_MORE_DATA && name_buf.len() < MAX_MOUNTED_DEVICES_NAME_CHARS {
+                let next_len = name_buf.len().saturating_mul(2).min(MAX_MOUNTED_DEVICES_NAME_CHARS);
+                name_buf.resize(next_len, 0);
                 continue;
             }
             if rc != ERROR_SUCCESS {
                 return Err(win32_io_error(rc)).with_context(|| format!("RegEnumValueW(MountedDevices[{idx}])"));
             }
-            name_buf.truncate(name_len as usize);
-            name_buf.push(0);
-            names.push(name_buf);
+            ensure!(
+                names.len() < MAX_MOUNTED_DEVICES_VALUES,
+                "offline SYSTEM\\MountedDevices exceeds {MAX_MOUNTED_DEVICES_VALUES} values"
+            );
+            let used = (name_len as usize).min(name_buf.len());
+            let entry_units = used + 1;
+            let entry_bytes = entry_units.saturating_mul(size_of::<u16>());
+            total_name_bytes = total_name_bytes.saturating_add(entry_bytes);
+            ensure!(
+                total_name_bytes <= MAX_MOUNTED_DEVICES_NAME_BYTES,
+                "offline SYSTEM\\MountedDevices value names exceed {MAX_MOUNTED_DEVICES_NAME_BYTES} bytes"
+            );
+            let mut entry = Vec::with_capacity(entry_units);
+            entry.extend_from_slice(&name_buf[..used]);
+            entry.push(0);
+            names.push(entry);
             idx += 1;
         }
 

@@ -25,6 +25,7 @@ pub const GPT_ENTRY_SIZE: u32 = 128;
 pub const GPT_ENTRY_ARRAY_BYTES: u64 = (GPT_ENTRY_COUNT as u64) * (GPT_ENTRY_SIZE as u64);
 // UEFI GPT PartitionEntry.PartitionName holds 36 UTF-16LE code units (72 bytes).
 pub const GPT_MAX_NAME_UTF16_UNITS: usize = 36;
+pub const MAX_FILESYSTEM_NAME_LEN: usize = 64;
 pub const ONE_MIB: u64 = 1_048_576;
 
 /// Packs canonical UEFI/Microsoft GUID fields into the 16-byte mixed-endian on-disk layout
@@ -427,6 +428,15 @@ impl DiskLayout {
                     p.part_name
                 );
             }
+            if let Some(fs) = &p.filesystem {
+                ensure!(
+                    !fs.is_empty()
+                        && fs.len() <= MAX_FILESYSTEM_NAME_LEN
+                        && fs.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+                    "partition {:?} has invalid filesystem name (must be 1..={MAX_FILESYSTEM_NAME_LEN} printable ASCII bytes)",
+                    p.part_name
+                );
+            }
 
             match self.style {
                 PartitionStyle::Gpt => {
@@ -458,6 +468,7 @@ impl DiskLayout {
                         "MBR partition {:?} cannot have GPT-only role strataCbtStore",
                         p.part_name
                     );
+                    ensure!(p.gpt_name.is_empty(), "MBR partition {:?} must not set gptName", p.part_name);
                     let mbr_ty =
                         p.mbr_type.ok_or_else(|| anyhow::anyhow!("MBR partition {:?} missing mbrType", p.part_name))?;
                     ensure!(
@@ -868,5 +879,91 @@ mod tests {
                 .unwrap();
         let forged_json = valid_json.replacen("\"strataCbtStore\"", "\"rawOther\"", 1);
         assert!(DiskLayout::from_json_bytes(forged_json.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn filesystem_and_gpt_name_bounds_enforced() {
+        let mut gpt = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Gpt,
+            disk_size_bytes: 64 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 4096,
+            disk_guid: Some(new_guid_v4().unwrap()),
+            mbr_signature: None,
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_data".into(),
+                partition_number: 1,
+                role: PartitionRole::Data,
+                start_offset: ONE_MIB,
+                length_bytes: 16 * ONE_MIB,
+                filesystem: Some("a".repeat(MAX_FILESYSTEM_NAME_LEN)),
+                gpt_type_guid: Some(GPT_TYPE_BASIC_DATA),
+                gpt_part_guid: Some(new_guid_v4().unwrap()),
+                gpt_attributes: 0,
+                gpt_name: "Daten Ümlaut 日本語".into(),
+                mbr_type: None,
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            }],
+        };
+        assert!(gpt.validate().is_ok());
+
+        for bad_fs in [
+            String::new(),
+            "a".repeat(MAX_FILESYSTEM_NAME_LEN + 1),
+            "NTFS\x1b[31m".into(),
+            "NTFS\r".into(),
+            "NTFS\x7f".into(),
+            "NTFSé".into(),
+        ] {
+            let mut bad = gpt.clone();
+            bad.partitions[0].filesystem = Some(bad_fs.clone());
+            assert!(bad.validate().is_err(), "expected rejection for filesystem {bad_fs:?}");
+        }
+
+        // 19 astral emoji = 38 UTF-16 code units (> 36); embedded NUL also rejected.
+        for bad_name in ["x".repeat(GPT_MAX_NAME_UTF16_UNITS + 1), "😀".repeat(19), "bad\0name".into()] {
+            let mut bad = gpt.clone();
+            bad.partitions[0].gpt_name = bad_name.clone();
+            assert!(bad.validate().is_err(), "expected rejection for gpt_name {bad_name:?}");
+        }
+
+        gpt.partitions[0].filesystem = Some("NTFS".into());
+        gpt.partitions[0].gpt_name = "😀".repeat(18); // exact 36 UTF-16 units
+        assert!(gpt.validate().is_ok());
+
+        // MBR partitions must not carry a non-empty gptName.
+        let mut mbr = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Mbr,
+            disk_size_bytes: 64 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 512,
+            disk_guid: None,
+            mbr_signature: Some(0x1122_3344),
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![PartitionRecord {
+                part_name: "p1_data".into(),
+                partition_number: 1,
+                role: PartitionRole::Data,
+                start_offset: ONE_MIB,
+                length_bytes: 16 * ONE_MIB,
+                filesystem: Some("NTFS".into()),
+                gpt_type_guid: None,
+                gpt_part_guid: None,
+                gpt_attributes: 0,
+                gpt_name: String::new(),
+                mbr_type: Some(0x07),
+                mbr_bootable: false,
+                backup_volume_guid: None,
+            }],
+        };
+        assert!(mbr.validate().is_ok());
+        mbr.partitions[0].gpt_name = "forged".into();
+        assert!(mbr.validate().is_err());
     }
 }
