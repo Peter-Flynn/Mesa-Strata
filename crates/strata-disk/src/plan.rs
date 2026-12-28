@@ -269,9 +269,9 @@ fn restore_data_partitions<'a, B: RawDiskBackend, X: DiskRestoreTransport>(
                 .partition_transport(&part.part_name)
                 .with_context(|| format!("opening restore transport for {:?}", part.part_name))?;
             match mode {
-                DiskRestoreMode::Full => restore_full(&mut tx, &mut target)
+                DiskRestoreMode::Full => restore_full(&mut tx, &mut target, Some(cancel))
                     .with_context(|| format!("full restore of {:?}", part.part_name))?,
-                DiskRestoreMode::Delta => restore_delta(&mut tx, &mut target)
+                DiskRestoreMode::Delta => restore_delta(&mut tx, &mut target, Some(cancel))
                     .with_context(|| format!("delta restore of {:?}", part.part_name))?,
             }
         };

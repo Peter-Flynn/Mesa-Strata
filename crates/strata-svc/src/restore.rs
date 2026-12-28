@@ -158,7 +158,11 @@ where
 
     let stats = {
         let mut transport = SessionBlockRestoreTransport { session, source, snapshot, part: None };
-        let stats = if delta { restore_delta(&mut transport, target)? } else { restore_full(&mut transport, target)? };
+        let stats = if delta {
+            restore_delta(&mut transport, target, Some(cancel))?
+        } else {
+            restore_full(&mut transport, target, Some(cancel))?
+        };
         if verify {
             verify_target(&mut transport, target, stats.size_bytes, stats.block_size, cancel)?;
         }
@@ -189,7 +193,11 @@ where
     T: RestoreTarget,
 {
     let mut transport = SessionBlockRestoreTransport { session, source, snapshot, part: Some(part.to_string()) };
-    let stats = if delta { restore_delta(&mut transport, target)? } else { restore_full(&mut transport, target)? };
+    let stats = if delta {
+        restore_delta(&mut transport, target, Some(cancel))?
+    } else {
+        restore_full(&mut transport, target, Some(cancel))?
+    };
     if verify {
         verify_target(&mut transport, target, stats.size_bytes, stats.block_size, cancel)?;
     }

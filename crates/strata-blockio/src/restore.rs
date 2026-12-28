@@ -178,6 +178,10 @@ pub fn apply_discard<T: RestoreTarget + ?Sized>(
     Ok(n_blocks)
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
 fn zero_range_chunked<T: RestoreTarget + ?Sized>(
     target: &mut T,
     off: u64,
@@ -188,7 +192,7 @@ fn zero_range_chunked<T: RestoreTarget + ?Sized>(
     let mut cur = off;
     let mut rem = len;
     while rem > 0 {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if is_cancelled(cancel) {
             return Err(Error::Cancelled);
         }
         let step = rem.min(chunk_max);
@@ -202,11 +206,12 @@ fn zero_range_chunked<T: RestoreTarget + ?Sized>(
 pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     transport: &mut X,
     target: &mut T,
+    cancel: Option<&AtomicBool>,
 ) -> Result<BlockRestoreStats> {
     restore_full_with_thresholds(
         transport,
         target,
-        None,
+        cancel,
         DEFER_DISCARD_THRESHOLD,
         DISCARD_KEEPALIVE_INTERVAL,
         MAX_DEFERRED_DISCARDS,
@@ -221,7 +226,7 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
     keepalive_interval: Duration,
     max_deferred_discards: usize,
 ) -> Result<BlockRestoreStats> {
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    if is_cancelled(cancel) {
         return Err(Error::Cancelled);
     }
     let mut stats = BlockRestoreStats::default();
@@ -233,80 +238,85 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
     let mut deferred_heap: BinaryHeap<Reverse<(u64, u64)>> = BinaryHeap::new();
     let mut pending_deferred: Option<(u64, u64)> = None;
 
-    transport.stream_full(&mut |ev| match ev {
-        RestoreEvent::Ready { size_bytes, block_size } => {
-            if prepared {
-                return Err(Error::Transport("duplicate Ready event during full restore".into()));
-            }
-            validate_block_geometry(size_bytes, block_size)?;
-            target.prepare(size_bytes, false)?;
-            stats.size_bytes = size_bytes;
-            stats.block_size = block_size;
-            prepared = true;
-            Ok(())
+    transport.stream_full(&mut |ev| {
+        if is_cancelled(cancel) {
+            return Err(Error::Cancelled);
         }
-        RestoreEvent::Op(op) => {
-            if !prepared {
-                return Err(Error::Transport("restore stream sent data before geometry".into()));
-            }
-            match op {
-                ReadOp::Extent { offset, hashes, data } => {
-                    if offset != next_offset {
-                        return Err(Error::Transport(format!(
-                            "non-contiguous full restore extent at offset {offset}, expected {next_offset}"
-                        )));
-                    }
-                    let n = apply_extent(target, stats.size_bytes, stats.block_size, offset, &data, &hashes, None)?;
-                    next_offset += data.len() as u64;
-                    stats.blocks_written += n;
-                    stats.extents_received += 1;
+        match ev {
+            RestoreEvent::Ready { size_bytes, block_size } => {
+                if prepared {
+                    return Err(Error::Transport("duplicate Ready event during full restore".into()));
                 }
-                ReadOp::Discard { offset, len } => {
-                    if offset != next_offset {
-                        return Err(Error::Transport(format!(
-                            "non-contiguous full restore discard at offset {offset}, expected {next_offset}"
-                        )));
+                validate_block_geometry(size_bytes, block_size)?;
+                target.prepare(size_bytes, false)?;
+                stats.size_bytes = size_bytes;
+                stats.block_size = block_size;
+                prepared = true;
+                Ok(())
+            }
+            RestoreEvent::Op(op) => {
+                if !prepared {
+                    return Err(Error::Transport("restore stream sent data before geometry".into()));
+                }
+                match op {
+                    ReadOp::Extent { offset, hashes, data } => {
+                        if offset != next_offset {
+                            return Err(Error::Transport(format!(
+                                "non-contiguous full restore extent at offset {offset}, expected {next_offset}"
+                            )));
+                        }
+                        let n = apply_extent(target, stats.size_bytes, stats.block_size, offset, &data, &hashes, None)?;
+                        next_offset += data.len() as u64;
+                        stats.blocks_written += n;
+                        stats.extents_received += 1;
                     }
-                    if max_deferred_discards > 0 && len >= defer_threshold {
-                        let (_, n) = validate_discard(stats.size_bytes, stats.block_size, offset, len)?;
-                        match pending_deferred.as_mut() {
-                            Some((last_off, last_len)) if *last_off + *last_len == offset => *last_len += len,
-                            _ => {
-                                if let Some((prev_off, prev_len)) = pending_deferred.replace((offset, len)) {
-                                    let evict = if heap_cap == 0 {
-                                        Some((prev_off, prev_len))
-                                    } else if deferred_heap.len() < heap_cap {
-                                        deferred_heap.push(Reverse((prev_len, prev_off)));
-                                        None
-                                    } else if deferred_heap
-                                        .peek()
-                                        .is_some_and(|&Reverse((min_len, _))| prev_len > min_len)
-                                    {
-                                        let Reverse((evict_len, evict_off)) = deferred_heap.pop().unwrap();
-                                        deferred_heap.push(Reverse((prev_len, prev_off)));
-                                        Some((evict_off, evict_len))
-                                    } else {
-                                        Some((prev_off, prev_len))
-                                    };
-                                    if let Some((evict_off, evict_len)) = evict {
-                                        let bs = u64::from(stats.block_size);
-                                        let chunk_max = (defer_threshold - (defer_threshold % bs)).max(bs);
-                                        zero_range_chunked(target, evict_off, evict_len, chunk_max, cancel)?;
+                    ReadOp::Discard { offset, len } => {
+                        if offset != next_offset {
+                            return Err(Error::Transport(format!(
+                                "non-contiguous full restore discard at offset {offset}, expected {next_offset}"
+                            )));
+                        }
+                        if max_deferred_discards > 0 && len >= defer_threshold {
+                            let (_, n) = validate_discard(stats.size_bytes, stats.block_size, offset, len)?;
+                            match pending_deferred.as_mut() {
+                                Some((last_off, last_len)) if *last_off + *last_len == offset => *last_len += len,
+                                _ => {
+                                    if let Some((prev_off, prev_len)) = pending_deferred.replace((offset, len)) {
+                                        let evict = if heap_cap == 0 {
+                                            Some((prev_off, prev_len))
+                                        } else if deferred_heap.len() < heap_cap {
+                                            deferred_heap.push(Reverse((prev_len, prev_off)));
+                                            None
+                                        } else if deferred_heap
+                                            .peek()
+                                            .is_some_and(|&Reverse((min_len, _))| prev_len > min_len)
+                                        {
+                                            let Reverse((evict_len, evict_off)) = deferred_heap.pop().unwrap();
+                                            deferred_heap.push(Reverse((prev_len, prev_off)));
+                                            Some((evict_off, evict_len))
+                                        } else {
+                                            Some((prev_off, prev_len))
+                                        };
+                                        if let Some((evict_off, evict_len)) = evict {
+                                            let bs = u64::from(stats.block_size);
+                                            let chunk_max = (defer_threshold - (defer_threshold % bs)).max(bs);
+                                            zero_range_chunked(target, evict_off, evict_len, chunk_max, cancel)?;
+                                        }
                                     }
                                 }
                             }
+                            next_offset += len;
+                            stats.blocks_discarded += n;
+                        } else {
+                            let n = apply_discard(target, stats.size_bytes, stats.block_size, offset, len, None)?;
+                            next_offset += len;
+                            stats.blocks_discarded += n;
                         }
-                        next_offset += len;
-                        stats.blocks_discarded += n;
-                    } else {
-                        let n = apply_discard(target, stats.size_bytes, stats.block_size, offset, len, None)?;
-                        next_offset += len;
-                        stats.blocks_discarded += n;
                     }
+                    ReadOp::Done => {}
                 }
-                ReadOp::Done => {}
+                Ok(())
             }
-            Ok(())
         }
     })?;
 
@@ -335,7 +345,7 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
             let mut cur = off;
             let mut rem = len;
             while rem > 0 {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                if is_cancelled(cancel) {
                     return Err(Error::Cancelled);
                 }
                 let step = rem.min(chunk_max);
@@ -343,7 +353,7 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
                 cur += step;
                 rem -= step;
                 if last_keepalive.elapsed() >= keepalive_interval {
-                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    if is_cancelled(cancel) {
                         return Err(Error::Cancelled);
                     }
                     let _ = transport.hash_range(1, 0, 1)?;
@@ -353,7 +363,7 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
         }
     }
 
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    if is_cancelled(cancel) {
         return Err(Error::Cancelled);
     }
     target.finish(stats.size_bytes)?;
@@ -402,7 +412,11 @@ fn fetch_delta_ranges<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     diff_ranges: &mut Vec<(u64, u32)>,
     expected_blocks: &mut BTreeMap<u64, [u8; 16]>,
     stats: &mut BlockRestoreStats,
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
+    if is_cancelled(cancel) {
+        return Err(Error::Cancelled);
+    }
     if diff_ranges.is_empty() {
         if !expected_blocks.is_empty() {
             return Err(Error::Transport("expected_blocks non-empty with no diff ranges".into()));
@@ -410,42 +424,50 @@ fn fetch_delta_ranges<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
         return Ok(());
     }
     for chunk in diff_ranges.chunks(MAX_RESTORE_RANGES) {
+        if is_cancelled(cancel) {
+            return Err(Error::Cancelled);
+        }
         let mut geom_checked = false;
-        transport.stream_ranges(chunk, &mut |ev| match ev {
-            RestoreEvent::Ready { size_bytes: sz, block_size: bs } => {
-                if sz != size_bytes || bs != block_size {
-                    return Err(Error::Transport(format!(
-                        "snapshot geometry changed mid-restore ({sz}/{bs} vs {size_bytes}/{block_size})"
-                    )));
-                }
-                geom_checked = true;
-                Ok(())
+        transport.stream_ranges(chunk, &mut |ev| {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
             }
-            RestoreEvent::Op(op) => {
-                if !geom_checked {
-                    return Err(Error::Transport("restore stream sent data before geometry".into()));
-                }
-                match op {
-                    ReadOp::Extent { offset, hashes, data } => {
-                        let n = apply_extent(
-                            target,
-                            size_bytes,
-                            block_size,
-                            offset,
-                            &data,
-                            &hashes,
-                            Some(expected_blocks),
-                        )?;
-                        stats.blocks_written += n;
-                        stats.extents_received += 1;
+            match ev {
+                RestoreEvent::Ready { size_bytes: sz, block_size: bs } => {
+                    if sz != size_bytes || bs != block_size {
+                        return Err(Error::Transport(format!(
+                            "snapshot geometry changed mid-restore ({sz}/{bs} vs {size_bytes}/{block_size})"
+                        )));
                     }
-                    ReadOp::Discard { offset, len } => {
-                        let n = apply_discard(target, size_bytes, block_size, offset, len, Some(expected_blocks))?;
-                        stats.blocks_discarded += n;
-                    }
-                    ReadOp::Done => {}
+                    geom_checked = true;
+                    Ok(())
                 }
-                Ok(())
+                RestoreEvent::Op(op) => {
+                    if !geom_checked {
+                        return Err(Error::Transport("restore stream sent data before geometry".into()));
+                    }
+                    match op {
+                        ReadOp::Extent { offset, hashes, data } => {
+                            let n = apply_extent(
+                                target,
+                                size_bytes,
+                                block_size,
+                                offset,
+                                &data,
+                                &hashes,
+                                Some(expected_blocks),
+                            )?;
+                            stats.blocks_written += n;
+                            stats.extents_received += 1;
+                        }
+                        ReadOp::Discard { offset, len } => {
+                            let n = apply_discard(target, size_bytes, block_size, offset, len, Some(expected_blocks))?;
+                            stats.blocks_discarded += n;
+                        }
+                        ReadOp::Done => {}
+                    }
+                    Ok(())
+                }
             }
         })?;
         if !geom_checked {
@@ -506,7 +528,7 @@ impl WindowScanner {
         self.local_l0.clear();
         let mut cur_b = win_start_b;
         while cur_b < win_end_b {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if is_cancelled(cancel) {
                 return Err(Error::Cancelled);
             }
             let chunk_b = (win_end_b - cur_b).min(self.blocks_per_read as u64);
@@ -536,24 +558,41 @@ impl WindowScanner {
 pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     transport: &mut X,
     target: &mut T,
+    cancel: Option<&AtomicBool>,
 ) -> Result<BlockRestoreStats> {
+    if is_cancelled(cancel) {
+        return Err(Error::Cancelled);
+    }
     // Empty `Ranges` probes exact `(size_bytes, block_size)` and warms the server's RO clone.
     let mut probed: Option<(u64, u32)> = None;
-    transport.stream_ranges(&[], &mut |ev| match ev {
-        RestoreEvent::Ready { size_bytes, block_size } => {
-            validate_block_geometry(size_bytes, block_size)?;
-            probed = Some((size_bytes, block_size));
-            Ok(())
+    transport.stream_ranges(&[], &mut |ev| {
+        if is_cancelled(cancel) {
+            return Err(Error::Cancelled);
         }
-        RestoreEvent::Op(ReadOp::Done) => Ok(()),
-        RestoreEvent::Op(_) => Err(Error::Transport("server sent unexpected block data during geometry probe".into())),
+        match ev {
+            RestoreEvent::Ready { size_bytes, block_size } => {
+                validate_block_geometry(size_bytes, block_size)?;
+                probed = Some((size_bytes, block_size));
+                Ok(())
+            }
+            RestoreEvent::Op(ReadOp::Done) => Ok(()),
+            RestoreEvent::Op(_) => {
+                Err(Error::Transport("server sent unexpected block data during geometry probe".into()))
+            }
+        }
     })?;
     let (size_bytes, block_size) =
         probed.ok_or_else(|| Error::Transport("geometry probe ended without Ready event".into()))?;
+    if is_cancelled(cancel) {
+        return Err(Error::Cancelled);
+    }
     target.prepare(size_bytes, true)?;
 
     let mut stats = BlockRestoreStats { size_bytes, block_size, ..Default::default() };
     if size_bytes == 0 {
+        if is_cancelled(cancel) {
+            return Err(Error::Cancelled);
+        }
         target.finish(0)?;
         return Ok(stats);
     }
@@ -572,16 +611,25 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
 
     let mut win_start_g = 0u64;
     while win_start_g < n_groups {
+        if is_cancelled(cancel) {
+            return Err(Error::Cancelled);
+        }
         let win_end_g = (win_start_g + DELTA_WINDOW_GROUPS).min(n_groups);
         let win_start_b = win_start_g * gb;
         let g_count = (win_end_g - win_start_g) as usize;
-        scanner.scan_window(target, win_start_g, win_end_g, None)?;
+        scanner.scan_window(target, win_start_g, win_end_g, cancel)?;
 
+        if is_cancelled(cancel) {
+            return Err(Error::Cancelled);
+        }
         let remote_l1 =
             remote_l1_cache.get_range(win_start_g, g_count, |start, count| transport.hash_range(1, start, count))?;
 
         let mut gi = 0usize;
         while gi < g_count {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
             let b_rel_start = gi * gb_u;
             let b_rel_end = (b_rel_start + gb_u).min(scanner.local_l0.len());
             let b_count = b_rel_end - b_rel_start;
@@ -626,6 +674,9 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             }
 
             for (bi, &r_h) in remote_l0.iter().enumerate() {
+                if is_cancelled(cancel) {
+                    return Err(Error::Cancelled);
+                }
                 let b = group_start_b + bi as u64;
                 let l_h = scanner.local_l0[b_rel_start + bi];
                 if l_h == r_h {
@@ -649,6 +700,7 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
                             &mut diff_ranges,
                             &mut expected_blocks,
                             &mut stats,
+                            cancel,
                         )?;
                     }
                     expected_blocks.insert(b, r_h);
@@ -661,6 +713,9 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             gi = run_g_end;
         }
 
+        if is_cancelled(cancel) {
+            return Err(Error::Cancelled);
+        }
         flush_zero_run(target, &mut pending_zero)?;
         fetch_delta_ranges(
             transport,
@@ -670,10 +725,14 @@ pub fn restore_delta<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
             &mut diff_ranges,
             &mut expected_blocks,
             &mut stats,
+            cancel,
         )?;
         win_start_g = win_end_g;
     }
 
+    if is_cancelled(cancel) {
+        return Err(Error::Cancelled);
+    }
     target.finish(size_bytes)?;
     Ok(stats)
 }
@@ -959,7 +1018,7 @@ mod tests {
             ],
         };
         let mut dst = TrackFinish(MemTarget(Vec::new()), false);
-        let err = restore_full(&mut t_gap, &mut dst).expect_err("omitted middle block must fail");
+        let err = restore_full(&mut t_gap, &mut dst, None).expect_err("omitted middle block must fail");
         assert!(matches!(err, Error::Transport(ref m) if m.contains("non-contiguous")));
         assert!(!dst.1, "finish() must not be called on incomplete stream");
 
@@ -970,7 +1029,7 @@ mod tests {
             ops: vec![ReadOp::Extent { offset: 0, hashes: vec![canonical_hash(&b0)], data: b0 }],
         };
         let mut dst2 = TrackFinish(MemTarget(Vec::new()), false);
-        let err2 = restore_full(&mut t_short, &mut dst2).expect_err("omitted trailing block must fail");
+        let err2 = restore_full(&mut t_short, &mut dst2, None).expect_err("omitted trailing block must fail");
         assert!(matches!(err2, Error::Transport(ref m) if m.contains("incomplete full restore")));
         assert!(!dst2.1, "finish() must not be called on truncated stream");
     }
@@ -1014,7 +1073,7 @@ mod tests {
 
         let mut target = MemTarget(local);
         let mut transport = StoreTransport { store: &mut store, l1_calls: 0, l0_calls: 0, range_streams: 0 };
-        let st = restore_delta(&mut transport, &mut target).unwrap();
+        let st = restore_delta(&mut transport, &mut target, None).unwrap();
 
         assert_eq!(target.0, snap);
         assert_eq!(transport.l1_calls, 1);
@@ -1026,7 +1085,7 @@ mod tests {
 
         // Full restore roundtrip on an empty target matches snapshot byte for byte.
         let mut full_target = MemTarget(Vec::new());
-        let full_st = restore_full(&mut transport, &mut full_target).unwrap();
+        let full_st = restore_full(&mut transport, &mut full_target, None).unwrap();
         assert_eq!(full_target.0, snap);
         assert_eq!(full_st.blocks_written, 6);
         assert_eq!(full_st.blocks_discarded, 59);
@@ -1077,7 +1136,7 @@ mod tests {
         let multi_size = (DELTA_WINDOW_GROUPS + 10) * u64::from(GROUP_BLOCKS) * u64::from(bs);
         let mut vt = ZeroVirtual { size: multi_size, bs, l1_calls: 0 };
         let mut vx = ZeroVirtual { size: multi_size, bs, l1_calls: 0 };
-        let vst = restore_delta(&mut vx, &mut vt).unwrap();
+        let vst = restore_delta(&mut vx, &mut vt, None).unwrap();
         assert_eq!(vx.l1_calls, 1, "266 groups across 2 windows must batch into 1 L1 RTT");
         assert_eq!(vst.blocks_unchanged, (DELTA_WINDOW_GROUPS + 10) * u64::from(GROUP_BLOCKS));
     }
@@ -1204,12 +1263,12 @@ mod tests {
         for op in [ReadOp::Extent { offset: 0, hashes: vec![], data: vec![] }, ReadOp::Discard { offset: 0, len: 0 }] {
             let mut full_x = ZeroOpTransport { size, bs, op: Some(op.clone()) };
             let mut dst = MemTarget(Vec::new());
-            let err = restore_full(&mut full_x, &mut dst).unwrap_err();
+            let err = restore_full(&mut full_x, &mut dst, None).unwrap_err();
             assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("zero-length")), "{err:?}");
 
             let mut delta_x = ZeroOpTransport { size, bs, op: Some(op) };
             let mut dst2 = MemTarget(vec![0u8; bs as usize]);
-            let err = restore_delta(&mut delta_x, &mut dst2).unwrap_err();
+            let err = restore_delta(&mut delta_x, &mut dst2, None).unwrap_err();
             assert!(matches!(err, Error::InvalidGeometry(ref m) if m.contains("zero-length")), "{err:?}");
         }
     }
@@ -1569,5 +1628,116 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Cancelled), "{err:?}");
         assert!(!log_ce.borrow().iter().any(|e| matches!(e, Trace::StreamDone | Trace::Finish(_))));
+    }
+
+    #[test]
+    fn restore_delta_and_full_honor_cancel_without_finish() {
+        struct CancelTarget<'a> {
+            mem: MemTarget,
+            cancel: &'a AtomicBool,
+            cancel_on_read: bool,
+            cancel_on_write_off: Option<u64>,
+            reads: usize,
+            writes: usize,
+            finished: bool,
+        }
+
+        impl<'a> CancelTarget<'a> {
+            fn new(data: Vec<u8>, cancel: &'a AtomicBool, on_read: bool, on_write: Option<u64>) -> Self {
+                Self {
+                    mem: MemTarget(data),
+                    cancel,
+                    cancel_on_read: on_read,
+                    cancel_on_write_off: on_write,
+                    reads: 0,
+                    writes: 0,
+                    finished: false,
+                }
+            }
+        }
+
+        impl RestoreTarget for CancelTarget<'_> {
+            fn prepare(&mut self, sz: u64, d: bool) -> Result<()> {
+                self.mem.prepare(sz, d)
+            }
+            fn read_padded(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
+                self.reads += 1;
+                self.mem.read_padded(off, buf)?;
+                if self.cancel_on_read {
+                    self.cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+            fn write_at(&mut self, off: u64, data: &[u8]) -> Result<()> {
+                self.writes += 1;
+                self.mem.write_at(off, data)?;
+                if self.cancel_on_write_off == Some(off) {
+                    self.cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+            fn zero_range(&mut self, off: u64, len: u64) -> Result<()> {
+                self.mem.zero_range(off, len)
+            }
+            fn finish(&mut self, sz: u64) -> Result<()> {
+                self.finished = true;
+                self.mem.finish(sz)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bs = MIN_BLOCK_SIZE;
+        let bs_u = bs as usize;
+        // 128 blocks (512 KiB) forces two 256 KiB scan chunks inside WindowScanner::scan_window.
+        let size = bs_u * 128;
+        let mut snap = vec![0u8; size];
+        snap[0..bs_u].fill(0x11);
+        snap[2 * bs_u..3 * bs_u].fill(0x22);
+
+        let mut store = BlockStore::open_path(dir.path(), false, Some((size as u64, bs))).unwrap();
+        for b in [0u64, 2] {
+            let s = (b as usize) * bs_u;
+            let h = canonical_hash(&snap[s..s + bs_u]);
+            store.write_extent(b * u64::from(bs), &snap[s..s + bs_u], &[h]).unwrap();
+        }
+        store.checkpoint().unwrap();
+
+        let preset = AtomicBool::new(true);
+        let mut tx = StoreTransport { store: &mut store, l1_calls: 0, l0_calls: 0, range_streams: 0 };
+        let mut tgt = CancelTarget::new(vec![0u8; size], &preset, false, None);
+        assert!(matches!(restore_delta(&mut tx, &mut tgt, Some(&preset)), Err(Error::Cancelled)));
+        assert_eq!((tgt.reads, tgt.writes, tx.l1_calls, tx.range_streams), (0, 0, 0, 0));
+        assert!(!tgt.finished);
+
+        let mut tgt_full = CancelTarget::new(Vec::new(), &preset, false, None);
+        assert!(matches!(restore_full(&mut tx, &mut tgt_full, Some(&preset)), Err(Error::Cancelled)));
+        assert_eq!(tgt_full.writes, 0);
+        assert!(!tgt_full.finished);
+
+        let cancel_scan = AtomicBool::new(false);
+        let mut tgt_scan = CancelTarget::new(vec![0u8; size], &cancel_scan, true, None);
+        assert!(matches!(restore_delta(&mut tx, &mut tgt_scan, Some(&cancel_scan)), Err(Error::Cancelled)));
+        assert_eq!((tgt_scan.reads, tx.l1_calls, tx.l0_calls, tx.range_streams), (1, 0, 0, 0));
+        assert!(!tgt_scan.finished);
+
+        let cancel_range = AtomicBool::new(false);
+        let mut tgt_range = CancelTarget::new(vec![0u8; size], &cancel_range, false, Some(0));
+        assert!(matches!(restore_delta(&mut tx, &mut tgt_range, Some(&cancel_range)), Err(Error::Cancelled)));
+        assert_eq!(tgt_range.writes, 1);
+        assert!(!tgt_range.finished);
+
+        let cancel_finish = AtomicBool::new(false);
+        let mut one_diff = snap.clone();
+        one_diff[0..bs_u].fill(0xAA);
+        let mut tgt_fin = CancelTarget::new(one_diff, &cancel_finish, false, Some(0));
+        assert!(matches!(restore_delta(&mut tx, &mut tgt_fin, Some(&cancel_finish)), Err(Error::Cancelled)));
+        assert_eq!(tgt_fin.writes, 1);
+        assert!(!tgt_fin.finished);
+
+        let cancel_full = AtomicBool::new(false);
+        let mut tgt_fmid = CancelTarget::new(Vec::new(), &cancel_full, false, Some(0));
+        assert!(matches!(restore_full(&mut tx, &mut tgt_fmid, Some(&cancel_full)), Err(Error::Cancelled)));
+        assert_eq!(tgt_fmid.writes, 1);
+        assert!(!tgt_fmid.finished);
     }
 }

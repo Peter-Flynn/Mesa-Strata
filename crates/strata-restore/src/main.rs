@@ -433,9 +433,9 @@ pub(crate) fn execute_volume_restore(
     let mut target = open_volume_target(target_spec, Arc::clone(&cancel))?;
     let mut transport = client.block_transport(source, snapshot, partition);
     let stats = if delta {
-        restore_delta(&mut transport, target.as_mut())?
+        restore_delta(&mut transport, target.as_mut(), Some(&cancel))?
     } else {
-        restore_full(&mut transport, target.as_mut())?
+        restore_full(&mut transport, target.as_mut(), Some(&cancel))?
     };
     let vstats = if verify {
         Some(verify_target(&mut transport, target.as_mut(), stats.size_bytes, stats.block_size, &cancel)?)

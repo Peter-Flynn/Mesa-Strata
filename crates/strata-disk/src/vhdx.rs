@@ -1516,7 +1516,7 @@ mod tests {
         vol_v1[vol_size - 512..].fill(0x99);
 
         let mut target = VolumeVhdxTarget::new(&path, 512, Arc::clone(&cancel));
-        let st1 = restore_full(&mut MemPartTransport::new(&vol_v1), &mut target).unwrap();
+        let st1 = restore_full(&mut MemPartTransport::new(&vol_v1), &mut target, Some(&cancel)).unwrap();
         assert_eq!(st1.size_bytes, vol_size as u64);
         assert_eq!(target.virtual_disk_size(), 5 * ONE_MIB);
         strata_blockio::restore::verify_target(
@@ -1549,7 +1549,7 @@ mod tests {
         vol_v2[2 * ONE_MIB as usize..2 * ONE_MIB as usize + 65_536].fill(0x55);
 
         let mut target2 = VolumeVhdxTarget::new(&path, 512, Arc::clone(&cancel));
-        let st2 = restore_delta(&mut MemPartTransport::new(&vol_v2), &mut target2).unwrap();
+        let st2 = restore_delta(&mut MemPartTransport::new(&vol_v2), &mut target2, Some(&cancel)).unwrap();
         assert_eq!(st2.blocks_written, 1);
         assert_eq!(st2.blocks_discarded, 1);
         assert_eq!(st2.blocks_unchanged, 46);

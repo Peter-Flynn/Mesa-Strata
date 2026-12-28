@@ -544,9 +544,9 @@ pub fn restore_block(
         pre_pinned,
     );
     let stats = if use_delta {
-        restore_delta(&mut transport, &mut target)?
+        restore_delta(&mut transport, &mut target, None)?
     } else {
-        restore_full(&mut transport, &mut target)?
+        restore_full(&mut transport, &mut target, None)?
     };
 
     eprintln!(
@@ -610,7 +610,7 @@ mod tests {
         let net = NetClient::new(client_sock);
         let mut transport = NetRestoreTransport { net: &net, source: "vm1", snapshot: "s1" };
         let mut target = UnixRestoreTarget::new(path.clone(), false, false);
-        let err = restore_delta(&mut transport, &mut target).expect_err("truncated L1 reply must fail");
+        let err = restore_delta(&mut transport, &mut target, None).expect_err("truncated L1 reply must fail");
         assert!(err.to_string().contains("truncated L1 HashRangeReply"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), orig, "target mutated despite truncated HashRangeReply");
         peer.join().unwrap();
