@@ -656,6 +656,8 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
     if u32_at(&first, 0) != DRR_BEGIN {
         return Err(ZfsError::Failed("receive: invalid stream (no BEGIN)".into()));
     }
+    // Matches OpenZFS `dmu_recv_end_sync`: `ds_creation_time` is copied from `DRR_BEGIN.drr_creation_time`.
+    let creation = u64_at(&first, 24) as i64;
     let fromguid = u64_at(&first, 48);
     let toguid = u64_at(&first, 40);
     let feat = features(u64_at(&first, 16));
@@ -825,7 +827,7 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
             name: snapname.clone(),
             guid: toguid,
             createtxg: txg,
-            creation: now(),
+            creation,
             objects,
             tombs,
             files: BTreeMap::new(),

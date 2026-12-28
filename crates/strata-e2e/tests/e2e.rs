@@ -1750,8 +1750,9 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     let img1 = make_block_image(48 * bs + 12_345, bs, 0x11);
     std::fs::write(&vm_path, &img1)?;
     backdate_mtime(&vm_path, 10)?;
+    wait_past_stat_tick(&vm_path)?;
 
-    // 1. Initial full backup.
+    // 1. Initial full backup on a >1s-settled file persists stat.json.
     let (out, err) = w.client_ok("blk.json", &["backup", "vm1"])?;
     let s1 = out.trim().to_string();
     ensure!(s1.ends_with("-g1"), "expected -g1 snapshot, got {s1:?}");
@@ -1759,7 +1760,6 @@ fn t_client_block_file_lifecycle_and_delta_restore() -> anyhow::Result<()> {
     ensure!(parse_stat_field(&err, "BSTATS", "sent")?.parse::<u64>()? > 0);
 
     // 2. Unchanged file older than 1 mtime+ctime tick skips cleanly (zero snapshot, zero blocks).
-    wait_past_stat_tick(&vm_path)?;
     let (out, err) = w.client_ok("blk.json", &["backup", "vm1"])?;
     ensure!(out.trim().is_empty(), "expected stat skip with no snapshot, got {out:?}");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
@@ -1911,6 +1911,7 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
 
     std::fs::write(&vm_path, &img2)?;
     backdate_mtime(&vm_path, 10)?;
+    wait_past_stat_tick(&vm_path)?;
     let s2 = w.backup_as("rb-skip.json", "vm1")?;
     ensure!(s2.ends_with("-g2"), "expected -g2, got {s2:?}");
 
@@ -1919,7 +1920,6 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
     ensure!(cache.server_gen == 2 && cache.head_snapshot == s2);
 
     // Before rebase, unchanged file older than 1 mtime+ctime tick skips cleanly.
-    wait_past_stat_tick(&vm_path)?;
     let (out, err) = w.client_ok("rb-skip.json", &["backup", "vm1"])?;
     ensure!(out.trim().is_empty(), "expected clean skip before rebase: {out}{err}");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
@@ -1965,6 +1965,59 @@ fn t_client_block_file_does_not_skip_after_server_rebase() -> anyhow::Result<()>
     let (out, err) = w.client_ok("rb-skip.json", &["backup", "vm1"])?;
     ensure!(out.trim().is_empty(), "expected clean skip after g3: {out}{err}");
     ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
+    Ok(())
+}
+
+fn t_client_block_file_fresh_tick_does_not_cache_stat() -> anyhow::Result<()> {
+    let w = World::new()?;
+    let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE as usize;
+    let vm_path = w.path("vm-racy-clean.img");
+    write_file_client_cfg(&w, "racy.json", &vm_path, None)?;
+
+    let img1 = make_block_image(8 * bs, bs, 0x41);
+    std::fs::write(&vm_path, &img1)?;
+    // Set non-zero subsec mtime so unreliable-mtime detection does not mask the fresh-tick guard;
+    // `utimensat` updates POSIX `ctime` to now, keeping the file within the current 1s tick.
+    backdate_mtime(&vm_path, 10)?;
+
+    // 1. Fresh-tick backup must commit but MUST NOT persist stat.json (otherwise a same-tick
+    //    post-capture edit keeping identical (mtime, ctime) would be skipped forever once >1s passes).
+    let (out, err) = w.client_ok("racy.json", &["backup", "vm1"])?;
+    ensure!(out.trim().ends_with("-g1"), "expected -g1, got {out:?}");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "false");
+    ensure!(
+        strata_client::block_backup::load_stat_cache(&w.path("client-state"), "vm1").is_none(),
+        "fresh-tick backup must not persist vm1.stat.json"
+    );
+
+    // 2. Even after >1s elapses without any further timestamp change, backup #2 MUST re-check via
+    //    resync (not skip), then persist stat.json now that capture_time is >1s past mtime/ctime.
+    wait_past_stat_tick(&vm_path)?;
+    let (out, err) = w.client_ok("racy.json", &["backup", "vm1"])?;
+    let s2 = out.trim().to_string();
+    ensure!(s2.ends_with("-g2"), "expected resync commit -g2, got {s2:?}");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "false");
+    let cache = strata_client::block_backup::load_stat_cache(&w.path("client-state"), "vm1")
+        .context("expected vm1.stat.json after >1s-settled g2")?;
+    ensure!(cache.server_gen == 2 && cache.head_snapshot == s2);
+
+    // 3. Subsequent run skips cleanly now that stat.json came from a settled capture.
+    let (out, err) = w.client_ok("racy.json", &["backup", "vm1"])?;
+    ensure!(out.trim().is_empty(), "expected clean skip after settled g2: {out}{err}");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "true");
+
+    // 4. Fresh-tick modification clears any prior stat.json and forces a re-check on the next run.
+    let mut img2 = img1.clone();
+    img2[bs..2 * bs].fill(0x99);
+    std::fs::write(&vm_path, &img2)?;
+    backdate_mtime(&vm_path, 10)?;
+    let (out, err) = w.client_ok("racy.json", &["backup", "vm1"])?;
+    ensure!(out.trim().ends_with("-g3"), "expected -g3, got {out:?}");
+    ensure!(parse_stat_field(&err, "BSTATS", "skipped")? == "false");
+    ensure!(
+        strata_client::block_backup::load_stat_cache(&w.path("client-state"), "vm1").is_none(),
+        "fresh-tick backup after modification must remove stale vm1.stat.json"
+    );
     Ok(())
 }
 
@@ -3678,6 +3731,7 @@ fn main() {
         ("client_block_file_lifecycle_and_delta_restore", t_client_block_file_lifecycle_and_delta_restore),
         ("client_block_replace_and_rebase", t_client_block_replace_and_rebase),
         ("client_block_file_does_not_skip_after_server_rebase", t_client_block_file_does_not_skip_after_server_rebase),
+        ("client_block_file_fresh_tick_does_not_cache_stat", t_client_block_file_fresh_tick_does_not_cache_stat),
         ("client_block_crash_after_checkpoint_resumes", t_client_block_crash_after_checkpoint_resumes),
         ("svc_net_child_block_and_corrupt", t_svc_net_child_block_and_corrupt),
         ("svc_net_child_cbt_and_resize", t_svc_net_child_cbt_and_resize),

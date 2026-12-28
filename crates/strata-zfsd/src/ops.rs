@@ -27,7 +27,7 @@ use rustix::fs::{AtFlags, Mode, OFlags};
 use strata_blockio::store::BlockStore;
 use strata_proto::fault;
 use strata_proto::msg::{BlockGeometry, MAX_LAYOUT_BYTES, ResumePoint, SnapshotInfo, SourceKind};
-use strata_proto::names::{parse_server_snapshot_name, valid_name};
+use strata_proto::names::{parse_server_snapshot_name, parse_server_snapshot_time, valid_name};
 use strata_proto::zipc::{CloneOwner, SNAP_MAX};
 use strata_zfs::{DsType, Snap, Zfs, ZfsError};
 use strata_zstream::token::ResumeToken;
@@ -133,12 +133,23 @@ pub fn sibling(client_parent: &str, source: &str, generation: u64) -> String {
     format!("{client_parent}/{source}.g{generation}")
 }
 
+// OpenZFS `dmu_recv_end_sync` sets a received snapshot's `creation` property from client-supplied
+// `DRR_BEGIN.drr_creation_time`. Prefer server-written `strata:time`, falling back to the
+// server-minted snapshot name (crash-safe if `set_props` never ran) and finally `s.creation`.
+pub fn server_snap_time(s: &Snap) -> i64 {
+    s.props
+        .get(PROP_TIME)
+        .and_then(|v| v.parse::<i64>().ok())
+        .or_else(|| parse_server_snapshot_time(&s.name))
+        .unwrap_or(s.creation)
+}
+
 pub fn snapshot_info(s: &Snap) -> SnapshotInfo {
     SnapshotInfo {
         name: s.name.clone(),
         guid: s.guid,
         generation: parse_server_snapshot_name(&s.name).unwrap_or(0),
-        unix_time: s.creation,
+        unix_time: server_snap_time(s),
         used_bytes: s.used,
     }
 }
@@ -1833,7 +1844,7 @@ pub fn prune(
     let cands: Vec<Candidate> = set
         .snaps
         .iter()
-        .map(|(_, s)| Candidate { name: s.name.clone(), creation: s.creation, createtxg: s.createtxg })
+        .map(|(_, s)| Candidate { name: s.name.clone(), creation: server_snap_time(s), createtxg: s.createtxg })
         .collect();
     let planned = plan(&cands, policy, now);
     let mut gone: Vec<String> = Vec::new();
@@ -3188,5 +3199,123 @@ mod tests {
         assert_eq!(env.z.get_prop(&s_busy, "mounted").unwrap().as_deref(), Some("yes"));
         assert!(env.z.exists(&z_keep).unwrap());
         assert_eq!(env.z.get_prop(&z_keep, "mounted").unwrap().as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn forged_drr_creation_time_cannot_defeat_retention_staleness_or_snapshot_info() {
+        use strata_proto::names::server_snapshot_name;
+        use strata_zfs::RecvOpts;
+        use strata_zstream::writer::{Begin, StreamWriter};
+
+        const DAY: i64 = 86_400;
+        let base_day: i64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC
+
+        let env = TestBlkEnv::new();
+        let ds_parent = "tank/strata/nas/ds";
+        let ds = "tank/strata/nas/ds/home";
+
+        let mut next_guid = 100u64;
+        let mut last_guid = 0u64;
+        let mut recv_with_forged_time =
+            |generation: u64, server_ts: i64, forged_drr_time: u64, write_prop_time: bool| -> String {
+                let toguid = next_guid;
+                next_guid += 1;
+                let mut b = Begin::new(toguid, last_guid, "rpool/home@c");
+                b.creation = forged_drr_time;
+                let mut sw = StreamWriter::begin(Vec::new(), &b).unwrap();
+                sw.object(1, 512, &8u64.to_le_bytes()).unwrap();
+                sw.write(1, 0, &[generation as u8; 512]).unwrap();
+                let stream = sw.end().unwrap();
+
+                let snap = server_snapshot_name(server_ts, generation);
+                let target = full(ds, &snap);
+                let rx = env
+                    .z
+                    .receive(
+                        &target,
+                        &RecvOpts {
+                            resumable: true,
+                            no_mount: true,
+                            props: vec![("readonly".into(), "on".into())],
+                            origin: None,
+                        },
+                    )
+                    .unwrap();
+                let mut stdin = File::from(rx.stdin);
+                stdin.write_all(&stream).unwrap();
+                drop(stdin);
+                rx.job.wait().unwrap();
+                last_guid = toguid;
+
+                let gen_s = generation.to_string();
+                let ts_s = server_ts.to_string();
+                let mut props: Vec<(&str, &str)> =
+                    vec![(PROP_GEN, &gen_s), (PROP_SOURCE, "home"), (PROP_INTERVAL, "3600")];
+                if write_prop_time {
+                    props.push((PROP_TIME, &ts_s));
+                }
+                env.z.set_props(&target, &props).unwrap();
+                snap
+            };
+
+        // 4 real daily anchors across days 0..=3; g2 omits `strata:time` to exercise the
+        // crash-safe server-minted snapshot name fallback.
+        let s1 = recv_with_forged_time(1, base_day + 3600, (base_day + 3600) as u64, true);
+        let s2 = recv_with_forged_time(2, base_day + DAY + 3600, (base_day + 400 * DAY) as u64, false);
+        let s3 = recv_with_forged_time(3, base_day + 2 * DAY + 3600, (base_day + 2 * DAY + 3600) as u64, true);
+        let s4 = recv_with_forged_time(4, base_day + 3 * DAY + 3600, (base_day + 3 * DAY + 3600) as u64, true);
+
+        // Attack A: forward-date DRR_BEGIN.drr_creation_time by +365 days and flood `keep` backups.
+        let future = (base_day + 365 * DAY) as u64;
+        let day3_commit = base_day + 3 * DAY + 7200;
+        let _s5 = recv_with_forged_time(5, day3_commit, future, true);
+        let _s6 = recv_with_forged_time(6, day3_commit + 10, future, true);
+        let s7 = recv_with_forged_time(7, day3_commit + 20, future, true);
+
+        // Verify Fake reproduces OpenZFS `dmu_recv_end_sync` (ZFS `creation` == forged value)
+        // while `server_snap_time`, `snapshot_info`, `admin::collect`, and `prune` ignore it.
+        let set = SourceSet::load(&env.z, ds_parent, "home").unwrap();
+        let (_, head) = set.head().unwrap();
+        assert_eq!(head.creation, future as i64, "Fake::receive must record DRR_BEGIN.drr_creation_time");
+        assert_eq!(snapshot_info(head).unix_time, day3_commit + 20);
+        let (_, snap2) = set.find(&s2).unwrap();
+        assert_eq!(snap2.creation, base_day + 400 * DAY);
+        assert!(!snap2.props.contains_key(PROP_TIME));
+        assert_eq!(server_snap_time(snap2), base_day + DAY + 3600);
+        assert_eq!(snapshot_info(snap2).unix_time, base_day + DAY + 3600);
+
+        let statuses = crate::admin::collect(&env.cfg, &env.z).unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].newest, Some((s7.clone(), day3_commit + 20)));
+        assert!(
+            statuses[0].stale(day3_commit + 20 + 7201),
+            "forward-dated drr_creation_time must not suppress check-stale"
+        );
+
+        let policy = Retention { keep: 2, dailies: 4 };
+        prune(&env.z, None, &set, false, None, policy, day3_commit + 60).unwrap();
+        let after_future = SourceSet::load(&env.z, ds_parent, "home").unwrap();
+        for anchor in [&s1, &s2, &s3] {
+            assert!(after_future.find(anchor).is_some(), "forward-dated flood dropped daily anchor {anchor}");
+        }
+        assert!(after_future.find(&s4).is_none(), "superseded day-3 snap should be pruned");
+
+        // Attack B: backdate DRR_BEGIN.drr_creation_time to days 0..=2 with higher createtxg and
+        // flood `keep` backups to attempt stealing every historical daily-anchor slot.
+        let b8 = recv_with_forged_time(8, day3_commit + 100, (base_day + 7200) as u64, true);
+        let b9 = recv_with_forged_time(9, day3_commit + 110, (base_day + DAY + 7200) as u64, true);
+        let b10 = recv_with_forged_time(10, day3_commit + 120, (base_day + 2 * DAY + 7200) as u64, true);
+        let _f11 = recv_with_forged_time(11, day3_commit + 130, (base_day + 3 * DAY + 7300) as u64, true);
+        let _f12 = recv_with_forged_time(12, day3_commit + 140, (base_day + 3 * DAY + 7400) as u64, true);
+
+        let set_b = SourceSet::load(&env.z, ds_parent, "home").unwrap();
+        prune(&env.z, None, &set_b, false, None, policy, day3_commit + 200).unwrap();
+        let after_backdate = SourceSet::load(&env.z, ds_parent, "home").unwrap();
+        for anchor in [&s1, &s2, &s3] {
+            assert!(after_backdate.find(anchor).is_some(), "backdated attack evicted clean daily anchor {anchor}");
+        }
+        for attacker in [&b8, &b9, &b10] {
+            assert!(after_backdate.find(attacker).is_none(), "backdated attacker snap {attacker} stole a daily slot");
+        }
     }
 }

@@ -42,6 +42,27 @@ pub fn parse_server_snapshot_name(name: &str) -> Option<u64> {
     generation.parse().ok()
 }
 
+pub fn parse_server_snapshot_time(name: &str) -> Option<i64> {
+    parse_server_snapshot_name(name)?;
+    let stamp = &name["strata-".len().."strata-".len() + 16];
+    let y: i64 = stamp[0..4].parse().ok()?;
+    let mo: u32 = stamp[4..6].parse().ok()?;
+    let d: u32 = stamp[6..8].parse().ok()?;
+    let h: u32 = stamp[9..11].parse().ok()?;
+    let mi: u32 = stamp[11..13].parse().ok()?;
+    let s: u32 = stamp[13..15].parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h >= 24 || mi >= 60 || s >= 60 {
+        return None;
+    }
+    let unix_secs = days_from_civil(y, mo, d)
+        .checked_mul(86_400)?
+        .checked_add(i64::from(h) * 3_600 + i64::from(mi) * 60 + i64::from(s))?;
+    if civil(unix_secs) != (y, mo, d, h, mi, s) {
+        return None;
+    }
+    Some(unix_secs)
+}
+
 pub fn valid_server_snapshot_name(name: &str) -> bool {
     parse_server_snapshot_name(name).is_some()
 }
@@ -74,6 +95,17 @@ fn civil(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = yoe + era * 400 + i64::from(m <= 2);
     (y, m, d, (sod / 3600) as u32, ((sod % 3600) / 60) as u32, (sod % 60) as u32)
+}
+
+// Howard Hinnant's civil-to-days algorithm (inverse of `civil`).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +180,7 @@ mod tests {
         let n = server_snapshot_name(t, 42);
         assert_eq!(n, "strata-20261117T123456Z-g42");
         assert_eq!(parse_server_snapshot_name(&n), Some(42));
+        assert_eq!(parse_server_snapshot_time(&n), Some(t));
         assert!(valid_server_snapshot_name(&n));
         assert_eq!(parse_server_snapshot_name("strata-20261117T123456Z-g0"), Some(0));
         assert_eq!(parse_server_snapshot_name("strata-99991231T235959Z-g18446744073709551615"), Some(u64::MAX));
@@ -159,6 +192,36 @@ mod tests {
         assert_eq!(parse_server_snapshot_name("ckpt-1"), None);
         assert_eq!(utc_compact(0), "19700101T000000Z");
         assert_eq!(utc_compact(951_782_400), "20000229T000000Z");
+
+        // Epoch, pre-epoch, leap years (4/100/400 rules), and year bounds round-trip cleanly.
+        assert_eq!(parse_server_snapshot_time("strata-19700101T000000Z-g1"), Some(0));
+        assert_eq!(parse_server_snapshot_time("strata-19691231T235959Z-g1"), Some(-1));
+        assert_eq!(parse_server_snapshot_time("strata-20000229T000000Z-g1"), Some(951_782_400));
+        assert_eq!(parse_server_snapshot_time("strata-20240229T235959Z-g7"), Some(1_709_251_199));
+        for ts in [0, -1, 951_782_400, 1_794_918_896, 13_574_630_400, -62_167_219_200, 253_402_300_799] {
+            let name = server_snapshot_name(ts, 1);
+            assert_eq!(parse_server_snapshot_time(&name), Some(ts), "round-trip failed for {name}");
+        }
+        // Invalid calendar dates, out-of-range times, and malformed names are rejected.
+        for bad in [
+            "strata-19000229T000000Z-g1",
+            "strata-20260229T000000Z-g1",
+            "strata-21000229T000000Z-g1",
+            "strata-20260431T000000Z-g1",
+            "strata-20260001T000000Z-g1",
+            "strata-20261301T000000Z-g1",
+            "strata-20260100T000000Z-g1",
+            "strata-20260132T000000Z-g1",
+            "strata-20260101T240000Z-g1",
+            "strata-20260101T006000Z-g1",
+            "strata-20260101T000060Z-g1",
+            "strata-20260101T000000Z-g",
+            "strata-20260101T000000Z-g01",
+            "ckpt-1",
+            "autosnap_2026",
+        ] {
+            assert_eq!(parse_server_snapshot_time(bad), None, "expected None for {bad}");
+        }
     }
 
     #[test]

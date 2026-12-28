@@ -22,7 +22,7 @@ use crate::mountd::MountClient;
 use crate::ops::{
     ClientSource, ListSourcesError, LocatedSource, PROP_INTERVAL, RoCloneGuard, SourceSet, SourceTree, full,
     list_client_sources, locate_source, parse_and_validate_layout, read_layout_at, rebase_prop,
-    release_base_hold_if_present, sweep_clones,
+    release_base_hold_if_present, server_snap_time, sweep_clones,
 };
 
 pub struct SourceStatus {
@@ -83,7 +83,7 @@ pub fn collect(cfg: &ServerConfig, zfs: &dyn Zfs) -> anyhow::Result<Vec<SourceSt
             out.push(SourceStatus {
                 configured: cfg.clients.contains_key(&client),
                 interval: newest.and_then(|s| s.props.get(PROP_INTERVAL)).and_then(|v| v.parse().ok()),
-                newest: newest.map(|s| (s.name.clone(), s.creation)),
+                newest: newest.map(|s| (s.name.clone(), server_snap_time(s))),
                 snapshots: set.snaps.len(),
                 used: src.used_bytes,
                 client: client.clone(),

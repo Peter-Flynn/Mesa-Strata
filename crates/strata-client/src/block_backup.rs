@@ -344,6 +344,11 @@ pub fn backup_block(
         }
     }
 
+    // Record wall-clock time strictly before capture (snapshot creation or live read) so we
+    // never cache `(mtime, ctime)` for a file modified within the same coarse filesystem tick
+    // as capture; otherwise a same-tick post-capture write keeps identical timestamps and would
+    // be skipped forever once >1s passes.
+    let mut capture_time = SystemTime::now();
     let opened = open_client.open(source, src)?;
     // Drop cached stat before opening a mutating server session so a crash while
     // `strata:in_progress` is set can never trigger a false pre-check skip on restart.
@@ -401,6 +406,7 @@ pub fn backup_block(
         let mut pre_stat = FileStatMeta::from_fd(opened.file.as_fd())?;
         let mut clean = false;
         for attempt in 0..=MAX_LIVE_FILE_RETRIES {
+            capture_time = SystemTime::now();
             let mut rsrc = FileResyncSource::new(&opened.file, true);
             let st = resync(&mut rsrc, &mut sink, &cfg)?;
             total_stats.total_blocks = st.total_blocks;
@@ -465,6 +471,7 @@ pub fn backup_block(
     if is_file
         && !opened.force_resync
         && let Some(meta) = consistent_meta
+        && older_than_one_tick(&meta, capture_time)
     {
         if let Err(e) = save_stat_cache(
             &opts.state_dir,

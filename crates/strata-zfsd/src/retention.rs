@@ -1,6 +1,8 @@
 //! Which snapshots of a source survive: the `keep` newest, plus the newest snapshot of each
-//! of the last `dailies` UTC days counting today. Times are the server's own `creation`
-//! property, so a client can't backdate anything. The newest snapshot always survives.
+//! of the last `dailies` UTC days counting today. Times are the server's authoritative commit
+//! timestamp (`strata:time`, falling back to the server-minted snapshot name, never trusting
+//! client-supplied `DRR_BEGIN.drr_creation_time`), so a client cannot backdate or forward-date
+//! snapshots to defeat retention. The newest snapshot always survives.
 
 use std::collections::HashSet;
 

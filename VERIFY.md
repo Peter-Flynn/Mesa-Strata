@@ -51,6 +51,26 @@ Expected: exit status 0; all six subtests pass ("server power cut mid-stream lea
 
 Latest result: not run yet.
 
+## Real-ZFS authoritative snapshot timestamps (`strata:time` vs `DRR_BEGIN.drr_creation_time`)
+
+Verifies on real OpenZFS `>= 2.4.4` that `dmu_recv_end_sync` copies client-supplied `DRR_BEGIN.drr_creation_time` into the received snapshot's ZFS `creation` property while `strata-zfsd` (`ops::prune`, `ops::snapshot_info`, and `admin::collect`) strictly relies on authoritative server timestamps (`strata:time`, with server-minted snapshot name fallback if `strata:time` is absent) so a compromised `ReadWrite` client cannot forward-date or backdate `drr_creation_time` to drop daily anchors, silence `strata-stale.service`, or spoof `SnapshotInfo.unix_time`. The dev sandbox has no real OpenZFS kernel module.
+
+```sh
+# On a real OpenZFS >= 2.4.4 server with a dataset source receiving snapshots from a client
+# (including older existing snapshots via `snapshotPattern` or a test stream with patched
+# DRR_BEGIN offset 24 `drr_creation_time` set to `now + 365d` or `now - 10d`):
+SNAP=$(zfs list -H -t snapshot -o name -s createtxg tank/strata/client/ds/home | tail -n1)
+zfs get -Hp -o property,value creation,strata:time "$SNAP"
+strata-server status --json | jq '.sources[] | select(.source == "home") | .newest'
+# Crash-fallback check (remove `strata:time`, verify server-minted snapshot name timestamp is used):
+zfs inherit strata:time "$SNAP"
+strata-server status --json | jq '.sources[] | select(.source == "home") | .newest'
+```
+
+Expected: `zfs get -Hp` shows `creation` reflecting the sender's `DRR_BEGIN.drr_creation_time` (distinct from `strata:time` on older/forged streams), while `strata-server status --json` (both before and after `zfs inherit strata:time`), `strata snapshots`, `strata-server check-stale`, and `dailies` retention pruning use the server's authoritative commit/name timestamp and preserve historical daily anchors.
+
+Latest result: not run yet.
+
 ## Windows 11 Enterprise service, AppContainer sandbox, VSS backup, refusals, and restore (Hyper-V Gen 2)
 
 Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a reachable NixOS Strata server from a clean `Checkpoint-VM` baseline on a Windows 11 Enterprise Hyper-V Gen 2 VM via PowerShell Direct (`Invoke-Command -VMName`):
