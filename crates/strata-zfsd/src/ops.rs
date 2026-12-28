@@ -17,9 +17,11 @@
 //! clears `strata:rebase:<source>` once the first snapshot on `<source>.g<N>` commits.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{AtFlags, Mode, OFlags};
 use strata_blockio::store::BlockStore;
@@ -918,6 +920,15 @@ pub enum BlockOpenError {
     Internal(anyhow::Error),
 }
 
+impl fmt::Display for BlockOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadRequest(m) | Self::Conflict(m) | Self::NotFound(m) => f.write_str(m),
+            Self::Internal(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 impl From<anyhow::Error> for BlockOpenError {
     fn from(e: anyhow::Error) -> Self {
         Self::Internal(e)
@@ -1092,7 +1103,94 @@ fn open_writable_store(
     Ok(store)
 }
 
-pub fn open_block_write(
+pub struct PendingBlockRebase {
+    client: String,
+    source: String,
+    origin_snap: String,
+    target_ds: String,
+    server_gen: u64,
+    next_gen_s: String,
+    rebase_head: (String, u64),
+    geom: BlockGeometry,
+}
+
+impl PendingBlockRebase {
+    pub fn materialize(
+        &self,
+        zfs: &dyn Zfs,
+        mount: &MountClient,
+        cfg: &ServerConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<OpenedBlockWrite, BlockOpenError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(BlockOpenError::Internal(anyhow::anyhow!("rebase materialization cancelled")));
+        }
+        let label = format!("source {}", self.source);
+        // Clean up any leftover sibling from a crash during copy_to or between inherit and snapshot.
+        destroy_uncommitted_block_ds(zfs, mount, &self.target_ds)?;
+        ensure_blk_dataset(zfs, cfg, &self.client, &self.source, &self.target_ds, false)?;
+        let setup_res = (|| -> Result<(OwnedFd, BlockStore), BlockOpenError> {
+            let (dst_dir_fd, dst_store) = {
+                let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &self.origin_snap)?;
+                let mut src_store = BlockStore::open_at(ro.dir_fd(), true, None)?;
+                if src_store.block_size() != self.geom.block_size {
+                    return Err(BlockOpenError::Conflict(format!(
+                        "{label} uses block_size {}, got {}",
+                        src_store.block_size(),
+                        self.geom.block_size
+                    )));
+                }
+                let dst_dir_fd = mount.mount_open(zfs, &self.target_ds, false)?;
+                let mut dst_store = BlockStore::open_at(
+                    dst_dir_fd.as_fd(),
+                    false,
+                    Some((src_store.logical_size(), src_store.block_size())),
+                )?;
+                src_store.copy_to(&mut dst_store)?;
+                (dst_dir_fd, dst_store)
+            };
+            // Snapshot `@ckpt-0` right after `copy_to` and before setting `strata:in_progress`
+            // so a crash before the first checkpoint rolls back to the copied base instead of
+            // destroying and re-copying the sibling.
+            zfs.snapshot(&[full(&self.target_ds, &ckpt_snapshot_name(0))], &[])?;
+            zfs.set_props(&self.target_ds, &[(IN_PROGRESS_PROP, self.next_gen_s.as_str())])?;
+            Ok((dst_dir_fd, dst_store))
+        })();
+        let (dst_dir_fd, dst_store) = match setup_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = rollback_block_member(zfs, mount, &self.target_ds, true);
+                return Err(e);
+            }
+        };
+        Ok(OpenedBlockWrite {
+            target_ds: self.target_ds.clone(),
+            generation: self.server_gen,
+            head: Some(self.rebase_head.clone()),
+            in_progress: false,
+            rebase_pending: true,
+            dir_fd: dst_dir_fd,
+            store: dst_store,
+        })
+    }
+}
+
+pub enum BlockWriteOpen {
+    Opened(OpenedBlockWrite),
+    NeedsRebase(PendingBlockRebase),
+}
+
+pub fn finish_rebased_block_resize(opened: &mut OpenedBlockWrite, target_size: u64) -> Result<(), BlockOpenError> {
+    if opened.store.logical_size() != target_size
+        && let Err(e) = opened.store.resize(target_size)
+    {
+        let _ = opened.store.set_writable(false);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+pub fn try_open_block_write(
     zfs: &dyn Zfs,
     mount: &MountClient,
     cfg: &ServerConfig,
@@ -1100,7 +1198,7 @@ pub fn open_block_write(
     source: &str,
     geom: BlockGeometry,
     preloaded: Option<SourceSet>,
-) -> Result<OpenedBlockWrite, BlockOpenError> {
+) -> Result<BlockWriteOpen, BlockOpenError> {
     let ctx = prepare_blk_write_ctx(zfs, cfg, client, source, false, preloaded)?;
     let label = format!("source {source}");
 
@@ -1130,7 +1228,7 @@ pub fn open_block_write(
                         Some((_, rebase_head)) => rebase_head,
                         None => ctx.head_ref,
                     };
-                    return Ok(OpenedBlockWrite {
+                    return Ok(BlockWriteOpen::Opened(OpenedBlockWrite {
                         target_ds: ip_ds,
                         generation: ctx.server_gen,
                         head,
@@ -1138,7 +1236,7 @@ pub fn open_block_write(
                         rebase_pending,
                         dir_fd,
                         store,
-                    });
+                    }));
                 }
                 Err(OpenStoreError::Conflict(m)) => return Err(BlockOpenError::Conflict(m)),
                 Err(OpenStoreError::Other(e)) => return Err(e.into()),
@@ -1158,55 +1256,16 @@ pub fn open_block_write(
             return Err(BlockOpenError::NotFound(format!("rebase target {origin_snap} no longer exists")));
         };
         let target_ds = sibling(&ctx.client_blk, source, ctx.next_gen);
-        // Clean up any leftover sibling from a crash during copy_to or between inherit and snapshot.
-        destroy_uncommitted_block_ds(zfs, mount, &target_ds)?;
-        ensure_blk_dataset(zfs, cfg, client, source, &target_ds, false)?;
-        let setup_res = (|| -> Result<(OwnedFd, BlockStore), BlockOpenError> {
-            let (dst_dir_fd, mut dst_store) = {
-                let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &origin_snap)?;
-                let mut src_store = BlockStore::open_at(ro.dir_fd(), true, None)?;
-                if src_store.block_size() != geom.block_size {
-                    return Err(BlockOpenError::Conflict(format!(
-                        "{label} uses block_size {}, got {}",
-                        src_store.block_size(),
-                        geom.block_size
-                    )));
-                }
-                let dst_dir_fd = mount.mount_open(zfs, &target_ds, false)?;
-                let mut dst_store = BlockStore::open_at(
-                    dst_dir_fd.as_fd(),
-                    false,
-                    Some((src_store.logical_size(), src_store.block_size())),
-                )?;
-                src_store.copy_to(&mut dst_store)?;
-                (dst_dir_fd, dst_store)
-            };
-            // Snapshot `@ckpt-0` right after `copy_to` and before setting `strata:in_progress`
-            // so a crash before the first checkpoint rolls back to the copied base instead of
-            // destroying and re-copying the sibling.
-            zfs.snapshot(&[full(&target_ds, &ckpt_snapshot_name(0))], &[])?;
-            zfs.set_props(&target_ds, &[(IN_PROGRESS_PROP, ctx.next_gen_s.as_str())])?;
-            if dst_store.logical_size() != geom.size_bytes {
-                dst_store.resize(geom.size_bytes)?;
-            }
-            Ok((dst_dir_fd, dst_store))
-        })();
-        let (dst_dir_fd, dst_store) = match setup_res {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = rollback_block_member(zfs, mount, &target_ds, true);
-                return Err(e);
-            }
-        };
-        return Ok(OpenedBlockWrite {
+        return Ok(BlockWriteOpen::NeedsRebase(PendingBlockRebase {
+            client: client.to_string(),
+            source: source.to_string(),
+            origin_snap,
             target_ds,
-            generation: ctx.server_gen,
-            head: Some(rebase_head),
-            in_progress: false,
-            rebase_pending: true,
-            dir_fd: dst_dir_fd,
-            store: dst_store,
-        });
+            server_gen: ctx.server_gen,
+            next_gen_s: ctx.next_gen_s,
+            rebase_head,
+            geom,
+        }));
     }
 
     let (target_ds, is_existing_head) = match ctx.set.head() {
@@ -1248,7 +1307,7 @@ pub fn open_block_write(
             return Err(e);
         }
     };
-    Ok(OpenedBlockWrite {
+    Ok(BlockWriteOpen::Opened(OpenedBlockWrite {
         target_ds,
         generation: ctx.server_gen,
         head: ctx.head_ref,
@@ -1256,7 +1315,26 @@ pub fn open_block_write(
         rebase_pending: false,
         dir_fd,
         store,
-    })
+    }))
+}
+
+pub fn open_block_write(
+    zfs: &dyn Zfs,
+    mount: &MountClient,
+    cfg: &ServerConfig,
+    client: &str,
+    source: &str,
+    geom: BlockGeometry,
+    preloaded: Option<SourceSet>,
+) -> Result<OpenedBlockWrite, BlockOpenError> {
+    match try_open_block_write(zfs, mount, cfg, client, source, geom, preloaded)? {
+        BlockWriteOpen::Opened(opened) => Ok(opened),
+        BlockWriteOpen::NeedsRebase(pending) => {
+            let mut opened = pending.materialize(zfs, mount, cfg, None)?;
+            finish_rebased_block_resize(&mut opened, geom.size_bytes)?;
+            Ok(opened)
+        }
+    }
 }
 
 pub struct OpenedDiskWrite {
@@ -1299,14 +1377,110 @@ fn destroy_uncommitted_disk_ds(zfs: &dyn Zfs, mount: &MountClient, ds: &str) -> 
     Ok(())
 }
 
-pub fn open_disk_write(
+pub struct PendingDiskRebase {
+    client: String,
+    source: String,
+    origin_snap: String,
+    origin_parent_ds: String,
+    snap_name: String,
+    target_ds: String,
+    server_gen: u64,
+    next_gen_s: String,
+    rebase_head: (String, u64),
+}
+
+impl PendingDiskRebase {
+    pub fn materialize(
+        &self,
+        zfs: &dyn Zfs,
+        mount: &MountClient,
+        cfg: &ServerConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<OpenedDiskWrite, BlockOpenError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(BlockOpenError::Internal(anyhow::anyhow!("rebase materialization cancelled")));
+        }
+        destroy_uncommitted_disk_ds(zfs, mount, &self.target_ds)?;
+        ensure_blk_dataset(zfs, cfg, &self.client, &self.source, &self.target_ds, true)?;
+        let setup_res = (|| -> Result<OwnedFd, BlockOpenError> {
+            // Mount parent first so copied partition mounts stay under the mounted ZFS parent.
+            let dst_parent_fd = mount.mount_open(zfs, &self.target_ds, false)?;
+            let layout_bytes = {
+                let ro_parent = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &self.origin_snap)?;
+                read_layout_at(ro_parent.dir_fd()).map_err(anyhow::Error::from)?
+            };
+            write_layout_atomic(dst_parent_fd.as_fd(), &layout_bytes)?;
+
+            let mut baseline_snaps = vec![full(&self.target_ds, &ckpt_snapshot_name(0))];
+            for child_ds in zfs.children(&self.origin_parent_ds)? {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(BlockOpenError::Internal(anyhow::anyhow!("rebase materialization cancelled")));
+                }
+                if !zfs.snapshots(&child_ds, &[])?.iter().any(|s| s.name == self.snap_name) {
+                    continue;
+                }
+                let Some(part_name) = child_ds.rsplit('/').next().filter(|p| valid_name(p)) else {
+                    continue;
+                };
+                let dst_part_ds = format!("{}/{part_name}", self.target_ds);
+                check_part_ds_len(&dst_part_ds).map_err(BlockOpenError::BadRequest)?;
+                ensure_blk_dataset(zfs, cfg, &self.client, &self.source, &dst_part_ds, false)?;
+                let origin_part_snap = full(&child_ds, &self.snap_name);
+                {
+                    let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &origin_part_snap)?;
+                    let mut src_store = BlockStore::open_at(ro.dir_fd(), true, None)?;
+                    let dst_part_fd = mount.mount_open(zfs, &dst_part_ds, false)?;
+                    let mut dst_store = BlockStore::open_at(
+                        dst_part_fd.as_fd(),
+                        false,
+                        Some((src_store.logical_size(), src_store.block_size())),
+                    )?;
+                    src_store.copy_to(&mut dst_store)?;
+                    dst_store.set_writable(false)?;
+                }
+                baseline_snaps.push(full(&dst_part_ds, &ckpt_snapshot_name(0)));
+            }
+            // Atomically snapshot `<disk>.g<N>@ckpt-0` + every copied child `@ckpt-0` strictly
+            // before setting `strata:in_progress` so crash-resume rolls unstarted copied
+            // partitions back to `@ckpt-0` instead of destroying them.
+            zfs.snapshot(&baseline_snaps, &[])?;
+            // Set strata:in_progress only after layout + all partition copies + `@ckpt-0` baseline
+            // complete so a crash mid-copy cleanly tears down and re-copies the sibling.
+            zfs.set_props(&self.target_ds, &[(IN_PROGRESS_PROP, self.next_gen_s.as_str())])?;
+            Ok(dst_parent_fd)
+        })();
+        let dst_parent_fd = match setup_res {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = rollback_disk_member(zfs, mount, &self.target_ds, true);
+                return Err(e);
+            }
+        };
+        Ok(OpenedDiskWrite {
+            target_ds: self.target_ds.clone(),
+            generation: self.server_gen,
+            head: Some(self.rebase_head.clone()),
+            in_progress: false,
+            resumed_in_progress: false,
+            rebase_pending: true,
+            dir_fd: dst_parent_fd,
+        })
+    }
+}
+
+pub enum DiskWriteOpen {
+    Opened(OpenedDiskWrite),
+    NeedsRebase(PendingDiskRebase),
+}
+
+pub fn try_open_disk_write(
     zfs: &dyn Zfs,
     mount: &MountClient,
     cfg: &ServerConfig,
     client: &str,
     source: &str,
     preloaded: Option<SourceSet>,
-) -> Result<OpenedDiskWrite, BlockOpenError> {
+) -> Result<DiskWriteOpen, BlockOpenError> {
     let ctx = prepare_blk_write_ctx(zfs, cfg, client, source, true, preloaded)?;
 
     if let Some(ip_ds) = ctx.in_progress_ds {
@@ -1363,7 +1537,7 @@ pub fn open_disk_write(
                 Some((_, rebase_head)) => rebase_head,
                 None => ctx.head_ref,
             };
-            return Ok(OpenedDiskWrite {
+            return Ok(DiskWriteOpen::Opened(OpenedDiskWrite {
                 target_ds: ip_ds,
                 generation: ctx.server_gen,
                 head,
@@ -1371,7 +1545,7 @@ pub fn open_disk_write(
                 resumed_in_progress: true,
                 rebase_pending,
                 dir_fd,
-            });
+            }));
         }
     }
 
@@ -1384,68 +1558,17 @@ pub fn open_disk_write(
         };
         let target_ds = sibling(&ctx.client_blk, source, ctx.next_gen);
         check_part_ds_len(&target_ds).map_err(BlockOpenError::BadRequest)?;
-        destroy_uncommitted_disk_ds(zfs, mount, &target_ds)?;
-        ensure_blk_dataset(zfs, cfg, client, source, &target_ds, true)?;
-        let setup_res = (|| -> Result<OwnedFd, BlockOpenError> {
-            // Mount parent first so copied partition mounts stay under the mounted ZFS parent.
-            let dst_parent_fd = mount.mount_open(zfs, &target_ds, false)?;
-            let layout_bytes = {
-                let ro_parent = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &origin_snap)?;
-                read_layout_at(ro_parent.dir_fd()).map_err(anyhow::Error::from)?
-            };
-            write_layout_atomic(dst_parent_fd.as_fd(), &layout_bytes)?;
-
-            let mut baseline_snaps = vec![full(&target_ds, &ckpt_snapshot_name(0))];
-            for child_ds in zfs.children(origin_parent_ds)? {
-                if !zfs.snapshots(&child_ds, &[])?.iter().any(|s| s.name == snap_name) {
-                    continue;
-                }
-                let Some(part_name) = child_ds.rsplit('/').next().filter(|p| valid_name(p)) else {
-                    continue;
-                };
-                let dst_part_ds = format!("{target_ds}/{part_name}");
-                check_part_ds_len(&dst_part_ds).map_err(BlockOpenError::BadRequest)?;
-                ensure_blk_dataset(zfs, cfg, client, source, &dst_part_ds, false)?;
-                let origin_part_snap = full(&child_ds, snap_name);
-                {
-                    let ro = RoCloneGuard::create(zfs, mount, &cfg.clones_root(), &origin_part_snap)?;
-                    let mut src_store = BlockStore::open_at(ro.dir_fd(), true, None)?;
-                    let dst_part_fd = mount.mount_open(zfs, &dst_part_ds, false)?;
-                    let mut dst_store = BlockStore::open_at(
-                        dst_part_fd.as_fd(),
-                        false,
-                        Some((src_store.logical_size(), src_store.block_size())),
-                    )?;
-                    src_store.copy_to(&mut dst_store)?;
-                    dst_store.set_writable(false)?;
-                }
-                baseline_snaps.push(full(&dst_part_ds, &ckpt_snapshot_name(0)));
-            }
-            // Atomically snapshot `<disk>.g<N>@ckpt-0` + every copied child `@ckpt-0` strictly
-            // before setting `strata:in_progress` so crash-resume rolls unstarted copied
-            // partitions back to `@ckpt-0` instead of destroying them.
-            zfs.snapshot(&baseline_snaps, &[])?;
-            // Set strata:in_progress only after layout + all partition copies + `@ckpt-0` baseline
-            // complete so a crash mid-copy cleanly tears down and re-copies the sibling.
-            zfs.set_props(&target_ds, &[(IN_PROGRESS_PROP, ctx.next_gen_s.as_str())])?;
-            Ok(dst_parent_fd)
-        })();
-        let dst_parent_fd = match setup_res {
-            Ok(fd) => fd,
-            Err(e) => {
-                let _ = rollback_disk_member(zfs, mount, &target_ds, true);
-                return Err(e);
-            }
-        };
-        return Ok(OpenedDiskWrite {
+        return Ok(DiskWriteOpen::NeedsRebase(PendingDiskRebase {
+            client: client.to_string(),
+            source: source.to_string(),
+            origin_parent_ds: origin_parent_ds.to_string(),
+            snap_name: snap_name.to_string(),
+            origin_snap,
             target_ds,
-            generation: ctx.server_gen,
-            head: Some(rebase_head),
-            in_progress: false,
-            resumed_in_progress: false,
-            rebase_pending: true,
-            dir_fd: dst_parent_fd,
-        });
+            server_gen: ctx.server_gen,
+            next_gen_s: ctx.next_gen_s,
+            rebase_head,
+        }));
     }
 
     let (target_ds, is_existing_head) = match ctx.set.head() {
@@ -1485,7 +1608,7 @@ pub fn open_disk_write(
             return Err(e);
         }
     };
-    Ok(OpenedDiskWrite {
+    Ok(DiskWriteOpen::Opened(OpenedDiskWrite {
         target_ds,
         generation: ctx.server_gen,
         head: ctx.head_ref,
@@ -1493,7 +1616,21 @@ pub fn open_disk_write(
         resumed_in_progress: false,
         rebase_pending: false,
         dir_fd,
-    })
+    }))
+}
+
+pub fn open_disk_write(
+    zfs: &dyn Zfs,
+    mount: &MountClient,
+    cfg: &ServerConfig,
+    client: &str,
+    source: &str,
+    preloaded: Option<SourceSet>,
+) -> Result<OpenedDiskWrite, BlockOpenError> {
+    match try_open_disk_write(zfs, mount, cfg, client, source, preloaded)? {
+        DiskWriteOpen::Opened(opened) => Ok(opened),
+        DiskWriteOpen::NeedsRebase(pending) => pending.materialize(zfs, mount, cfg, None),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2763,58 +2900,19 @@ mod tests {
         drop((pst, pfd, d_reopen));
     }
 
-    macro_rules! fwd_zfs {
-        ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
-            $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
-        };
-    }
-
     #[test]
     fn finalize_head_skips_foreign_holds_and_releases_prev_head() {
         use std::sync::Mutex;
+        use strata_zfs::{WrappedZfs, ZfsWrap};
 
         struct StrictReleaseZfs {
             inner: Fake,
             releases: Mutex<Vec<(String, String)>>,
         }
 
-        impl Zfs for StrictReleaseZfs {
-            fwd_zfs! {
-                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
-                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
-                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
-                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
-                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>>;
-                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
-                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
-                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
-                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
-                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
-                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
-                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
-                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
-                fn send(&self, snap: &str, from: Option<&str>, flags: strata_zfs::SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<strata_zfs::Job>;
-                fn receive(&self, target: &str, opts: &strata_zfs::RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
-                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
-                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
-                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
-                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
-                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
-                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
-                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
-                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+        impl ZfsWrap for StrictReleaseZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
             }
 
             fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()> {
@@ -2844,7 +2942,7 @@ mod tests {
         env.z.hold(&full(disk, s2), BASE_HOLD).unwrap();
         env.z.hold(&full(part, s2), BASE_HOLD).unwrap();
 
-        let z = StrictReleaseZfs { inner: env.z.clone(), releases: Mutex::new(Vec::new()) };
+        let z = WrappedZfs(StrictReleaseZfs { inner: env.z.clone(), releases: Mutex::new(Vec::new()) });
         let set = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
         finalize_head(&z, &set, true, None).unwrap();
 
@@ -2866,49 +2964,17 @@ mod tests {
 
     #[test]
     fn load_from_members_and_locate_tolerate_vanished_members() {
+        use strata_zfs::{WrappedZfs, ZfsWrap};
+
         struct VanishingZfs {
             inner: Fake,
             missing: BTreeSet<String>,
             failing: Option<String>,
         }
 
-        impl Zfs for VanishingZfs {
-            fwd_zfs! {
-                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
-                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
-                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
-                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
-                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
-                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
-                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
-                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
-                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
-                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
-                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
-                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
-                fn send(&self, snap: &str, from: Option<&str>, flags: strata_zfs::SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<strata_zfs::Job>;
-                fn receive(&self, target: &str, opts: &strata_zfs::RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
-                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
-                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
-                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
-                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
-                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
-                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
-                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
-                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+        impl ZfsWrap for VanishingZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
             }
 
             fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>> {
@@ -2935,11 +3001,11 @@ mod tests {
         env.z.snapshot(&[full(ds_cur, s2)], &[]).unwrap();
 
         // Vanished sibling is dropped while surviving sibling and its snapshots remain.
-        let mut z = VanishingZfs {
+        let mut z = WrappedZfs(VanishingZfs {
             inner: env.z.clone(),
             missing: BTreeSet::from([ds_old.into(), blk_vm.into()]),
             failing: None,
-        };
+        });
         let set = SourceSet::load_from_members(&z, ds_parent, "home", vec![ds_old.into(), ds_cur.into()]).unwrap();
         assert_eq!(set.members, vec![ds_cur]);
         assert_eq!(set.snaps.len(), 1);
@@ -2977,48 +3043,16 @@ mod tests {
 
     #[test]
     fn check_block_head_tolerates_vanished_sibling_and_propagates_errors() {
+        use strata_zfs::{WrappedZfs, ZfsWrap};
+
         struct PropFaultZfs {
             inner: Fake,
             fail_ds: String,
         }
 
-        impl Zfs for PropFaultZfs {
-            fwd_zfs! {
-                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
-                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
-                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
-                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
-                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<Snap>>;
-                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
-                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
-                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
-                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
-                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
-                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
-                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
-                fn send(&self, snap: &str, from: Option<&str>, flags: strata_zfs::SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<strata_zfs::Job>;
-                fn receive(&self, target: &str, opts: &strata_zfs::RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
-                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
-                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
-                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
-                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
-                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
-                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
-                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
-                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+        impl ZfsWrap for PropFaultZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
             }
 
             fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>> {
@@ -3049,7 +3083,7 @@ mod tests {
         let info = check_block_head_of(&env.z, blk_parent, &set).unwrap();
         assert_eq!((info.server_gen, info.head.as_deref(), info.in_progress), (2, Some(s2), true));
 
-        let faulty = PropFaultZfs { inner: env.z.clone(), fail_ds: cur.into() };
+        let faulty = WrappedZfs(PropFaultZfs { inner: env.z.clone(), fail_ds: cur.into() });
         assert!(matches!(check_block_head_of(&faulty, blk_parent, &set), Err(ZfsError::Failed(_))));
     }
 }

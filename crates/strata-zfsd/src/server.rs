@@ -17,7 +17,7 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ use strata_proto::crypto::{
     Ed25519PublicKey, Ed25519Seed, Role, TlsEkm, client_auth_message, is_valid_tls13_server_verify,
 };
 use strata_proto::fault;
-use strata_proto::local::{ConnSemaphore, LocalListener, LocalSock};
+use strata_proto::local::{ConnPermit, ConnSemaphore, LocalListener, LocalSock};
 use strata_proto::msg::{
     BlockGeometry, ErrorCode, MAX_LAYOUT_BYTES, PROTOCOL_VERSION, RejectReason, ResumePoint, SourceInfo, SourceKind,
 };
@@ -43,22 +43,27 @@ use crate::auth::{AuthStore, MAX_RESTORE_TOKEN_TTL_SECS};
 use crate::config::{ClientKeys, ServerConfig};
 use crate::mountd::MountClient;
 use crate::ops::{
-    BlockOpenError, IN_PROGRESS_PROP, ListSourcesError, LocatedSource, PROP_GEN, PROP_INTERVAL, PROP_SOURCE, PROP_TIME,
-    RoClone, RoCloneGuard, SourceSet, SourceTree, check_block_head_of, check_part_ds_len, finalize_block_rebase_of,
-    finalize_head, finalize_rebase_of, full, is_ancestor, kind_matches, list_client_sources, load_member_children,
-    locate_source, open_block_write, open_disk_part_write, open_disk_write, parse_and_validate_layout,
-    parse_ckpt_snapshot_name, prune, read_layout_at, rollback_block_member, rollback_disk_member, set_block_rebase,
-    set_layout_readonly, set_rebase, sibling, snapshot_info, sweep_clones, take_ckpt_snapshot, write_layout_atomic,
+    BlockOpenError, BlockWriteOpen, DiskWriteOpen, IN_PROGRESS_PROP, ListSourcesError, LocatedSource, PROP_GEN,
+    PROP_INTERVAL, PROP_SOURCE, PROP_TIME, RoClone, RoCloneGuard, SourceSet, SourceTree, check_block_head_of,
+    check_part_ds_len, finalize_block_rebase_of, finalize_head, finalize_rebase_of, finish_rebased_block_resize, full,
+    is_ancestor, kind_matches, list_client_sources, load_member_children, locate_source, open_disk_part_write,
+    parse_and_validate_layout, parse_ckpt_snapshot_name, prune, read_layout_at, rollback_block_member,
+    rollback_disk_member, set_block_rebase, set_layout_readonly, set_rebase, sibling, snapshot_info, sweep_clones,
+    take_ckpt_snapshot, try_open_block_write, try_open_disk_write, write_layout_atomic,
 };
 
 const BUSY_RETRY_MS: u32 = 30_000;
 // Allows busy HDD pools to finish syncing the final TXG and persist receive_resume_token before SIGKILL.
 const GRACEFUL_WAIT: Duration = Duration::from_secs(20);
-pub const MAX_IPC_CONNS: usize = 64;
+pub const MAX_PREAUTH_IPC_CONNS: usize = 64;
+pub const MAX_AUTH_IPC_CONNS: usize = 128;
+pub const MAX_CONNS_PER_CLIENT: usize = 8;
+pub const MAX_REBASE_COPY_WORKERS: usize = 4;
+const REBASE_SYNC_WAIT: Duration = Duration::from_secs(2);
 const MAX_CACHED_CLONES: usize = 2;
 const IPC_SEND_TIMEOUT: Duration = Duration::from_secs(30);
-// Exceeds the 5s client-auth challenge TTL so slow TLS handshakes complete while bounding hung pre-auth peers.
-const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+// Matches hs::PRE_AUTH_TIMEOUT (5s) plus 2s IPC slack so parallel test suites never flake.
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(strata_proto::hs::PRE_AUTH_TIMEOUT.as_secs() + 2);
 // Matches netd's idle timeout plus 60s headroom so zfsd never drops an active session first.
 const POST_AUTH_IDLE_TIMEOUT: Duration =
     Duration::from_secs(strata_proto::session::DEFAULT_IDLE_TIMEOUT.as_secs() + 60);
@@ -73,20 +78,56 @@ pub struct Server {
     server_seed: Ed25519Seed,
     server_pubkey: Ed25519PublicKey,
     client_keys: BTreeMap<String, ClientKeys>,
-    slots: Mutex<HashSet<(String, String)>>,
+    // Held via Arc (not Arc<Server>) by Slot so background rebase workers never keep Server alive
+    // or deadlock joining themselves in Server::drop.
+    slots: Arc<Mutex<HashSet<(String, String)>>>,
     auth: Mutex<AuthStore>,
     next_conn_id: AtomicU64,
-    ipc_sem: Arc<ConnSemaphore>,
+    preauth_sem: Arc<ConnSemaphore>,
+    auth_sem: Arc<ConnSemaphore>,
+    max_conns_per_client: usize,
+    client_conns: Arc<Mutex<BTreeMap<String, usize>>>,
+    rebase_sem: Arc<ConnSemaphore>,
+    rebase_sync_wait: Duration,
+    rebase_workers: Mutex<Vec<JoinHandle<()>>>,
+    shutdown: Arc<AtomicBool>,
 }
 
 struct Slot {
-    srv: Arc<Server>,
+    slots: Arc<Mutex<HashSet<(String, String)>>>,
     key: (String, String),
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.srv.slots.lock().unwrap().remove(&self.key);
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+    }
+}
+
+struct ClientConnGuard {
+    client_conns: Arc<Mutex<BTreeMap<String, usize>>>,
+    client: String,
+}
+
+impl Drop for ClientConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.client_conns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.client) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.client);
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let workers = std::mem::take(self.rebase_workers.get_mut().unwrap_or_else(|e| e.into_inner()));
+        for h in workers {
+            let _ = h.join();
+        }
     }
 }
 
@@ -97,15 +138,28 @@ impl Server {
         server_seed: Ed25519Seed,
         client_keys: BTreeMap<String, ClientKeys>,
     ) -> Arc<Server> {
-        Self::new_with_ipc_cap(cfg, zfs, server_seed, client_keys, MAX_IPC_CONNS)
+        Self::new_with_limits(
+            cfg,
+            zfs,
+            server_seed,
+            client_keys,
+            MAX_PREAUTH_IPC_CONNS,
+            MAX_AUTH_IPC_CONNS,
+            MAX_CONNS_PER_CLIENT,
+            REBASE_SYNC_WAIT,
+        )
     }
 
-    pub fn new_with_ipc_cap(
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_limits(
         cfg: ServerConfig,
         zfs: Arc<dyn Zfs>,
         server_seed: Ed25519Seed,
         client_keys: BTreeMap<String, ClientKeys>,
-        max_ipc_conns: usize,
+        max_preauth_conns: usize,
+        max_auth_conns: usize,
+        max_conns_per_client: usize,
+        rebase_sync_wait: Duration,
     ) -> Arc<Server> {
         let mount = MountClient::for_config(&cfg, &*zfs);
         if let Err(e) = sweep_clones(&*zfs, &mount, &cfg.clones_root()) {
@@ -119,21 +173,57 @@ impl Server {
             server_seed,
             server_pubkey,
             client_keys,
-            slots: Mutex::new(HashSet::new()),
+            slots: Arc::new(Mutex::new(HashSet::new())),
             auth: Mutex::new(AuthStore::new(Instant::now())),
             next_conn_id: AtomicU64::new(1),
-            ipc_sem: ConnSemaphore::new(max_ipc_conns),
+            preauth_sem: ConnSemaphore::new(max_preauth_conns),
+            auth_sem: ConnSemaphore::new(max_auth_conns),
+            max_conns_per_client: max_conns_per_client.max(1),
+            client_conns: Arc::new(Mutex::new(BTreeMap::new())),
+            rebase_sem: ConnSemaphore::new(MAX_REBASE_COPY_WORKERS),
+            rebase_sync_wait,
+            rebase_workers: Mutex::new(Vec::new()),
+            shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    fn acquire(self: &Arc<Server>, client: &str, source: &str) -> Option<Slot> {
+    fn acquire(&self, client: &str, source: &str) -> Option<Slot> {
         let key = (client.to_string(), source.to_string());
         let mut s = self.slots.lock().unwrap();
         if s.contains(&key) || s.len() >= self.cfg.max_sessions {
             return None;
         }
         s.insert(key.clone());
-        Some(Slot { srv: self.clone(), key })
+        Some(Slot { slots: self.slots.clone(), key })
+    }
+
+    fn try_acquire_client_conn(&self, client: &str) -> Option<ClientConnGuard> {
+        let mut map = self.client_conns.lock().unwrap();
+        let cur = map.get(client).copied().unwrap_or(0);
+        if cur >= self.max_conns_per_client {
+            return None;
+        }
+        map.insert(client.to_string(), cur + 1);
+        Some(ClientConnGuard { client_conns: self.client_conns.clone(), client: client.to_string() })
+    }
+
+    fn register_rebase_worker(&self, handle: JoinHandle<()>) {
+        let mut finished = Vec::new();
+        {
+            let mut workers = self.rebase_workers.lock().unwrap();
+            let mut i = 0;
+            while i < workers.len() {
+                if workers[i].is_finished() {
+                    finished.push(workers.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            workers.push(handle);
+        }
+        for h in finished {
+            let _ = h.join();
+        }
     }
 }
 
@@ -156,15 +246,14 @@ pub fn serve_with_admin(
     }
     loop {
         let sock = crate::accept_resilient(&listener, "strata-zfsd")?;
-        let Some(permit) = srv.ipc_sem.try_acquire() else {
-            log::warn!("zfsd IPC connection cap ({}) reached; dropping connection", srv.ipc_sem.max());
+        let Some(preauth_permit) = srv.preauth_sem.try_acquire() else {
+            log::warn!("zfsd pre-auth IPC connection cap ({}) reached; dropping connection", srv.preauth_sem.max());
             drop(sock);
             continue;
         };
         let srv = srv.clone();
         if let Err(e) = std::thread::Builder::new().spawn(move || {
-            let _permit = permit;
-            let mut c = Conn::new(srv, sock);
+            let mut c = Conn::new_with_permit(srv, sock, Some(preauth_permit));
             if let Err(e) = c.run() {
                 log::warn!("connection ended: {e}");
             }
@@ -1330,6 +1419,9 @@ struct Conn {
     challenged: bool,
     auth_attempted: bool,
     authed: Option<(String, Role)>,
+    preauth_permit: Option<ConnPermit>,
+    auth_permit: Option<ConnPermit>,
+    client_conn: Option<ClientConnGuard>,
     backup: Option<Backup>,
     restore: Option<Restore>,
     ro_clones: BTreeMap<RoCloneKey, CachedRoClone>,
@@ -1379,8 +1471,37 @@ fn fatal(msg: impl Into<String>) -> HandleErr {
     HandleErr::Fatal(msg.into())
 }
 
+enum RebaseWaitState<T> {
+    Running,
+    Detached,
+    Completed { slot: Slot, result: Result<T, BlockOpenError> },
+    Panicked,
+}
+
+struct RebasePanicGuard<'a, T> {
+    shared: &'a (Mutex<RebaseWaitState<T>>, Condvar),
+    disarmed: bool,
+}
+
+impl<T> Drop for RebasePanicGuard<'_, T> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*g, RebaseWaitState::Running) {
+                *g = RebaseWaitState::Panicked;
+                self.shared.1.notify_one();
+            }
+        }
+    }
+}
+
 impl Conn {
+    #[cfg(test)]
     fn new(srv: Arc<Server>, sock: LocalSock) -> Conn {
+        Self::new_with_permit(srv, sock, None)
+    }
+
+    fn new_with_permit(srv: Arc<Server>, sock: LocalSock, preauth_permit: Option<ConnPermit>) -> Conn {
         let conn_id = srv.next_conn_id.fetch_add(1, Ordering::Relaxed);
         Conn {
             srv,
@@ -1390,6 +1511,9 @@ impl Conn {
             challenged: false,
             auth_attempted: false,
             authed: None,
+            preauth_permit,
+            auth_permit: None,
+            client_conn: None,
             backup: None,
             restore: None,
             ro_clones: BTreeMap::new(),
@@ -1900,6 +2024,24 @@ impl Conn {
             log::warn!("client {client} failed authentication: invalid signature");
             return one(ZResp::Reject { reason: RejectReason::AuthFailed });
         }
+        let Some(auth_permit) = self.srv.auth_sem.try_acquire() else {
+            log::warn!(
+                "client {client} rejected: authenticated IPC connection cap ({}) reached",
+                self.srv.auth_sem.max()
+            );
+            return one(ZResp::Reject { reason: RejectReason::Overloaded });
+        };
+        let Some(client_conn) = self.srv.try_acquire_client_conn(&client) else {
+            log::warn!(
+                "client {client} rejected: per-client connection cap ({}) reached",
+                self.srv.max_conns_per_client
+            );
+            return one(ZResp::Reject { reason: RejectReason::Overloaded });
+        };
+        // Release the pre-auth permit before replying so netd can admit a new handshake immediately.
+        self.preauth_permit = None;
+        self.auth_permit = Some(auth_permit);
+        self.client_conn = Some(client_conn);
         log::info!("client {client} authenticated ({role:?})");
         self.authed = Some((client, role));
         one(ZResp::Authenticated { version: PROTOCOL_VERSION, role })
@@ -2196,6 +2338,82 @@ impl Conn {
         self.ready_dataset(preloaded)
     }
 
+    fn run_rebase_materialize<T: Send + 'static>(
+        &self,
+        client: &str,
+        source: &str,
+        slot: Slot,
+        work: impl FnOnce(&dyn Zfs, &MountClient, &ServerConfig, &AtomicBool) -> Result<T, BlockOpenError> + Send + 'static,
+    ) -> HandleResult<(Slot, T)> {
+        if self.srv.shutdown.load(Ordering::Acquire) {
+            return Err(reply_err(ErrorCode::Internal, "server shutting down"));
+        }
+        let Some(worker_permit) = self.srv.rebase_sem.try_acquire() else {
+            return Err(HandleErr::Reply(vec![(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }, None)]));
+        };
+        let shared = Arc::new((Mutex::new(RebaseWaitState::<T>::Running), Condvar::new()));
+        let shared_w = shared.clone();
+        let zfs = self.srv.zfs.clone();
+        let mount = self.srv.mount.clone();
+        let cfg = self.srv.cfg.clone();
+        let shutdown = self.srv.shutdown.clone();
+        let client_s = client.to_string();
+        let source_s = source.to_string();
+
+        let handle = std::thread::Builder::new()
+            .spawn(move || {
+                let _worker_permit = worker_permit;
+                let mut panic_guard = RebasePanicGuard { shared: &shared_w, disarmed: false };
+                let res = work(&*zfs, &mount, &cfg, &shutdown);
+                let mut g = shared_w.0.lock().unwrap_or_else(|e| e.into_inner());
+                panic_guard.disarmed = true;
+                match *g {
+                    RebaseWaitState::Running => {
+                        *g = RebaseWaitState::Completed { slot, result: res };
+                        shared_w.1.notify_one();
+                    }
+                    RebaseWaitState::Detached => {
+                        drop(g);
+                        if let Err(ref e) = res {
+                            log::warn!("{client_s}/{source_s}: background rebase materialization failed: {e}");
+                        }
+                        // Drop opened store/dir_fd strictly before `slot` so the next BeginBackup
+                        // can unmount and roll back to `@ckpt-0` without EBUSY.
+                        drop(res);
+                        drop(slot);
+                    }
+                    RebaseWaitState::Completed { .. } | RebaseWaitState::Panicked => unreachable!(),
+                }
+            })
+            .map_err(|e| reply_err(ErrorCode::Internal, format!("spawning rebase worker: {e}")))?;
+        self.srv.register_rebase_worker(handle);
+
+        let deadline = Instant::now() + self.srv.rebase_sync_wait;
+        let mut g = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match std::mem::replace(&mut *g, RebaseWaitState::Running) {
+                RebaseWaitState::Completed { slot, result } => {
+                    drop(g);
+                    return result.map(|opened| (slot, opened)).map_err(HandleErr::from);
+                }
+                RebaseWaitState::Panicked => {
+                    return Err(reply_err(ErrorCode::Internal, "rebase worker panicked"));
+                }
+                RebaseWaitState::Running => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        *g = RebaseWaitState::Detached;
+                        drop(g);
+                        return Err(HandleErr::Reply(vec![(ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }, None)]));
+                    }
+                    let (next_g, _) = shared.1.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+                    g = next_g;
+                }
+                RebaseWaitState::Detached => unreachable!(),
+            }
+        }
+    }
+
     fn open_block_backup_session(
         &mut self,
         client: &str,
@@ -2204,8 +2422,25 @@ impl Conn {
         slot: Slot,
         preloaded: Option<SourceSet>,
     ) -> HandleResult {
-        let opened =
-            open_block_write(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, client, &source, geom, preloaded)?;
+        let (slot, opened) = match try_open_block_write(
+            &*self.srv.zfs,
+            &self.srv.mount,
+            &self.srv.cfg,
+            client,
+            &source,
+            geom,
+            preloaded,
+        )? {
+            BlockWriteOpen::Opened(opened) => (slot, opened),
+            BlockWriteOpen::NeedsRebase(pending) => {
+                let (slot, mut opened) =
+                    self.run_rebase_materialize(client, &source, slot, move |zfs, mount, cfg, cancel| {
+                        pending.materialize(zfs, mount, cfg, Some(cancel))
+                    })?;
+                finish_rebased_block_resize(&mut opened, geom.size_bytes)?;
+                (slot, opened)
+            }
+        };
         let reply = ZResp::Ready {
             server_gen: opened.generation,
             head: opened.head,
@@ -2231,7 +2466,15 @@ impl Conn {
         slot: Slot,
         preloaded: Option<SourceSet>,
     ) -> HandleResult {
-        let opened = open_disk_write(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, client, &source, preloaded)?;
+        let (slot, opened) =
+            match try_open_disk_write(&*self.srv.zfs, &self.srv.mount, &self.srv.cfg, client, &source, preloaded)? {
+                DiskWriteOpen::Opened(opened) => (slot, opened),
+                DiskWriteOpen::NeedsRebase(pending) => {
+                    self.run_rebase_materialize(client, &source, slot, move |zfs, mount, cfg, cancel| {
+                        pending.materialize(zfs, mount, cfg, Some(cancel))
+                    })?
+                }
+            };
         let reply = ZResp::Ready {
             server_gen: opened.generation,
             head: opened.head,
@@ -3315,7 +3558,7 @@ impl Conn {
 mod tests {
     use super::*;
     use strata_proto::crypto::TLS13_SERVER_VERIFY_PREFIX;
-    use strata_zfs::Fake;
+    use strata_zfs::{Fake, WrappedZfs, ZfsWrap};
 
     fn test_server(cap: usize) -> (tempfile::TempDir, Arc<Server>, Ed25519Seed, Ed25519Seed) {
         let dir = tempfile::tempdir().unwrap();
@@ -3336,7 +3579,7 @@ mod tests {
         }))
         .unwrap();
         let ckeys = cfg.client_keys().unwrap();
-        let srv = Server::new_with_ipc_cap(cfg, z, srv_seed, ckeys, cap);
+        let srv = Server::new_with_limits(cfg, z, srv_seed, ckeys, cap, cap, MAX_CONNS_PER_CLIENT, REBASE_SYNC_WAIT);
         (dir, srv, rw_seed, ro_seed)
     }
 
@@ -3363,18 +3606,21 @@ mod tests {
         (a, t)
     }
 
-    fn connect_authed(srv: &Arc<Server>, seed: &Ed25519Seed, expected_role: Role) -> (LocalSock, JoinHandle<()>) {
-        let (a, t) = spawn_conn(srv);
-        let ZResp::ServerKey { pubkey: spk } = rpc(&a, &ZReq::GetServerKey) else { panic!("ServerKey") };
-        let ZResp::Challenge { nonce } = rpc(&a, &ZReq::Challenge) else { panic!("Challenge") };
+    fn auth_on_sock(sock: &LocalSock, client: &str, seed: &Ed25519Seed) -> ZResp {
+        let ZResp::ServerKey { pubkey: spk } = rpc(sock, &ZReq::GetServerKey) else { panic!("ServerKey") };
+        let ZResp::Challenge { nonce } = rpc(sock, &ZReq::Challenge) else { panic!("Challenge") };
         let ekm = TlsEkm([0x33; 32]);
         let msg = client_auth_message(&Ed25519PublicKey(spk), &ekm, &nonce);
         let sig = seed.sign(msg.as_slice());
-        let resp = rpc(
-            &a,
-            &ZReq::VerifyClient { version: 1, client: "nas".into(), tls_ekm: ekm, pubkey: seed.public_key().0, sig },
-        );
-        assert_eq!(resp, ZResp::Authenticated { version: 1, role: expected_role });
+        rpc(
+            sock,
+            &ZReq::VerifyClient { version: 1, client: client.into(), tls_ekm: ekm, pubkey: seed.public_key().0, sig },
+        )
+    }
+
+    fn connect_authed(srv: &Arc<Server>, seed: &Ed25519Seed, expected_role: Role) -> (LocalSock, JoinHandle<()>) {
+        let (a, t) = spawn_conn(srv);
+        assert_eq!(auth_on_sock(&a, "nas", seed), ZResp::Authenticated { version: 1, role: expected_role });
         (a, t)
     }
 
@@ -3446,29 +3692,112 @@ mod tests {
 
     #[test]
     fn ipc_semaphore_caps_concurrent_connections() {
-        let (dir, srv, _, _) = test_server(2);
+        let dir = tempfile::tempdir().unwrap();
+        let z = Arc::new(Fake::open(dir.path().join("zfs")).unwrap());
+        z.create_pool("tank").unwrap();
+        let rw_seed = Ed25519Seed::generate();
+        let srv_seed = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": dir.path().join("server"),
+            "clients": { "nas": { "publicKeys": [rw_seed.public_key().encode()] } }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+        // Separate caps: 2 pre-auth slots, 3 authenticated slots.
+        let srv = Server::new_with_limits(cfg, z, srv_seed, ckeys, 2, 3, MAX_CONNS_PER_CLIENT, REBASE_SYNC_WAIT);
         let path = dir.path().join("zfsd.sock");
         let listener = LocalListener::bind(&path).unwrap();
         let s2 = srv.clone();
         std::thread::spawn(move || {
             let _ = serve(s2, listener);
         });
+
         let c1 = LocalSock::connect(&path).unwrap();
         let c2 = LocalSock::connect(&path).unwrap();
         assert!(matches!(rpc(&c1, &ZReq::GetServerKey), ZResp::ServerKey { .. }));
         assert!(matches!(rpc(&c2, &ZReq::GetServerKey), ZResp::ServerKey { .. }));
 
-        // 3rd concurrent connection exceeds cap=2 and is dropped immediately.
+        // 3rd concurrent pre-auth connection exceeds preauth cap=2 and is dropped immediately.
         let c3 = LocalSock::connect(&path).unwrap();
         let _ = c3.send(&ZReq::GetServerKey.encode().unwrap(), &[]);
-        let got = c3.recv();
-        assert!(matches!(got, Ok(None) | Err(_)), "3rd connection must be dropped");
+        assert!(matches!(c3.recv(), Ok(None) | Err(_)), "3rd pre-auth connection must be dropped");
 
-        // Dropping c1 frees a slot for a new connection.
-        drop(c1);
-        std::thread::sleep(Duration::from_millis(50));
+        // Authenticating c1 releases its pre-auth permit so a new handshake is admitted while c1 stays open.
+        assert_eq!(auth_on_sock(&c1, "nas", &rw_seed), ZResp::Authenticated { version: 1, role: Role::ReadWrite });
         let c4 = LocalSock::connect(&path).unwrap();
-        assert!(matches!(rpc(&c4, &ZReq::GetServerKey), ZResp::ServerKey { .. }));
+        assert_eq!(auth_on_sock(&c4, "nas", &rw_seed), ZResp::Authenticated { version: 1, role: Role::ReadWrite });
+        let c5 = LocalSock::connect(&path).unwrap();
+        assert_eq!(auth_on_sock(&c5, "nas", &rw_seed), ZResp::Authenticated { version: 1, role: Role::ReadWrite });
+
+        // All 3 auth permits are held while c2 still holds 1 pre-auth permit; a 4th auth attempt
+        // still completes pre-auth and is cleanly rejected with RejectReason::Overloaded.
+        let c6 = LocalSock::connect(&path).unwrap();
+        assert_eq!(auth_on_sock(&c6, "nas", &rw_seed), ZResp::Reject { reason: RejectReason::Overloaded });
+        drop((c1, c2, c4, c5, c6));
+    }
+
+    #[test]
+    fn per_client_connection_cap_isolates_clients_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let z = Arc::new(Fake::open(dir.path().join("zfs")).unwrap());
+        z.create_pool("tank").unwrap();
+        let nas_seed = Ed25519Seed::generate();
+        let other_seed = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": dir.path().join("server"),
+            "clients": {
+                "nas": { "publicKeys": [nas_seed.public_key().encode()] },
+                "other": { "publicKeys": [other_seed.public_key().encode()] }
+            }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+        let srv = Server::new(cfg, z, Ed25519Seed::generate(), ckeys);
+
+        let mut nas_conns = Vec::with_capacity(MAX_CONNS_PER_CLIENT);
+        for _ in 0..MAX_CONNS_PER_CLIENT {
+            let (sock, handle) = spawn_conn(&srv);
+            assert_eq!(
+                auth_on_sock(&sock, "nas", &nas_seed),
+                ZResp::Authenticated { version: 1, role: Role::ReadWrite }
+            );
+            nas_conns.push((sock, handle));
+        }
+
+        // 9th concurrent connection for `nas` is rejected with Overloaded.
+        let (nas_9, nas_9_t) = spawn_conn(&srv);
+        assert_eq!(auth_on_sock(&nas_9, "nas", &nas_seed), ZResp::Reject { reason: RejectReason::Overloaded });
+        drop(nas_9);
+        nas_9_t.join().unwrap();
+
+        // A second client is completely unaffected while `nas` is saturated.
+        let (other_sock, other_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&other_sock, "other", &other_seed),
+            ZResp::Authenticated { version: 1, role: Role::ReadWrite }
+        );
+        assert_eq!(rpc(&other_sock, &ZReq::ListSources), ZResp::ListEnd);
+
+        // Dropping one of `nas`'s 8 connections releases its per-client permit immediately.
+        let (dropped_sock, dropped_t) = nas_conns.pop().unwrap();
+        drop(dropped_sock);
+        dropped_t.join().unwrap();
+
+        let (nas_reopen, nas_reopen_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&nas_reopen, "nas", &nas_seed),
+            ZResp::Authenticated { version: 1, role: Role::ReadWrite }
+        );
+        nas_conns.push((nas_reopen, nas_reopen_t));
+
+        drop(other_sock);
+        other_t.join().unwrap();
+        for (sock, handle) in nas_conns {
+            drop(sock);
+            handle.join().unwrap();
+        }
     }
 
     #[test]
@@ -3931,11 +4260,6 @@ mod tests {
             clones_at_send: AtomicUsize,
         }
 
-        macro_rules! fwd_zfs {
-            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
-                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
-            };
-        }
         macro_rules! count_zfs {
             ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
                 $( fn $name(&self $(, $arg: $ty)*) -> $ret {
@@ -3945,7 +4269,10 @@ mod tests {
             };
         }
 
-        impl Zfs for CountingZfs {
+        impl ZfsWrap for CountingZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
+            }
             count_zfs! {
                 fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
                 fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
@@ -3955,35 +4282,6 @@ mod tests {
                 fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
                 fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
                 fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-            }
-            fwd_zfs! {
-                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
-                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
-                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
-                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
-                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
-                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
-                fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving>;
-                fn receive_abort(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
-                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
-                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
-                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
-                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
-                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
-                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
-                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
             }
             fn send(
                 &self,
@@ -4002,11 +4300,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = Fake::open(dir.path().join("zfs")).unwrap();
         fake.create_pool("tank").unwrap();
-        let z = Arc::new(CountingZfs {
+        let z = Arc::new(WrappedZfs(CountingZfs {
             inner: fake,
             meta_calls: AtomicUsize::new(0),
             clones_at_send: AtomicUsize::new(usize::MAX),
-        });
+        }));
         init_nas_tree(&*z);
 
         let seed_store = |ds: &str, b0: u8, b1: u8| {
@@ -4051,7 +4349,7 @@ mod tests {
         }))
         .unwrap();
         let ckeys = cfg.client_keys().unwrap();
-        let srv = Server::new_with_ipc_cap(cfg, z.clone(), Ed25519Seed::generate(), ckeys, 8);
+        let srv = Server::new(cfg, z.clone(), Ed25519Seed::generate(), ckeys);
         let (_peer, sock) = LocalSock::pair().unwrap();
         let mut conn = Conn::new(srv.clone(), sock);
         conn.authed = Some(("nas".into(), Role::ReadWrite));
@@ -4178,48 +4476,9 @@ mod tests {
             abort_calls: AtomicUsize,
         }
 
-        macro_rules! fwd_zfs {
-            ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
-                $( fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) } )*
-            };
-        }
-
-        impl Zfs for FailingRecvZfs {
-            fwd_zfs! {
-                fn exists(&self, ds: &str) -> strata_zfs::Result<bool>;
-                fn dataset_type(&self, ds: &str) -> strata_zfs::Result<strata_zfs::DsType>;
-                fn children(&self, ds: &str) -> strata_zfs::Result<Vec<String>>;
-                fn children_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<(String, Vec<Option<String>>)>>;
-                fn snapshots(&self, ds: &str, user_props: &[&str]) -> strata_zfs::Result<Vec<strata_zfs::Snap>>;
-                fn bookmarks(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Bookmark>>;
-                fn get_prop(&self, ds: &str, prop: &str) -> strata_zfs::Result<Option<String>>;
-                fn get_props(&self, ds: &str, props: &[&str]) -> strata_zfs::Result<Vec<Option<String>>>;
-                fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn create(&self, ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()>;
-                fn holds(&self, snap: &str) -> strata_zfs::Result<Vec<String>>;
-                fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>>;
-                fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()>;
-                fn bookmark(&self, snap: &str, bookmark: &str) -> strata_zfs::Result<()>;
-                fn destroy_bookmarks(&self, bookmarks: &[String]) -> strata_zfs::Result<()>;
-                fn send(&self, snap: &str, from: Option<&str>, flags: SendFlags, resume: Option<(u64, u64)>, out: OwnedFd) -> strata_zfs::Result<Job>;
-                fn rename(&self, from: &str, to: &str) -> strata_zfs::Result<()>;
-                fn mount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn promote(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn inherit(&self, ds: &str, prop: &str) -> strata_zfs::Result<()>;
-                fn destroy(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn unmount(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn local_props(&self, ds: &str) -> strata_zfs::Result<Vec<(String, String)>>;
-                fn destroy_recursive(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn allow(&self, user: &str, perms: &str, ds: &str) -> strata_zfs::Result<()>;
-                fn local_allows(&self, ds: &str) -> strata_zfs::Result<Vec<strata_zfs::Delegation>>;
-                fn apply_delegation(&self, ds: &str, deleg: &strata_zfs::Delegation) -> strata_zfs::Result<()>;
-                fn clone_snapshot(&self, origin_snap: &str, target_ds: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()>;
-                fn rollback(&self, ds: &str) -> strata_zfs::Result<()>;
-                fn pool_scrub_status(&self, pool: &str) -> strata_zfs::Result<strata_zfs::PoolScrubStatus>;
-                fn dataset_dir(&self, ds: &str) -> Option<std::path::PathBuf>;
+        impl ZfsWrap for FailingRecvZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
             }
 
             fn receive(&self, _target: &str, _opts: &RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving> {
@@ -4252,12 +4511,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = Fake::open(dir.path().join("zfs")).unwrap();
         fake.create_pool("tank").unwrap();
-        let z = Arc::new(FailingRecvZfs {
+        let z = Arc::new(WrappedZfs(FailingRecvZfs {
             inner: fake,
             recv_finished: Arc::new(AtomicBool::new(false)),
             abort_saw_finished: Arc::new(AtomicBool::new(false)),
             abort_calls: AtomicUsize::new(0),
-        });
+        }));
         init_nas_tree(&*z);
 
         let rw_seed = Ed25519Seed::generate();
@@ -4268,7 +4527,7 @@ mod tests {
         }))
         .unwrap();
         let ckeys = cfg.client_keys().unwrap();
-        let srv = Server::new_with_ipc_cap(cfg, z.clone(), Ed25519Seed::generate(), ckeys, 8);
+        let srv = Server::new(cfg, z.clone(), Ed25519Seed::generate(), ckeys);
         let (_peer, sock) = LocalSock::pair().unwrap();
         let mut conn = Conn::new(srv, sock);
         conn.authed = Some(("nas".into(), Role::ReadWrite));
@@ -4584,5 +4843,330 @@ mod tests {
 
         drop(rw);
         rw_t.join().unwrap();
+    }
+
+    #[test]
+    fn rebase_materialization_fast_ready_async_busy_resume_and_failure_cleanup() {
+        #[derive(Default)]
+        struct RebaseGate {
+            armed: bool,
+            entered: bool,
+            release: bool,
+            fail: bool,
+        }
+
+        struct GatedRebaseZfs {
+            inner: Fake,
+            gate: Arc<(Mutex<RebaseGate>, Condvar)>,
+        }
+
+        impl ZfsWrap for GatedRebaseZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
+            }
+
+            fn clone_snapshot(
+                &self,
+                origin_snap: &str,
+                target_ds: &str,
+                props: &[(&str, &str)],
+            ) -> strata_zfs::Result<()> {
+                let mut g = self.gate.0.lock().unwrap();
+                if g.armed {
+                    g.entered = true;
+                    self.gate.1.notify_all();
+                    while !g.release {
+                        g = self.gate.1.wait(g).unwrap();
+                    }
+                    let fail = g.fail;
+                    *g = RebaseGate::default();
+                    drop(g);
+                    if fail {
+                        return Err(ZfsError::Failed("injected rebase clone failure".into()));
+                    }
+                } else {
+                    drop(g);
+                }
+                self.inner.clone_snapshot(origin_snap, target_ds, props)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::open(dir.path().join("zfs")).unwrap();
+        fake.create_pool("tank").unwrap();
+        let gate = Arc::new((Mutex::new(RebaseGate::default()), Condvar::new()));
+        let z = Arc::new(WrappedZfs(GatedRebaseZfs { inner: fake, gate: gate.clone() }));
+        init_nas_tree(&*z);
+
+        let geom = BlockGeometry { size_bytes: 4096, block_size: 4096 };
+        let b1 = vec![0x11u8; 4096];
+        let h1 = strata_blockio::hash::canonical_hash(&b1);
+        let b2 = vec![0x22u8; 4096];
+        let h2 = strata_blockio::hash::canonical_hash(&b2);
+        let s1 = server_snapshot_name(1_700_000_000, 1);
+        let s2 = server_snapshot_name(1_700_000_010, 2);
+
+        let seed_blk = |name: &str| {
+            let ds = format!("tank/strata/nas/blk/{name}");
+            z.create(&ds, &[]).unwrap();
+            let dir_p = z.dataset_dir(&ds).unwrap();
+            let mut st = BlockStore::open_path(&dir_p, false, Some((4096, 4096))).unwrap();
+            st.write_extent(0, &b1, &[h1]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            drop(st);
+            z.snapshot(&[full(&ds, &s1)], &[(PROP_GEN, "1"), (PROP_SOURCE, name)]).unwrap();
+            let mut st = BlockStore::open_path(&dir_p, false, None).unwrap();
+            st.write_extent(0, &b2, &[h2]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            drop(st);
+            z.snapshot(&[full(&ds, &s2)], &[(PROP_GEN, "2"), (PROP_SOURCE, name)]).unwrap();
+        };
+
+        let layout = br#"{"diskSizeBytes":4096,"partitions":[{"partName":"p1"}]}"#;
+        let seed_disk = |name: &str| {
+            let ds = format!("tank/strata/nas/blk/{name}");
+            let pds = format!("{ds}/p1");
+            z.create(&ds, &[(crate::ops::KIND_PROP, crate::ops::KIND_DISK)]).unwrap();
+            z.create(&pds, &[]).unwrap();
+            std::fs::write(z.dataset_dir(&ds).unwrap().join("layout.json"), layout).unwrap();
+            let pdir = z.dataset_dir(&pds).unwrap();
+            let mut st = BlockStore::open_path(&pdir, false, Some((4096, 4096))).unwrap();
+            st.write_extent(0, &b1, &[h1]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            drop(st);
+            z.snapshot(&[full(&ds, &s1), full(&pds, &s1)], &[(PROP_GEN, "1"), (PROP_SOURCE, name)]).unwrap();
+            let mut st = BlockStore::open_path(&pdir, false, None).unwrap();
+            st.write_extent(0, &b2, &[h2]).unwrap();
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            drop(st);
+            z.snapshot(&[full(&ds, &s2), full(&pds, &s2)], &[(PROP_GEN, "2"), (PROP_SOURCE, name)]).unwrap();
+        };
+
+        for name in ["blk_fast", "blk_slow", "blk_fail", "blk_drop"] {
+            seed_blk(name);
+        }
+        seed_disk("disk_slow");
+
+        let rw_seed = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": dir.path().join("server"),
+            "clients": { "nas": { "publicKeys": [rw_seed.public_key().encode()] } }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+
+        let arm_gate = |fail: bool| {
+            let mut g = gate.0.lock().unwrap();
+            *g = RebaseGate { armed: true, entered: false, release: false, fail };
+        };
+        let release_gate = || {
+            let mut g = gate.0.lock().unwrap();
+            while !g.entered {
+                g = gate.1.wait(g).unwrap();
+            }
+            g.release = true;
+            gate.1.notify_all();
+        };
+        let wait_slot_free = |srv: &Arc<Server>, source: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while srv.slots.lock().unwrap().contains(&("nas".into(), source.into())) {
+                assert!(Instant::now() < deadline, "slot for {source} did not release");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        // 1. Fast completion (< grace window): BeginBackup returns Ready immediately without Busy.
+        {
+            let srv = Server::new(cfg.clone(), z.clone(), Ed25519Seed::generate(), ckeys.clone());
+            let (rw, rw_t) = connect_authed(&srv, &rw_seed, Role::ReadWrite);
+            assert_eq!(rpc(&rw, &ZReq::Rebase { source: "blk_fast".into(), snapshot: s1.clone() }), ZResp::Ok);
+            let resp = rpc(
+                &rw,
+                &ZReq::BeginBackup {
+                    source: "blk_fast".into(),
+                    kind: SourceKind::Block,
+                    raw: false,
+                    geometry: Some(geom),
+                    base_gen: None,
+                },
+            );
+            assert!(
+                matches!(resp, ZResp::Ready { server_gen: 2, head: Some((ref h, _)), in_progress: false, .. } if h == &s1),
+                "expected immediate Ready on fast rebase, got {resp:?}"
+            );
+            assert_eq!(
+                rpc(
+                    &rw,
+                    &ZReq::HashRange {
+                        source: Some("blk_fast".into()),
+                        snapshot: None,
+                        level: 0,
+                        start_index: 0,
+                        count: 1
+                    }
+                ),
+                ZResp::HashChunk { hashes: vec![h1] }
+            );
+            assert!(matches!(rpc(&rw, &ZReq::Commit { generation: 3, interval_secs: None }), ZResp::Committed { .. }));
+            assert!(z.exists("tank/strata/nas/blk/blk_fast.g3").unwrap());
+            drop(rw);
+            rw_t.join().unwrap();
+        }
+
+        // 2. Slow completion (> grace window) for block & disk, plus detached failure cleanup.
+        let srv = Server::new_with_limits(
+            cfg.clone(),
+            z.clone(),
+            Ed25519Seed::generate(),
+            ckeys.clone(),
+            MAX_PREAUTH_IPC_CONNS,
+            MAX_AUTH_IPC_CONNS,
+            MAX_CONNS_PER_CLIENT,
+            Duration::from_millis(15),
+        );
+        let (rw, rw_t) = connect_authed(&srv, &rw_seed, Role::ReadWrite);
+
+        // 2a. Block async Busy -> background @ckpt-0 -> BeginBackup #2 resumes and commits cleanly.
+        assert_eq!(rpc(&rw, &ZReq::Rebase { source: "blk_slow".into(), snapshot: s1.clone() }), ZResp::Ok);
+        arm_gate(false);
+        let begin_blk_slow = ZReq::BeginBackup {
+            source: "blk_slow".into(),
+            kind: SourceKind::Block,
+            raw: false,
+            geometry: Some(geom),
+            base_gen: None,
+        };
+        assert_eq!(rpc(&rw, &begin_blk_slow), ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
+        // Retry while worker is still running also returns Busy without duplicating the copy.
+        assert_eq!(rpc(&rw, &begin_blk_slow), ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
+        release_gate();
+        wait_slot_free(&srv, "blk_slow");
+
+        let sib = "tank/strata/nas/blk/blk_slow.g3";
+        assert_eq!(z.get_prop(sib, IN_PROGRESS_PROP).unwrap().as_deref(), Some("3"));
+        assert_eq!(z.snapshots(sib, &[]).unwrap().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["ckpt-0"]);
+
+        let resp2 = rpc(&rw, &begin_blk_slow);
+        assert!(
+            matches!(resp2, ZResp::Ready { server_gen: 2, head: Some((ref h, _)), in_progress: false, .. } if h == &s1),
+            "expected Ready on retry after background rebase, got {resp2:?}"
+        );
+        assert_eq!(
+            rpc(
+                &rw,
+                &ZReq::HashRange {
+                    source: Some("blk_slow".into()),
+                    snapshot: None,
+                    level: 0,
+                    start_index: 0,
+                    count: 1
+                }
+            ),
+            ZResp::HashChunk { hashes: vec![h1] }
+        );
+        assert!(matches!(rpc(&rw, &ZReq::Commit { generation: 3, interval_secs: None }), ZResp::Committed { .. }));
+        assert!(z.get_prop("tank/strata/nas/blk", "strata:rebase:blk_slow").unwrap().is_none());
+        assert_eq!(std::fs::read(z.dataset_dir(sib).unwrap().join("data")).unwrap(), b1);
+
+        // 2b. Disk async Busy -> background @ckpt-0 -> BeginBackup #2 resumes and commits cleanly.
+        assert_eq!(rpc(&rw, &ZReq::Rebase { source: "disk_slow".into(), snapshot: s1.clone() }), ZResp::Ok);
+        arm_gate(false);
+        let begin_disk_slow = ZReq::BeginBackup {
+            source: "disk_slow".into(),
+            kind: SourceKind::Disk,
+            raw: false,
+            geometry: None,
+            base_gen: None,
+        };
+        assert_eq!(rpc(&rw, &begin_disk_slow), ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
+        release_gate();
+        wait_slot_free(&srv, "disk_slow");
+
+        let dsib = "tank/strata/nas/blk/disk_slow.g3";
+        assert_eq!(z.get_prop(dsib, IN_PROGRESS_PROP).unwrap().as_deref(), Some("3"));
+        assert_eq!(
+            z.snapshots(&format!("{dsib}/p1"), &[]).unwrap().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["ckpt-0"]
+        );
+        let dresp2 = rpc(&rw, &begin_disk_slow);
+        assert!(
+            matches!(dresp2, ZResp::Ready { server_gen: 2, head: Some((ref h, _)), in_progress: false, .. } if h == &s1),
+            "expected Ready on disk rebase retry, got {dresp2:?}"
+        );
+        assert_eq!(rpc(&rw, &ZReq::PutDiskLayoutChunk { data: layout.to_vec(), final_chunk: true }), ZResp::Ok);
+        assert_eq!(
+            rpc(&rw, &ZReq::SelectPartition { part: "p1".into(), geometry: geom }),
+            ZResp::PartitionReady { in_progress: false }
+        );
+        assert!(matches!(rpc(&rw, &ZReq::Commit { generation: 3, interval_secs: None }), ZResp::Committed { .. }));
+        assert!(z.get_prop("tank/strata/nas/blk", "strata:rebase:disk_slow").unwrap().is_none());
+
+        // 2c. Detached background failure destroys uncommitted sibling and releases Slot for clean retry.
+        assert_eq!(rpc(&rw, &ZReq::Rebase { source: "blk_fail".into(), snapshot: s1.clone() }), ZResp::Ok);
+        arm_gate(true);
+        let begin_blk_fail = ZReq::BeginBackup {
+            source: "blk_fail".into(),
+            kind: SourceKind::Block,
+            raw: false,
+            geometry: Some(geom),
+            base_gen: None,
+        };
+        assert_eq!(rpc(&rw, &begin_blk_fail), ZResp::Busy { retry_after_ms: BUSY_RETRY_MS });
+        release_gate();
+        wait_slot_free(&srv, "blk_fail");
+        assert!(!z.exists("tank/strata/nas/blk/blk_fail.g3").unwrap(), "failed rebase sibling must be destroyed");
+
+        // Retry after cleanup succeeds cleanly (loop handles the tiny 15ms grace window deterministically).
+        let retry = match rpc(&rw, &begin_blk_fail) {
+            ZResp::Busy { .. } => {
+                wait_slot_free(&srv, "blk_fail");
+                rpc(&rw, &begin_blk_fail)
+            }
+            other => other,
+        };
+        assert!(matches!(retry, ZResp::Ready { server_gen: 2, in_progress: false, .. }), "{retry:?}");
+        assert_eq!(rpc(&rw, &ZReq::Abort), ZResp::Ok);
+
+        // 3. Server::Drop joins an active background rebase worker cleanly before returning.
+        assert_eq!(rpc(&rw, &ZReq::Rebase { source: "blk_drop".into(), snapshot: s1 }), ZResp::Ok);
+        arm_gate(false);
+        assert_eq!(
+            rpc(
+                &rw,
+                &ZReq::BeginBackup {
+                    source: "blk_drop".into(),
+                    kind: SourceKind::Block,
+                    raw: false,
+                    geometry: Some(geom),
+                    base_gen: None,
+                },
+            ),
+            ZResp::Busy { retry_after_ms: BUSY_RETRY_MS }
+        );
+        drop(rw);
+        rw_t.join().unwrap();
+
+        let gate_rel = gate.clone();
+        let unblocker = std::thread::spawn(move || {
+            let mut g = gate_rel.0.lock().unwrap();
+            while !g.entered {
+                g = gate_rel.1.wait(g).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            g.release = true;
+            gate_rel.1.notify_all();
+        });
+        drop(srv);
+        assert_eq!(
+            z.get_prop("tank/strata/nas/blk/blk_drop.g3", IN_PROGRESS_PROP).unwrap().as_deref(),
+            Some("3"),
+            "Server::drop must wait for active rebase worker to finish before returning"
+        );
+        unblocker.join().unwrap();
     }
 }
