@@ -12,7 +12,7 @@
 //! `BeginPartitionRestore`, `BeginPartitionRanges`, `RestoreStatus`, and `Abort`; all mutating
 //! operations require `Role::ReadWrite`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +85,9 @@ pub struct Server {
     // or deadlock joining themselves in Server::drop.
     slots: Arc<Mutex<HashSet<(String, String)>>>,
     auth: Mutex<AuthStore>,
+    // Lock order: always acquire `auth` before `ephemeral_sessions`, and never hold either across
+    // socket shutdown or process kill.
+    ephemeral_sessions: Arc<Mutex<HashMap<u64, Arc<EphemeralSessionHandle>>>>,
     next_conn_id: AtomicU64,
     preauth_sem: Arc<ConnSemaphore>,
     auth_sem: Arc<ConnSemaphore>,
@@ -97,6 +100,139 @@ pub struct Server {
     rebase_sync_wait: Duration,
     rebase_workers: Mutex<Vec<JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
+}
+
+enum ActiveRestoreAbort {
+    Zfs(Arc<Mutex<Option<Job>>>),
+    Block(BlockCancel),
+}
+
+impl ActiveRestoreAbort {
+    fn trigger(self) {
+        match self {
+            Self::Zfs(job) => {
+                // Holding the job mutex during Child::kill prevents reaping and PID reuse while
+                // keeping admin-socket revocation non-blocking; Conn::cleanup reaps the child.
+                if let Some(Job::Child { child: Some(c), .. }) = job.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    let _ = c.kill();
+                }
+            }
+            Self::Block(cancel) => cancel.trigger(),
+        }
+    }
+}
+
+struct EphemeralAbortSlot {
+    revoked: bool,
+    restore: Option<ActiveRestoreAbort>,
+}
+
+struct EphemeralSessionHandle {
+    client: String,
+    epoch: u64,
+    revoked: Arc<AtomicBool>,
+    sock_fd: OwnedFd,
+    abort_slot: Mutex<EphemeralAbortSlot>,
+}
+
+impl EphemeralSessionHandle {
+    fn abort(&self) {
+        self.revoked.store(true, Ordering::Release);
+        let restore = {
+            let mut guard = self.abort_slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.revoked = true;
+            guard.restore.take()
+        };
+        if let Some(active) = restore {
+            active.trigger();
+        }
+        let _ = rustix::net::shutdown(&self.sock_fd, rustix::net::Shutdown::Both);
+    }
+}
+
+struct EphemeralSessionGuard {
+    sessions: Arc<Mutex<HashMap<u64, Arc<EphemeralSessionHandle>>>>,
+    conn_id: u64,
+    handle: Arc<EphemeralSessionHandle>,
+}
+
+impl Drop for EphemeralSessionGuard {
+    fn drop(&mut self) {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.conn_id);
+    }
+}
+
+fn wait_zfs_restore(
+    job: Arc<Mutex<Option<Job>>>,
+    revoked: Option<&AtomicBool>,
+    timeout: Duration,
+) -> strata_zfs::Result<()> {
+    let direct = {
+        let mut g = job.lock().unwrap_or_else(|e| e.into_inner());
+        if revoked.is_none() || matches!(g.as_ref(), Some(Job::Thread(_)) | None) { g.take() } else { None }
+    };
+    if let Some(j) = direct {
+        return j.wait_graceful(timeout);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if revoked.is_some_and(|r| r.load(Ordering::Acquire)) {
+            if let Some(mut j) = job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                j.kill();
+            }
+            return Err(ZfsError::Failed("restore token revoked".into()));
+        }
+        let finished = {
+            let mut g = job.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_mut() {
+                Some(Job::Child { child, what, stderr }) => match child.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(status)) => {
+                            child.take();
+                            Some(Ok((status, std::mem::take(what), stderr.take())))
+                        }
+                        Ok(None) if Instant::now() >= deadline => {
+                            let _ = c.kill();
+                            let status = c.wait();
+                            child.take();
+                            Some(
+                                status
+                                    .map(|s| (s, std::mem::take(what), stderr.take()))
+                                    .map_err(|e| (e, stderr.take())),
+                            )
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                            child.take();
+                            Some(Err((e, stderr.take())))
+                        }
+                    },
+                    None => return Ok(()),
+                },
+                Some(Job::Thread(_)) | None => return Ok(()),
+            }
+        };
+        match finished {
+            Some(Ok((status, what, stderr))) => {
+                let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(ZfsError::Failed(format!("{what}: {status}: {}", err.trim())))
+                };
+            }
+            Some(Err((e, stderr))) => {
+                if let Some(h) = stderr {
+                    let _ = h.join();
+                }
+                return Err(e.into());
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 struct Slot {
@@ -195,6 +331,7 @@ impl Server {
             client_keys,
             slots: Arc::new(Mutex::new(HashSet::new())),
             auth: Mutex::new(AuthStore::new(Instant::now())),
+            ephemeral_sessions: Arc::new(Mutex::new(HashMap::new())),
             next_conn_id: AtomicU64::new(1),
             preauth_sem: ConnSemaphore::new(max_preauth_conns),
             auth_sem: ConnSemaphore::new(max_auth_conns),
@@ -206,6 +343,30 @@ impl Server {
             rebase_workers: Mutex::new(Vec::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn revoke_restore_tokens(&self, client: &str) -> usize {
+        let to_abort: Vec<Arc<EphemeralSessionHandle>> = {
+            let mut auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            let new_epoch = auth.revoke_restore_tokens(client);
+            let mut sessions = self.ephemeral_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut matched = Vec::new();
+            sessions.retain(|_, handle| {
+                if handle.client == client && handle.epoch < new_epoch {
+                    handle.revoked.store(true, Ordering::Release);
+                    matched.push(Arc::clone(handle));
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        };
+        let terminated = to_abort.len();
+        for handle in to_abort {
+            handle.abort();
+        }
+        terminated
     }
 
     fn acquire(&self, client: &str, source: &str) -> Option<Slot> {
@@ -347,8 +508,10 @@ fn handle_admin_conn(srv: &Server, sock: &LocalSock) -> anyhow::Result<()> {
                 if !valid_name(&client) || !srv.cfg.clients.contains_key(&client) {
                     ZResp::error(ErrorCode::NotFound, format!("unknown client {client:?}"))
                 } else {
-                    srv.auth.lock().unwrap().revoke_restore_tokens(&client);
-                    log::info!("revoked ephemeral restore tokens for {client}");
+                    let terminated = srv.revoke_restore_tokens(&client);
+                    log::info!(
+                        "revoked ephemeral restore tokens for {client} (terminated {terminated} active ephemeral session(s))"
+                    );
                     ZResp::Ok
                 }
             }
@@ -827,7 +990,7 @@ struct CancelPipeWriter {
 impl io::Write for CancelPipeWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {
-            if self.cancelled.load(Ordering::Relaxed) {
+            if self.cancelled.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "block restore aborted"));
             }
             match rustix::io::write(&self.pipe_w, buf) {
@@ -842,7 +1005,7 @@ impl io::Write for CancelPipeWriter {
                         Err(e) => return Err(e.into()),
                     }
                     if fds[1].revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
-                        || self.cancelled.load(Ordering::Relaxed)
+                        || self.cancelled.load(Ordering::Acquire)
                     {
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "block restore aborted"));
                     }
@@ -860,9 +1023,34 @@ impl io::Write for CancelPipeWriter {
     }
 }
 
-struct BlockReaderHandle {
+#[derive(Clone)]
+struct BlockCancel {
     cancelled: Arc<AtomicBool>,
-    cancel_w: Option<OwnedFd>,
+    cancel_w: Arc<Mutex<Option<OwnedFd>>>,
+}
+
+impl BlockCancel {
+    fn new(cancelled: Arc<AtomicBool>, cancel_w: OwnedFd) -> Self {
+        Self { cancelled, cancel_w: Arc::new(Mutex::new(Some(cancel_w))) }
+    }
+
+    fn trigger(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let mut guard = self.cancel_w.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.as_ref() {
+            let _ = rustix::io::write(w, &[1u8]);
+        }
+        // Dropping the sole write-end fd guarantees POLLHUP on cancel_r even if pipe_r stays open.
+        guard.take();
+    }
+
+    fn close_w(&self) {
+        self.cancel_w.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+struct BlockReaderHandle {
+    cancel: BlockCancel,
     res_rx: Receiver<Result<(), BlockError>>,
     thread: Option<JoinHandle<BlockStore>>,
 }
@@ -884,32 +1072,33 @@ impl BlockReaderHandle {
             let _ = res_tx.send(res);
             store
         })?;
-        Ok((Self { cancelled, cancel_w: Some(cancel_w), res_rx, thread: Some(thread) }, pipe_r))
+        Ok((Self { cancel: BlockCancel::new(cancelled, cancel_w), res_rx, thread: Some(thread) }, pipe_r))
+    }
+
+    fn cancel_handle(&self) -> BlockCancel {
+        self.cancel.clone()
     }
 
     fn join_finish(mut self) -> (Result<(), BlockError>, Option<BlockStore>) {
         let res = match self.res_rx.recv_timeout(BLOCK_PIPE_STALL_TIMEOUT) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.cancelled.store(true, Ordering::Relaxed);
-                // Dropping cancel_w triggers POLLHUP on cancel_r so the reader unblocks and drops
-                // its BlockStore fds before close_ro_clones unmounts.
-                self.cancel_w.take();
+                // Trigger cancellation so the reader unblocks and drops its BlockStore fds before
+                // close_ro_clones unmounts.
+                self.cancel.trigger();
                 Err(BlockError { code: ErrorCode::Validation, message: "block restore pipe stalled".into() })
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(BlockError { code: ErrorCode::Internal, message: "block reader thread panicked".into() })
             }
         };
-        self.cancel_w.take();
+        self.cancel.close_w();
         let store = self.thread.take().and_then(|t| t.join().ok());
         (res, store)
     }
 
     fn abort_and_join(mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        // Dropping cancel_w triggers POLLHUP on cancel_r immediately even if pipe_r stays open.
-        self.cancel_w.take();
+        self.cancel.trigger();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -918,8 +1107,7 @@ impl BlockReaderHandle {
 
 impl Drop for BlockReaderHandle {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.cancel_w.take();
+        self.cancel.trigger();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -1035,7 +1223,7 @@ enum BlockReadPlan {
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), BlockError> {
-    if cancelled.load(Ordering::Relaxed) {
+    if cancelled.load(Ordering::Acquire) {
         return Err(BlockError { code: ErrorCode::Internal, message: "block restore aborted".into() });
     }
     Ok(())
@@ -1450,7 +1638,7 @@ enum RoCloneKey {
 }
 
 enum RestoreJob {
-    Zfs(Job),
+    Zfs(Arc<Mutex<Option<Job>>>),
     Block { handle: BlockReaderHandle, clones: Vec<RoClone>, cached_key: Option<RoCloneKey> },
 }
 
@@ -1507,6 +1695,7 @@ struct Conn {
     challenged: bool,
     auth_attempted: bool,
     authed: Option<(String, Role)>,
+    ephemeral: Option<EphemeralSessionGuard>,
     preauth_permit: Option<ConnPermit>,
     auth_permit: Option<ConnPermit>,
     client_conn: Option<ClientCounterGuard>,
@@ -1526,6 +1715,7 @@ type Reply = Vec<(ZResp, Option<OwnedFd>)>;
 
 enum HandleErr {
     Reply(Reply),
+    Revoked,
     Fatal(String),
 }
 
@@ -1599,6 +1789,7 @@ impl Conn {
             challenged: false,
             auth_attempted: false,
             authed: None,
+            ephemeral: None,
             preauth_permit,
             auth_permit: None,
             client_conn: None,
@@ -1627,6 +1818,11 @@ impl Conn {
         let pre_auth_deadline = Instant::now() + PRE_AUTH_TIMEOUT;
         let mut last_activity = Instant::now();
         loop {
+            if self.is_ephemeral_revoked() {
+                self.abort_restore();
+                self.clear_ro_clones();
+                anyhow::bail!("restore token revoked");
+            }
             if self.authed.is_none() {
                 let rem = pre_auth_deadline.saturating_duration_since(Instant::now());
                 // Avoid passing sub-microsecond durations that round to {0, 0} (infinite SO_RCVTIMEO).
@@ -1677,13 +1873,30 @@ impl Conn {
                 Err(e) => return Err(e.into()),
             };
             let req = ZReq::decode(&rcv.msg)?;
+            let was_authed = self.authed.is_some();
             let replies = match self.handle(req, rcv.fds) {
                 Ok(r) | Err(HandleErr::Reply(r)) => r,
+                Err(HandleErr::Revoked) => {
+                    let _ = self.send(ZResp::error(ErrorCode::Forbidden, "restore token revoked"), None);
+                    anyhow::bail!("restore token revoked");
+                }
                 Err(HandleErr::Fatal(msg)) => {
                     let _ = self.send(ZResp::error(ErrorCode::BadRequest, msg.clone()), None);
                     anyhow::bail!("protocol violation: {msg}");
                 }
             };
+            if self.is_ephemeral_revoked() {
+                drop(replies);
+                self.abort_restore();
+                self.clear_ro_clones();
+                let resp = if was_authed {
+                    ZResp::error(ErrorCode::Forbidden, "restore token revoked")
+                } else {
+                    ZResp::Reject { reason: RejectReason::AuthFailed }
+                };
+                let _ = self.send(resp, None);
+                anyhow::bail!("restore token revoked");
+            }
             for (resp, fd) in replies {
                 self.send(resp, fd)?;
             }
@@ -1904,12 +2117,78 @@ impl Conn {
         }
     }
 
+    fn clear_active_restore_abort(&self) {
+        if let Some(eph) = &self.ephemeral {
+            eph.handle.abort_slot.lock().unwrap_or_else(|e| e.into_inner()).restore = None;
+        }
+    }
+
+    fn is_ephemeral_revoked(&self) -> bool {
+        let Some(eph) = &self.ephemeral else {
+            return false;
+        };
+        if eph.handle.revoked.load(Ordering::Acquire) {
+            return true;
+        }
+        let current = self.srv.auth.lock().unwrap_or_else(|e| e.into_inner()).revoke_epoch(&eph.handle.client);
+        if current != eph.handle.epoch {
+            eph.handle.revoked.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    fn check_ephemeral_revoked(&mut self) -> HandleResult<()> {
+        if self.is_ephemeral_revoked() {
+            self.abort_restore();
+            self.clear_ro_clones();
+            return Err(HandleErr::Revoked);
+        }
+        Ok(())
+    }
+
+    fn install_restore(&mut self, slot: Slot, job: RestoreJob, pipe_r: OwnedFd) -> HandleResult<OwnedFd> {
+        if let Some(eph) = &self.ephemeral {
+            let abort = match &job {
+                RestoreJob::Zfs(j) => ActiveRestoreAbort::Zfs(Arc::clone(j)),
+                RestoreJob::Block { handle, .. } => ActiveRestoreAbort::Block(handle.cancel_handle()),
+            };
+            let epoch_revoked =
+                self.srv.auth.lock().unwrap_or_else(|e| e.into_inner()).revoke_epoch(&eph.handle.client)
+                    != eph.handle.epoch;
+            let revoked_now = {
+                let mut guard = eph.handle.abort_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.revoked || epoch_revoked {
+                    guard.revoked = true;
+                    eph.handle.revoked.store(true, Ordering::Release);
+                    true
+                } else {
+                    guard.restore = Some(abort);
+                    false
+                }
+            };
+            if revoked_now {
+                // Close pipe_r before abort_restore waits on any restore thread/child.
+                drop(pipe_r);
+                self.restore = Some(Restore { _slot: slot, job });
+                self.abort_restore();
+                self.clear_ro_clones();
+                return Err(HandleErr::Revoked);
+            }
+        }
+        self.restore = Some(Restore { _slot: slot, job });
+        Ok(pipe_r)
+    }
+
     fn abort_restore(&mut self) {
+        self.clear_active_restore_abort();
         if let Some(r) = self.restore.take() {
             match r.job {
-                RestoreJob::Zfs(mut j) => {
-                    j.kill();
-                    let _ = j.wait();
+                RestoreJob::Zfs(job) => {
+                    if let Some(mut j) = job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        j.kill();
+                        let _ = j.wait();
+                    }
                 }
                 RestoreJob::Block { handle, clones, .. } => {
                     // Join the reader thread so it drops all BlockStore fds before unmounting clones.
@@ -1926,6 +2205,7 @@ impl Conn {
         self.abort_restore();
         // Only tear down RO clones after backup/restore threads have exited and dropped all fds.
         self.clear_ro_clones();
+        self.ephemeral = None;
     }
 
     fn authed(&self) -> HandleResult<(&str, Role)> {
@@ -1955,6 +2235,7 @@ impl Conn {
         if !fds.is_empty() {
             return Err(fatal("unexpected descriptor"));
         }
+        self.check_ephemeral_revoked()?;
         if self.restore.is_none() {
             self.expire_ro_clones(Instant::now());
         }
@@ -2011,12 +2292,28 @@ impl Conn {
                 let _ = self.authed()?;
                 let r = self.restore.take().ok_or_else(|| fatal("no restore running"))?;
                 match r.job {
-                    RestoreJob::Zfs(j) => match j.wait_graceful(GRACEFUL_WAIT) {
-                        Ok(()) => one(ZResp::Ok),
-                        Err(e) => err(ErrorCode::Internal, format!("send failed: {e}")),
-                    },
+                    RestoreJob::Zfs(job) => {
+                        let revoked = self.ephemeral.as_ref().map(|e| e.handle.revoked.clone());
+                        let res = wait_zfs_restore(job, revoked.as_deref(), GRACEFUL_WAIT);
+                        self.clear_active_restore_abort();
+                        if self.is_ephemeral_revoked() {
+                            self.clear_ro_clones();
+                            return Err(HandleErr::Revoked);
+                        }
+                        match res {
+                            Ok(()) => one(ZResp::Ok),
+                            Err(e) => err(ErrorCode::Internal, format!("send failed: {e}")),
+                        }
+                    }
                     RestoreJob::Block { handle, clones, cached_key } => {
                         let (res, mut store) = handle.join_finish();
+                        self.clear_active_restore_abort();
+                        if self.is_ephemeral_revoked() {
+                            drop(store);
+                            self.close_ro_clones(clones);
+                            self.clear_ro_clones();
+                            return Err(HandleErr::Revoked);
+                        }
                         if res.is_ok()
                             && let Some(key) = cached_key
                             && let Some(cached) = self.ro_clones.get_mut(&key)
@@ -2078,17 +2375,19 @@ impl Conn {
         }
         self.auth_attempted = true;
         let now = Instant::now();
-        let (nonce, budget_ok, role) = {
+        let (nonce, budget_ok, auth_kind) = {
             let mut auth = self.srv.auth.lock().unwrap();
             let nonce = auth.take_challenge(self.conn_id, now);
             let budget_ok = auth.take_op_budget(now);
             let pk = Ed25519PublicKey(pubkey);
-            let role = if valid_name(&client) {
+            let auth_kind = if valid_name(&client) {
                 self.srv.client_keys.get(&client).and_then(|ck| {
                     if ck.read_write.contains(&pk) {
-                        Some(Role::ReadWrite)
-                    } else if ck.recovery.contains(&pk) || auth.has_restore_token(&client, pk, now) {
-                        Some(Role::RestoreOnly)
+                        Some((Role::ReadWrite, None))
+                    } else if ck.recovery.contains(&pk) {
+                        Some((Role::RestoreOnly, None))
+                    } else if auth.has_restore_token(&client, pk, now) {
+                        Some((Role::RestoreOnly, Some(auth.revoke_epoch(&client))))
                     } else {
                         None
                     }
@@ -2096,7 +2395,7 @@ impl Conn {
             } else {
                 None
             };
-            (nonce, budget_ok, role)
+            (nonce, budget_ok, auth_kind)
         };
         if version != PROTOCOL_VERSION {
             return one(ZResp::Reject { reason: RejectReason::UnsupportedVersion });
@@ -2108,7 +2407,7 @@ impl Conn {
             log::warn!("client {client:?}: challenge expired or missing");
             return one(ZResp::Reject { reason: RejectReason::AuthFailed });
         };
-        let Some(role) = role else {
+        let Some((role, ephemeral_epoch)) = auth_kind else {
             log::warn!("client {client:?} failed authentication: unrecognized client or key");
             return one(ZResp::Reject { reason: RejectReason::AuthFailed });
         };
@@ -2134,10 +2433,45 @@ impl Conn {
             );
             return one(ZResp::Reject { reason: RejectReason::Overloaded });
         };
+        let ephemeral = if let Some(epoch) = ephemeral_epoch {
+            let sock_fd = match self.sock.as_fd().try_clone_to_owned() {
+                Ok(fd) => fd,
+                Err(e) => {
+                    log::warn!("client {client} rejected: duplicating IPC socket fd failed: {e}");
+                    return one(ZResp::Reject { reason: RejectReason::Internal });
+                }
+            };
+            let handle = Arc::new(EphemeralSessionHandle {
+                client: client.clone(),
+                epoch,
+                revoked: Arc::new(AtomicBool::new(false)),
+                sock_fd,
+                abort_slot: Mutex::new(EphemeralAbortSlot { revoked: false, restore: None }),
+            });
+            // Re-check revoke_epoch and register under the same auth lock so a concurrent
+            // RevokeRestoreTokens cannot slip between token validation and session registration.
+            let registered = {
+                let auth = self.srv.auth.lock().unwrap();
+                if auth.revoke_epoch(&client) == epoch {
+                    self.srv.ephemeral_sessions.lock().unwrap().insert(self.conn_id, Arc::clone(&handle));
+                    true
+                } else {
+                    false
+                }
+            };
+            if !registered {
+                log::warn!("client {client} failed authentication: restore token revoked during handshake");
+                return one(ZResp::Reject { reason: RejectReason::AuthFailed });
+            }
+            Some(EphemeralSessionGuard { sessions: self.srv.ephemeral_sessions.clone(), conn_id: self.conn_id, handle })
+        } else {
+            None
+        };
         // Release the pre-auth permit before replying so netd can admit a new handshake immediately.
         self.preauth_permit = None;
         self.auth_permit = Some(auth_permit);
         self.client_conn = Some(client_conn);
+        self.ephemeral = ephemeral;
         log::info!("client {client} authenticated ({role:?})");
         self.authed = Some((client, role));
         one(ZResp::Authenticated { version: PROTOCOL_VERSION, role })
@@ -3432,37 +3766,40 @@ impl Conn {
     fn start_block_restore(&mut self, slot: Slot, origin_to: &str, origin_from: Option<&str>) -> HandleResult {
         // Release any connection-cached HashRange/Ranges RO clones before opening full/delta clones.
         self.clear_ro_clones();
-        let zfs = &*self.srv.zfs;
-        let mount = &self.srv.mount;
-        let clones_root = self.srv.cfg.clones_root();
-        // Declare guards before their BlockStores so stores drop strictly before unmount on error.
-        let to_guard = RoCloneGuard::create(zfs, mount, &clones_root, CloneOwner::Zfsd, origin_to)
-            .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
-        let to_store = BlockStore::open_at(to_guard.dir_fd(), true, None)
-            .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
-        let from_guard = match origin_from {
-            None => None,
-            Some(of) => Some(
-                RoCloneGuard::create(zfs, mount, &clones_root, CloneOwner::Zfsd, of)
-                    .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?,
-            ),
+        let (size_bytes, block_size, handle, pipe_r, clones) = {
+            let zfs = &*self.srv.zfs;
+            let mount = &self.srv.mount;
+            let clones_root = self.srv.cfg.clones_root();
+            // Declare guards before their BlockStores so stores drop strictly before unmount on error.
+            let to_guard = RoCloneGuard::create(zfs, mount, &clones_root, CloneOwner::Zfsd, origin_to)
+                .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
+            let to_store = BlockStore::open_at(to_guard.dir_fd(), true, None)
+                .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
+            let from_guard = match origin_from {
+                None => None,
+                Some(of) => Some(
+                    RoCloneGuard::create(zfs, mount, &clones_root, CloneOwner::Zfsd, of)
+                        .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?,
+                ),
+            };
+            let plan = match &from_guard {
+                None => BlockReadPlan::Full,
+                Some(fg) => BlockReadPlan::Delta(
+                    BlockStore::open_at(fg.dir_fd(), true, None)
+                        .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?,
+                ),
+            };
+            let size_bytes = to_store.logical_size();
+            let block_size = to_store.block_size();
+            let (handle, pipe_r) =
+                BlockReaderHandle::spawn(to_store, plan).map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
+            let mut clones = vec![to_guard.into_inner()];
+            if let Some(fg) = from_guard {
+                clones.push(fg.into_inner());
+            }
+            (size_bytes, block_size, handle, pipe_r, clones)
         };
-        let plan = match &from_guard {
-            None => BlockReadPlan::Full,
-            Some(fg) => BlockReadPlan::Delta(
-                BlockStore::open_at(fg.dir_fd(), true, None)
-                    .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?,
-            ),
-        };
-        let size_bytes = to_store.logical_size();
-        let block_size = to_store.block_size();
-        let (handle, pipe_r) =
-            BlockReaderHandle::spawn(to_store, plan).map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
-        let mut clones = vec![to_guard.into_inner()];
-        if let Some(fg) = from_guard {
-            clones.push(fg.into_inner());
-        }
-        self.restore = Some(Restore { _slot: slot, job: RestoreJob::Block { handle, clones, cached_key: None } });
+        let pipe_r = self.install_restore(slot, RestoreJob::Block { handle, clones, cached_key: None }, pipe_r)?;
         Ok(vec![(ZResp::BlockRestoreReady { size_bytes, block_size }, Some(pipe_r))])
     }
 
@@ -3519,8 +3856,11 @@ impl Conn {
         let block_size = to_store.block_size();
         let (handle, pipe_r) = BlockReaderHandle::spawn(to_store, BlockReadPlan::Ranges(ranges))
             .map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
-        self.restore =
-            Some(Restore { _slot: slot, job: RestoreJob::Block { handle, clones: Vec::new(), cached_key: Some(key) } });
+        let pipe_r = self.install_restore(
+            slot,
+            RestoreJob::Block { handle, clones: Vec::new(), cached_key: Some(key) },
+            pipe_r,
+        )?;
         Ok(vec![(ZResp::BlockRestoreReady { size_bytes, block_size }, Some(pipe_r))])
     }
 
@@ -3564,7 +3904,7 @@ impl Conn {
                         Ok(j) => j,
                         Err(e) => return err(ErrorCode::Internal, e.to_string()),
                     };
-                self.restore = Some(Restore { _slot: slot, job: RestoreJob::Zfs(job) });
+                let r = self.install_restore(slot, RestoreJob::Zfs(Arc::new(Mutex::new(Some(job)))), r)?;
                 Ok(vec![(ZResp::RestoreReady { raw }, Some(r))])
             }
             LocatedSource::Block(set) => {
@@ -4478,6 +4818,7 @@ mod tests {
         let call = |conn: &mut Conn, req: ZReq| -> (ZResp, Option<OwnedFd>) {
             let mut replies = match conn.handle(req, Vec::new()) {
                 Ok(r) | Err(HandleErr::Reply(r)) => r,
+                Err(HandleErr::Revoked) => panic!("unexpected revoke"),
                 Err(HandleErr::Fatal(m)) => panic!("unexpected fatal: {m}"),
             };
             assert_eq!(replies.len(), 1);
@@ -4656,6 +4997,7 @@ mod tests {
         let call = |conn: &mut Conn, req: ZReq| -> (ZResp, Option<OwnedFd>) {
             let mut replies = match conn.handle(req, Vec::new()) {
                 Ok(r) | Err(HandleErr::Reply(r)) => r,
+                Err(HandleErr::Revoked) => panic!("unexpected revoke"),
                 Err(HandleErr::Fatal(m)) => panic!("unexpected fatal: {m}"),
             };
             assert_eq!(replies.len(), 1);
@@ -5847,5 +6189,413 @@ mod tests {
         assert!(multi_one.acquire("other", "b0").is_none());
         drop(only);
         assert!(multi_one.acquire("other", "b0").is_some());
+    }
+
+    fn admin_rpc(srv: &Arc<Server>, req: &ZReq) -> ZResp {
+        let (cli, srv_sock) = LocalSock::pair().unwrap();
+        let s = srv.clone();
+        let t = std::thread::spawn(move || handle_admin_conn(&s, &srv_sock).unwrap());
+        let resp = rpc(&cli, req);
+        drop(cli);
+        t.join().unwrap();
+        resp
+    }
+
+    #[test]
+    fn ephemeral_restore_token_revocation_terminates_live_sessions_and_isolates_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let z = Arc::new(Fake::open(dir.path().join("zfs")).unwrap());
+        z.create_pool("tank").unwrap();
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/_clones", &[]).unwrap();
+        for client in ["client_a", "client_b"] {
+            for ds in [
+                format!("tank/strata/{client}"),
+                format!("tank/strata/{client}/ds"),
+                format!("tank/strata/{client}/blk"),
+            ] {
+                z.create(&ds, &[]).unwrap();
+            }
+        }
+        let a_rw = Ed25519Seed::generate();
+        let a_rec = Ed25519Seed::generate();
+        let b_rw = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "serverDir": dir.path().join("server"),
+            "clients": {
+                "client_a": {
+                    "publicKeys": [a_rw.public_key().encode()],
+                    "recoveryPublicKeys": [a_rec.public_key().encode()]
+                },
+                "client_b": {
+                    "publicKeys": [b_rw.public_key().encode()]
+                }
+            }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+        let srv = Server::new(cfg, z, Ed25519Seed::generate(), ckeys);
+
+        let tok_a1 = Ed25519Seed::generate();
+        let tok_b = Ed25519Seed::generate();
+        assert_eq!(
+            admin_rpc(
+                &srv,
+                &ZReq::RegisterRestoreToken { client: "client_a".into(), pubkey: tok_a1.public_key().0, ttl_secs: 600 },
+            ),
+            ZResp::Ok
+        );
+        assert_eq!(
+            admin_rpc(
+                &srv,
+                &ZReq::RegisterRestoreToken { client: "client_b".into(), pubkey: tok_b.public_key().0, ttl_secs: 600 },
+            ),
+            ZResp::Ok
+        );
+
+        let (eph_a1, eph_a1_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&eph_a1, "client_a", &tok_a1),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+        let (static_a, static_a_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&static_a, "client_a", &a_rec),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+        let (eph_b, eph_b_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&eph_b, "client_b", &tok_b),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+
+        assert_eq!(rpc(&eph_a1, &ZReq::ListSources), ZResp::ListEnd);
+        assert_eq!(rpc(&static_a, &ZReq::ListSources), ZResp::ListEnd);
+        assert_eq!(rpc(&eph_b, &ZReq::ListSources), ZResp::ListEnd);
+        assert_eq!(srv.ephemeral_sessions.lock().unwrap().len(), 2, "static recovery session must not be tracked");
+
+        // Revoking client_a immediately wakes and terminates the idle ephemeral session.
+        let t0 = Instant::now();
+        assert_eq!(admin_rpc(&srv, &ZReq::RevokeRestoreTokens { client: "client_a".into() }), ZResp::Ok);
+        eph_a1_t.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "idle ephemeral session took {:?}", t0.elapsed());
+        assert!(matches!(eph_a1.recv(), Ok(None) | Err(_)));
+        drop(eph_a1);
+
+        // Static recoveryPublicKeys session for client_a and ephemeral session for client_b keep working.
+        assert_eq!(rpc(&static_a, &ZReq::ListSources), ZResp::ListEnd);
+        assert_eq!(rpc(&eph_b, &ZReq::ListSources), ZResp::ListEnd);
+
+        // Re-authenticating with the revoked token fails.
+        let (retry, retry_t) = spawn_conn(&srv);
+        assert_eq!(auth_on_sock(&retry, "client_a", &tok_a1), ZResp::Reject { reason: RejectReason::AuthFailed });
+        drop(retry);
+        retry_t.join().unwrap();
+
+        // Register a fresh token at the new epoch; test direct epoch-mismatch Forbidden reply on RPC.
+        let tok_a2 = Ed25519Seed::generate();
+        assert_eq!(
+            admin_rpc(
+                &srv,
+                &ZReq::RegisterRestoreToken { client: "client_a".into(), pubkey: tok_a2.public_key().0, ttl_secs: 600 },
+            ),
+            ZResp::Ok
+        );
+        let (eph_a2, eph_a2_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&eph_a2, "client_a", &tok_a2),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+        assert_eq!(rpc(&eph_a2, &ZReq::ListSources), ZResp::ListEnd);
+        // Bump epoch without shutting down the socket first to exercise Conn::handle's Forbidden path.
+        srv.auth.lock().unwrap().revoke_restore_tokens("client_a");
+        let resp = rpc(&eph_a2, &ZReq::ListSources);
+        assert!(
+            matches!(resp, ZResp::Error { code: ErrorCode::Forbidden, ref message } if message.contains("revoked")),
+            "expected Forbidden revoked error, got {resp:?}"
+        );
+        eph_a2_t.join().unwrap();
+        drop(eph_a2);
+
+        // Live ephemeral sessions survive natural token TTL expiry (long WinRE restores), yet explicit
+        // revocation after expiry still advances the epoch and terminates the session immediately.
+        let tok_a3 = Ed25519Seed::generate();
+        assert_eq!(
+            admin_rpc(
+                &srv,
+                &ZReq::RegisterRestoreToken { client: "client_a".into(), pubkey: tok_a3.public_key().0, ttl_secs: 1 },
+            ),
+            ZResp::Ok
+        );
+        let (eph_a3, eph_a3_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&eph_a3, "client_a", &tok_a3),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+        // Prune the now-expired token from AuthStore without sleeping.
+        assert!(!srv.auth.lock().unwrap().has_restore_token(
+            "client_a",
+            tok_a3.public_key(),
+            Instant::now() + Duration::from_secs(10),
+        ));
+        assert_eq!(rpc(&eph_a3, &ZReq::ListSources), ZResp::ListEnd);
+        let t1 = Instant::now();
+        assert_eq!(admin_rpc(&srv, &ZReq::RevokeRestoreTokens { client: "client_a".into() }), ZResp::Ok);
+        eph_a3_t.join().unwrap();
+        assert!(t1.elapsed() < Duration::from_secs(2), "post-expiry revoke stalled: {:?}", t1.elapsed());
+        drop(eph_a3);
+
+        // Static client_a recovery and client_b ephemeral remain healthy; closing releases all map entries.
+        assert_eq!(rpc(&static_a, &ZReq::ListSources), ZResp::ListEnd);
+        assert_eq!(rpc(&eph_b, &ZReq::ListSources), ZResp::ListEnd);
+        drop((static_a, eph_b));
+        static_a_t.join().unwrap();
+        eph_b_t.join().unwrap();
+        assert!(srv.ephemeral_sessions.lock().unwrap().is_empty(), "ephemeral_sessions leaked entries");
+    }
+
+    #[test]
+    fn ephemeral_restore_token_revocation_aborts_inflight_block_and_zfs_restores() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicU32;
+
+        struct ChildSendZfs {
+            inner: Fake,
+            child_pid: Arc<AtomicU32>,
+        }
+
+        impl ZfsWrap for ChildSendZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
+            }
+
+            fn send(
+                &self,
+                _snap: &str,
+                _from: Option<&str>,
+                _flags: SendFlags,
+                _resume: Option<(u64, u64)>,
+                out: OwnedFd,
+            ) -> strata_zfs::Result<Job> {
+                let mut child = Command::new("sleep")
+                    .arg("60")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(out))
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                self.child_pid.store(child.id(), Ordering::Release);
+                let mut err = child.stderr.take().unwrap();
+                let stderr = std::thread::spawn(move || {
+                    let mut s = String::new();
+                    let _ = err.read_to_string(&mut s);
+                    s
+                });
+                Ok(Job::Child { child: Some(child), what: "sleep".into(), stderr: Some(stderr) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::open(dir.path().join("zfs")).unwrap();
+        fake.create_pool("tank").unwrap();
+        let child_pid = Arc::new(AtomicU32::new(0));
+        let z = Arc::new(WrappedZfs(ChildSendZfs { inner: fake, child_pid: child_pid.clone() }));
+
+        z.create("tank/strata", &[]).unwrap();
+        z.create("tank/strata/_clones", &[]).unwrap();
+        for client in ["client_a", "client_b"] {
+            for ds in [
+                format!("tank/strata/{client}"),
+                format!("tank/strata/{client}/ds"),
+                format!("tank/strata/{client}/blk"),
+            ] {
+                z.create(&ds, &[]).unwrap();
+            }
+        }
+
+        let s1 = server_snapshot_name(1_700_000_000, 1);
+        let bs = strata_blockio::hash::DEFAULT_BLOCK_SIZE;
+        let bs_u = bs as usize;
+
+        // Seed 24 x 64 KiB = 1.5 MiB on client_a/vol1 so BlockReaderHandle fills the 1 MiB pipe
+        // and blocks mid-stream until cancelled.
+        let seed_blk = |client: &str, name: &str, blocks: usize, byte: u8| {
+            let ds = format!("tank/strata/{client}/blk/{name}");
+            z.create(&ds, &[]).unwrap();
+            let dir_p = z.dataset_dir(&ds).unwrap();
+            let total = (blocks * bs_u) as u64;
+            let mut st = BlockStore::open_path(&dir_p, false, Some((total, bs))).unwrap();
+            let blk = vec![byte; bs_u];
+            let h = strata_blockio::hash::canonical_hash(&blk);
+            for i in 0..blocks {
+                st.write_extent((i * bs_u) as u64, &blk, &[h]).unwrap();
+            }
+            st.checkpoint().unwrap();
+            st.set_writable(false).unwrap();
+            drop(st);
+            z.snapshot(&[full(&ds, &s1)], &[(PROP_GEN, "1"), (PROP_SOURCE, name)]).unwrap();
+        };
+        seed_blk("client_a", "vol1", 24, 0xA1);
+        seed_blk("client_a", "vol2", 1, 0xA2);
+        seed_blk("client_b", "volb", 1, 0xB1);
+
+        // Seed a dataset source for client_a to exercise killable Job::Child ZFS restore.
+        z.create("tank/strata/client_a/ds/home", &[]).unwrap();
+        z.snapshot(&[full("tank/strata/client_a/ds/home", &s1)], &[(PROP_GEN, "1"), (PROP_SOURCE, "home")]).unwrap();
+
+        let a_rw = Ed25519Seed::generate();
+        let a_rec = Ed25519Seed::generate();
+        let b_rw = Ed25519Seed::generate();
+        let cfg: ServerConfig = serde_json::from_value(serde_json::json!({
+            "pool": "tank",
+            "maxSessions": 8,
+            "serverDir": dir.path().join("server"),
+            "clients": {
+                "client_a": {
+                    "publicKeys": [a_rw.public_key().encode()],
+                    "recoveryPublicKeys": [a_rec.public_key().encode()]
+                },
+                "client_b": {
+                    "publicKeys": [b_rw.public_key().encode()]
+                }
+            }
+        }))
+        .unwrap();
+        let ckeys = cfg.client_keys().unwrap();
+        let srv = Server::new(cfg, z, Ed25519Seed::generate(), ckeys);
+
+        let tok_a = Ed25519Seed::generate();
+        let tok_b = Ed25519Seed::generate();
+        assert_eq!(
+            admin_rpc(
+                &srv,
+                &ZReq::RegisterRestoreToken { client: "client_a".into(), pubkey: tok_a.public_key().0, ttl_secs: 600 },
+            ),
+            ZResp::Ok
+        );
+        assert_eq!(
+            admin_rpc(
+                &srv,
+                &ZReq::RegisterRestoreToken { client: "client_b".into(), pubkey: tok_b.public_key().0, ttl_secs: 600 },
+            ),
+            ZResp::Ok
+        );
+
+        // Start 4 concurrent restores: client_a ephemeral block + ZFS, client_a static recovery block,
+        // and client_b ephemeral block.
+        let (eph_a_blk, eph_a_blk_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&eph_a_blk, "client_a", &tok_a),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+        eph_a_blk
+            .send(
+                &ZReq::BeginRestore { source: "vol1".into(), snapshot: s1.clone(), from: None }.encode().unwrap(),
+                &[],
+            )
+            .unwrap();
+        let rcv_a_blk = eph_a_blk.recv().unwrap().unwrap();
+        assert!(matches!(ZResp::decode(&rcv_a_blk.msg).unwrap(), ZResp::BlockRestoreReady { .. }));
+        let mut pipe_a_blk = std::fs::File::from(rcv_a_blk.fds.into_iter().next().unwrap());
+
+        let (eph_a_zfs, eph_a_zfs_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&eph_a_zfs, "client_a", &tok_a),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+        eph_a_zfs
+            .send(
+                &ZReq::BeginRestore { source: "home".into(), snapshot: s1.clone(), from: None }.encode().unwrap(),
+                &[],
+            )
+            .unwrap();
+        let rcv_a_zfs = eph_a_zfs.recv().unwrap().unwrap();
+        assert_eq!(ZResp::decode(&rcv_a_zfs.msg).unwrap(), ZResp::RestoreReady { raw: false });
+        let mut pipe_a_zfs = std::fs::File::from(rcv_a_zfs.fds.into_iter().next().unwrap());
+        let pid = child_pid.load(Ordering::Acquire);
+        assert_ne!(pid, 0);
+        assert!(std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok(), "restore child should be running");
+
+        let (static_a_blk, static_a_blk_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&static_a_blk, "client_a", &a_rec),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+        static_a_blk
+            .send(
+                &ZReq::BeginRestore { source: "vol2".into(), snapshot: s1.clone(), from: None }.encode().unwrap(),
+                &[],
+            )
+            .unwrap();
+        let rcv_static_a = static_a_blk.recv().unwrap().unwrap();
+        assert!(matches!(ZResp::decode(&rcv_static_a.msg).unwrap(), ZResp::BlockRestoreReady { .. }));
+        let mut pipe_static_a = std::fs::File::from(rcv_static_a.fds.into_iter().next().unwrap());
+
+        let (eph_b_blk, eph_b_blk_t) = spawn_conn(&srv);
+        assert_eq!(
+            auth_on_sock(&eph_b_blk, "client_b", &tok_b),
+            ZResp::Authenticated { version: 1, role: Role::RestoreOnly }
+        );
+        eph_b_blk
+            .send(
+                &ZReq::BeginRestore { source: "volb".into(), snapshot: s1.clone(), from: None }.encode().unwrap(),
+                &[],
+            )
+            .unwrap();
+        let rcv_b_blk = eph_b_blk.recv().unwrap().unwrap();
+        assert!(matches!(ZResp::decode(&rcv_b_blk.msg).unwrap(), ZResp::BlockRestoreReady { .. }));
+        let mut pipe_b_blk = std::fs::File::from(rcv_b_blk.fds.into_iter().next().unwrap());
+
+        // Revoke client_a: both in-flight ephemeral restores must abort and exit immediately even
+        // while the peer keeps sockets and pipes open.
+        let t0 = Instant::now();
+        assert_eq!(admin_rpc(&srv, &ZReq::RevokeRestoreTokens { client: "client_a".into() }), ZResp::Ok);
+        eph_a_blk_t.join().unwrap();
+        eph_a_zfs_t.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "in-flight revoke stalled: {:?}", t0.elapsed());
+
+        // Block restore stream was cut short before ReadOp::Done.
+        let mut saw_done = false;
+        while let Ok(Some(op)) = ReadOp::read_from(&mut pipe_a_blk) {
+            if matches!(op, ReadOp::Done) {
+                saw_done = true;
+                break;
+            }
+        }
+        assert!(!saw_done, "revoked block restore must not emit ReadOp::Done");
+
+        // ZFS restore child was SIGKILLed and reaped, closing pipe_w immediately.
+        let mut buf = [0u8; 16];
+        assert_eq!(pipe_a_zfs.read(&mut buf).unwrap(), 0);
+        assert!(std::fs::read_to_string(format!("/proc/{pid}/stat")).is_err(), "child pid {pid} was not reaped");
+        drop((eph_a_blk, pipe_a_blk, eph_a_zfs, pipe_a_zfs));
+
+        // Freed slots for client_a/vol1 and client_a/home; unaffected sessions still hold theirs.
+        {
+            let slots = srv.slots.lock().unwrap();
+            assert!(!slots.contains(&("client_a".into(), "vol1".into())));
+            assert!(!slots.contains(&("client_a".into(), "home".into())));
+        }
+
+        // Static recoveryPublicKeys restore for client_a and ephemeral restore for client_b complete cleanly.
+        for (sock, pipe) in [(&static_a_blk, &mut pipe_static_a), (&eph_b_blk, &mut pipe_b_blk)] {
+            let mut got_extent = false;
+            loop {
+                match ReadOp::read_from(pipe).unwrap().unwrap() {
+                    ReadOp::Extent { .. } => got_extent = true,
+                    ReadOp::Discard { .. } => {}
+                    ReadOp::Done => break,
+                }
+            }
+            assert!(got_extent);
+            assert_eq!(rpc(sock, &ZReq::RestoreStatus), ZResp::Ok);
+        }
+
+        drop((static_a_blk, pipe_static_a, eph_b_blk, pipe_b_blk));
+        static_a_blk_t.join().unwrap();
+        eph_b_blk_t.join().unwrap();
+        assert!(srv.zfs.children("tank/strata/_clones").unwrap().is_empty());
+        assert!(srv.ephemeral_sessions.lock().unwrap().is_empty());
     }
 }

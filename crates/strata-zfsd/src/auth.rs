@@ -57,6 +57,7 @@ pub struct AuthStore {
     pending: HashMap<u64, PendingChallenge>,
     budget: TokenBucket,
     restore_tokens: HashMap<String, Vec<EphemeralKey>>,
+    revoke_epochs: HashMap<String, u64>,
 }
 
 impl AuthStore {
@@ -65,6 +66,7 @@ impl AuthStore {
             pending: HashMap::new(),
             budget: TokenBucket::new(HANDSHAKE_BURST, HANDSHAKE_OPS_PER_SEC, now),
             restore_tokens: HashMap::new(),
+            revoke_epochs: HashMap::new(),
         }
     }
 
@@ -114,8 +116,17 @@ impl AuthStore {
         Ok(())
     }
 
-    pub fn revoke_restore_tokens(&mut self, client: &str) {
+    pub fn revoke_epoch(&self, client: &str) -> u64 {
+        self.revoke_epochs.get(client).copied().unwrap_or(0)
+    }
+
+    pub fn revoke_restore_tokens(&mut self, client: &str) -> u64 {
         self.restore_tokens.remove(client);
+        // Increment even when restore_tokens was already empty or expired so already-authenticated
+        // ephemeral sessions for this client are still invalidated.
+        let epoch = self.revoke_epochs.entry(client.to_string()).or_insert(0);
+        *epoch = epoch.checked_add(1).expect("restore-token revoke epoch overflow");
+        *epoch
     }
 
     pub fn has_restore_token(&mut self, client: &str, pubkey: Ed25519PublicKey, now: Instant) -> bool {
@@ -155,6 +166,8 @@ mod tests {
     fn restore_token_cap_expiry_and_revoke() {
         let t0 = Instant::now();
         let mut store = AuthStore::new(t0);
+        assert_eq!(store.revoke_epoch("nas"), 0);
+        assert_eq!(store.revoke_epoch("other"), 0);
         let mut pks = Vec::new();
         for _ in 0..MAX_RESTORE_TOKENS_PER_CLIENT {
             let pk = Ed25519Seed::generate().public_key();
@@ -168,7 +181,13 @@ mod tests {
         // Expired entries cleared; new registration succeeds.
         store.register_restore_token("nas", extra, Duration::from_secs(60), t0 + Duration::from_secs(61)).unwrap();
         assert!(store.has_restore_token("nas", extra, t0 + Duration::from_secs(62)));
-        store.revoke_restore_tokens("nas");
+        assert_eq!(store.revoke_restore_tokens("nas"), 1);
+        assert_eq!(store.revoke_epoch("nas"), 1);
+        assert_eq!(store.revoke_epoch("other"), 0);
         assert!(!store.has_restore_token("nas", extra, t0 + Duration::from_secs(62)));
+        // Revoking again with no active tokens still advances the client's epoch.
+        assert_eq!(store.revoke_restore_tokens("nas"), 2);
+        assert_eq!(store.revoke_epoch("nas"), 2);
+        assert_eq!(store.revoke_epoch("other"), 0);
     }
 }
