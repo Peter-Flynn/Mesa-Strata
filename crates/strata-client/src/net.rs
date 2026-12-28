@@ -1134,7 +1134,7 @@ mod tests {
         let (pipe_r, pipe_w) = strata_zfs::pipe().unwrap();
         let srv_thread = std::thread::spawn(move || {
             assert!(matches!(srv_sess.reader.recv().unwrap(), Msg::Commit { generation: 1, .. }));
-            srv_sess.writer.send_now(&Msg::Committed { snapshot: "s1".into() }).unwrap();
+            srv_sess.writer.send_now(&Msg::Committed { snapshot: "strata-20260101T000000Z-g1".into() }).unwrap();
             let _ = srv_sess.close();
         });
         let worker = std::thread::spawn(move || serve_block_write(&local_net, &mut cli_sess, File::from(pipe_r)));
@@ -1144,7 +1144,7 @@ mod tests {
         let net = NetClient::new(local_ctl);
         assert_eq!(
             net.call(&CReq::BlockCommit { generation: 1, interval_secs: None }).unwrap(),
-            CResp::Committed { snapshot: "s1".into() }
+            CResp::Committed { snapshot: "strata-20260101T000000Z-g1".into() }
         );
         assert!(worker.join().unwrap().unwrap());
         srv_thread.join().unwrap();

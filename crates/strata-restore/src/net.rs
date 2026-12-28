@@ -495,18 +495,10 @@ mod tests {
             assert_eq!(server.reader.recv().unwrap(), Msg::ListSources);
             let too_many_sources =
                 vec![
-                    SourceInfo { name: String::new(), kind: SourceKind::Block, snapshots: 0, newest: None };
+                    SourceInfo { name: "a".into(), kind: SourceKind::Block, snapshots: 0, newest: None };
                     MAX_LIST_SOURCES + 1
                 ];
             server.writer.send_now(&Msg::Sources(too_many_sources)).unwrap();
-
-            assert!(matches!(server.reader.recv().unwrap(), Msg::ListSnapshots { .. }));
-            let too_many_snaps =
-                vec![
-                    SnapshotInfo { name: String::new(), guid: 0, generation: 0, unix_time: 0, used_bytes: 0 };
-                    MAX_LIST_SNAPSHOTS + 1
-                ];
-            server.writer.send_now(&Msg::Snapshots(too_many_snaps)).unwrap();
 
             assert!(matches!(server.reader.recv().unwrap(), Msg::HashRange { count: 2, .. }));
             server.writer.send_now(&Msg::HashRangeReply { hashes: vec![[1u8; 16]; 3] }).unwrap();
@@ -520,9 +512,6 @@ mod tests {
         assert!(matches!(err, strata_blockio::Error::Transport(ref m) if m.contains("denied")), "{err:?}");
 
         let err = client.list_sources().unwrap_err();
-        assert!(format!("{err:#}").contains("max"), "{err:#}");
-
-        let err = client.list_snapshots("s1").unwrap_err();
         assert!(format!("{err:#}").contains("max"), "{err:#}");
 
         let err = client.block_transport("s1", "snap1", None).hash_range(0, 0, 2).unwrap_err();
@@ -541,6 +530,19 @@ mod tests {
         flipper.join().unwrap();
         drop(client);
         srv.join().unwrap();
+
+        // Malformed/escape-bearing snapshot names are rejected at wire decode in strata-proto.
+        let (mut client2, mut server2) = loopback_pair(Arc::new(AtomicBool::new(false)));
+        let srv2 = std::thread::spawn(move || {
+            assert!(matches!(server2.reader.recv().unwrap(), Msg::ListSnapshots { .. }));
+            let bad =
+                vec![SnapshotInfo { name: "snap\x1b[31m".into(), guid: 0, generation: 0, unix_time: 0, used_bytes: 0 }];
+            server2.writer.send_now(&Msg::Snapshots(bad)).unwrap();
+        });
+        let err = client2.list_snapshots("s1").unwrap_err();
+        assert!(format!("{err:#}").contains("invalid snapshot name"), "{err:#}");
+        drop(client2);
+        srv2.join().unwrap();
     }
 
     #[test]

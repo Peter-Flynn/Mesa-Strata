@@ -33,10 +33,17 @@ pub fn parse_server_snapshot_name(name: &str) -> Option<u64> {
     if !stamp.bytes().enumerate().all(|(i, c)| i == 8 || i == 15 || c.is_ascii_digit()) {
         return None;
     }
-    if generation.is_empty() || !generation.bytes().all(|c| c.is_ascii_digit()) {
+    if generation.is_empty()
+        || (generation.len() > 1 && generation.starts_with('0'))
+        || !generation.bytes().all(|c| c.is_ascii_digit())
+    {
         return None;
     }
     generation.parse().ok()
+}
+
+pub fn valid_server_snapshot_name(name: &str) -> bool {
+    parse_server_snapshot_name(name).is_some()
 }
 
 pub fn unix_now() -> i64 {
@@ -141,8 +148,15 @@ mod tests {
         let n = server_snapshot_name(t, 42);
         assert_eq!(n, "strata-20261117T123456Z-g42");
         assert_eq!(parse_server_snapshot_name(&n), Some(42));
+        assert!(valid_server_snapshot_name(&n));
+        assert_eq!(parse_server_snapshot_name("strata-20261117T123456Z-g0"), Some(0));
+        assert_eq!(parse_server_snapshot_name("strata-99991231T235959Z-g18446744073709551615"), Some(u64::MAX));
         assert_eq!(parse_server_snapshot_name("strata-20261117T123456Z-g"), None);
+        assert_eq!(parse_server_snapshot_name("strata-20261117T123456Z-g01"), None);
+        assert_eq!(parse_server_snapshot_name(&format!("strata-20261117T123456Z-g{}1", "0".repeat(300))), None);
         assert_eq!(parse_server_snapshot_name("autosnap_2026"), None);
+        assert_eq!(parse_server_snapshot_name("@strata-20261117T123456Z-g1"), None);
+        assert_eq!(parse_server_snapshot_name("ckpt-1"), None);
         assert_eq!(utc_compact(0), "19700101T000000Z");
         assert_eq!(utc_compact(951_782_400), "20000229T000000Z");
     }

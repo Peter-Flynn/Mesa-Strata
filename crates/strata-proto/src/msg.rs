@@ -279,11 +279,66 @@ pub fn encode(msg: &Msg, out: &mut Vec<u8>) {
     *out = buf;
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Msg, postcard::Error> {
-    let (msg, rest) = postcard::take_from_bytes(bytes)?;
-    if !rest.is_empty() {
-        return Err(postcard::Error::DeserializeBadEncoding);
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DecodeError {
+    #[error("{0}")]
+    Postcard(#[from] postcard::Error),
+    #[error("{0}")]
+    Invalid(&'static str),
+}
+
+fn validate_decoded(msg: &mut Msg) -> Result<(), DecodeError> {
+    match msg {
+        Msg::Sources(sources) => {
+            for s in sources {
+                if !crate::names::valid_name(&s.name) {
+                    return Err(DecodeError::Invalid("invalid source name in Sources"));
+                }
+                if let Some(newest) = &s.newest
+                    && !crate::names::valid_server_snapshot_name(&newest.name)
+                {
+                    return Err(DecodeError::Invalid("invalid newest snapshot name in Sources"));
+                }
+            }
+        }
+        Msg::Snapshots(snaps) => {
+            for s in snaps {
+                if !crate::names::valid_server_snapshot_name(&s.name) {
+                    return Err(DecodeError::Invalid("invalid snapshot name in Snapshots"));
+                }
+            }
+        }
+        Msg::Ready { head: Some(head), .. } => {
+            if !crate::names::valid_server_snapshot_name(&head.name) {
+                return Err(DecodeError::Invalid("invalid head snapshot name in Ready"));
+            }
+        }
+        Msg::BlockHead { head: Some(head), .. } => {
+            if !crate::names::valid_server_snapshot_name(head) {
+                return Err(DecodeError::Invalid("invalid head snapshot name in BlockHead"));
+            }
+        }
+        Msg::Committed { snapshot } => {
+            if !crate::names::valid_server_snapshot_name(snapshot) {
+                return Err(DecodeError::Invalid("invalid snapshot name in Committed"));
+            }
+        }
+        Msg::Error { message, .. } => {
+            if let Cow::Owned(clean) = sanitize_terminal_str(message) {
+                *message = clean;
+            }
+        }
+        _ => {}
     }
+    Ok(())
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Msg, DecodeError> {
+    let (mut msg, rest) = postcard::take_from_bytes(bytes)?;
+    if !rest.is_empty() {
+        return Err(DecodeError::Postcard(postcard::Error::DeserializeBadEncoding));
+    }
+    validate_decoded(&mut msg)?;
     Ok(msg)
 }
 
@@ -403,13 +458,37 @@ mod tests {
             Msg::BlockRestoreReady { size_bytes: 1 << 20, block_size: 65_536 },
             Msg::Ready {
                 server_gen: 7,
-                head: Some(HeadRef { name: "strata-x-g7".into(), guid: 99 }),
+                head: Some(HeadRef { name: "strata-20260101T000000Z-g7".into(), guid: 99 }),
                 resume: Some(ResumePoint { fromguid: 1, toguid: 2, object: 3, offset: 4, raw: false }),
                 in_progress: true,
             },
             Msg::CheckBlockHead { source: "vm1".into() },
-            Msg::BlockHead { server_gen: 7, head: Some("strata-x-g7".into()), in_progress: false },
+            Msg::BlockHead { server_gen: 7, head: Some("strata-20260101T000000Z-g7".into()), in_progress: false },
             Msg::BlockHead { server_gen: 0, head: None, in_progress: false },
+            Msg::Sources(vec![
+                SourceInfo {
+                    name: "sys_disk-1".into(),
+                    kind: SourceKind::Disk,
+                    snapshots: 2,
+                    newest: Some(SnapshotInfo {
+                        name: "strata-20260101T000000Z-g2".into(),
+                        guid: 42,
+                        generation: 2,
+                        unix_time: 1_767_225_600,
+                        used_bytes: 4096,
+                    }),
+                },
+                SourceInfo { name: "empty".into(), kind: SourceKind::Block, snapshots: 0, newest: None },
+            ]),
+            Msg::Snapshots(vec![SnapshotInfo {
+                name: "strata-20260101T000000Z-g1".into(),
+                guid: 41,
+                generation: 1,
+                unix_time: 1_767_225_500,
+                used_bytes: 2048,
+            }]),
+            Msg::Committed { snapshot: "strata-20260101T000000Z-g3".into() },
+            Msg::Error { code: ErrorCode::Conflict, message: "source exists under both ds/ and blk/".into() },
             Msg::BeginBackup {
                 source: "sysdisk".into(),
                 kind: SourceKind::Disk,
@@ -474,7 +553,78 @@ mod tests {
         let mut with_trailing = buf[4..4 + len].to_vec();
         assert_eq!(decode(&with_trailing).unwrap(), Msg::ListSources);
         with_trailing.push(0);
-        assert_eq!(decode(&with_trailing).unwrap_err(), postcard::Error::DeserializeBadEncoding);
+        assert_eq!(decode(&with_trailing).unwrap_err(), DecodeError::Postcard(postcard::Error::DeserializeBadEncoding));
+    }
+
+    #[test]
+    fn decode_rejects_malformed_server_names_and_sanitizes_error_message() {
+        let roundtrip_raw = |msg: &Msg| -> Result<Msg, DecodeError> {
+            let mut buf = Vec::new();
+            encode(msg, &mut buf);
+            let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+            decode(&buf[4..4 + len])
+        };
+
+        let valid_snap = SnapshotInfo {
+            name: "strata-20260101T000000Z-g1".into(),
+            guid: 1,
+            generation: 1,
+            unix_time: 0,
+            used_bytes: 0,
+        };
+
+        for bad_src in ["", "_server", "BadCase", "a/b", "src\x1b[31m", "src\u{202E}", &"a".repeat(65)] {
+            let msg = Msg::Sources(vec![SourceInfo {
+                name: bad_src.into(),
+                kind: SourceKind::Block,
+                snapshots: 0,
+                newest: None,
+            }]);
+            assert!(matches!(roundtrip_raw(&msg), Err(DecodeError::Invalid(_))), "accepted bad source {bad_src:?}");
+        }
+
+        let leading_zero_bomb = format!("strata-20260101T000000Z-g{}1", "0".repeat(300));
+        for bad_snap in [
+            "",
+            "ckpt-1",
+            "autosnap_2026",
+            "@strata-20260101T000000Z-g1",
+            "strata-20260101T000000Z-g01",
+            leading_zero_bomb.as_str(),
+            "strata-20260101T000000Z-g1\x1b[2J",
+            "strata-20260101T000000Z-g1\u{202E}",
+        ] {
+            let bad_info = SnapshotInfo { name: bad_snap.into(), ..valid_snap.clone() };
+            for msg in [
+                Msg::Sources(vec![SourceInfo {
+                    name: "vm1".into(),
+                    kind: SourceKind::Block,
+                    snapshots: 1,
+                    newest: Some(bad_info.clone()),
+                }]),
+                Msg::Snapshots(vec![bad_info]),
+                Msg::Ready {
+                    server_gen: 1,
+                    head: Some(HeadRef { name: bad_snap.into(), guid: 1 }),
+                    resume: None,
+                    in_progress: false,
+                },
+                Msg::BlockHead { server_gen: 1, head: Some(bad_snap.into()), in_progress: false },
+                Msg::Committed { snapshot: bad_snap.into() },
+            ] {
+                assert!(matches!(roundtrip_raw(&msg), Err(DecodeError::Invalid(_))), "accepted bad snap {bad_snap:?}");
+            }
+        }
+
+        let decoded = roundtrip_raw(&Msg::Error {
+            code: ErrorCode::Internal,
+            message: "boom \x1b[31mred\x1b[0m\x1b]0;pwn\x07\r\n\u{009B}2J\u{202E}ok".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            decoded,
+            Msg::Error { code: ErrorCode::Internal, message: "boom ?[31mred?[0m?]0;pwn????2J?ok".into() }
+        );
     }
 
     #[test]
