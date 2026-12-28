@@ -53,6 +53,7 @@ enum State {
 #[derive(Clone, Copy, Debug)]
 struct ActiveObject {
     id: u64,
+    drr_type: u32,
     blksz: u64,
     maxblkid: u64,
     has_spill: bool,
@@ -537,6 +538,7 @@ impl Validator {
                 self.next_min_object = object + dn_slots as u64;
                 self.active_object = Some(ActiveObject {
                     id: object,
+                    drr_type,
                     blksz: blksz_u64,
                     maxblkid,
                     has_spill,
@@ -605,6 +607,9 @@ impl Validator {
                 let Some(active) = self.active_object.as_mut().filter(|a| a.id == object) else {
                     return invalid(format!("DRR_WRITE for object {object} without preceding DRR_OBJECT"));
                 };
+                if drr_type != active.drr_type {
+                    return invalid(format!("DRR_WRITE type {drr_type} != active object type {}", active.drr_type));
+                }
                 if !active.blksz.is_power_of_two() {
                     if offset != 0 || logical_size != active.blksz {
                         return invalid(format!(
@@ -2486,5 +2491,69 @@ mod tests {
         ));
         run(&make_raw_bonus(DMU_OT_SA, 0), allow.clone(), 128).unwrap();
         run(&make_raw_bonus(DMU_OTN_UINT64_METADATA, 8), allow, 128).unwrap();
+    }
+
+    #[test]
+    fn write_type_must_match_active_object_type() {
+        const DMU_OT_DIRECTORY_CONTENTS: u32 = 20;
+        const DMU_OT_ZVOL: u32 = 23;
+        const DMU_OTN_UINT8_METADATA: u32 = 0xc0;
+
+        let make = |raw_mode: bool, obj_type: u32, write_type: u32| {
+            let b = if raw_mode { raw_begin(true) } else { Begin::new(77, 0, "p/f@s") };
+            let mut w = StreamWriter::begin(Vec::new(), &b).unwrap();
+            if raw_mode {
+                write_object_range(&mut w, 0);
+            }
+            let mut o = [0u8; HEADER];
+            put_u32(&mut o, 0, DRR_OBJECT);
+            put_u64(&mut o, 8, 1);
+            put_u32(&mut o, 16, obj_type);
+            put_u32(&mut o, 20, DMU_OT_NONE);
+            put_u32(&mut o, 24, 4096);
+            o[34] = 1;
+            put_u64(&mut o, 40, 77);
+            if raw_mode {
+                o[48] = DN_MAX_INDBLKSHIFT;
+                o[49] = 1;
+                o[50] = 3;
+            }
+            w.raw_record(o, &[]).unwrap();
+
+            let mut wh = [0u8; HEADER];
+            put_u32(&mut wh, 0, DRR_WRITE);
+            put_u64(&mut wh, 8, 1);
+            put_u32(&mut wh, 16, write_type);
+            put_u64(&mut wh, 32, 4096);
+            put_u64(&mut wh, 40, 77);
+            if raw_mode {
+                wh[50] = ZIO_COMPRESS_OFF;
+                put_u64(&mut wh, 96, 4096);
+            }
+            w.raw_record(wh, &[0u8; 4096]).unwrap();
+            w.end().unwrap()
+        };
+
+        let allow = Expect { fromguid: 0, toguid: None, allow_raw: true };
+        for raw_mode in [false, true] {
+            let expect = if raw_mode { allow.clone() } else { ex(0) };
+            for ot in [DMU_OT_PLAIN_FILE_CONTENTS, DMU_OT_DIRECTORY_CONTENTS, DMU_OT_ZVOL] {
+                run(&make(raw_mode, ot, ot), expect.clone(), 256).unwrap();
+            }
+            for (obj_ot, write_ot) in [
+                (DMU_OT_PLAIN_FILE_CONTENTS, DMU_OT_DIRECTORY_CONTENTS),
+                (DMU_OT_DIRECTORY_CONTENTS, DMU_OT_PLAIN_FILE_CONTENTS),
+                (DMU_OT_PLAIN_FILE_CONTENTS, DMU_OT_ZVOL),
+                (DMU_OT_PLAIN_FILE_CONTENTS, DMU_OTN_UINT8_METADATA),
+            ] {
+                assert!(
+                    matches!(
+                        run(&make(raw_mode, obj_ot, write_ot), expect.clone(), 256),
+                        Err(StreamError::Invalid(m)) if m.contains("active object type")
+                    ),
+                    "raw={raw_mode} obj={obj_ot} write={write_ot}"
+                );
+            }
+        }
     }
 }

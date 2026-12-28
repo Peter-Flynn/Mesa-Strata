@@ -8,7 +8,8 @@
 //! zero remote-zero runs locally without network transfer, and request only differing non-zero
 //! block ranges while validating every received block against the snapshot manifest hashes.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,9 @@ const DELTA_WINDOW_GROUPS: u64 = (MAX_HASH_RANGE / GROUP_BLOCKS) as u64;
 // server restore pipe past `DEFAULT_IDLE_TIMEOUT` (15 min); chunk <= 1 GiB and keepalive every 5 min.
 const DEFER_DISCARD_THRESHOLD: u64 = 1024 * 1024 * 1024;
 const DISCARD_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+// Caps deferred discard tracking to 256 KiB (16,384 x 16 B) so a hostile sparse restore cannot OOM WinRE.
+// On overflow, evicting the smallest deferred hole bounds any inline zeroing to <= size_bytes / cap.
+const MAX_DEFERRED_DISCARDS: usize = 16_384;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BlockRestoreStats {
@@ -174,11 +178,39 @@ pub fn apply_discard<T: RestoreTarget + ?Sized>(
     Ok(n_blocks)
 }
 
+fn zero_range_chunked<T: RestoreTarget + ?Sized>(
+    target: &mut T,
+    off: u64,
+    len: u64,
+    chunk_max: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let mut cur = off;
+    let mut rem = len;
+    while rem > 0 {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(Error::Cancelled);
+        }
+        let step = rem.min(chunk_max);
+        target.zero_range(cur, step)?;
+        cur += step;
+        rem -= step;
+    }
+    Ok(())
+}
+
 pub fn restore_full<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
     transport: &mut X,
     target: &mut T,
 ) -> Result<BlockRestoreStats> {
-    restore_full_with_thresholds(transport, target, None, DEFER_DISCARD_THRESHOLD, DISCARD_KEEPALIVE_INTERVAL)
+    restore_full_with_thresholds(
+        transport,
+        target,
+        None,
+        DEFER_DISCARD_THRESHOLD,
+        DISCARD_KEEPALIVE_INTERVAL,
+        MAX_DEFERRED_DISCARDS,
+    )
 }
 
 fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget + ?Sized>(
@@ -187,6 +219,7 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
     cancel: Option<&AtomicBool>,
     defer_threshold: u64,
     keepalive_interval: Duration,
+    max_deferred_discards: usize,
 ) -> Result<BlockRestoreStats> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(Error::Cancelled);
@@ -194,7 +227,11 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
     let mut stats = BlockRestoreStats::default();
     let mut prepared = false;
     let mut next_offset = 0u64;
-    let mut deferred_discards: Vec<(u64, u64)> = Vec::new();
+    // Keep the active contiguous run in `pending_deferred` and finalized runs in a min-heap
+    // (`heap_cap = max - 1`) so total deferred storage never exceeds `max_deferred_discards` (256 KiB).
+    let heap_cap = max_deferred_discards.saturating_sub(1);
+    let mut deferred_heap: BinaryHeap<Reverse<(u64, u64)>> = BinaryHeap::new();
+    let mut pending_deferred: Option<(u64, u64)> = None;
 
     transport.stream_full(&mut |ev| match ev {
         RestoreEvent::Ready { size_bytes, block_size } => {
@@ -230,11 +267,34 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
                             "non-contiguous full restore discard at offset {offset}, expected {next_offset}"
                         )));
                     }
-                    if len >= defer_threshold {
+                    if max_deferred_discards > 0 && len >= defer_threshold {
                         let (_, n) = validate_discard(stats.size_bytes, stats.block_size, offset, len)?;
-                        match deferred_discards.last_mut() {
+                        match pending_deferred.as_mut() {
                             Some((last_off, last_len)) if *last_off + *last_len == offset => *last_len += len,
-                            _ => deferred_discards.push((offset, len)),
+                            _ => {
+                                if let Some((prev_off, prev_len)) = pending_deferred.replace((offset, len)) {
+                                    let evict = if heap_cap == 0 {
+                                        Some((prev_off, prev_len))
+                                    } else if deferred_heap.len() < heap_cap {
+                                        deferred_heap.push(Reverse((prev_len, prev_off)));
+                                        None
+                                    } else if deferred_heap
+                                        .peek()
+                                        .is_some_and(|&Reverse((min_len, _))| prev_len > min_len)
+                                    {
+                                        let Reverse((evict_len, evict_off)) = deferred_heap.pop().unwrap();
+                                        deferred_heap.push(Reverse((prev_len, prev_off)));
+                                        Some((evict_off, evict_len))
+                                    } else {
+                                        Some((prev_off, prev_len))
+                                    };
+                                    if let Some((evict_off, evict_len)) = evict {
+                                        let bs = u64::from(stats.block_size);
+                                        let chunk_max = (defer_threshold - (defer_threshold % bs)).max(bs);
+                                        zero_range_chunked(target, evict_off, evict_len, chunk_max, cancel)?;
+                                    }
+                                }
+                            }
                         }
                         next_offset += len;
                         stats.blocks_discarded += n;
@@ -262,11 +322,16 @@ fn restore_full_with_thresholds<X: RestoreTransport + ?Sized, T: RestoreTarget +
 
     // Stream ops are strictly contiguous and non-overlapping, so zeroing deferred large holes
     // after `stream_full` drains cannot overlap any `Extent` already written to `target`.
-    if !deferred_discards.is_empty() {
+    let mut deferred = deferred_heap.into_vec();
+    if let Some((off, len)) = pending_deferred.take() {
+        deferred.push(Reverse((len, off)));
+    }
+    if !deferred.is_empty() {
+        deferred.sort_unstable_by_key(|&Reverse((_, off))| off);
         let bs = u64::from(stats.block_size);
         let chunk_max = (defer_threshold - (defer_threshold % bs)).max(bs);
         let mut last_keepalive = Instant::now();
-        for (off, len) in deferred_discards {
+        for Reverse((len, off)) in deferred {
             let mut cur = off;
             let mut rem = len;
             while rem > 0 {
@@ -1316,7 +1381,9 @@ mod tests {
             cancel_on_zero: None,
             fail_on_zero: None,
         };
-        let stats = restore_full_with_thresholds(&mut tx, &mut tgt, None, threshold, Duration::ZERO).unwrap();
+        let stats =
+            restore_full_with_thresholds(&mut tx, &mut tgt, None, threshold, Duration::ZERO, MAX_DEFERRED_DISCARDS)
+                .unwrap();
         assert_eq!(tgt.mem.0, expected);
         assert_eq!(stats.blocks_written, 2);
         assert_eq!(stats.blocks_discarded, 2 + (hole1_len / u64::from(bs)) + hole2_len.div_ceil(u64::from(bs)));
@@ -1348,8 +1415,15 @@ mod tests {
             cancel_on_zero: None,
             fail_on_zero: None,
         };
-        restore_full_with_thresholds(&mut tx_quiet, &mut tgt_quiet, None, threshold, Duration::from_secs(3600))
-            .unwrap();
+        restore_full_with_thresholds(
+            &mut tx_quiet,
+            &mut tgt_quiet,
+            None,
+            threshold,
+            Duration::from_secs(3600),
+            MAX_DEFERRED_DISCARDS,
+        )
+        .unwrap();
         assert_eq!(tgt_quiet.mem.0, expected);
         assert!(!log_quiet.borrow().iter().any(|e| matches!(e, Trace::Keepalive(..))));
         assert_eq!(log_quiet.borrow().last(), Some(&Trace::Finish(total_size)));
@@ -1364,9 +1438,15 @@ mod tests {
             cancel_on_zero: Some((hole1_off, Rc::clone(&cancel))),
             fail_on_zero: None,
         };
-        let err =
-            restore_full_with_thresholds(&mut tx_cancel, &mut tgt_cancel, Some(&cancel), threshold, Duration::ZERO)
-                .unwrap_err();
+        let err = restore_full_with_thresholds(
+            &mut tx_cancel,
+            &mut tgt_cancel,
+            Some(&cancel),
+            threshold,
+            Duration::ZERO,
+            MAX_DEFERRED_DISCARDS,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Cancelled), "{err:?}");
         assert_eq!(
             *log_cancel.borrow(),
@@ -1388,9 +1468,106 @@ mod tests {
             cancel_on_zero: None,
             fail_on_zero: Some(hole1_off + threshold),
         };
-        let err = restore_full_with_thresholds(&mut tx_err, &mut tgt_err, None, threshold, Duration::from_secs(3600))
-            .unwrap_err();
+        let err = restore_full_with_thresholds(
+            &mut tx_err,
+            &mut tgt_err,
+            None,
+            threshold,
+            Duration::from_secs(3600),
+            MAX_DEFERRED_DISCARDS,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Io(_)), "{err:?}");
         assert!(!log_err.borrow().iter().any(|e| matches!(e, Trace::Finish(_))));
+
+        // (e) Bounded deferred cap (max = 2): coalesces contiguous runs at cap, evicts the
+        // smallest finalized hole inline in <= threshold chunks while keeping larger holes deferred,
+        // drains remaining deferred holes in ascending offset order, and honors cancel during eviction.
+        let z_blk = vec![0u8; bs_u];
+        let b1 = vec![0x33u8; bs_u];
+        let b2 = vec![0x44u8; bs_u];
+        let d1_off = 0u64;
+        let d1_len = threshold; // 128 KiB (smallest -> evicted first)
+        let e1_off = d1_off + d1_len;
+        let d2_off = e1_off + u64::from(bs);
+        let d2_len = 2 * threshold; // 256 KiB (evicted second in 2 chunks)
+        let e2_off = d2_off + d2_len;
+        let d3_off = e2_off + u64::from(bs);
+        let d3_len_a = 3 * threshold; // 384 KiB + contiguous 128 KiB -> 512 KiB (kept deferred!)
+        let d3_len_b = threshold;
+        let e3_off = d3_off + d3_len_a + d3_len_b;
+        let d4_off = e3_off + u64::from(bs);
+        let d4_len = threshold; // 128 KiB (remains in pending_deferred until post-stream)
+        let cap_total = d4_off + d4_len;
+
+        let make_cap_ops = || {
+            vec![
+                ReadOp::Discard { offset: d1_off, len: d1_len },
+                ReadOp::Extent { offset: e1_off, hashes: vec![HASH_ZERO], data: z_blk.clone() },
+                ReadOp::Discard { offset: d2_off, len: d2_len },
+                ReadOp::Extent { offset: e2_off, hashes: vec![canonical_hash(&b1)], data: b1.clone() },
+                ReadOp::Discard { offset: d3_off, len: d3_len_a },
+                ReadOp::Discard { offset: d3_off + d3_len_a, len: d3_len_b },
+                ReadOp::Extent { offset: e3_off, hashes: vec![canonical_hash(&b2)], data: b2.clone() },
+                ReadOp::Discard { offset: d4_off, len: d4_len },
+            ]
+        };
+        let mut cap_expected = vec![0u8; cap_total as usize];
+        cap_expected[e2_off as usize..e2_off as usize + bs_u].copy_from_slice(&b1);
+        cap_expected[e3_off as usize..e3_off as usize + bs_u].copy_from_slice(&b2);
+
+        let log_cap = Rc::new(RefCell::new(Vec::new()));
+        let mut tx_cap = TracingTransport { size: cap_total, bs, ops: make_cap_ops(), log: Rc::clone(&log_cap) };
+        let mut tgt_cap = TracingTarget {
+            mem: MemTarget(vec![0xCC; cap_total as usize]),
+            log: Rc::clone(&log_cap),
+            cancel_on_zero: None,
+            fail_on_zero: None,
+        };
+        let cap_stats =
+            restore_full_with_thresholds(&mut tx_cap, &mut tgt_cap, None, threshold, Duration::from_secs(3600), 2)
+                .unwrap();
+        assert_eq!(tgt_cap.mem.0, cap_expected);
+        assert_eq!(cap_stats.blocks_written, 3);
+        assert_eq!(cap_stats.blocks_discarded, (d1_len + d2_len + d3_len_a + d3_len_b + d4_len) / u64::from(bs));
+        assert_eq!(
+            *log_cap.borrow(),
+            vec![
+                Trace::Zero(e1_off, u64::from(bs)),
+                Trace::Write(e2_off, bs_u),
+                Trace::Zero(d1_off, threshold),
+                Trace::Write(e3_off, bs_u),
+                Trace::Zero(d2_off, threshold),
+                Trace::Zero(d2_off + threshold, threshold),
+                Trace::StreamDone,
+                Trace::Zero(d3_off, threshold),
+                Trace::Zero(d3_off + threshold, threshold),
+                Trace::Zero(d3_off + 2 * threshold, threshold),
+                Trace::Zero(d3_off + 3 * threshold, threshold),
+                Trace::Zero(d4_off, threshold),
+                Trace::Finish(cap_total),
+            ]
+        );
+
+        let cancel_evict = Rc::new(AtomicBool::new(false));
+        let log_ce = Rc::new(RefCell::new(Vec::new()));
+        let mut tx_ce = TracingTransport { size: cap_total, bs, ops: make_cap_ops(), log: Rc::clone(&log_ce) };
+        let mut tgt_ce = TracingTarget {
+            mem: MemTarget(vec![0xCC; cap_total as usize]),
+            log: Rc::clone(&log_ce),
+            cancel_on_zero: Some((d2_off, Rc::clone(&cancel_evict))),
+            fail_on_zero: None,
+        };
+        let err = restore_full_with_thresholds(
+            &mut tx_ce,
+            &mut tgt_ce,
+            Some(&cancel_evict),
+            threshold,
+            Duration::from_secs(3600),
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert!(!log_ce.borrow().iter().any(|e| matches!(e, Trace::StreamDone | Trace::Finish(_))));
     }
 }
