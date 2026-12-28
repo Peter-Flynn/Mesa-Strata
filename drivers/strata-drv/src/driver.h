@@ -24,12 +24,16 @@
  *     or StateLock.
  *   - g_Global.VolumeListLock is a leaf lock protecting VolumeList (sorted by ascending
  *     InstanceId) and AttachedVolumeCount. VolumeListLock is NEVER held while acquiring
- *     StoreLock, vol->ReconcileLock, vol->StateLock, or calling StrataDrainWritePath(); callers
- *     WdfObjectReference vol->Device under VolumeListLock, release it, then acquire locks.
+ *     StoreLock, vol->ReconcileLock, vol->StateLock, waiting on TeardownRundown, or calling
+ *     StrataDrainWritePath(); callers WdfObjectReference vol->Device under VolumeListLock,
+ *     release it, then acquire locks. StrataReconcileVolumeSize holds TeardownRundown across
+ *     VolumeList insertion (strictly outside ReconcileLock and StateLock) so
+ *     StrataEvtSelfManagedIoCleanup cannot finish unlinking before a late activation inserts Vol.
  *   - vol->ReconcileLock -> vol->StateLock serializes StrataReconcileVolumeSize. ReconcileLock
  *     is NEVER acquired in StrataEvtSelfManagedIoCleanup or while holding TeardownRundown,
- *     and is released before acquiring StoreLock, VolumeListLock, or calling
- *     StrataFreeBitmapState().
+ *     and is released before acquiring StoreLock or VolumeListLock. StrataFreeBitmapState()
+ *     is never called while holding StateLock (the resize-failure retry path frees the drained
+ *     old state under ReconcileLock before retrying allocation).
  * - Neither StoreLock, VolumeListLock, ReconcileLock, nor StateLock is touched in
  *   StrataPreprocessWrite or StrataPreprocessDeviceControl (<= DISPATCH_LEVEL).
  * - Write-path synchronization uses one permanent TeardownRundown (allocated from ExAllocatePool2

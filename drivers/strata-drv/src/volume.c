@@ -375,6 +375,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     }
 
     BOOLEAN activated = FALSE;
+    BOOLEAN toreDownActive = FALSE;
     STRATA_BITMAP_STATE *oldState = NULL;
     STRATA_BITMAP_STATE *unusedNew = NULL;
     UCHAR queriedGptGuid[16] = {0};
@@ -418,7 +419,8 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
         RtlCopyMemory(Vol->GptPartitionGuid, queriedGptGuid, sizeof(Vol->GptPartitionGuid));
         Vol->HasGptPartitionGuid = TRUE;
     }
-    STRATA_BITMAP_STATE *cur = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
+    const STRATA_BITMAP_STATE *cur =
+        (const STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
     BOOLEAN needsAlloc = (cur == NULL) || (cur->VolumeSizeBytes != curSize);
     StrataUnlockVolumeState(Vol);
 
@@ -428,71 +430,117 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     }
 
     STRATA_BITMAP_STATE *newState = NULL;
-    if (!NT_SUCCESS(StrataAllocBitmapState(curSize, STRATA_VOL_FLAG_RESYNC_REQUIRED, &newState))) {
+    NTSTATUS allocStatus =
+        StrataAllocBitmapState(curSize, STRATA_VOL_FLAG_RESYNC_REQUIRED, &newState);
+    if (!NT_SUCCESS(allocStatus)) {
+        /*
+         * Fail open instead of retaining a stale-sized ActiveState (which lets ACK_COMMIT clear
+         * RESYNC_REQUIRED, pins NonPagedPoolNx, risks stale Model 1B persistence, and storms
+         * ResizeWorkItem on out-of-range writes/DSM). Drain under StateLock before freeing so a
+         * single retry can reuse the old bitmap's pool reservation under the 512 MiB global cap.
+         */
+        STRATA_BITMAP_STATE *tornDown = NULL;
         StrataLockVolumeState(Vol);
-        cur = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
-        if (cur != NULL) {
-            StrataCbtMarkResyncRequired(cur);
+        tornDown = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
+        if (tornDown != NULL) {
+            WritePointerRelease(&Vol->ActiveState, NULL);
+            Vol->OwnerFile = NULL;
+            Vol->PersistedOnBoot = FALSE;
+            WriteRelease(&Vol->UntrackedWriteObserved, 1);
+            WriteRelease(&Vol->Suppressed, 0);
+            StrataDrainWritePath(Vol);
         }
         StrataUnlockVolumeState(Vol);
-        StrataUnlockReconcile(Vol);
-        return;
-    }
 
-    UCHAR freshCid[16];
-    StrataGenerateRandomId(freshCid);
-
-    StrataLockVolumeState(Vol);
-    if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) <= 0) {
-        unusedNew = newState;
-    } else {
-        STRATA_BITMAP_STATE *existing =
-            (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
-        if (existing == NULL) {
-            RtlCopyMemory(Vol->ContinuityId, freshCid, sizeof(Vol->ContinuityId));
-            Vol->PersistedOnBoot = FALSE;
-            WritePointerRelease(&Vol->ActiveState, newState);
-            /* Drain pre-activation writers so any racing untracked write publishes
-             * UntrackedWriteObserved. */
-            StrataDrainWritePath(Vol);
-            activated = TRUE;
-        } else if (existing->VolumeSizeBytes != curSize) {
-            /* Publish newState and drain old writers BEFORE CopyForResize reads existing. */
-            WritePointerRelease(&Vol->ActiveState, newState);
-            StrataDrainWritePath(Vol);
-            StrataCbtCopyForResize(newState, existing);
-            RtlCopyMemory(Vol->ContinuityId, freshCid, sizeof(Vol->ContinuityId));
-            Vol->PersistedOnBoot = FALSE;
-            if (ReadAcquire(&Vol->Suppressed) == 0) {
-                Vol->OwnerFile = NULL;
+        if (tornDown != NULL) {
+            toreDownActive = TRUE;
+            StrataFreeBitmapState(tornDown);
+            if (ReadAcquire(&g_Global.ShuttingDown) == 0 &&
+                ReadAcquire(&Vol->TrackingEligible) > 0) {
+                allocStatus =
+                    StrataAllocBitmapState(curSize, STRATA_VOL_FLAG_RESYNC_REQUIRED, &newState);
             }
-            oldState = existing;
-        } else {
-            unusedNew = newState;
         }
     }
-    StrataUnlockVolumeState(Vol);
+
+    if (NT_SUCCESS(allocStatus) && newState != NULL) {
+        UCHAR freshCid[16];
+        StrataGenerateRandomId(freshCid);
+
+        StrataLockVolumeState(Vol);
+        if (ReadAcquire(&g_Global.ShuttingDown) != 0 || ReadAcquire(&Vol->TrackingEligible) <= 0) {
+            unusedNew = newState;
+        } else {
+            STRATA_BITMAP_STATE *existing =
+                (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
+            if (existing == NULL) {
+                RtlCopyMemory(Vol->ContinuityId, freshCid, sizeof(Vol->ContinuityId));
+                Vol->PersistedOnBoot = FALSE;
+                WritePointerRelease(&Vol->ActiveState, newState);
+                /* Drain pre-activation writers so any racing untracked write publishes
+                 * UntrackedWriteObserved. */
+                StrataDrainWritePath(Vol);
+                activated = TRUE;
+            } else if (existing->VolumeSizeBytes != curSize) {
+                /* Publish newState and drain old writers BEFORE CopyForResize reads existing. */
+                WritePointerRelease(&Vol->ActiveState, newState);
+                StrataDrainWritePath(Vol);
+                StrataCbtCopyForResize(newState, existing);
+                RtlCopyMemory(Vol->ContinuityId, freshCid, sizeof(Vol->ContinuityId));
+                Vol->PersistedOnBoot = FALSE;
+                if (ReadAcquire(&Vol->Suppressed) == 0) {
+                    Vol->OwnerFile = NULL;
+                }
+                oldState = existing;
+            } else {
+                unusedNew = newState;
+            }
+        }
+        StrataUnlockVolumeState(Vol);
+    }
     StrataUnlockReconcile(Vol);
 
     if (unusedNew != NULL) {
         StrataFreeBitmapState(unusedNew);
-        return;
     }
 
     if (activated) {
-        /* Assign InstanceId under VolumeListLock so VolumeList stays sorted by ascending ID. */
+        BOOLEAN shouldTryMerge = FALSE;
+        /*
+         * Hold TeardownRundown across VolumeList insertion so StrataEvtSelfManagedIoCleanup
+         * cannot finish unlinking before a late activation inserts Vol.
+         */
+        if (ExAcquireRundownProtectionCacheAware(rundown)) {
+            /* Assign InstanceId under VolumeListLock so VolumeList stays sorted by ascending ID. */
+            WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
+            if (!Vol->InVolumeList && ReadAcquire(&Vol->TrackingEligible) > 0 &&
+                ReadPointerAcquire(&Vol->ActiveState) != NULL) {
+                Vol->InstanceId = (ULONG64)InterlockedIncrement64(&g_Global.NextInstanceId);
+                InsertTailList(&g_Global.VolumeList, &Vol->ListEntry);
+                g_Global.AttachedVolumeCount++;
+                Vol->InVolumeList = TRUE;
+            }
+            WdfWaitLockRelease(g_Global.VolumeListLock);
+            ExReleaseRundownProtectionCacheAware(rundown);
+            shouldTryMerge = TRUE;
+        }
+
+        if (shouldTryMerge) {
+            /* Merge any unconsumed boot-time Model 1B entry outside ReconcileLock/VolumeListLock
+             * and TeardownRundown. */
+            StrataStoreTryMergeVolume(Vol);
+        }
+    } else if (toreDownActive) {
         WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
-        if (!Vol->InVolumeList && ReadAcquire(&Vol->TrackingEligible) > 0 &&
-            ReadPointerAcquire(&Vol->ActiveState) != NULL) {
-            Vol->InstanceId = (ULONG64)InterlockedIncrement64(&g_Global.NextInstanceId);
-            InsertTailList(&g_Global.VolumeList, &Vol->ListEntry);
-            g_Global.AttachedVolumeCount++;
-            Vol->InVolumeList = TRUE;
+        if (Vol->InVolumeList && ReadPointerAcquire(&Vol->ActiveState) == NULL) {
+            RemoveEntryList(&Vol->ListEntry);
+            InitializeListHead(&Vol->ListEntry);
+            if (g_Global.AttachedVolumeCount > 0u) {
+                g_Global.AttachedVolumeCount--;
+            }
+            Vol->InVolumeList = FALSE;
         }
         WdfWaitLockRelease(g_Global.VolumeListLock);
-
-        /* Merge any unconsumed boot-time Model 1B entry outside ReconcileLock/VolumeListLock. */
-        StrataStoreTryMergeVolume(Vol);
     }
 
     if (oldState != NULL) {
