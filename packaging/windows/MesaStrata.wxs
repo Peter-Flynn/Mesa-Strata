@@ -75,7 +75,7 @@
                         Start="auto"
                         ErrorControl="normal"
                         Vital="yes"
-                        Arguments='--config "C:\ProgramData\Strata\config.json"'>
+                        Arguments='--config "[CommonAppDataFolder]Strata\config.json"'>
           <ServiceConfig OnInstall="yes"
                          OnReinstall="yes"
                          FailureActionsWhen="failedToStopOrReturnedError"

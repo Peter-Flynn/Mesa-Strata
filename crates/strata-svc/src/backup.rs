@@ -2510,7 +2510,10 @@ mod win_backup {
         };
         // `PreparedFileBackup::execute` drops `ShadowFileReader` before commit so the shadow-copy
         // file handle closes before `snapshot.complete()`.
-        let mut outcome = run_transfer(prepared)?;
+        let mut outcome = {
+            let _low_prio = crate::win::LowPriorityGuard::enter();
+            run_transfer(prepared)?
+        };
 
         outcome.cbt_state = lease.and_then(|l| l.commit(outcome.server_gen, &outcome.snapshot));
         outcome.file_identity = Some(PersistedFileIdentity {

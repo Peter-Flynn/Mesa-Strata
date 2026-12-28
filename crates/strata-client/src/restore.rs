@@ -138,9 +138,10 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
             .filter_map(|x| local.iter().find(|l| l.guid == x.guid).map(|l| (x, format!("{ds}@{}", l.name))))
             .last();
     }
-    // Keep target unmounted during --replace so it never mounts before local_props (canmount,
-    // mountpoint) are re-applied onto `ds`; raw streams also arrive with keys unloaded.
-    let no_mount = o.replace || allow_raw;
+    // Always pass `-u` (`no_mount = true`) so an untrusted restore stream never auto-mounts before
+    // `--replace` carries local properties or non-`--replace` hardens `setuid`/`devices`/`exec`
+    // (raw streams also arrive with keys unloaded).
+    let no_mount = true;
     retry_busy(BusyBackoff::restore(net.retry_scale()), "restore", || {
         loop {
             let base_ref = base.as_ref().map(|(srv, loc)| (*srv, loc.as_str()));
@@ -184,6 +185,12 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
     }
     if allow_raw {
         eprintln!("{target} is encrypted: run `zfs load-key {target}` and `zfs mount {target}`");
+    } else if zfs.dataset_type(&target)? == DsType::Filesystem {
+        // Apply before mounting so untrusted staged restores never mount with setuid/devices/exec enabled;
+        // fail closed leaving `target` unmounted if setting properties fails.
+        zfs.set_props(&target, &[("setuid", "off"), ("devices", "off"), ("exec", "off")])
+            .with_context(|| format!("hardening mount properties on {target}"))?;
+        mount_if_mountable(zfs, &target)?;
     }
     Ok(target)
 }
@@ -330,7 +337,7 @@ fn mount_if_mountable(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<()> {
     {
         return Ok(());
     }
-    zfs.mount(ds).with_context(|| format!("mounting {ds} after replace"))
+    zfs.mount(ds).with_context(|| format!("mounting {ds}"))
 }
 
 struct ReplaceReport {
@@ -776,5 +783,138 @@ mod tests {
             Err(Refused::Other("Validation: restore stream ended before DRR_END".into()))
         );
         assert!(classify_receive(ZValidateStatus::Truncated, CResp::Ok, Ok(()), false).is_err());
+    }
+
+    #[test]
+    fn restore_hardens_non_replace_filesystem_before_mount_and_skips_zvol() {
+        use std::sync::Mutex;
+        use strata_zfs::{Receiving, SendFlags, WrappedZfs, ZfsError, ZfsWrap};
+
+        struct SpyZfs<'a> {
+            inner: &'a Fake,
+            volume_ds: Option<&'a str>,
+            fail_set_props_ds: Option<&'a str>,
+            events: Mutex<Vec<String>>,
+        }
+
+        impl ZfsWrap for SpyZfs<'_> {
+            fn inner(&self) -> &dyn Zfs {
+                self.inner
+            }
+
+            fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType> {
+                if self.volume_ds == Some(ds) { Ok(DsType::Volume) } else { self.inner.dataset_type(ds) }
+            }
+
+            fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<Receiving> {
+                self.events.lock().unwrap().push(format!("receive:{target}:no_mount={}", opts.no_mount));
+                self.inner.receive(target, opts)
+            }
+
+            fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()> {
+                let kv = props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+                self.events.lock().unwrap().push(format!("set_props:{target}:{kv}"));
+                if self.fail_set_props_ds == Some(target) {
+                    return Err(ZfsError::Failed("injected set_props failure".into()));
+                }
+                self.inner.set_props(target, props)
+            }
+
+            fn mount(&self, ds: &str) -> strata_zfs::Result<()> {
+                self.events.lock().unwrap().push(format!("mount:{ds}"));
+                self.inner.mount(ds)
+            }
+        }
+
+        let cli_dir = tempfile::tempdir().unwrap();
+        let srv_dir = tempfile::tempdir().unwrap();
+        let z = Fake::open(cli_dir.path()).unwrap();
+        let srv = Fake::open(srv_dir.path()).unwrap();
+        z.create_pool("rpool").unwrap();
+        srv.create_pool("tank").unwrap();
+        srv.create("tank/home", &[]).unwrap();
+        srv.write_object("tank/home", 1, b"payload").unwrap();
+        srv.snapshot(&["tank/home@s1".into()], &[]).unwrap();
+        let snap = srv.snapshots("tank/home", &[]).unwrap().pop().unwrap();
+        let info = SnapshotInfo { name: "s1".into(), guid: snap.guid, generation: 1, unix_time: 100, used_bytes: 0 };
+
+        let (a, b) = LocalSock::pair().unwrap();
+        let srv_for_peer = srv.clone();
+        let peer = std::thread::spawn(move || {
+            while let Some(m) = b.recv().unwrap() {
+                match CReq::decode(&m.msg).unwrap() {
+                    CReq::ListSnapshots { .. } => {
+                        b.send(&CResp::Snapshot(info.clone()).encode().unwrap(), &[]).unwrap();
+                        b.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();
+                    }
+                    CReq::Restore { snapshot, .. } => {
+                        let fd = m.fds.into_iter().next().unwrap();
+                        let job = srv_for_peer
+                            .send(&format!("tank/home@{snapshot}"), None, SendFlags::standard(false), None, fd)
+                            .unwrap();
+                        job.wait().unwrap();
+                        b.send(&CResp::Restored.encode().unwrap(), &[]).unwrap();
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let net = NetClient::new(a);
+        let mk_opts = |target: &str| RestoreOpts {
+            source: "home".into(),
+            snapshot: Some("s1".into()),
+            target: Some(target.into()),
+            replace: false,
+            yes: true,
+            full: true,
+        };
+
+        // 1. Filesystem: receives with `-u`, hardens setuid/devices/exec strictly before mount.
+        let fs_spy =
+            WrappedZfs(SpyZfs { inner: &z, volume_ds: None, fail_set_props_ds: None, events: Mutex::new(Vec::new()) });
+        assert_eq!(restore(&fs_spy, &net, None, &mk_opts("rpool/staged")).unwrap(), "rpool/staged");
+        assert_eq!(
+            *fs_spy.events.lock().unwrap(),
+            vec![
+                "receive:rpool/staged:no_mount=true",
+                "set_props:rpool/staged:setuid=off,devices=off,exec=off",
+                "mount:rpool/staged",
+            ]
+        );
+        assert_eq!(
+            z.get_props("rpool/staged", &["mounted", "setuid", "devices", "exec"]).unwrap(),
+            vec![Some("yes".into()), Some("off".into()), Some("off".into()), Some("off".into())]
+        );
+
+        // 2. Hardening failure leaves target unmounted without calling `mount`.
+        let fail_spy = WrappedZfs(SpyZfs {
+            inner: &z,
+            volume_ds: None,
+            fail_set_props_ds: Some("rpool/fail-harden"),
+            events: Mutex::new(Vec::new()),
+        });
+        assert!(restore(&fail_spy, &net, None, &mk_opts("rpool/fail-harden")).is_err());
+        assert_eq!(
+            *fail_spy.events.lock().unwrap(),
+            vec![
+                "receive:rpool/fail-harden:no_mount=true",
+                "set_props:rpool/fail-harden:setuid=off,devices=off,exec=off",
+            ]
+        );
+        assert_eq!(z.get_prop("rpool/fail-harden", "mounted").unwrap().as_deref(), Some("no"));
+
+        // 3. Zvol: receives with `-u` and skips filesystem-only properties and mount cleanly.
+        let vol_spy = WrappedZfs(SpyZfs {
+            inner: &z,
+            volume_ds: Some("rpool/zvol-staged"),
+            fail_set_props_ds: None,
+            events: Mutex::new(Vec::new()),
+        });
+        assert_eq!(restore(&vol_spy, &net, None, &mk_opts("rpool/zvol-staged")).unwrap(), "rpool/zvol-staged");
+        assert_eq!(*vol_spy.events.lock().unwrap(), vec!["receive:rpool/zvol-staged:no_mount=true"]);
+
+        drop(net);
+        peer.join().unwrap();
     }
 }

@@ -2,9 +2,9 @@
 //!
 //! All static imports stay strictly within `kernel32.dll`, `ntdll.dll`, `advapi32.dll`,
 //! `crypt32.dll`, `userenv.dll`, `ole32.dll`, `oleaut32.dll`, and `virtdisk.dll` (with
-//! `vssapi.dll` and `NtSetInformationThread` resolved dynamically) so `strata-svc.exe` and
-//! `strata-cli.exe` carry zero static imports of `user32.dll`, `gdi32.dll`, or `shell32.dll`
-//! (required for Session-0 AppContainer).
+//! `vssapi.dll`, `NtQueryInformationThread`, and `NtSetInformationThread` resolved dynamically)
+//! so `strata-svc.exe` and `strata-cli.exe` carry zero static imports of `user32.dll`,
+//! `gdi32.dll`, or `shell32.dll` (required for Session-0 AppContainer).
 
 pub mod appcontainer;
 pub mod cbt;
@@ -34,7 +34,7 @@ pub use strata_disk::win::raw_io::{
 };
 pub use strata_disk::win::{FindHandle, final_path_by_handle, query_storage_property};
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::ptr::{NonNull, null, null_mut};
@@ -56,12 +56,16 @@ use windows_sys::Win32::System::Com::{
     RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows_sys::core::{BSTR, GUID, HRESULT, w};
 
-// NT `THREADINFOCLASS::ThreadIoPriority` and `IO_PRIORITY_HINT::IoPriorityLow`.
+// NT `THREADINFOCLASS::ThreadIoPriority` (0x16), `IO_PRIORITY_HINT::IoPriorityLow`, and
+// `winbase.h` `THREAD_PRIORITY_ERROR_RETURN` (`MAXLONG`).
 const THREAD_IO_PRIORITY: u32 = 22;
-const IO_PRIORITY_LOW: i32 = 1;
+const IO_PRIORITY_LOW: u32 = 1;
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
 
 pub struct LocalFreePtr(NonNull<c_void>);
 
@@ -319,44 +323,125 @@ impl Drop for ComGuard {
     }
 }
 
-/// Lowers thread CPU and I/O priority without using `THREAD_MODE_BACKGROUND_BEGIN` / `IoPriorityVeryLow`,
-/// which can starve on busy Windows volumes. Failures are non-fatal warnings.
-pub fn set_low_io_priority() {
-    type NtSetInformationThreadFn = unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
+type NtQueryInformationThreadFn = unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+type NtSetInformationThreadFn = unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
 
+fn resolve_ntdll_proc(name: &CStr) -> Option<unsafe extern "system" fn() -> isize> {
     // SAFETY: `ntdll.dll` is permanently loaded in every Win32 process; `GetModuleHandleW` does not increment refcount.
     let ntdll = unsafe { GetModuleHandleW(w!("ntdll.dll")) };
     if ntdll.is_null() {
         log::warn!("GetModuleHandleW(ntdll.dll) failed: {}", last_os_error());
-    } else {
-        // SAFETY: `ntdll` is a valid loaded module and the symbol name is NUL-terminated ASCII.
-        let proc = unsafe { GetProcAddress(ntdll, c"NtSetInformationThread".as_ptr().cast()) };
-        if let Some(raw_fn) = proc {
-            // SAFETY: `NtSetInformationThread` has the standard NT `extern "system"` 4-arg signature.
-            let nt_set_info: NtSetInformationThreadFn = unsafe { std::mem::transmute(raw_fn) };
-            let prio = IO_PRIORITY_LOW;
-            // SAFETY: Passing `ThreadIoPriority (22)` with a 4-byte `IO_PRIORITY_HINT` (`IoPriorityLow = 1`)
-            // on the current thread pseudo-handle.
-            let status = unsafe {
-                nt_set_info(
-                    GetCurrentThread(),
-                    THREAD_IO_PRIORITY,
-                    (&raw const prio).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                )
-            };
-            if status < 0 {
-                log::warn!("NtSetInformationThread(ThreadIoPriority=IoPriorityLow) returned 0x{:08X}", status as u32);
-            }
-        } else {
-            log::warn!("NtSetInformationThread export not found in ntdll.dll");
-        }
+        return None;
     }
+    // SAFETY: `ntdll` is a valid loaded module and `name` is NUL-terminated ASCII.
+    let proc = unsafe { GetProcAddress(ntdll, name.as_ptr().cast()) };
+    if proc.is_none() {
+        log::warn!("{} export not found in ntdll.dll", name.to_string_lossy());
+    }
+    proc
+}
+
+fn query_thread_io_priority() -> Option<u32> {
+    let raw_fn = resolve_ntdll_proc(c"NtQueryInformationThread")?;
+    // SAFETY: `NtQueryInformationThread` has the standard NT `extern "system"` 5-arg signature.
+    let nt_query_info: NtQueryInformationThreadFn = unsafe { std::mem::transmute(raw_fn) };
+    let mut prio = 0u32;
+    // SAFETY: Querying `ThreadIoPriority (22)` into a 4-byte `IO_PRIORITY_HINT` (`u32`) on the
+    // current thread pseudo-handle; `ReturnLength` is optional (`_Out_opt_`).
+    let status = unsafe {
+        nt_query_info(
+            GetCurrentThread(),
+            THREAD_IO_PRIORITY,
+            (&raw mut prio).cast(),
+            size_of::<u32>() as u32,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        log::warn!("NtQueryInformationThread(ThreadIoPriority) returned 0x{:08X}", status as u32);
+        return None;
+    }
+    Some(prio)
+}
+
+fn set_thread_io_priority(prio: u32) -> bool {
+    let Some(raw_fn) = resolve_ntdll_proc(c"NtSetInformationThread") else {
+        return false;
+    };
+    // SAFETY: `NtSetInformationThread` has the standard NT `extern "system"` 4-arg signature.
+    let nt_set_info: NtSetInformationThreadFn = unsafe { std::mem::transmute(raw_fn) };
+    // SAFETY: Passing `ThreadIoPriority (22)` with a 4-byte `IO_PRIORITY_HINT` (`u32`) on the
+    // current thread pseudo-handle.
+    let status = unsafe {
+        nt_set_info(GetCurrentThread(), THREAD_IO_PRIORITY, (&raw const prio).cast(), size_of::<u32>() as u32)
+    };
+    if status < 0 {
+        log::warn!("NtSetInformationThread(ThreadIoPriority={prio}) returned 0x{:08X}", status as u32);
+        return false;
+    }
+    true
+}
+
+/// Lowers thread CPU and I/O priority without using `THREAD_MODE_BACKGROUND_BEGIN` / `IoPriorityVeryLow`,
+/// which can starve on busy Windows volumes. Failures are non-fatal warnings.
+pub fn set_low_io_priority() {
+    let _ = set_thread_io_priority(IO_PRIORITY_LOW);
 
     // SAFETY: `GetCurrentThread()` returns the current thread pseudo-handle; `THREAD_PRIORITY_BELOW_NORMAL` is valid.
     let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     if ok == 0 {
         log::warn!("SetThreadPriority(THREAD_PRIORITY_BELOW_NORMAL) failed: {}", last_os_error());
+    }
+}
+
+/// Scoped RAII guard lowering the current thread's I/O and CPU priority for bulk transfer work
+/// and restoring the saved priorities on drop so shared worker threads do not retain low priority.
+pub struct LowPriorityGuard {
+    prev_io: Option<u32>,
+    prev_cpu: Option<i32>,
+    // Thread priority applies strictly to the entering thread.
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl LowPriorityGuard {
+    pub fn enter() -> Self {
+        let prev_io = match query_thread_io_priority() {
+            Some(p) if p != IO_PRIORITY_LOW && set_thread_io_priority(IO_PRIORITY_LOW) => Some(p),
+            _ => None,
+        };
+
+        // SAFETY: `GetCurrentThread()` returns the current thread pseudo-handle.
+        let prev_cpu_raw = unsafe { GetThreadPriority(GetCurrentThread()) };
+        let prev_cpu = if prev_cpu_raw == THREAD_PRIORITY_ERROR_RETURN {
+            log::warn!("GetThreadPriority failed: {}", last_os_error());
+            None
+        } else if prev_cpu_raw == THREAD_PRIORITY_BELOW_NORMAL {
+            None
+        } else {
+            // SAFETY: `GetCurrentThread()` returns the current thread pseudo-handle; `THREAD_PRIORITY_BELOW_NORMAL` is valid.
+            if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } == 0 {
+                log::warn!("SetThreadPriority(THREAD_PRIORITY_BELOW_NORMAL) failed: {}", last_os_error());
+                None
+            } else {
+                Some(prev_cpu_raw)
+            }
+        };
+
+        Self { prev_io, prev_cpu, _not_send: PhantomData }
+    }
+}
+
+impl Drop for LowPriorityGuard {
+    fn drop(&mut self) {
+        if let Some(prev_io) = self.prev_io {
+            let _ = set_thread_io_priority(prev_io);
+        }
+        if let Some(prev_cpu) = self.prev_cpu {
+            // SAFETY: `GetCurrentThread()` returns the current thread pseudo-handle; `prev_cpu` came from `GetThreadPriority`.
+            if unsafe { SetThreadPriority(GetCurrentThread(), prev_cpu) } == 0 {
+                log::warn!("SetThreadPriority({prev_cpu}) restore failed: {}", last_os_error());
+            }
+        }
     }
 }
 

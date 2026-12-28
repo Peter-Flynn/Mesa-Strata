@@ -11,7 +11,7 @@ use strata_proto::names::{check_name, utc_readable};
 use strata_proto::session::Compression;
 use strata_svc::backup::{ClientAuth, DynPipe, NetSession};
 use strata_svc::config::{
-    DEFAULT_CONFIG_PATH, DEFAULT_KEY_FILE, MAX_KEY_FILE_BYTES, RestoreTargetSpec, SourceTarget, SvcConfig,
+    MAX_KEY_FILE_BYTES, RestoreTargetSpec, SourceTarget, SvcConfig, default_config_path, default_key_file,
     read_bounded_key_file,
 };
 use strata_svc::daemon::MemoryPipeEnd;
@@ -52,8 +52,13 @@ impl ConnectArgs {
 #[derive(Parser)]
 #[command(name = "strata", about = "Strata Windows backup client CLI")]
 struct Cli {
-    #[arg(long, global = true, default_value = DEFAULT_CONFIG_PATH)]
-    config: PathBuf,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = r"Path to config.json [default: <SystemDrive>:\ProgramData\Strata\config.json]"
+    )]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -1743,6 +1748,7 @@ mod win_cli {
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let cli = Cli::parse();
+    let config_path = cli.config.unwrap_or_else(default_config_path);
 
     match cli.cmd {
         Cmd::Keygen => {
@@ -1756,9 +1762,9 @@ fn main() -> anyhow::Result<()> {
             let seed = match key_file {
                 Some(p) => load_seed_file(&p)?,
                 None => {
-                    let path = match SvcConfig::load_protected(&cli.config) {
+                    let path = match SvcConfig::load_protected(&config_path) {
                         Ok(c) => c.key_file,
-                        Err(e) if is_not_found_err(&e) => PathBuf::from(DEFAULT_KEY_FILE),
+                        Err(e) if is_not_found_err(&e) => default_key_file(),
                         Err(e) => return Err(e),
                     };
                     load_config_key_file(&path)?
@@ -1780,7 +1786,7 @@ fn main() -> anyhow::Result<()> {
             verify,
             conn,
         } => cmd_browse(
-            &cli.config,
+            &config_path,
             source,
             snapshot,
             partition,
@@ -1795,26 +1801,26 @@ fn main() -> anyhow::Result<()> {
         ),
         #[cfg(windows)]
         Cmd::Init { server, server_pubkey, name, compression, key_file, state_dir } => {
-            win_cli::cmd_init(&cli.config, server, server_pubkey, name, compression, key_file, state_dir)
+            win_cli::cmd_init(&config_path, server, server_pubkey, name, compression, key_file, state_dir)
         }
         #[cfg(windows)]
         Cmd::Add { source, volume, disk, file, interval, stale_after, block_size, exclude } => {
-            win_cli::cmd_add(&cli.config, source, volume, disk, file, interval, stale_after, block_size, exclude)
+            win_cli::cmd_add(&config_path, source, volume, disk, file, interval, stale_after, block_size, exclude)
         }
         #[cfg(windows)]
-        Cmd::Remove { source } => win_cli::cmd_remove(&cli.config, source),
+        Cmd::Remove { source } => win_cli::cmd_remove(&config_path, source),
         #[cfg(windows)]
         Cmd::Status { json } => win_cli::cmd_status(json),
         #[cfg(windows)]
-        Cmd::Backup { source, standalone } => win_cli::cmd_backup(&cli.config, source, standalone),
+        Cmd::Backup { source, standalone } => win_cli::cmd_backup(&config_path, source, standalone),
         #[cfg(windows)]
-        Cmd::Sources { conn } => win_cli::cmd_sources(&cli.config, &conn),
+        Cmd::Sources { conn } => win_cli::cmd_sources(&config_path, &conn),
         #[cfg(windows)]
-        Cmd::Snapshots { source, conn } => win_cli::cmd_snapshots(&cli.config, source, &conn),
+        Cmd::Snapshots { source, conn } => win_cli::cmd_snapshots(&config_path, source, &conn),
         #[cfg(windows)]
         Cmd::Restore { source, snapshot, to, partition, delta, verify, keep_guids, no_bcd, replace, yes, conn } => {
             win_cli::cmd_restore(
-                &cli.config,
+                &config_path,
                 source,
                 snapshot,
                 to,
@@ -1829,13 +1835,13 @@ fn main() -> anyhow::Result<()> {
             )
         }
         #[cfg(windows)]
-        Cmd::ExportRecovery { to, no_drivers } => win_cli::cmd_export_recovery(&cli.config, &to, no_drivers),
+        Cmd::ExportRecovery { to, no_drivers } => win_cli::cmd_export_recovery(&config_path, &to, no_drivers),
         #[cfg(windows)]
         Cmd::Reload => win_cli::cmd_reload(),
         #[cfg(windows)]
-        Cmd::Service { action } => win_cli::cmd_service(&cli.config, action),
+        Cmd::Service { action } => win_cli::cmd_service(&config_path, action),
         #[cfg(windows)]
-        Cmd::Driver { action } => win_cli::cmd_driver(&cli.config, action),
+        Cmd::Driver { action } => win_cli::cmd_driver(&config_path, action),
         #[cfg(windows)]
         Cmd::CbtStore { action } => win_cli::cmd_cbt_store(action),
         #[cfg(not(windows))]
@@ -1870,7 +1876,7 @@ fn main() -> anyhow::Result<()> {
         }
         #[cfg(not(windows))]
         other => {
-            let _ = (&cli.config, other);
+            let _ = (&config_path, other);
             bail!("this strata-cli subcommand is only supported on Windows")
         }
     }

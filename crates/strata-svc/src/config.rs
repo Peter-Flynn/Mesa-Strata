@@ -21,9 +21,6 @@ use zeroize::Zeroizing;
 use crate::schedule::{self, default_max_jitter_secs};
 
 pub const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\Strata";
-pub const DEFAULT_CONFIG_PATH: &str = r"C:\ProgramData\Strata\config.json";
-pub const DEFAULT_KEY_FILE: &str = r"C:\ProgramData\Strata\client.key.dpapi";
-pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\Strata\state";
 pub const MAX_SERVER_LEN: usize = 255;
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -40,12 +37,23 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from(DEFAULT_DATA_DIR)
 }
 
-fn default_key_file() -> PathBuf {
-    PathBuf::from(DEFAULT_KEY_FILE)
+fn data_dir_child(name: &str) -> PathBuf {
+    let mut dir = default_data_dir().into_os_string();
+    dir.push(r"\");
+    dir.push(name);
+    PathBuf::from(dir)
 }
 
-fn default_state_dir() -> PathBuf {
-    PathBuf::from(DEFAULT_STATE_DIR)
+pub fn default_config_path() -> PathBuf {
+    data_dir_child("config.json")
+}
+
+pub fn default_key_file() -> PathBuf {
+    data_dir_child("client.key.dpapi")
+}
+
+pub fn default_state_dir() -> PathBuf {
+    data_dir_child("state")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,8 +507,11 @@ mod tests {
         }))
         .unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.key_file, PathBuf::from(DEFAULT_KEY_FILE));
-        assert_eq!(cfg.state_dir, PathBuf::from(DEFAULT_STATE_DIR));
+        assert_eq!(cfg.key_file, default_key_file());
+        assert_eq!(cfg.state_dir, default_state_dir());
+        assert!(default_config_path().to_string_lossy().ends_with(r"\ProgramData\Strata\config.json"));
+        assert!(default_key_file().to_string_lossy().ends_with(r"\ProgramData\Strata\client.key.dpapi"));
+        assert!(default_state_dir().to_string_lossy().ends_with(r"\ProgramData\Strata\state"));
         assert_eq!(cfg.compression, Compression::Fast);
         assert_eq!(cfg.sources["sysdisk"].target().unwrap(), SourceTarget::Disk("SYSTEM"));
         assert_eq!(cfg.sources["sysdisk"].status_target(), "disk:system");

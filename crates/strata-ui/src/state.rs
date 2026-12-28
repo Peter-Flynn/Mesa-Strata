@@ -29,19 +29,6 @@ pub enum TrayHealth {
     Stopped,
 }
 
-impl TrayHealth {
-    pub fn label(self) -> &'static str {
-        match self {
-            TrayHealth::Healthy => "Healthy",
-            TrayHealth::Running => "Running",
-            TrayHealth::Standby => "Standby",
-            TrayHealth::Warning => "Warning",
-            TrayHealth::Error => "Error",
-            TrayHealth::Stopped => "Stopped",
-        }
-    }
-}
-
 fn driver_warning_reason(dashboard: &DashboardSnapshot) -> Option<String> {
     let service = dashboard.service.as_ref()?;
     if !service.configured {

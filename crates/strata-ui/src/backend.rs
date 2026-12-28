@@ -74,7 +74,7 @@ mod win_impl {
     use std::sync::{Arc, Mutex};
 
     use anyhow::{Context, bail};
-    use strata_svc::config::DEFAULT_CONFIG_PATH;
+    use strata_svc::config::default_config_path;
     use strata_svc::ipc::ADMIN_PIPE_NAME;
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::win::pipe::{
@@ -418,16 +418,15 @@ mod win_impl {
             let target_owned = target_dir.to_string();
 
             if self.elevated {
-                let config_path =
-                    query_status().map(|st| st.service.config_path).unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
+                let config_path = query_status()
+                    .ok()
+                    .map(|st| st.service.config_path)
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(default_config_path);
                 guard.mark_running();
                 if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
-                    let result = export_recovery_bundle(
-                        Path::new(&config_path),
-                        Path::new(&target_owned),
-                        include_drivers,
-                        None,
-                    );
+                    let result = export_recovery_bundle(&config_path, Path::new(&target_owned), include_drivers, None);
                     let next = match result {
                         Ok(res) => {
                             let mut parts = vec!["strata-restore.exe".to_string(), "recovery.json".to_string()];
@@ -459,10 +458,12 @@ mod win_impl {
                 }
             };
 
+            let default_cfg = default_config_path();
+            let default_cfg_str = default_cfg.to_string_lossy();
             let non_default_cfg = query_status()
                 .ok()
                 .map(|st| st.service.config_path)
-                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(DEFAULT_CONFIG_PATH));
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(&default_cfg_str));
             let config_arg = non_default_cfg.as_deref().map(|p| format!("--config={p}"));
             let to_arg = format!("--to={target_dir}");
             let mut args: Vec<&str> = Vec::with_capacity(4);

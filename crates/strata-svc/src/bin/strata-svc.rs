@@ -1,13 +1,16 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use strata_svc::config::DEFAULT_CONFIG_PATH;
 
 #[derive(Parser)]
 #[command(name = "strata-svc", about = "Strata Windows backup service")]
 struct Args {
-    #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
-    config: PathBuf,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = r"Path to config.json [default: <SystemDrive>:\ProgramData\Strata\config.json]"
+    )]
+    config: Option<PathBuf>,
     #[arg(long)]
     foreground: bool,
     #[arg(long, hide = true)]
@@ -42,14 +45,14 @@ fn main() -> anyhow::Result<()> {
 
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+        let config_path = args.config.unwrap_or_else(strata_svc::config::default_config_path);
         if args.foreground {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let _ctrl = strata_svc::win::ConsoleCtrlGuard::install(std::sync::Arc::clone(&cancel));
             let logger = strata_svc::win::eventlog::EventLogger::open();
-            return strata_svc::daemon::run_daemon(&args.config, cancel, &logger, || {});
+            return strata_svc::daemon::run_daemon(&config_path, cancel, &logger, || {});
         }
 
-        let config_path = args.config;
         strata_svc::win::scm::run_service(move |cancel, mark_running| {
             let logger = strata_svc::win::eventlog::EventLogger::open();
             let res = strata_svc::daemon::run_daemon(&config_path, cancel, &logger, mark_running);
