@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Ioctl::{
 use crate::gpt::read_partition_layout;
 use crate::layout::{DiskLayout, PartitionRecord};
 use crate::plan::{PartitionSliceTarget, RawDiskBackend, RawDiskSliceIo, gpt_wipe_ranges, write_layout_tables};
-use crate::win::post_restore::{PostRestoreMode, run_post_restore};
+use crate::win::post_restore::{detect_post_restore_mode, run_post_restore};
 use crate::win::probe::{detect_boot_disk_numbers, enumerate_volumes_on_disk, query_sector_sizes};
 use crate::win::raw_io::{
     AlignedRawIo, OwnedHandle, RzatTrimGeometry, backend_io_err, device_io_control, ioctl_no_data,
@@ -208,7 +208,7 @@ impl RawDiskBackend for WinRawDiskBackend {
         for vol in self.locked_volumes.drain(..) {
             let _ = ioctl_no_data(&vol, FSCTL_UNLOCK_VOLUME, None);
         }
-        run_post_restore(self.disk_number, layout, cancel, PostRestoreMode::BareMetalWinRe)
+        run_post_restore(self.disk_number, layout, cancel, detect_post_restore_mode())
     }
 }
 

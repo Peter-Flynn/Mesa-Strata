@@ -20,10 +20,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetLogicalDrives,
-    OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SetVolumeMountPointW, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
+    BY_HANDLE_FILE_INFORMATION, DeleteVolumeMountPointW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetLogicalDrives, READ_CONTROL,
+    SetVolumeMountPointW, VOLUME_NAME_GUID, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
@@ -34,15 +34,16 @@ use windows_sys::Win32::System::Registry::{
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
 pub use crate::plan::PostRestoreMode;
 use crate::plan::{
-    IO_REPARSE_TAG_WOF, build_bcdboot_args, final_path_within_volume_guid, validate_post_restore_boot_fs,
-    win_volume_drive_letter,
+    IO_REPARSE_TAG_WOF, WIN_DACL_UNTRUSTED_WRITE_MASK, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, build_bcdboot_args,
+    final_path_within_volume_guid, validate_post_restore_boot_fs, validate_post_restore_os_fs, win_volume_drive_letter,
 };
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
     FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, device_io_control, enable_privilege,
     final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error, last_win32_error, open_device,
-    open_process_token, system32_exe, to_wide, win32_io_error,
+    open_existing_raw, open_process_token, system32_exe, to_wide, verify_handle_admin_owner,
+    verify_handle_no_untrusted_dacl_mask, volume_has_persistent_acls, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -58,9 +59,74 @@ const MAX_MOUNTED_DEVICES_VALUES: usize = 8_192;
 const MAX_MOUNTED_DEVICES_NAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MOUNTED_DEVICES_NAME_CHARS: usize = 16_384;
 
+pub fn detect_post_restore_mode() -> PostRestoreMode {
+    // WinPE / WinRE exposes `HKLM\SYSTEM\CurrentControlSet\Control\MiniNT`; full Windows does not.
+    if OwnedRegKey::open_hklm_read(r"SYSTEM\CurrentControlSet\Control\MiniNT").is_some() {
+        PostRestoreMode::BareMetalWinRe
+    } else {
+        PostRestoreMode::LiveSecondary
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AclCheck {
+    None,
+    StrictAdmin,
+    OsRootAllowAddSubdir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VolumeAclPolicy {
+    root: AclCheck,
+    entry: AclCheck,
+}
+
+impl VolumeAclPolicy {
+    const NONE: Self = Self { root: AclCheck::None, entry: AclCheck::None };
+}
+
 enum EntryCheck {
     Missing,
     Present { is_dir: bool },
+}
+
+fn enable_post_restore_privileges() -> anyhow::Result<()> {
+    let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
+    enable_privilege(&token, "SeBackupPrivilege")?;
+    enable_privilege(&token, "SeRestorePrivilege")?;
+    Ok(())
+}
+
+fn verify_handle_acl(handle: &OwnedHandle, acl_check: AclCheck, label: &str) -> anyhow::Result<()> {
+    let forbidden_mask = match acl_check {
+        AclCheck::None => return Ok(()),
+        AclCheck::StrictAdmin => WIN_DACL_UNTRUSTED_WRITE_MASK,
+        AclCheck::OsRootAllowAddSubdir => WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND,
+    };
+    verify_handle_admin_owner(handle, true, label).with_context(|| format!("verifying owner of {label:?}"))?;
+    verify_handle_no_untrusted_dacl_mask(handle, true, forbidden_mask, label)
+        .with_context(|| format!("verifying DACL of {label:?}"))?;
+    Ok(())
+}
+
+fn verify_volume_persistent_acls(volume_guid: &str, role_label: &str, root_acl: AclCheck) -> anyhow::Result<()> {
+    let root = if volume_guid.ends_with('\\') { volume_guid.to_string() } else { format!(r"{volume_guid}\") };
+    let handle = open_existing_raw(
+        &root,
+        FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_ALL,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .map_err(win32_io_error)
+    .with_context(|| format!("CreateFileW({root})"))?;
+    let has_acls =
+        volume_has_persistent_acls(&handle).with_context(|| format!("GetVolumeInformationByHandleW({root})"))?;
+    ensure!(
+        has_acls,
+        "refusing post-restore boot repair on live host for {role_label} {volume_guid}: \
+         volume does not support persistent NTFS/ReFS ACLs (rerun with --no-bcd or restore from WinRE)"
+    );
+    verify_handle_acl(&handle, root_acl, &root)
 }
 
 fn verify_non_reparse_entry(
@@ -68,29 +134,23 @@ fn verify_non_reparse_entry(
     expected_vol_guid: &str,
     expected_dir: Option<bool>,
     allow_wof: bool,
+    acl_check: AclCheck,
 ) -> anyhow::Result<EntryCheck> {
-    let wide = to_wide(verbatim_path);
+    let desired_access = match acl_check {
+        AclCheck::None => FILE_READ_ATTRIBUTES,
+        AclCheck::StrictAdmin | AclCheck::OsRootAllowAddSubdir => FILE_READ_ATTRIBUTES | READ_CONTROL,
+    };
     // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following junctions/symlinks; callers must omit a
     // trailing backslash on non-root paths or Win32 traverses the reparse point anyway.
-    // SAFETY: `wide` is NUL-terminated UTF-16; no security attributes or template handle are passed.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_ALL,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
-            null_mut(),
-        )
-    };
-    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned handle.
-    let Some(handle) = (unsafe { OwnedHandle::from_raw(raw) }) else {
-        let err = last_win32_error();
-        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-            return Ok(EntryCheck::Missing);
-        }
-        return Err(win32_io_error(err)).with_context(|| format!("CreateFileW({verbatim_path})"));
+    let handle = match open_existing_raw(
+        verbatim_path,
+        desired_access,
+        FILE_SHARE_ALL,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    ) {
+        Ok(h) => h,
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => return Ok(EntryCheck::Missing),
+        Err(err) => return Err(win32_io_error(err)).with_context(|| format!("CreateFileW({verbatim_path})")),
     };
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -125,55 +185,61 @@ fn verify_non_reparse_entry(
         final_path_within_volume_guid(&final_path, expected_vol_guid),
         "path {verbatim_path:?} resolved to {final_path:?}, outside target volume {expected_vol_guid:?}"
     );
+    verify_handle_acl(&handle, acl_check, verbatim_path)?;
     Ok(EntryCheck::Present { is_dir })
 }
 
-fn verify_volume_root(drive_letter: char, expected_vol_guid: &str) -> anyhow::Result<()> {
+fn verify_volume_root(drive_letter: char, expected_vol_guid: &str, acl_check: AclCheck) -> anyhow::Result<()> {
     let root = format!(r"\\?\{drive_letter}:\");
-    match verify_non_reparse_entry(&root, expected_vol_guid, Some(true), false)? {
+    match verify_non_reparse_entry(&root, expected_vol_guid, Some(true), false, acl_check)? {
         EntryCheck::Present { .. } => Ok(()),
         EntryCheck::Missing => bail!("restored volume root {root:?} is not accessible"),
     }
 }
 
-fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str) -> anyhow::Result<()> {
-    verify_volume_root(os_letter, os_vol_guid)?;
+fn verify_offline_hive_path(os_letter: char, os_vol_guid: &str, acl: VolumeAclPolicy) -> anyhow::Result<()> {
+    verify_volume_root(os_letter, os_vol_guid, acl.root)?;
 
     let mut cur = format!(r"\\?\{os_letter}:");
     for dir_comp in ["Windows", "System32", "config"] {
         cur.push('\\');
         cur.push_str(dir_comp);
-        if matches!(verify_non_reparse_entry(&cur, os_vol_guid, Some(true), false)?, EntryCheck::Missing) {
+        if matches!(verify_non_reparse_entry(&cur, os_vol_guid, Some(true), false, acl.entry)?, EntryCheck::Missing) {
             bail!("required offline registry directory {cur:?} is missing");
         }
     }
 
     let hive_verbatim = format!(r"{cur}\SYSTEM");
-    if matches!(verify_non_reparse_entry(&hive_verbatim, os_vol_guid, Some(false), false)?, EntryCheck::Missing) {
+    if matches!(
+        verify_non_reparse_entry(&hive_verbatim, os_vol_guid, Some(false), false, acl.entry)?,
+        EntryCheck::Missing
+    ) {
         bail!("required offline registry hive {hive_verbatim:?} is missing");
     }
 
     // `RegLoadKeyW` may replay companion log files next to `SYSTEM`; ensure none is a reparse point.
     for log_name in ["SYSTEM.LOG", "SYSTEM.LOG1", "SYSTEM.LOG2"] {
         let log_path = format!(r"{cur}\{log_name}");
-        let _ = verify_non_reparse_entry(&log_path, os_vol_guid, Some(false), false)?;
+        let _ = verify_non_reparse_entry(&log_path, os_vol_guid, Some(false), false, acl.entry)?;
     }
     Ok(())
 }
 
-fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str) -> anyhow::Result<bool> {
+fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str, entry_acl: AclCheck) -> anyhow::Result<bool> {
     // `Windows`, `Windows\System32`, and `Windows\System32\config` were verified non-reparse by
     // `verify_offline_hive_path`; do not walk `config` because `systemprofile` has standard junctions.
     let tpl_path = format!(r"\\?\{os_letter}:\Windows\System32\config\BCD-Template");
-    let has_bcd_template =
-        matches!(verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false), false)?, EntryCheck::Present { .. });
+    let has_bcd_template = matches!(
+        verify_non_reparse_entry(&tpl_path, os_vol_guid, Some(false), false, entry_acl)?,
+        EntryCheck::Present { .. }
+    );
     for rel in [
         r"Windows\System32\config\BCD-Template.LOG",
         r"Windows\System32\config\BCD-Template.LOG1",
         r"Windows\System32\config\BCD-Template.LOG2",
     ] {
         let path = format!(r"\\?\{os_letter}:\{rel}");
-        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false), false)?;
+        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false), false, entry_acl)?;
     }
     for rel in [
         r"Windows\System32\winload.efi",
@@ -182,28 +248,31 @@ fn verify_bcdboot_source_files(os_letter: char, os_vol_guid: &str) -> anyhow::Re
         r"Windows\System32\winresume.exe",
     ] {
         let path = format!(r"\\?\{os_letter}:\{rel}");
-        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false), true)?;
+        let _ = verify_non_reparse_entry(&path, os_vol_guid, Some(false), true, entry_acl)?;
     }
     Ok(has_bcd_template)
 }
 
-fn verify_boot_root_files(boot_letter: char, boot_vol_guid: &str) -> anyhow::Result<()> {
+fn verify_boot_root_files(boot_letter: char, boot_vol_guid: &str, entry_acl: AclCheck) -> anyhow::Result<()> {
     for name in ["bootmgr", "BOOTNXT", "bootmgr.efi", "bootsect.bak"] {
         let path = format!(r"\\?\{boot_letter}:\{name}");
-        let _ = verify_non_reparse_entry(&path, boot_vol_guid, Some(false), false)?;
+        let _ = verify_non_reparse_entry(&path, boot_vol_guid, Some(false), false, entry_acl)?;
     }
     Ok(())
 }
 
+// Returns `true` if `root_components` resolved to an existing directory whose subtree passed
+// verification, or `false` when `allow_missing_root` permitted a missing/non-directory leaf.
 fn verify_boot_tree(
     drive_letter: char,
     expected_vol_guid: &str,
     root_components: &[&str],
     allow_missing_root: bool,
     allow_wof_files: bool,
+    acl: VolumeAclPolicy,
     cancel: &AtomicBool,
-) -> anyhow::Result<()> {
-    verify_volume_root(drive_letter, expected_vol_guid)?;
+) -> anyhow::Result<bool> {
+    verify_volume_root(drive_letter, expected_vol_guid, acl.root)?;
 
     let mut cur = format!(r"\\?\{drive_letter}:");
     for (idx, comp) in root_components.iter().enumerate() {
@@ -214,10 +283,10 @@ fn verify_boot_tree(
         cur.push_str(comp);
         let is_last = idx + 1 == root_components.len();
         let expected_dir = if !is_last || !allow_missing_root { Some(true) } else { None };
-        match verify_non_reparse_entry(&cur, expected_vol_guid, expected_dir, false)? {
-            EntryCheck::Missing if allow_missing_root => return Ok(()),
+        match verify_non_reparse_entry(&cur, expected_vol_guid, expected_dir, false, acl.entry)? {
+            EntryCheck::Missing if allow_missing_root => return Ok(false),
             EntryCheck::Missing => bail!("required post-restore path {cur:?} is missing"),
-            EntryCheck::Present { is_dir } if is_last && !is_dir => return Ok(()),
+            EntryCheck::Present { is_dir } if is_last && !is_dir => return Ok(false),
             EntryCheck::Present { .. } => {}
         }
     }
@@ -261,7 +330,7 @@ fn verify_boot_tree(
                     bail!("refusing reparse point {child_path:?} during post-restore boot repair");
                 }
                 let EntryCheck::Present { is_dir } =
-                    verify_non_reparse_entry(&child_path, expected_vol_guid, None, allow_wof_files)?
+                    verify_non_reparse_entry(&child_path, expected_vol_guid, None, allow_wof_files, acl.entry)?
                 else {
                     bail!("directory entry {child_path:?} disappeared during post-restore verification");
                 };
@@ -282,7 +351,7 @@ fn verify_boot_tree(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 struct LoadedHiveGuard {
@@ -604,6 +673,7 @@ fn verify_dest_bcd_hive(
     boot_letter: char,
     boot_vol_guid: &str,
     style: PartitionStyle,
+    entry_acl: AclCheck,
     cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let dir_comps: &[&str] = match style {
@@ -617,17 +687,17 @@ fn verify_dest_bcd_hive(
         }
         cur.push('\\');
         cur.push_str(comp);
-        if matches!(verify_non_reparse_entry(&cur, boot_vol_guid, Some(true), false)?, EntryCheck::Missing) {
+        if matches!(verify_non_reparse_entry(&cur, boot_vol_guid, Some(true), false, entry_acl)?, EntryCheck::Missing) {
             return Ok(());
         }
     }
 
     let bcd_present = matches!(
-        verify_non_reparse_entry(&format!(r"{cur}\BCD"), boot_vol_guid, Some(false), false)?,
+        verify_non_reparse_entry(&format!(r"{cur}\BCD"), boot_vol_guid, Some(false), false, entry_acl)?,
         EntryCheck::Present { .. }
     );
     for log_name in ["BCD.LOG", "BCD.LOG1", "BCD.LOG2"] {
-        let _ = verify_non_reparse_entry(&format!(r"{cur}\{log_name}"), boot_vol_guid, Some(false), false)?;
+        let _ = verify_non_reparse_entry(&format!(r"{cur}\{log_name}"), boot_vol_guid, Some(false), false, entry_acl)?;
     }
     if bcd_present {
         let hive_path = match style {
@@ -639,17 +709,19 @@ fn verify_dest_bcd_hive(
     Ok(())
 }
 
-fn clear_offline_mounted_devices(os_letter: char, os_vol_guid: &str, cancel: &AtomicBool) -> anyhow::Result<usize> {
+fn clear_offline_mounted_devices(
+    os_letter: char,
+    os_vol_guid: &str,
+    os_acl: VolumeAclPolicy,
+    cancel: &AtomicBool,
+) -> anyhow::Result<usize> {
     if cancel.load(Ordering::Acquire) {
         bail!("post-restore cancelled before loading offline SYSTEM hive");
     }
-    let token = open_process_token(None, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
-    enable_privilege(&token, "SeBackupPrivilege")?;
-    enable_privilege(&token, "SeRestorePrivilege")?;
 
-    // Verify every component stays non-reparse inside `os_vol_guid` after enabling `SeBackupPrivilege`
-    // so `FILE_FLAG_BACKUP_SEMANTICS` can traverse restricted system ACLs.
-    verify_offline_hive_path(os_letter, os_vol_guid)?;
+    // `SeBackupPrivilege` and `SeRestorePrivilege` are enabled by `run_post_restore` before
+    // `DriveSlot::acquire` so `FILE_FLAG_BACKUP_SEMANTICS` can traverse restricted system ACLs.
+    verify_offline_hive_path(os_letter, os_vol_guid, os_acl)?;
 
     let subkey = format!("StrataRestoreSys_{}", std::process::id());
     let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
@@ -824,14 +896,40 @@ pub fn run_post_restore(
     let (os_vol, boot_vol) =
         poll_restored_volumes(target_disk_number, os_part.start_offset, boot_part.start_offset, cancel)?;
 
+    validate_post_restore_os_fs(mode, &os_vol.volume_guid, os_vol.filesystem.as_deref())?;
     let boot_is_fat =
         validate_post_restore_boot_fs(layout.style, mode, &boot_vol.volume_guid, boot_vol.filesystem.as_deref())?;
+
+    let live = mode == PostRestoreMode::LiveSecondary;
+    let same_volume = os_vol.volume_guid.eq_ignore_ascii_case(&boot_vol.volume_guid);
+
+    if cancel.load(Ordering::Acquire) {
+        bail!("post-restore cancelled before enabling backup/restore privileges");
+    }
+    // Enable `SeBackupPrivilege` + `SeRestorePrivilege` before pre-mount ACL verification and
+    // `DriveSlot::acquire` so `FILE_FLAG_BACKUP_SEMANTICS` can inspect restricted system roots.
+    enable_post_restore_privileges()?;
+
+    if live {
+        verify_volume_persistent_acls(&os_vol.volume_guid, "OS volume", AclCheck::OsRootAllowAddSubdir)?;
+        if layout.style == PartitionStyle::Mbr && !same_volume {
+            verify_volume_persistent_acls(&boot_vol.volume_guid, "MBR boot volume", AclCheck::StrictAdmin)?;
+        }
+    }
+
+    let os_acl = if live {
+        VolumeAclPolicy { root: AclCheck::OsRootAllowAddSubdir, entry: AclCheck::StrictAdmin }
+    } else {
+        VolumeAclPolicy::NONE
+    };
+    let boot_entry_acl =
+        if live && layout.style == PartitionStyle::Mbr { AclCheck::StrictAdmin } else { AclCheck::None };
 
     let mut reserved_mask = 0u32;
     let os_slot = DriveSlot::acquire(&os_vol, &mut reserved_mask)?;
     let os_letter = os_slot.letter();
 
-    let cleared = clear_offline_mounted_devices(os_letter, &os_vol.volume_guid, cancel)?;
+    let cleared = clear_offline_mounted_devices(os_letter, &os_vol.volume_guid, os_acl, cancel)?;
     log::info!(
         "cleared {cleared} MountedDevices entries in restored offline SYSTEM hive on PhysicalDrive{target_disk_number}"
     );
@@ -840,23 +938,57 @@ pub fn run_post_restore(
         bail!("post-restore cancelled before bcdboot");
     }
 
-    let same_volume = os_vol.volume_guid.eq_ignore_ascii_case(&boot_vol.volume_guid);
     let boot_slot = if same_volume { None } else { Some(DriveSlot::acquire(&boot_vol, &mut reserved_mask)?) };
     let boot_letter = boot_slot.as_ref().map_or(os_letter, DriveSlot::letter);
 
-    verify_boot_tree(os_letter, &os_vol.volume_guid, &["Windows", "Boot"], false, true, cancel)?;
-    let has_bcd_template = verify_bcdboot_source_files(os_letter, &os_vol.volume_guid)?;
+    let _ = verify_boot_tree(os_letter, &os_vol.volume_guid, &["Windows", "Boot"], false, true, os_acl, cancel)?;
+    let has_bcd_template = verify_bcdboot_source_files(os_letter, &os_vol.volume_guid, os_acl.entry)?;
     if has_bcd_template {
         let tpl_path = format!("{os_letter}:\\Windows\\System32\\config\\BCD-Template");
         verify_offline_hive_no_links("StrataRestoreBcdTpl", &tpl_path, cancel)?;
     }
-    verify_volume_root(boot_letter, &boot_vol.volume_guid)?;
     if !boot_is_fat {
-        verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["Boot"], true, false, cancel)?;
-        verify_boot_tree(boot_letter, &boot_vol.volume_guid, &["EFI"], true, false, cancel)?;
-        verify_boot_root_files(boot_letter, &boot_vol.volume_guid)?;
+        let probe_root_acl = if !live {
+            AclCheck::None
+        } else if same_volume {
+            AclCheck::OsRootAllowAddSubdir
+        } else {
+            AclCheck::StrictAdmin
+        };
+        let boot_dir_present = verify_boot_tree(
+            boot_letter,
+            &boot_vol.volume_guid,
+            &["Boot"],
+            true,
+            false,
+            VolumeAclPolicy { root: probe_root_acl, entry: boot_entry_acl },
+            cancel,
+        )?;
+        // On a single-volume MBR restore, tolerate stock `C:\` `Authenticated Users:(AD)` only
+        // when `\Boot` already exists with strict admin ACLs; if `\Boot` is absent, require a
+        // strictly admin-only root so an unprivileged user cannot race `bcdboot.exe` to create `\Boot`.
+        let boot_root_acl = if !live {
+            AclCheck::None
+        } else if same_volume && boot_dir_present {
+            AclCheck::OsRootAllowAddSubdir
+        } else {
+            AclCheck::StrictAdmin
+        };
+        verify_volume_root(boot_letter, &boot_vol.volume_guid, boot_root_acl)?;
+        let _ = verify_boot_tree(
+            boot_letter,
+            &boot_vol.volume_guid,
+            &["EFI"],
+            true,
+            false,
+            VolumeAclPolicy { root: boot_root_acl, entry: boot_entry_acl },
+            cancel,
+        )?;
+        verify_boot_root_files(boot_letter, &boot_vol.volume_guid, boot_entry_acl)?;
+    } else {
+        verify_volume_root(boot_letter, &boot_vol.volume_guid, AclCheck::None)?;
     }
-    verify_dest_bcd_hive(boot_letter, &boot_vol.volume_guid, layout.style, cancel)?;
+    verify_dest_bcd_hive(boot_letter, &boot_vol.volume_guid, layout.style, boot_entry_acl, cancel)?;
 
     let bcdboot_args = build_bcdboot_args(os_letter, boot_letter, layout.style, mode);
     let bcdboot = system32_exe("bcdboot.exe");

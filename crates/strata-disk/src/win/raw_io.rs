@@ -71,9 +71,10 @@ use crate::layout::{read_u32_le, read_u64_le, valid_logical_sector_size};
 pub(crate) use crate::plan::RzatTrimGeometry;
 use crate::plan::{
     IO_REPARSE_TAG_MOUNT_POINT, MAX_WIN_PATH_COMPONENTS, ParsedReparsePoint, WIN_DACL_UNTRUSTED_WRITE_MASK,
-    WIN_INHERIT_ONLY_ACE, WinLocalPath, ace_flags_inherit_only, dacl_mask_grants_write,
-    final_path_matches_verified_parent, has_win_device_prefix, is_allowed_compact_os_wof_reparse_buffer,
-    parse_reparse_data_buffer, parse_win_local_abs_path, reject_unsafe_win_file_prefix, validate_win_path_component,
+    WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, WIN_INHERIT_ONLY_ACE, WinLocalPath, ace_flags_inherit_only,
+    dacl_mask_matches, final_path_matches_verified_parent, has_win_device_prefix,
+    is_allowed_compact_os_wof_reparse_buffer, parse_reparse_data_buffer, parse_win_local_abs_path,
+    reject_unsafe_win_file_prefix, validate_win_path_component,
 };
 
 // Win32 `VirtualAlloc` always returns memory aligned to the 64 KiB allocation granularity.
@@ -122,6 +123,8 @@ const _: () = {
                 | GENERIC_WRITE
                 | GENERIC_ALL)
     );
+    assert!(0x0000_0004 == FILE_APPEND_DATA);
+    assert!(WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND == (WIN_DACL_UNTRUSTED_WRITE_MASK & !FILE_APPEND_DATA));
     assert!(WIN_INHERIT_ONLY_ACE == INHERIT_ONLY_ACE as u8);
 };
 
@@ -969,9 +972,10 @@ pub fn verify_handle_admin_or_current_user_owner(
     Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing {label}: owner is not {allowed}")))
 }
 
-pub fn verify_handle_no_untrusted_write_dacl(
+pub(crate) fn verify_handle_no_untrusted_dacl_mask(
     handle: &OwnedHandle,
     allow_trusted_installer: bool,
+    forbidden_mask: u32,
     label: &str,
 ) -> io::Result<()> {
     let mut buf = query_kernel_object_security(handle, DACL_SECURITY_INFORMATION)?;
@@ -1061,7 +1065,7 @@ pub fn verify_handle_no_untrusted_write_dacl(
                 }
                 // SAFETY: `mask_offset + size_of::<u32>() <= sid_offset < ace_size` inside live `buf`.
                 let mask = unsafe { std::ptr::read_unaligned(ace_ptr.cast::<u8>().add(mask_offset).cast::<u32>()) };
-                if !dacl_mask_grants_write(mask) {
+                if !dacl_mask_matches(mask, forbidden_mask) {
                     continue;
                 }
                 // SAFETY: `sid_offset + MIN_WIN32_SID_BYTES <= ace_size` inside live `buf`.
@@ -1106,6 +1110,14 @@ pub fn verify_handle_no_untrusted_write_dacl(
         }
     }
     Ok(())
+}
+
+pub fn verify_handle_no_untrusted_write_dacl(
+    handle: &OwnedHandle,
+    allow_trusted_installer: bool,
+    label: &str,
+) -> io::Result<()> {
+    verify_handle_no_untrusted_dacl_mask(handle, allow_trusted_installer, WIN_DACL_UNTRUSTED_WRITE_MASK, label)
 }
 
 pub fn volume_has_persistent_acls(handle: &OwnedHandle) -> io::Result<bool> {

@@ -1169,6 +1169,11 @@ pub(crate) fn is_fat_filesystem(fs: Option<&str>) -> bool {
     })
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn is_non_acl_filesystem(fs: &str) -> bool {
+    is_fat_filesystem(Some(fs)) || fs.eq_ignore_ascii_case("exFAT")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostRestoreMode {
     BareMetalWinRe,
@@ -1201,6 +1206,22 @@ pub(crate) fn build_bcdboot_args(
 }
 
 #[cfg(any(windows, test))]
+pub(crate) fn validate_post_restore_os_fs(
+    mode: PostRestoreMode,
+    os_vol_guid: &str,
+    os_fs: Option<&str>,
+) -> anyhow::Result<()> {
+    if mode == PostRestoreMode::LiveSecondary && os_fs.is_none_or(|f| f.is_empty() || is_non_acl_filesystem(f)) {
+        bail!(
+            "refusing post-restore boot repair on live host for OS volume {os_vol_guid} ({os_fs:?}): \
+             non-ACL filesystems (FAT/exFAT) lack persistent ACLs so assigning a temporary drive letter exposes the OS \
+             volume to unprivileged local users (rerun with --no-bcd or restore from WinRE)"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn validate_post_restore_boot_fs(
     style: PartitionStyle,
     mode: PostRestoreMode,
@@ -1214,11 +1235,14 @@ pub(crate) fn validate_post_restore_boot_fs(
             "GPT ESP volume {boot_vol_guid} reports non-FAT filesystem {boot_fs:?}; refusing post-restore boot repair"
         );
     }
-    if mode == PostRestoreMode::LiveSecondary && style == PartitionStyle::Mbr && boot_is_fat {
+    if mode == PostRestoreMode::LiveSecondary
+        && style == PartitionStyle::Mbr
+        && boot_fs.is_none_or(|f| f.is_empty() || is_non_acl_filesystem(f))
+    {
         bail!(
-            "refusing post-restore boot repair on live host for MBR FAT boot volume {boot_vol_guid} ({boot_fs:?}): \
-             FAT filesystems lack persistent ACLs so assigning a temporary drive letter exposes the boot partition \
-             to unprivileged local users (rerun with --no-bcd or restore from WinRE)"
+            "refusing post-restore boot repair on live host for MBR boot volume {boot_vol_guid} ({boot_fs:?}): \
+             non-ACL filesystems (FAT/exFAT) lack persistent ACLs so assigning a temporary drive letter exposes the boot \
+             partition to unprivileged local users (rerun with --no-bcd or restore from WinRE)"
         );
     }
     Ok(boot_is_fat)
@@ -1239,13 +1263,18 @@ pub(crate) const WIN_DACL_UNTRUSTED_WRITE_MASK: u32 = 0x0000_0002
     | 0x0008_0000
     | 0x4000_0000
     | 0x1000_0000;
+// Excludes only `FILE_APPEND_DATA` / `FILE_ADD_SUBDIRECTORY` (`0x0000_0004`) so stock Windows 11
+// `C:\` root (`Authenticated Users:(AD)` + `INHERIT_ONLY_ACE`) passes while file creation,
+// deletion, attribute/EA writes, and ACL takeover remain forbidden.
+#[cfg(any(windows, test))]
+pub(crate) const WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND: u32 = WIN_DACL_UNTRUSTED_WRITE_MASK & !0x0000_0004;
 // Windows `winnt.h` `INHERIT_ONLY_ACE` (`0x08`).
 #[cfg(any(windows, test))]
 pub(crate) const WIN_INHERIT_ONLY_ACE: u8 = 0x08;
 
 #[cfg(any(windows, test))]
-pub(crate) const fn dacl_mask_grants_write(mask: u32) -> bool {
-    (mask & WIN_DACL_UNTRUSTED_WRITE_MASK) != 0
+pub(crate) const fn dacl_mask_matches(mask: u32, forbidden_mask: u32) -> bool {
+    (mask & forbidden_mask) != 0
 }
 
 #[cfg(any(windows, test))]
@@ -2390,9 +2419,17 @@ mod tests {
     fn post_restore_fat_and_volume_guid_containment_helpers() {
         for fs in ["FAT", "fat", "FAT12", "fat16", "FAT32", "Fat32"] {
             assert!(is_fat_filesystem(Some(fs)), "expected FAT for {fs:?}");
+            assert!(is_non_acl_filesystem(fs), "expected non-ACL FS for {fs:?}");
+        }
+        for fs in ["exFAT", "EXFAT", "exfat"] {
+            assert!(!is_fat_filesystem(Some(fs)), "unexpected FAT match for {fs:?}");
+            assert!(is_non_acl_filesystem(fs), "expected non-ACL FS for {fs:?}");
         }
         for fs in [None, Some(""), Some("NTFS"), Some("ReFS"), Some("exFAT"), Some("RAW")] {
             assert!(!is_fat_filesystem(fs), "unexpected FAT match for {fs:?}");
+        }
+        for fs in ["", "NTFS", "ReFS", "RAW"] {
+            assert!(!is_non_acl_filesystem(fs), "unexpected non-ACL match for {fs:?}");
         }
 
         let vol = r"\\?\Volume{1234ABCD-5678-90AB-CDEF-1234567890AB}\";
@@ -2682,16 +2719,26 @@ mod tests {
     #[test]
     fn dacl_write_mask_and_inherit_only_helpers() {
         // Read + Execute + READ_CONTROL (== STANDARD_RIGHTS_WRITE) + SYNCHRONIZE + GENERIC_READ/EXECUTE
-        // must never trip the write mask.
-        assert!(!dacl_mask_grants_write(0));
-        assert!(!dacl_mask_grants_write(0x0012_0089)); // FILE_GENERIC_READ
-        assert!(!dacl_mask_grants_write(0x0012_00A9)); // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
-        assert!(!dacl_mask_grants_write(0x8000_0000 | 0x2000_0000)); // GENERIC_READ | GENERIC_EXECUTE
-        assert!(!dacl_mask_grants_write(0x0002_0000)); // READ_CONTROL / STANDARD_RIGHTS_WRITE
+        // must never trip either forbidden write mask.
+        for benign in [
+            0,
+            0x0012_0089,               // FILE_GENERIC_READ
+            0x0012_00A9,               // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+            0x8000_0000 | 0x2000_0000, // GENERIC_READ | GENERIC_EXECUTE
+            0x0002_0000,               // READ_CONTROL / STANDARD_RIGHTS_WRITE
+        ] {
+            assert!(!dacl_mask_matches(benign, WIN_DACL_UNTRUSTED_WRITE_MASK));
+            assert!(!dacl_mask_matches(benign, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND));
+        }
+
+        // `FILE_APPEND_DATA` / `FILE_ADD_SUBDIRECTORY` (`0x0000_0004`) is forbidden by the strict
+        // mask but tolerated by `WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND` for stock Windows `C:\`.
+        assert!(dacl_mask_matches(0x0000_0004, WIN_DACL_UNTRUSTED_WRITE_MASK));
+        assert!(!dacl_mask_matches(0x0000_0004, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND));
+        assert!(!dacl_mask_matches(0x0012_00A9 | 0x0000_0004, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND));
 
         for bit in [
             0x0000_0002, // FILE_WRITE_DATA / FILE_ADD_FILE
-            0x0000_0004, // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
             0x0000_0010, // FILE_WRITE_EA
             0x0000_0040, // FILE_DELETE_CHILD
             0x0000_0100, // FILE_WRITE_ATTRIBUTES
@@ -2701,7 +2748,11 @@ mod tests {
             0x4000_0000, // GENERIC_WRITE
             0x1000_0000, // GENERIC_ALL
         ] {
-            assert!(dacl_mask_grants_write(bit), "expected write bit 0x{bit:08X} to match");
+            assert!(dacl_mask_matches(bit, WIN_DACL_UNTRUSTED_WRITE_MASK), "expected write bit 0x{bit:08X} to match");
+            assert!(
+                dacl_mask_matches(bit, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND),
+                "expected write bit 0x{bit:08X} to remain forbidden under ALLOW_APPEND"
+            );
         }
 
         assert!(!ace_flags_inherit_only(0x00));
@@ -2730,7 +2781,7 @@ mod tests {
         );
 
         let vol = r"\\?\Volume{1234abcd-5678-90ab-cdef-1234567890ab}\";
-        // GPT requires FAT ESP in both modes.
+        // GPT requires FAT (not NTFS or exFAT) ESP in both modes.
         assert!(
             validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::BareMetalWinRe, vol, Some("FAT32"))
                 .unwrap()
@@ -2739,17 +2790,19 @@ mod tests {
             validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::LiveSecondary, vol, Some("FAT32"))
                 .unwrap()
         );
-        assert!(
-            validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::BareMetalWinRe, vol, Some("NTFS"))
-                .is_err()
-        );
-        assert!(
-            validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::LiveSecondary, vol, Some("NTFS"))
-                .is_err()
-        );
+        for non_fat in [Some("NTFS"), Some("exFAT"), None] {
+            assert!(
+                validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::BareMetalWinRe, vol, non_fat)
+                    .is_err()
+            );
+            assert!(
+                validate_post_restore_boot_fs(PartitionStyle::Gpt, PostRestoreMode::LiveSecondary, vol, non_fat)
+                    .is_err()
+            );
+        }
 
-        // LiveSecondary rejects MBR FAT32 (no persistent ACLs), allows MBR NTFS; BareMetalWinRe allows both.
-        for fat in ["FAT", "FAT16", "FAT32"] {
+        // LiveSecondary rejects MBR FAT* and exFAT (no persistent ACLs), allows MBR NTFS/ReFS.
+        for fat in ["FAT", "FAT12", "FAT16", "FAT32"] {
             let err =
                 validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::LiveSecondary, vol, Some(fat))
                     .expect_err("LiveSecondary must reject MBR FAT boot volume");
@@ -2759,13 +2812,38 @@ mod tests {
                     .unwrap()
             );
         }
+        for non_acl in [Some("exFAT"), Some("EXFAT"), Some(""), None] {
+            let err = validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::LiveSecondary, vol, non_acl)
+                .expect_err("LiveSecondary must reject non-ACL MBR boot volume");
+            assert!(err.to_string().contains("persistent ACLs"), "unexpected error: {err:#}");
+        }
         assert!(
-            !validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::LiveSecondary, vol, Some("NTFS"))
+            !validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::BareMetalWinRe, vol, Some("exFAT"))
                 .unwrap()
         );
-        assert!(
-            !validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::BareMetalWinRe, vol, Some("NTFS"))
-                .unwrap()
-        );
+        for acl_fs in ["NTFS", "ReFS"] {
+            assert!(
+                !validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::LiveSecondary, vol, Some(acl_fs))
+                    .unwrap()
+            );
+            assert!(
+                !validate_post_restore_boot_fs(PartitionStyle::Mbr, PostRestoreMode::BareMetalWinRe, vol, Some(acl_fs))
+                    .unwrap()
+            );
+        }
+
+        // LiveSecondary rejects non-ACL OS volumes (FAT*, exFAT, empty/unknown); allows NTFS/ReFS.
+        for bad_os in
+            [Some("FAT"), Some("FAT12"), Some("FAT16"), Some("FAT32"), Some("exFAT"), Some("EXFAT"), Some(""), None]
+        {
+            let err = validate_post_restore_os_fs(PostRestoreMode::LiveSecondary, vol, bad_os)
+                .expect_err("LiveSecondary must reject non-ACL OS volume");
+            assert!(err.to_string().contains("persistent ACLs"), "unexpected error: {err:#}");
+            validate_post_restore_os_fs(PostRestoreMode::BareMetalWinRe, vol, bad_os).unwrap();
+        }
+        for ok_os in ["NTFS", "ReFS"] {
+            validate_post_restore_os_fs(PostRestoreMode::LiveSecondary, vol, Some(ok_os)).unwrap();
+            validate_post_restore_os_fs(PostRestoreMode::BareMetalWinRe, vol, Some(ok_os)).unwrap();
+        }
     }
 }
