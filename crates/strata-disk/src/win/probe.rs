@@ -11,7 +11,7 @@ use std::ptr::{null, null_mut};
 use anyhow::{Context, bail, ensure};
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_READY,
-    ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
@@ -27,7 +27,6 @@ use windows_sys::Win32::System::Ioctl::{
     STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, StorageAccessAlignmentProperty,
     StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
-use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegQueryValueExW};
 
 use crate::layout::{
     DISK_LAYOUT_VERSION, DiskLayout, GPT_MAX_NAME_UTF16_UNITS, GPT_TYPE_LDM_DATA, GPT_TYPE_LDM_METADATA,
@@ -548,27 +547,6 @@ fn add_drive_letter_disks(letter: char, out: &mut BTreeSet<u32>) {
     }
 }
 
-fn query_reg_string(key: &OwnedRegKey, value_name: &str) -> Option<String> {
-    let name_w = to_wide(value_name);
-    let mut ty: REG_VALUE_TYPE = 0;
-    let mut cb = 0u32;
-    // SAFETY: Sizing query for registry value `name_w`.
-    let st = unsafe { RegQueryValueExW(key.as_raw(), name_w.as_ptr(), null(), &mut ty, null_mut(), &mut cb) };
-    if st != ERROR_SUCCESS || cb == 0 || cb > 65_536 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
-        return None;
-    }
-    let mut buf = vec![0u16; (cb as usize).div_ceil(2)];
-    let mut out_cb = (buf.len() * 2) as u32;
-    // SAFETY: `buf` is writable for `out_cb` bytes.
-    let st = unsafe {
-        RegQueryValueExW(key.as_raw(), name_w.as_ptr(), null(), &mut ty, buf.as_mut_ptr().cast(), &mut out_cb)
-    };
-    if st != ERROR_SUCCESS {
-        return None;
-    }
-    Some(from_wide(&buf))
-}
-
 /// Returns the canonical `\\?\Volume{uuid}\` GUID of the running Windows system volume (if backed
 /// by a standard volume rather than a WinPE RAM disk).
 pub fn system_os_volume_guid() -> Option<String> {
@@ -579,7 +557,7 @@ pub fn system_os_volume_guid() -> Option<String> {
 
 pub(crate) fn pe_boot_ramdisk_drive_letter() -> Option<char> {
     let key = OwnedRegKey::open_hklm_read(r"SYSTEM\CurrentControlSet\Control")?;
-    let pe_src = query_reg_string(&key, "PEBootRamdiskSourceDrive")?;
+    let pe_src = key.query_string("PEBootRamdiskSourceDrive").ok().flatten()?.value;
     drive_letter_from_path(&pe_src)
 }
 

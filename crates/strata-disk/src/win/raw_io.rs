@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use strata_blockio::hash::MAX_EXTENT_BYTES;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA,
-    ERROR_NO_MORE_FILES, ERROR_NOT_ALL_ASSIGNED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LUID,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_NOT_ALL_ASSIGNED,
+    ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_PRIVILEGES,
@@ -42,7 +42,10 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
-use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW,
+    RegOpenKeyExW, RegQueryValueExW,
+};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent};
 use windows_sys::core::PCWSTR;
 
@@ -56,6 +59,11 @@ const LOCK_RETRIES: usize = 5;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(200);
 // Win32 `UNICODE_STRING` extended-length path cap (UTF-16 code units).
 const MAX_FINAL_PATH_CHARS: usize = 32_768;
+// Caps registry string allocations at 64 KiB against oversized values.
+pub const MAX_REG_VALUE_BYTES: usize = 65_536;
+// Windows registry key names cap at 255 UTF-16 code units plus the terminating NUL.
+const INITIAL_REG_SUBKEY_CHARS: usize = 256;
+const MAX_REG_STRING_RETRIES: usize = 4;
 
 pub const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -87,6 +95,25 @@ impl Drop for OwnedHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegQueryError {
+    Oversized { val_type: REG_VALUE_TYPE, len: u32 },
+    UnexpectedType { val_type: REG_VALUE_TYPE, len: u32 },
+    Win32(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegString {
+    pub value: String,
+    pub expand_sz: bool,
+}
+
+fn decode_reg_utf16_bytes(bytes: &[u8]) -> String {
+    let units: Vec<u16> =
+        bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).take_while(|&u| u != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
 pub struct OwnedRegKey(HKEY);
 
 impl OwnedRegKey {
@@ -98,6 +125,9 @@ impl OwnedRegKey {
     }
 
     pub fn open_hklm_read(subkey: &str) -> Option<Self> {
+        if subkey.contains('\0') {
+            return None;
+        }
         let wide = to_wide(subkey);
         // SAFETY: `HKEY_LOCAL_MACHINE` is a predefined root handle and `wide` is NUL-terminated UTF-16.
         unsafe { Self::open_read_raw(HKEY_LOCAL_MACHINE, wide.as_ptr()) }
@@ -123,6 +153,161 @@ impl OwnedRegKey {
             unsafe { Self::from_raw(hkey) }
         } else {
             None
+        }
+    }
+
+    pub fn query_value_type(&self, value_name: &str) -> Result<Option<REG_VALUE_TYPE>, u32> {
+        if value_name.contains('\0') {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let name_w = to_wide(value_name);
+        let mut val_type: REG_VALUE_TYPE = 0;
+        // SAFETY: `self.0` is an open registry key, `name_w` is NUL-terminated UTF-16, `val_type`
+        // is writable, and null `lpData` with null `lpcbData` is valid per Win32 docs.
+        let rc = unsafe { RegQueryValueExW(self.0, name_w.as_ptr(), null(), &mut val_type, null_mut(), null_mut()) };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA {
+            return Ok(Some(val_type));
+        }
+        Err(rc)
+    }
+
+    pub fn query_dword(&self, value_name: &str) -> Result<Option<u32>, RegQueryError> {
+        if value_name.contains('\0') {
+            return Err(RegQueryError::Win32(ERROR_INVALID_PARAMETER));
+        }
+        let name_w = to_wide(value_name);
+        let mut val_type: REG_VALUE_TYPE = 0;
+        let mut buf = [0u8; size_of::<u32>()];
+        let mut cb = buf.len() as u32;
+        // SAFETY: `self.0` is an open registry key, `name_w` is NUL-terminated UTF-16, and `buf`
+        // is writable for 4 bytes.
+        let rc = unsafe { RegQueryValueExW(self.0, name_w.as_ptr(), null(), &mut val_type, buf.as_mut_ptr(), &mut cb) };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc == ERROR_MORE_DATA {
+            return Err(RegQueryError::Oversized { val_type, len: cb });
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(RegQueryError::Win32(rc));
+        }
+        if val_type != REG_DWORD || cb != size_of::<u32>() as u32 {
+            return Err(RegQueryError::UnexpectedType { val_type, len: cb });
+        }
+        Ok(Some(u32::from_le_bytes(buf)))
+    }
+
+    pub fn query_string(&self, value_name: &str) -> Result<Option<RegString>, RegQueryError> {
+        if value_name.contains('\0') {
+            return Err(RegQueryError::Win32(ERROR_INVALID_PARAMETER));
+        }
+        let name_w = to_wide(value_name);
+        let mut val_type: REG_VALUE_TYPE = 0;
+        let mut cb = 0u32;
+        // SAFETY: `self.0` is an open registry key, `name_w` is NUL-terminated UTF-16, and null
+        // `lpData` with non-null `lpcbData` queries value type and byte length.
+        let rc = unsafe { RegQueryValueExW(self.0, name_w.as_ptr(), null(), &mut val_type, null_mut(), &mut cb) };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(RegQueryError::Win32(rc));
+        }
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            return Err(RegQueryError::UnexpectedType { val_type, len: cb });
+        }
+        if (cb as usize) > MAX_REG_VALUE_BYTES {
+            return Err(RegQueryError::Oversized { val_type, len: cb });
+        }
+        if cb == 0 {
+            return Ok(Some(RegString { value: String::new(), expand_sz: val_type == REG_EXPAND_SZ }));
+        }
+
+        let mut buf = vec![0u8; cb as usize];
+        let mut out_cb = 0u32;
+        for _ in 0..MAX_REG_STRING_RETRIES {
+            out_cb = buf.len() as u32;
+            val_type = 0;
+            // SAFETY: `self.0` is an open registry key, `name_w` is NUL-terminated UTF-16, and
+            // `buf` is writable for `out_cb` bytes.
+            let rc = unsafe {
+                RegQueryValueExW(self.0, name_w.as_ptr(), null(), &mut val_type, buf.as_mut_ptr(), &mut out_cb)
+            };
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if rc == ERROR_MORE_DATA {
+                if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+                    return Err(RegQueryError::UnexpectedType { val_type, len: out_cb });
+                }
+                let needed = out_cb as usize;
+                if needed > MAX_REG_VALUE_BYTES {
+                    return Err(RegQueryError::Oversized { val_type, len: out_cb });
+                }
+                let next_len = needed.max(buf.len().saturating_mul(2)).min(MAX_REG_VALUE_BYTES);
+                if next_len <= buf.len() {
+                    return Err(RegQueryError::Oversized { val_type, len: out_cb });
+                }
+                buf.resize(next_len, 0);
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(RegQueryError::Win32(rc));
+            }
+            // Re-verify `val_type` and slice strictly to `out_cb` against concurrent type change,
+            // shrink, missing NUL terminator, or odd byte length between the two Win32 queries.
+            if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+                return Err(RegQueryError::UnexpectedType { val_type, len: out_cb });
+            }
+            let valid = &buf[..(out_cb as usize).min(buf.len())];
+            return Ok(Some(RegString { value: decode_reg_utf16_bytes(valid), expand_sz: val_type == REG_EXPAND_SZ }));
+        }
+        Err(RegQueryError::Oversized { val_type, len: out_cb })
+    }
+
+    pub fn enum_subkey_into(&self, index: u32, buf: &mut Vec<u16>, max_chars: usize) -> Result<Option<usize>, u32> {
+        let max_chars = max_chars.min(u32::MAX as usize);
+        if max_chars < 2 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let mut cap = buf.capacity().clamp(INITIAL_REG_SUBKEY_CHARS.min(max_chars), max_chars);
+        loop {
+            buf.resize(cap, 0);
+            let mut name_len = buf.len() as u32;
+            // SAFETY: `self.0` is an open registry key and `buf` is writable for `name_len` UTF-16 units.
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    self.0,
+                    index,
+                    buf.as_mut_ptr(),
+                    &mut name_len,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS {
+                buf.clear();
+                return Ok(None);
+            }
+            if rc == ERROR_MORE_DATA && cap < max_chars {
+                cap = cap.saturating_mul(2).min(max_chars);
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                buf.clear();
+                return Err(rc);
+            }
+            let used = (name_len as usize).min(buf.len());
+            // Guarantee a trailing NUL at `buf[used]` so callers can either decode `&buf[..used]`
+            // or pass `&buf` directly to `open_subkey_read`.
+            buf.truncate(used);
+            buf.push(0);
+            return Ok(Some(used));
         }
     }
 

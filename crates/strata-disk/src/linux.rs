@@ -298,10 +298,6 @@ fn ioctl_blkzeroout_raw(fd: BorrowedFd<'_>, offset: u64, len: u64) -> rustix::io
     unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::Setter::<BLKZEROOUT_OPCODE, [u64; 2]>::new(range)) }
 }
 
-pub fn ioctl_blkzeroout(fd: BorrowedFd<'_>, offset: u64, len: u64) -> io::Result<()> {
-    ioctl_blkzeroout_raw(fd, offset, len).map_err(io::Error::from)
-}
-
 pub fn ioctl_blkrrpart(fd: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: Linux `BLKRRPART` (`_IO(0x12, 95)`) takes no argument and asks the kernel to rescan partitions.
     unsafe { rustix::ioctl::ioctl(fd, rustix::ioctl::NoArg::<BLKRRPART_OPCODE>::new()) }.map_err(io::Error::from)

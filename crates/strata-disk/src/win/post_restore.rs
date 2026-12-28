@@ -27,8 +27,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW,
-    RegEnumKeyExW, RegEnumValueW, RegLoadKeyW, RegOpenKeyExW, RegQueryValueExW, RegUnLoadKeyW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW,
+    RegLoadKeyW, RegOpenKeyExW, RegUnLoadKeyW,
 };
 
 use crate::layout::{DiskLayout, PartitionRole, PartitionStyle};
@@ -36,8 +36,9 @@ use crate::plan::{final_path_within_volume_guid, is_fat_filesystem, win_volume_d
 use crate::win::disk_target::{query_disk_attributes, update_disk_properties};
 use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mount_points};
 use crate::win::raw_io::{
-    FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, device_io_control, enable_privilege, final_path_by_handle,
-    from_wide, last_os_error, last_win32_error, open_device, open_process_token, system32_exe, to_wide, win32_io_error,
+    FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, device_io_control, enable_privilege,
+    final_path_by_handle, from_wide, last_os_error, last_win32_error, open_device, open_process_token, system32_exe,
+    to_wide, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -48,6 +49,7 @@ const MAX_BOOT_WALK_DEPTH: usize = 16;
 const MAX_BOOT_WALK_ENTRIES: usize = 8_192;
 const MAX_HIVE_WALK_DEPTH: usize = 16;
 const MAX_HIVE_WALK_KEYS: usize = 8_192;
+const MAX_HIVE_SUBKEY_CHARS: usize = 16_384;
 
 enum EntryCheck {
     Missing,
@@ -412,22 +414,12 @@ fn poll_restored_volumes(
 }
 
 fn reject_symbolic_link_value(key: &OwnedRegKey, key_label: &str) -> anyhow::Result<()> {
-    let sym_name = to_wide("SymbolicLinkValue");
-    let mut val_type = 0u32;
-    // SAFETY: `key` is an open registry key with `KEY_READ`, `sym_name` is NUL-terminated UTF-16,
-    // `val_type` is writable, and null `lpData` with null `lpcbData` is valid per Win32 docs.
-    let rc =
-        unsafe { RegQueryValueExW(key.as_raw(), sym_name.as_ptr(), null(), &mut val_type, null_mut(), null_mut()) };
-    if rc == ERROR_FILE_NOT_FOUND {
-        return Ok(());
+    match key.query_value_type("SymbolicLinkValue") {
+        Ok(None) => Ok(()),
+        Ok(Some(REG_LINK)) => bail!("refusing REG_LINK registry symbolic link at {key_label}"),
+        Ok(Some(val_type)) => bail!("refusing unexpected SymbolicLinkValue (type {val_type}) at {key_label}"),
+        Err(rc) => Err(win32_io_error(rc)).with_context(|| format!("RegQueryValueExW({key_label}\\SymbolicLinkValue)")),
     }
-    if rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA {
-        if val_type == REG_LINK {
-            bail!("refusing REG_LINK registry symbolic link at {key_label}");
-        }
-        bail!("refusing unexpected SymbolicLinkValue (type {val_type}) at {key_label}");
-    }
-    Err(win32_io_error(rc)).with_context(|| format!("RegQueryValueExW({key_label}\\SymbolicLinkValue)"))
 }
 
 fn open_reg_component_no_link(
@@ -462,27 +454,18 @@ fn open_reg_component_no_link(
 }
 
 fn query_reg_dword_opt(key: &OwnedRegKey, value_name: &str, key_label: &str) -> anyhow::Result<Option<u32>> {
-    let name_w = to_wide(value_name);
-    let mut val_type = 0u32;
-    let mut buf = [0u8; size_of::<u32>()];
-    let mut cb = buf.len() as u32;
-    // SAFETY: `key` is an open `KEY_READ` handle, `name_w` is NUL-terminated UTF-16, and `buf` is writable for 4 bytes.
-    let rc =
-        unsafe { RegQueryValueExW(key.as_raw(), name_w.as_ptr(), null(), &mut val_type, buf.as_mut_ptr(), &mut cb) };
-    if rc == ERROR_FILE_NOT_FOUND {
-        return Ok(None);
+    match key.query_dword(value_name) {
+        Ok(val) => Ok(val),
+        Err(RegQueryError::Oversized { val_type, .. }) => {
+            bail!("unexpected oversized {value_name} value in {key_label} (type {val_type})")
+        }
+        Err(RegQueryError::UnexpectedType { val_type, len }) => {
+            bail!("unexpected {value_name} value type {val_type} (len {len}) in {key_label}; expected REG_DWORD")
+        }
+        Err(RegQueryError::Win32(rc)) => {
+            Err(win32_io_error(rc)).with_context(|| format!("RegQueryValueExW({key_label}\\{value_name})"))
+        }
     }
-    if rc == ERROR_MORE_DATA {
-        bail!("unexpected oversized {value_name} value in {key_label} (type {val_type})");
-    }
-    if rc != ERROR_SUCCESS {
-        return Err(win32_io_error(rc)).with_context(|| format!("RegQueryValueExW({key_label}\\{value_name})"));
-    }
-    ensure!(
-        val_type == REG_DWORD && cb == size_of::<u32>() as u32,
-        "unexpected {value_name} value type {val_type} (len {cb}) in {key_label}; expected REG_DWORD"
-    );
-    Ok(Some(u32::from_le_bytes(buf)))
 }
 
 fn verify_offline_hive_no_links(subkey_prefix: &str, hive_path: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
@@ -498,6 +481,7 @@ fn verify_offline_hive_no_links(subkey_prefix: &str, hive_path: &str, cancel: &A
             .with_context(|| format!("loaded offline hive root {root_label} is missing"))?;
 
         let mut stack: Vec<(OwnedRegKey, String, usize)> = vec![(root_key, root_label, 0)];
+        let mut name_buf: Vec<u16> = Vec::new();
         let mut visited: usize = 1;
 
         while let Some((key, label, depth)) = stack.pop() {
@@ -505,38 +489,18 @@ fn verify_offline_hive_no_links(subkey_prefix: &str, hive_path: &str, cancel: &A
                 bail!("post-restore cancelled while scanning offline hive {hive_path:?}");
             }
             let mut idx = 0u32;
-            let mut cap = 260usize;
             loop {
                 if cancel.load(Ordering::Acquire) {
                     bail!("post-restore cancelled while scanning offline hive {hive_path:?}");
                 }
-                let mut name_buf = vec![0u16; cap];
-                let mut name_len = name_buf.len() as u32;
-                // SAFETY: `key` is an open `KEY_READ` handle and `name_buf` is writable for `name_len` UTF-16 units.
-                let rc = unsafe {
-                    RegEnumKeyExW(
-                        key.as_raw(),
-                        idx,
-                        name_buf.as_mut_ptr(),
-                        &mut name_len,
-                        null(),
-                        null_mut(),
-                        null_mut(),
-                        null_mut(),
-                    )
-                };
-                if rc == ERROR_NO_MORE_ITEMS {
+                let Some(name_len) = key
+                    .enum_subkey_into(idx, &mut name_buf, MAX_HIVE_SUBKEY_CHARS)
+                    .map_err(win32_io_error)
+                    .with_context(|| format!("RegEnumKeyExW({label}[{idx}])"))?
+                else {
                     break;
-                }
-                if rc == ERROR_MORE_DATA && cap < 16_384 {
-                    cap *= 2;
-                    continue;
-                }
-                if rc != ERROR_SUCCESS {
-                    return Err(win32_io_error(rc)).with_context(|| format!("RegEnumKeyExW({label}[{idx}])"));
-                }
-                let used = (name_len as usize).min(name_buf.len());
-                let child_name = String::from_utf16(&name_buf[..used])
+                };
+                let child_name = String::from_utf16(&name_buf[..name_len])
                     .with_context(|| format!("invalid UTF-16 subkey name under {label}[{idx}]"))?;
                 let child_label = format!("{label}\\{child_name}");
                 visited += 1;
