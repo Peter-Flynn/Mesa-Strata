@@ -27,20 +27,21 @@ use windows_sys::Win32::Foundation::{
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetSidIdentifierAuthority,
-    GetSidSubAuthority, GetSidSubAuthorityCount, IsValidSid, IsWellKnownSid, LUID_AND_ATTRIBUTES,
+    AdjustTokenPrivileges, EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetSidIdentifierAuthority,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, IsWellKnownSid, LUID_AND_ATTRIBUTES,
     LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSID, SE_PRIVILEGE_ENABLED, SECURITY_NT_AUTHORITY,
-    TOKEN_PRIVILEGES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_TYPE_DISK, FIND_FIRST_EX_LARGE_FETCH, FileDispositionInfo, FileRenameInfo, FindClose, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FlushFileBuffers, GetFileInformationByHandle, GetFileType,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
-    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID, WIN32_FIND_DATAW, WriteFile,
+    FILE_TYPE_DISK, FIND_FIRST_EX_LARGE_FETCH, FileDispositionInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+    FindFirstFileExW, FindNextFileW, FlushFileBuffers, GetFileInformationByHandle, GetFileType,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile,
+    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID, WIN32_FIND_DATAW, WriteFile,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED};
@@ -92,7 +93,7 @@ const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
 const TRUSTED_INSTALLER_SUB_AUTHORITIES: [u32; 6] =
     [80, 956_008_885, 3_418_522_649, 1_831_038_044, 1_853_292_631, 2_271_478_464];
 
-// Windows WDK `wdm.h` `NtCreateFile` dispositions and create options.
+// Windows WDK `wdm.h` `NtCreateFile` dispositions, create options, and `NtSetInformationFile` classes.
 const FILE_OPEN: u32 = 0x0000_0001;
 const FILE_CREATE: u32 = 0x0000_0002;
 const FILE_OPEN_IF: u32 = 0x0000_0003;
@@ -103,6 +104,9 @@ const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x0000_0010;
 pub const FILE_SEQUENTIAL_ONLY: u32 = 0x0000_0004;
 pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 pub const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+// Windows `winnt.h` `FILE_PERSISTENT_ACLS` volume attribute flag.
+const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
 
 pub const FILE_SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -118,7 +122,8 @@ struct ObjectAttributes {
     security_quality_of_service: *const c_void,
 }
 
-// SAFETY: `NtCreateFile` is a standard `ntdll.dll` export matching the Windows WDK `NtCreateFile` ABI.
+// SAFETY: `NtCreateFile` and `NtSetInformationFile` are standard `ntdll.dll` exports matching the
+// Windows WDK ABI signatures.
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtCreateFile(
@@ -133,6 +138,13 @@ unsafe extern "system" {
         create_options: u32,
         ea_buffer: *const c_void,
         ea_length: u32,
+    ) -> NTSTATUS;
+    fn NtSetInformationFile(
+        file_handle: HANDLE,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        file_information: *const c_void,
+        length: u32,
+        file_information_class: u32,
     ) -> NTSTATUS;
 }
 
@@ -716,10 +728,79 @@ unsafe fn is_trusted_installer_sid(sid: PSID) -> bool {
     true
 }
 
+/// # Safety
+///
+/// `owner_sid` must be a valid non-null Win32 `SID` (`IsValidSid(owner_sid) != 0`) backed by live memory.
+unsafe fn is_current_process_user_sid(owner_sid: PSID) -> io::Result<bool> {
+    const _: () = assert!(align_of::<TOKEN_USER>() <= align_of::<u64>());
+
+    // SAFETY: `GetCurrentProcess` has no preconditions and returns the current process pseudo-handle.
+    let proc_h = unsafe { GetCurrentProcess() };
+    let mut raw_token: HANDLE = null_mut();
+    // SAFETY: `proc_h` is the current process pseudo-handle and `raw_token` is a writable out-pointer.
+    if unsafe { OpenProcessToken(proc_h, TOKEN_QUERY, &mut raw_token) } == 0 {
+        return Err(last_os_error());
+    }
+    // SAFETY: `OpenProcessToken` succeeded and returned a newly owned token handle.
+    let token = unsafe { OwnedHandle::from_raw(raw_token) }
+        .ok_or_else(|| io::Error::other("OpenProcessToken returned null handle"))?;
+
+    let mut needed = 0u32;
+    // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
+    let ok = unsafe { GetTokenInformation(token.as_raw(), TokenUser, null_mut(), 0, &mut needed) };
+    if ok != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GetTokenInformation(TokenUser) unexpectedly succeeded with zero-length buffer",
+        ));
+    }
+    let err = last_win32_error();
+    if err != ERROR_INSUFFICIENT_BUFFER {
+        return Err(win32_io_error(err));
+    }
+    if (needed as usize) < size_of::<TOKEN_USER>() || (needed as usize) > MAX_SECURITY_DESCRIPTOR_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("TokenUser buffer size {needed} out of bounds"),
+        ));
+    }
+
+    let mut tok_buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+    let buf_bytes = tok_buf.len() * size_of::<u64>();
+    // SAFETY: `token` is open with `TOKEN_QUERY` and `tok_buf` is 8-byte aligned and writable for `buf_bytes`.
+    if unsafe {
+        GetTokenInformation(token.as_raw(), TokenUser, tok_buf.as_mut_ptr().cast(), buf_bytes as u32, &mut needed)
+    } == 0
+    {
+        return Err(last_os_error());
+    }
+    if (needed as usize) < size_of::<TOKEN_USER>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GetTokenInformation(TokenUser) returned truncated size {needed}"),
+        ));
+    }
+    // SAFETY: `tok_buf` is 8-byte aligned (`>= align_of::<TOKEN_USER>()`) and initialized with a valid `TOKEN_USER`.
+    let user_sid = unsafe { (*tok_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    if user_sid.is_null() {
+        return Ok(false);
+    }
+    // SAFETY: `user_sid` points inside live `tok_buf`.
+    if unsafe { IsValidSid(user_sid) } == 0 {
+        return Ok(false);
+    }
+    // SAFETY: Caller guarantees `owner_sid` is valid and live; `user_sid` was validated above inside live `tok_buf`.
+    Ok(unsafe { EqualSid(owner_sid, user_sid) } != 0)
+}
+
 // `allow_trusted_installer` permits `NT SERVICE\TrustedInstaller` alongside `SYSTEM` and
 // `BUILTIN\Administrators` for OS ancestor directories (`C:\`, `C:\Program Files`) while keeping
 // strict `SYSTEM | Administrators` checks available for DPAPI/pipe custody.
-fn is_handle_trusted_owner(handle: &OwnedHandle, allow_trusted_installer: bool) -> io::Result<bool> {
+fn is_handle_trusted_owner(
+    handle: &OwnedHandle,
+    allow_trusted_installer: bool,
+    allow_current_user: bool,
+) -> io::Result<bool> {
     let mut needed = 0u32;
     // SAFETY: `handle` is open with `READ_CONTROL`; sizing query passes null buffer with length 0.
     let ok =
@@ -788,16 +869,23 @@ fn is_handle_trusted_owner(handle: &OwnedHandle, allow_trusted_installer: bool) 
         return Ok(false);
     }
     // SAFETY: `owner_sid` is validated non-null and points inside live `buf`.
-    let trusted = unsafe {
+    let admin = unsafe {
         IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
             || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
             || (allow_trusted_installer && is_trusted_installer_sid(owner_sid))
     };
-    Ok(trusted)
+    if admin {
+        return Ok(true);
+    }
+    if !allow_current_user {
+        return Ok(false);
+    }
+    // SAFETY: `owner_sid` is validated non-null and points inside live `buf`.
+    unsafe { is_current_process_user_sid(owner_sid) }
 }
 
 pub fn verify_handle_admin_owner(handle: &OwnedHandle, allow_trusted_installer: bool, label: &str) -> io::Result<()> {
-    if is_handle_trusted_owner(handle, allow_trusted_installer)? {
+    if is_handle_trusted_owner(handle, allow_trusted_installer, false)? {
         return Ok(());
     }
     let allowed = if allow_trusted_installer {
@@ -806,6 +894,44 @@ pub fn verify_handle_admin_owner(handle: &OwnedHandle, allow_trusted_installer: 
         "LocalSystem or Administrators"
     };
     Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing {label}: owner is not {allowed}")))
+}
+
+pub fn verify_handle_admin_or_current_user_owner(
+    handle: &OwnedHandle,
+    allow_trusted_installer: bool,
+    label: &str,
+) -> io::Result<()> {
+    if is_handle_trusted_owner(handle, allow_trusted_installer, true)? {
+        return Ok(());
+    }
+    let allowed = if allow_trusted_installer {
+        "LocalSystem, Administrators, TrustedInstaller, or current user"
+    } else {
+        "LocalSystem, Administrators, or current user"
+    };
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing {label}: owner is not {allowed}")))
+}
+
+pub fn volume_has_persistent_acls(handle: &OwnedHandle) -> io::Result<bool> {
+    let mut fs_flags = 0u32;
+    // SAFETY: `handle` is a valid open file or directory handle, `fs_flags` is a writable
+    // out-parameter, and all other `GetVolumeInformationByHandleW` output parameters are optional.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            handle.as_raw(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut fs_flags,
+            null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(last_os_error());
+    }
+    Ok((fs_flags & FILE_PERSISTENT_ACLS) != 0)
 }
 
 fn validate_local_dos_final_path(dos: String, label: &str) -> io::Result<String> {
@@ -858,23 +984,31 @@ fn canonical_local_dir_path(handle: &OwnedHandle, label: &str) -> io::Result<Str
     }
 }
 
-fn final_path_matching_namespace(handle: &OwnedHandle, parent_canon: &str, label: &str) -> io::Result<String> {
+/// # Safety
+///
+/// `handle` must be a valid open Win32 file or directory handle.
+unsafe fn final_path_matching_namespace_raw(handle: HANDLE, parent_canon: &str, label: &str) -> io::Result<String> {
     if parent_canon.get(..11).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\Volume{")) {
-        // SAFETY: `handle` is a valid open `OwnedHandle`.
-        let p = unsafe { final_path_by_handle_raw(handle.as_raw(), FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, label) }?;
+        // SAFETY: Caller guarantees `handle` is a valid open Win32 handle.
+        let p = unsafe { final_path_by_handle_raw(handle, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID, label) }?;
         validate_local_guid_final_path(p, label)
     } else {
-        // SAFETY: `handle` is a valid open `OwnedHandle`.
-        let dos = unsafe { final_path_by_handle_raw(handle.as_raw(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label) }?;
+        // SAFETY: Caller guarantees `handle` is a valid open Win32 handle.
+        let dos = unsafe { final_path_by_handle_raw(handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label) }?;
         validate_local_dos_final_path(dos, label)
     }
+}
+
+fn final_path_matching_namespace(handle: &OwnedHandle, parent_canon: &str, label: &str) -> io::Result<String> {
+    // SAFETY: `handle` is a valid open `OwnedHandle`.
+    unsafe { final_path_matching_namespace_raw(handle.as_raw(), parent_canon, label) }
 }
 
 fn ntstatus_to_io_error(status: NTSTATUS) -> io::Error {
     // SAFETY: `RtlNtStatusToDosError` maps any `NTSTATUS` value with no preconditions.
     let win32 = unsafe { RtlNtStatusToDosError(status) };
     if win32 == ERROR_MR_MID_NOT_FOUND {
-        io::Error::other(format!("NtCreateFile failed with NTSTATUS 0x{:08X}", status as u32))
+        io::Error::other(format!("NT syscall failed with NTSTATUS 0x{:08X}", status as u32))
     } else {
         win32_io_error(win32)
     }
@@ -1037,9 +1171,12 @@ fn query_dir_attributes(handle: &OwnedHandle, label: &str) -> io::Result<u32> {
     Ok(info.dwFileAttributes)
 }
 
-fn verify_regular_file_attrs(handle: &OwnedHandle, label: &str) -> io::Result<()> {
-    // SAFETY: `handle` is a valid open Win32 handle.
-    let file_type = unsafe { GetFileType(handle.as_raw()) };
+/// # Safety
+///
+/// `handle` must be a valid open Win32 file handle granted `FILE_READ_ATTRIBUTES`.
+unsafe fn verify_regular_file_attrs_raw(handle: HANDLE, label: &str) -> io::Result<()> {
+    // SAFETY: Caller guarantees `handle` is a valid open Win32 handle.
+    let file_type = unsafe { GetFileType(handle) };
     if file_type != FILE_TYPE_DISK {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1047,8 +1184,8 @@ fn verify_regular_file_attrs(handle: &OwnedHandle, label: &str) -> io::Result<()
         ));
     }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
-    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+    // SAFETY: Caller guarantees `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
         return Err(last_os_error());
     }
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -1064,6 +1201,11 @@ fn verify_regular_file_attrs(handle: &OwnedHandle, label: &str) -> io::Result<()
         ));
     }
     Ok(())
+}
+
+fn verify_regular_file_attrs(handle: &OwnedHandle, label: &str) -> io::Result<()> {
+    // SAFETY: `handle` is an open `OwnedHandle` granted `FILE_READ_ATTRIBUTES` by callers.
+    unsafe { verify_regular_file_attrs_raw(handle.as_raw(), label) }
 }
 
 fn read_reparse_point_buffer(handle: &OwnedHandle, label: &str) -> io::Result<Vec<u8>> {
@@ -1326,6 +1468,20 @@ pub fn open_verified_parent_and_leaf(path: &Path, create_missing: bool) -> io::R
     Ok((parent, leaf))
 }
 
+fn ensure_parent_not_reparse(parent: &VerifiedDir) -> io::Result<()> {
+    let parent_str = verified_parent_str(parent)?;
+    // `ShareAccess` does not block `FILE_WRITE_ATTRIBUTES` / `FSCTL_SET_REPARSE_POINT` on an empty
+    // directory, and `FILE_OPEN_REPARSE_POINT` only suppresses reparse on the final component, not
+    // on `RelatedFileObject` (`parent.handle()`).
+    if (query_dir_attributes(parent.handle(), parent_str)? & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing reparse point on verified parent directory {parent_str:?}"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn open_regular_file_in_dir(
     parent: &VerifiedDir,
     leaf: &str,
@@ -1335,6 +1491,9 @@ pub fn open_regular_file_in_dir(
     extra_options: u32,
 ) -> io::Result<OwnedHandle> {
     let parent_str = verified_parent_str(parent)?;
+    if create {
+        ensure_parent_not_reparse(parent)?;
+    }
     let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
     // `FILE_SYNCHRONOUS_IO_NONALERT` requires `SYNCHRONIZE` in `DesiredAccess`.
     let desired_access = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -1386,6 +1545,9 @@ pub fn open_child_dir_no_follow(parent: &VerifiedDir, leaf: &str) -> io::Result<
 /// returns it as a pinned `VerifiedDir` (refusing any reparse point on `leaf`).
 pub fn open_child_dir_pinned_in_dir(parent: &VerifiedDir, leaf: &str, create_missing: bool) -> io::Result<VerifiedDir> {
     let parent_str = verified_parent_str(parent)?;
+    if create_missing {
+        ensure_parent_not_reparse(parent)?;
+    }
     let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
     let (handle, _) = open_child_dir_pinned(parent.handle(), leaf, create_missing, 0, false, &label)?;
     let attrs = query_dir_attributes(&handle, &label)?;
@@ -1427,7 +1589,8 @@ unsafe fn mark_raw_handle_for_deletion(handle: HANDLE) -> io::Result<()> {
 
 /// # Safety
 ///
-/// `handle` must be a valid open Win32 file handle granted `DELETE` access on the same volume as `parent`.
+/// `handle` must be a valid open synchronous Win32 file handle (`FILE_SYNCHRONOUS_IO_NONALERT`)
+/// granted `DELETE` access on the same volume as `parent`.
 unsafe fn rename_handle_in_dir(handle: HANDLE, parent: &VerifiedDir, leaf: &str) -> io::Result<()> {
     const _: () = {
         assert!(align_of::<FILE_RENAME_INFO>() <= align_of::<u64>());
@@ -1461,35 +1624,25 @@ unsafe fn rename_handle_in_dir(handle: HANDLE, parent: &VerifiedDir, leaf: &str)
         let dst = raw_buf.as_mut_ptr().cast::<u8>().add(name_off).cast::<u16>();
         std::ptr::copy_nonoverlapping(leaf_utf16.as_ptr(), dst, leaf_utf16.len());
     }
-    // SAFETY: Caller guarantees `handle` is open with `DELETE` on `parent`'s volume; `raw_buf`
-    // holds a valid `FILE_RENAME_INFO` payload of `buf_bytes_u32` bytes.
-    if unsafe { SetFileInformationByHandle(handle, FileRenameInfo, raw_buf.as_ptr().cast(), buf_bytes_u32) } == 0 {
-        return Err(last_os_error());
+    // Win32 `SetFileInformationByHandle(FileRenameInfo)` runs `RtlDosPathNameToNtPathName_U` on
+    // `FileName` before invoking the kernel, which fails with `ERROR_INVALID_NAME` (123) whenever
+    // `RootDirectory` is non-null. Call `NtSetInformationFile(FileRenameInformation)` directly;
+    // WDK `FILE_RENAME_INFORMATION` has the exact same `#[repr(C)]` layout as `FILE_RENAME_INFO`.
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: Caller guarantees `handle` is open synchronously with `DELETE` on `parent`'s volume;
+    // `raw_buf` holds a valid `FILE_RENAME_INFORMATION` payload of `buf_bytes_u32` bytes and `iosb`
+    // stays live through the synchronous syscall.
+    let status = unsafe {
+        NtSetInformationFile(handle, &mut iosb, raw_buf.as_ptr().cast(), buf_bytes_u32, FILE_RENAME_INFORMATION_CLASS)
+    };
+    if status < 0 {
+        return Err(ntstatus_to_io_error(status));
     }
     Ok(())
 }
 
 pub fn delete_regular_file_in_dir(parent: &VerifiedDir, leaf: &str) -> io::Result<()> {
-    let parent_str = verified_parent_str(parent)?;
-    let label = format!("{}\\{leaf}", parent_str.trim_end_matches('\\'));
-    let handle = nt_create_component_status(
-        parent.handle(),
-        leaf,
-        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        0,
-        FILE_SHARE_ALL,
-        FILE_OPEN,
-        FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-    )?
-    .map_err(ntstatus_to_io_error)?;
-    verify_regular_file_attrs(&handle, &label)?;
-    let final_path = final_path_matching_namespace(&handle, parent_str, &label)?;
-    if !final_path_matches_verified_parent(&final_path, parent_str, Some(leaf)) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing {label}: resolved path {final_path:?} escapes verified parent {parent_str:?}"),
-        ));
-    }
+    let handle = open_regular_file_in_dir(parent, leaf, DELETE, FILE_SHARE_ALL, false, 0)?;
     // Mark for deletion only after verifying `handle` is a regular non-reparse disk file inside `parent`.
     // SAFETY: `handle` was opened with `DELETE` access above and stays open until return.
     unsafe { mark_raw_handle_for_deletion(handle.as_raw()) }
@@ -1515,8 +1668,10 @@ fn atomic_stage_and_rename_in_dir(
     write_fn: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     validate_single_component(leaf)?;
+    let parent_str = verified_parent_str(parent)?;
+    ensure_parent_not_reparse(parent)?;
     let pid = std::process::id();
-    let mut tmp_handle = None;
+    let mut created = None;
     for _ in 0..MAX_TMP_CREATE_RETRIES {
         let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut rnd = [0u8; 4];
@@ -1532,22 +1687,38 @@ fn atomic_stage_and_rename_in_dir(
             FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
         )? {
             Ok(h) => {
-                tmp_handle = Some(h);
+                created = Some((h, tmp_name));
                 break;
             }
             Err(STATUS_OBJECT_NAME_COLLISION) => continue,
             Err(st) => return Err(ntstatus_to_io_error(st)),
         }
     }
-    let tmp_handle = tmp_handle.ok_or_else(|| {
+    let (tmp_handle, tmp_name) = created.ok_or_else(|| {
         io::Error::new(io::ErrorKind::AlreadyExists, "exhausted retries creating staging file in verified directory")
     })?;
 
+    // Arm cleanup immediately so any verification failure deletes the empty temp file. Once
+    // verified inside `parent` with `FILE_SHARE_NONE`, `parent` is non-empty and NTFS refuses
+    // `FSCTL_SET_REPARSE_POINT` on `parent` with `STATUS_DIRECTORY_NOT_EMPTY` through rename.
     let mut staged = TempFileCleanup { file: File::from(tmp_handle), disarmed: false };
+    let tmp_label = format!("{}\\{tmp_name}", parent_str.trim_end_matches('\\'));
+    let raw_tmp = staged.file.as_raw_handle();
+    // SAFETY: `staged.file` was opened with `FILE_GENERIC_READ` (which includes `FILE_READ_ATTRIBUTES`).
+    unsafe { verify_regular_file_attrs_raw(raw_tmp, &tmp_label) }?;
+    // SAFETY: `staged.file` is a valid open `File` handle.
+    let tmp_final = unsafe { final_path_matching_namespace_raw(raw_tmp, parent_str, &tmp_label) }?;
+    if !final_path_matches_verified_parent(&tmp_final, parent_str, Some(&tmp_name)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {tmp_label}: resolved path {tmp_final:?} escapes verified parent {parent_str:?}"),
+        ));
+    }
+
     write_fn(&mut staged.file)?;
     staged.file.sync_all()?;
-    // SAFETY: `staged.file` was created inside `parent` with `DELETE` access.
-    unsafe { rename_handle_in_dir(staged.file.as_raw_handle(), parent, leaf) }?;
+    // SAFETY: `staged.file` was created synchronously inside `parent` with `DELETE` access.
+    unsafe { rename_handle_in_dir(raw_tmp, parent, leaf) }?;
     staged.disarmed = true;
     Ok(())
 }
@@ -2275,10 +2446,19 @@ pub fn system_windows_directory() -> anyhow::Result<String> {
         if n == 0 {
             return Err(last_os_error()).context("GetSystemWindowsDirectoryW");
         }
-        if (n as usize) < buf.len() {
-            return Ok(String::from_utf16_lossy(&buf[..n as usize]));
+        let n_usize = n as usize;
+        if n_usize < buf.len() {
+            let dir =
+                String::from_utf16(&buf[..n_usize]).context("GetSystemWindowsDirectoryW returned invalid UTF-16")?;
+            if dir.is_empty() || dir.contains(['"', '\0']) {
+                bail!("GetSystemWindowsDirectoryW returned invalid directory");
+            }
+            return Ok(dir);
         }
-        buf.resize((n as usize) + 1, 0);
+        if n_usize >= MAX_FINAL_PATH_CHARS {
+            bail!("GetSystemWindowsDirectoryW length {n} exceeds {MAX_FINAL_PATH_CHARS} chars");
+        }
+        buf.resize(n_usize + 1, 0);
     }
 }
 
