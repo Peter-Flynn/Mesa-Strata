@@ -877,6 +877,22 @@ where
     )
 }
 
+fn fetch_exact_hash_range<S: ResyncSink>(
+    batcher: &mut BlockWriteBatcher<'_, S>,
+    level: u8,
+    start: u64,
+    count: u32,
+) -> anyhow::Result<Vec<[u8; 16]>> {
+    let hashes = batcher.sink_mut().hash_range(level, start, count)?;
+    batcher.note_wire_roundtrip();
+    ensure!(
+        hashes.len() == count as usize,
+        "truncated L{level} HashRangeReply: expected {count} entries, got {}",
+        hashes.len()
+    );
+    Ok(hashes)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_incremental_blocks_tracked<C, D, S>(
     session: &mut NetSession<C, D>,
@@ -929,8 +945,7 @@ where
         if batcher.sink_mut().session.is_cancelled() {
             bail!("volume backup cancelled");
         }
-        let l1_hashes = batcher.sink_mut().hash_range(1, start, count)?;
-        batcher.note_wire_roundtrip();
+        let l1_hashes = fetch_exact_hash_range(&mut batcher, 1, start, count)?;
 
         for &g in group_slice {
             if batcher.sink_mut().session.is_cancelled() {
@@ -1515,7 +1530,7 @@ where
             if batcher.sink_mut().session.is_cancelled() {
                 bail!("file backup cancelled");
             }
-            let l1_hashes = batcher.sink_mut().hash_range(1, start, count)?;
+            let l1_hashes = fetch_exact_hash_range(&mut batcher, 1, start, count)?;
             non_zero_groups.clear();
             for &g in group_slice {
                 batcher.stats_mut().groups_compared += 1;
@@ -1535,7 +1550,7 @@ where
                     if batcher.sink_mut().session.is_cancelled() {
                         bail!("file backup cancelled");
                     }
-                    let l0_hashes = batcher.sink_mut().hash_range(0, l0_start, l0_count)?;
+                    let l0_hashes = fetch_exact_hash_range(&mut batcher, 0, l0_start, l0_count)?;
                     batcher.stats_mut().l0_queries += 1;
                     for &blk in blk_slice {
                         if batcher.sink_mut().session.is_cancelled() {
@@ -1550,6 +1565,7 @@ where
                         sparse_checked += 1;
                         if sparse_checked >= PROGRESS_BLOCK_STRIDE {
                             sparse_checked = 0;
+                            batcher.maybe_keepalive()?;
                             let st = batcher.stats();
                             tracker.blocks_sent = st.blocks_sent;
                             tracker.blocks_discarded = st.blocks_discarded;
@@ -1577,7 +1593,7 @@ where
                 if batcher.sink_mut().session.is_cancelled() {
                     bail!("file backup cancelled");
                 }
-                let l0_hashes = batcher.sink_mut().hash_range(0, start, count)?;
+                let l0_hashes = fetch_exact_hash_range(&mut batcher, 0, start, count)?;
                 batcher.stats_mut().l0_queries += 1;
 
                 let mut idx = 0usize;
@@ -1627,6 +1643,7 @@ where
                         blocks_since_check += 1;
                         if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
                             blocks_since_check = 0;
+                            batcher.maybe_keepalive()?;
                             let st = batcher.stats();
                             tracker.bytes_done = done_bytes;
                             tracker.blocks_sent = st.blocks_sent;
@@ -4431,5 +4448,130 @@ mod tests {
         drop(sess);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn truncated_hash_range_returns_err_without_panic() {
+        use strata_blockio::resync::{BlockWriteBatcher, BlockWriteSink, ResyncSink};
+
+        struct UnreachableSource;
+        impl ResyncSource for UnreachableSource {
+            fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> strata_blockio::Result<()> {
+                panic!("source read must not run after truncated HashRangeReply");
+            }
+        }
+
+        struct ShortSink;
+        impl BlockWriteSink for ShortSink {
+            fn write_extent(&mut self, _offset: u64, _data: &[u8], _hashes: &[[u8; 16]]) -> strata_blockio::Result<()> {
+                unreachable!()
+            }
+            fn discard(&mut self, _offset: u64, _len: u64) -> strata_blockio::Result<()> {
+                unreachable!()
+            }
+            fn checkpoint(&mut self, _seq: u64) -> strata_blockio::Result<()> {
+                unreachable!()
+            }
+        }
+        impl ResyncSink for ShortSink {
+            fn hash_range(&mut self, _level: u8, _start: u64, _count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
+                Ok(vec![[0x66; 16]])
+            }
+        }
+
+        let bs = 65_536u32;
+        let n_blocks = 32u64;
+        let logical_size = n_blocks * u64::from(bs);
+
+        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(4096);
+        let child = std::thread::spawn(move || {
+            test_auth_handshake(&mut c_ctl);
+            let expect_and_reply = |ctl: &mut MemoryPipeEnd, exp_level: u8, exp_count: u32, fill: u8| {
+                assert!(matches!(
+                    recv_msg::<_, WReq>(ctl).unwrap(),
+                    Some(WReq::HashRange { level, count, .. }) if level == exp_level && count == exp_count
+                ));
+                send_msg(ctl, &WResp::HashChunk { hashes: vec![[fill; 16]] }).unwrap();
+                send_msg(ctl, &WResp::ListEnd).unwrap();
+            };
+
+            expect_and_reply(&mut c_ctl, 1, 2, 0x11);
+            expect_and_reply(&mut c_ctl, 1, 2, 0x22);
+            expect_and_reply(&mut c_ctl, 1, 1, 0x33);
+            expect_and_reply(&mut c_ctl, 0, 2, 0x44);
+            expect_and_reply(&mut c_ctl, 0, 2, 0x55);
+            assert_eq!(recv_msg::<_, WReq>(&mut c_ctl).unwrap(), None);
+        });
+
+        let mut sess = connect_test_session(p_ctl, FailWritePipe(ErrorKind::BrokenPipe));
+        let mut src = UnreachableSource;
+        let mut tracker = super::ProgressTracker::new(None, logical_size);
+
+        let mut two_groups = BlockMask::empty(n_blocks);
+        two_groups.set(0);
+        two_groups.set(16);
+        let err = super::upload_incremental_blocks_tracked(
+            &mut sess,
+            &mut src,
+            logical_size,
+            bs,
+            &two_groups,
+            &BlockMask::empty(n_blocks),
+            &ExclusionSet::empty(),
+            256 * 1024,
+            &mut tracker,
+            0,
+            0,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("truncated L1 HashRangeReply: expected 2 entries, got 1"), "{err:#}");
+
+        let err = super::upload_file_cbt_delta_tracked(
+            &mut sess,
+            &mut src,
+            logical_size,
+            bs,
+            &FileDirtyPlan { candidate_dirty: BlockMask::empty(n_blocks), newly_sparse: two_groups },
+            256 * 1024,
+            &mut tracker,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("truncated L1 HashRangeReply: expected 2 entries, got 1"), "{err:#}");
+
+        let mut two_blocks = BlockMask::empty(n_blocks);
+        two_blocks.set(0);
+        two_blocks.set(1);
+        let err = super::upload_file_cbt_delta_tracked(
+            &mut sess,
+            &mut src,
+            logical_size,
+            bs,
+            &FileDirtyPlan { candidate_dirty: BlockMask::empty(n_blocks), newly_sparse: two_blocks.clone() },
+            256 * 1024,
+            &mut tracker,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("truncated L0 HashRangeReply: expected 2 entries, got 1"), "{err:#}");
+
+        let err = super::upload_file_cbt_delta_tracked(
+            &mut sess,
+            &mut src,
+            logical_size,
+            bs,
+            &FileDirtyPlan { candidate_dirty: two_blocks, newly_sparse: BlockMask::empty(n_blocks) },
+            256 * 1024,
+            &mut tracker,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("truncated L0 HashRangeReply: expected 2 entries, got 1"), "{err:#}");
+
+        let mut short_sink = ShortSink;
+        let mut batcher = BlockWriteBatcher::new(&mut short_sink, bs, n_blocks, 256 * 1024).unwrap();
+        let err = super::fetch_exact_hash_range(&mut batcher, 0, 0, 2).unwrap_err();
+        assert!(err.to_string().contains("truncated L0 HashRangeReply: expected 2 entries, got 1"), "{err:#}");
+
+        drop(sess);
+        child.join().unwrap();
     }
 }

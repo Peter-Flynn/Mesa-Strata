@@ -8,7 +8,7 @@ use strata_svc::config::DEFAULT_CONFIG_PATH;
 struct Args {
     #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
     config: PathBuf,
-    #[arg(long, alias = "console")]
+    #[arg(long)]
     foreground: bool,
     #[arg(long, hide = true)]
     net_child: bool,
