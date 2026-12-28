@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::schedule::{self, default_max_jitter_secs};
 
+pub const DEFAULT_DATA_DIR: &str = r"C:\ProgramData\Strata";
 pub const DEFAULT_CONFIG_PATH: &str = r"C:\ProgramData\Strata\config.json";
 pub const DEFAULT_KEY_FILE: &str = r"C:\ProgramData\Strata\client.key.dpapi";
 pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\Strata\state";
@@ -27,6 +28,17 @@ pub const MAX_SERVER_LEN: usize = 255;
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_SERIAL_SELECTOR_LEN: usize = 96;
+
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(win_dir) = strata_disk::win::raw_io::system_windows_directory() {
+        let b = win_dir.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return PathBuf::from(format!(r"{}:\ProgramData\Strata", char::from(b[0].to_ascii_uppercase())));
+        }
+    }
+    PathBuf::from(DEFAULT_DATA_DIR)
+}
 
 fn default_key_file() -> PathBuf {
     PathBuf::from(DEFAULT_KEY_FILE)

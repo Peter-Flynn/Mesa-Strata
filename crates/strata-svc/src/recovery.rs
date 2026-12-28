@@ -46,13 +46,13 @@ fn is_unc_or_device_path(path: &Path) -> bool {
         || strata_disk::plan::has_win_device_prefix(&raw)
 }
 
+#[cfg(not(windows))]
 fn strip_trailing_seps(path: &Path) -> PathBuf {
     let mut out: PathBuf = path.components().collect();
     if out.as_os_str().is_empty() {
         return path.to_path_buf();
     }
-    if !cfg!(windows)
-        && let Some(s) = out.to_str()
+    if let Some(s) = out.to_str()
         && has_windows_drive_prefix(s)
     {
         let trimmed = s.trim_end_matches(['/', '\\']);
@@ -146,6 +146,7 @@ fn path_is_same_or_under(candidate: &Path, forbidden: &Path) -> bool {
     cand_parts[..forb_parts.len()] == forb_parts[..]
 }
 
+#[cfg(not(windows))]
 fn check_not_symlink(path: &Path, label: &str) -> anyhow::Result<Option<fs::Metadata>> {
     // Strip trailing separators before `symlink_metadata` so `lstat` inspects the link itself
     // rather than following a trailing `/` or `\` into its target directory.
@@ -189,12 +190,15 @@ fn check_dest_and_ancestors_not_symlink(dest_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-const DEFAULT_STRATA_DATA_DIR: &str = r"C:\ProgramData\Strata";
 const DEFAULT_WINDOWS_SYSTEM32_DIR: &str = r"C:\Windows\System32";
-// Win32 `MAX_PATH` UTF-16 code units (including NUL); `pnputil.exe` rejects `\\?\` verbatim
-// prefixes on standard-length paths below this bound.
+// Win32 `MAX_PATH` UTF-16 code units (including NUL); `pnputil.exe` and `SetVolumeMountPointW`
+// require standard DOS paths without `\\?\` below this bound.
 #[cfg(any(windows, test))]
 const WIN32_MAX_PATH: usize = 260;
+#[cfg(windows)]
+const MAX_DRIVER_COPY_DEPTH: usize = 16;
+#[cfg(windows)]
+const MAX_DRIVER_COPY_FILES: usize = 65_536;
 
 fn portable_parent(path: &Path) -> Option<PathBuf> {
     if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -224,10 +228,13 @@ fn forbidden_export_dirs(cfg: &SvcConfig, config_path: &Path) -> Vec<(&'static s
         dirs.push(("state directory", cfg.state_dir.clone()));
     }
     #[cfg(windows)]
-    if let Some(pd) = std::env::var_os("ProgramData").filter(|s| !s.is_empty()) {
-        dirs.push(("Strata ProgramData directory", PathBuf::from(pd).join("Strata")));
+    {
+        dirs.push(("Strata ProgramData directory", crate::config::default_data_dir()));
+        if let Some(pd) = std::env::var_os("ProgramData").filter(|s| !s.is_empty()) {
+            dirs.push(("Strata ProgramData directory", PathBuf::from(pd).join("Strata")));
+        }
     }
-    dirs.push(("default Strata ProgramData directory", PathBuf::from(DEFAULT_STRATA_DATA_DIR)));
+    dirs.push(("default Strata ProgramData directory", PathBuf::from(crate::config::DEFAULT_DATA_DIR)));
     #[cfg(windows)]
     {
         let win_dir = strata_disk::win::raw_io::system_windows_directory().ok().or_else(|| {
@@ -265,7 +272,12 @@ fn check_not_forbidden_export_dest(
 }
 
 #[cfg(any(windows, test))]
-fn format_verified_dos_path(dos_raw: &str, label: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn format_verified_dos_path(
+    dos_raw: &str,
+    label: &str,
+    allow_drive_root: bool,
+    reserve_trailing_sep: bool,
+) -> anyhow::Result<PathBuf> {
     if dos_raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\UNC\")) {
         bail!("refusing {label}: resolved path {dos_raw:?} is on a UNC network share");
     }
@@ -278,8 +290,13 @@ fn format_verified_dos_path(dos_raw: &str, label: &str) -> anyhow::Result<PathBu
         "refusing {label}: resolved path {dos_raw:?} has no local DOS drive-letter path"
     );
     let rest = stripped[3..].trim_end_matches('\\');
+    if rest.is_empty() && !allow_drive_root {
+        bail!("refusing {label}: resolved path {dos_raw:?} is a bare drive root");
+    }
     let normalized = if rest.is_empty() { &stripped[..3] } else { &stripped[..3 + rest.len()] };
-    if normalized.encode_utf16().count() < WIN32_MAX_PATH {
+    // Reserve 1 UTF-16 unit for NUL (2 when callers such as `SetVolumeMountPointW` append `\`).
+    let extra = if reserve_trailing_sep && !normalized.ends_with('\\') { 2 } else { 1 };
+    if normalized.encode_utf16().count() + extra <= WIN32_MAX_PATH {
         Ok(PathBuf::from(normalized))
     } else {
         Ok(PathBuf::from(format!(r"\\?\{normalized}")))
@@ -290,27 +307,58 @@ fn format_verified_dos_path(dos_raw: &str, label: &str) -> anyhow::Result<PathBu
 fn verified_dir_dos_path(dir: &crate::win::VerifiedDir, label: &str) -> anyhow::Result<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, VOLUME_NAME_DOS};
     let dos_raw = crate::win::final_path_by_handle(dir.handle(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label)?;
-    format_verified_dos_path(&dos_raw, label)
+    format_verified_dos_path(&dos_raw, label, true, false)
 }
+
+#[cfg(windows)]
+fn check_leaf_absent_or_regular_in_dir(dir: &crate::win::VerifiedDir, leaf: &str, label: &str) -> anyhow::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    match crate::win::open_regular_file_in_dir(dir, leaf, FILE_READ_ATTRIBUTES, crate::win::FILE_SHARE_ALL, false, 0) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("inspecting {label} {leaf:?} in {}", dir.canonical_path().display())),
+    }
+}
+
+#[cfg(windows)]
+type DestPin = crate::win::VerifiedDir;
+#[cfg(not(windows))]
+type DestPin = ();
 
 fn write_recovery_files_into(
     dest_clean: &Path,
+    dest_pin: &DestPin,
     restore_exe_src: &Path,
     recovery_bytes: &[u8],
 ) -> anyhow::Result<RecoveryExportResult> {
     let restore_dst = dest_clean.join(RESTORE_EXE_NAME);
-    if let Some(meta) = check_not_symlink(&restore_dst, "target binary")? {
-        ensure!(meta.is_file(), "target path {} exists and is not a regular file", restore_dst.display());
-    }
     let recovery_dst = dest_clean.join(RECOVERY_JSON_NAME);
-    if let Some(meta) = check_not_symlink(&recovery_dst, "recovery.json")? {
-        ensure!(meta.is_file(), "target path {} exists and is not a regular file", recovery_dst.display());
-    }
 
-    strata_proto::fs::atomic_copy_file(restore_exe_src, &restore_dst)
-        .with_context(|| format!("copying {} -> {}", restore_exe_src.display(), restore_dst.display()))?;
-    strata_proto::fs::atomic_write_file(&recovery_dst, recovery_bytes, 0o644)
-        .with_context(|| format!("writing {}", recovery_dst.display()))?;
+    #[cfg(windows)]
+    {
+        check_leaf_absent_or_regular_in_dir(dest_pin, RESTORE_EXE_NAME, "target binary")?;
+        check_leaf_absent_or_regular_in_dir(dest_pin, RECOVERY_JSON_NAME, "recovery.json")?;
+        let mut src_file = fs::File::open(restore_exe_src)
+            .with_context(|| format!("opening {RESTORE_EXE_NAME} at {}", restore_exe_src.display()))?;
+        crate::win::atomic_copy_file_in_dir(dest_pin, RESTORE_EXE_NAME, &mut src_file)
+            .with_context(|| format!("copying {} -> {}", restore_exe_src.display(), restore_dst.display()))?;
+        crate::win::atomic_write_file_in_dir(dest_pin, RECOVERY_JSON_NAME, recovery_bytes)
+            .with_context(|| format!("writing {}", recovery_dst.display()))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let () = *dest_pin;
+        if let Some(meta) = check_not_symlink(&restore_dst, "target binary")? {
+            ensure!(meta.is_file(), "target path {} exists and is not a regular file", restore_dst.display());
+        }
+        if let Some(meta) = check_not_symlink(&recovery_dst, "recovery.json")? {
+            ensure!(meta.is_file(), "target path {} exists and is not a regular file", recovery_dst.display());
+        }
+        strata_proto::fs::atomic_copy_file(restore_exe_src, &restore_dst)
+            .with_context(|| format!("copying {} -> {}", restore_exe_src.display(), restore_dst.display()))?;
+        strata_proto::fs::atomic_write_file(&recovery_dst, recovery_bytes, 0o644)
+            .with_context(|| format!("writing {}", recovery_dst.display()))?;
+    }
 
     Ok(RecoveryExportResult {
         dest_dir: dest_clean.to_path_buf(),
@@ -321,13 +369,12 @@ fn write_recovery_files_into(
     })
 }
 
-#[cfg(windows)]
 fn export_recovery_files_pinned(
     cfg: &SvcConfig,
     config_path: &Path,
     restore_exe_src: &Path,
     dest_dir: &Path,
-) -> anyhow::Result<(RecoveryExportResult, crate::win::VerifiedDir)> {
+) -> anyhow::Result<(RecoveryExportResult, DestPin)> {
     let raw_dest = dest_dir.as_os_str().as_encoded_bytes();
     ensure!(
         !raw_dest.is_empty() && !raw_dest.contains(&0),
@@ -347,24 +394,41 @@ fn export_recovery_files_pinned(
     };
     let recovery_bytes = bundle_cfg.to_json_pretty()?;
 
-    let abs_dest = std::path::absolute(dest_dir)
+    #[cfg(windows)]
+    let pre_dest = std::path::absolute(dest_dir)
         .with_context(|| format!("resolving export destination {}", dest_dir.display()))?;
-    check_not_forbidden_export_dest(&abs_dest, cfg, config_path, restore_exe_src)?;
+    #[cfg(not(windows))]
+    let pre_dest = {
+        check_dest_and_ancestors_not_symlink(dest_dir)?;
+        dest_dir.to_path_buf()
+    };
+    check_not_forbidden_export_dest(&pre_dest, cfg, config_path, restore_exe_src)?;
 
     let src_meta = fs::metadata(restore_exe_src)
         .with_context(|| format!("locating {RESTORE_EXE_NAME} at {}", restore_exe_src.display()))?;
     ensure!(src_meta.is_file(), "expected {RESTORE_EXE_NAME} at {} to be a regular file", restore_exe_src.display());
 
-    // Pin `dest_dir` via handle-relative `NtCreateFile` without `FILE_SHARE_DELETE` (refusing
-    // untrusted ancestor reparse points and any leaf reparse point) across all file staging.
-    let dest_pin = crate::win::open_verified_dir(&abs_dest, true, false)
-        .with_context(|| format!("verifying/creating export directory {}", abs_dest.display()))?;
-    let dest_clean = verified_dir_dos_path(&dest_pin, "export destination")?;
-    // Re-check forbidden targets against the handle-resolved canonical DOS path so an
-    // admin-owned junction pointing into a protected directory is rejected.
-    check_not_forbidden_export_dest(&dest_clean, cfg, config_path, restore_exe_src)?;
+    #[cfg(windows)]
+    let (dest_clean, dest_pin) = {
+        // Pin `dest_dir` via handle-relative `NtCreateFile` without `FILE_SHARE_DELETE` (refusing
+        // untrusted ancestor reparse points and any leaf reparse point) across all file staging.
+        let dest_pin = crate::win::open_verified_dir(&pre_dest, true, false)
+            .with_context(|| format!("verifying/creating export directory {}", pre_dest.display()))?;
+        let dest_clean = verified_dir_dos_path(&dest_pin, "export destination")?;
+        // Re-check forbidden targets against the handle-resolved canonical DOS path so an
+        // admin-owned junction pointing into a protected directory is rejected.
+        check_not_forbidden_export_dest(&dest_clean, cfg, config_path, restore_exe_src)?;
+        (dest_clean, dest_pin)
+    };
+    #[cfg(not(windows))]
+    let (dest_clean, dest_pin) = {
+        let dest_clean = strip_trailing_seps(dest_dir);
+        fs::create_dir_all(&dest_clean)
+            .with_context(|| format!("creating export directory {}", dest_clean.display()))?;
+        (dest_clean, ())
+    };
 
-    let res = write_recovery_files_into(&dest_clean, restore_exe_src, &recovery_bytes)?;
+    let res = write_recovery_files_into(&dest_clean, &dest_pin, restore_exe_src, &recovery_bytes)?;
     Ok((res, dest_pin))
 }
 
@@ -376,50 +440,8 @@ pub fn export_recovery_files(
     restore_exe_src: &Path,
     dest_dir: &Path,
 ) -> anyhow::Result<RecoveryExportResult> {
-    #[cfg(windows)]
-    {
-        let (res, _dest_pin) = export_recovery_files_pinned(cfg, config_path, restore_exe_src, dest_dir)?;
-        Ok(res)
-    }
-
-    #[cfg(not(windows))]
-    {
-        let raw_dest = dest_dir.as_os_str().as_encoded_bytes();
-        ensure!(
-            !raw_dest.is_empty() && !raw_dest.contains(&0),
-            "export destination path must be non-empty and contain no NUL"
-        );
-        ensure!(
-            !is_unc_or_device_path(dest_dir),
-            "refusing recovery export destination {}: UNC, device (\\\\.\\), and verbatim (\\\\?\\) paths are not permitted",
-            dest_dir.display()
-        );
-
-        cfg.validate()?;
-        let bundle_cfg = RecoveryConfig {
-            server: cfg.server.clone(),
-            server_pubkey: cfg.server_pubkey.clone(),
-            client: cfg.name.clone(),
-        };
-        let recovery_bytes = bundle_cfg.to_json_pretty()?;
-
-        check_dest_and_ancestors_not_symlink(dest_dir)?;
-        check_not_forbidden_export_dest(dest_dir, cfg, config_path, restore_exe_src)?;
-
-        let src_meta = fs::metadata(restore_exe_src)
-            .with_context(|| format!("locating {RESTORE_EXE_NAME} at {}", restore_exe_src.display()))?;
-        ensure!(
-            src_meta.is_file(),
-            "expected {RESTORE_EXE_NAME} at {} to be a regular file",
-            restore_exe_src.display()
-        );
-
-        let dest_clean = strip_trailing_seps(dest_dir);
-        fs::create_dir_all(&dest_clean)
-            .with_context(|| format!("creating export directory {}", dest_clean.display()))?;
-
-        write_recovery_files_into(&dest_clean, restore_exe_src, &recovery_bytes)
-    }
+    let (res, _dest_pin) = export_recovery_files_pinned(cfg, config_path, restore_exe_src, dest_dir)?;
+    Ok(res)
 }
 
 pub fn resolve_sibling_restore_exe() -> anyhow::Result<PathBuf> {
@@ -436,10 +458,233 @@ pub fn resolve_sibling_restore_exe() -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn export_windows_drivers(dest_dir: &Path) -> anyhow::Result<(PathBuf, Option<String>)> {
+// On Windows `set_readonly(false)` only clears `FILE_ATTRIBUTE_READONLY` (never NTFS DACLs).
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_staging_tree(dir: &Path, depth: usize) {
+    if depth > MAX_DRIVER_COPY_DEPTH + 1 {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                remove_staging_tree(&path, depth + 1);
+            } else if ft.is_file() {
+                // DriverStore copies can retain `FILE_ATTRIBUTE_READONLY`, which blocks `DeleteFileW`.
+                if let Ok(m) = entry.metadata()
+                    && m.permissions().readonly()
+                {
+                    let mut perms = m.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&path, perms);
+                }
+                let _ = fs::remove_file(&path);
+            } else {
+                let _ = fs::remove_dir(&path).or_else(|_| fs::remove_file(&path));
+            }
+        }
+    }
+    if meta.permissions().readonly() {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(dir, perms);
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+#[cfg(windows)]
+struct StagingDirGuard {
+    path: PathBuf,
+    pin: Option<crate::win::VerifiedDir>,
+}
+
+#[cfg(windows)]
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        // Release the non-`FILE_SHARE_DELETE` pin before deleting the staging directory tree.
+        drop(self.pin.take());
+        remove_staging_tree(&self.path, 0);
+    }
+}
+
+#[cfg(windows)]
+fn create_protected_staging_dir() -> anyhow::Result<StagingDirGuard> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let staging_root = crate::config::default_data_dir().join("export-tmp");
+    crate::win::dpapi::ensure_protected_dir(&staging_root)
+        .with_context(|| format!("preparing protected driver staging root {}", staging_root.display()))?;
+    let root_pin = crate::win::open_verified_dir(&staging_root, false, false)
+        .with_context(|| format!("pinning protected driver staging root {}", staging_root.display()))?;
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut rnd = [0u8; 4];
+        let tag = if getrandom::fill(&mut rnd).is_ok() { u32::from_le_bytes(rnd) } else { 0 };
+        let name = format!("export-{pid}-{seq}-{tag:08x}");
+        match crate::win::open_child_dir_pinned_in_dir(&root_pin, &name, false) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("checking driver staging directory {}", staging_root.join(&name).display())
+                });
+            }
+        }
+        let stage_pin = crate::win::open_child_dir_pinned_in_dir(&root_pin, &name, true)
+            .with_context(|| format!("creating driver staging directory {}", staging_root.join(&name).display()))?;
+        let stage_dos = verified_dir_dos_path(&stage_pin, "drivers staging directory")?;
+        return Ok(StagingDirGuard { path: stage_dos, pin: Some(stage_pin) });
+    }
+    bail!("exhausted retries creating unique driver staging directory under {}", staging_root.display());
+}
+
+#[cfg(windows)]
+fn copy_dir_tree_handle_relative(
+    src_dir: &crate::win::VerifiedDir,
+    dst_dir: &crate::win::VerifiedDir,
+    depth: usize,
+    copied_files: &mut usize,
+) -> anyhow::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, WIN32_FIND_DATAW,
+    };
+
+    ensure!(
+        depth <= MAX_DRIVER_COPY_DEPTH,
+        "driver export exceeded maximum directory nesting depth ({MAX_DRIVER_COPY_DEPTH})"
+    );
+
+    let src_str = src_dir
+        .canonical_path()
+        .to_str()
+        .with_context(|| format!("driver staging path {} is not valid UTF-8", src_dir.canonical_path().display()))?;
+    let pattern = format!("{}\\*", src_str.trim_end_matches('\\'));
+    let mut find_data = WIN32_FIND_DATAW::default();
+    let find = match crate::win::FindHandle::open(&pattern, &mut find_data) {
+        Ok(h) => h,
+        Err(ERROR_FILE_NOT_FOUND) => return Ok(()),
+        Err(err) => {
+            return Err(crate::win::win32_io_error(err))
+                .with_context(|| format!("enumerating staged drivers in {src_str}"));
+        }
+    };
+
+    loop {
+        let name = crate::win::from_wide(&find_data.cFileName);
+        if name != "." && name != ".." {
+            let attrs = find_data.dwFileAttributes;
+            ensure!(
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+                "refusing reparse point {name:?} in driver staging directory {src_str}"
+            );
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                let next_src = crate::win::open_child_dir_pinned_in_dir(src_dir, &name, false)
+                    .with_context(|| format!("opening staged driver subdirectory {name:?}"))?;
+                let next_dst = crate::win::open_child_dir_pinned_in_dir(dst_dir, &name, true)
+                    .with_context(|| format!("opening/creating driver export subdirectory {name:?}"))?;
+                copy_dir_tree_handle_relative(&next_src, &next_dst, depth + 1, copied_files)?;
+            } else {
+                *copied_files += 1;
+                ensure!(
+                    *copied_files <= MAX_DRIVER_COPY_FILES,
+                    "driver export exceeded maximum file count ({MAX_DRIVER_COPY_FILES})"
+                );
+                let src_handle = crate::win::open_regular_file_in_dir(
+                    src_dir,
+                    &name,
+                    FILE_GENERIC_READ,
+                    crate::win::FILE_SHARE_ALL,
+                    false,
+                    crate::win::FILE_SEQUENTIAL_ONLY,
+                )
+                .with_context(|| format!("opening staged driver file {name:?}"))?;
+                let mut src_file = fs::File::from(src_handle);
+                check_leaf_absent_or_regular_in_dir(dst_dir, &name, "driver file")?;
+                crate::win::atomic_copy_file_in_dir(dst_dir, &name, &mut src_file)
+                    .with_context(|| format!("copying driver file {name:?}"))?;
+            }
+        }
+        if !find
+            .next(&mut find_data)
+            .map_err(crate::win::win32_io_error)
+            .with_context(|| format!("continuing enumeration in {src_str}"))?
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn export_windows_drivers_into(
+    dest_pin: &crate::win::VerifiedDir,
+    dest_display: &Path,
+) -> anyhow::Result<(PathBuf, Option<String>)> {
     use std::process::{Command, Stdio};
     use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 
+    let drivers_pin =
+        crate::win::open_child_dir_pinned_in_dir(dest_pin, RECOVERY_DRIVERS_DIR, true).with_context(|| {
+            format!("verifying/creating drivers export directory {}", dest_display.join(RECOVERY_DRIVERS_DIR).display())
+        })?;
+    let verified_drivers_dos = verified_dir_dos_path(&drivers_pin, "drivers export directory")?;
+
+    // Stage elevated `pnputil.exe /export-driver *` strictly inside an admin-only directory
+    // protected with `PROTECTED_DIR_SDDL`, then copy into `drivers_pin` purely handle-relative so
+    // pre-planted child junctions under `<dest>\drivers` are rejected and never followed.
+    let staging = create_protected_staging_dir()?;
+    let pnputil = strata_disk::win::raw_io::system32_exe("pnputil.exe");
+    let output = Command::new(&pnputil)
+        .arg("/export-driver")
+        .arg("*")
+        .arg(&staging.path)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("spawning {}", pnputil.display()))?;
+
+    let code = output.status.code();
+    // `pnputil /export-driver *` returns `ERROR_NO_MORE_ITEMS` (259) when no third-party OEM
+    // driver packages are installed in the Windows Driver Store (common on clean Hyper-V VMs).
+    if code == Some(ERROR_NO_MORE_ITEMS as i32) {
+        return Ok((verified_drivers_dos, Some("no third-party OEM drivers present in Driver Store".to_string())));
+    }
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "{} /export-driver * {} failed with {} (stdout: {stdout:?}, stderr: {stderr:?})",
+            pnputil.display(),
+            staging.path.display(),
+            output.status
+        );
+    }
+
+    let mut copied_files = 0usize;
+    copy_dir_tree_handle_relative(
+        staging.pin.as_ref().expect("staging directory pinned"),
+        &drivers_pin,
+        0,
+        &mut copied_files,
+    )?;
+    drop(drivers_pin);
+    drop(staging);
+    Ok((verified_drivers_dos, None))
+}
+
+#[cfg(windows)]
+pub fn export_windows_drivers(dest_dir: &Path) -> anyhow::Result<(PathBuf, Option<String>)> {
     let raw_dest = dest_dir.as_os_str().as_encoded_bytes();
     ensure!(
         !raw_dest.is_empty() && !raw_dest.contains(&0),
@@ -447,41 +692,9 @@ pub fn export_windows_drivers(dest_dir: &Path) -> anyhow::Result<(PathBuf, Optio
     );
     let abs_dest = std::path::absolute(dest_dir)
         .with_context(|| format!("resolving drivers export parent {}", dest_dir.display()))?;
-    let drivers_target = abs_dest.join(RECOVERY_DRIVERS_DIR);
-    // Pin `drivers_dir` (and verify all ancestors) across the entire `pnputil.exe` invocation.
-    let drivers_pin = crate::win::open_verified_dir(&drivers_target, true, false)
-        .with_context(|| format!("verifying/creating drivers export directory {}", drivers_target.display()))?;
-    let verified_drivers_dos = verified_dir_dos_path(&drivers_pin, "drivers export directory")?;
-
-    let pnputil = strata_disk::win::raw_io::system32_exe("pnputil.exe");
-    let output = Command::new(&pnputil)
-        .arg("/export-driver")
-        .arg("*")
-        .arg(&verified_drivers_dos)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("spawning {}", pnputil.display()))?;
-    // Hold `drivers_pin` open until `pnputil.exe` has exited.
-    drop(drivers_pin);
-
-    let code = output.status.code();
-    if output.status.success() {
-        return Ok((verified_drivers_dos, None));
-    }
-    // `pnputil /export-driver *` returns `ERROR_NO_MORE_ITEMS` (259) when no third-party OEM
-    // driver packages are installed in the Windows Driver Store (common on clean Hyper-V VMs).
-    if code == Some(ERROR_NO_MORE_ITEMS as i32) {
-        return Ok((verified_drivers_dos, Some("no third-party OEM drivers present in Driver Store".to_string())));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    bail!(
-        "{} /export-driver * {} failed with {} (stdout: {stdout:?}, stderr: {stderr:?})",
-        pnputil.display(),
-        verified_drivers_dos.display(),
-        output.status
-    );
+    let dest_pin = crate::win::open_verified_dir(&abs_dest, true, false)
+        .with_context(|| format!("verifying/creating drivers export parent {}", abs_dest.display()))?;
+    export_windows_drivers_into(&dest_pin, &abs_dest)
 }
 
 #[cfg(windows)]
@@ -492,9 +705,9 @@ pub fn export_recovery_bundle(
 ) -> anyhow::Result<RecoveryExportResult> {
     let cfg = SvcConfig::load_protected(config_path)?;
     let restore_src = resolve_sibling_restore_exe()?;
-    let (mut res, _dest_pin) = export_recovery_files_pinned(&cfg, config_path, &restore_src, dest_dir)?;
+    let (mut res, dest_pin) = export_recovery_files_pinned(&cfg, config_path, &restore_src, dest_dir)?;
     if include_drivers {
-        let (drivers_dir, note) = export_windows_drivers(&res.dest_dir)?;
+        let (drivers_dir, note) = export_windows_drivers_into(&dest_pin, &res.dest_dir)?;
         res.drivers_dir = Some(drivers_dir);
         res.drivers_note = note;
     }
@@ -671,19 +884,43 @@ mod tests {
     #[test]
     fn format_verified_dos_path_strips_verbatim_below_max_path_and_rejects_non_local() {
         assert_eq!(
-            format_verified_dos_path(r"\\?\E:\StrataRecovery", "dest").unwrap(),
+            format_verified_dos_path(r"\\?\E:\StrataRecovery", "dest", true, false).unwrap(),
             PathBuf::from(r"E:\StrataRecovery")
         );
         assert_eq!(
-            format_verified_dos_path(r"\\?\E:\StrataRecovery\", "dest").unwrap(),
+            format_verified_dos_path(r"\\?\E:\StrataRecovery\", "dest", true, false).unwrap(),
             PathBuf::from(r"E:\StrataRecovery")
         );
-        assert_eq!(format_verified_dos_path(r"\\?\E:\", "dest").unwrap(), PathBuf::from(r"E:\"));
-        assert_eq!(format_verified_dos_path(r"\\?\E:\\", "dest").unwrap(), PathBuf::from(r"E:\"));
+        assert_eq!(format_verified_dos_path(r"\\?\E:\", "dest", true, false).unwrap(), PathBuf::from(r"E:\"));
+        assert_eq!(format_verified_dos_path(r"\\?\E:\\", "dest", true, false).unwrap(), PathBuf::from(r"E:\"));
 
-        let long_rel = "a".repeat(WIN32_MAX_PATH);
-        let long_verbatim = format!(r"\\?\E:\{long_rel}");
-        assert_eq!(format_verified_dos_path(&long_verbatim, "dest").unwrap(), PathBuf::from(&long_verbatim));
+        // Mount-dir mode rejects bare drive roots and reserves space for an appended `\` + NUL.
+        assert_eq!(
+            format_verified_dos_path(r"\\?\C:\Temp\mnt\", "mnt", false, true).unwrap(),
+            PathBuf::from(r"C:\Temp\mnt")
+        );
+        assert!(format_verified_dos_path(r"\\?\C:\", "mnt", false, true).is_err());
+        assert!(format_verified_dos_path(r"\\?\C:\\", "mnt", false, true).is_err());
+
+        let len_258 = format!(r"E:\{}", "a".repeat(255));
+        let len_259 = format!(r"E:\{}", "a".repeat(256));
+        let len_260 = format!(r"E:\{}", "a".repeat(257));
+        assert_eq!(
+            format_verified_dos_path(&format!(r"\\?\{len_258}"), "mnt", false, true).unwrap(),
+            PathBuf::from(&len_258)
+        );
+        assert_eq!(
+            format_verified_dos_path(&format!(r"\\?\{len_259}"), "mnt", false, true).unwrap(),
+            PathBuf::from(format!(r"\\?\{len_259}"))
+        );
+        assert_eq!(
+            format_verified_dos_path(&format!(r"\\?\{len_259}"), "dest", true, false).unwrap(),
+            PathBuf::from(&len_259)
+        );
+        assert_eq!(
+            format_verified_dos_path(&format!(r"\\?\{len_260}"), "dest", true, false).unwrap(),
+            PathBuf::from(format!(r"\\?\{len_260}"))
+        );
 
         for bad in [
             r"\\?\UNC\server\share\out",
@@ -691,7 +928,8 @@ mod tests {
             r"E:\no-verbatim-prefix",
             r"\\?\E:",
         ] {
-            assert!(format_verified_dos_path(bad, "dest").is_err(), "expected refusal for {bad}");
+            assert!(format_verified_dos_path(bad, "dest", true, false).is_err(), "expected refusal for {bad}");
+            assert!(format_verified_dos_path(bad, "mnt", false, true).is_err(), "expected refusal for {bad}");
         }
     }
 }

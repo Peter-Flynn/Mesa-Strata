@@ -20,19 +20,19 @@ pub mod vss;
 
 pub use strata_disk::win::raw_io::{
     ConsoleCtrlGuard, FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SHARE_ALL, FILE_SYNCHRONOUS_IO_NONALERT,
-    MAX_SECTOR_SIZE, OwnedHandle, OwnedRegKey, PageAlignedBuf, VerifiedDir, create_manual_reset_event,
-    device_io_control, from_wide, from_wide_ptr, ioctl_no_data, last_os_error, last_win32_error,
-    open_child_dir_no_follow, open_device, open_existing_raw, open_non_reparse_file_under_root, open_process_token,
-    open_regular_file_in_dir, open_verified_dir, open_verified_parent_and_leaf, query_disk_length, query_sector_size,
-    read_reparse_mount_target, to_wide, to_wide_os, verify_handle_admin_owner, win32_io_error,
+    MAX_SECTOR_SIZE, OwnedHandle, OwnedRegKey, PageAlignedBuf, VerifiedDir, atomic_copy_file_in_dir,
+    atomic_write_file_in_dir, create_manual_reset_event, delete_regular_file_in_dir, device_io_control, from_wide,
+    from_wide_ptr, ioctl_no_data, last_os_error, last_win32_error, open_child_dir_no_follow,
+    open_child_dir_pinned_in_dir, open_device, open_existing_raw, open_non_reparse_file_under_root, open_process_token,
+    open_regular_file_in_dir, open_verified_dir, open_verified_dir_with_access, open_verified_parent_and_leaf,
+    query_disk_length, query_sector_size, read_reparse_mount_target, to_wide, to_wide_os, verify_handle_admin_owner,
+    win32_io_error,
 };
 pub use strata_disk::win::{FindHandle, final_path_by_handle, query_storage_property};
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 
@@ -48,11 +48,6 @@ use windows_sys::Win32::Security::{
     ACL, CreateWellKnownSid, GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid, PSECURITY_DESCRIPTOR,
     PSID, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE,
     WinLocalSystemSid,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
-    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
@@ -237,53 +232,6 @@ pub fn win32_error_code(err: &anyhow::Error) -> Option<u32> {
 
 pub fn is_win32_error(err: &anyhow::Error, code: u32) -> bool {
     win32_error_code(err) == Some(code)
-}
-
-// A trailing separator causes `CreateFileW` to traverse a reparse point even with
-// `FILE_FLAG_OPEN_REPARSE_POINT`; strip non-root trailing separators before opening.
-fn dir_wide_no_trailing_sep(dir: &Path) -> Vec<u16> {
-    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    while wide.len() > 1 && matches!(wide.last().copied(), Some(0x5C | 0x2F)) && wide[wide.len() - 2] != u16::from(b':')
-    {
-        wide.pop();
-    }
-    wide.push(0);
-    wide
-}
-
-/// Opens an existing directory with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`,
-/// failing closed if the target is a reparse point (junction/symlink) or not a directory.
-pub fn open_non_reparse_dir(dir: &Path, access: u32) -> anyhow::Result<OwnedHandle> {
-    let wide = dir_wide_no_trailing_sep(dir);
-    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT` prevents following
-    // pre-created junctions or symlinks when opening the directory handle.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            access | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_ALL,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    };
-    // SAFETY: `CreateFileW` returns either `INVALID_HANDLE_VALUE` or a newly owned handle.
-    let handle = unsafe { OwnedHandle::from_raw(raw) }
-        .ok_or_else(|| anyhow::Error::new(last_os_error()).context(format!("CreateFileW({})", dir.display())))?;
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is writable.
-    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
-        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({})", dir.display()));
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        bail!("refusing reparse point / junction / symlink directory {}", dir.display());
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-        bail!("path {} is not a directory", dir.display());
-    }
-    Ok(handle)
 }
 
 pub fn resolve_svc_exe_path() -> anyhow::Result<std::path::PathBuf> {

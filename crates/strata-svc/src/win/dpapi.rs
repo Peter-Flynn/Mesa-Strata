@@ -1,33 +1,29 @@
 //! Machine-scope DPAPI key custody (`CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN`)
 //! and protected `%ProgramData%\Strata` directory ACL enforcement (`SYSTEM + Administrators`).
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use anyhow::{Context, bail, ensure};
 use strata_proto::crypto::Ed25519Seed;
-use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_READ,
-};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, READ_CONTROL, ReadFile,
-    VOLUME_NAME_DOS, WRITE_DAC,
+    CreateDirectoryW, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, READ_CONTROL, ReadFile, VOLUME_NAME_DOS, WRITE_DAC,
 };
 use windows_sys::core::w;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::MAX_KEY_FILE_BYTES;
 use crate::win::{
-    FILE_SHARE_ALL, LocalFreePtr, OwnedHandle, SecurityDescriptor, final_path_by_handle, last_os_error,
-    last_win32_error, open_existing_raw, open_non_reparse_dir, to_wide_os, verify_handle_admin_owner, win32_io_error,
+    FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SHARE_ALL, LocalFreePtr, OwnedHandle, SecurityDescriptor,
+    VerifiedDir, final_path_by_handle, last_os_error, last_win32_error, open_regular_file_in_dir,
+    open_verified_dir_with_access, to_wide_os, verify_handle_admin_owner, win32_io_error,
 };
 
 const PROTECTED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -93,22 +89,24 @@ fn verify_dir_handle(handle: &OwnedHandle, dir: &Path) -> anyhow::Result<String>
     Ok(final_canon)
 }
 
-fn verify_protected_dir_canonical(dir: &Path) -> anyhow::Result<(OwnedHandle, String)> {
+fn verify_protected_dir_canonical(dir: &Path) -> anyhow::Result<(VerifiedDir, String)> {
     let abs_dir = std::path::absolute(dir).with_context(|| format!("resolving absolute path for {}", dir.display()))?;
-    let handle = open_non_reparse_dir(&abs_dir, FILE_READ_ATTRIBUTES | READ_CONTROL)?;
-    let canon = verify_dir_handle(&handle, &abs_dir)?;
-    Ok((handle, canon))
+    let pinned = open_verified_dir_with_access(&abs_dir, false, false, 0)
+        .with_context(|| format!("opening protected directory {}", abs_dir.display()))?;
+    let canon = verify_dir_handle(pinned.handle(), &abs_dir)?;
+    Ok((pinned, canon))
 }
 
 fn verify_and_harden_dir(dir: &Path, sd: &SecurityDescriptor) -> anyhow::Result<()> {
-    let handle = open_non_reparse_dir(dir, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)?;
-    verify_dir_handle(&handle, dir)?;
+    let pinned = open_verified_dir_with_access(dir, false, false, WRITE_DAC)
+        .with_context(|| format!("opening protected directory {}", dir.display()))?;
+    verify_dir_handle(pinned.handle(), dir)?;
 
     let dacl = sd.dacl()?;
-    // SAFETY: `handle` is open with `WRITE_DAC` and `dacl` points inside live `sd`.
+    // SAFETY: `pinned.handle()` is open with `WRITE_DAC` and `dacl` points inside live `sd`.
     let status = unsafe {
         SetSecurityInfo(
-            handle.as_raw(),
+            pinned.handle().as_raw(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             null_mut(),
@@ -231,39 +229,20 @@ fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHand
         .with_context(|| format!("protected file path {} has no valid file name", abs_path.display()))?;
     ensure!(!leaf.contains(':'), "refusing Alternate Data Stream path {}", abs_path.display());
 
-    let (_parent_handle, parent_canon) = verify_protected_dir_canonical(parent)?;
+    let (parent_dir, parent_canon) = verify_protected_dir_canonical(parent)?;
 
-    // `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` opens both file symlinks and
-    // directory junctions without traversing them so the attribute checks below fail closed.
-    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN;
-    let handle = match open_existing_raw(
-        expected_str,
-        GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES,
+    let handle = match open_regular_file_in_dir(
+        &parent_dir,
+        leaf,
+        FILE_GENERIC_READ | READ_CONTROL,
         FILE_SHARE_ALL,
-        flags,
+        false,
+        FILE_SEQUENTIAL_ONLY | FILE_OPEN_FOR_BACKUP_INTENT,
     ) {
         Ok(h) => h,
-        Err(ERROR_FILE_NOT_FOUND) => return Ok(None),
-        Err(err) => {
-            return Err(win32_io_error(err)).with_context(|| format!("CreateFileW({})", abs_path.display()));
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening protected file {}", abs_path.display())),
     };
-
-    // SAFETY: `handle` is an open Win32 handle.
-    let file_type = unsafe { GetFileType(handle.as_raw()) };
-    ensure!(file_type == FILE_TYPE_DISK, "refusing non-disk protected file {}", abs_path.display());
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is open with `FILE_READ_ATTRIBUTES` and `info` is a writable stack local.
-    if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
-        return Err(last_os_error()).with_context(|| format!("GetFileInformationByHandle({})", abs_path.display()));
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        bail!("refusing reparse point / symlink {}", abs_path.display());
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-        bail!("path {} is a directory, expected regular file", abs_path.display());
-    }
 
     let final_dos = final_path_by_handle(&handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, expected_str)
         .with_context(|| format!("resolving canonical path for protected file {}", abs_path.display()))?;
@@ -281,7 +260,9 @@ fn open_protected_file_optional(path: &Path) -> anyhow::Result<Option<(OwnedHand
 
     verify_handle_admin_owner(&handle, false, &format!("protected file {}", abs_path.display()))?;
 
-    let file_size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    let file_size = crate::win::file::query_file_info(&handle)
+        .with_context(|| format!("GetFileInformationByHandle({})", abs_path.display()))?
+        .file_size;
     Ok(Some((handle, file_size, abs_path)))
 }
 

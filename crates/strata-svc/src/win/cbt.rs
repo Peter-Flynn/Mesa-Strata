@@ -628,7 +628,14 @@ fn make_error_row(
     }
 }
 
-const TOPOLOGY_ERROR_RETRY_TTL: Duration = Duration::from_secs(60);
+const TOPOLOGY_ERROR_RETRY_MIN: Duration = Duration::from_secs(60);
+const TOPOLOGY_ERROR_RETRY_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn error_retry_ttl(error_streak: u32) -> Duration {
+    let shift = error_streak.saturating_sub(1).min(30);
+    let secs = TOPOLOGY_ERROR_RETRY_MIN.as_secs().saturating_mul(1u64 << shift).min(TOPOLOGY_ERROR_RETRY_MAX.as_secs());
+    Duration::from_secs(secs)
+}
 
 #[derive(Clone)]
 enum ResolvedSourceTarget {
@@ -649,17 +656,25 @@ enum ResolvedSourceTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopologyEntryState {
+    Clean,
+    Untracked,
+    ErrorBackoff { streak: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CacheHit {
     Miss,
     Clean,
-    RetryTtl,
+    Untracked,
+    ErrorBackoff,
 }
 
 struct CachedSourceTopology {
     fetched_at: Instant,
     config: SourceConfig,
     targets: Vec<ResolvedSourceTarget>,
-    retry_needed: bool,
+    state: TopologyEntryState,
     generation: u64,
 }
 
@@ -687,12 +702,12 @@ fn targets_have_errors(targets: &[ResolvedSourceTarget]) -> bool {
 }
 
 /// Per-source cache of resolved source-to-NT-device mappings across idle tray polls so sleeping
-/// sibling HDDs are never woken by another source's backup, resolve error, or untracked volume
-/// (steady-state polls issue only in-memory `strata-drv` IOCTLs). Clean source entries stay cached
-/// indefinitely until invalidated (`invalidate` on config reload, `invalidate_source` on that
-/// source's backup completion/error, or a clean volume disappearing from `strata-drv`); errored or
-/// untracked sources wait out `TOPOLOGY_ERROR_RETRY_TTL` (60s) via `CacheHit::RetryTtl` and return
-/// to `Clean` immediately once tracked without errors.
+/// sibling HDDs are never woken by another source's backup, passthrough mode, untracked volume,
+/// or offline disk selector (steady-state polls issue only in-memory `strata-drv` IOCTLs). Clean
+/// and cleanly-resolved untracked volume entries stay cached indefinitely until invalidated
+/// (`invalidate` on config reload, `invalidate_source` on that source's backup completion/error,
+/// or a clean tracked volume disappearing from `strata-drv`); `StaticRow` resolve errors retry
+/// with capped exponential backoff (`60s -> 120s -> ... -> 24h`), reset on invalidation or recovery.
 pub struct DriverTopologyCache {
     inner: Mutex<TopologyCacheInner>,
 }
@@ -742,24 +757,35 @@ impl DriverTopologyCache {
         now: Instant,
         resolver: impl FnOnce() -> Vec<ResolvedSourceTarget>,
     ) -> (Vec<ResolvedSourceTarget>, u64, CacheHit) {
-        let token_before = {
+        let (token_before, prev_error_streak) = {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prev_streak = 0u32;
             if let Some(entry) = st.entries.get(source)
                 && entry.config == *config
             {
-                if !entry.retry_needed {
-                    return (entry.targets.clone(), entry.generation, CacheHit::Clean);
-                }
-                if now.saturating_duration_since(entry.fetched_at) < TOPOLOGY_ERROR_RETRY_TTL {
-                    return (entry.targets.clone(), entry.generation, CacheHit::RetryTtl);
+                match entry.state {
+                    TopologyEntryState::Clean => return (entry.targets.clone(), entry.generation, CacheHit::Clean),
+                    TopologyEntryState::Untracked => {
+                        return (entry.targets.clone(), entry.generation, CacheHit::Untracked);
+                    }
+                    TopologyEntryState::ErrorBackoff { streak } => {
+                        if now.saturating_duration_since(entry.fetched_at) < error_retry_ttl(streak) {
+                            return (entry.targets.clone(), entry.generation, CacheHit::ErrorBackoff);
+                        }
+                        prev_streak = streak;
+                    }
                 }
             }
-            st.source_token(source)
+            (st.source_token(source), prev_streak)
         };
         // Release the cache mutex across disk/file probes so concurrent status reads or
         // invalidations never block on HDD spin-up; verify the per-source token before storing.
         let targets = resolver();
-        let retry_needed = targets_have_errors(&targets);
+        let state = if targets_have_errors(&targets) {
+            TopologyEntryState::ErrorBackoff { streak: prev_error_streak.saturating_add(1) }
+        } else {
+            TopologyEntryState::Clean
+        };
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.source_token(source) == token_before {
             let entry_gen = st.alloc_gen();
@@ -770,7 +796,7 @@ impl DriverTopologyCache {
                     fetched_at: now,
                     config: config.clone(),
                     targets: targets.clone(),
-                    retry_needed,
+                    state,
                     generation: entry_gen,
                 },
             );
@@ -780,22 +806,23 @@ impl DriverTopologyCache {
         }
     }
 
-    fn mark_source_retry_ttl(&self, source: &str, expected_gen: u64, now: Instant) {
+    fn mark_source_untracked(&self, source: &str, expected_gen: u64) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = st.entries.get_mut(source)
             && entry.generation == expected_gen
+            && matches!(entry.state, TopologyEntryState::Clean)
         {
-            entry.retry_needed = true;
-            entry.fetched_at = now;
+            entry.state = TopologyEntryState::Untracked;
         }
     }
 
-    fn clear_source_retry_ttl(&self, source: &str, expected_gen: u64) {
+    fn mark_source_clean(&self, source: &str, expected_gen: u64) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = st.entries.get_mut(source)
             && entry.generation == expected_gen
+            && matches!(entry.state, TopologyEntryState::Untracked)
         {
-            entry.retry_needed = false;
+            entry.state = TopologyEntryState::Clean;
         }
     }
 }
@@ -929,15 +956,23 @@ fn resolve_single_source_targets(name: &str, src: &SourceConfig) -> Vec<Resolved
     targets
 }
 
-fn query_driver_volume_by_nt(
-    client: &KernelCbtClient,
+fn query_volume_with_flags(
     driver_flags: u32,
     source: &str,
     partition: Option<&str>,
     target_display: &str,
     nt_name: &str,
+    query: impl FnOnce(&str) -> anyhow::Result<Option<StrataVolumeInfoOut>>,
 ) -> (DriverVolumeRow, bool) {
-    match client.query_volume_optional(nt_name) {
+    // In passthrough mode `strata-drv` never registers volumes; report `"passthrough"` with
+    // `missing = false` so sources remain cached cleanly indefinitely without disk re-probes.
+    if (driver_flags & STRATA_DRV_FLAG_PASSTHROUGH) != 0 {
+        return (
+            make_error_row(source, partition, target_display, Some(nt_name.to_string()), "passthrough", "-".into()),
+            false,
+        );
+    }
+    match query(nt_name) {
         Ok(Some(v)) => {
             let vstate = classify_volume_state(driver_flags, v.volume_flags);
             (
@@ -976,6 +1011,19 @@ fn query_driver_volume_by_nt(
             false,
         ),
     }
+}
+
+fn query_driver_volume_by_nt(
+    client: &KernelCbtClient,
+    driver_flags: u32,
+    source: &str,
+    partition: Option<&str>,
+    target_display: &str,
+    nt_name: &str,
+) -> (DriverVolumeRow, bool) {
+    query_volume_with_flags(driver_flags, source, partition, target_display, nt_name, |nt| {
+        client.query_volume_optional(nt)
+    })
 }
 
 fn query_targets(
@@ -1024,36 +1072,37 @@ fn query_sources_with_cache(
             None => (resolve_source(name, src), 0, CacheHit::Miss),
         };
         let (rows, missing) = query_targets(&targets, &mut query_volume);
-        let source_has_errors = targets_have_errors(&targets) || rows.iter().any(|r| r.info.state == "error");
+        let target_errors = targets_have_errors(&targets);
+        let row_errors = rows.iter().any(|r| r.info.state == "error");
 
         let final_rows = if let Some(cache) = topology_cache {
             match (hit, missing) {
                 (CacheHit::Clean, true) => {
-                    // Previously clean volume disappeared from `strata-drv` (e.g. hot-unplug or
+                    // Previously tracked volume disappeared from `strata-drv` (e.g. hot-unplug or
                     // remount under a new `\Device\HarddiskVolumeN`): invalidate and re-resolve
                     // only this source once.
                     cache.invalidate_source(name);
                     let (fresh_targets, fresh_gen, _) =
                         cache.resolve_source_with(name, src, now, || resolve_source(name, src));
                     let (fresh_rows, fresh_missing) = query_targets(&fresh_targets, &mut query_volume);
-                    let fresh_has_errors =
-                        targets_have_errors(&fresh_targets) || fresh_rows.iter().any(|r| r.info.state == "error");
-                    if fresh_missing || fresh_has_errors {
-                        cache.mark_source_retry_ttl(name, fresh_gen, now);
+                    if fresh_missing && !targets_have_errors(&fresh_targets) {
+                        cache.mark_source_untracked(name, fresh_gen);
                     }
                     fresh_rows
                 }
-                (CacheHit::Miss, true) => {
-                    cache.mark_source_retry_ttl(name, entry_gen, now);
+                (CacheHit::Miss, true) if !target_errors => {
+                    // Volume resolved cleanly but is not tracked by `strata-drv` (e.g. removable
+                    // bus): keep the resolved NT path cached so steady-state polls only issue
+                    // in-memory `query_volume_optional` IOCTLs until reload/backup invalidation.
+                    cache.mark_source_untracked(name, entry_gen);
                     rows
                 }
-                (CacheHit::RetryTtl, false) if !source_has_errors => {
-                    // Volume became tracked again before the 60s retry TTL elapsed: restore
-                    // indefinite clean caching immediately.
-                    cache.clear_source_retry_ttl(name, entry_gen);
+                (CacheHit::Untracked, false) if !target_errors && !row_errors => {
+                    // Untracked volume became tracked again: promote back to `Clean` immediately.
+                    cache.mark_source_clean(name, entry_gen);
                     rows
                 }
-                (CacheHit::RetryTtl, _) | (CacheHit::Clean, false) | (CacheHit::Miss, false) => rows,
+                _ => rows,
             }
         } else {
             rows
@@ -1378,10 +1427,10 @@ mod tests {
             ssd_calls += 1;
             clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
         });
-        assert_eq!(hit, CacheHit::RetryTtl);
+        assert_eq!(hit, CacheHit::ErrorBackoff);
         assert_eq!((hdd_calls, ssd_calls), (1, 1));
 
-        let t60 = t0 + TOPOLOGY_ERROR_RETRY_TTL;
+        let t60 = t0 + TOPOLOGY_ERROR_RETRY_MIN;
         let (_, hdd_g2, hit) = cache.resolve_source_with("hdd", &hdd_cfg, t60, || {
             hdd_calls += 1;
             clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
@@ -1455,78 +1504,240 @@ mod tests {
     }
 
     #[test]
-    fn topology_cache_untracked_volume_defeats_invalidation_loop_and_recovers() {
+    fn topology_cache_untracked_volume_stays_cached_and_recovers() {
+        use std::cell::Cell;
+
         let cache = DriverTopologyCache::new();
-        let sources = BTreeMap::from([("hdd".into(), volume_source(r"D:\")), ("ssd".into(), volume_source(r"C:\"))]);
+        let sources = BTreeMap::from([
+            ("hdd".into(), volume_source(r"D:\")),
+            ("rem".into(), volume_source(r"E:\")),
+            ("ssd".into(), volume_source(r"C:\")),
+        ]);
         let t0 = Instant::now();
-        let mut hdd_probes = 0usize;
-        let mut ssd_probes = 0usize;
+        let hdd_probes = Cell::new(0usize);
+        let rem_probes = Cell::new(0usize);
+        let ssd_probes = Cell::new(0usize);
+        let rem_ioctls = Cell::new(0usize);
         let mut ssd_tracked = true;
 
-        let poll = |now: Instant, ssd_tracked: bool, hdd_probes: &mut usize, ssd_probes: &mut usize| {
+        let poll = |now: Instant, ssd_tracked: bool| {
             query_sources_with_cache(
                 &sources,
                 Some(&cache),
                 now,
                 |name, _| match name {
                     "hdd" => {
-                        *hdd_probes += 1;
+                        hdd_probes.set(hdd_probes.get() + 1);
                         clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
                     }
+                    "rem" => {
+                        rem_probes.set(rem_probes.get() + 1);
+                        clean_target("rem", r"E:\", r"\Device\HarddiskVolume9")
+                    }
                     "ssd" => {
-                        *ssd_probes += 1;
+                        ssd_probes.set(ssd_probes.get() + 1);
                         clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1")
                     }
                     other => unreachable!("unexpected source {other}"),
                 },
-                |source, part, display, nt| {
-                    if source == "ssd" && !ssd_tracked {
+                |source, part, display, nt| match source {
+                    "rem" => {
+                        rem_ioctls.set(rem_ioctls.get() + 1);
                         missing_row(source, part, display, nt)
-                    } else {
-                        tracked_row(source, part, display, nt)
                     }
+                    "ssd" if !ssd_tracked => missing_row(source, part, display, nt),
+                    _ => tracked_row(source, part, display, nt),
                 },
             )
         };
 
-        // Initial poll caches both sources Clean.
-        let rows = poll(t0, ssd_tracked, &mut hdd_probes, &mut ssd_probes);
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|r| r.info.state == "tracking"));
-        assert_eq!((hdd_probes, ssd_probes), (1, 1));
-
-        // First Ok(None) on Clean "ssd" triggers one immediate re-resolve of ONLY "ssd" and enters RetryTtl.
-        ssd_tracked = false;
-        let t_miss = t0 + Duration::from_secs(10);
-        let rows = poll(t_miss, ssd_tracked, &mut hdd_probes, &mut ssd_probes);
+        // Initial poll caches "hdd" & "ssd" Clean and cleanly-resolved untracked "rem" as Untracked.
+        let rows = poll(t0, ssd_tracked);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].info.state, "tracking");
         assert_eq!(rows[1].info.state, "not-tracked");
-        assert_eq!((hdd_probes, ssd_probes), (1, 2));
+        assert_eq!(rows[2].info.state, "tracking");
+        assert_eq!((hdd_probes.get(), rem_probes.get(), ssd_probes.get(), rem_ioctls.get()), (1, 1, 1, 1));
 
-        // Repeated polls within 60s hit RetryTtl and perform ZERO re-probes (no 2-4s invalidation loop).
-        for delta in [2, 4, 15, 59] {
-            let rows = poll(t_miss + Duration::from_secs(delta), ssd_tracked, &mut hdd_probes, &mut ssd_probes);
+        // First Ok(None) on Clean "ssd" triggers one immediate re-resolve of ONLY "ssd" and marks Untracked.
+        ssd_tracked = false;
+        let t_miss = t0 + Duration::from_secs(10);
+        let rows = poll(t_miss, ssd_tracked);
+        assert_eq!(rows[0].info.state, "tracking");
+        assert_eq!(rows[1].info.state, "not-tracked");
+        assert_eq!(rows[2].info.state, "not-tracked");
+        assert_eq!((hdd_probes.get(), rem_probes.get(), ssd_probes.get(), rem_ioctls.get()), (1, 1, 2, 2));
+
+        // Steady-state polls well past 60s and 24h perform ZERO disk re-probes on either "rem" or "ssd",
+        // issuing only the in-memory `query_volume_optional` IOCTL.
+        for delta in [2, 60, 3600, 100_000] {
+            let rows = poll(t_miss + Duration::from_secs(delta), ssd_tracked);
             assert_eq!(rows[0].info.state, "tracking");
             assert_eq!(rows[1].info.state, "not-tracked");
-            assert_eq!((hdd_probes, ssd_probes), (1, 2));
+            assert_eq!(rows[2].info.state, "not-tracked");
+            assert_eq!((hdd_probes.get(), rem_probes.get(), ssd_probes.get()), (1, 1, 2));
+        }
+        assert_eq!(rem_ioctls.get(), 6);
+
+        // Becoming tracked again promotes "ssd" back to Clean immediately with zero re-probing.
+        ssd_tracked = true;
+        let t_rec = t_miss + Duration::from_secs(100_010);
+        let rows = poll(t_rec, ssd_tracked);
+        assert_eq!(rows[2].info.state, "tracking");
+        assert_eq!((hdd_probes.get(), rem_probes.get(), ssd_probes.get()), (1, 1, 2));
+
+        // Explicit invalidation (reload/backup) re-resolves only the invalidated untracked source.
+        cache.invalidate_source("rem");
+        let rows = poll(t_rec + Duration::from_secs(5), ssd_tracked);
+        assert_eq!(rows[1].info.state, "not-tracked");
+        assert_eq!((hdd_probes.get(), rem_probes.get(), ssd_probes.get()), (1, 2, 2));
+    }
+
+    #[test]
+    fn topology_cache_passthrough_caches_cleanly_indefinitely() {
+        use std::cell::Cell;
+
+        let cache = DriverTopologyCache::new();
+        let sources = BTreeMap::from([("hdd".into(), volume_source(r"D:\")), ("ssd".into(), volume_source(r"C:\"))]);
+        let t0 = Instant::now();
+        let probes = Cell::new(0usize);
+        let ioctl_calls = Cell::new(0usize);
+
+        let poll = |now: Instant| {
+            query_sources_with_cache(
+                &sources,
+                Some(&cache),
+                now,
+                |name, _| {
+                    probes.set(probes.get() + 1);
+                    match name {
+                        "hdd" => clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2"),
+                        "ssd" => clean_target("ssd", r"C:\", r"\Device\HarddiskVolume1"),
+                        other => unreachable!("unexpected source {other}"),
+                    }
+                },
+                |source, part, display, nt| {
+                    query_volume_with_flags(STRATA_DRV_FLAG_PASSTHROUGH, source, part, display, nt, |_| {
+                        ioctl_calls.set(ioctl_calls.get() + 1);
+                        Ok(None)
+                    })
+                },
+            )
+        };
+
+        let rows = poll(t0);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.info.state == "passthrough" && !r.queried));
+        assert_eq!((probes.get(), ioctl_calls.get()), (2, 0));
+
+        // Polls across 24h+ stay cached Clean with zero disk re-probes and zero volume IOCTLs.
+        for delta in [2, 60, 3600, 86_400, 172_800] {
+            let rows = poll(t0 + Duration::from_secs(delta));
+            assert!(rows.iter().all(|r| r.info.state == "passthrough"));
+            assert_eq!((probes.get(), ioctl_calls.get()), (2, 0));
         }
 
-        // After 60s, ONLY "ssd" re-probes; "hdd" remains untouched.
-        let t_retry = t_miss + TOPOLOGY_ERROR_RETRY_TTL;
-        let rows = poll(t_retry, ssd_tracked, &mut hdd_probes, &mut ssd_probes);
-        assert_eq!(rows[1].info.state, "not-tracked");
-        assert_eq!((hdd_probes, ssd_probes), (1, 3));
+        // Invalidation (reload/backup) triggers fresh re-probe cleanly.
+        cache.invalidate_source("ssd");
+        let _ = poll(t0 + Duration::from_secs(172_805));
+        assert_eq!((probes.get(), ioctl_calls.get()), (3, 0));
 
-        // Becoming tracked again on a RetryTtl hit clears back to Clean immediately without re-probing.
-        ssd_tracked = true;
-        let rows = poll(t_retry + Duration::from_secs(2), ssd_tracked, &mut hdd_probes, &mut ssd_probes);
-        assert!(rows.iter().all(|r| r.info.state == "tracking"));
-        assert_eq!((hdd_probes, ssd_probes), (1, 3));
+        cache.invalidate();
+        let _ = poll(t0 + Duration::from_secs(172_810));
+        assert_eq!((probes.get(), ioctl_calls.get()), (5, 0));
+    }
 
-        // Well past 60s, both sources remain Clean with zero probes.
-        let rows = poll(t_retry + Duration::from_secs(3600), ssd_tracked, &mut hdd_probes, &mut ssd_probes);
-        assert!(rows.iter().all(|r| r.info.state == "tracking"));
-        assert_eq!((hdd_probes, ssd_probes), (1, 3));
+    #[test]
+    fn topology_cache_error_exponential_backoff_and_invalidation_reset() {
+        use std::cell::Cell;
+
+        assert_eq!(error_retry_ttl(1), Duration::from_secs(60));
+        assert_eq!(error_retry_ttl(2), Duration::from_secs(120));
+        assert_eq!(error_retry_ttl(3), Duration::from_secs(240));
+        assert_eq!(error_retry_ttl(11), Duration::from_secs(61_440));
+        assert_eq!(error_retry_ttl(12), TOPOLOGY_ERROR_RETRY_MAX);
+        assert_eq!(error_retry_ttl(u32::MAX), TOPOLOGY_ERROR_RETRY_MAX);
+
+        let cache = DriverTopologyCache::new();
+        let sources =
+            BTreeMap::from([("hdd".into(), volume_source(r"D:\")), ("offline".into(), volume_source(r"Z:\"))]);
+        let mut now = Instant::now();
+        let hdd_probes = Cell::new(0usize);
+        let off_probes = Cell::new(0usize);
+        let mut off_online = false;
+
+        let poll = |at: Instant, online: bool| {
+            query_sources_with_cache(
+                &sources,
+                Some(&cache),
+                at,
+                |name, _| match name {
+                    "hdd" => {
+                        hdd_probes.set(hdd_probes.get() + 1);
+                        clean_target("hdd", r"D:\", r"\Device\HarddiskVolume2")
+                    }
+                    "offline" => {
+                        off_probes.set(off_probes.get() + 1);
+                        if online {
+                            clean_target("offline", r"Z:\", r"\Device\HarddiskVolume9")
+                        } else {
+                            error_target("offline", r"Z:\")
+                        }
+                    }
+                    other => unreachable!("unexpected source {other}"),
+                },
+                tracked_row,
+            )
+        };
+
+        // Initial probe caches "hdd" Clean and enters streak=1 (60s) on "offline".
+        let rows = poll(now, off_online);
+        assert_eq!(rows[0].info.state, "tracking");
+        assert_eq!(rows[1].info.state, "error");
+        assert_eq!((hdd_probes.get(), off_probes.get()), (1, 1));
+
+        // Walk exponential backoff: 60s -> 120s -> 240s -> ... -> 24h cap without touching "hdd".
+        let mut expected_off = 1usize;
+        for streak in 1..=13u32 {
+            let ttl = error_retry_ttl(streak);
+            let _ = poll(now + ttl - Duration::from_secs(1), off_online);
+            assert_eq!((hdd_probes.get(), off_probes.get()), (1, expected_off), "re-probed before streak {streak} ttl");
+            now += ttl;
+            expected_off += 1;
+            let rows = poll(now, off_online);
+            assert_eq!(rows[1].info.state, "error");
+            assert_eq!(
+                (hdd_probes.get(), off_probes.get()),
+                (1, expected_off),
+                "did not re-probe at streak {streak} ttl"
+            );
+        }
+        // Confirm steady-state cap stays at 24h (86400s).
+        let _ = poll(now + TOPOLOGY_ERROR_RETRY_MAX - Duration::from_secs(1), off_online);
+        assert_eq!((hdd_probes.get(), off_probes.get()), (1, expected_off));
+
+        // `invalidate_source` resets backoff back to immediate probe + 60s initial delay.
+        cache.invalidate_source("offline");
+        now += Duration::from_secs(1);
+        expected_off += 1;
+        let _ = poll(now, off_online);
+        assert_eq!((hdd_probes.get(), off_probes.get()), (1, expected_off));
+
+        let _ = poll(now + Duration::from_secs(59), off_online);
+        assert_eq!((hdd_probes.get(), off_probes.get()), (1, expected_off));
+
+        // Coming back online at 60s recovers cleanly and resets error backoff.
+        off_online = true;
+        now += TOPOLOGY_ERROR_RETRY_MIN;
+        expected_off += 1;
+        let rows = poll(now, off_online);
+        assert_eq!(rows[1].info.state, "tracking");
+        assert_eq!((hdd_probes.get(), off_probes.get()), (1, expected_off));
+
+        // `invalidate()` clears all entries cleanly.
+        cache.invalidate();
+        let _ = poll(now + Duration::from_secs(1), off_online);
+        assert_eq!((hdd_probes.get(), off_probes.get()), (2, expected_off + 1));
     }
 
     #[test]
@@ -1596,7 +1807,7 @@ mod tests {
         );
         assert_eq!((hdd_probes, ssd_probes), (1, 2));
 
-        // A StaticRow resolve error stays in RetryTtl across polls (not cleared as Clean despite missing=false).
+        // A StaticRow resolve error stays in ErrorBackoff across polls (not cleared as Clean despite missing=false).
         cache.invalidate_source("ssd");
         let t_err = t_remount + Duration::from_secs(3600);
         let rows = query_sources_with_cache(
@@ -1623,7 +1834,7 @@ mod tests {
             &sources,
             Some(&cache),
             t_err + Duration::from_secs(10),
-            |_, _| unreachable!("RetryTtl must not re-probe before 60s"),
+            |_, _| unreachable!("ErrorBackoff must not re-probe before 60s"),
             tracked_row,
         );
         assert_eq!(rows[1].info.state, "error");
@@ -1631,7 +1842,7 @@ mod tests {
         let rows = query_sources_with_cache(
             &sources,
             Some(&cache),
-            t_err + TOPOLOGY_ERROR_RETRY_TTL,
+            t_err + TOPOLOGY_ERROR_RETRY_MIN,
             |name, _| match name {
                 "hdd" => {
                     hdd_probes += 1;

@@ -472,9 +472,32 @@ fn parse_sector_size(raw: &str) -> Result<u32, String> {
     }
 }
 
-struct TempFileGuard(Option<PathBuf>);
+#[cfg(windows)]
+enum TempFileTarget {
+    Pinned(strata_svc::win::VerifiedDir, String),
+    Path(PathBuf),
+}
+
+#[cfg(not(windows))]
+type TempFileTarget = PathBuf;
+
+struct TempFileGuard(Option<TempFileTarget>);
 
 impl TempFileGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        let Some(path) = path else {
+            return Self(None);
+        };
+        #[cfg(windows)]
+        let target = match strata_svc::win::open_verified_parent_and_leaf(&path, false) {
+            Ok((parent, leaf)) => TempFileTarget::Pinned(parent, leaf),
+            Err(_) => TempFileTarget::Path(path),
+        };
+        #[cfg(not(windows))]
+        let target = path;
+        Self(Some(target))
+    }
+
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -482,11 +505,18 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
+        if let Some(target) = self.0.take() {
             #[cfg(windows)]
-            let _ = strata_svc::win::vhdx_mount::remove_file_with_retry(&path);
+            match target {
+                TempFileTarget::Pinned(parent, leaf) => {
+                    let _ = strata_svc::win::vhdx_mount::delete_file_in_dir_with_retry(&parent, &leaf);
+                }
+                TempFileTarget::Path(path) => {
+                    let _ = strata_svc::win::vhdx_mount::remove_file_with_retry(&path);
+                }
+            }
             #[cfg(not(windows))]
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(target);
         }
     }
 }
@@ -557,8 +587,18 @@ fn cmd_browse(
         None => {
             let mut rnd = [0u8; 8];
             getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("CSPRNG failure creating temp VHDX name: {e}"))?;
-            let path = std::env::temp_dir().join(format!("strata-browse-{source}-{}.vhdx", hex::encode(rnd)));
-            (path, keep, true)
+            let file_name = format!("strata-browse-{source}-{}.vhdx", hex::encode(rnd));
+            #[cfg(windows)]
+            let temp_dir = {
+                use anyhow::Context as _;
+                let dir = strata_svc::config::default_data_dir().join("browse-tmp");
+                strata_svc::win::dpapi::ensure_protected_dir(&dir)
+                    .with_context(|| format!("preparing protected temporary VHDX directory {}", dir.display()))?;
+                dir
+            };
+            #[cfg(not(windows))]
+            let temp_dir = std::env::temp_dir();
+            (temp_dir.join(file_name), keep, true)
         }
     };
     let existed_before = vhdx_path.exists();
@@ -569,7 +609,7 @@ fn cmd_browse(
     let cancel = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     let _ctrl = strata_svc::win::ConsoleCtrlGuard::install(Arc::clone(&cancel));
-    let mut temp_guard = TempFileGuard((is_temp || !existed_before).then(|| vhdx_path.clone()));
+    let mut temp_guard = TempFileGuard::new((is_temp || !existed_before).then(|| vhdx_path.clone()));
 
     let res = with_direct_session(&resolved, Arc::clone(&cancel), |session| {
         materialize_browse_vhdx(
