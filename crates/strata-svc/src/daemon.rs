@@ -18,11 +18,11 @@ use strata_proto::names::check_name;
 
 use crate::backup::BlockBackupOutcome;
 use crate::cbt_hub::VolumeCbtHub;
-#[cfg(not(windows))]
-use crate::config::atomic_write_bytes;
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 use crate::config::read_bounded_bytes;
-use crate::config::{MAX_CONFIG_BYTES, SourceConfig, SourceTarget, SvcConfig};
+use crate::config::{
+    MAX_CONFIG_BYTES, SourceConfig, SourceTarget, SvcConfig, read_protected_file_optional, write_protected_file_in_dir,
+};
 use crate::ipc::{
     ActivityEvent, ActivityLevel, BackupDoneInfo, BackupProgress, CliReq, CliResp, DriverSummary, DriverVolumeInfo,
     MODE_MAX, NAME_MAX, SNAP_MAX, SUMMARY_MAX, ServiceSummary, SourceRunState, SourceStatus, VOLUME_MAX,
@@ -215,7 +215,7 @@ pub struct PersistedScheduleState {
 }
 
 impl PersistedScheduleState {
-    #[cfg(any(not(windows), test))]
+    #[cfg(test)]
     fn load(state_dir: &Path) -> anyhow::Result<Self> {
         let path = state_dir.join(SCHEDULE_STATE_FILE);
         match read_bounded_bytes(&path, MAX_CONFIG_BYTES) {
@@ -229,38 +229,20 @@ impl PersistedScheduleState {
     }
 
     pub fn load_protected(state_dir: &Path) -> anyhow::Result<Self> {
-        #[cfg(windows)]
-        {
-            let path = state_dir.join(SCHEDULE_STATE_FILE);
-            match crate::win::dpapi::read_protected_file_optional(&path, MAX_CONFIG_BYTES)? {
-                Some(bytes) => {
-                    let text =
-                        String::from_utf8(bytes).with_context(|| format!("decoding UTF-8 in {}", path.display()))?;
-                    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-                }
-                None => Ok(Self::default()),
+        let path = state_dir.join(SCHEDULE_STATE_FILE);
+        match read_protected_file_optional(&path, MAX_CONFIG_BYTES)? {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).with_context(|| format!("decoding UTF-8 in {}", path.display()))?;
+                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
             }
-        }
-        #[cfg(not(windows))]
-        {
-            Self::load(state_dir)
+            None => Ok(Self::default()),
         }
     }
 
     pub fn save_atomic(&self, state_dir: &Path) -> anyhow::Result<()> {
         let mut bytes = serde_json::to_vec_pretty(self).context("serializing schedule state")?;
         bytes.push(b'\n');
-        #[cfg(windows)]
-        {
-            let dir = crate::win::dpapi::ensure_protected_dir_pinned(state_dir)?;
-            crate::win::atomic_write_file_in_dir(&dir, SCHEDULE_STATE_FILE, &bytes)
-                .with_context(|| format!("writing {}", state_dir.join(SCHEDULE_STATE_FILE).display()))
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
-            atomic_write_bytes(&state_dir.join(SCHEDULE_STATE_FILE), &bytes)
-        }
+        write_protected_file_in_dir(state_dir, SCHEDULE_STATE_FILE, &bytes)
     }
 
     pub fn record_success(&mut self, source: &str, rec: SuccessRecord) {
@@ -396,19 +378,18 @@ impl ServiceState {
     }
 
     #[cfg(test)]
-    fn new(cfg: SvcConfig, now_unix: i64) -> anyhow::Result<Self> {
-        Self::with_persisted(cfg, &PersistedScheduleState::default(), now_unix)
+    fn new(cfg: SvcConfig) -> anyhow::Result<Self> {
+        Self::with_persisted(cfg, &PersistedScheduleState::default())
     }
 
     #[cfg(test)]
-    fn with_persisted(cfg: SvcConfig, persisted: &PersistedScheduleState, now_unix: i64) -> anyhow::Result<Self> {
-        Ok(Self::with_persisted_reconciled(cfg, persisted, now_unix)?.0)
+    fn with_persisted(cfg: SvcConfig, persisted: &PersistedScheduleState) -> anyhow::Result<Self> {
+        Ok(Self::with_persisted_reconciled(cfg, persisted)?.0)
     }
 
     pub fn with_persisted_reconciled(
         cfg: SvcConfig,
         persisted: &PersistedScheduleState,
-        _now_unix: i64,
     ) -> anyhow::Result<(Self, Vec<String>)> {
         cfg.validate()?;
         let mut next_identity = 1u64;
@@ -640,7 +621,7 @@ impl ServiceState {
         matched
     }
 
-    pub fn finish_cancelled(&mut self, source: &str, run_identity: u64, _now_unix: i64) -> bool {
+    pub fn finish_cancelled(&mut self, source: &str, run_identity: u64) -> bool {
         let matched = self.finish_run_prefix(source, run_identity);
         if let Some(st) = self.sources.get_mut(source) {
             st.running = false;
@@ -1175,6 +1156,7 @@ mod win_daemon {
     const SCHEDULER_POLL_MAX: Duration = Duration::from_millis(500);
     const STATUS_PIPE_IO_TIMEOUT: Duration = Duration::from_secs(2);
     const DRIVER_STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+    const METADATA_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 
     struct ActiveCliGuard<'a>(&'a AtomicUsize);
 
@@ -1243,7 +1225,7 @@ mod win_daemon {
                     delete_source_sidecars_in_dirs(&self.state_dir, cur_dir.as_deref(), &self.source);
                 }
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                rt.state.finish_cancelled(&self.source, self.run_identity, unix_now());
+                rt.state.finish_cancelled(&self.source, self.run_identity);
                 drop(rt);
                 self.topology_cache.invalidate_source(&self.source);
                 self.driver_cache.invalidate_and_trigger();
@@ -1448,7 +1430,7 @@ mod win_daemon {
                         }
                         let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         if cancelled {
-                            rt.state.finish_cancelled(source, run_identity, now);
+                            rt.state.finish_cancelled(source, run_identity);
                             rt.state.record_event(now, Some(source), ActivityLevel::Warn, None, "backup cancelled", 0);
                         } else if let Some(busy) = e.downcast_ref::<ServerBusyError>() {
                             rt.state.record_busy(source, run_identity, busy.retry_after_ms, now);
@@ -1501,7 +1483,7 @@ mod win_daemon {
                 (cfg.server.clone(), cfg.server_pubkey()?, cfg.name.clone(), cfg.compression, seed)
             };
             let auth = ClientAuth::Seed(seed);
-            appcontainer::with_net_session(
+            appcontainer::with_net_session_timeout(
                 &server,
                 server_pubkey,
                 &name,
@@ -1509,6 +1491,7 @@ mod win_daemon {
                 &auth,
                 false,
                 Arc::clone(&self.cancel),
+                METADATA_SESSION_TIMEOUT,
                 f,
             )
         }
@@ -1835,7 +1818,7 @@ mod win_daemon {
                 };
                 let state_dir = cfg.state_dir.clone();
                 let src_count = cfg.sources.len();
-                let (mut st, invalidated) = ServiceState::with_persisted_reconciled(cfg, &persisted, now)?;
+                let (mut st, invalidated) = ServiceState::with_persisted_reconciled(cfg, &persisted)?;
                 if !unreadable && !invalidated.is_empty() {
                     for src in &invalidated {
                         delete_source_sidecars(&state_dir, src);
@@ -2026,7 +2009,7 @@ mod tests {
     #[test]
     fn service_state_scheduling_busy_retry_and_reload_preservation() {
         let cfg = sample_config();
-        let mut st = ServiceState::new(cfg.clone(), 10_000).unwrap();
+        let mut st = ServiceState::new(cfg.clone()).unwrap();
 
         // Both sources are immediately due at startup when no persisted schedule state exists.
         assert_eq!(st.due_sources(10_000), vec!["data", "sys"]);
@@ -2097,11 +2080,11 @@ mod tests {
     #[test]
     fn concurrent_reload_volume_or_target_change_discards_stale_inflight_updates() {
         let cfg = sample_config();
-        let mut st = ServiceState::new(cfg.clone(), 10_000).unwrap();
+        let mut st = ServiceState::new(cfg.clone()).unwrap();
         let stale_cbt = PersistedCbtState {
             continuity_id: [0x66; 16],
             server_gen: 3,
-            head_snapshot: Some("strata-20261220T010000Z-g3".into()),
+            head_snapshot: "strata-20261220T010000Z-g3".into(),
             next_epoch_id: 4,
             has_exclusions: false,
         };
@@ -2290,7 +2273,7 @@ mod tests {
                 block_size: None,
             },
         );
-        let mut st = ServiceState::new(cfg.clone(), 20_000).unwrap();
+        let mut st = ServiceState::new(cfg.clone()).unwrap();
         assert_eq!(st.source("sysdisk").unwrap().to_ipc_status(20_000).volume, "disk:system");
         assert_eq!(st.source("vmimg").unwrap().to_ipc_status(20_000).volume, r"file:D:\VMs\dev.vhdx");
 
@@ -2298,7 +2281,7 @@ mod tests {
         let cbt = PersistedCbtState {
             continuity_id: [0x43; 16],
             server_gen: 4,
-            head_snapshot: Some("strata-20261220T050000Z-g4".into()),
+            head_snapshot: "strata-20261220T050000Z-g4".into(),
             next_epoch_id: 5,
             has_exclusions: true,
         };
@@ -2347,7 +2330,7 @@ mod tests {
 
         // Service restart 2 minutes later preserves volume CBT, disk partition CBT, and file identity.
         let loaded = PersistedScheduleState::load(&state_dir).unwrap();
-        let mut restarted = ServiceState::with_persisted(cfg.clone(), &loaded, 20_220).unwrap();
+        let mut restarted = ServiceState::with_persisted(cfg.clone(), &loaded).unwrap();
         let sys = restarted.source("sys").unwrap();
         assert_eq!(sys.persisted.last_run_unix, Some(20_100));
         assert_eq!(sys.persisted.last_snapshot.as_deref(), Some("strata-20261220T050000Z-g4"));
@@ -2361,12 +2344,20 @@ mod tests {
         assert_eq!(restarted.due_sources(20_220), vec!["data"]);
         assert_eq!(restarted.due_sources(21_100), vec!["data", "sys"]);
 
-        // `hasExclusions` is required in PersistedCbtState (no legacy fallback default).
+        // `headSnapshot`, `nextEpochId`, and `hasExclusions` are required in PersistedCbtState (no legacy fallback defaults).
         let raw_sched = std::fs::read_to_string(state_dir.join(SCHEDULE_STATE_FILE)).unwrap();
-        assert!(raw_sched.contains("\"hasExclusions\": true"));
-        let stripped = raw_sched.replace(",\n        \"hasExclusions\": true", "");
-        assert_ne!(stripped, raw_sched);
-        assert!(serde_json::from_str::<PersistedScheduleState>(&stripped).is_err());
+        for required_line in [
+            ",\n        \"headSnapshot\": \"strata-20261220T050000Z-g4\"",
+            ",\n        \"nextEpochId\": 5",
+            ",\n        \"hasExclusions\": true",
+        ] {
+            let stripped = raw_sched.replace(required_line, "");
+            assert_ne!(stripped, raw_sched, "missing expected field {required_line:?}");
+            assert!(
+                serde_json::from_str::<PersistedScheduleState>(&stripped).is_err(),
+                "deserialization must fail when stripping {required_line:?}"
+            );
+        }
 
         // Reloading config with a different volume/disk/file target resets full persisted state
         // and sets added_at_unix = Some(now_unix) so retargeted sources wait for interval + jitter.
@@ -2550,7 +2541,7 @@ mod tests {
             }
         }
 
-        let mut st = ServiceState::new(sample_config(), 10_000).unwrap();
+        let mut st = ServiceState::new(sample_config()).unwrap();
         st.record_event(10_000, None, ActivityLevel::Info, None, "started", 0);
         let ops = FakeOps { state: Mutex::new(st), reloads: Mutex::new(0) };
 
@@ -2660,7 +2651,7 @@ mod tests {
 
     #[test]
     fn record_error_sanitizes_long_nul_error_for_status_ipc() {
-        let mut st = ServiceState::new(sample_config(), 10_000).unwrap();
+        let mut st = ServiceState::new(sample_config()).unwrap();
         let (_, sys_id) = st.try_begin_run("sys").unwrap();
         let long_err = format!("prefix\0{}", "é".repeat(400));
         st.record_error("sys", sys_id, long_err, 10_010);
@@ -2700,7 +2691,7 @@ mod tests {
 
         for mode in 0..4 {
             let cfg = sample_config();
-            let mut st = ServiceState::new(cfg.clone(), 10_000).unwrap();
+            let mut st = ServiceState::new(cfg.clone()).unwrap();
             let hub = st.cbt_hub();
             let sub = SubscriberId::source("sys");
 
@@ -2732,7 +2723,7 @@ mod tests {
                 ),
                 1 => st.record_busy("sys", stale_id, 5_000, 10_020),
                 2 => st.record_error("sys", stale_id, "boom".into(), 10_020),
-                _ => st.finish_cancelled("sys", stale_id, 10_020),
+                _ => st.finish_cancelled("sys", stale_id),
             };
             assert!(!applied);
             assert_eq!(hub.subscriber_snapshot(vol, &sub), None, "mode={mode} leaked zombie SubscriberId");
@@ -2754,7 +2745,7 @@ mod tests {
                 block_size: None,
             },
         );
-        let mut st = ServiceState::new(cfg, 1_000_000).unwrap();
+        let mut st = ServiceState::new(cfg).unwrap();
 
         // Anchor "sys" (15m) with `last_run_unix = 1_000_000` and "data" (1h) with `retry_at_unix`.
         let (_, sys_id) = st.try_begin_run("sys").unwrap();
@@ -2833,7 +2824,7 @@ mod tests {
         let cbt = PersistedCbtState {
             continuity_id: [0x55; 16],
             server_gen: 7,
-            head_snapshot: Some("strata-20261220T050000Z-g7".into()),
+            head_snapshot: "strata-20261220T050000Z-g7".into(),
             next_epoch_id: 8,
             has_exclusions: false,
         };
@@ -2841,7 +2832,7 @@ mod tests {
         let file_id =
             PersistedFileIdentity { volume_serial: 0x1122_3344, file_index: 0x5566_7788, file_size: 8_388_608 };
 
-        let mut st = ServiceState::new(cfg.clone(), 30_000).unwrap();
+        let mut st = ServiceState::new(cfg.clone()).unwrap();
         let (_, sys_id) = st.try_begin_run("sys").unwrap();
         st.record_success(
             "sys",
@@ -2893,8 +2884,7 @@ mod tests {
         equiv_cfg.sources.get_mut("sys").unwrap().interval = "30m".into();
         equiv_cfg.sources.get_mut("sys").unwrap().block_size = Some(65_536);
         equiv_cfg.sources.get_mut("vmimg").unwrap().file = Some(r"\\?\d:/vms/DEV.VHDX".into());
-        let (restarted_equiv, inv_equiv) =
-            ServiceState::with_persisted_reconciled(equiv_cfg, &persisted, 30_200).unwrap();
+        let (restarted_equiv, inv_equiv) = ServiceState::with_persisted_reconciled(equiv_cfg, &persisted).unwrap();
         assert!(inv_equiv.is_empty());
         assert_eq!(restarted_equiv.source("sys").unwrap().persisted.cbt.as_ref(), Some(&cbt));
         assert_eq!(restarted_equiv.source("vmimg").unwrap().persisted.last_file_identity, Some(file_id));
@@ -2916,8 +2906,7 @@ mod tests {
         opts_cfg.sources.get_mut("sysdisk").unwrap().exclude_globs = vec![r"Cache\*".into()];
         opts_cfg.sources.get_mut("vmimg").unwrap().block_size = Some(131_072);
 
-        let (restarted_opts, inv_opts) =
-            ServiceState::with_persisted_reconciled(opts_cfg.clone(), &persisted, 30_200).unwrap();
+        let (restarted_opts, inv_opts) = ServiceState::with_persisted_reconciled(opts_cfg.clone(), &persisted).unwrap();
         assert_eq!(inv_opts, vec!["sys".to_string(), "sysdisk".to_string(), "vmimg".to_string()]);
         let mut standby_opts = ServiceState::standby();
         let sb_inv_opts =
@@ -2948,7 +2937,7 @@ mod tests {
         retarget_cfg.sources.get_mut("sys").unwrap().volume = Some(r"F:\".into());
         retarget_cfg.sources.get_mut("vmimg").unwrap().file = Some(r"D:\VMs\other.vhdx".into());
         let (restarted_target, inv_target) =
-            ServiceState::with_persisted_reconciled(retarget_cfg.clone(), &persisted, 30_200).unwrap();
+            ServiceState::with_persisted_reconciled(retarget_cfg.clone(), &persisted).unwrap();
         assert_eq!(inv_target, vec!["sys".to_string(), "vmimg".to_string()]);
         assert!(restarted_target.source("sys").unwrap().persisted.is_empty());
         assert!(restarted_target.source("vmimg").unwrap().persisted.is_empty());
@@ -2966,8 +2955,7 @@ mod tests {
         // Offline server / pubkey / client-name change resets every source's persisted state.
         let mut srv_cfg = cfg.clone();
         srv_cfg.server = "backup2.lan:7420".into();
-        let (restarted_srv, inv_srv) =
-            ServiceState::with_persisted_reconciled(srv_cfg.clone(), &persisted, 30_200).unwrap();
+        let (restarted_srv, inv_srv) = ServiceState::with_persisted_reconciled(srv_cfg.clone(), &persisted).unwrap();
         assert_eq!(inv_srv, vec!["sys".to_string(), "sysdisk".to_string(), "vmimg".to_string()]);
         let mut standby_srv = ServiceState::standby();
         let sb_inv_srv = standby_srv.reload_config_with_persisted(srv_cfg, Some(&persisted), 30_200).unwrap();
@@ -2994,7 +2982,7 @@ mod tests {
         assert!(direct_unstamped.is_empty());
 
         let (restarted_unstamped, inv_unstamped) =
-            ServiceState::with_persisted_reconciled(cfg.clone(), &unstamped, 30_200).unwrap();
+            ServiceState::with_persisted_reconciled(cfg.clone(), &unstamped).unwrap();
         assert_eq!(inv_unstamped, vec!["sys".to_string()]);
         assert!(restarted_unstamped.source("sys").unwrap().persisted.is_empty());
         assert_eq!(restarted_unstamped.source("vmimg").unwrap().persisted.last_file_identity, Some(file_id));

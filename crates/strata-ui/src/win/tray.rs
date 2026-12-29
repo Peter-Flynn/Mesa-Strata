@@ -929,6 +929,7 @@ impl TrayAppState {
         self.remove_tray_icon();
         stop_poller(&self.poller_signal);
         self.server.shutdown();
+        self.backend.begin_shutdown();
     }
 }
 

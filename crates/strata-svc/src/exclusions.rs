@@ -25,13 +25,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
+#[cfg(test)]
 use strata_blockio::hash::canonical_hash;
 use strata_proto::names::{check_name, valid_name};
 
 use crate::bitmap::BlockMask;
-#[cfg(not(windows))]
-use crate::config::atomic_write_bytes;
-use crate::ipc::SNAP_MAX;
+#[cfg(test)]
+use crate::config::{SIDECAR_CHECKSUM_LEN, SIDECAR_PREFIX_LEN};
+use crate::config::{SidecarSpec, delete_protected_file_in_dir, write_protected_file_in_dir};
 
 /// Volume-relative paths excluded by default in addition to `$BadClus:$Bad` (queried via the
 /// volume handle) and `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot`.
@@ -53,11 +54,16 @@ pub const MAX_EXCLUSION_RANGES: usize = 1_000_000;
 // (~64 MiB max on load at 16 bytes/range).
 pub const MAX_PERSISTED_EXCLUSION_RANGES: usize = MAX_BUILTIN_EXCLUSION_RANGES + MAX_EXCLUSION_RANGES + 2_000_000;
 
-const EXCLUSION_MAP_MAGIC: [u8; 8] = *b"STRATAXM";
-const EXCLUSION_MAP_VERSION: u32 = 1;
-const EXCLUSION_MAP_HEADER_LEN: usize = 48;
+const EXCLUSION_MAP_SPEC: SidecarSpec<16, 16> = SidecarSpec {
+    label: "exclusion map",
+    magic: *b"STRATAXM",
+    version: 1,
+    max_entries: MAX_PERSISTED_EXCLUSION_RANGES,
+};
+#[cfg(test)]
+const EXCLUSION_MAP_HEADER_LEN: usize = SIDECAR_PREFIX_LEN + 16;
+#[cfg(test)]
 const EXCLUSION_MAP_ENTRY_LEN: usize = 16;
-const EXCLUSION_MAP_CHECKSUM_LEN: usize = 16;
 const MAX_STATE_DIR_SCAN_ENTRIES: usize = 65_536;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -248,38 +254,9 @@ fn delete_exclusion_leaf_in_dir(dir: &crate::win::VerifiedDir, state_dir: &Path,
     }
 }
 
-#[cfg(not(windows))]
-fn delete_exclusion_leaf_in_dir(state_dir: &Path, leaf: &str) {
-    let path = state_dir.join(leaf);
-    if let Err(e) = std::fs::remove_file(&path)
-        && e.kind() != ErrorKind::NotFound
-    {
-        log::warn!("failed to remove stale exclusion map {}: {e}", path.display());
-    }
-}
-
 pub fn delete_exclusion_map(state_dir: &Path, key: ExclusionMapKey<'_>) {
-    let Ok(leaf) = exclusion_map_file_name(key) else {
-        return;
-    };
-    #[cfg(windows)]
-    {
-        let dir = match crate::win::dpapi::open_protected_dir_optional(state_dir) {
-            Ok(Some(dir)) => dir,
-            Ok(None) => return,
-            Err(e) => {
-                log::warn!(
-                    "failed to verify protected directory for stale exclusion map {}: {e:#}",
-                    state_dir.join(&leaf).display()
-                );
-                return;
-            }
-        };
-        delete_exclusion_leaf_in_dir(&dir, state_dir, &leaf);
-    }
-    #[cfg(not(windows))]
-    {
-        delete_exclusion_leaf_in_dir(state_dir, &leaf);
+    if let Ok(leaf) = exclusion_map_file_name(key) {
+        delete_protected_file_in_dir(state_dir, &leaf, "exclusion map");
     }
 }
 
@@ -343,7 +320,7 @@ fn delete_matching_disk_exclusion_maps(
     #[cfg(not(windows))]
     {
         if also_delete_vol {
-            delete_exclusion_leaf_in_dir(state_dir, &format!("exclusions.vol.{source}.bin"));
+            delete_protected_file_in_dir(state_dir, &format!("exclusions.vol.{source}.bin"), "exclusion map");
         }
         let entries = match std::fs::read_dir(state_dir) {
             Ok(rd) => rd,
@@ -366,7 +343,7 @@ fn delete_matching_disk_exclusion_maps(
             }
         }
         for leaf in to_delete {
-            delete_exclusion_leaf_in_dir(state_dir, &leaf);
+            delete_protected_file_in_dir(state_dir, &leaf, "exclusion map");
         }
     }
 }
@@ -389,20 +366,7 @@ pub struct PersistedExclusionMap {
 
 impl PersistedExclusionMap {
     pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
-        let snap_bytes = self.head_snapshot.as_bytes();
-        ensure!(
-            !snap_bytes.is_empty() && snap_bytes.len() <= SNAP_MAX && !snap_bytes.contains(&0),
-            "invalid exclusion map head_snapshot length {}",
-            snap_bytes.len()
-        );
-        ensure!(self.continuity_id != [0u8; 16], "exclusion map continuity_id must be non-zero");
-
         let ranges = self.exclusions.ranges();
-        ensure!(
-            ranges.len() <= MAX_PERSISTED_EXCLUSION_RANGES,
-            "exclusion range count {} exceeds maximum {MAX_PERSISTED_EXCLUSION_RANGES}",
-            ranges.len()
-        );
         let range_count = u32::try_from(ranges.len()).context("exclusion range count overflows u32")?;
 
         let mut prev_end: Option<u64> = None;
@@ -415,74 +379,32 @@ impl PersistedExclusionMap {
             prev_end = Some(r.end);
         }
 
-        let total_len = EXCLUSION_MAP_HEADER_LEN
-            .checked_add(snap_bytes.len())
-            .and_then(|n| n.checked_add(ranges.len().checked_mul(EXCLUSION_MAP_ENTRY_LEN)?))
-            .and_then(|n| n.checked_add(EXCLUSION_MAP_CHECKSUM_LEN))
-            .context("exclusion map byte length overflow")?;
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(&EXCLUSION_MAP_MAGIC);
-        out.extend_from_slice(&EXCLUSION_MAP_VERSION.to_le_bytes());
-        out.extend_from_slice(&(snap_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.continuity_id);
-        out.extend_from_slice(&self.logical_size.to_le_bytes());
-        out.extend_from_slice(&range_count.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(snap_bytes);
+        let mut meta = [0u8; 16];
+        meta[0..8].copy_from_slice(&self.logical_size.to_le_bytes());
+        meta[8..12].copy_from_slice(&range_count.to_le_bytes());
 
-        for r in ranges {
-            out.extend_from_slice(&r.start.to_le_bytes());
-            out.extend_from_slice(&r.end.to_le_bytes());
-        }
-
-        let checksum = canonical_hash(&out);
-        out.extend_from_slice(&checksum);
-        Ok(out)
+        EXCLUSION_MAP_SPEC.encode(&self.head_snapshot, &self.continuity_id, &meta, ranges.len(), |out| {
+            for r in ranges {
+                out.extend_from_slice(&r.start.to_le_bytes());
+                out.extend_from_slice(&r.end.to_le_bytes());
+            }
+            Ok(())
+        })
     }
 
     pub fn decode(raw: &[u8]) -> anyhow::Result<Self> {
-        let min_len = EXCLUSION_MAP_HEADER_LEN + 1 + EXCLUSION_MAP_CHECKSUM_LEN;
-        ensure!(raw.len() >= min_len, "exclusion map truncated ({} bytes)", raw.len());
-        ensure!(&raw[0..8] == EXCLUSION_MAP_MAGIC.as_slice(), "invalid exclusion map magic");
+        let dec = EXCLUSION_MAP_SPEC.decode(raw, |meta| {
+            let logical_size = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+            let count = u32::from_le_bytes(meta[8..12].try_into().unwrap()) as usize;
+            let reserved = u32::from_le_bytes(meta[12..16].try_into().unwrap());
+            ensure!(reserved == 0, "exclusion map reserved header field is non-zero ({reserved})");
+            Ok((logical_size, count))
+        })?;
+        let logical_size = dec.meta;
 
-        let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        ensure!(version == EXCLUSION_MAP_VERSION, "unsupported exclusion map version {version}");
-
-        let body_len = raw.len() - EXCLUSION_MAP_CHECKSUM_LEN;
-        let stored_sum: [u8; 16] = raw[body_len..].try_into().unwrap();
-        let calc_sum = canonical_hash(&raw[..body_len]);
-        ensure!(calc_sum == stored_sum, "exclusion map checksum mismatch");
-
-        let snap_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
-        ensure!(snap_len > 0 && snap_len <= SNAP_MAX, "invalid exclusion map head_snapshot length {snap_len}");
-
-        let continuity_id: [u8; 16] = raw[16..32].try_into().unwrap();
-        ensure!(continuity_id != [0u8; 16], "exclusion map continuity_id is all zeros");
-        let logical_size = u64::from_le_bytes(raw[32..40].try_into().unwrap());
-        let count = u32::from_le_bytes(raw[40..44].try_into().unwrap()) as usize;
-        ensure!(
-            count <= MAX_PERSISTED_EXCLUSION_RANGES,
-            "exclusion map range count {count} exceeds maximum {MAX_PERSISTED_EXCLUSION_RANGES}"
-        );
-        let reserved = u32::from_le_bytes(raw[44..48].try_into().unwrap());
-        ensure!(reserved == 0, "exclusion map reserved header field is non-zero ({reserved})");
-
-        let entries_start = EXCLUSION_MAP_HEADER_LEN + snap_len;
-        let expected_body = entries_start
-            .checked_add(count.checked_mul(EXCLUSION_MAP_ENTRY_LEN).context("exclusion map body overflow")?)
-            .context("exclusion map body overflow")?;
-        ensure!(body_len == expected_body, "exclusion map length mismatch: got {body_len}, expected {expected_body}");
-
-        let snap_slice = &raw[EXCLUSION_MAP_HEADER_LEN..entries_start];
-        ensure!(!snap_slice.contains(&0), "exclusion map head_snapshot contains NUL");
-        let head_snapshot =
-            std::str::from_utf8(snap_slice).context("exclusion map head_snapshot is not UTF-8")?.to_string();
-
-        let mut ranges = Vec::with_capacity(count);
-        let (chunks, rem) = raw[entries_start..body_len].as_chunks::<EXCLUSION_MAP_ENTRY_LEN>();
-        debug_assert!(rem.is_empty());
+        let mut ranges = Vec::with_capacity(dec.chunks.len());
         let mut prev_end: Option<u64> = None;
-        for chunk in chunks {
+        for chunk in dec.chunks {
             let start = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
             let end = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
             ensure!(start < end, "exclusion map range {start}..{end} is empty or inverted");
@@ -494,42 +416,21 @@ impl PersistedExclusionMap {
             ranges.push(start..end);
         }
 
-        Ok(Self { head_snapshot, continuity_id, logical_size, exclusions: ExclusionSet { ranges } })
+        Ok(Self {
+            head_snapshot: dec.head_snapshot,
+            continuity_id: dec.continuity_id,
+            logical_size,
+            exclusions: ExclusionSet { ranges },
+        })
     }
 
     pub fn save_atomic(&self, state_dir: &Path, key: ExclusionMapKey<'_>) -> anyhow::Result<()> {
         let leaf = exclusion_map_file_name(key)?;
-        let bytes = self.encode()?;
-        #[cfg(windows)]
-        {
-            let dir = crate::win::dpapi::ensure_protected_dir_pinned(state_dir)?;
-            crate::win::atomic_write_file_in_dir(&dir, &leaf, &bytes)
-                .with_context(|| format!("writing {}", state_dir.join(&leaf).display()))
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
-            atomic_write_bytes(&state_dir.join(leaf), &bytes)
-        }
+        write_protected_file_in_dir(state_dir, &leaf, &self.encode()?)
     }
 
     pub fn load(state_dir: &Path, key: ExclusionMapKey<'_>) -> anyhow::Result<Option<Self>> {
-        let path = exclusion_map_path(state_dir, key)?;
-        let max_bytes = EXCLUSION_MAP_HEADER_LEN
-            + SNAP_MAX
-            + MAX_PERSISTED_EXCLUSION_RANGES * EXCLUSION_MAP_ENTRY_LEN
-            + EXCLUSION_MAP_CHECKSUM_LEN;
-        #[cfg(windows)]
-        let Some(raw) = crate::win::dpapi::read_protected_file_optional(&path, max_bytes)? else {
-            return Ok(None);
-        };
-        #[cfg(not(windows))]
-        let raw = match crate::config::read_bounded_bytes(&path, max_bytes) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        Self::decode(&raw).with_context(|| format!("decoding {}", path.display())).map(Some)
+        EXCLUSION_MAP_SPEC.load_optional(&exclusion_map_path(state_dir, key)?, Self::decode)
     }
 }
 
@@ -927,10 +828,7 @@ mod tests {
         let mut raw = std::fs::read(&p_vol).unwrap();
         assert_eq!(
             raw.len(),
-            EXCLUSION_MAP_HEADER_LEN
-                + map.head_snapshot.len()
-                + 2 * EXCLUSION_MAP_ENTRY_LEN
-                + EXCLUSION_MAP_CHECKSUM_LEN
+            EXCLUSION_MAP_HEADER_LEN + map.head_snapshot.len() + 2 * EXCLUSION_MAP_ENTRY_LEN + SIDECAR_CHECKSUM_LEN
         );
         raw[32] ^= 0x01;
         assert!(PersistedExclusionMap::decode(&raw).is_err());
@@ -941,8 +839,8 @@ mod tests {
         // Structural validation with freshly signed checksums (exercises decoder invariants directly).
         let build_signed = |snap: &[u8], cid: [u8; 16], lsize: u64, count: u32, reserved: u32, pairs: &[(u64, u64)]| {
             let mut buf = Vec::new();
-            buf.extend_from_slice(&EXCLUSION_MAP_MAGIC);
-            buf.extend_from_slice(&EXCLUSION_MAP_VERSION.to_le_bytes());
+            buf.extend_from_slice(&EXCLUSION_MAP_SPEC.magic);
+            buf.extend_from_slice(&EXCLUSION_MAP_SPEC.version.to_le_bytes());
             buf.extend_from_slice(&(snap.len() as u32).to_le_bytes());
             buf.extend_from_slice(&cid);
             buf.extend_from_slice(&lsize.to_le_bytes());

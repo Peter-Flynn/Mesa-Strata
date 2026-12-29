@@ -251,10 +251,181 @@ fn validate_path(label: &str, p: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     strata_proto::fs::atomic_write_file(path, bytes, 0o600).with_context(|| format!("writing {}", path.display()))
+}
+
+pub(crate) fn write_protected_file_in_dir(dir: &Path, leaf: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let pinned = crate::win::dpapi::ensure_protected_dir_pinned(dir)?;
+        crate::win::atomic_write_file_in_dir(&pinned, leaf, bytes)
+            .with_context(|| format!("writing {}", dir.join(leaf).display()))
+    }
+    #[cfg(not(windows))]
+    {
+        atomic_write_bytes(&dir.join(leaf), bytes)
+    }
+}
+
+pub(crate) fn read_protected_file_optional(path: &Path, max_bytes: usize) -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(windows)]
+    {
+        crate::win::dpapi::read_protected_file_optional(path, max_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        match read_bounded_bytes(path, max_bytes) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}
+
+pub(crate) fn delete_protected_file_in_dir(dir: &Path, leaf: &str, label: &str) {
+    let path = dir.join(leaf);
+    #[cfg(windows)]
+    {
+        let pinned = match crate::win::dpapi::open_protected_dir_optional(dir) {
+            Ok(Some(d)) => d,
+            Ok(None) => return,
+            Err(e) => {
+                log::warn!("failed to verify protected directory for stale {label} {}: {e:#}", path.display());
+                return;
+            }
+        };
+        if let Err(e) = crate::win::delete_regular_file_in_dir(&pinned, leaf)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("failed to remove stale {label} {}: {e}", path.display());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("failed to remove stale {label} {}: {e}", path.display());
+        }
+    }
+}
+
+// Shared little-endian binary sidecar envelope:
+// `[magic(8) | version(4) | snap_len(4) | continuity_id(16) | meta(META) | head_snapshot(snap_len) | entries(count*ENTRY) | canonical_hash(16)]`
+pub(crate) const SIDECAR_PREFIX_LEN: usize = 32;
+pub(crate) const SIDECAR_CHECKSUM_LEN: usize = 16;
+
+pub(crate) struct SidecarSpec<const META: usize, const ENTRY: usize> {
+    pub label: &'static str,
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub max_entries: usize,
+}
+
+pub(crate) struct DecodedSidecar<'a, M, const ENTRY: usize> {
+    pub head_snapshot: String,
+    pub continuity_id: [u8; 16],
+    pub meta: M,
+    pub chunks: &'a [[u8; ENTRY]],
+}
+
+impl<const META: usize, const ENTRY: usize> SidecarSpec<META, ENTRY> {
+    pub(crate) const fn max_bytes(&self) -> usize {
+        SIDECAR_PREFIX_LEN + META + crate::ipc::SNAP_MAX + self.max_entries * ENTRY + SIDECAR_CHECKSUM_LEN
+    }
+
+    pub(crate) fn encode(
+        &self,
+        head_snapshot: &str,
+        continuity_id: &[u8; 16],
+        meta: &[u8; META],
+        count: usize,
+        write_entries: impl FnOnce(&mut Vec<u8>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let label = self.label;
+        let snap = head_snapshot.as_bytes();
+        ensure!(
+            !snap.is_empty() && snap.len() <= crate::ipc::SNAP_MAX && !snap.contains(&0),
+            "invalid {label} head_snapshot length {}",
+            snap.len()
+        );
+        ensure!(*continuity_id != [0u8; 16], "{label} continuity_id must be non-zero");
+        ensure!(count <= self.max_entries, "{label} entry count {count} exceeds maximum {}", self.max_entries);
+
+        let entries_bytes = count.checked_mul(ENTRY).with_context(|| format!("{label} byte length overflow"))?;
+        let total = (SIDECAR_PREFIX_LEN + META)
+            .checked_add(snap.len())
+            .and_then(|n| n.checked_add(entries_bytes))
+            .and_then(|n| n.checked_add(SIDECAR_CHECKSUM_LEN))
+            .with_context(|| format!("{label} byte length overflow"))?;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.magic);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&(snap.len() as u32).to_le_bytes());
+        out.extend_from_slice(continuity_id);
+        out.extend_from_slice(meta);
+        out.extend_from_slice(snap);
+
+        let before = out.len();
+        write_entries(&mut out)?;
+        ensure!(out.len() - before == entries_bytes, "{label} encoded entry payload length mismatch");
+        out.extend_from_slice(&strata_blockio::hash::canonical_hash(&out));
+        Ok(out)
+    }
+
+    pub(crate) fn decode<'a, M>(
+        &self,
+        raw: &'a [u8],
+        parse_meta: impl FnOnce(&'a [u8; META]) -> anyhow::Result<(M, usize)>,
+    ) -> anyhow::Result<DecodedSidecar<'a, M, ENTRY>> {
+        let label = self.label;
+        let header_len = SIDECAR_PREFIX_LEN + META;
+        ensure!(raw.len() >= header_len + 1 + SIDECAR_CHECKSUM_LEN, "{label} truncated ({} bytes)", raw.len());
+        ensure!(&raw[0..8] == self.magic.as_slice(), "invalid {label} magic");
+
+        let stored_ver = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        ensure!(stored_ver == self.version, "unsupported {label} version {stored_ver}");
+
+        let body_len = raw.len() - SIDECAR_CHECKSUM_LEN;
+        let stored_sum: [u8; 16] = raw[body_len..].try_into().unwrap();
+        ensure!(strata_blockio::hash::canonical_hash(&raw[..body_len]) == stored_sum, "{label} checksum mismatch");
+
+        let snap_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        ensure!(snap_len > 0 && snap_len <= crate::ipc::SNAP_MAX, "invalid {label} head_snapshot length {snap_len}");
+
+        let continuity_id: [u8; 16] = raw[16..32].try_into().unwrap();
+        ensure!(continuity_id != [0u8; 16], "{label} continuity_id is all zeros");
+
+        let entries_start = header_len + snap_len;
+        ensure!(entries_start <= body_len, "{label} truncated inside head_snapshot");
+        let snap = &raw[header_len..entries_start];
+        ensure!(!snap.contains(&0), "{label} head_snapshot contains NUL");
+        let head_snapshot =
+            std::str::from_utf8(snap).with_context(|| format!("{label} head_snapshot is not UTF-8"))?.to_string();
+
+        let (meta, count) = parse_meta(raw[32..header_len].try_into().unwrap())?;
+        ensure!(count <= self.max_entries, "{label} entry count {count} exceeds maximum {}", self.max_entries);
+        let expected = count.checked_mul(ENTRY).with_context(|| format!("{label} body overflow"))?;
+        let entries = &raw[entries_start..body_len];
+        ensure!(entries.len() == expected, "{label} length mismatch: got {}, expected {expected}", entries.len());
+        let (chunks, rem) = entries.as_chunks::<ENTRY>();
+        debug_assert!(rem.is_empty());
+        Ok(DecodedSidecar { head_snapshot, continuity_id, meta, chunks })
+    }
+
+    pub(crate) fn load_optional<T>(
+        &self,
+        path: &Path,
+        decode: impl FnOnce(&[u8]) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let Some(raw) = read_protected_file_optional(path, self.max_bytes())? else {
+            return Ok(None);
+        };
+        decode(&raw).with_context(|| format!("decoding {}", path.display())).map(Some)
+    }
 }
 
 pub fn read_bounded_key_file(path: &Path, max_bytes: usize) -> anyhow::Result<Zeroizing<Vec<u8>>> {
@@ -295,7 +466,7 @@ impl SvcConfig {
         parse_config_bytes(path, bytes)
     }
 
-    #[cfg(any(not(windows), test))]
+    #[cfg(test)]
     fn load_optional(path: &Path) -> anyhow::Result<Option<Self>> {
         match read_bounded_bytes(path, MAX_CONFIG_BYTES) {
             Ok(bytes) => Ok(Some(parse_config_bytes(path, bytes)?)),
@@ -317,17 +488,7 @@ impl SvcConfig {
     }
 
     pub fn load_protected_optional(path: &Path) -> anyhow::Result<Option<Self>> {
-        #[cfg(windows)]
-        {
-            match crate::win::dpapi::read_protected_file_optional(path, MAX_CONFIG_BYTES)? {
-                Some(bytes) => Ok(Some(parse_config_bytes(path, bytes)?)),
-                None => Ok(None),
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            Self::load_optional(path)
-        }
+        read_protected_file_optional(path, MAX_CONFIG_BYTES)?.map(|bytes| parse_config_bytes(path, bytes)).transpose()
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {

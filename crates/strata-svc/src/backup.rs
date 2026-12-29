@@ -99,13 +99,17 @@ fn can_use_cbt(
     let Some(expected) = expected_cbt else {
         return false;
     };
-    let Some(expected_head) = expected.head_snapshot.as_deref().filter(|s| !s.is_empty()) else {
+    if expected.head_snapshot.is_empty() {
         return false;
-    };
+    }
     let Some(server_head) = head_snapshot.filter(|s| !s.is_empty()) else {
         return false;
     };
-    local_ready && !in_progress && server_gen > 0 && expected.server_gen == server_gen && server_head == expected_head
+    local_ready
+        && !in_progress
+        && server_gen > 0
+        && expected.server_gen == server_gen
+        && server_head == expected.head_snapshot
 }
 
 struct ProgressTracker<'a> {
@@ -1223,7 +1227,7 @@ where
     OpenSrc: FnOnce(BlockMask, ExclusionSet) -> anyhow::Result<S>,
 {
     let expected_gen = expected_cbt.map(|c| c.server_gen);
-    let expected_head = expected_cbt.and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
+    let expected_head = expected_cbt.map(|c| c.head_snapshot.as_str()).filter(|s| !s.is_empty());
     let (server_gen, head_snapshot, in_progress) = session.begin_block_backup(source_name, geometry, expected_gen)?;
 
     let use_cbt = can_use_cbt(
@@ -1406,8 +1410,7 @@ where
         };
 
         let expected_gen = plan.expected_cbt.as_ref().map(|c| c.server_gen);
-        let expected_head =
-            plan.expected_cbt.as_ref().and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
+        let expected_head = plan.expected_cbt.as_ref().map(|c| c.head_snapshot.as_str()).filter(|s| !s.is_empty());
         let use_cbt = can_use_cbt(
             !plan.change_map.full_resync && plan.change_map.allocated_blocks.is_some(),
             disk_in_progress || part_in_progress,
@@ -1692,7 +1695,7 @@ where
     OpenSrc: FnOnce() -> anyhow::Result<S>,
 {
     let expected_gen = expected_cbt.map(|c| c.server_gen);
-    let expected_head = expected_cbt.and_then(|c| c.head_snapshot.as_deref()).filter(|s| !s.is_empty());
+    let expected_head = expected_cbt.map(|c| c.head_snapshot.as_str()).filter(|s| !s.is_empty());
     let (server_gen, head_snapshot, in_progress) = session.begin_block_backup(source_name, geometry, expected_gen)?;
 
     let use_cbt = can_use_cbt(cbt_plan.is_some(), in_progress, server_gen, head_snapshot.as_deref(), expected_cbt);
@@ -1823,7 +1826,8 @@ fn apply_exclusion_cbt_diff(
             return;
         }
     };
-    if pcbt.head_snapshot.as_deref() != Some(prev_map.head_snapshot.as_str())
+    if pcbt.head_snapshot.is_empty()
+        || pcbt.head_snapshot != prev_map.head_snapshot
         || pcbt.continuity_id != prev_map.continuity_id
         || prev_map.logical_size != logical_size
     {
@@ -2365,10 +2369,10 @@ mod win_backup {
             )
         });
         if let (Some(cbt_st), Some(exclusions)) = (&outcome.cbt_state, persisted_exclusions)
-            && let Some(snap) = cbt_st.head_snapshot.as_ref()
+            && !cbt_st.head_snapshot.is_empty()
         {
             outcome.volume_exclusions = Some(PersistedExclusionMap {
-                head_snapshot: snap.clone(),
+                head_snapshot: cbt_st.head_snapshot.clone(),
                 continuity_id: cbt_st.continuity_id,
                 logical_size,
                 exclusions,
@@ -2539,7 +2543,8 @@ mod win_backup {
                             };
                             match loaded_prev {
                                 Some(prev_map)
-                                    if pcbt.head_snapshot.as_deref() == Some(prev_map.head_snapshot.as_str())
+                                    if !pcbt.head_snapshot.is_empty()
+                                        && pcbt.head_snapshot == prev_map.head_snapshot
                                         && pcbt.continuity_id == prev_map.continuity_id
                                         && prev_map.cluster_size == cs
                                         && prev_map.file_size == prev_id.file_size =>
@@ -2621,10 +2626,10 @@ mod win_backup {
             file_size: info.file_size,
         });
         if let (Some(cbt_st), Some((cs, vdl, extents))) = (&outcome.cbt_state, captured_extents)
-            && let Some(snap) = cbt_st.head_snapshot.as_ref()
+            && !cbt_st.head_snapshot.is_empty()
         {
             outcome.file_extents = Some(PersistedExtentMap {
-                head_snapshot: snap.clone(),
+                head_snapshot: cbt_st.head_snapshot.clone(),
                 continuity_id: cbt_st.continuity_id,
                 cluster_size: cs,
                 file_size: info.file_size,
@@ -3059,11 +3064,13 @@ mod win_backup {
                 &outcome.snapshot,
                 has_exclusions,
             ) {
-                if let (Some(exclusions), Some(snap)) = (excl, cbt.head_snapshot.as_ref()) {
+                if let Some(exclusions) = excl
+                    && !cbt.head_snapshot.is_empty()
+                {
                     committed_exclusions.insert(
                         part_name.clone(),
                         PersistedExclusionMap {
-                            head_snapshot: snap.clone(),
+                            head_snapshot: cbt.head_snapshot.clone(),
                             continuity_id: cbt.continuity_id,
                             logical_size: expected_size,
                             exclusions,
@@ -3123,11 +3130,11 @@ mod tests {
     use crate::restore::{FileRestoreTarget, run_block_restore};
     use crate::tracker::{ChangeMap, PersistedCbtState};
 
-    fn cbt_cursor_for(server_gen: u64, head_snapshot: Option<&str>) -> PersistedCbtState {
+    fn cbt_cursor_for(server_gen: u64, head_snapshot: &str) -> PersistedCbtState {
         PersistedCbtState {
             continuity_id: [0x22; 16],
             server_gen,
-            head_snapshot: head_snapshot.map(str::to_string),
+            head_snapshot: head_snapshot.to_string(),
             next_epoch_id: 2,
             has_exclusions: false,
         }
@@ -3768,7 +3775,7 @@ mod tests {
         }
 
         let reads2 = Arc::new(Mutex::new(Vec::new()));
-        let expected1 = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
+        let expected1 = cbt_cursor_for(out1.server_gen, &out1.snapshot);
         let events2 = Mutex::new(Vec::new());
         let cb2 = |p: BackupProgress| events2.lock().unwrap().push(p);
         let out2 = run_planned_block_backup(
@@ -3799,7 +3806,7 @@ mod tests {
         // 3. Server-forced resync fallbacks: `in_progress`, stale `server_gen`, and `head_snapshot` mismatch.
         image[12 * bs_u..13 * bs_u].fill(0xDD);
         controls.force_in_progress.store(true, Ordering::Release);
-        let expected2 = cbt_cursor_for(out2.server_gen, Some(&out2.snapshot));
+        let expected2 = cbt_cursor_for(out2.server_gen, &out2.snapshot);
         let out3 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -3823,7 +3830,7 @@ mod tests {
         assert!(!out3.used_cbt && out3.in_progress);
 
         image[20 * bs_u..].fill(0xEE);
-        let stale_gen = cbt_cursor_for(999, Some("strata-test-g999"));
+        let stale_gen = cbt_cursor_for(999, "strata-test-g999");
         let out4 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -3845,7 +3852,7 @@ mod tests {
 
         image[bs_u..2 * bs_u].fill(0x77);
         *controls.force_head_override.lock().unwrap() = Some("strata-test-g2".into());
-        let expected4 = cbt_cursor_for(out4.server_gen, Some(&out4.snapshot));
+        let expected4 = cbt_cursor_for(out4.server_gen, &out4.snapshot);
         let out5 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -3878,7 +3885,7 @@ mod tests {
         // 4. Cancellation inside CBT uploader bails cleanly without reading source.
         sess.set_cancel(Arc::new(AtomicBool::new(true)));
         let cancel_reads = Arc::new(Mutex::new(Vec::new()));
-        let expected5 = cbt_cursor_for(out5.server_gen, Some(&out5.snapshot));
+        let expected5 = cbt_cursor_for(out5.server_gen, &out5.snapshot);
         let cancel_err = run_planned_block_backup(
             &mut sess,
             "data",
@@ -4020,7 +4027,7 @@ mod tests {
         // Gen 2: `PartitionReady { in_progress: true }` on p2_os forces resync despite disk `in_progress == false`.
         os_img[5 * bs_u..6 * bs_u].fill(0x55);
         *controls.force_part_in_progress.lock().unwrap() = Some("p2_os".into());
-        let expected1 = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
+        let expected1 = cbt_cursor_for(out1.server_gen, &out1.snapshot);
         let out2 = run_planned_disk_backup(
             &mut sess,
             "sysdisk",
@@ -4066,7 +4073,7 @@ mod tests {
         }
         let read_calls = Arc::new(AtomicUsize::new(0));
         let read_calls_ref = Arc::clone(&read_calls);
-        let file_cursor = cbt_cursor_for(file_base.server_gen, Some(&file_base.snapshot));
+        let file_cursor = cbt_cursor_for(file_base.server_gen, &file_base.snapshot);
         let mut candidate_dirty = BlockMask::empty(10);
         candidate_dirty.set_range(1, 9);
         let file_cbt = run_planned_file_backup(
@@ -4530,7 +4537,7 @@ mod tests {
         let mut dirty2 = BlockMask::empty(n_blocks);
         dirty2.set_range(16, 48);
         let reads2 = Arc::new(Mutex::new(Vec::new()));
-        let expected1 = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
+        let expected1 = cbt_cursor_for(out1.server_gen, &out1.snapshot);
         let out2 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -4561,7 +4568,7 @@ mod tests {
         dirty3.set(2);
         dirty3.set_range(16, 32);
         let reads3 = Arc::new(Mutex::new(Vec::new()));
-        let expected2 = cbt_cursor_for(out2.server_gen, Some(&out2.snapshot));
+        let expected2 = cbt_cursor_for(out2.server_gen, &out2.snapshot);
         let out3 = run_planned_block_backup(
             &mut sess,
             "data",
@@ -4770,7 +4777,7 @@ mod tests {
         .unwrap();
         assert!(!out1.used_cbt);
 
-        let mut prev_cbt = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
+        let mut prev_cbt = cbt_cursor_for(out1.server_gen, &out1.snapshot);
         prev_cbt.has_exclusions = true;
         let key = ExclusionMapKey::Volume { source: "data" };
         let map1 = PersistedExclusionMap {
@@ -4840,7 +4847,7 @@ mod tests {
         };
 
         let mut wrong_snap = prev_cbt.clone();
-        wrong_snap.head_snapshot = Some("strata-20261220T010000Z-g999".into());
+        wrong_snap.head_snapshot = "strata-20261220T010000Z-g999".into();
         let mut cm = fresh_cm();
         super::apply_exclusion_cbt_diff(
             "source data",

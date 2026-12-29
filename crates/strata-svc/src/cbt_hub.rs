@@ -206,7 +206,7 @@ impl VolumeMuxState {
         if p.continuity_id == [0u8; 16]
             || p.continuity_id != meta.continuity_id
             || p.server_gen == 0
-            || p.head_snapshot.as_deref().is_none_or(str::is_empty)
+            || p.head_snapshot.is_empty()
         {
             return false;
         }
@@ -350,7 +350,7 @@ impl CaptureLease {
         Some(PersistedCbtState {
             continuity_id: self.continuity_id,
             server_gen,
-            head_snapshot: Some(head_snapshot.to_string()),
+            head_snapshot: head_snapshot.to_string(),
             next_epoch_id: self.next_epoch_id,
             has_exclusions: false,
         })

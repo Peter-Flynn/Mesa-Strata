@@ -32,6 +32,7 @@
   const sourceCards = new Map();
   const snapshotDrawers = new Map();
   const snapshotSeq = new Map();
+  const snapshotControllers = new Map();
   const inFlightBackups = new Set();
   const pendingAcceptedBackups = new Map();
 
@@ -120,18 +121,33 @@
     el.toastText.textContent = '';
   }
 
+  function abortSnapshotRequest(sourceName) {
+    const ctrl = snapshotControllers.get(sourceName);
+    if (ctrl) {
+      snapshotControllers.delete(sourceName);
+      ctrl.abort();
+    }
+  }
+
   function markSessionExpired() {
     sessionExpired = true;
     pendingPollDelay = null;
     clearPollTimer();
+    for (const ctrl of snapshotControllers.values()) {
+      ctrl.abort();
+    }
+    snapshotControllers.clear();
     el.healthBadge.className = 'badge badge-error';
     el.healthBadge.textContent = 'Session Expired';
     showToast('error', 'Dashboard session expired. Re-open MesaStrata from the system tray icon.');
   }
 
-  async function apiRequest(method, url, payload) {
+  async function apiRequest(method, url, payload, signal) {
     const headers = { Accept: 'application/json' };
     const init = { method, credentials: 'same-origin', headers };
+    if (signal) {
+      init.signal = signal;
+    }
     if (method === 'POST') {
       headers['Content-Type'] = 'application/json';
       headers['X-Strata-Csrf'] = csrfToken;
@@ -202,7 +218,10 @@
   }
 
   async function loadSnapshots(sourceName) {
+    abortSnapshotRequest(sourceName);
     const seq = nextSnapshotSeq(sourceName);
+    const controller = new AbortController();
+    snapshotControllers.set(sourceName, controller);
     const entry = snapshotDrawers.get(sourceName) || { open: true };
     entry.open = true;
     entry.loading = true;
@@ -214,7 +233,12 @@
       syncSnapshotDrawer(cachedCard, sourceName);
     }
     try {
-      const data = await apiRequest('GET', `api/snapshots?source=${encodeURIComponent(sourceName)}`);
+      const data = await apiRequest(
+        'GET',
+        `api/snapshots?source=${encodeURIComponent(sourceName)}`,
+        null,
+        controller.signal,
+      );
       if (snapshotSeq.get(sourceName) !== seq) {
         return;
       }
@@ -222,11 +246,15 @@
       entry.elevationRequired = Boolean(data.elevationRequired);
       entry.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
     } catch (err) {
-      if (snapshotSeq.get(sourceName) !== seq) {
+      if ((err && err.name === 'AbortError') || snapshotSeq.get(sourceName) !== seq) {
         return;
       }
       entry.loading = false;
       entry.error = err.message || 'Failed to query snapshots';
+    } finally {
+      if (snapshotControllers.get(sourceName) === controller) {
+        snapshotControllers.delete(sourceName);
+      }
     }
     const cardAfter = sourceCards.get(sourceName);
     if (cardAfter) {
@@ -444,6 +472,7 @@
     snapBtn.addEventListener('click', () => {
       const cur = snapshotDrawers.get(sourceName);
       if (cur && cur.open) {
+        abortSnapshotRequest(sourceName);
         nextSnapshotSeq(sourceName);
         cur.open = false;
         cur.loading = false;
@@ -527,6 +556,11 @@
       if (!activeNames.has(name)) {
         card.root.remove();
         sourceCards.delete(name);
+      }
+    }
+    for (const name of snapshotControllers.keys()) {
+      if (!activeNames.has(name)) {
+        abortSnapshotRequest(name);
       }
     }
     for (const name of snapshotDrawers.keys()) {

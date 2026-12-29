@@ -64,6 +64,8 @@ const CANCEL_POLL_MS: u32 = 100;
 const ADMIN_WAIT_MS: u32 = 5_000;
 const ADMIN_CONNECT_RETRIES: usize = 5;
 const STATUS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const METADATA_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// # Safety
 ///
@@ -207,22 +209,35 @@ impl Write for TimeoutPipe<'_> {
     }
 }
 
+fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
 pub struct PipeEnd {
     handle: OwnedHandle,
     read_event: OwnedHandle,
     write_event: OwnedHandle,
     cancel: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
 }
 
 impl PipeEnd {
     pub fn from_handle(handle: OwnedHandle) -> io::Result<Self> {
         let read_event = create_manual_reset_event()?;
         let write_event = create_manual_reset_event()?;
-        Ok(Self { handle, read_event, write_event, cancel: None })
+        Ok(Self { handle, read_event, write_event, cancel: None, deadline: None })
     }
 
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 
@@ -271,6 +286,7 @@ impl PipeEnd {
         if buf.is_empty() {
             return Ok(0);
         }
+        let deadline = earliest_deadline(deadline, self.deadline);
         let cancel = cancel.or(self.cancel.as_deref());
         let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
         if cancelled() {
@@ -309,6 +325,7 @@ impl PipeEnd {
         if buf.is_empty() {
             return Ok(0);
         }
+        let deadline = earliest_deadline(deadline, self.deadline);
         let cancel = cancel.or(self.cancel.as_deref());
         let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
         if cancelled() {
@@ -586,7 +603,7 @@ pub fn accept_pipe_client(server: &mut Option<OwnedHandle>, cancel: &AtomicBool)
             let read_event = create_manual_reset_event().context("CreateEventW(pipe read)")?;
             let write_event = create_manual_reset_event().context("CreateEventW(pipe write)")?;
             let handle = server.take().expect("checked Some");
-            return Ok(Some(PipeEnd { handle, read_event, write_event, cancel: None }));
+            return Ok(Some(PipeEnd { handle, read_event, write_event, cancel: None, deadline: None }));
         }
     }
 }
@@ -658,12 +675,6 @@ pub fn is_pipe_access_denied(err: &anyhow::Error) -> bool {
     is_win32_error(err, ERROR_ACCESS_DENIED)
 }
 
-fn call_pipe_list(pipe_name: &str, req: &CliReq) -> anyhow::Result<Vec<CliResp>> {
-    let mut p =
-        connect_pipe_named(pipe_name).context("connecting to strata-svc (is the MesaStrata service running?)")?;
-    cli_call_list(&mut p, req)
-}
-
 fn call_pipe_list_timeout(pipe_name: &str, req: &CliReq, timeout: Duration) -> anyhow::Result<Vec<CliResp>> {
     let deadline = Instant::now() + timeout;
     let mut p = connect_pipe_named_until(pipe_name, Some(deadline))
@@ -676,6 +687,14 @@ fn call_pipe_one(pipe_name: &str, req: &CliReq) -> anyhow::Result<CliResp> {
     let mut p =
         connect_pipe_named(pipe_name).context("connecting to strata-svc (is the MesaStrata service running?)")?;
     cli_call_one(&mut p, req)
+}
+
+fn call_pipe_one_timeout(pipe_name: &str, req: &CliReq, timeout: Duration) -> anyhow::Result<CliResp> {
+    let deadline = Instant::now() + timeout;
+    let mut p = connect_pipe_named_until(pipe_name, Some(deadline))
+        .context("connecting to strata-svc (is the MesaStrata service running?)")?;
+    let mut io = TimeoutPipe { inner: &mut p, deadline, cancel: None };
+    cli_call_one(&mut io, req)
 }
 
 pub fn query_status_on(pipe_name: &str) -> anyhow::Result<ServiceStatusSnapshot> {
@@ -703,11 +722,15 @@ pub fn query_recent_events() -> anyhow::Result<Vec<ActivityEvent>> {
 }
 
 pub fn query_sources() -> anyhow::Result<Vec<SourceInfo>> {
-    parse_sources_responses(call_pipe_list(ADMIN_PIPE_NAME, &CliReq::ListSources)?)
+    parse_sources_responses(call_pipe_list_timeout(ADMIN_PIPE_NAME, &CliReq::ListSources, METADATA_QUERY_TIMEOUT)?)
 }
 
 pub fn query_snapshots(source: &str) -> anyhow::Result<Vec<SnapshotInfo>> {
-    parse_snapshots_responses(call_pipe_list(ADMIN_PIPE_NAME, &CliReq::ListSnapshots { source: source.to_string() })?)
+    parse_snapshots_responses(call_pipe_list_timeout(
+        ADMIN_PIPE_NAME,
+        &CliReq::ListSnapshots { source: source.to_string() },
+        METADATA_QUERY_TIMEOUT,
+    )?)
 }
 
 pub fn trigger_backup(source: &str) -> anyhow::Result<BackupDoneInfo> {
@@ -715,7 +738,7 @@ pub fn trigger_backup(source: &str) -> anyhow::Result<BackupDoneInfo> {
 }
 
 pub fn request_reload() -> anyhow::Result<()> {
-    match call_pipe_one(ADMIN_PIPE_NAME, &CliReq::ReloadConfig)? {
+    match call_pipe_one_timeout(ADMIN_PIPE_NAME, &CliReq::ReloadConfig, RELOAD_TIMEOUT)? {
         CliResp::Ok => Ok(()),
         other => bail!("unexpected reload reply from strata-svc: {other:?}"),
     }

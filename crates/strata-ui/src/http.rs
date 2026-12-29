@@ -630,6 +630,7 @@ fn dispatch(req: &HttpRequest<'_>, port: u16, backend: &Arc<dyn UiBackend>, auth
                     "OK",
                     &SnapshotsResponse { source: &source, elevation_required: true, snapshots: Vec::new() },
                 ),
+                SnapshotOutcome::Busy(err) => HttpResponse::error(503, "Service Unavailable", &err),
                 SnapshotOutcome::Failed(err) => HttpResponse::error(502, "Bad Gateway", &err),
             }
         }
@@ -1193,6 +1194,113 @@ mod tests {
         stream.read_to_end(&mut resp).unwrap();
         let text = String::from_utf8(resp).unwrap();
         assert!(text.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "unexpected reply: {text:?}");
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn snapshot_concurrency_cap_returns_503_without_starving_state() {
+        use std::sync::Condvar;
+
+        struct CappedSnapshotsBackend {
+            sem: Arc<ConnSemaphore>,
+            gate: Arc<(Mutex<(usize, bool)>, Condvar)>,
+        }
+
+        impl UiBackend for CappedSnapshotsBackend {
+            fn is_elevated(&self) -> bool {
+                true
+            }
+            fn fetch_dashboard(&self) -> DashboardSnapshot {
+                MockBackend::new(true).fetch_dashboard()
+            }
+            fn fetch_snapshots(&self, source: &str) -> SnapshotOutcome {
+                let Some(_permit) = self.sem.try_acquire() else {
+                    return SnapshotOutcome::Busy("snapshot query busy".to_string());
+                };
+                let (lock, cv) = &*self.gate;
+                let mut st = lock.lock().unwrap();
+                st.0 += 1;
+                cv.notify_all();
+                while !st.1 {
+                    st = cv.wait(st).unwrap();
+                }
+                SnapshotOutcome::Ok(vec![SnapshotInfo {
+                    name: format!("snap-{source}"),
+                    guid: 1,
+                    generation: 1,
+                    unix_time: 1_795_000_000,
+                    used_bytes: 65_536,
+                }])
+            }
+            fn trigger_backup(&self, _source: &str) -> ActionOutcome {
+                ActionOutcome::Cancelled
+            }
+            fn reload_config(&self) -> ActionOutcome {
+                ActionOutcome::Cancelled
+            }
+            fn export_recovery(&self, _target_dir: &str, _include_drivers: bool) -> ActionOutcome {
+                ActionOutcome::Cancelled
+            }
+            fn open_admin_dashboard(&self) -> ActionOutcome {
+                ActionOutcome::Cancelled
+            }
+        }
+
+        let gate = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+        let backend = Arc::new(CappedSnapshotsBackend { sem: ConnSemaphore::new(2), gate: Arc::clone(&gate) });
+        let auth = Arc::new(AuthManager::new().unwrap());
+        let server = LoopbackServer::start(backend, auth.clone()).unwrap();
+        let port = server.port();
+        let scope_base = format!("/s/{}", auth.path_scope());
+
+        let tok = auth.mint_launch_token().unwrap();
+        let auth_r =
+            send_raw(port, &format!("GET /auth?token={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n", tok.as_str()));
+        let cookie = auth_r.header("set-cookie").unwrap().split(';').next().unwrap().to_string();
+
+        let snap_req = format!(
+            "GET {scope_base}/api/snapshots?source=sys HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"
+        );
+        let h1 = thread::spawn({
+            let req = snap_req.clone();
+            move || send_raw(port, &req)
+        });
+        let h2 = thread::spawn({
+            let req = snap_req.clone();
+            move || send_raw(port, &req)
+        });
+
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while st.0 < 2 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "expected 2 in-flight snapshot queries");
+                st = cv.wait_timeout(st, rem).unwrap().0;
+            }
+        }
+
+        // 3rd concurrent snapshot query fails fast with 503 while `/api/state` still returns 200.
+        let busy_r = send_raw(port, &snap_req);
+        assert_eq!(busy_r.status, 503);
+        assert_security_headers(&busy_r);
+
+        let state_r = send_raw(
+            port,
+            &format!("GET {scope_base}/api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n"),
+        );
+        assert_eq!(state_r.status, 200);
+        assert_security_headers(&state_r);
+
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        assert_eq!(h1.join().unwrap().status, 200);
+        assert_eq!(h2.join().unwrap().status, 200);
 
         server.shutdown();
     }

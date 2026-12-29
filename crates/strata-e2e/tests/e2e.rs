@@ -2131,7 +2131,7 @@ fn make_cbt_cursor(cont_byte: u8, server_gen: u64, snap: &str) -> strata_svc::tr
     strata_svc::tracker::PersistedCbtState {
         continuity_id: [cont_byte; 16],
         server_gen,
-        head_snapshot: Some(snap.to_string()),
+        head_snapshot: snap.to_string(),
         next_epoch_id: server_gen + 1,
         has_exclusions: false,
     }

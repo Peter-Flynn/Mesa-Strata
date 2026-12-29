@@ -26,6 +26,7 @@ use crate::config::SvcConfig;
 
 pub const RESTORE_EXE_NAME: &str = "strata-restore.exe";
 pub const RECOVERY_DRIVERS_DIR: &str = "drivers";
+pub const PNPUTIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryExportResult {
@@ -945,12 +946,59 @@ fn create_protected_staging_dir(cancel: Option<&AtomicBool>) -> anyhow::Result<S
 }
 
 #[cfg(windows)]
-struct ChildReapGuard(Option<std::process::Child>);
+fn assign_kill_on_close_job(child: &std::process::Child) -> Option<crate::win::OwnedHandle> {
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    // SAFETY: Anonymous Job Object with default security attributes.
+    let raw = unsafe { CreateJobObjectW(null(), null()) };
+    // SAFETY: `CreateJobObjectW` returns null on failure or a newly owned job handle.
+    let job = unsafe { crate::win::OwnedHandle::from_raw(raw) }?;
+
+    let mut ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `job` is a valid job handle and `ext` matches `JobObjectExtendedLimitInformation`.
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw(),
+            JobObjectExtendedLimitInformation,
+            (&raw const ext).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        log::debug!("SetInformationJobObject(pnputil) failed: {}", crate::win::last_os_error());
+        return None;
+    }
+
+    // SAFETY: `job` is valid and `child.as_raw_handle()` is a live process handle owned by `child`.
+    if unsafe { AssignProcessToJobObject(job.as_raw(), child.as_raw_handle() as HANDLE) } == 0 {
+        // Tolerate `ERROR_ACCESS_DENIED` (restricted nested jobs) or fast child exit; `ChildReapGuard` still kills/waits.
+        log::debug!("AssignProcessToJobObject(pnputil) failed: {}", crate::win::last_os_error());
+        return None;
+    }
+    Some(job)
+}
+
+#[cfg(windows)]
+struct ChildReapGuard {
+    child: Option<std::process::Child>,
+    job: Option<crate::win::OwnedHandle>,
+}
 
 #[cfg(windows)]
 impl Drop for ChildReapGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        // Close the `KILL_ON_JOB_CLOSE` job before reaping `child` so `pnputil.exe` and any
+        // descendants terminate together, releasing staging handles before `StagingDirGuard` runs.
+        drop(self.job.take());
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1049,6 +1097,7 @@ fn export_windows_drivers_into(
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<(PathBuf, Option<String>)> {
     use std::process::{Command, Stdio};
+    use std::time::Instant;
     use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 
     ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
@@ -1077,7 +1126,9 @@ fn export_windows_drivers_into(
     // killed and reaped before `StagingDirGuard::drop` removes the staging tree.
     let stdout_drain = spawn_bounded_pipe_drain(child.stdout.take());
     let stderr_drain = spawn_bounded_pipe_drain(child.stderr.take());
-    let mut child_guard = ChildReapGuard(Some(child));
+    let job = assign_kill_on_close_job(&child);
+    let mut child_guard = ChildReapGuard { child: Some(child), job };
+    let deadline = Instant::now() + PNPUTIL_TIMEOUT;
 
     let status = loop {
         if is_cancelled(cancel) {
@@ -1085,19 +1136,28 @@ fn export_windows_drivers_into(
             bail!("recovery driver export cancelled");
         }
         match child_guard
-            .0
+            .child
             .as_mut()
             .expect("pnputil child active")
             .try_wait()
             .with_context(|| format!("waiting for {}", pnputil.display()))?
         {
             Some(st) => {
-                child_guard.0 = None;
+                child_guard.child = None;
                 break st;
             }
-            None => std::thread::sleep(PNPUTIL_POLL_INTERVAL),
+            None => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    drop(child_guard);
+                    bail!("{} /export-driver * timed out after {}s", pnputil.display(), PNPUTIL_TIMEOUT.as_secs());
+                }
+                std::thread::sleep(PNPUTIL_POLL_INTERVAL.min(rem));
+            }
         }
     };
+    // Close the job handle before joining pipe drains so no stray descendant keeps pipes open.
+    drop(child_guard);
     ensure!(!is_cancelled(cancel), "recovery driver export cancelled");
 
     let code = status.code();

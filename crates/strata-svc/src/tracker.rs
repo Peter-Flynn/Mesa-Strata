@@ -9,9 +9,7 @@ use crate::bitmap::BlockMask;
 pub struct PersistedCbtState {
     pub continuity_id: [u8; 16],
     pub server_gen: u64,
-    #[serde(default)]
-    pub head_snapshot: Option<String>,
-    #[serde(default)]
+    pub head_snapshot: String,
     pub next_epoch_id: u64,
     pub has_exclusions: bool,
 }

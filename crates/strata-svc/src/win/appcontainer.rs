@@ -9,11 +9,13 @@
 //!   and `JOB_OBJECT_UILIMIT_ALL` atomically at creation.
 //! - Pre-resume fail-closed verification of `TokenIsAppContainer != 0` and `IsProcessInJob != 0`.
 
+use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use strata_proto::crypto::Ed25519PublicKey;
@@ -294,6 +296,7 @@ pub struct NetChildHandle {
     ctl: Option<PipeEnd>,
     data: Option<PipeEnd>,
     cancel: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
 }
 
 impl NetChildHandle {
@@ -311,6 +314,17 @@ impl NetChildHandle {
         self.cancel = Some(cancel);
         self
     }
+
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        if let Some(ctl) = self.ctl.take() {
+            self.ctl = Some(ctl.with_deadline(deadline));
+        }
+        if let Some(data) = self.data.take() {
+            self.data = Some(data.with_deadline(deadline));
+        }
+        self.deadline = Some(deadline);
+        self
+    }
 }
 
 impl Drop for NetChildHandle {
@@ -319,7 +333,8 @@ impl Drop for NetChildHandle {
         drop(self.ctl.take());
         drop(self.data.take());
         let cancelled = self.cancel.as_deref().is_some_and(|c| c.load(Ordering::Acquire));
-        let exited = if !cancelled {
+        let timed_out = self.deadline.is_some_and(|dl| Instant::now() >= dl);
+        let exited = if !cancelled && !timed_out {
             // SAFETY: `self.process` is a valid process handle; brief wait allows clean TLS shutdown.
             unsafe { WaitForSingleObject(self.process.as_raw(), CHILD_GRACEFUL_EXIT_MS) == WAIT_OBJECT_0 }
         } else {
@@ -489,7 +504,59 @@ pub fn spawn_net_child(low_priority: bool) -> anyhow::Result<NetChildHandle> {
     }
     drop(thread);
 
-    Ok(NetChildHandle { process, job: Some(job), ctl: Some(ctl_server), data: Some(data_server), cancel: None })
+    Ok(NetChildHandle {
+        process,
+        job: Some(job),
+        ctl: Some(ctl_server),
+        data: Some(data_server),
+        cancel: None,
+        deadline: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_net_session_inner<T>(
+    server: &str,
+    server_pubkey: Ed25519PublicKey,
+    client: &str,
+    compression: Compression,
+    auth: &ClientAuth,
+    low_priority: bool,
+    cancel: Arc<AtomicBool>,
+    timeout: Option<Duration>,
+    f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut child = spawn_net_child(low_priority)?.with_cancel(Arc::clone(&cancel));
+    if let Some(dl) = deadline {
+        child = child.with_deadline(dl);
+    }
+    let res = {
+        let (ctl, data) = child.pipes_mut();
+        NetSession::connect(DynPipe(ctl), DynPipe(data), server, server_pubkey, client, compression, auth).and_then(
+            |mut session| {
+                session.set_cancel(cancel);
+                f(&mut session)
+            },
+        )
+    };
+    // Explicitly drop `child` before returning so a timed-out `--net-child` is terminated
+    // via its `KILL_ON_JOB_CLOSE` Job Object and reaped before releasing the caller's slot.
+    drop(child);
+    match res {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            if let (Some(t), Some(dl)) = (timeout, deadline)
+                && Instant::now() >= dl
+                && err
+                    .chain()
+                    .any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::TimedOut))
+            {
+                bail!("network session timed out after {}s", t.as_secs());
+            }
+            Err(err)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -503,10 +570,20 @@ pub fn with_net_session<T>(
     cancel: Arc<AtomicBool>,
     f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let mut child = spawn_net_child(low_priority)?.with_cancel(Arc::clone(&cancel));
-    let (ctl, data) = child.pipes_mut();
-    let mut session =
-        NetSession::connect(DynPipe(ctl), DynPipe(data), server, server_pubkey, client, compression, auth)?;
-    session.set_cancel(cancel);
-    f(&mut session)
+    with_net_session_inner(server, server_pubkey, client, compression, auth, low_priority, cancel, None, f)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn with_net_session_timeout<T>(
+    server: &str,
+    server_pubkey: Ed25519PublicKey,
+    client: &str,
+    compression: Compression,
+    auth: &ClientAuth,
+    low_priority: bool,
+    cancel: Arc<AtomicBool>,
+    timeout: Duration,
+    f: impl FnOnce(&mut NetSession<DynPipe<'_>, DynPipe<'_>>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    with_net_session_inner(server, server_pubkey, client, compression, auth, low_priority, cancel, Some(timeout), f)
 }

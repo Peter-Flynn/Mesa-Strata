@@ -53,6 +53,7 @@ pub enum ActionOutcome {
 pub enum SnapshotOutcome {
     Ok(Vec<SnapshotInfo>),
     ElevationRequired,
+    Busy(String),
     Failed(String),
 }
 
@@ -64,6 +65,7 @@ pub trait UiBackend: Send + Sync {
     fn reload_config(&self) -> ActionOutcome;
     fn export_recovery(&self, target_dir: &str, include_drivers: bool) -> ActionOutcome;
     fn open_admin_dashboard(&self) -> ActionOutcome;
+    fn begin_shutdown(&self) {}
 }
 
 #[cfg(windows)]
@@ -71,12 +73,15 @@ mod win_impl {
     use std::mem::size_of;
     use std::path::{Path, PathBuf};
     use std::ptr::null;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, bail};
+    use strata_proto::local::ConnSemaphore;
     use strata_svc::config::default_config_path;
     use strata_svc::ipc::ADMIN_PIPE_NAME;
-    use strata_svc::recovery::export_recovery_bundle;
+    use strata_svc::recovery::{PNPUTIL_TIMEOUT, export_recovery_bundle};
     use strata_svc::win::pipe::{
         is_pipe_access_denied, pipe_exists, query_driver_status, query_recent_events, query_snapshots, query_status,
         request_reload, trigger_backup,
@@ -96,6 +101,13 @@ mod win_impl {
 
     // Bounded synchronous wait for fast `strata reload` after UAC approval so the UI gets an immediate outcome.
     const RELOAD_SYNC_WAIT_MS: u32 = 4_000;
+    // Cap concurrent snapshot queries well below `MAX_HTTP_CONNS = 8` so stalled server RPCs cannot starve `/api/state`.
+    const MAX_CONCURRENT_SNAPSHOT_QUERIES: usize = 2;
+    const EXPORT_WATCH_POLL_MS: u32 = 100;
+    // Allow `pnputil`'s timeout plus driver-tree copy / startup headroom before detaching an elevated child watcher.
+    const EXPORT_WATCH_TIMEOUT: Duration = Duration::from_secs(PNPUTIL_TIMEOUT.as_secs() + 120);
+    // Keep tray exit well inside the WiX `util:CloseApplication` 5s `WM_CLOSE` budget.
+    const EXPORT_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
     fn detect_process_elevation() -> bool {
         let Ok(token) = open_process_token(None, TOKEN_QUERY) else {
@@ -176,6 +188,7 @@ mod win_impl {
     enum ProcessWait {
         Exited(u32),
         TimedOut,
+        Cancelled,
         Failed,
     }
 
@@ -197,6 +210,24 @@ mod win_impl {
         }
     }
 
+    fn wait_process_exit_code_bounded(handle: &OwnedHandle, timeout: Duration, cancel: &AtomicBool) -> ProcessWait {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return ProcessWait::Cancelled;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return ProcessWait::TimedOut;
+            }
+            let slice_ms = rem.as_millis().min(u128::from(EXPORT_WATCH_POLL_MS)) as u32;
+            match wait_process_exit_code(handle, slice_ms.max(1)) {
+                ProcessWait::TimedOut => continue,
+                other => return other,
+            }
+        }
+    }
+
     fn offline_snapshot(err: anyhow::Error, export_job: ExportJobState) -> DashboardSnapshot {
         DashboardSnapshot {
             service_reachable: false,
@@ -213,36 +244,55 @@ mod win_impl {
     #[derive(Default)]
     struct ExportJobSlot {
         busy: bool,
+        shutting_down: bool,
+        worker_active: bool,
         state: ExportJobState,
+        worker: Option<std::thread::JoinHandle<()>>,
     }
 
     struct ExportJobGuard {
-        slot: Arc<Mutex<ExportJobSlot>>,
+        slot: Arc<(Mutex<ExportJobSlot>, Condvar)>,
         target_dir: String,
         running: bool,
         finished: bool,
     }
 
     impl ExportJobGuard {
-        fn new(slot: Arc<Mutex<ExportJobSlot>>, target_dir: String) -> Self {
+        fn new(slot: Arc<(Mutex<ExportJobSlot>, Condvar)>, target_dir: String) -> Self {
             Self { slot, target_dir, running: false, finished: false }
         }
 
-        fn mark_running(&mut self) {
-            let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        fn try_mark_running(&mut self) -> bool {
+            let (lock, cv) = &*self.slot;
+            let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.shutting_down {
+                slot.busy = false;
+                self.finished = true;
+                cv.notify_all();
+                return false;
+            }
             slot.state = ExportJobState::Running { target_dir: self.target_dir.clone() };
+            slot.worker_active = true;
             self.running = true;
+            true
         }
 
         fn cancel(mut self) {
-            self.slot.lock().unwrap_or_else(|p| p.into_inner()).busy = false;
+            let (lock, cv) = &*self.slot;
+            let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
+            slot.busy = false;
+            slot.worker_active = false;
+            cv.notify_all();
             self.finished = true;
         }
 
         fn complete(mut self, next: ExportJobState) {
-            let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+            let (lock, cv) = &*self.slot;
+            let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
             slot.state = next;
             slot.busy = false;
+            slot.worker_active = false;
+            cv.notify_all();
             self.finished = true;
         }
     }
@@ -250,39 +300,68 @@ mod win_impl {
     impl Drop for ExportJobGuard {
         fn drop(&mut self) {
             if !self.finished {
-                let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+                let (lock, cv) = &*self.slot;
+                let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
                 slot.busy = false;
+                slot.worker_active = false;
                 if self.running {
                     slot.state = ExportJobState::Failed {
                         target_dir: self.target_dir.clone(),
                         error: "recovery export worker terminated unexpectedly".to_string(),
                     };
                 }
+                cv.notify_all();
             }
         }
     }
 
     pub struct WindowsBackend {
         elevated: bool,
-        export_job: Arc<Mutex<ExportJobSlot>>,
+        snapshot_sem: Arc<ConnSemaphore>,
+        export_cancel: Arc<AtomicBool>,
+        export_job: Arc<(Mutex<ExportJobSlot>, Condvar)>,
     }
 
     impl WindowsBackend {
         pub fn new() -> Self {
-            Self { elevated: detect_process_elevation(), export_job: Arc::new(Mutex::new(ExportJobSlot::default())) }
+            Self {
+                elevated: detect_process_elevation(),
+                snapshot_sem: ConnSemaphore::new(MAX_CONCURRENT_SNAPSHOT_QUERIES),
+                export_cancel: Arc::new(AtomicBool::new(false)),
+                export_job: Arc::new((Mutex::new(ExportJobSlot::default()), Condvar::new())),
+            }
         }
 
         fn current_export_job(&self) -> ExportJobState {
-            self.export_job.lock().unwrap_or_else(|p| p.into_inner()).state.clone()
+            self.export_job.0.lock().unwrap_or_else(|p| p.into_inner()).state.clone()
         }
 
         fn begin_export_job(&self, target_dir: &str) -> Result<ExportJobGuard, ActionOutcome> {
-            let mut slot = self.export_job.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.busy {
-                return Err(ActionOutcome::Failed("a recovery media export is already in progress".to_string()));
+            let prev_worker = {
+                let mut slot = self.export_job.0.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.shutting_down || self.export_cancel.load(Ordering::Acquire) {
+                    return Err(ActionOutcome::Failed("application is shutting down".to_string()));
+                }
+                if slot.busy || slot.worker_active {
+                    return Err(ActionOutcome::Failed("a recovery media export is already in progress".to_string()));
+                }
+                slot.busy = true;
+                slot.worker.take()
+            };
+            if let Some(handle) = prev_worker {
+                let _ = handle.join();
             }
-            slot.busy = true;
             Ok(ExportJobGuard::new(Arc::clone(&self.export_job), target_dir.to_string()))
+        }
+
+        fn attach_export_worker(&self, handle: std::thread::JoinHandle<()>) {
+            let mut slot = self.export_job.0.lock().unwrap_or_else(|p| p.into_inner());
+            if !slot.worker_active {
+                drop(slot);
+                let _ = handle.join();
+            } else {
+                slot.worker = Some(handle);
+            }
         }
     }
 
@@ -333,6 +412,11 @@ mod win_impl {
             if !self.elevated {
                 return SnapshotOutcome::ElevationRequired;
             }
+            let Some(_permit) = self.snapshot_sem.try_acquire() else {
+                return SnapshotOutcome::Busy(
+                    "too many concurrent snapshot queries; wait a moment and retry".to_string(),
+                );
+            };
             match query_snapshots(source) {
                 Ok(snaps) => SnapshotOutcome::Ok(snaps),
                 Err(e) if is_pipe_access_denied(&e) => SnapshotOutcome::ElevationRequired,
@@ -397,7 +481,9 @@ mod win_impl {
                         ActionOutcome::Failed(format!("strata reload exited with code {code}"))
                     }
                     ProcessWait::TimedOut => ActionOutcome::Accepted("Configuration reload in progress".to_string()),
-                    ProcessWait::Failed => ActionOutcome::Accepted("Configuration reload requested".to_string()),
+                    ProcessWait::Cancelled | ProcessWait::Failed => {
+                        ActionOutcome::Accepted("Configuration reload requested".to_string())
+                    }
                 },
                 Ok(None) => ActionOutcome::Accepted("Configuration reload requested".to_string()),
                 Err(ShellExecError::Cancelled) => ActionOutcome::Cancelled,
@@ -424,9 +510,13 @@ mod win_impl {
                     .filter(|p| !p.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(default_config_path);
-                guard.mark_running();
-                if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
-                    let result = export_recovery_bundle(&config_path, Path::new(&target_owned), include_drivers, None);
+                if !guard.try_mark_running() {
+                    return ActionOutcome::Cancelled;
+                }
+                let cancel = Arc::clone(&self.export_cancel);
+                match std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
+                    let result =
+                        export_recovery_bundle(&config_path, Path::new(&target_owned), include_drivers, Some(&cancel));
                     let next = match result {
                         Ok(res) => {
                             let mut parts = vec!["strata-restore.exe".to_string(), "recovery.json".to_string()];
@@ -444,9 +534,12 @@ mod win_impl {
                     };
                     guard.complete(next);
                 }) {
-                    return ActionOutcome::Failed(format!("failed to start export worker: {e}"));
+                    Ok(worker) => {
+                        self.attach_export_worker(worker);
+                        return ActionOutcome::Accepted(format!("Exporting recovery media to {target_dir}"));
+                    }
+                    Err(e) => return ActionOutcome::Failed(format!("failed to start export worker: {e}")),
                 }
-                return ActionOutcome::Accepted(format!("Exporting recovery media to {target_dir}"));
             }
 
             let cli = match resolve_sibling_strata_cli() {
@@ -478,9 +571,12 @@ mod win_impl {
 
             match shell_execute_elevated(&cli, &args, SW_HIDE) {
                 Ok(Some(handle)) => {
-                    guard.mark_running();
-                    if let Err(e) = std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
-                        let next = match wait_process_exit_code(&handle, INFINITE) {
+                    if !guard.try_mark_running() {
+                        return ActionOutcome::Cancelled;
+                    }
+                    let cancel = Arc::clone(&self.export_cancel);
+                    match std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
+                        let next = match wait_process_exit_code_bounded(&handle, EXPORT_WATCH_TIMEOUT, &cancel) {
                             ProcessWait::Exited(0) => ExportJobState::Done {
                                 target_dir: target_owned.clone(),
                                 summary: format!("Exported recovery bundle to {target_owned}"),
@@ -489,16 +585,30 @@ mod win_impl {
                                 target_dir: target_owned,
                                 error: format!("strata export-recovery exited with code {code}"),
                             },
-                            ProcessWait::TimedOut | ProcessWait::Failed => ExportJobState::Failed {
+                            ProcessWait::TimedOut => ExportJobState::Failed {
+                                target_dir: target_owned,
+                                error: format!(
+                                    "timed out waiting for strata export-recovery after {}s",
+                                    EXPORT_WATCH_TIMEOUT.as_secs()
+                                ),
+                            },
+                            ProcessWait::Cancelled => ExportJobState::Failed {
+                                target_dir: target_owned,
+                                error: "recovery export cancelled during shutdown".to_string(),
+                            },
+                            ProcessWait::Failed => ExportJobState::Failed {
                                 target_dir: target_owned,
                                 error: "unable to retrieve strata export-recovery exit status".to_string(),
                             },
                         };
                         guard.complete(next);
                     }) {
-                        return ActionOutcome::Failed(format!("failed to watch export worker: {e}"));
+                        Ok(worker) => {
+                            self.attach_export_worker(worker);
+                            ActionOutcome::Accepted(format!("Elevated recovery export started for {target_dir}"))
+                        }
+                        Err(e) => ActionOutcome::Failed(format!("failed to watch export worker: {e}")),
                     }
-                    ActionOutcome::Accepted(format!("Elevated recovery export started for {target_dir}"))
                 }
                 Ok(None) => {
                     guard.complete(ExportJobState::Done {
@@ -530,6 +640,30 @@ mod win_impl {
                 Ok(_proc_handle) => ActionOutcome::Accepted("Launching Admin Mode dashboard".to_string()),
                 Err(ShellExecError::Cancelled) => ActionOutcome::Cancelled,
                 Err(ShellExecError::Failed(msg)) => ActionOutcome::Failed(msg),
+            }
+        }
+
+        fn begin_shutdown(&self) {
+            self.export_cancel.store(true, Ordering::Release);
+            let (lock, cv) = &*self.export_job;
+            let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
+            slot.shutting_down = true;
+            let deadline = Instant::now() + EXPORT_SHUTDOWN_WAIT;
+            while slot.worker_active {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, wait_res) = cv.wait_timeout(slot, rem).unwrap_or_else(|p| p.into_inner());
+                slot = next;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            let handle = (!slot.worker_active).then(|| slot.worker.take()).flatten();
+            drop(slot);
+            if let Some(handle) = handle {
+                let _ = handle.join();
             }
         }
     }

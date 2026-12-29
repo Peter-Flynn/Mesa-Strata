@@ -18,24 +18,24 @@
 //!   `lcn_raw == u64::MAX` encodes a sparse (`None`) run
 //! - trailing 16 bytes: `canonical_hash` (XXH3-128) over all preceding bytes
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, ensure};
-use strata_blockio::hash::{block_count, canonical_hash};
+use anyhow::ensure;
+use strata_blockio::hash::block_count;
 use strata_proto::names::check_name;
 
 use crate::bitmap::BlockMask;
 use crate::cbt_ioctl::STRATA_CBT_BLOCK_SIZE;
-#[cfg(not(windows))]
-use crate::config::atomic_write_bytes;
-use crate::ipc::SNAP_MAX;
+#[cfg(test)]
+use crate::config::{SIDECAR_CHECKSUM_LEN, SIDECAR_PREFIX_LEN};
+use crate::config::{SidecarSpec, delete_protected_file_in_dir, write_protected_file_in_dir};
 
-const EXTENT_MAP_MAGIC: [u8; 8] = *b"STRATAEX";
-const EXTENT_MAP_VERSION: u32 = 1;
-const EXTENT_MAP_HEADER_LEN: usize = 64;
+const EXTENT_MAP_SPEC: SidecarSpec<32, 24> =
+    SidecarSpec { label: "extent map", magic: *b"STRATAEX", version: 1, max_entries: MAX_EXTENT_MAP_ENTRIES };
+#[cfg(test)]
+const EXTENT_MAP_HEADER_LEN: usize = SIDECAR_PREFIX_LEN + 32;
+#[cfg(test)]
 const EXTENT_MAP_ENTRY_LEN: usize = 24;
-const EXTENT_MAP_CHECKSUM_LEN: usize = 16;
 const LCN_SPARSE_SENTINEL: u64 = u64::MAX;
 // Caps memory at ~96 MiB on load while covering heavily fragmented multi-TiB VHDX files.
 pub const MAX_EXTENT_MAP_ENTRIES: usize = 4_000_000;
@@ -86,169 +86,80 @@ pub fn extent_map_path(state_dir: &Path, source: &str) -> anyhow::Result<PathBuf
 }
 
 pub fn delete_extent_map(state_dir: &Path, source: &str) {
-    let Ok(leaf) = extent_map_file_name(source) else {
-        return;
-    };
-    let path = state_dir.join(&leaf);
-    #[cfg(windows)]
-    {
-        let dir = match crate::win::dpapi::open_protected_dir_optional(state_dir) {
-            Ok(Some(dir)) => dir,
-            Ok(None) => return,
-            Err(e) => {
-                log::warn!("failed to verify protected directory for stale extent map {}: {e:#}", path.display());
-                return;
-            }
-        };
-        if let Err(e) = crate::win::delete_regular_file_in_dir(&dir, &leaf)
-            && e.kind() != ErrorKind::NotFound
-        {
-            log::warn!("failed to remove stale extent map {}: {e}", path.display());
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Err(e) = std::fs::remove_file(&path)
-            && e.kind() != ErrorKind::NotFound
-        {
-            log::warn!("failed to remove stale extent map {}: {e}", path.display());
-        }
+    if let Ok(leaf) = extent_map_file_name(source) {
+        delete_protected_file_in_dir(state_dir, &leaf, "extent map");
     }
 }
 
 impl PersistedExtentMap {
     pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
-        let snap_bytes = self.head_snapshot.as_bytes();
-        ensure!(
-            !snap_bytes.is_empty() && snap_bytes.len() <= SNAP_MAX && !snap_bytes.contains(&0),
-            "invalid extent map head_snapshot length {}",
-            snap_bytes.len()
-        );
-        ensure!(self.continuity_id != [0u8; 16], "extent map continuity_id must be non-zero");
         ensure!(self.cluster_size > 0, "extent map cluster_size must be > 0");
-        ensure!(
-            self.extents.len() <= MAX_EXTENT_MAP_ENTRIES,
-            "extent count {} exceeds maximum {MAX_EXTENT_MAP_ENTRIES}",
-            self.extents.len()
-        );
+        let mut meta = [0u8; 32];
+        meta[0..8].copy_from_slice(&self.cluster_size.to_le_bytes());
+        meta[8..16].copy_from_slice(&self.file_size.to_le_bytes());
+        meta[16..24].copy_from_slice(&self.valid_data_length.to_le_bytes());
+        meta[24..32].copy_from_slice(&(self.extents.len() as u64).to_le_bytes());
 
-        let total_len = EXTENT_MAP_HEADER_LEN
-            .checked_add(snap_bytes.len())
-            .and_then(|n| n.checked_add(self.extents.len().checked_mul(EXTENT_MAP_ENTRY_LEN)?))
-            .and_then(|n| n.checked_add(EXTENT_MAP_CHECKSUM_LEN))
-            .context("extent map byte length overflow")?;
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(&EXTENT_MAP_MAGIC);
-        out.extend_from_slice(&EXTENT_MAP_VERSION.to_le_bytes());
-        out.extend_from_slice(&(snap_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.continuity_id);
-        out.extend_from_slice(&self.cluster_size.to_le_bytes());
-        out.extend_from_slice(&self.file_size.to_le_bytes());
-        out.extend_from_slice(&self.valid_data_length.to_le_bytes());
-        out.extend_from_slice(&(self.extents.len() as u64).to_le_bytes());
-        out.extend_from_slice(snap_bytes);
-
-        for ext in &self.extents {
-            let lcn_raw = match ext.lcn {
-                Some(v) => {
-                    ensure!(v != LCN_SPARSE_SENTINEL, "extent LCN collides with sparse sentinel");
-                    v
-                }
-                None => LCN_SPARSE_SENTINEL,
-            };
-            out.extend_from_slice(&ext.vcn_start.to_le_bytes());
-            out.extend_from_slice(&ext.cluster_count.to_le_bytes());
-            out.extend_from_slice(&lcn_raw.to_le_bytes());
-        }
-
-        let checksum = canonical_hash(&out);
-        out.extend_from_slice(&checksum);
-        Ok(out)
+        EXTENT_MAP_SPEC.encode(&self.head_snapshot, &self.continuity_id, &meta, self.extents.len(), |out| {
+            for ext in &self.extents {
+                let lcn_raw = match ext.lcn {
+                    Some(v) => {
+                        ensure!(v != LCN_SPARSE_SENTINEL, "extent LCN collides with sparse sentinel");
+                        v
+                    }
+                    None => LCN_SPARSE_SENTINEL,
+                };
+                out.extend_from_slice(&ext.vcn_start.to_le_bytes());
+                out.extend_from_slice(&ext.cluster_count.to_le_bytes());
+                out.extend_from_slice(&lcn_raw.to_le_bytes());
+            }
+            Ok(())
+        })
     }
 
     pub fn decode(raw: &[u8]) -> anyhow::Result<Self> {
-        let min_len = EXTENT_MAP_HEADER_LEN + 1 + EXTENT_MAP_CHECKSUM_LEN;
-        ensure!(raw.len() >= min_len, "extent map truncated ({} bytes)", raw.len());
-        ensure!(&raw[0..8] == EXTENT_MAP_MAGIC.as_slice(), "invalid extent map magic");
-
-        let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        ensure!(version == EXTENT_MAP_VERSION, "unsupported extent map version {version}");
-
-        let body_len = raw.len() - EXTENT_MAP_CHECKSUM_LEN;
-        let stored_sum: [u8; 16] = raw[body_len..].try_into().unwrap();
-        let calc_sum = canonical_hash(&raw[..body_len]);
-        ensure!(calc_sum == stored_sum, "extent map checksum mismatch");
-
-        let snap_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
-        ensure!(snap_len > 0 && snap_len <= SNAP_MAX, "invalid extent map head_snapshot length {snap_len}");
-
-        let continuity_id: [u8; 16] = raw[16..32].try_into().unwrap();
-        ensure!(continuity_id != [0u8; 16], "extent map continuity_id is all zeros");
-        let cluster_size = u64::from_le_bytes(raw[32..40].try_into().unwrap());
-        ensure!(cluster_size > 0, "extent map cluster_size is zero");
-        let file_size = u64::from_le_bytes(raw[40..48].try_into().unwrap());
-        let valid_data_length = u64::from_le_bytes(raw[48..56].try_into().unwrap());
-        let count_u64 = u64::from_le_bytes(raw[56..64].try_into().unwrap());
-        let count = usize::try_from(count_u64).ok().filter(|&n| n <= MAX_EXTENT_MAP_ENTRIES).ok_or_else(|| {
-            anyhow::anyhow!("extent map entry count {count_u64} exceeds maximum {MAX_EXTENT_MAP_ENTRIES}")
+        let dec = EXTENT_MAP_SPEC.decode(raw, |meta| {
+            let cluster_size = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+            ensure!(cluster_size > 0, "extent map cluster_size is zero");
+            let file_size = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+            let valid_data_length = u64::from_le_bytes(meta[16..24].try_into().unwrap());
+            let count_u64 = u64::from_le_bytes(meta[24..32].try_into().unwrap());
+            let count = usize::try_from(count_u64)
+                .map_err(|_| anyhow::anyhow!("extent map entry count {count_u64} exceeds maximum"))?;
+            Ok(((cluster_size, file_size, valid_data_length), count))
         })?;
+        let (cluster_size, file_size, valid_data_length) = dec.meta;
 
-        let entries_start = EXTENT_MAP_HEADER_LEN + snap_len;
-        let expected_body = entries_start
-            .checked_add(count.checked_mul(EXTENT_MAP_ENTRY_LEN).context("extent map body overflow")?)
-            .context("extent map body overflow")?;
-        ensure!(body_len == expected_body, "extent map length mismatch: got {body_len}, expected {expected_body}");
+        let extents = dec
+            .chunks
+            .iter()
+            .map(|c| {
+                let lcn_raw = u64::from_le_bytes(c[16..24].try_into().unwrap());
+                RetrievalExtent {
+                    vcn_start: u64::from_le_bytes(c[0..8].try_into().unwrap()),
+                    cluster_count: u64::from_le_bytes(c[8..16].try_into().unwrap()),
+                    lcn: (lcn_raw != LCN_SPARSE_SENTINEL).then_some(lcn_raw),
+                }
+            })
+            .collect();
 
-        let snap_slice = &raw[EXTENT_MAP_HEADER_LEN..entries_start];
-        ensure!(!snap_slice.contains(&0), "extent map head_snapshot contains NUL");
-        let head_snapshot =
-            std::str::from_utf8(snap_slice).context("extent map head_snapshot is not UTF-8")?.to_string();
-
-        let mut extents = Vec::with_capacity(count);
-        let (chunks, rem) = raw[entries_start..body_len].as_chunks::<EXTENT_MAP_ENTRY_LEN>();
-        debug_assert!(rem.is_empty());
-        for chunk in chunks {
-            let vcn_start = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-            let cluster_count = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
-            let lcn_raw = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
-            let lcn = if lcn_raw == LCN_SPARSE_SENTINEL { None } else { Some(lcn_raw) };
-            extents.push(RetrievalExtent { vcn_start, cluster_count, lcn });
-        }
-
-        Ok(Self { head_snapshot, continuity_id, cluster_size, file_size, valid_data_length, extents })
+        Ok(Self {
+            head_snapshot: dec.head_snapshot,
+            continuity_id: dec.continuity_id,
+            cluster_size,
+            file_size,
+            valid_data_length,
+            extents,
+        })
     }
 
     pub fn save_atomic(&self, state_dir: &Path, source: &str) -> anyhow::Result<()> {
         let leaf = extent_map_file_name(source)?;
-        let bytes = self.encode()?;
-        #[cfg(windows)]
-        {
-            let dir = crate::win::dpapi::ensure_protected_dir_pinned(state_dir)?;
-            crate::win::atomic_write_file_in_dir(&dir, &leaf, &bytes)
-                .with_context(|| format!("writing {}", state_dir.join(&leaf).display()))
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
-            atomic_write_bytes(&state_dir.join(leaf), &bytes)
-        }
+        write_protected_file_in_dir(state_dir, &leaf, &self.encode()?)
     }
 
     pub fn load(state_dir: &Path, source: &str) -> anyhow::Result<Option<Self>> {
-        let path = extent_map_path(state_dir, source)?;
-        let max_bytes =
-            EXTENT_MAP_HEADER_LEN + SNAP_MAX + MAX_EXTENT_MAP_ENTRIES * EXTENT_MAP_ENTRY_LEN + EXTENT_MAP_CHECKSUM_LEN;
-        #[cfg(windows)]
-        let Some(raw) = crate::win::dpapi::read_protected_file_optional(&path, max_bytes)? else {
-            return Ok(None);
-        };
-        #[cfg(not(windows))]
-        let raw = match crate::config::read_bounded_bytes(&path, max_bytes) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        Self::decode(&raw).with_context(|| format!("decoding {}", path.display())).map(Some)
+        EXTENT_MAP_SPEC.load_optional(&extent_map_path(state_dir, source)?, Self::decode)
     }
 }
 
@@ -752,7 +663,7 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         assert_eq!(
             bytes.len(),
-            EXTENT_MAP_HEADER_LEN + map.head_snapshot.len() + 3 * EXTENT_MAP_ENTRY_LEN + EXTENT_MAP_CHECKSUM_LEN
+            EXTENT_MAP_HEADER_LEN + map.head_snapshot.len() + 3 * EXTENT_MAP_ENTRY_LEN + SIDECAR_CHECKSUM_LEN
         );
         bytes[40] ^= 0x01;
         assert!(PersistedExtentMap::decode(&bytes).is_err());
