@@ -889,7 +889,6 @@ pub fn rollback_disk_member(
         mount.unmount(zfs, ds)?;
         zfs.rollback(ds)?;
         zfs.inherit(ds, IN_PROGRESS_PROP)?;
-        // Mount parent first so partition mounts always sit inside the mounted parent ZFS dataset.
         let parent_fd = mount.mount_open(zfs, ds, false)?;
         set_layout_readonly(parent_fd.as_fd())?;
         for c in &committed_children {
@@ -928,8 +927,9 @@ fn ensure_blk_dataset(
 ) -> Result<(), ZfsError> {
     let opts = cfg.block_source_opts(client, source);
     let dedup = if opts.dedup { "on" } else { "off" };
-    // Non-delegated properties (atime/exec/setuid/devices/volmode/sync/primarycache/logbias)
-    // are inherited from <pool>/strata and <client>/blk; canmount defaults to on for new children.
+    // Non-delegated properties (mountpoint=none/atime/exec/setuid/devices/volmode/sync/
+    // primarycache/logbias) inherit from <pool>/strata and <client>/blk; strata-mountd sets
+    // canmount=noauto before assigning a host-rootfs mountpoint on MountOpen.
     let mut props = Vec::with_capacity(6);
     props.extend_from_slice(&[
         ("recordsize", opts.zfs_recordsize()),
@@ -1444,7 +1444,6 @@ impl PendingDiskRebase {
         destroy_uncommitted_disk_ds(zfs, mount, &self.target_ds)?;
         ensure_blk_dataset(zfs, cfg, &self.client, &self.source, &self.target_ds, true)?;
         let setup_res = (|| -> Result<OwnedFd, BlockOpenError> {
-            // Mount parent first so copied partition mounts stay under the mounted ZFS parent.
             let dst_parent_fd = mount.mount_open(zfs, &self.target_ds, false)?;
             let layout_bytes = {
                 let ro_parent =

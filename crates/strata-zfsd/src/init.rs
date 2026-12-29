@@ -15,7 +15,10 @@ use zeroize::Zeroizing;
 
 use crate::config::ServerConfig;
 
-pub const ZFSD_PERMISSIONS: &str = "create,destroy,mount,receive,send,snapshot,rollback,clone,hold,release,userprop,readonly,recordsize,compression,checksum,dedup,direct";
+pub const ZFSD_CLONES_PERMISSIONS: &str = "create,destroy,mount";
+pub const ZFSD_DS_PERMISSIONS: &str =
+    "create,destroy,mount,receive,send,snapshot,hold,release,userprop,readonly,compression,checksum";
+pub const ZFSD_BLK_PERMISSIONS: &str = "create,destroy,mount,snapshot,rollback,clone,hold,release,userprop,readonly,recordsize,compression,checksum,dedup,direct";
 
 // Matches `Ed25519Seed::read_file` in `strata-proto`.
 const MAX_KEY_FILE_BYTES: usize = 4096;
@@ -40,6 +43,7 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
     let root = cfg.root();
     let inherited = [
         ("canmount", "off"),
+        ("mountpoint", "none"),
         ("exec", "off"),
         ("setuid", "off"),
         ("devices", "off"),
@@ -84,29 +88,39 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
     let clones_props = [("canmount", "off"), ("mountpoint", "none"), ("readonly", "on")];
     ensure(zfs, &clones_ds, &clones_props)?;
     zfs.set_props(&clones_ds, &clones_props).with_context(|| format!("setting properties on {clones_ds}"))?;
+    // Delegate strictly per subtree so `<pool>/strata`, `_server`, and `<client>` carry zero
+    // `strata-zfs` delegations.
+    zfs.allow(zfsd_user, ZFSD_CLONES_PERMISSIONS, &clones_ds)
+        .with_context(|| format!("delegating clone permissions on {clones_ds}"))?;
 
     for (name, c) in &cfg.clients {
         let cds = format!("{root}/{name}");
         ensure(zfs, &cds, &[("canmount", "off")])?;
         zfs.set_props(&cds, &[("quota", c.quota.as_deref().unwrap_or("none"))])?;
-        ensure(zfs, &cfg.client_ds(name), &[("mountpoint", "none")])?;
+
+        let ds_ds = cfg.client_ds(name);
+        ensure(zfs, &ds_ds, &[("mountpoint", "none")])?;
+        zfs.set_props(&ds_ds, &[("mountpoint", "none")]).with_context(|| format!("setting properties on {ds_ds}"))?;
+        zfs.allow(zfsd_user, ZFSD_DS_PERMISSIONS, &ds_ds)
+            .with_context(|| format!("delegating dataset permissions on {ds_ds}"))?;
 
         let blk_ds = cfg.client_blk(name);
-        let blk_mp = format!("{}/{name}", crate::mountd::BLK_MOUNT_PREFIX);
         // Set sync/primarycache/logbias on <client>/blk so child block datasets inherit them
-        // without delegating those properties to non-root strata-zfs.
+        // without delegating those properties to non-root strata-zfs. Keep mountpoint=none so
+        // new children never auto-mount; strata-mountd assigns host-rootfs mountpoints on demand.
         let blk_props = [
             ("canmount", "off"),
-            ("mountpoint", blk_mp.as_str()),
+            ("mountpoint", "none"),
             ("logbias", "throughput"),
             ("sync", "standard"),
             ("primarycache", "all"),
         ];
         ensure(zfs, &blk_ds, &blk_props)?;
         zfs.set_props(&blk_ds, &blk_props).with_context(|| format!("setting properties on {blk_ds}"))?;
+        zfs.allow(zfsd_user, ZFSD_BLK_PERMISSIONS, &blk_ds)
+            .with_context(|| format!("delegating block permissions on {blk_ds}"))?;
     }
 
-    zfs.allow(zfsd_user, ZFSD_PERMISSIONS, &root).context("delegating to the zfsd user")?;
     Ok(pubkey)
 }
 
@@ -198,22 +212,51 @@ mod tests {
         let pub_mode = std::fs::metadata(cfg.server_pub_path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(pub_mode, 0o644);
         assert_eq!(std::fs::read_to_string(cfg.server_pub_path()).unwrap().trim(), pk1.encode());
+        assert!(z.exists("tank/strata").unwrap());
+        assert_eq!(z.get_prop("tank/strata", "mountpoint").unwrap().as_deref(), Some("none"));
+        assert_eq!(
+            z.get_prop("tank/strata/_server", "mountpoint").unwrap().as_deref(),
+            Some(cfg.server_dir.to_str().unwrap())
+        );
         assert!(z.exists("tank/strata/_clones").unwrap());
         assert_eq!(z.get_prop("tank/strata/_clones", "canmount").unwrap().as_deref(), Some("off"));
         assert_eq!(z.get_prop("tank/strata/_clones", "mountpoint").unwrap().as_deref(), Some("none"));
         assert_eq!(z.get_prop("tank/strata/_clones", "readonly").unwrap().as_deref(), Some("on"));
         assert!(z.exists("tank/strata/nas/ds").unwrap());
+        assert_eq!(z.get_prop("tank/strata/nas/ds", "mountpoint").unwrap().as_deref(), Some("none"));
         assert_eq!(z.get_prop("tank/strata/nas/ds", "volmode").unwrap().as_deref(), Some("none"));
         assert_eq!(z.get_prop("tank/strata/nas/ds", "logbias").unwrap(), None);
         assert!(z.exists("tank/strata/nas/blk").unwrap());
         assert_eq!(z.get_prop("tank/strata/nas/blk", "canmount").unwrap().as_deref(), Some("off"));
-        assert_eq!(
-            z.get_prop("tank/strata/nas/blk", "mountpoint").unwrap().as_deref(),
-            Some("/var/lib/strata/blk/nas")
-        );
+        assert_eq!(z.get_prop("tank/strata/nas/blk", "mountpoint").unwrap().as_deref(), Some("none"));
         assert_eq!(z.get_prop("tank/strata/nas/blk", "logbias").unwrap().as_deref(), Some("throughput"));
         assert_eq!(z.get_prop("tank/strata/nas/blk", "overlay").unwrap().as_deref(), Some("off"));
         assert_eq!(z.get_prop("tank/strata/nas", "quota").unwrap().as_deref(), Some("1T"));
+
+        // Zero delegations on root, _server, and per-client parent.
+        for zero_ds in ["tank/strata", "tank/strata/_server", "tank/strata/nas"] {
+            assert!(
+                z.local_allows(zero_ds).unwrap().is_empty(),
+                "expected zero delegations on {zero_ds}, got {:?}",
+                z.local_allows(zero_ds).unwrap()
+            );
+        }
+
+        let sorted = |csv: &str| -> String {
+            let mut v: Vec<&str> = csv.split(',').collect();
+            v.sort_unstable();
+            v.join(",")
+        };
+        let expected_grant = |csv: &str| {
+            vec![strata_zfs::Delegation::Grant {
+                scope: strata_zfs::AllowScope::LocalDescendent,
+                target: strata_zfs::AllowTarget::User("strata-zfs".into()),
+                perms: sorted(csv),
+            }]
+        };
+        assert_eq!(z.local_allows("tank/strata/_clones").unwrap(), expected_grant(ZFSD_CLONES_PERMISSIONS));
+        assert_eq!(z.local_allows("tank/strata/nas/ds").unwrap(), expected_grant(ZFSD_DS_PERMISSIONS));
+        assert_eq!(z.local_allows("tank/strata/nas/blk").unwrap(), expected_grant(ZFSD_BLK_PERMISSIONS));
     }
 
     #[test]

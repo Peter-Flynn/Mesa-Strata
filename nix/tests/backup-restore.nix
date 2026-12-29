@@ -364,18 +364,48 @@ in
         server.succeed("zfs list tank/strata/_server tank/strata/_clones tank/strata/client/ds tank/strata/client/blk")
         assert server.succeed("zfs get -H -o value volmode tank/strata").strip() == "none"
         assert server.succeed("zfs get -H -o value canmount tank/strata").strip() == "off"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata").strip() == "none"
         assert server.succeed("zfs get -H -o value checksum tank/strata").strip() == "blake3"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/_server").strip() == "/var/lib/strata/server"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/ds").strip() == "none"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk").strip() == "none"
         assert server.succeed("zfs get -H -o value logbias tank/strata/client/ds").strip() == "latency"
         assert server.succeed("zfs get -H -o value logbias tank/strata/client/blk").strip() == "throughput"
         assert server.succeed("cat /var/lib/strata/server/server.pub").strip() == "${serverPub}"
         assert server.succeed("strata-server pubkey --server").strip() == "${serverPub}"
-        perms = server.succeed("zfs allow tank/strata")
-        for p in [
+
+        def zfs_user_perms(ds):
+            out = server.succeed(f"zfs allow {ds}")
+            found = set()
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 3 and parts[0] == "user" and parts[1] == "strata-zfs":
+                    found.update(parts[2].split(","))
+            return found
+
+        for zero_ds in ("tank/strata", "tank/strata/_server", "tank/strata/client"):
+            raw = server.succeed(f"zfs allow {zero_ds}").strip()
+            assert raw == "", f"expected zero delegations on {zero_ds}, got:\n{raw}"
+
+        assert zfs_user_perms("tank/strata/_clones") == {"create", "destroy", "mount"}
+        assert zfs_user_perms("tank/strata/client/ds") == {
             "create",
             "destroy",
             "mount",
             "receive",
             "send",
+            "snapshot",
+            "hold",
+            "release",
+            "userprop",
+            "readonly",
+            "compression",
+            "checksum",
+        }
+        assert zfs_user_perms("tank/strata/client/blk") == {
+            "create",
+            "destroy",
+            "mount",
             "snapshot",
             "rollback",
             "clone",
@@ -388,8 +418,7 @@ in
             "checksum",
             "dedup",
             "direct",
-        ]:
-            assert p in perms, f"{p} not delegated: {perms}"
+        }
 
     client.succeed(
         "zpool create rpool /dev/vdb",
@@ -652,6 +681,9 @@ in
         assert server.succeed("zfs get -H -o value checksum tank/strata/client/blk/vmimg").strip() == "blake3"
         assert server.succeed("zfs get -H -o value dedup tank/strata/client/blk/vmimg").strip() == "off"
         assert server.succeed("zfs get -H -o value logbias tank/strata/client/blk/vmimg").strip() == "throughput"
+        assert server.succeed("zfs get -H -o value canmount tank/strata/client/blk/vmimg").strip() == "noauto"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk/vmimg").strip() == "/var/lib/strata/blk/client/vmimg"
+        assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/blk").strip() == "root:root 700"
         assert server.succeed("zfs get -H -o value strata:in_progress tank/strata/client/blk/vmimg").strip() == "-"
         assert server.succeed(f"zfs get -H -o value strata:interval {vsnaps[0]}").strip() == "3900"
         for fname in ("data", "hashes", "hashes.l1"):
@@ -863,6 +895,9 @@ in
 
         assert server.succeed("zfs get -H -o value strata:kind tank/strata/client/blk/sysdisk").strip() == "disk"
         assert server.succeed("zfs get -H -o value strata:in_progress tank/strata/client/blk/sysdisk").strip() == "-"
+        assert server.succeed("zfs get -H -o value canmount tank/strata/client/blk/sysdisk").strip() == "noauto"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk/sysdisk").strip() == "/var/lib/strata/blk/client/sysdisk"
+        assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/blk-parts").strip() == "root:root 700"
         assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/blk/client/sysdisk/layout.json").strip() == "strata-zfs:strata-zfs 400"
         txgs = {server.succeed(f"zfs get -Hp -o value createtxg tank/strata/client/blk/sysdisk@{g2}").strip()}
         for part in ("p1_esp", "p2_os"):
@@ -871,10 +906,13 @@ in
             assert server.succeed(f"zfs get -H -o value direct {pds}").strip() == "disabled"
             assert server.succeed(f"zfs get -H -o value compression {pds}").strip() == "zstd-3"
             assert server.succeed(f"zfs get -H -o value checksum {pds}").strip() == "blake3"
+            assert server.succeed(f"zfs get -H -o value canmount {pds}").strip() == "noauto"
+            assert server.succeed(f"zfs get -H -o value mountpoint {pds}").strip() == f"/var/lib/strata/blk-parts/client/sysdisk/{part}"
+            server.fail(f"test -e /var/lib/strata/blk/client/sysdisk/{part}")
             txgs.add(server.succeed(f"zfs get -Hp -o value createtxg {pds}@{g2}").strip())
             assert "strata-base" in server.succeed(f"zfs holds -H {pds}@{g2}")
             for fname in ("data", "hashes", "hashes.l1"):
-                st = server.succeed(f"stat -c '%U:%G %a' /var/lib/strata/blk/client/sysdisk/{part}/{fname}").strip()
+                st = server.succeed(f"stat -c '%U:%G %a' /var/lib/strata/blk-parts/client/sysdisk/{part}/{fname}").strip()
                 assert st == "strata-zfs:strata-zfs 400", f"{part}/{fname}: {st}"
         assert len(txgs) == 1, f"expected atomic single-TXG snapshot across disk+partitions, got {txgs}"
         assert "strata-base" in server.succeed(f"zfs holds -H tank/strata/client/blk/sysdisk@{g2}")
@@ -990,8 +1028,9 @@ in
 
         # Negative corruption check: corrupt hashes.l1 on a scratch block dataset and confirm exit 1.
         server.succeed(
-            "zfs create -o recordsize=64K -o direct=disabled -o compression=zstd-3 -o checksum=blake3 tank/strata/client/blk/corrupttest",
-            "cp /var/lib/strata/blk/client/sysdisk.g3/p1_esp/data /var/lib/strata/blk/client/sysdisk.g3/p1_esp/hashes /var/lib/strata/blk/client/sysdisk.g3/p1_esp/hashes.l1 /var/lib/strata/blk/client/corrupttest/",
+            "zfs create -o canmount=noauto -o mountpoint=/var/lib/strata/blk/client/corrupttest -o recordsize=64K -o direct=disabled -o compression=zstd-3 -o checksum=blake3 tank/strata/client/blk/corrupttest",
+            "zfs mount tank/strata/client/blk/corrupttest",
+            "cp /var/lib/strata/blk-parts/client/sysdisk.g3/p1_esp/data /var/lib/strata/blk-parts/client/sysdisk.g3/p1_esp/hashes /var/lib/strata/blk-parts/client/sysdisk.g3/p1_esp/hashes.l1 /var/lib/strata/blk/client/corrupttest/",
             "chmod 0600 /var/lib/strata/blk/client/corrupttest/hashes.l1",
             "printf '\\xde\\xad\\xbe\\xef\\xca\\xfe\\xba\\xbe' | dd of=/var/lib/strata/blk/client/corrupttest/hashes.l1 bs=1 seek=64 count=8 conv=notrunc status=none",
             "chown -R strata-zfs:strata-zfs /var/lib/strata/blk/client/corrupttest",

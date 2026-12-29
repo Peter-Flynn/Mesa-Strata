@@ -736,6 +736,25 @@ StrataStoreInspectBindingHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding,
     return status;
 }
 
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
+_Requires_lock_held_(g_Store.Lock) static NTSTATUS
+StrataStoreInvalidatePlannedLocked(_In_ PSTRATA_STORE_BINDING Binding, _In_ STRATA_U32 FirstMask,
+                                   _In_ STRATA_U32 SecondMask, _In_ ULONG64 SlotSeq,
+                                   _In_ BOOLEAN ClearOnSuccess)
+{
+    NTSTATUS invSt = STATUS_SUCCESS;
+    if (FirstMask != 0u || SecondMask != 0u) {
+        invSt = StrataStoreWriteConsumedOrderedLocked(Binding, FirstMask, SecondMask, SlotSeq,
+                                                      g_Global.StorePartitionGuid);
+    }
+    if (!NT_SUCCESS(invSt)) {
+        StrataStoreSetInvalidatedLocked(TRUE);
+    } else if (ClearOnSuccess) {
+        StrataStoreSetInvalidatedLocked(FALSE);
+    }
+    return invSt;
+}
+
 /*
  * Reads and reconciles A/B slot headers on g_Store.ActiveBinding. Returns a detached
  * binding to retire strictly outside g_Store.Lock if headers could not be read and
@@ -817,46 +836,21 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
         if (AllowBootLoad) {
             g_Store.BootLoadAttempted = TRUE;
         }
-        NTSTATUS invStatus = STATUS_SUCCESS;
-        if (planFirstMask != 0u || planSecondMask != 0u) {
-            invStatus = StrataStoreWriteConsumedOrderedLocked(
-                binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
-        }
-        g_Store.LastStatus = invStatus;
-        if (NT_SUCCESS(invStatus)) {
-            StrataStoreSetInvalidatedLocked(FALSE);
-        } else {
-            StrataStoreSetInvalidatedLocked(TRUE);
-        }
+        g_Store.LastStatus = StrataStoreInvalidatePlannedLocked(binding, planFirstMask,
+                                                                planSecondMask, planSeq, TRUE);
         return NULL;
     }
 
     if (!AllowBootLoad || g_Store.BootLoadAttempted) {
-        if (planFirstMask != 0u || planSecondMask != 0u) {
-            NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
-                binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
-            if (!NT_SUCCESS(invSt)) {
-                StrataStoreSetInvalidatedLocked(TRUE);
-            }
-            g_Store.LastStatus = invSt;
-        } else {
-            g_Store.LastStatus = STATUS_SUCCESS;
-        }
+        g_Store.LastStatus = StrataStoreInvalidatePlannedLocked(binding, planFirstMask,
+                                                                planSecondMask, planSeq, FALSE);
         return NULL;
     }
     g_Store.BootLoadAttempted = TRUE;
 
     if (loadSlot < 0) {
-        if (planFirstMask != 0u || planSecondMask != 0u) {
-            NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
-                binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
-            if (!NT_SUCCESS(invSt)) {
-                StrataStoreSetInvalidatedLocked(TRUE);
-            }
-            g_Store.LastStatus = invSt;
-        } else {
-            g_Store.LastStatus = STATUS_SUCCESS;
-        }
+        g_Store.LastStatus = StrataStoreInvalidatePlannedLocked(binding, planFirstMask,
+                                                                planSecondMask, planSeq, FALSE);
         return NULL;
     }
 
@@ -870,12 +864,8 @@ StrataStoreReadHeadersAndLoadLocked(_In_ BOOLEAN AllowBootLoad)
     RtlCopyMemory(winPayloadSha256, winHdr->PayloadSha256, sizeof(winPayloadSha256));
 
     if (winVolumeCount == 0u) {
-        NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
-            binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
-        if (!NT_SUCCESS(invSt)) {
-            StrataStoreSetInvalidatedLocked(TRUE);
-        }
-        g_Store.LastStatus = invSt;
+        g_Store.LastStatus = StrataStoreInvalidatePlannedLocked(binding, planFirstMask,
+                                                                planSecondMask, planSeq, FALSE);
         return NULL;
     }
 
@@ -967,13 +957,10 @@ FailInvalidate:
         ExFreePoolWithTag(payloadBuf, STRATA_POOL_TAG);
     }
     {
-        NTSTATUS invSt = StrataStoreWriteConsumedOrderedLocked(
-            binding, planFirstMask, planSecondMask, planSeq, g_Global.StorePartitionGuid);
-        if (!NT_SUCCESS(invSt)) {
-            StrataStoreSetInvalidatedLocked(TRUE);
-        }
+        NTSTATUS invSt = StrataStoreInvalidatePlannedLocked(binding, planFirstMask, planSecondMask,
+                                                            planSeq, FALSE);
+        g_Store.LastStatus = (NT_SUCCESS(invSt) || !NT_SUCCESS(status)) ? status : invSt;
     }
-    g_Store.LastStatus = status;
     return NULL;
 }
 

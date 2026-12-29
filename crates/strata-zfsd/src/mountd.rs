@@ -3,13 +3,15 @@
 //! Linux cannot delegate `mount`, `unmount`, `mountpoint`, or `canmount` to non-root users.
 //! `strata-mountd` authenticates callers via `SO_PEERCRED` (allowing only `zfs_uid` or root),
 //! enforces a strict dataset allowlist (`<pool>/strata/<client>/blk/<source>[.g<N>][/<part>]` and
-//! `<pool>/strata/_clones/{z,s}-<id>`), verifies `fstatfs(dir_fd).f_type == ZFS_SUPER_MAGIC`,
-//! applies `fchown`/`fchmod(0700)` on `dir_fd` itself for writable mounts, and passes `dir_fd`
-//! back over `SCM_RIGHTS`.
+//! `<pool>/strata/_clones/{z,s}-<id>`), sets `canmount=noauto` before assigning a host-rootfs
+//! `0700 root:root` mountpoint completely outside any `strata-zfs`-delegated ZFS dataset
+//! (`/var/lib/strata/blk`, `/var/lib/strata/blk-parts`, `/run/strata-mountd`), verifies
+//! `fstatfs(dir_fd).f_type == ZFS_SUPER_MAGIC` across a mount boundary, applies
+//! `fchown`/`fchmod(0700)` on `dir_fd` itself for writable mounts, and passes `dir_fd` back over
+//! `SCM_RIGHTS`.
 
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -26,6 +28,7 @@ use crate::config::ServerConfig;
 
 pub const CLONE_MOUNT_PREFIX: &str = "/run/strata-mountd";
 pub const BLK_MOUNT_PREFIX: &str = "/var/lib/strata/blk";
+pub const BLK_PARTS_MOUNT_PREFIX: &str = "/var/lib/strata/blk-parts";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountTarget {
@@ -67,39 +70,30 @@ pub fn validate_mount_dataset(pool: &str, dataset: &str) -> Result<MountTarget, 
     }
 }
 
-struct ParentOwnerGuard {
-    fd: OwnedFd,
-    dev: u64,
-    restore_uid: Uid,
-    restore_gid: Gid,
-    restore_mode: Mode,
-}
-
-impl ParentOwnerGuard {
-    fn lock(fd: OwnedFd, st: &rustix::fs::Stat, tmp_uid: Uid, tmp_gid: Gid) -> Result<Self, String> {
-        rustix::fs::fchown(&fd, Some(tmp_uid), Some(tmp_gid)).map_err(|e| format!("fchown parent: {e}"))?;
-        let guard = Self {
-            fd,
-            dev: st.st_dev,
-            restore_uid: Uid::from_raw(st.st_uid),
-            restore_gid: Gid::from_raw(st.st_gid),
-            restore_mode: Mode::from_raw_mode(st.st_mode & 0o7777),
-        };
-        rustix::fs::fchmod(&guard.fd, Mode::from_raw_mode(0o700)).map_err(|e| format!("fchmod parent: {e}"))?;
-        Ok(guard)
+fn open_or_create_dir(parent_fd: &OwnedFd, name: &str, mode: u32, label: &Path) -> Result<OwnedFd, String> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    match rustix::fs::openat(parent_fd, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        Err(Errno::NOENT) => {
+            match rustix::fs::mkdirat(parent_fd, name, Mode::from_raw_mode(mode)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(format!("creating {}: {e}", label.display())),
+            }
+            rustix::fs::openat(parent_fd, name, flags, Mode::empty())
+                .map_err(|e| format!("opening {}: {e}", label.display()))
+        }
+        Err(e) => Err(format!("opening {}: {e}", label.display())),
     }
 }
 
-impl Drop for ParentOwnerGuard {
-    fn drop(&mut self) {
-        // Restore ownership before mode so Linux fchown never strips restored special mode bits.
-        if let Err(e) = rustix::fs::fchown(&self.fd, Some(self.restore_uid), Some(self.restore_gid)) {
-            log::warn!("strata-mountd failed to restore parent directory ownership: {e}");
-        }
-        if let Err(e) = rustix::fs::fchmod(&self.fd, self.restore_mode) {
-            log::warn!("strata-mountd failed to restore parent directory mode: {e}");
-        }
+fn ensure_locked_dir(parent_fd: &OwnedFd, name: &str, label: &Path, is_root: bool) -> Result<OwnedFd, String> {
+    let fd = open_or_create_dir(parent_fd, name, 0o700, label)?;
+    if is_root {
+        rustix::fs::fchown(&fd, Some(Uid::ROOT), Some(Gid::ROOT))
+            .map_err(|e| format!("fchown {}: {e}", label.display()))?;
     }
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|e| format!("fchmod {}: {e}", label.display()))?;
+    Ok(fd)
 }
 
 pub struct Mountd {
@@ -107,6 +101,10 @@ pub struct Mountd {
     zfs_uid: u32,
     zfs_gid: u32,
     zfs: Arc<dyn Zfs>,
+    blk_prefix: PathBuf,
+    blk_parts_prefix: PathBuf,
+    clone_prefix: PathBuf,
+    check_prefix_ancestors: bool,
 }
 
 impl Mountd {
@@ -114,7 +112,127 @@ impl Mountd {
         if !valid_pool_name(&pool) {
             bail!("invalid pool {pool:?}");
         }
-        Ok(Self { pool, zfs_uid, zfs_gid, zfs })
+        Ok(Self {
+            pool,
+            zfs_uid,
+            zfs_gid,
+            zfs,
+            blk_prefix: PathBuf::from(BLK_MOUNT_PREFIX),
+            blk_parts_prefix: PathBuf::from(BLK_PARTS_MOUNT_PREFIX),
+            clone_prefix: PathBuf::from(CLONE_MOUNT_PREFIX),
+            check_prefix_ancestors: true,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_mount_roots(mut self, blk: PathBuf, blk_parts: PathBuf, clones: PathBuf) -> Self {
+        self.blk_prefix = blk;
+        self.blk_parts_prefix = blk_parts;
+        self.clone_prefix = clones;
+        self.check_prefix_ancestors = false;
+        self
+    }
+
+    fn mount_path(&self, target: &MountTarget) -> PathBuf {
+        match target {
+            MountTarget::Block { client, member } => self.blk_prefix.join(client).join(member),
+            MountTarget::BlockPart { client, member, part } => {
+                self.blk_parts_prefix.join(client).join(member).join(part)
+            }
+            MountTarget::Clone { clone_id, .. } => self.clone_prefix.join(clone_id),
+        }
+    }
+
+    // Walks from `/` with `O_NOFOLLOW | O_DIRECTORY`, creating/verifying every directory under the
+    // mount prefix as `0700 root:root` without tightening shared ancestor `/var/lib/strata` (which
+    // `strata-zfs` traverses to reach `/var/lib/strata/server/server.key`).
+    fn prepare_mount_parent(
+        &self,
+        target: &MountTarget,
+    ) -> Result<(OwnedFd, rustix::fs::Stat, PathBuf, String, bool), String> {
+        let (prefix, intermediates, leaf): (&Path, Vec<&str>, &str) = match target {
+            MountTarget::Block { client, member } => (&self.blk_prefix, vec![client.as_str()], member.as_str()),
+            MountTarget::BlockPart { client, member, part } => {
+                (&self.blk_parts_prefix, vec![client.as_str(), member.as_str()], part.as_str())
+            }
+            MountTarget::Clone { clone_id, .. } => (&self.clone_prefix, Vec::new(), clone_id.as_str()),
+        };
+
+        let mut prefix_comps = Vec::new();
+        let mut saw_root = false;
+        for c in prefix.components() {
+            match c {
+                Component::RootDir => saw_root = true,
+                Component::Normal(s) => {
+                    let s = s.to_str().ok_or_else(|| format!("non-UTF-8 path {}", prefix.display()))?;
+                    prefix_comps.push(s);
+                }
+                _ => return Err(format!("non-canonical mount prefix {}", prefix.display())),
+            }
+        }
+        let Some((prefix_leaf, prefix_ancestors)) = prefix_comps.split_last() else {
+            return Err(format!("invalid mount prefix {}", prefix.display()));
+        };
+        if !saw_root {
+            return Err(format!("mount prefix {} must be absolute", prefix.display()));
+        }
+
+        let is_root = rustix::process::geteuid().is_root();
+        let mut cur_fd =
+            rustix::fs::open(Path::new("/"), OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+                .map_err(|e| format!("opening /: {e}"))?;
+        let mut cur_path = PathBuf::from("/");
+
+        for &comp in prefix_ancestors {
+            cur_path.push(comp);
+            let next_fd = open_or_create_dir(&cur_fd, comp, 0o755, &cur_path)?;
+            if is_root && self.check_prefix_ancestors {
+                let st = rustix::fs::fstat(&next_fd).map_err(|e| format!("fstat {}: {e}", cur_path.display()))?;
+                if st.st_uid != 0 || (st.st_mode & 0o022) != 0 {
+                    return Err(format!(
+                        "refusing unsafe ancestor {} (uid={}, mode=0o{:o})",
+                        cur_path.display(),
+                        st.st_uid,
+                        st.st_mode & 0o7777
+                    ));
+                }
+            }
+            cur_fd = next_fd;
+        }
+
+        cur_path.push(prefix_leaf);
+        cur_fd = ensure_locked_dir(&cur_fd, prefix_leaf, &cur_path, is_root)?;
+        for comp in intermediates {
+            cur_path.push(comp);
+            cur_fd = ensure_locked_dir(&cur_fd, comp, &cur_path, is_root)?;
+        }
+
+        let parent_st = rustix::fs::fstat(&cur_fd).map_err(|e| format!("fstat {}: {e}", cur_path.display()))?;
+        let full_path = cur_path.join(leaf);
+        let mut created_leaf = false;
+        match rustix::fs::statat(&cur_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => {
+                // Only lock down the underlying host directory when unmounted; an already-mounted
+                // ZFS dataset root carries `strata-zfs` ownership until post-mount verification.
+                if st.st_dev == parent_st.st_dev {
+                    let _ = ensure_locked_dir(&cur_fd, leaf, &full_path, is_root)?;
+                }
+            }
+            Ok(st) => {
+                return Err(format!(
+                    "refusing mount on non-directory {} (mode=0o{:o})",
+                    full_path.display(),
+                    st.st_mode
+                ));
+            }
+            Err(Errno::NOENT) => {
+                let _ = ensure_locked_dir(&cur_fd, leaf, &full_path, is_root)?;
+                created_leaf = true;
+            }
+            Err(e) => return Err(format!("statat {}: {e}", full_path.display())),
+        }
+
+        Ok((cur_fd, parent_st, full_path, leaf.to_string(), created_leaf))
     }
 
     pub fn serve(&self, listener: LocalListener) -> anyhow::Result<()> {
@@ -184,167 +302,104 @@ impl Mountd {
             return (MountResp::err("clones under _clones/ may only be mounted read-only"), None);
         }
 
-        let mut parent_guard: Option<ParentOwnerGuard> = None;
-        let expected_mp = match &target {
-            MountTarget::Clone { clone_id, .. } => {
-                let mp = format!("{CLONE_MOUNT_PREFIX}/{clone_id}");
-                if let Err(e) = std::fs::create_dir_all(CLONE_MOUNT_PREFIX) {
-                    return (MountResp::err(format!("creating {CLONE_MOUNT_PREFIX}: {e}")), None);
-                }
-                let _ = std::fs::set_permissions(CLONE_MOUNT_PREFIX, std::fs::Permissions::from_mode(0o700));
-                // Non-root strata-zfs has no canmount/mountpoint delegation. Set canmount=noauto
-                // before mountpoint so ZFS never auto-mounts while changing mountpoint.
-                if let Err(e) = self.zfs.set_props(dataset, &[("canmount", "noauto"), ("readonly", "on")]) {
-                    return (MountResp::err(e.to_string()), None);
-                }
-                if let Err(e) = self.zfs.set_props(dataset, &[("mountpoint", mp.as_str())]) {
-                    return (MountResp::err(e.to_string()), None);
-                }
-                mp
-            }
-            MountTarget::Block { client, member } => format!("{BLK_MOUNT_PREFIX}/{client}/{member}"),
-            MountTarget::BlockPart { client, member, part } => {
-                // Verify parent `<client>/blk/<member>` is already mounted on ZFS before mounting
-                // `<member>/<part>` so ZFS never creates a directory beneath an unmounted parent.
-                let blk_parent = format!("{BLK_MOUNT_PREFIX}/{client}");
-                let parent_mp = format!("{BLK_MOUNT_PREFIX}/{client}/{member}");
-                let blk_parent_fd = match rustix::fs::open(
-                    Path::new(&blk_parent),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                    Mode::empty(),
-                ) {
-                    Ok(fd) => fd,
-                    Err(e) => return (MountResp::err(format!("opening blk parent {blk_parent}: {e}")), None),
-                };
-                let parent_fd = match rustix::fs::open(
-                    Path::new(&parent_mp),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                    Mode::empty(),
-                ) {
-                    Ok(fd) => fd,
-                    Err(e) => return (MountResp::err(format!("opening disk parent {parent_mp}: {e}")), None),
-                };
-                let parent_fs = match rustix::fs::fstatfs(&parent_fd) {
-                    Ok(s) => s,
-                    Err(e) => return (MountResp::err(format!("fstatfs {parent_mp}: {e}")), None),
-                };
-                if (parent_fs.f_type as u64) != ZFS_SUPER_MAGIC {
-                    return (
-                        MountResp::err(format!(
-                            "refusing partition mount under non-ZFS parent {parent_mp} (f_type=0x{:x})",
-                            parent_fs.f_type
-                        )),
-                        None,
-                    );
-                }
-                let (parent_st, blk_parent_st) =
-                    match (rustix::fs::fstat(&parent_fd), rustix::fs::fstat(&blk_parent_fd)) {
-                        (Ok(p), Ok(b)) => (p, b),
-                        (Err(e), _) | (_, Err(e)) => return (MountResp::err(format!("fstat {parent_mp}: {e}")), None),
-                    };
-                if parent_st.st_dev == blk_parent_st.st_dev {
-                    return (
-                        MountResp::err(format!(
-                            "parent disk dataset {parent_mp} must be mounted before partition {dataset}"
-                        )),
-                        None,
-                    );
-                }
-                // Temporarily take root:root 0700 ownership of the parent directory across the
-                // symlink check and `zfs mount` so `strata-zfs` cannot swap `<part>` to a symlink.
-                let guard = match ParentOwnerGuard::lock(parent_fd, &parent_st, Uid::ROOT, Gid::ROOT) {
-                    Ok(g) => g,
-                    Err(e) => return (MountResp::err(format!("{e} ({parent_mp})")), None),
-                };
-                match rustix::fs::statat(&guard.fd, part, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => {}
-                    Ok(st) => {
-                        return (
-                            MountResp::err(format!(
-                                "refusing partition mount on non-directory {parent_mp}/{part} (mode=0o{:o})",
-                                st.st_mode
-                            )),
-                            None,
-                        );
-                    }
-                    Err(Errno::NOENT) => {}
-                    Err(e) => return (MountResp::err(format!("fstatat {parent_mp}/{part}: {e}")), None),
-                }
-                parent_guard = Some(guard);
-                format!("{BLK_MOUNT_PREFIX}/{client}/{member}/{part}")
-            }
-        };
-
-        let props = match self.zfs.get_props(dataset, &["mounted", "mountpoint"]) {
+        let (parent_fd, parent_st, full_mp, leaf, created_leaf) = match self.prepare_mount_parent(&target) {
             Ok(v) => v,
-            Err(e) => return (MountResp::err(e.to_string()), None),
+            Err(e) => return (MountResp::err(e), None),
         };
-        let Some(mounted) = props[0].as_deref() else {
-            return (MountResp::err(format!("{dataset}: missing mounted property")), None);
-        };
-        let Some(mountpoint) = props[1].as_deref() else {
-            return (MountResp::err(format!("{dataset}: missing mountpoint property")), None);
-        };
-        if mountpoint != expected_mp {
-            return (MountResp::err(format!("{dataset}: mountpoint {mountpoint:?} != expected {expected_mp:?}")), None);
-        }
-        let did_mount = if mounted != "yes" {
-            match self.zfs.mount(dataset) {
-                Ok(()) => true,
-                Err(ZfsError::Failed(e)) if e.contains("already mounted") => false,
-                Err(e) => return (MountResp::err(e.to_string()), None),
+        let Some(expected_mp) = full_mp.to_str() else {
+            if created_leaf {
+                let _ = std::fs::remove_dir(&full_mp);
             }
-        } else {
-            false
+            return (MountResp::err(format!("non-UTF-8 mountpoint {}", full_mp.display())), None);
         };
 
+        let mut did_mount = false;
         let open_res = (|| -> Result<OwnedFd, String> {
-            let mp_path = Path::new(mountpoint);
-            let dir_fd = rustix::fs::open(
-                mp_path,
+            let props = self
+                .zfs
+                .get_props(dataset, &["mounted", "canmount", "mountpoint", "readonly"])
+                .map_err(|e| e.to_string())?;
+            let mut mounted =
+                props[0].as_deref().ok_or_else(|| format!("{dataset}: missing mounted property"))?.to_string();
+            let canmount = props[1].as_deref();
+            let cur_mp = props[2].as_deref();
+            let cur_ro = props[3].as_deref();
+
+            // Non-root strata-zfs has no canmount/mountpoint delegation. Always set
+            // `canmount=noauto` strictly BEFORE `mountpoint=<mp>` so `zfs set mountpoint` never
+            // auto-mounts early and `zfs-mount.service` never auto-mounts block datasets at boot.
+            match target {
+                MountTarget::Clone { .. } => {
+                    if canmount != Some("noauto") || cur_ro != Some("on") {
+                        self.zfs
+                            .set_props(dataset, &[("canmount", "noauto"), ("readonly", "on")])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                MountTarget::Block { .. } | MountTarget::BlockPart { .. } => {
+                    if canmount != Some("noauto") {
+                        self.zfs.set_props(dataset, &[("canmount", "noauto")]).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+
+            if cur_mp != Some(expected_mp) {
+                if mounted == "yes" {
+                    unmount_idempotent(&*self.zfs, dataset).map_err(|e| e.to_string())?;
+                }
+                self.zfs.set_props(dataset, &[("mountpoint", expected_mp)]).map_err(|e| e.to_string())?;
+                let updated = self.zfs.get_props(dataset, &["mounted", "mountpoint"]).map_err(|e| e.to_string())?;
+                mounted =
+                    updated[0].as_deref().ok_or_else(|| format!("{dataset}: missing mounted property"))?.to_string();
+                let actual_mp =
+                    updated[1].as_deref().ok_or_else(|| format!("{dataset}: missing mountpoint property"))?;
+                if actual_mp != expected_mp {
+                    return Err(format!("{dataset}: mountpoint {actual_mp:?} != expected {expected_mp:?}"));
+                }
+            }
+
+            if mounted != "yes" {
+                match self.zfs.mount(dataset) {
+                    Ok(()) => did_mount = true,
+                    Err(ZfsError::Failed(e)) if e.contains("already mounted") => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+
+            let dir_fd = rustix::fs::openat(
+                &parent_fd,
+                &leaf,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                 Mode::empty(),
             )
-            .map_err(|e| format!("opening {mountpoint}: {e}"))?;
-            let fs = rustix::fs::fstatfs(&dir_fd).map_err(|e| format!("fstatfs {mountpoint}: {e}"))?;
+            .map_err(|e| format!("opening {expected_mp}: {e}"))?;
+            let fs = rustix::fs::fstatfs(&dir_fd).map_err(|e| format!("fstatfs {expected_mp}: {e}"))?;
             if (fs.f_type as u64) != ZFS_SUPER_MAGIC {
-                return Err(format!("refusing non-ZFS mountpoint {mountpoint} (f_type=0x{:x})", fs.f_type));
+                return Err(format!("refusing non-ZFS mountpoint {expected_mp} (f_type=0x{:x})", fs.f_type));
             }
             // Verify dir_fd crosses a mount boundary so an unmounted directory on a ZFS root fs
             // cannot satisfy the ZFS_SUPER_MAGIC check above.
-            let dir_st = rustix::fs::fstat(&dir_fd).map_err(|e| format!("fstat {mountpoint}: {e}"))?;
-            let parent_dev = match &parent_guard {
-                Some(g) => g.dev,
-                None => {
-                    let parent = mp_path.parent().ok_or_else(|| format!("{mountpoint}: missing parent directory"))?;
-                    let parent_fd = rustix::fs::open(
-                        parent,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                        Mode::empty(),
-                    )
-                    .map_err(|e| format!("opening parent {}: {e}", parent.display()))?;
-                    rustix::fs::fstat(&parent_fd).map_err(|e| format!("fstat {}: {e}", parent.display()))?.st_dev
-                }
-            };
-            if dir_st.st_dev == parent_dev {
-                return Err(format!("refusing unmounted directory {mountpoint} (same st_dev as parent)"));
+            let dir_st = rustix::fs::fstat(&dir_fd).map_err(|e| format!("fstat {expected_mp}: {e}"))?;
+            if dir_st.st_dev == parent_st.st_dev {
+                return Err(format!("refusing unmounted directory {expected_mp} (same st_dev as parent)"));
             }
             if !readonly {
                 rustix::fs::fchown(&dir_fd, Some(Uid::from_raw(self.zfs_uid)), Some(Gid::from_raw(self.zfs_gid)))
-                    .map_err(|e| format!("fchown {mountpoint}: {e}"))?;
+                    .map_err(|e| format!("fchown {expected_mp}: {e}"))?;
                 rustix::fs::fchmod(&dir_fd, Mode::from_raw_mode(0o700))
-                    .map_err(|e| format!("fchmod {mountpoint}: {e}"))?;
+                    .map_err(|e| format!("fchmod {expected_mp}: {e}"))?;
             }
             Ok(dir_fd)
         })();
+
         match open_res {
             Ok(dir_fd) => (MountResp::Ok, Some(dir_fd)),
             Err(msg) => {
                 if did_mount {
                     let _ = unmount_idempotent(&*self.zfs, dataset);
-                    if let MountTarget::Clone { clone_id, .. } = &target {
-                        let _ = std::fs::remove_dir(format!("{CLONE_MOUNT_PREFIX}/{clone_id}"));
-                    }
+                }
+                if did_mount || created_leaf {
+                    let _ = std::fs::remove_dir(&full_mp);
                 }
                 (MountResp::err(msg), None)
             }
@@ -359,8 +414,10 @@ impl Mountd {
         if let Err(e) = unmount_idempotent(&*self.zfs, dataset) {
             return MountResp::err(e.to_string());
         }
-        if let MountTarget::Clone { clone_id, .. } = target {
-            let _ = std::fs::remove_dir(format!("{CLONE_MOUNT_PREFIX}/{clone_id}"));
+        let mp = self.mount_path(&target);
+        let _ = std::fs::remove_dir(&mp);
+        if let MountTarget::BlockPart { client, member, .. } = target {
+            let _ = std::fs::remove_dir(self.blk_parts_prefix.join(client).join(member));
         }
         MountResp::Ok
     }
@@ -385,7 +442,7 @@ impl Mountd {
                 first_err.get_or_insert(e.to_string());
                 continue;
             }
-            let _ = std::fs::remove_dir(format!("{CLONE_MOUNT_PREFIX}/{clone_id}"));
+            let _ = std::fs::remove_dir(self.clone_prefix.join(&clone_id));
         }
         match first_err {
             Some(e) => MountResp::err(e),
@@ -665,30 +722,139 @@ mod tests {
     }
 
     #[test]
-    fn parent_owner_guard_restores_actual_uid_gid_and_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("disk");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o751)).unwrap();
+    fn block_and_block_part_host_rootfs_mounts_and_noauto_order() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::Mutex;
+        use strata_zfs::{WrappedZfs, ZfsWrap};
 
-        let fd = rustix::fs::open(
-            &target,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )
-        .unwrap();
-        let orig = rustix::fs::fstat(&fd).unwrap();
-        assert_eq!(orig.st_mode & 0o7777, 0o751);
-
-        {
-            let guard =
-                ParentOwnerGuard::lock(fd, &orig, Uid::from_raw(orig.st_uid), Gid::from_raw(orig.st_gid)).unwrap();
-            assert_eq!(guard.dev, orig.st_dev);
-            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o700);
+        struct RecordingZfs {
+            inner: strata_zfs::Fake,
+            log: Arc<Mutex<Vec<String>>>,
         }
-        let after = rustix::fs::stat(&target).unwrap();
-        assert_eq!(after.st_uid, orig.st_uid);
-        assert_eq!(after.st_gid, orig.st_gid);
-        assert_eq!(after.st_mode & 0o7777, 0o751);
+
+        impl ZfsWrap for RecordingZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
+            }
+            fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()> {
+                let pairs = props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+                self.log.lock().unwrap().push(format!("set_props:{target}:{pairs}"));
+                self.inner.set_props(target, props)
+            }
+            fn mount(&self, ds: &str) -> strata_zfs::Result<()> {
+                self.log.lock().unwrap().push(format!("mount:{ds}"));
+                self.inner.mount(ds)
+            }
+            fn unmount(&self, ds: &str) -> strata_zfs::Result<()> {
+                self.log.lock().unwrap().push(format!("unmount:{ds}"));
+                self.inner.unmount(ds)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = strata_zfs::Fake::open(dir.path().join("zfs")).unwrap();
+        fake.create_pool("tank").unwrap();
+        fake.create("tank/strata", &[("canmount", "off"), ("mountpoint", "none")]).unwrap();
+        fake.create("tank/strata/nas", &[("canmount", "off")]).unwrap();
+        fake.create("tank/strata/nas/blk", &[("canmount", "off"), ("mountpoint", "none")]).unwrap();
+        fake.create("tank/strata/nas/blk/sysdisk", &[]).unwrap();
+        fake.create("tank/strata/nas/blk/sysdisk/p1_esp", &[]).unwrap();
+        fake.create("tank/strata/nas/blk/sysdisk/p2_os", &[]).unwrap();
+        fake.create("tank/strata/nas/blk/badmember", &[]).unwrap();
+        fake.create("tank/strata/nas/blk/badmember/p1", &[]).unwrap();
+
+        let my_uid = rustix::process::geteuid().as_raw();
+        let my_gid = rustix::process::getegid().as_raw();
+
+        // Default production mount paths separate Block and BlockPart onto independent host roots.
+        let prod = Mountd::new("tank".into(), my_uid, my_gid, Arc::new(fake.clone())).unwrap();
+        assert_eq!(
+            prod.mount_path(&MountTarget::Block { client: "nas".into(), member: "sysdisk".into() }),
+            PathBuf::from("/var/lib/strata/blk/nas/sysdisk")
+        );
+        assert_eq!(
+            prod.mount_path(&MountTarget::BlockPart {
+                client: "nas".into(),
+                member: "sysdisk".into(),
+                part: "p1_esp".into(),
+            }),
+            PathBuf::from("/var/lib/strata/blk-parts/nas/sysdisk/p1_esp")
+        );
+        assert_eq!(
+            prod.mount_path(&MountTarget::Clone { owner: CloneOwner::Zfsd, clone_id: "z-0123abcd".into() }),
+            PathBuf::from("/run/strata-mountd/z-0123abcd")
+        );
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let spy: Arc<dyn Zfs> = Arc::new(WrappedZfs(RecordingZfs { inner: fake.clone(), log: log.clone() }));
+        let blk_root = dir.path().join("strata").join("blk");
+        let parts_root = dir.path().join("strata").join("blk-parts");
+        let clones_root = dir.path().join("strata-mountd");
+        let mountd = Mountd::new("tank".into(), my_uid, my_gid, spy).unwrap().with_mount_roots(
+            blk_root.clone(),
+            parts_root.clone(),
+            clones_root,
+        );
+
+        // Mount BlockPart independently (without mounting parent sysdisk first): must set
+        // canmount=noauto strictly before mountpoint under blk-parts, lock down every directory
+        // to 0700, and roll back mount + leaf dir when sandbox non-ZFS fstatfs check rejects it.
+        let part_ds = "tank/strata/nas/blk/sysdisk/p1_esp";
+        let (resp, fd) = mountd.mount_open(part_ds, false);
+        assert!(fd.is_none());
+        let MountResp::Err(msg) = resp else { panic!("expected non-ZFS fstatfs rejection in sandbox") };
+        assert!(msg.contains("non-ZFS") || msg.contains("same st_dev"), "{msg}");
+
+        let exp_part_mp = parts_root.join("nas").join("sysdisk").join("p1_esp");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                format!("set_props:{part_ds}:canmount=noauto"),
+                format!("set_props:{part_ds}:mountpoint={}", exp_part_mp.display()),
+                format!("mount:{part_ds}"),
+                format!("unmount:{part_ds}"),
+            ]
+        );
+        assert_eq!(fake.get_prop(part_ds, "canmount").unwrap().as_deref(), Some("noauto"));
+        assert_eq!(fake.get_prop(part_ds, "mountpoint").unwrap().as_deref(), exp_part_mp.to_str());
+        assert_eq!(fake.get_prop(part_ds, "mounted").unwrap().as_deref(), Some("no"));
+        assert!(!exp_part_mp.exists(), "created leaf dir must be removed on failed mount");
+        for d in [parts_root.clone(), parts_root.join("nas"), parts_root.join("nas").join("sysdisk")] {
+            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
+        }
+
+        // Mount Block dataset under blk/<client>/<member> with identical canmount=noauto ordering.
+        log.lock().unwrap().clear();
+        let blk_ds = "tank/strata/nas/blk/sysdisk";
+        let (resp, fd) = mountd.mount_open(blk_ds, false);
+        assert!(fd.is_none());
+        assert!(matches!(resp, MountResp::Err(_)));
+        let exp_blk_mp = blk_root.join("nas").join("sysdisk");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                format!("set_props:{blk_ds}:canmount=noauto"),
+                format!("set_props:{blk_ds}:mountpoint={}", exp_blk_mp.display()),
+                format!("mount:{blk_ds}"),
+                format!("unmount:{blk_ds}"),
+            ]
+        );
+        for d in [blk_root.clone(), blk_root.join("nas")] {
+            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
+        }
+
+        // Planted symlinks at leaf or intermediate path components must be rejected before any ZFS call.
+        log.lock().unwrap().clear();
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir(&decoy).unwrap();
+        symlink(&decoy, parts_root.join("nas").join("sysdisk").join("p2_os")).unwrap();
+        let (resp, _) = mountd.mount_open("tank/strata/nas/blk/sysdisk/p2_os", false);
+        assert!(matches!(resp, MountResp::Err(m) if m.contains("non-directory")));
+        assert!(log.lock().unwrap().is_empty());
+
+        symlink(&decoy, parts_root.join("nas").join("badmember")).unwrap();
+        let (resp, _) = mountd.mount_open("tank/strata/nas/blk/badmember/p1", false);
+        assert!(matches!(resp, MountResp::Err(_)));
+        assert!(log.lock().unwrap().is_empty());
     }
 }
