@@ -578,12 +578,14 @@ fn cmd_browse(
     }
 
     #[cfg(windows)]
-    if !no_mount && let Some(p) = &out {
+    let validated_out_parent = if !no_mount && let Some(p) = &out {
         if !p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("vhdx")) {
             bail!("--out path {} must end with .vhdx for Windows virtual disk attachment", p.display());
         }
-        strata_svc::win::vhdx_mount::validate_vhdx_mount_target_parent(p)?;
-    }
+        Some(strata_svc::win::vhdx_mount::validate_vhdx_mount_target_parent(p)?)
+    } else {
+        None
+    };
 
     #[cfg(windows)]
     let validated_mount_dir = mount_dir.as_deref().map(strata_svc::win::vhdx_mount::validate_mount_dir).transpose()?;
@@ -670,7 +672,8 @@ fn cmd_browse(
             res.expected_volumes,
             &cancel,
         )?;
-        // Ownership of temporary-file deletion transfers to `AttachedVhdx::drop` once attached.
+        // Ownership of parent pinning and temporary-file deletion transfers to `AttachedVhdx` once attached.
+        drop(validated_out_parent);
         temp_guard.disarm();
 
         println!("Attached read-only VHDX: {}", attached.physical_path());

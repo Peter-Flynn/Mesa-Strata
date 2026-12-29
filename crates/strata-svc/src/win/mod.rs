@@ -28,10 +28,9 @@ pub use strata_disk::win::raw_io::{
     mark_handle_for_deletion, open_child_dir_no_follow, open_child_dir_pinned_in_dir,
     open_child_dir_pinned_in_dir_with_access, open_device, open_existing_raw, open_non_reparse_file_under_root,
     open_process_token, open_regular_file_in_dir, open_verified_dir, open_verified_dir_strict_admin,
-    open_verified_parent_and_leaf, query_disk_length, query_sector_size, read_reparse_mount_target,
-    system_windows_directory, to_wide, to_wide_os, verify_handle_admin_or_current_user_owner,
-    verify_handle_admin_owner, verify_handle_no_untrusted_write_dacl, verify_handle_strict_admin_dacl,
-    volume_has_persistent_acls, win32_io_error,
+    open_verified_parent_and_leaf, open_verified_parent_and_leaf_strict_admin, query_disk_length, query_sector_size,
+    read_reparse_mount_target, system_windows_directory, to_wide, to_wide_os, verify_handle_admin_only_write_dacl,
+    verify_handle_admin_owner, verify_handle_strict_admin_dacl, volume_has_persistent_acls, win32_io_error,
 };
 pub use strata_disk::win::{FindHandle, final_path_by_handle, query_storage_property};
 

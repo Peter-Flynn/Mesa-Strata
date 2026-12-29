@@ -953,24 +953,6 @@ impl TokenUserSid {
         // SAFETY: Both `TokenUserSid` values remain live and `Self::query` validated both SIDs.
         unsafe { EqualSid(self.sid(), other.sid()) != 0 }
     }
-
-    /// # Safety
-    ///
-    /// `other_sid` must be a valid non-null Win32 `SID` (`IsValidSid(other_sid) != 0`) backed by live memory.
-    unsafe fn matches_raw(&self, other_sid: PSID) -> bool {
-        // SAFETY: `self.sid()` was validated in `Self::query` inside live `self.buf`, and caller
-        // guarantees `other_sid` is a valid live SID.
-        unsafe { EqualSid(self.sid(), other_sid) != 0 }
-    }
-}
-
-/// # Safety
-///
-/// `owner_sid` must be a valid non-null Win32 `SID` (`IsValidSid(owner_sid) != 0`) backed by live memory.
-unsafe fn is_current_process_user_sid(owner_sid: PSID) -> io::Result<bool> {
-    let cur = TokenUserSid::query_current_process()?;
-    // SAFETY: Caller guarantees `owner_sid` is valid and live.
-    Ok(unsafe { cur.matches_raw(owner_sid) })
 }
 
 fn query_kernel_object_security(handle: &OwnedHandle, info: u32) -> io::Result<Vec<u64>> {
@@ -1017,12 +999,8 @@ fn query_kernel_object_security(handle: &OwnedHandle, info: u32) -> io::Result<V
 
 // `allow_trusted_installer` permits `NT SERVICE\TrustedInstaller` alongside `SYSTEM` and
 // `BUILTIN\Administrators` for OS ancestor directories (`C:\`, `C:\Program Files`) while keeping
-// strict `SYSTEM | Administrators` checks available for DPAPI/pipe custody.
-fn is_handle_trusted_owner(
-    handle: &OwnedHandle,
-    allow_trusted_installer: bool,
-    allow_current_user: bool,
-) -> io::Result<bool> {
+// strict `SYSTEM | Administrators` checks available for DPAPI/pipe/leaf custody.
+pub fn verify_handle_admin_owner(handle: &OwnedHandle, allow_trusted_installer: bool, label: &str) -> io::Result<()> {
     let mut buf = query_kernel_object_security(handle, OWNER_SECURITY_INFORMATION)?;
 
     let mut owner_sid: PSID = null_mut();
@@ -1031,31 +1009,15 @@ fn is_handle_trusted_owner(
     if unsafe { GetSecurityDescriptorOwner(buf.as_mut_ptr().cast(), &mut owner_sid, &mut defaulted) } == 0 {
         return Err(last_os_error());
     }
-    if owner_sid.is_null() {
-        return Ok(false);
-    }
-    // SAFETY: `owner_sid` points inside live `buf`.
-    if unsafe { IsValidSid(owner_sid) } == 0 {
-        return Ok(false);
-    }
-    // SAFETY: `owner_sid` is validated non-null and points inside live `buf`.
-    let admin = unsafe {
-        IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
-            || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
-            || (allow_trusted_installer && is_trusted_installer_sid(owner_sid))
-    };
-    if admin {
-        return Ok(true);
-    }
-    if !allow_current_user {
-        return Ok(false);
-    }
-    // SAFETY: `owner_sid` is validated non-null and points inside live `buf`.
-    unsafe { is_current_process_user_sid(owner_sid) }
-}
-
-pub fn verify_handle_admin_owner(handle: &OwnedHandle, allow_trusted_installer: bool, label: &str) -> io::Result<()> {
-    if is_handle_trusted_owner(handle, allow_trusted_installer, false)? {
+    // SAFETY: `owner_sid` is checked non-null and validated via `IsValidSid` inside live `buf`.
+    let is_admin = !owner_sid.is_null()
+        && unsafe { IsValidSid(owner_sid) } != 0
+        && unsafe {
+            IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
+                || (allow_trusted_installer && is_trusted_installer_sid(owner_sid))
+        };
+    if is_admin {
         return Ok(());
     }
     let allowed = if allow_trusted_installer {
@@ -1066,26 +1028,9 @@ pub fn verify_handle_admin_owner(handle: &OwnedHandle, allow_trusted_installer: 
     Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing {label}: owner is not {allowed}")))
 }
 
-pub fn verify_handle_admin_or_current_user_owner(
-    handle: &OwnedHandle,
-    allow_trusted_installer: bool,
-    label: &str,
-) -> io::Result<()> {
-    if is_handle_trusted_owner(handle, allow_trusted_installer, true)? {
-        return Ok(());
-    }
-    let allowed = if allow_trusted_installer {
-        "LocalSystem, Administrators, TrustedInstaller, or current user"
-    } else {
-        "LocalSystem, Administrators, or current user"
-    };
-    Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("refusing {label}: owner is not {allowed}")))
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct DaclPolicy {
     pub(crate) allow_trusted_installer: bool,
-    pub(crate) allow_current_user: bool,
     pub(crate) allow_creator_owner_inherit_only: bool,
     pub(crate) allow_untrusted_inherit_only: bool,
     pub(crate) forbidden_mask: u32,
@@ -1138,7 +1083,6 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
         return Err(last_os_error());
     }
 
-    let current_user = if policy.allow_current_user { Some(TokenUserSid::query_current_process()?) } else { None };
     let sid_offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
     let mask_offset = offset_of!(ACCESS_ALLOWED_ACE, Mask);
     for i in 0..size_info.AceCount {
@@ -1212,7 +1156,6 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
                         || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
                         || (allow_creator_owner && IsWellKnownSid(sid, WinCreatorOwnerSid) != 0)
                         || (policy.allow_trusted_installer && is_trusted_installer_sid(sid))
-                        || current_user.as_ref().is_some_and(|u| u.matches_raw(sid))
                 };
                 if !trusted {
                     let scope = if inherit_only { "inherit-only DACL" } else { "DACL" };
@@ -1237,7 +1180,7 @@ pub(crate) fn verify_handle_no_untrusted_dacl_mask(
     Ok(())
 }
 
-pub fn verify_handle_no_untrusted_write_dacl(
+pub fn verify_handle_admin_only_write_dacl(
     handle: &OwnedHandle,
     allow_trusted_installer: bool,
     label: &str,
@@ -1246,7 +1189,6 @@ pub fn verify_handle_no_untrusted_write_dacl(
         handle,
         DaclPolicy {
             allow_trusted_installer,
-            allow_current_user: true,
             allow_creator_owner_inherit_only: true,
             allow_untrusted_inherit_only: false,
             forbidden_mask: WIN_DACL_UNTRUSTED_WRITE_MASK,
@@ -1264,7 +1206,6 @@ pub fn verify_handle_strict_admin_dacl(handle: &OwnedHandle, forbidden_mask: u32
         handle,
         DaclPolicy {
             allow_trusted_installer: false,
-            allow_current_user: false,
             allow_creator_owner_inherit_only: false,
             allow_untrusted_inherit_only: false,
             forbidden_mask,
@@ -2117,14 +2058,26 @@ pub fn open_verified_dir(path: &Path, create_missing: bool, allow_leaf_reparse: 
     unsafe { walk_dir_chain(&target, create_missing, allow_leaf_reparse, 0, false, null(), 0) }
 }
 
-pub fn open_verified_parent_and_leaf(path: &Path, create_missing: bool) -> io::Result<(VerifiedDir, String)> {
+fn open_verified_parent_and_leaf_inner(
+    path: &Path,
+    create_missing: bool,
+    require_admin_ancestors: bool,
+) -> io::Result<(VerifiedDir, String)> {
     let mut parsed = resolve_win_local_path(path, false, true)?;
     let leaf = parsed.components.pop().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no parent directory", path.display()))
     })?;
-    // SAFETY: Passing null `create_sd` uses default NT security inheritance.
-    let parent = unsafe { walk_dir_chain(&parsed, create_missing, true, 0, false, null(), 0) }?;
+    // SAFETY: Passing null `create_sd` uses default NT security inheritance (and `FILE_OPEN` only when `!create_missing`).
+    let parent = unsafe { walk_dir_chain(&parsed, create_missing, true, 0, require_admin_ancestors, null(), 0) }?;
     Ok((parent, leaf))
+}
+
+pub fn open_verified_parent_and_leaf(path: &Path, create_missing: bool) -> io::Result<(VerifiedDir, String)> {
+    open_verified_parent_and_leaf_inner(path, create_missing, false)
+}
+
+pub fn open_verified_parent_and_leaf_strict_admin(path: &Path) -> io::Result<(VerifiedDir, String)> {
+    open_verified_parent_and_leaf_inner(path, false, true)
 }
 
 fn ensure_dir_handle_not_reparse(handle: &OwnedHandle, label: &str) -> io::Result<()> {

@@ -118,7 +118,6 @@ fn verify_handle_acl(handle: &OwnedHandle, acl_check: AclCheck, label: &str) -> 
         handle,
         DaclPolicy {
             allow_trusted_installer: true,
-            allow_current_user: false,
             allow_creator_owner_inherit_only: true,
             allow_untrusted_inherit_only,
             forbidden_mask,
