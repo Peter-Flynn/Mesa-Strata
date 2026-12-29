@@ -819,7 +819,10 @@ mod win_cli {
         RestoreTargetSpec, SourceConfig, SourceTarget, SvcConfig, canonical_file_key, normalize_disk_selector,
         normalize_volume, parse_restore_target, volume_device_path,
     };
-    use strata_svc::daemon::{PersistedScheduleState, ReconcileOutcome, SourceConfigStamp, SuccessRecord};
+    use strata_svc::daemon::{
+        BackupSidecarTarget, PersistedScheduleState, ReconcileOutcome, SourceConfigStamp, SuccessRecord,
+        delete_source_sidecars, persist_backup_sidecars,
+    };
     use strata_svc::ipc::{ADMIN_PIPE_NAME, DriverStatusSnapshot};
     use strata_svc::recovery::export_recovery_bundle;
     use strata_svc::restore::{
@@ -1138,7 +1141,7 @@ mod win_cli {
             bail!("no source {source:?} in {}", config_path.display());
         }
         cfg.save_atomic(config_path)?;
-        strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
+        delete_source_sidecars(&cfg.state_dir, &source);
         eprintln!("Removed source {source:?}.");
         if !notify_service_reload()? {
             update_standalone_schedule_state(&cfg.state_dir, "schedule state cleanup", |latest| {
@@ -1193,7 +1196,7 @@ mod win_cli {
                             "standalone backup for {source}: persisted state invalidated ({outcome:?}); forcing full resync"
                         );
                         if svc_stopped_before {
-                            strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
+                            delete_source_sidecars(&cfg.state_dir, &source);
                         }
                     }
                     (reconciled.cbt, reconciled.partition_cbt, reconciled.last_file_identity)
@@ -1220,7 +1223,9 @@ mod win_cli {
         };
         let cbt_hub = VolumeCbtHub::new();
 
-        let out = match src_cfg.target()? {
+        let target = src_cfg.target()?;
+        let sidecar_target = BackupSidecarTarget::from_prev(target, prev_cbt.as_ref(), &prev_part_cbt);
+        let out = match target {
             SourceTarget::Volume(_) => {
                 backup_volume_source_with(&cfg, &source, &cbt_hub, prev_cbt, &cancel, None, |prepared| {
                     with_direct_session(&conn, Arc::clone(&cancel), |session| {
@@ -1257,14 +1262,7 @@ mod win_cli {
         let svc_stopped = !pipe::pipe_exists(ADMIN_PIPE_NAME);
         let mode = out.mode_str();
         if svc_stopped {
-            if let Some(ext_map) = &out.file_extents {
-                if let Err(e) = ext_map.save_atomic(&cfg.state_dir, &source) {
-                    log::warn!("failed to persist standalone extent map for {source}: {e:#}");
-                    strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
-                }
-            } else {
-                strata_svc::file_cbt::delete_extent_map(&cfg.state_dir, &source);
-            }
+            persist_backup_sidecars(&cfg.state_dir, &source, sidecar_target, &out, |w| log::warn!("{w}"));
             update_standalone_schedule_state(&cfg.state_dir, "standalone schedule state", |latest| {
                 latest.record_success(
                     &source,

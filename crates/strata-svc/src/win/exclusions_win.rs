@@ -26,8 +26,8 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegEnumValueW};
 
 use crate::exclusions::{
-    BUILTIN_VOLUME_EXCLUSIONS, ExclusionSet, SnapshotExclusionRule, parse_files_not_to_snapshot_entry,
-    wildcard_match_ci,
+    BUILTIN_VOLUME_EXCLUSIONS, ExclusionSet, MAX_BUILTIN_EXCLUSION_RANGES, MAX_EXCLUSION_RANGES, SnapshotExclusionRule,
+    parse_files_not_to_snapshot_entry, wildcard_match_ci,
 };
 use crate::file_cbt::{MAX_EXTENT_MAP_ENTRIES, RetrievalExtent, RetrievalExtents};
 use crate::win::{
@@ -36,11 +36,7 @@ use crate::win::{
 };
 
 const MAX_WALK_DEPTH: usize = 64;
-// Bound built-in and optional exclusion extent collection so heavily fragmented files or
-// user-writable directories cannot stall an open VSS snapshot or spike RAM (~16 MiB at 1M ranges).
-const MAX_BUILTIN_EXCLUSION_RANGES: usize = 1_000_000;
 const MAX_EXCLUSION_WALK_ENTRIES: usize = 100_000;
-const MAX_EXCLUSION_RANGES: usize = 1_000_000;
 // 64 KiB, 8-byte aligned for `RETRIEVAL_POINTERS_BUFFER`.
 const RETRIEVAL_BUF_WORDS: usize = 8_192;
 const MAX_PROFILE_SUBKEY_CHARS: usize = 4_096;

@@ -6,6 +6,8 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+#[cfg(any(windows, test))]
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -31,7 +33,9 @@ use thiserror::Error;
 
 use crate::bitmap::BlockMask;
 use crate::daemon::PersistedFileIdentity;
-use crate::exclusions::ExclusionSet;
+#[cfg(any(windows, test))]
+use crate::exclusions::ExclusionMapKey;
+use crate::exclusions::{ExclusionSet, PersistedExclusionMap};
 use crate::file_cbt::{FileDirtyPlan, PersistedExtentMap};
 use crate::ipc::{
     BackupPhase, BackupProgress, LAYOUT_IPC_CHUNK, MAX_LIST_SNAPSHOTS, MAX_LIST_SOURCES, RestoreMode, WReq, WResp,
@@ -236,6 +240,8 @@ pub struct BlockBackupOutcome {
     pub used_cbt: bool,
     pub cbt_state: Option<PersistedCbtState>,
     pub partition_cbt: BTreeMap<String, PersistedCbtState>,
+    pub volume_exclusions: Option<PersistedExclusionMap>,
+    pub partition_exclusions: BTreeMap<String, PersistedExclusionMap>,
     pub file_identity: Option<PersistedFileIdentity>,
     pub file_extents: Option<PersistedExtentMap>,
 }
@@ -1187,6 +1193,8 @@ fn commit_block_outcome<C: Read + Write, D: Read + Write>(
         used_cbt,
         cbt_state: None,
         partition_cbt: BTreeMap::new(),
+        volume_exclusions: None,
+        partition_exclusions: BTreeMap::new(),
         file_identity: None,
         file_extents: None,
     })
@@ -1769,12 +1777,73 @@ fn build_volume_change_map(
 }
 
 #[cfg(any(windows, test))]
+fn fail_closed_change_map(change_map: &mut ChangeMap) {
+    if let Some(allocated) = change_map.allocated_blocks.take() {
+        change_map.dirty_blocks = allocated;
+    }
+    change_map.full_resync = true;
+}
+
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn apply_exclusion_cbt_diff(
+    label: &str,
+    state_dir: &Path,
+    key: ExclusionMapKey<'_>,
+    prev_cbt: Option<&PersistedCbtState>,
+    curr_exclusions: &ExclusionSet,
+    logical_size: u64,
+    block_size: u32,
+    change_map: &mut ChangeMap,
+) {
+    if change_map.full_resync {
+        return;
+    }
+    let Some(pcbt) = prev_cbt else {
+        log::warn!("{label}: missing prior CBT cursor for exclusion diff; falling back to full resync");
+        fail_closed_change_map(change_map);
+        return;
+    };
+    if !pcbt.has_exclusions {
+        if !curr_exclusions.is_empty() {
+            ExclusionSet::empty().mark_symmetric_diff_blocks(curr_exclusions, block_size, &mut change_map.dirty_blocks);
+        }
+        return;
+    }
+    let prev_map = match PersistedExclusionMap::load(state_dir, key) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            log::warn!("{label}: prior exclusion map missing; falling back to full resync");
+            fail_closed_change_map(change_map);
+            return;
+        }
+        Err(e) => {
+            log::warn!("{label}: prior exclusion map unreadable ({e:#}); falling back to full resync");
+            fail_closed_change_map(change_map);
+            return;
+        }
+    };
+    if pcbt.head_snapshot.as_deref() != Some(prev_map.head_snapshot.as_str())
+        || pcbt.continuity_id != prev_map.continuity_id
+        || prev_map.logical_size != logical_size
+    {
+        log::warn!(
+            "{label}: prior exclusion map mismatched with committed snapshot or volume size; falling back to full resync"
+        );
+        fail_closed_change_map(change_map);
+        return;
+    }
+    prev_map.exclusions.mark_symmetric_diff_blocks(curr_exclusions, block_size, &mut change_map.dirty_blocks);
+}
+
+#[cfg(any(windows, test))]
 fn commit_volume_cbt_lease(
     label: &str,
     lease: crate::cbt_hub::CaptureLease,
     expected_size: u64,
     server_gen: u64,
     snapshot: &str,
+    has_exclusions: bool,
 ) -> Option<PersistedCbtState> {
     if lease.volume_size_bytes() != expected_size {
         log::warn!(
@@ -1783,7 +1852,10 @@ fn commit_volume_cbt_lease(
         );
         return None;
     }
-    lease.commit(server_gen, snapshot)
+    lease.commit(server_gen, snapshot).map(|mut cbt| {
+        cbt.has_exclusions = has_exclusions;
+        cbt
+    })
 }
 
 #[cfg(windows)]
@@ -1813,8 +1885,8 @@ mod win_backup {
 
     use super::{
         BlockBackupOutcome, ClientAuth, DynPipe, NetSession, PlannedPartitionBackup, ProgressCallback,
-        build_volume_change_map, commit_volume_cbt_lease, emit_phase, run_planned_block_backup,
-        run_planned_disk_backup, run_planned_file_backup,
+        apply_exclusion_cbt_diff, build_volume_change_map, commit_volume_cbt_lease, emit_phase,
+        run_planned_block_backup, run_planned_disk_backup, run_planned_file_backup,
     };
     use crate::bitmap::BlockMask;
     use crate::cbt_hub::{SubscriberId, VolumeCbtHub};
@@ -1822,7 +1894,7 @@ mod win_backup {
         DiskSelector, SourceTarget, SvcConfig, normalize_volume, parse_disk_selector, volume_drive_letter,
     };
     use crate::daemon::PersistedFileIdentity;
-    use crate::exclusions::ExclusionSet;
+    use crate::exclusions::{ExclusionMapKey, ExclusionSet, PersistedExclusionMap};
     use crate::file_cbt::{
         FileDirtyPlan, PersistedExtentMap, RetrievalExtents, build_allocated_file_mask,
         intersect_extents_with_dirty_bitmap,
@@ -2223,12 +2295,22 @@ mod win_backup {
             };
             check_cancel()?;
             let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
-            let change_map = build_volume_change_map(
+            let mut change_map = build_volume_change_map(
                 &format!("source {source_name}"),
                 lease.as_ref(),
                 allocated,
                 geom.logical_size,
                 block_size,
+            );
+            apply_exclusion_cbt_diff(
+                &format!("source {source_name}"),
+                &cfg.state_dir,
+                ExclusionMapKey::Volume { source: source_name },
+                prev_cbt.as_ref(),
+                &exclusions,
+                geom.logical_size,
+                block_size,
+                &mut change_map,
             );
             (geom.logical_size, PreparedVolumeSource::Vss(layout), change_map, exclusions)
         } else {
@@ -2252,6 +2334,8 @@ mod win_backup {
             )
         };
         let expected_cbt = if change_map.full_resync { None } else { prev_cbt };
+        let has_exclusions = !exclusions.is_empty();
+        let persisted_exclusions = (lease.is_some() && has_exclusions).then(|| exclusions.clone());
 
         let prepared = PreparedVolumeBackup {
             source_name: source_name.to_string(),
@@ -2277,8 +2361,19 @@ mod win_backup {
                 logical_size,
                 outcome.server_gen,
                 &outcome.snapshot,
+                has_exclusions,
             )
         });
+        if let (Some(cbt_st), Some(exclusions)) = (&outcome.cbt_state, persisted_exclusions)
+            && let Some(snap) = cbt_st.head_snapshot.as_ref()
+        {
+            outcome.volume_exclusions = Some(PersistedExclusionMap {
+                head_snapshot: snap.clone(),
+                continuity_id: cbt_st.continuity_id,
+                logical_size,
+                exclusions,
+            });
+        }
 
         // Non-cancellable completion so VSS writers receive `BackupComplete` after commit; any
         // non-fatal teardown warning is logged rather than failing an already-committed backup.
@@ -2823,6 +2918,7 @@ mod win_backup {
         let mut plans = Vec::with_capacity(probed.layout.partitions.len());
         let mut sources = BTreeMap::new();
         let mut part_lengths = BTreeMap::new();
+        let mut part_exclusions = BTreeMap::new();
 
         for part in probed.layout.partitions.iter().filter(|p| p.role.has_backup_data()) {
             check_cancel()?;
@@ -2864,13 +2960,26 @@ mod win_backup {
                     ExclusionSet::empty()
                 };
                 let allocated = vol_layout.take_allocated_mask().context("volume layout missing allocated mask")?;
-                let change_map = build_volume_change_map(
+                let mut change_map = build_volume_change_map(
                     &format!("partition {}", part.part_name),
                     part_leases.get(&part.part_name),
                     allocated,
                     geom.logical_size,
                     block_size,
                 );
+                apply_exclusion_cbt_diff(
+                    &format!("disk {source_name} partition {}", part.part_name),
+                    &cfg.state_dir,
+                    ExclusionMapKey::DiskPartition { source: source_name, part: &part.part_name },
+                    prev_partition_cbt.get(&part.part_name),
+                    &exclusions,
+                    geom.logical_size,
+                    block_size,
+                    &mut change_map,
+                );
+                if part_leases.contains_key(&part.part_name) && !exclusions.is_empty() {
+                    part_exclusions.insert(part.part_name.clone(), exclusions.clone());
+                }
                 let expected_cbt =
                     if change_map.full_resync { None } else { prev_partition_cbt.get(&part.part_name).cloned() };
 
@@ -2932,6 +3041,7 @@ mod win_backup {
         };
 
         let mut committed_cbt = BTreeMap::new();
+        let mut committed_exclusions = BTreeMap::new();
         for (part_name, lease) in part_leases {
             let Some(&expected_size) = part_lengths.get(&part_name) else {
                 log::warn!(
@@ -2939,17 +3049,32 @@ mod win_backup {
                 );
                 continue;
             };
+            let excl = part_exclusions.remove(&part_name);
+            let has_exclusions = excl.is_some();
             if let Some(cbt) = commit_volume_cbt_lease(
                 &format!("disk {source_name} partition {part_name}"),
                 lease,
                 expected_size,
                 outcome.server_gen,
                 &outcome.snapshot,
+                has_exclusions,
             ) {
+                if let (Some(exclusions), Some(snap)) = (excl, cbt.head_snapshot.as_ref()) {
+                    committed_exclusions.insert(
+                        part_name.clone(),
+                        PersistedExclusionMap {
+                            head_snapshot: snap.clone(),
+                            continuity_id: cbt.continuity_id,
+                            logical_size: expected_size,
+                            exclusions,
+                        },
+                    );
+                }
                 committed_cbt.insert(part_name, cbt);
             }
         }
         outcome.partition_cbt = committed_cbt;
+        outcome.partition_exclusions = committed_exclusions;
 
         if let Some(snapshot) = vss_snap
             && let Err(e) = snapshot.complete()
@@ -3004,6 +3129,7 @@ mod tests {
             server_gen,
             head_snapshot: head_snapshot.map(str::to_string),
             next_epoch_id: 2,
+            has_exclusions: false,
         }
     }
 
@@ -4322,12 +4448,15 @@ mod tests {
             super::build_volume_change_map("data", Some(&lease1), BlockMask::all_set(8), 8 * u64::from(bs), bs)
                 .full_resync
         );
-        assert!(super::commit_volume_cbt_lease("data", lease1, 8 * u64::from(bs), 1, "strata-test-g1").is_none());
+        assert!(
+            super::commit_volume_cbt_lease("data", lease1, 8 * u64::from(bs), 1, "strata-test-g1", false).is_none()
+        );
 
         let lease2 = hub.prepare_epoch_capture(vol, sub.clone(), meta(2, 8), None, None);
         assert!(lease2.full_resync());
-        let cbt2 = super::commit_volume_cbt_lease("data", lease2, 8 * u64::from(bs), 2, "strata-test-g2").unwrap();
-        assert_eq!((cbt2.server_gen, cbt2.next_epoch_id), (2, 3));
+        let cbt2 =
+            super::commit_volume_cbt_lease("data", lease2, 8 * u64::from(bs), 2, "strata-test-g2", true).unwrap();
+        assert_eq!((cbt2.server_gen, cbt2.next_epoch_id, cbt2.has_exclusions), (2, 3, true));
 
         let mut dirty = BlockMask::empty(8);
         dirty.set(1);
@@ -4341,7 +4470,9 @@ mod tests {
             super::build_volume_change_map("data", Some(&lease3), BlockMask::all_set(12), 12 * u64::from(bs), bs)
                 .full_resync
         );
-        assert!(super::commit_volume_cbt_lease("data", lease3, 12 * u64::from(bs), 3, "strata-test-g3").is_none());
+        assert!(
+            super::commit_volume_cbt_lease("data", lease3, 12 * u64::from(bs), 3, "strata-test-g3", false).is_none()
+        );
 
         let lease4 = hub.prepare_epoch_capture(vol, sub, meta(4, 12), Some(BlockMask::empty(12)), None);
         assert!(lease4.full_resync());
@@ -4583,5 +4714,227 @@ mod tests {
 
         drop(sess);
         child.join().unwrap();
+    }
+
+    #[test]
+    fn cbt_exclusion_symmetric_diff_recovers_unexcluded_data_and_fails_closed() {
+        use crate::exclusions::{ExclusionMapKey, PersistedExclusionMap, exclusion_map_path};
+
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let tmp = std::env::temp_dir().join(format!("strata-cbt-excl-diff-{}", hex::encode(rnd)));
+        let store_dir = tmp.join("store");
+        let state_dir = tmp.join("state");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let bs = 65_536u32;
+        let bs_u = bs as usize;
+        let bs_u64 = u64::from(bs);
+        let n_blocks = 16u64;
+        let logical_size = n_blocks * bs_u64;
+        let geom = BlockGeometry { size_bytes: logical_size, block_size: bs };
+
+        let mut image = vec![0u8; logical_size as usize];
+        for blk in 0..n_blocks as usize {
+            image[blk * bs_u..(blk + 1) * bs_u].fill((0x10 + blk) as u8);
+        }
+        let allocated = BlockMask::all_set(n_blocks);
+
+        // Gen 1 excludes block 1 (FullSkip), 4 KiB..16 KiB inside block 3 (partial), and block 5 (static).
+        let excl1 = ExclusionSet::from_ranges(
+            [bs_u64..(2 * bs_u64), (3 * bs_u64 + 4_096)..(3 * bs_u64 + 16_384), (5 * bs_u64)..(6 * bs_u64)],
+            logical_size,
+        );
+
+        let controls = Arc::new(FakeWorkerControls::default());
+        let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, c_data) = MemoryPipeEnd::pair(4 * 1024 * 1024);
+        let server_ctrl = Arc::clone(&controls);
+        let server_dir = store_dir.clone();
+        let server = std::thread::spawn(move || run_fake_worker_server(c_ctl, c_data, server_dir, server_ctrl));
+        let mut sess = connect_test_session(p_ctl, p_data);
+
+        let out1 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            ChangeMap { dirty_blocks: allocated.clone(), allocated_blocks: None, full_resync: true },
+            excl1.clone(),
+            None,
+            bs_u64,
+            None,
+            |mask, excl| Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::new(Mutex::new(Vec::new())))),
+        )
+        .unwrap();
+        assert!(!out1.used_cbt);
+
+        let mut prev_cbt = cbt_cursor_for(out1.server_gen, Some(&out1.snapshot));
+        prev_cbt.has_exclusions = true;
+        let key = ExclusionMapKey::Volume { source: "data" };
+        let map1 = PersistedExclusionMap {
+            head_snapshot: out1.snapshot.clone(),
+            continuity_id: prev_cbt.continuity_id,
+            logical_size,
+            exclusions: excl1,
+        };
+        map1.save_atomic(&state_dir, key).unwrap();
+
+        // Gen 2: zero driver dirty bits, while block 1 leaves exclusions (same-volume rename out of %TEMP%),
+        // block 3's partial exclusion clears (hardlink added), block 7 enters FullSkip exclusions without
+        // data-cluster writes, and block 5 stays excluded unchanged.
+        let excl2 = ExclusionSet::from_ranges([(5 * bs_u64)..(6 * bs_u64), (7 * bs_u64)..(8 * bs_u64)], logical_size);
+        let mut cm2 = ChangeMap {
+            dirty_blocks: BlockMask::empty(n_blocks),
+            allocated_blocks: Some(allocated.clone()),
+            full_resync: false,
+        };
+        super::apply_exclusion_cbt_diff(
+            "source data",
+            &state_dir,
+            key,
+            Some(&prev_cbt),
+            &excl2,
+            logical_size,
+            bs,
+            &mut cm2,
+        );
+        assert!(!cm2.full_resync);
+        assert_eq!(cm2.dirty_blocks.iter_set().collect::<Vec<_>>(), vec![1, 3, 7]);
+
+        let reads2 = Arc::new(Mutex::new(Vec::new()));
+        let out2 = run_planned_block_backup(
+            &mut sess,
+            "data",
+            geom,
+            Some(900),
+            cm2,
+            excl2.clone(),
+            Some(&prev_cbt),
+            256 * 1024,
+            None,
+            |mask, excl| Ok(CountingMaskedSource::new(&image, bs, mask, excl, Arc::clone(&reads2))),
+        )
+        .unwrap();
+        assert!(out2.used_cbt);
+        assert_eq!(*reads2.lock().unwrap(), vec![1, 3]);
+        assert_eq!((out2.stats.blocks_sent, out2.stats.blocks_discarded), (2, 1));
+
+        let restore_path = tmp.join("restore.img");
+        let no_cancel = Arc::new(AtomicBool::new(false));
+        let mut target = FileRestoreTarget::new(&restore_path, Arc::clone(&no_cancel));
+        run_block_restore(&mut sess, "data", &out2.snapshot, &mut target, false, true, false, &no_cancel).unwrap();
+        let restored = std::fs::read(&restore_path).unwrap();
+        assert_eq!(restored, expected_masked_image(&image, &allocated, &excl2, bs));
+        assert!(restored[bs_u..2 * bs_u].iter().all(|&b| b == 0x11));
+        assert!(restored[(3 * bs_u + 4_096)..(3 * bs_u + 16_384)].iter().all(|&b| b == 0x13));
+        assert!(restored[5 * bs_u..6 * bs_u].iter().all(|&b| b == 0));
+        assert!(restored[7 * bs_u..8 * bs_u].iter().all(|&b| b == 0));
+
+        // Fail-closed checks: head_snapshot, continuity_id, logical_size, corrupt checksum, and missing sidecar.
+        let fresh_cm = || ChangeMap {
+            dirty_blocks: BlockMask::empty(n_blocks),
+            allocated_blocks: Some(allocated.clone()),
+            full_resync: false,
+        };
+
+        let mut wrong_snap = prev_cbt.clone();
+        wrong_snap.head_snapshot = Some("strata-20261220T010000Z-g999".into());
+        let mut cm = fresh_cm();
+        super::apply_exclusion_cbt_diff(
+            "source data",
+            &state_dir,
+            key,
+            Some(&wrong_snap),
+            &excl2,
+            logical_size,
+            bs,
+            &mut cm,
+        );
+        assert!(cm.full_resync && cm.allocated_blocks.is_none() && cm.dirty_blocks == allocated);
+
+        let mut wrong_cont = prev_cbt.clone();
+        wrong_cont.continuity_id = [0x99; 16];
+        let mut cm = fresh_cm();
+        super::apply_exclusion_cbt_diff(
+            "source data",
+            &state_dir,
+            key,
+            Some(&wrong_cont),
+            &excl2,
+            logical_size,
+            bs,
+            &mut cm,
+        );
+        assert!(cm.full_resync);
+
+        let mut cm = fresh_cm();
+        super::apply_exclusion_cbt_diff(
+            "source data",
+            &state_dir,
+            key,
+            Some(&prev_cbt),
+            &excl2,
+            logical_size + bs_u64,
+            bs,
+            &mut cm,
+        );
+        assert!(cm.full_resync);
+
+        let sidecar_path = exclusion_map_path(&state_dir, key).unwrap();
+        let mut tampered = std::fs::read(&sidecar_path).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        std::fs::write(&sidecar_path, tampered).unwrap();
+        let mut cm = fresh_cm();
+        super::apply_exclusion_cbt_diff(
+            "source data",
+            &state_dir,
+            key,
+            Some(&prev_cbt),
+            &excl2,
+            logical_size,
+            bs,
+            &mut cm,
+        );
+        assert!(cm.full_resync);
+
+        std::fs::remove_file(&sidecar_path).unwrap();
+        let mut cm = fresh_cm();
+        super::apply_exclusion_cbt_diff(
+            "source data",
+            &state_dir,
+            key,
+            Some(&prev_cbt),
+            &excl2,
+            logical_size,
+            bs,
+            &mut cm,
+        );
+        assert!(cm.full_resync);
+
+        // `has_exclusions: false` incurs zero sidecar I/O (even against a nonexistent state dir)
+        // while still marking any newly added exclusions dirty.
+        let mut no_excl_cbt = prev_cbt;
+        no_excl_cbt.has_exclusions = false;
+        let missing_dir = tmp.join("does-not-exist");
+        let mut cm = fresh_cm();
+        super::apply_exclusion_cbt_diff(
+            "source data",
+            &missing_dir,
+            key,
+            Some(&no_excl_cbt),
+            &excl2,
+            logical_size,
+            bs,
+            &mut cm,
+        );
+        assert!(!cm.full_resync);
+        assert_eq!(cm.dirty_blocks.iter_set().collect::<Vec<_>>(), vec![5, 7]);
+
+        drop(sess);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

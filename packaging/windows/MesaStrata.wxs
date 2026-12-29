@@ -45,6 +45,15 @@
                            TerminateProcess="0"
                            RebootPrompt="no" />
 
+    <!-- Default util:CloseApplication runs Before="InstallFiles", which is after both
+         MajorUpgrade's RemoveExistingProducts (After="InstallInitialize") and uninstall's
+         RemoveFiles; override here so strata-ui.exe closes first on upgrades and uninstalls. -->
+    <InstallExecuteSequence>
+      <Custom Action="override Wix4CloseApplications_$(sys.BUILDARCHSHORT)"
+              Before="RemoveExistingProducts"
+              Condition="VersionNT &gt; 400" />
+    </InstallExecuteSequence>
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Strata">
         <Directory Id="ScriptsFolder" Name="scripts" />

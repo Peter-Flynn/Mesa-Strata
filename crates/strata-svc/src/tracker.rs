@@ -13,6 +13,7 @@ pub struct PersistedCbtState {
     pub head_snapshot: Option<String>,
     #[serde(default)]
     pub next_epoch_id: u64,
+    pub has_exclusions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -22,7 +22,7 @@ use crate::cbt_hub::VolumeCbtHub;
 use crate::config::atomic_write_bytes;
 #[cfg(any(not(windows), test))]
 use crate::config::read_bounded_bytes;
-use crate::config::{MAX_CONFIG_BYTES, SourceConfig, SvcConfig};
+use crate::config::{MAX_CONFIG_BYTES, SourceConfig, SourceTarget, SvcConfig};
 use crate::ipc::{
     ActivityEvent, ActivityLevel, BackupDoneInfo, BackupProgress, CliReq, CliResp, DriverSummary, DriverVolumeInfo,
     MODE_MAX, NAME_MAX, SNAP_MAX, SUMMARY_MAX, ServiceSummary, SourceRunState, SourceStatus, VOLUME_MAX,
@@ -1055,11 +1055,95 @@ impl DriverStatusCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupSidecarTarget {
+    Volume { prev_had_cbt: bool, prev_had_exclusions: bool },
+    Disk { prev_had_cbt: bool, prev_had_exclusions: bool },
+    File,
+}
+
+impl BackupSidecarTarget {
+    pub fn from_prev(
+        target: SourceTarget<'_>,
+        prev_cbt: Option<&PersistedCbtState>,
+        prev_partition_cbt: &BTreeMap<String, PersistedCbtState>,
+    ) -> Self {
+        match target {
+            SourceTarget::Volume(_) => Self::Volume {
+                prev_had_cbt: prev_cbt.is_some(),
+                prev_had_exclusions: prev_cbt.is_some_and(|c| c.has_exclusions),
+            },
+            SourceTarget::Disk(_) => Self::Disk {
+                prev_had_cbt: !prev_partition_cbt.is_empty(),
+                prev_had_exclusions: prev_partition_cbt.values().any(|c| c.has_exclusions),
+            },
+            SourceTarget::File(_) => Self::File,
+        }
+    }
+}
+
+pub fn delete_source_sidecars(state_dir: &Path, source: &str) {
+    crate::file_cbt::delete_extent_map(state_dir, source);
+    crate::exclusions::delete_source_exclusion_maps(state_dir, source);
+}
+
+// Persist extent/exclusion sidecars strictly BEFORE `schedule.json` so a crash between the two
+// leaves a snapshot-head mismatch and fails closed to full resync on the next run.
+pub fn persist_backup_sidecars(
+    state_dir: &Path,
+    source: &str,
+    target: BackupSidecarTarget,
+    out: &BlockBackupOutcome,
+    mut warn: impl FnMut(&str),
+) {
+    match target {
+        BackupSidecarTarget::Volume { prev_had_cbt, prev_had_exclusions } => {
+            let key = crate::exclusions::ExclusionMapKey::Volume { source };
+            if let Some(map) = out.volume_exclusions.as_ref() {
+                if let Err(e) = map.save_atomic(state_dir, key) {
+                    warn(&format!("failed to persist exclusion map for '{source}': {e:#}"));
+                    crate::exclusions::delete_exclusion_map(state_dir, key);
+                }
+            } else if prev_had_exclusions || (!prev_had_cbt && out.cbt_state.is_some()) {
+                crate::exclusions::delete_exclusion_map(state_dir, key);
+            }
+        }
+        BackupSidecarTarget::Disk { prev_had_cbt, prev_had_exclusions } => {
+            for (part, map) in &out.partition_exclusions {
+                let key = crate::exclusions::ExclusionMapKey::DiskPartition { source, part };
+                if let Err(e) = map.save_atomic(state_dir, key) {
+                    warn(&format!("failed to persist exclusion map for '{source}' partition '{part}': {e:#}"));
+                    crate::exclusions::delete_exclusion_map(state_dir, key);
+                }
+            }
+            if !out.partition_exclusions.is_empty()
+                || prev_had_exclusions
+                || (!prev_had_cbt && !out.partition_cbt.is_empty())
+            {
+                crate::exclusions::prune_disk_exclusion_maps(state_dir, source, |part| {
+                    out.partition_exclusions.contains_key(part)
+                });
+            }
+        }
+        BackupSidecarTarget::File => {
+            if let Some(ext) = out.file_extents.as_ref() {
+                if let Err(e) = ext.save_atomic(state_dir, source) {
+                    warn(&format!("failed to persist extent map for '{source}': {e:#}"));
+                    crate::file_cbt::delete_extent_map(state_dir, source);
+                }
+            } else {
+                crate::file_cbt::delete_extent_map(state_dir, source);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub use win_daemon::run_daemon;
 
 #[cfg(windows)]
 mod win_daemon {
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
@@ -1072,14 +1156,14 @@ mod win_daemon {
     use strata_proto::names::unix_now;
 
     use super::{
-        BeginRunError, DaemonOps, DriverStatusCache, PersistedScheduleState, ServiceState, StatusOps, SuccessRecord,
-        dispatch_cli_request, dispatch_status_request, prepare_reload_persisted, summarize_driver_volumes,
+        BackupSidecarTarget, BeginRunError, DaemonOps, DriverStatusCache, PersistedScheduleState, ServiceState,
+        StatusOps, SuccessRecord, delete_source_sidecars, dispatch_cli_request, dispatch_status_request,
+        persist_backup_sidecars, prepare_reload_persisted, summarize_driver_volumes,
     };
     use crate::backup::{BlockBackupOutcome, ClientAuth, DynPipe, NetSession, ServerBusyError};
     use crate::cbt_hub::VolumeCbtHub;
     use crate::cbt_ioctl::{driver_state_str, format_boot_id, format_driver_flags};
     use crate::config::{SourceTarget, SvcConfig};
-    use crate::file_cbt::delete_extent_map;
     use crate::ipc::{
         ADMIN_PIPE_NAME, ActivityEvent, ActivityLevel, BackupProgress, CliReq, CliResp, DriverSummary,
         DriverVolumeInfo, STATUS_PIPE_NAME, SUMMARY_MAX, ServiceSummary, SourceStatus, recv_msg, send_msg,
@@ -1108,12 +1192,12 @@ mod win_daemon {
         schedule_unreadable: bool,
     }
 
-    fn delete_extent_map_in_dirs(primary: &Path, secondary: Option<&Path>, source: &str) {
-        delete_extent_map(primary, source);
+    fn delete_source_sidecars_in_dirs(primary: &Path, secondary: Option<&Path>, source: &str) {
+        delete_source_sidecars(primary, source);
         if let Some(dir) = secondary
             && dir != primary
         {
-            delete_extent_map(dir, source);
+            delete_source_sidecars(dir, source);
         }
     }
 
@@ -1156,7 +1240,7 @@ mod win_daemon {
                         .then(|| rt.state.config().map(|c| c.state_dir.clone()))
                 };
                 if let Some(cur_dir) = stale_cur_dir {
-                    delete_extent_map_in_dirs(&self.state_dir, cur_dir.as_deref(), &self.source);
+                    delete_source_sidecars_in_dirs(&self.state_dir, cur_dir.as_deref(), &self.source);
                 }
                 let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 rt.state.finish_cancelled(&self.source, self.run_identity, unix_now());
@@ -1172,8 +1256,9 @@ mod win_daemon {
         inner: Mutex<RuntimeInner>,
         // Serializes `reload_config` (lock order: `reload_lock` -> `persist_lock` -> `inner`).
         reload_lock: Mutex<()>,
-        // Serializes `extents-*.bin` and `schedule.json` atomic saves (lock order: `persist_lock` -> `inner`)
-        // so concurrent completions/reloads cannot overwrite a newer state snapshot with an older one.
+        // Serializes `extents-*.bin`, `exclusions.*.bin`, and `schedule.json` atomic saves
+        // (lock order: `persist_lock` -> `inner`) so concurrent completions/reloads cannot
+        // overwrite a newer state snapshot with an older one.
         persist_lock: Mutex<()>,
         topology_cache: DriverTopologyCache,
         driver_cache: DriverStatusCache,
@@ -1249,7 +1334,7 @@ mod win_daemon {
                 rt.state.set_progress(source, run_identity, progress);
             };
             let target = cfg_snap.source(source)?.target()?;
-            let is_file_source = matches!(target, SourceTarget::File(_));
+            let sidecar_target = BackupSidecarTarget::from_prev(target, prev_cbt.as_ref(), &prev_partition_cbt);
             let res = match target {
                 SourceTarget::Volume(_) => crate::backup::backup_volume_source(
                     &cfg_snap,
@@ -1299,18 +1384,9 @@ mod win_daemon {
                             (matched, state_dir, cur_dir)
                         };
                         if matched {
-                            // Persist `extents-<source>.bin` strictly BEFORE `schedule.json` so a
-                            // crash between the two leaves a snapshot-head mismatch and fails closed.
-                            if let Some(ext) = out.file_extents.as_ref() {
-                                if let Err(e) = ext.save_atomic(&state_dir, source) {
-                                    self.logger.warn(&format!("failed to persist extent map for '{source}': {e:#}"));
-                                    delete_extent_map(&state_dir, source);
-                                }
-                            } else if is_file_source {
-                                delete_extent_map(&state_dir, source);
-                            }
+                            persist_backup_sidecars(&state_dir, source, sidecar_target, &out, |w| self.logger.warn(w));
                         } else {
-                            delete_extent_map_in_dirs(&cfg_snap.state_dir, cur_dir.as_deref(), source);
+                            delete_source_sidecars_in_dirs(&cfg_snap.state_dir, cur_dir.as_deref(), source);
                         }
                         let save = {
                             let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1368,7 +1444,7 @@ mod win_daemon {
                                 .then(|| rt.state.config().map(|c| c.state_dir.clone()))
                         };
                         if let Some(cur_dir) = stale_cur_dir {
-                            delete_extent_map_in_dirs(&cfg_snap.state_dir, cur_dir.as_deref(), source);
+                            delete_source_sidecars_in_dirs(&cfg_snap.state_dir, cur_dir.as_deref(), source);
                         }
                         let mut rt = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         if cancelled {
@@ -1508,12 +1584,18 @@ mod win_daemon {
                     (old_dir, old_names, inv, save_state)
                 };
                 if inv.server_changed {
-                    for src in old_source_names.iter().chain(new_source_names.iter()) {
-                        delete_extent_map_in_dirs(&new_state_dir, old_state_dir.as_deref(), src);
+                    let all_sources: BTreeSet<&str> = old_source_names
+                        .iter()
+                        .chain(new_source_names.iter())
+                        .chain(inv.invalidated_sources.iter())
+                        .map(String::as_str)
+                        .collect();
+                    for src in all_sources {
+                        delete_source_sidecars_in_dirs(&new_state_dir, old_state_dir.as_deref(), src);
                     }
                 } else {
                     for src in &inv.invalidated_sources {
-                        delete_extent_map_in_dirs(&new_state_dir, old_state_dir.as_deref(), src);
+                        delete_source_sidecars_in_dirs(&new_state_dir, old_state_dir.as_deref(), src);
                     }
                 }
                 if let Some(st) = save_state
@@ -1756,7 +1838,7 @@ mod win_daemon {
                 let (mut st, invalidated) = ServiceState::with_persisted_reconciled(cfg, &persisted, now)?;
                 if !unreadable && !invalidated.is_empty() {
                     for src in &invalidated {
-                        delete_extent_map(&state_dir, src);
+                        delete_source_sidecars(&state_dir, src);
                     }
                     if let Err(e) = st.persisted_state().save_atomic(&state_dir) {
                         logger.warn(&format!("failed to persist reconciled schedule state on startup: {e:#}"));
@@ -2021,6 +2103,7 @@ mod tests {
             server_gen: 3,
             head_snapshot: Some("strata-20261220T010000Z-g3".into()),
             next_epoch_id: 4,
+            has_exclusions: false,
         };
 
         // Start a run on "sys" (C:\), then concurrently reconfigure "sys" to F:\ via reload_config.
@@ -2217,6 +2300,7 @@ mod tests {
             server_gen: 4,
             head_snapshot: Some("strata-20261220T050000Z-g4".into()),
             next_epoch_id: 5,
+            has_exclusions: true,
         };
         st.record_success(
             "sys",
@@ -2276,6 +2360,13 @@ mod tests {
         assert_eq!(vm.persisted.last_file_identity, Some(file_id));
         assert_eq!(restarted.due_sources(20_220), vec!["data"]);
         assert_eq!(restarted.due_sources(21_100), vec!["data", "sys"]);
+
+        // `hasExclusions` is required in PersistedCbtState (no legacy fallback default).
+        let raw_sched = std::fs::read_to_string(state_dir.join(SCHEDULE_STATE_FILE)).unwrap();
+        assert!(raw_sched.contains("\"hasExclusions\": true"));
+        let stripped = raw_sched.replace(",\n        \"hasExclusions\": true", "");
+        assert_ne!(stripped, raw_sched);
+        assert!(serde_json::from_str::<PersistedScheduleState>(&stripped).is_err());
 
         // Reloading config with a different volume/disk/file target resets full persisted state
         // and sets added_at_unix = Some(now_unix) so retargeted sources wait for interval + jitter.
@@ -2435,6 +2526,8 @@ mod tests {
                     used_cbt: true,
                     cbt_state: None,
                     partition_cbt: BTreeMap::new(),
+                    volume_exclusions: None,
+                    partition_exclusions: BTreeMap::new(),
                     file_identity: None,
                     file_extents: None,
                 })
@@ -2742,6 +2835,7 @@ mod tests {
             server_gen: 7,
             head_snapshot: Some("strata-20261220T050000Z-g7".into()),
             next_epoch_id: 8,
+            has_exclusions: false,
         };
         let part_cbt = BTreeMap::from([("p3_os".to_string(), cbt.clone())]);
         let file_id =
@@ -2990,5 +3084,119 @@ mod tests {
         cancel.store(true, Ordering::Release);
         cache.wake_all();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn persist_backup_sidecars_saves_prunes_and_preserves_siblings() {
+        use crate::exclusions::{ExclusionMapKey, ExclusionSet, PersistedExclusionMap, exclusion_map_path};
+
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let state_dir = std::env::temp_dir().join(format!("strata-sidecar-test-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let mk_map = |snap: &str, start: u64, end: u64| PersistedExclusionMap {
+            head_snapshot: snap.into(),
+            continuity_id: [0x33; 16],
+            logical_size: 1_048_576,
+            exclusions: ExclusionSet::from_ranges(std::iter::once(start..end), 1_048_576),
+        };
+        let empty_out = || BlockBackupOutcome {
+            snapshot: "strata-20261220T010000Z-g1".into(),
+            server_gen: 1,
+            in_progress: false,
+            stats: ResyncStats::default(),
+            used_cbt: true,
+            cbt_state: None,
+            partition_cbt: BTreeMap::new(),
+            volume_exclusions: None,
+            partition_exclusions: BTreeMap::new(),
+            file_identity: None,
+            file_extents: None,
+        };
+
+        // Volume source `win-p1` and Disk source `win` partition `p1` use disjoint filenames.
+        let mut vol_out = empty_out();
+        vol_out.volume_exclusions = Some(mk_map("snap-v1", 0, 65_536));
+        let mut warnings = Vec::new();
+        persist_backup_sidecars(
+            &state_dir,
+            "win-p1",
+            BackupSidecarTarget::Volume { prev_had_cbt: false, prev_had_exclusions: false },
+            &vol_out,
+            |w| warnings.push(w.to_string()),
+        );
+        assert!(warnings.is_empty());
+
+        let mut disk_out = empty_out();
+        disk_out.partition_exclusions.insert("p1".into(), mk_map("snap-d1", 65_536, 131_072));
+        disk_out.partition_exclusions.insert("p2".into(), mk_map("snap-d1", 131_072, 196_608));
+        persist_backup_sidecars(
+            &state_dir,
+            "win",
+            BackupSidecarTarget::Disk { prev_had_cbt: false, prev_had_exclusions: false },
+            &disk_out,
+            |w| warnings.push(w.to_string()),
+        );
+        assert!(warnings.is_empty());
+
+        let vol_key = ExclusionMapKey::Volume { source: "win-p1" };
+        let disk_p1 = ExclusionMapKey::DiskPartition { source: "win", part: "p1" };
+        let disk_p2 = ExclusionMapKey::DiskPartition { source: "win", part: "p2" };
+        assert_ne!(exclusion_map_path(&state_dir, vol_key).unwrap(), exclusion_map_path(&state_dir, disk_p1).unwrap());
+        assert_eq!(PersistedExclusionMap::load(&state_dir, vol_key).unwrap().unwrap().head_snapshot, "snap-v1");
+        assert_eq!(PersistedExclusionMap::load(&state_dir, disk_p1).unwrap().unwrap().head_snapshot, "snap-d1");
+        assert_eq!(PersistedExclusionMap::load(&state_dir, disk_p2).unwrap().unwrap().head_snapshot, "snap-d1");
+
+        // Next disk backup drops p2 exclusions -> p2 sidecar is pruned while p1 and sibling `win-p1` remain.
+        let mut disk_out2 = empty_out();
+        disk_out2.partition_exclusions.insert("p1".into(), mk_map("snap-d2", 65_536, 131_072));
+        persist_backup_sidecars(
+            &state_dir,
+            "win",
+            BackupSidecarTarget::Disk { prev_had_cbt: true, prev_had_exclusions: true },
+            &disk_out2,
+            |w| warnings.push(w.to_string()),
+        );
+        assert_eq!(PersistedExclusionMap::load(&state_dir, disk_p1).unwrap().unwrap().head_snapshot, "snap-d2");
+        assert!(PersistedExclusionMap::load(&state_dir, disk_p2).unwrap().is_none());
+        assert_eq!(PersistedExclusionMap::load(&state_dir, vol_key).unwrap().unwrap().head_snapshot, "snap-v1");
+
+        // Volume transitioning `has_exclusions: true -> false` removes its stale sidecar.
+        persist_backup_sidecars(
+            &state_dir,
+            "win-p1",
+            BackupSidecarTarget::Volume { prev_had_cbt: true, prev_had_exclusions: true },
+            &empty_out(),
+            |w| warnings.push(w.to_string()),
+        );
+        assert!(PersistedExclusionMap::load(&state_dir, vol_key).unwrap().is_none());
+
+        // `delete_source_sidecars("win")` removes remaining disk sidecars without touching unrelated sources.
+        vol_out.volume_exclusions = Some(mk_map("snap-v2", 0, 65_536));
+        persist_backup_sidecars(
+            &state_dir,
+            "win-p1",
+            BackupSidecarTarget::Volume { prev_had_cbt: true, prev_had_exclusions: false },
+            &vol_out,
+            |w| warnings.push(w.to_string()),
+        );
+        delete_source_sidecars(&state_dir, "win");
+        assert!(PersistedExclusionMap::load(&state_dir, disk_p1).unwrap().is_none());
+        assert_eq!(PersistedExclusionMap::load(&state_dir, vol_key).unwrap().unwrap().head_snapshot, "snap-v2");
+
+        // Non-NTFS / zero-exclusion steady state does not create directories or touch sidecars.
+        let missing_dir = state_dir.join("never-created");
+        persist_backup_sidecars(
+            &missing_dir,
+            "fatvol",
+            BackupSidecarTarget::Volume { prev_had_cbt: false, prev_had_exclusions: false },
+            &empty_out(),
+            |w| warnings.push(w.to_string()),
+        );
+        assert!(!missing_dir.exists());
+        assert!(warnings.is_empty());
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

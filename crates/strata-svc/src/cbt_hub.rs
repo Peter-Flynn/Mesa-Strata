@@ -352,6 +352,7 @@ impl CaptureLease {
             server_gen,
             head_snapshot: Some(head_snapshot.to_string()),
             next_epoch_id: self.next_epoch_id,
+            has_exclusions: false,
         })
     }
 }

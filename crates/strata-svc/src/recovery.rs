@@ -609,7 +609,7 @@ fn parse_full_dir_info_batch<E>(
 /// (`FileFullDirectoryRestartInfo` / `FileFullDirectoryInfo`) without a second path-based open,
 /// avoiding `ERROR_SHARING_VIOLATION` when `dir` holds `DELETE` access without `FILE_SHARE_DELETE`.
 #[cfg(windows)]
-fn for_each_dir_entry_on_handle<E>(
+pub(crate) fn for_each_dir_entry_on_handle<E>(
     dir: &crate::win::VerifiedDir,
     mut map_win32_err: impl FnMut(u32) -> E,
     mut f: impl FnMut(&str, u32) -> Result<std::ops::ControlFlow<()>, E>,
