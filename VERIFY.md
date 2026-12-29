@@ -253,7 +253,7 @@ Latest result: not run yet.
 
 Verifies the hardened C KMDF 1.33+ Volume `UpperFilter` (`drivers/strata-drv`, `strata_drv.sys`) and its end-to-end integration with `strata-svc` (`KernelCbtTracker`, sparse incremental CBT upload, restore suppression/baseline reset, `strata.exe driver status`) on Windows 11 Enterprise x64 with WDK `10.0.26100+` and a checkpointed Hyper-V Gen 2 VM:
 
-1. **WDK build & static analysis gates:** Release|x64 build with `/W4 /WX /KERNEL /guard:cf /Qspectre /CETCOMPAT /INTEGRITYCHECK`, MSVC `/analyze` (PREfast, 0 warnings), Static Driver Verifier (`msbuild /t:sdv /p:Inputs="/check:*"`), CodeQL Windows Driver recommended query suite (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`), and Desktop primitive INF validation (`infverif /v /d strata_drv.inf`).
+1. **WDK build & static analysis gates:** Release|x64 build with `/W4 /WX /KERNEL /guard:cf /Qspectre /CETCOMPAT /INTEGRITYCHECK`, MSVC `/analyze` (PREfast, 0 warnings), Static Driver Verifier (`msbuild /t:sdv /p:Inputs="/check:*"`), CodeQL Windows Driver recommended query suite (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`), and Desktop primitive INF validation (`infverif /v /d strata_drv.inf`), explicitly validating `StrataFlushRegistryKey` (`WdfRegistryWdmGetHandle` -> `ZwFlushKey`) at `PASSIVE_LEVEL` with zero C6031/C28193/IRQL/handle findings.
 2. **External signing (owner-managed):** `strata_drv.vcxproj` leaves `<SignMode>Off</SignMode>`. Before installing in a test-signing Hyper-V Gen 2 VM (Secure Boot off, `bcdedit /set testsigning on`) or production WHQL/Attestation deployment, sign `strata_drv.sys` and `strata_drv.cat` externally with an owner-managed certificate (`signtool sign /fd sha256 ...`).
 3. **Checkpoint, `kdnet` WinDbg, Driver Verifier & safe install order:** Snapshot the VM (`Checkpoint-VM`) before loading the boot-start storage filter, attach `kdnet` WinDbg, install via `pnputil /add-driver ... /install`, enable WDF Verifier (`Wdf\VerifierOn`) and Driver Verifier Code Integrity (`verifier /flags 0x02000000 /driver strata_drv.sys`), verify `Volume\UpperFilters` lists `volsnap` strictly **before** `strata_drv` before rebooting, reboot, and confirm `strata.exe driver status` reports `state: tracking`, `BootStrikeCount: 0` (after `MesaStrata` check-in), and `fsutil bypassio state C:` shows read BypassIO remains enabled.
 4. **Functional E2E kernel CBT tests (Hyper-V Gen 2):**
@@ -265,7 +265,7 @@ Verifies the hardened C KMDF 1.33+ Volume `UpperFilter` (`drivers/strata-drv`, `
    - **Bitmap pool caps (>64 TiB) & live-extend teardown:** Attaching a sparse dynamic VHDX with a >64 TiB volume fails open cleanly (untracked, zero pool exhaustion) under `STRATA_MAX_VOLUME_BITMAP_POOL_BYTES = 256 MiB` / `STRATA_MAX_TOTAL_BITMAP_POOL_BYTES = 512 MiB`, and live-extending an already-tracked volume past 64 TiB tears down and unlinks `ActiveState` cleanly with zero `NonPagedPoolNx` leak under Driver Verifier (`!poolused rCtS`).
    - **Idle `IOCTL_STRATA_QUERY_VOLUME` quietness:** Repeated idle `IOCTL_STRATA_QUERY_VOLUME` polls (`strata.exe driver status` / status-pipe polling) while `ResizePending == 0` do not issue `IOCTL_DISK_GET_LENGTH_INFO` down the storage stack (verified via `kdnet` breakpoint on `StrataQueryVolumeLength` or storage stack trace).
    - **Cold reboot (Model 1A):** Rebooting rotates `BootId` and sets `RESYNC_REQUIRED`; the first post-boot backup runs `mode=resync`, and the second post-boot backup runs `mode=cbt`.
-   - **3-strike fail-open boot guard & `DisableTracking` kill switch:** Stopping `MesaStrata` (`Set-Service MesaStrata -StartupType Disabled`) and rebooting 3 times without `IOCTL_STRATA_CHECKIN` trips `STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED` cleanly on the 4th boot without stalling boot; re-enabling and starting `MesaStrata` resets `BootStrikeCount` to `0` so the following reboot resumes `tracking`. Setting `Parameters\DisableTracking = 1` (`REG_DWORD`) forces passthrough on next boot (`DISABLED_REG`), and clearing it to `0` restores `state: tracking` on the next boot.
+   - **3-strike fail-open boot guard, `ZwFlushKey` durability & `DisableTracking` kill switch:** Stopping `MesaStrata` (`Set-Service MesaStrata -StartupType Disabled`) and rebooting 3 times without `IOCTL_STRATA_CHECKIN` trips `STRATA_DRV_FLAG_PASSTHROUGH | STRATA_DRV_FLAG_STRIKE_TRIPPED` cleanly on the 4th boot without stalling boot (note: if `StrataBootReinit` fires before `smss.exe` invokes `NtInitializeRegistry`, `CmFlushKey` returns `STATUS_SUCCESS` while `CmpNoWrite == TRUE` and `NtInitializeRegistry` flushes dirty boot-time `SYSTEM` cells via `CmpDoFlushAll(TRUE)` before Win32 services start; once `NtInitializeRegistry` has completed, `StrataFlushRegistryKey` synchronously flushes `SYSTEM` to disk via `ZwFlushKey`). Re-enabling and starting `MesaStrata` resets `BootStrikeCount` to `0` via `IOCTL_STRATA_CHECKIN` + `ZwFlushKey`; issuing an immediate hard power-off (`Stop-VM -TurnOff`, inside the ~5s Configuration Manager lazy-flush window) right after check-in (or after any post-`NtInitializeRegistry` `BootStrikeCount` / `StoreInvalidatedByPassthrough` update) and booting back up verifies the flushed `SYSTEM` state persisted on disk (`state: tracking`, `BootStrikeCount: 0` rather than regressing to `STRIKE_TRIPPED`). Setting `Parameters\DisableTracking = 1` (`REG_DWORD`) forces passthrough on next boot (`DISABLED_REG`), and clearing it to `0` restores `state: tracking` on the next boot.
 5. **Safe uninstall order:** Remove `strata_drv` from `Volume\UpperFilters` **first** (leaving `volsnap` intact), verify removal, disable boot-start loading (`sc.exe config strata_drv start= disabled`) so `winload.efi` skips `strata_drv.sys` on the next boot, reboot so `strata_drv.sys` detaches cleanly, then delete the service (`sc.exe delete strata_drv`) and remove the staged package (`pnputil /delete-driver <oemXX.inf>`).
 
 The Linux dev sandbox has no Windows WDK/MSVC toolchain, SDV/CodeQL driver rules, Windows kernel, Driver Verifier, or Hyper-V Gen 2 VM.
@@ -438,7 +438,7 @@ Invoke-VM {
     if ($b9 -notmatch 'mode=cbt') { throw "Expected CBT on 2nd post-reboot backup: $b9" }
 }
 
-# B4. 3-strike fail-open guard + DisableTracking kill switch:
+# B4. 3-strike fail-open guard + ZwFlushKey power-loss durability + DisableTracking kill switch:
 Invoke-VM {
     Stop-Service MesaStrata; Set-Service MesaStrata -StartupType Disabled
 }
@@ -448,7 +448,31 @@ Invoke-VM {
     if ($drv -notmatch 'state:\s+passthrough' -or $drv -notmatch 'STRIKE_TRIPPED') {
         throw "Expected 3-strike passthrough mode: $drv"
     }
+    # Check-in resets BootStrikeCount = 0 and flushes SYSTEM via ZwFlushKey before returning:
     Set-Service MesaStrata -StartupType Automatic; Start-Service MesaStrata
+    $drvReset = Invoke-Native { & "$bin\strata.exe" driver status }; Write-Host $drvReset
+    if ($drvReset -notmatch 'BootStrikeCount:\s+0') {
+        throw "Expected BootStrikeCount == 0 after check-in: $drvReset"
+    }
+}
+# Immediate hard power-off inside the ~5s CM lazy-flush window verifies ZwFlushKey persisted SYSTEM:
+Stop-VM -Name $VM -TurnOff
+Start-VM -Name $VM
+Wait-VM -Name $VM -For Heartbeat -Timeout 180
+$deadline = (Get-Date).AddSeconds(180)
+while ((Get-Date) -lt $deadline) {
+    try {
+        if (Invoke-Command -VMName $VM -Credential $Cred -ErrorAction Stop -ScriptBlock {
+            (Get-Service MesaStrata).Status -eq 'Running'
+        }) { break }
+    } catch {}
+    Start-Sleep -Seconds 2
+}
+Invoke-VM {
+    $drvPostHard = Invoke-Native { & "$bin\strata.exe" driver status }; Write-Host $drvPostHard
+    if ($drvPostHard -notmatch 'state:\s+tracking' -or $drvPostHard -notmatch 'BootStrikeCount:\s+0') {
+        throw "Expected tracking + BootStrikeCount == 0 after immediate hard power-off: $drvPostHard"
+    }
     # Also test DisableTracking = 1 kill switch on next boot:
     Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters' -Name DisableTracking -Type DWord -Value 1
 }
@@ -491,7 +515,7 @@ Invoke-VM {
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m4" -Confirm:$false
 ```
 
-Expected: zero `/analyze`, SDV, CodeQL, and `infverif` errors; zero Driver Verifier / WDF Verifier / `kdnet` bugchecks across install, CBT incrementals, concurrent write stress, TRIM discard, exclusion symmetric-difference recovery (same-volume rename / hardlink out of excluded paths) and sidecar tamper/delete fail-closed `mode=resync`, live volume extend, >64 TiB bitmap pool cap / live-extend teardown (`!poolused rCtS` zero leak), idle `IOCTL_STRATA_QUERY_VOLUME` polls (`ResizePending == 0` issuing zero `IOCTL_DISK_GET_LENGTH_INFO`), cold reboot, 3-strike passthrough, `DisableTracking` kill switch, and safe uninstall; `Volume\UpperFilters` lists `volsnap` before `strata_drv`; read BypassIO remains enabled on `C:`; baseline/post-resize/post-reboot backups self-heal in `mode=resync` and immediately transition to sparse `mode=cbt` with exact restored file hashes and zero `chkdsk` errors.
+Expected: zero `/analyze`, SDV, CodeQL, and `infverif` errors (including `StrataFlushRegistryKey` / `ZwFlushKey`); zero Driver Verifier / WDF Verifier / `kdnet` bugchecks across install, CBT incrementals, concurrent write stress, TRIM discard, exclusion symmetric-difference recovery (same-volume rename / hardlink out of excluded paths) and sidecar tamper/delete fail-closed `mode=resync`, live volume extend, >64 TiB bitmap pool cap / live-extend teardown (`!poolused rCtS` zero leak), idle `IOCTL_STRATA_QUERY_VOLUME` polls (`ResizePending == 0` issuing zero `IOCTL_DISK_GET_LENGTH_INFO`), cold reboot, 3-strike passthrough, immediate hard power-off after post-`NtInitializeRegistry` `IOCTL_STRATA_CHECKIN` `BootStrikeCount` / `StoreInvalidatedByPassthrough` `ZwFlushKey` persistence, `DisableTracking` kill switch, and safe uninstall; `Volume\UpperFilters` lists `volsnap` before `strata_drv`; read BypassIO remains enabled on `C:`; baseline/post-resize/post-reboot backups self-heal in `mode=resync` and immediately transition to sparse `mode=cbt` with exact restored file hashes and zero `chkdsk` errors.
 
 Latest result: not run yet.
 
@@ -1079,8 +1103,8 @@ Latest result: not run yet.
 Verifies optional cross-reboot Model 1B CBT persistence via a dedicated raw 16–64 MiB GPT partition (`STRATA_CBT_STORE_TYPE_GUID = {9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`) and `WdfDeviceShutdownLastChance` on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because KMDF `LastChanceShutdown`, `IoRegisterPlugPlayNotification`, raw kernel partition I/O, Driver Verifier, and real cold reboot / hard power-off transitions require Windows kernel hardware/VM execution):
 
 1. **WDK static analysis, Driver Verifier & `kdnet` gate:**
-   - Build `drivers/strata-drv/strata_drv.vcxproj` (`Release|x64`) with WDK `/analyze`, Static Driver Verifier (SDV), and CodeQL (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`): require zero errors/defects across `cbt_core.c`, `cbt_store.c`, `driver.c`, `volume.c`, `control.c`, and `store.c`.
-   - Enable WDF Verifier (`Wdf\VerifierOn = 1`, matching M4 B1) and Driver Verifier with standard + IRQL + pool + Code Integrity checks (`verifier /flags 0x020009BB /driver strata_drv.sys` — standard checks `0x000009BB` + Code Integrity `0x02000000`) and attach `kdnet` over Hyper-V Gen 2 VM debugging. Confirm zero bugchecks, zero pageable-code/pool accesses, zero heap allocations, and zero file I/O during `StrataEvtControlShutdown` (`LastChanceShutdown`) and clean PnP target removal / driver unload.
+   - Build `drivers/strata-drv/strata_drv.vcxproj` (`Release|x64`) with WDK `/analyze`, Static Driver Verifier (SDV), and CodeQL (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`): require zero errors/defects across `cbt_core.c`, `cbt_store.c`, `driver.c`, `volume.c`, `control.c`, and `store.c`, explicitly validating `StrataFlushRegistryKey` (`WdfRegistryWdmGetHandle` -> `ZwFlushKey`) at `PASSIVE_LEVEL` with zero C6031/C28193/IRQL/handle findings.
+   - Enable WDF Verifier (`Wdf\VerifierOn = 1`, matching M4 B1) and Driver Verifier with standard + IRQL + pool + Code Integrity checks (`verifier /flags 0x020009BB /driver strata_drv.sys` — standard checks `0x000009BB` + Code Integrity `0x02000000`) and attach `kdnet` over Hyper-V Gen 2 VM debugging. Confirm zero bugchecks across `ZwFlushKey` registry flushes (strictly `PASSIVE_LEVEL`), zero pageable-code/pool accesses, zero heap allocations, zero file I/O, and zero registry/flush calls during `StrataEvtControlShutdown` (`LastChanceShutdown`), and clean PnP target removal / driver unload.
 2. **Create 32 MiB GPT partition & bind Model 1B store:**
    - Shrink or attach a fixed (non-removable) GPT disk and create a 32 MiB raw partition (no drive letter, unformatted) with GPT Type GUID `{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`.
    - Verify admission refusals first: binding a wrong Type GUID, a `< 16 MiB` or `> 64 MiB` partition, a removable USB/SD disk, or a formatted NTFS partition fails loudly without modifying disk sectors.
@@ -1093,17 +1117,19 @@ Verifies optional cross-reboot Model 1B CBT persistence via a dedicated raw 16�
 4. **Hard power-off (`Stop-VM -TurnOff`) fails closed to Model 1A `mode=resync`:**
    - From the Hyper-V host, abruptly power off the VM (`Stop-VM -Name <VM> -TurnOff`) and power it back on (`Start-VM -Name <VM>`).
    - Confirm `strata cbt-store status --json` shows `loadedOnBoot=false` (on the prior boot, `strata-drv` independently reads both A/B headers, preserves readable slots on single-slot read error or detaches fail-closed on dual read error, clears any dormant lower-`SlotSeq` `VALID_SHUTDOWN` slot with `CONSUMED(maxSeq)` + `IRP_MJ_FLUSH_BUFFERS` strictly before overwriting and flushing the active `VALID_SHUTDOWN` slot, and performs zero extra writes when the alternate slot is already `CONSUMED`, all before clearing `RESYNC_REQUIRED`), `strata driver status` shows `RESYNC_REQUIRED`, and the next `strata backup data` fails closed to `mode=resync` (exact restored SHA-256), then resumes `mode=cbt`.
-5. **`DisableTracking=1` passthrough round-trip fails closed:**
+5. **`DisableTracking=1` passthrough round-trip & post-`NtInitializeRegistry` `ZwFlushKey` durability:**
    - Set `HKLM\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters\DisableTracking = 1` (`REG_DWORD`) and cleanly reboot.
-   - Confirm `strata driver status` reports `state: passthrough` and `Parameters\StoreInvalidatedByPassthrough == 1` (written by `StrataBootReinit` with zero raw disk I/O in passthrough).
+   - Confirm `strata driver status` reports `state: passthrough` and `Parameters\StoreInvalidatedByPassthrough == 1` (written by `StrataBootReinit` with zero raw disk I/O in passthrough; note: if `StrataBootReinit` runs before `smss.exe` invokes `NtInitializeRegistry`, `CmpNoWrite == TRUE` causes `CmFlushKey` to return `STATUS_SUCCESS` and `NtInitializeRegistry` flushes dirty boot cells via `CmpDoFlushAll(TRUE)` before Win32 services start, while post-`NtInitializeRegistry` `IOCTL_STRATA_CHECKIN` / `StrataStoreSyncInvalidatedRegistry` / `STRATA_STORE_ACTION_INVALIDATE` calls flush `SYSTEM` synchronously via `ZwFlushKey`).
+   - Also verify immediate hard power-off (`Stop-VM -TurnOff`) right after a post-`NtInitializeRegistry` `StoreInvalidatedByPassthrough` update (e.g. `IOCTL_STRATA_CHECKIN` or `strata cbt-store invalidate` in passthrough) preserves `StoreInvalidatedByPassthrough == 1` on disk across power loss.
    - Write a file on `D:\` while in passthrough, reset `DisableTracking = 0`, and cleanly reboot.
-   - Confirm `strata cbt-store status --json` reports `loadedOnBoot=false` (`StoreInvalidatedByPassthrough` cleared after ordered lower-`SlotSeq`-first per-slot `CONSUMED` + flush of any `VALID_SHUTDOWN` slots; if `StoreInvalidatedByPassthrough` remains set into a clean shutdown, `LastChanceShutdown` refuses to emit `VALID_SHUTDOWN` and instead writes + flushes `CONSUMED(SlotSeq)` to `1 - LastSlot` then `LastSlot` with zero heap/file/registry I/O) and the next `strata backup data` runs in `mode=resync` capturing the passthrough-era write.
+   - Confirm `strata cbt-store status --json` reports `loadedOnBoot=false` (`StoreInvalidatedByPassthrough` cleared + flushed via `ZwFlushKey` after ordered lower-`SlotSeq`-first per-slot `CONSUMED` + flush of any `VALID_SHUTDOWN` slots; if `StoreInvalidatedByPassthrough` remains set into a clean shutdown, `LastChanceShutdown` refuses to emit `VALID_SHUTDOWN` and instead writes + flushes `CONSUMED(SlotSeq)` to `1 - LastSlot` then `LastSlot` with zero heap/file/registry I/O) and the next `strata backup data` runs in `mode=resync` capturing the passthrough-era write.
 6. **Whole-disk backup & restore with `PartitionRole::StrataCbtStore`:**
    - Add the GPT disk hosting the 32 MiB CBT store partition as a Disk source and run `strata backup sysdisk`: verify backup succeeds, `layout.json` records the `strataCbtStore` partition entry with `gptTypeGuid = 9b7e52c4-3f8a-4d61-a82e-1c4f7b90e352`, and `strata-zfsd` creates NO child dataset for it.
    - Materialize a full VHDX (`strata browse sysdisk latest --out C:\Temp\sysdisk.vhdx --no-mount --verify`) or perform a Full bare-metal disk restore to a spare VHDX: verify the recreated GPT contains the `strataCbtStore` partition with the same Type GUID, a fresh Partition GUID, and all-zero partition contents; verify offline Delta disk restore invalidates any co-resident `strataCbtStore` `VALID_SHUTDOWN` headers lower-`SlotSeq`-first with per-slot flush before linearly zeroing and flushing the partition; and verify that while a read-only `strata browse sysdisk` VHDX is attached, a concurrent volume or offline disk restore still succeeds cleanly (read-only slot pre-check skips already-zeroed/`CONSUMED` stores without opening RW, while still failing closed if a read-only disk holds a live `VALID_SHUTDOWN` slot).
-7. **Manual invalidation escape hatch & clean disable (`clear`):**
-   - Run `strata cbt-store invalidate` (verifies `1 - LastSlot` then `LastSlot` overwritten to `CONSUMED` with per-slot `IRP_MJ_FLUSH_BUFFERS` cleanly).
-   - Run `strata cbt-store clear` (verifies same ordered non-`LastSlot`-first per-slot `CONSUMED` + flush before deleting registry parameters), verify `strata cbt-store status` reports `configured=false, bound=false`, reboot cleanly, and confirm the system reverts cleanly to Model 1A (`loadedOnBoot=false`, `mode=resync` after reboot).
+7. **Manual invalidation escape hatch (attached + detached power-loss durability) & clean disable (`clear`):**
+   - Run `strata cbt-store invalidate` with the store partition attached (verifies `1 - LastSlot` then `LastSlot` overwritten to `CONSUMED` with per-slot `IRP_MJ_FLUSH_BUFFERS` cleanly and `StoreInvalidatedByPassthrough = 0` flushed via `ZwFlushKey`).
+   - Verify detached-store `ZwFlushKey` power-loss durability: on a dedicated SCSI store VHDX (`$StoreVhdx`) holding a `VALID_SHUTDOWN` slot from a clean shutdown (detached before boot with `MesaStrata` stopped so `StoreInvalidatedByPassthrough == 0` and `ActiveBinding == NULL`, or hot-detached via `Remove-VMHardDiskDrive` while `StoreInvalidatedByPassthrough == 0`), run `strata cbt-store invalidate` (persisting `StoreInvalidatedByPassthrough = 1` synchronously via `ZwFlushKey`) and **immediately** issue `Stop-VM -Name $VM -TurnOff` (inside the ~5s CM lazy-flush window). Re-attach `$StoreVhdx` and boot: confirm `StoreInvalidatedByPassthrough == 1` survived power loss on disk, causing `strata-drv` to reject the stale `VALID_SHUTDOWN` slot (`loadedOnBoot=false`, slot overwritten to `CONSUMED`) and force `mode=resync`.
+   - Run `strata cbt-store clear` (verifies same ordered non-`LastSlot`-first per-slot `CONSUMED` + flush before `StrataDeleteStoreParams()` + `ZwFlushKey`), verify `strata cbt-store status` reports `configured=false, bound=false`, reboot (or hard power-off) and confirm the system reverts cleanly to Model 1A (`configured=false, loadedOnBoot=false`, `mode=resync` after reboot).
 
 ```powershell
 # On Hyper-V host (reuses Invoke-VM and Restart-StrataVM defined in Milestone 4 above;
@@ -1181,13 +1207,16 @@ Invoke-VM {
     $bPass = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $bPass
     if ($bPass -notmatch 'mode=resync') { throw "Expected mode=resync after passthrough round-trip: $bPass" }
 
-    # 7. Escape hatch & clean revert to Model 1A:
+    # 7. Escape hatch (attached invalidate; for detached-store ZwFlushKey durability, hot-detach $StoreVhdx
+    #    after clean shutdown/boot while StoreInvalidatedByPassthrough=0, run `strata cbt-store invalidate`,
+    #    immediately `Stop-VM -Name $VM -TurnOff`, re-attach $StoreVhdx, start VM, and confirm loadedOnBoot=false
+    #    + mode=resync) & clean revert to Model 1A:
     Invoke-Native { & "$bin\strata.exe" cbt-store invalidate } | Out-Host
     Invoke-Native { & "$bin\strata.exe" cbt-store clear } | Out-Host
     Invoke-Native { & "$bin\strata.exe" cbt-store status } | Out-Host
 }
 ```
 
-Expected: WDK `/analyze`, SDV, CodeQL, WDF Verifier (`Wdf\VerifierOn = 1`), and Driver Verifier `0x020009BB` pass with zero errors/bugchecks across shutdown and boot load; clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip (including ordered lower-`SlotSeq`-first per-slot `CONSUMED` flush and `StoreInvalidatedByPassthrough` clean-shutdown slot clearing) both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload, recreating it zeroed with a fresh Partition GUID on Full restore and zeroing co-resident `strataCbtStore` partitions on Delta restore; and `invalidate`/`clear` leave Model 1A working cleanly.
+Expected: WDK `/analyze`, SDV, CodeQL, WDF Verifier (`Wdf\VerifierOn = 1`), and Driver Verifier `0x020009BB` pass with zero errors/bugchecks across shutdown, boot load, and `StrataFlushRegistryKey` (`ZwFlushKey`); clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip (including ordered lower-`SlotSeq`-first per-slot `CONSUMED` flush, `StoreInvalidatedByPassthrough` clean-shutdown slot clearing, and immediate `Stop-VM -TurnOff` durability of post-`NtInitializeRegistry` `StoreInvalidatedByPassthrough` updates) both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload, recreating it zeroed with a fresh Partition GUID on Full restore and zeroing co-resident `strataCbtStore` partitions on Delta restore; and detached-store `strata cbt-store invalidate` followed immediately by `Stop-VM -TurnOff` persists `StoreInvalidatedByPassthrough=1` on disk across power loss (failing closed on re-attach), while `clear` reverts cleanly to Model 1A.
 
 Latest result: not run yet.

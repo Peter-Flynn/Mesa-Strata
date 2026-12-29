@@ -93,6 +93,22 @@ _IRQL_requires_(PASSIVE_LEVEL) static VOID StrataReadBootParams(_In_ WDFDRIVER D
     g_Global.PassthroughMode = (BOOLEAN)(g_Global.DisabledByReg || g_Global.StrikeTripped);
 }
 
+/*
+ * Synchronously flushes the SYSTEM hive via ZwFlushKey once Configuration Manager leaves boot-time
+ * read-only mode (after smss.exe calls NtInitializeRegistry); before NtInitializeRegistry
+ * (CmpNoWrite == TRUE), CmFlushKey returns STATUS_SUCCESS and NtInitializeRegistry flushes dirty
+ * boot cells via CmpDoFlushAll(TRUE) before Win32 services start.
+ */
+_Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
+StrataFlushRegistryKey(_In_ WDFKEY Key)
+{
+    HANDLE rawHandle = WdfRegistryWdmGetHandle(Key);
+    if (rawHandle == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+    return ZwFlushKey(rawHandle);
+}
+
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
 StrataWriteParamUlong(_In_ PCUNICODE_STRING ValueName, _In_ ULONG Value)
 {
@@ -103,6 +119,9 @@ StrataWriteParamUlong(_In_ PCUNICODE_STRING ValueName, _In_ ULONG Value)
         return status;
     }
     status = WdfRegistryAssignULong(key, ValueName, Value);
+    if (NT_SUCCESS(status)) {
+        status = StrataFlushRegistryKey(key);
+    }
     WdfRegistryClose(key);
     return status;
 }
@@ -140,11 +159,19 @@ _Use_decl_annotations_ NTSTATUS StrataWriteStorePartitionGuid(const UCHAR Guid[1
         if (NT_SUCCESS(status)) {
             status =
                 WdfRegistryAssignValue(key, &valStoreGuid, REG_BINARY, sizeof(guidCopy), guidCopy);
+            /* Always flush valStoreInv=1 even if writing the GUID failed (fail-closed). */
+            NTSTATUS flushStatus = StrataFlushRegistryKey(key);
+            if (!NT_SUCCESS(flushStatus) && NT_SUCCESS(status)) {
+                status = flushStatus;
+            }
         }
     } else {
         status = WdfRegistryAssignValue(key, &valStoreGuid, REG_BINARY, sizeof(guidCopy), guidCopy);
         if (NT_SUCCESS(status)) {
             status = WdfRegistryAssignULong(key, &valStoreInv, 0u);
+        }
+        if (NT_SUCCESS(status)) {
+            status = StrataFlushRegistryKey(key);
         }
     }
     WdfRegistryClose(key);
@@ -172,6 +199,11 @@ _Use_decl_annotations_ NTSTATUS StrataDeleteStoreParams(VOID)
         st2 = WdfRegistryRemoveValue(key, &valStoreInv);
         if (st2 == STATUS_OBJECT_NAME_NOT_FOUND) {
             st2 = STATUS_SUCCESS;
+        }
+        /* Flush StorePartitionGuid removal even if removing StoreInvalidatedByPassthrough fails. */
+        NTSTATUS flushStatus = StrataFlushRegistryKey(key);
+        if (!NT_SUCCESS(flushStatus) && NT_SUCCESS(st2)) {
+            st2 = flushStatus;
         }
     }
     WdfRegistryClose(key);
