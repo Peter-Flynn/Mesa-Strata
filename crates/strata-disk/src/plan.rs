@@ -1957,6 +1957,47 @@ impl RzatTrimGeometry {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn plan_ntfs_extend_sectors(
+    volume_size: u64,
+    bytes_per_sector: u32,
+    bytes_per_cluster: u32,
+    current_total_clusters: u64,
+) -> anyhow::Result<Option<i64>> {
+    ensure!(
+        bytes_per_sector > 0
+            && bytes_per_cluster >= bytes_per_sector
+            && bytes_per_cluster.is_multiple_of(bytes_per_sector),
+        "invalid NTFS volume geometry (bytes_per_sector={bytes_per_sector}, bytes_per_cluster={bytes_per_cluster})"
+    );
+    ensure!(current_total_clusters > 0, "invalid NTFS volume geometry (current_total_clusters=0)");
+
+    let sectors_per_cluster = u64::from(bytes_per_cluster / bytes_per_sector);
+    let target_total_sectors = volume_size / u64::from(bytes_per_sector);
+    // NTFS reserves the final partition sector for the backup boot sector.
+    let target_usable_sectors = target_total_sectors.saturating_sub(1);
+    let target_clusters = target_usable_sectors / sectors_per_cluster;
+    // Microsoft `FSCTL_EXTEND_VOLUME` requires at least one full cluster of growth.
+    if target_clusters <= current_total_clusters {
+        return Ok(None);
+    }
+    let new_sectors = i64::try_from(target_total_sectors)
+        .with_context(|| format!("target sector count {target_total_sectors} exceeds i64::MAX"))?;
+    Ok(Some(new_sectors))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn plan_non_ntfs_extend_sectors(volume_size: u64, logical_sector_size: u32) -> anyhow::Result<Option<i64>> {
+    ensure!(logical_sector_size > 0, "invalid logical sector size 0");
+    let total_sectors = volume_size / u64::from(logical_sector_size);
+    if total_sectors == 0 {
+        return Ok(None);
+    }
+    let new_sectors = i64::try_from(total_sectors)
+        .with_context(|| format!("target sector count {total_sectors} exceeds i64::MAX"))?;
+    Ok(Some(new_sectors))
+}
+
 #[cfg(test)]
 pub(crate) mod test_mock {
     use std::collections::BTreeMap;
@@ -3672,5 +3713,44 @@ mod tests {
             validate_post_restore_os_fs(PostRestoreMode::LiveSecondary, vol, Some(ok_os)).unwrap();
             validate_post_restore_os_fs(PostRestoreMode::BareMetalWinRe, vol, Some(ok_os)).unwrap();
         }
+    }
+
+    #[test]
+    fn volume_extend_sector_planning() {
+        // 100 MiB (512e, 4 KiB clusters -> 25,599 clusters) restored onto 200 MiB target.
+        assert_eq!(plan_ntfs_extend_sectors(200 * ONE_MIB, 512, 4096, 25_599).unwrap(), Some(409_600));
+
+        // 4Kn (1 sector/cluster): 1000 sectors -> 999 usable clusters; +1 sector reaches 1000 clusters.
+        assert_eq!(plan_ntfs_extend_sectors(1000 * 4096, 4096, 4096, 999).unwrap(), None);
+        assert_eq!(plan_ntfs_extend_sectors(1001 * 4096, 4096, 4096, 999).unwrap(), Some(1001));
+
+        // Backup-boot-sector reservation & sub-cluster slack boundary (512e, 8 sectors/cluster):
+        // 100 clusters needs 800 usable sectors + 1 backup boot sector = 801 sectors.
+        // 808 sectors -> 807 usable -> still 100 clusters (no growth); 809 sectors -> 808 usable -> 101 clusters.
+        assert_eq!(plan_ntfs_extend_sectors(801 * 512, 512, 4096, 100).unwrap(), None);
+        assert_eq!(plan_ntfs_extend_sectors(808 * 512, 512, 4096, 100).unwrap(), None);
+        assert_eq!(plan_ntfs_extend_sectors(809 * 512, 512, 4096, 100).unwrap(), Some(809));
+
+        // 64 KiB clusters (128 sectors/cluster): 60 KiB extra is < 1 cluster; 64 KiB extra extends.
+        assert_eq!(plan_ntfs_extend_sectors((128 * 10 + 1 + 120) * 512, 512, 65_536, 10).unwrap(), None);
+        assert_eq!(plan_ntfs_extend_sectors((128 * 10 + 1 + 128) * 512, 512, 65_536, 10).unwrap(), Some(128 * 11 + 1));
+
+        // Smaller or zero-sector targets yield None without error.
+        assert_eq!(plan_ntfs_extend_sectors(512, 512, 4096, 10).unwrap(), None);
+        assert_eq!(plan_ntfs_extend_sectors(0, 512, 4096, 10).unwrap(), None);
+
+        // Invalid NTFS geometry and i64 overflow fail closed.
+        assert!(plan_ntfs_extend_sectors(ONE_MIB, 0, 4096, 10).is_err());
+        assert!(plan_ntfs_extend_sectors(ONE_MIB, 512, 256, 10).is_err());
+        assert!(plan_ntfs_extend_sectors(ONE_MIB, 512, 1500, 10).is_err());
+        assert!(plan_ntfs_extend_sectors(ONE_MIB, 512, 4096, 0).is_err());
+        assert!(plan_ntfs_extend_sectors(u64::MAX, 1, 1, 1).is_err());
+
+        // Non-NTFS fallback sector count planning.
+        assert_eq!(plan_non_ntfs_extend_sectors(200 * ONE_MIB, 512).unwrap(), Some(409_600));
+        assert_eq!(plan_non_ntfs_extend_sectors(200 * ONE_MIB, 4096).unwrap(), Some(51_200));
+        assert_eq!(plan_non_ntfs_extend_sectors(511, 512).unwrap(), None);
+        assert!(plan_non_ntfs_extend_sectors(ONE_MIB, 0).is_err());
+        assert!(plan_non_ntfs_extend_sectors(u64::MAX, 1).is_err());
     }
 }

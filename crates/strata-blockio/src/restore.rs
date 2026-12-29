@@ -62,7 +62,9 @@ pub trait RestoreTarget {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()>;
     fn zero_range(&mut self, offset: u64, len: u64) -> Result<()>;
     fn finish(&mut self, size_bytes: u64) -> Result<()>;
-    fn finish_verified(&mut self) {}
+    fn finish_verified(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub trait RestoreTransport {

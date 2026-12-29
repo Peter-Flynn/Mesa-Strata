@@ -116,7 +116,7 @@ Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a r
 3. **Zero-subprocess refusals:** `strata.exe add` immediately refuses BitLocker-encrypted volumes (both active and Win11 24H2/25H2 clear-key Auto-DE "Waiting for Activation" via WMI + raw `"-FVE-FS-"`), USB/SD/removable-MMC drives, and TCG Opal drives with locking enabled, while permitting internal VHDX SCSI/NVMe NTFS/ReFS and Dynamic-Disk (LDM) volumes (noting LDM as Volume-only).
 4. **VSS, exclusions, `$BadClus`, and partition-end backup boot sector:** `strata.exe backup data` creates a `VSS_BT_COPY` (`bBackupBootableSystemState=true`, auto-recovery) shadow copy, skips/zeroes `pagefile.sys` (tolerating `ERROR_FILE_NOT_FOUND`), `swapfile.sys`, `hiberfil.sys`, VSS diff-area, volume-handle `$BadClus:$Bad`, `DumpStack.log.tmp`, `Memory.dmp`, `Windows\Memory.dmp`, `FilesNotToSnapshot`, and sub-64 KiB shared-block slices without corrupting adjacent user clusters, reads the partition-end NTFS backup boot sector via `FSCTL_ALLOW_EXTENDED_DASD_IO` at QD=32 `IoPriorityLow`, and leaves zero leaked shadow copies (`vssadmin list shadows`) on both success and mid-run `Stop-Service`.
 5. **Incremental resync & `Discard` propagation:** Deleting and modifying files on the test NTFS volume followed by a second `strata.exe backup data` sends only changed 64 KiB blocks and emits `Discard` for newly unallocated/zeroed clusters.
-6. **Full & `--delta` restore (including `Role::RestoreOnly`):** Restoring a snapshot both to a raw target VHDX volume (`--to E:\ --yes`, exercising `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` and rejecting missing `--yes`, unrecognized device paths like `\\?\GLOBALROOT\Device\Harddisk0\DR0`, or `--replace` under `--restore-token`) and incrementally with `--delta --yes` passes `chkdsk E: /scan` with zero errors and matches source file SHA-256 hashes (plus raw partition-end backup boot sector bytes), and file-target restores preserve NTFS sparse holes (`FSCTL_SET_SPARSE` / `FSCTL_SET_ZERO_DATA`).
+6. **Full & `--delta` restore onto a strictly larger target volume (including `Role::RestoreOnly`):** Restoring a snapshot both to a strictly larger raw target VHDX volume (`--to E:\ --yes`, e.g. `E:\` > `D:\`, exercising `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` + post-remount `FSCTL_EXTEND_VOLUME` and rejecting missing `--yes`, unrecognized device paths like `\\?\GLOBALROOT\Device\Harddisk0\DR0`, or `--replace` under `--restore-token`) and incrementally with `--delta --yes` expands `(Get-Volume -DriveLetter E).Size` to the larger target partition capacity, passes `chkdsk E: /scan` with zero errors, and matches source file SHA-256 hashes (plus raw partition-end backup boot sector bytes on equal-size targets), while file-target restores preserve NTFS sparse holes (`FSCTL_SET_SPARSE` / `FSCTL_SET_ZERO_DATA`).
 7. **ReFS & standalone FAT32/exFAT fallbacks:** Adding and backing up a ReFS-formatted test VHDX volume falls back cleanly to full-allocated capture if `FSCTL_GET_VOLUME_BITMAP` returns unsupported and restores cleanly. Adding and backing up a standalone FAT32/exFAT test VHDX volume (unsupported by VSS) falls back cleanly to `FSCTL_LOCK_VOLUME` + `resync()` (with busy retry) and restores cleanly.
 
 The Linux dev sandbox has no Windows kernel, SCM, Session-0 AppContainer, WMI/BitLocker, VSS service, or Hyper-V Gen 2 VM.
@@ -214,8 +214,18 @@ Invoke-VM -ArgumentList @($RestoreToken) -Body {
         $ErrorActionPreference = "Stop"
     }
 
+    $dVolSize = (Get-Volume -DriveLetter D).Size
+    $ePartSize = (Get-Partition -DriveLetter E).Size
+    if ($ePartSize -le ($dVolSize + 1MB)) {
+        throw "Attach target VHDX E:\ strictly larger than D:\ (e.g. +100 MiB) to verify FSCTL_EXTEND_VOLUME"
+    }
+
     function Assert-RestoredE {
         Invoke-Native { chkdsk E: /scan } | Out-Host
+        $eVolSize = (Get-Volume -DriveLetter E).Size
+        if ($eVolSize -le $dVolSize -or $eVolSize -lt ($ePartSize - 1MB)) {
+            throw "E:\ filesystem did not extend to target capacity (vol=$eVolSize, source=$dVolSize, part=$ePartSize)"
+        }
         if ((Get-FileHash E:\keep.txt -Algorithm SHA256).Hash -ne $hKeep -or
             (Get-FileHash E:\mutated.txt -Algorithm SHA256).Hash -ne $hMut) {
             throw "Restored file SHA-256 mismatch on E:\"
@@ -223,7 +233,7 @@ Invoke-VM -ArgumentList @($RestoreToken) -Body {
         if (Test-Path E:\discard-me.bin) { throw "Deleted file unexpectedly present on E:\" }
     }
 
-    # Full + --delta restore onto clean target VHDX E:\:
+    # Full + --delta restore onto strictly larger target VHDX E:\ (verifies FSCTL_EXTEND_VOLUME):
     Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --yes } | Out-Host
     Assert-RestoredE
     Invoke-Native { & "$bin\strata.exe" restore data latest --to E:\ --delta --yes --restore-token $RestoreToken } | Out-Host
@@ -245,7 +255,7 @@ Invoke-VM -ArgumentList @($RestoreToken) -Body {
 # Restore-VMSnapshot -VMName $VM -Name "pre-strata-m3" -Confirm:$false
 ```
 
-Expected: zero `user32`/`gdi32`/`shell32` imports on `strata-svc.exe` and `strata.exe`; `C:\ProgramData\Strata` non-reparse directory owned by `SYSTEM`/`BUILTIN\Administrators` with protected ACL restricted to `SYSTEM` + `BUILTIN\Administrators`; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS and standalone FAT32/exFAT (`FSCTL_LOCK_VOLUME`) fallbacks (zero LCN exclusion corruption, `FSCTL_ALLOW_EXTENDED_DASD_IO` tolerated) succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, unrecognized device paths like `\\?\GLOBALROOT\Device\Harddisk0\DR0`, and `Role::RestoreOnly --replace`; full and `--delta` restores pass `chkdsk E: /scan` and match file SHA-256 + backup boot sector bytes.
+Expected: zero `user32`/`gdi32`/`shell32` imports on `strata-svc.exe` and `strata.exe`; `C:\ProgramData\Strata` non-reparse directory owned by `SYSTEM`/`BUILTIN\Administrators` with protected ACL restricted to `SYSTEM` + `BUILTIN\Administrators`; `MesaStrata` starts/stops cleanly with Event Log entries and zero orphan `--net-child` processes; BitLocker/Auto-DE/USB/Opal volumes refused; NTFS backup + incremental `Discard` + ReFS and standalone FAT32/exFAT (`FSCTL_LOCK_VOLUME`) fallbacks (zero LCN exclusion corruption, `FSCTL_ALLOW_EXTENDED_DASD_IO` tolerated) succeed with zero leaked VSS shadows; negative restore guards reject missing `--yes`, unrecognized device paths like `\\?\GLOBALROOT\Device\Harddisk0\DR0`, and `Role::RestoreOnly --replace`; full and `--delta` restores onto a strictly larger target volume `E:\` expand `(Get-Volume -DriveLetter E).Size` via `FSCTL_EXTEND_VOLUME`, pass `chkdsk E: /scan` with 0 errors, and match file SHA-256 hashes (plus backup boot sector bytes on equal-size targets).
 
 Latest result: not run yet.
 
