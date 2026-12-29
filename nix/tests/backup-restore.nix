@@ -924,6 +924,8 @@ in
         assert server.succeed("systemctl show -p DynamicUser --value strata-netd.service").strip() == "yes"
         rwp = server.succeed("systemctl show -p ReadWritePaths --value strata-zfsd.service").strip()
         assert rwp == "", rwp
+        assert server.succeed("systemctl show -p LimitNOFILESoft --value strata-zfsd.service").strip() == "16384"
+        assert server.succeed("systemctl show -p LimitNOFILE --value strata-zfsd.service").strip() == "16384"
         assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/server").strip() == "root:root 755"
         assert server.succeed("systemctl show -p PrivateNetwork --value strata-mountd.service").strip() == "yes"
         assert server.succeed("systemctl show -p RuntimeDirectoryPreserve --value strata-mountd.service").strip() == "yes"

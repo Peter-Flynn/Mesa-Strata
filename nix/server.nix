@@ -402,6 +402,8 @@ in
         DeviceAllow = [ "/dev/zfs rw" ];
         DevicePolicy = "closed";
         RestrictAddressFamilies = [ "AF_UNIX" ];
+        # Systemd defaults soft RLIMIT_NOFILE to 1024; concurrent IPC + cached RO clones can exceed it.
+        LimitNOFILE = 16384;
         Restart = "on-failure";
       };
     };

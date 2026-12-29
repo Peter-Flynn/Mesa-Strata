@@ -936,7 +936,6 @@ impl NetClient {
         let max_items = match req {
             CReq::ListSources => MAX_LIST_SOURCES,
             CReq::ListSnapshots { .. } => MAX_LIST_SNAPSHOTS,
-            CReq::HashRange { count, .. } => (*count as usize).min(MAX_CLIENT_HASH_RANGE as usize),
             _ => bail!("unexpected non-list request {req:?}"),
         };
         self.list_bounded(req, max_items)
@@ -1060,6 +1059,13 @@ mod tests {
         let err = net.list_bounded(&CReq::ListSources, 2).unwrap_err();
         assert!(err.to_string().contains("exceeded maximum of 2"), "{err}");
         peer.join().unwrap();
+
+        // 5. NetClient::list fails closed on non-list requests (including HashRange).
+        let (client_sock, _peer_sock) = LocalSock::pair().unwrap();
+        let err = NetClient::new(client_sock)
+            .list(&CReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 4 })
+            .unwrap_err();
+        assert!(err.to_string().contains("unexpected non-list request"), "{err}");
     }
 
     fn loopback_session_pair() -> (Session, Session) {
