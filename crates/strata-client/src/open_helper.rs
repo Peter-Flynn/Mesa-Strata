@@ -743,10 +743,7 @@ impl Drop for ThawGuard {
 }
 
 fn create_anon_buffer() -> io::Result<File> {
-    match rustix::fs::memfd_create("strata-dev-snap", MemfdFlags::CLOEXEC) {
-        Ok(fd) => Ok(File::from(fd)),
-        Err(_) => tempfile::tempfile(),
-    }
+    rustix::fs::memfd_create("strata-dev-snap", MemfdFlags::CLOEXEC).map(File::from).map_err(io::Error::from)
 }
 
 fn copy_frozen_device(
