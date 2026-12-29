@@ -23,8 +23,9 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use strata_blockio::store::AlignedBuf;
 use strata_disk::linux::{
-    MountEntry, ResolvedPath, WalkOpts, btrfs_sibling_devs_at, check_trusted_dir_stat, clear_nonblock, fd_mount_id,
-    ioctl_blkflsbuf, ioctl_blkgetsize64, read_mountinfo, resolve_path_nofollow, trusted_block_mount_source_paths,
+    MountEntry, ResolvedPath, WalkOpts, btrfs_sibling_devs_at, check_trusted_dir_stat, clear_nonblock,
+    collect_block_descendants_at, fd_mount_id, ioctl_blkflsbuf, ioctl_blkgetsize64, read_mountinfo,
+    resolve_path_nofollow, trusted_block_mount_source_paths,
 };
 use strata_proto::fs::clean_tool_command;
 pub use strata_proto::fs::{ZFS_SUPER_MAGIC, lookup_user};
@@ -475,6 +476,12 @@ fn stat_block_rdev(path: &str) -> Option<(u32, u32)> {
     Some((rustix::fs::major(st.st_rdev), rustix::fs::minor(st.st_rdev)))
 }
 
+#[derive(Debug, Default)]
+struct DeviceMounts<'a> {
+    direct: Vec<&'a MountEntry>,
+    indirect: Vec<&'a MountEntry>,
+}
+
 fn find_mounts_for_device_at<'a>(
     entries: &'a [MountEntry],
     major: u32,
@@ -482,43 +489,64 @@ fn find_mounts_for_device_at<'a>(
     canon_dev: &Path,
     sysfs_root: &Path,
     mut resolve_src: impl FnMut(&str) -> (Option<PathBuf>, Option<(u32, u32)>),
-) -> Vec<&'a MountEntry> {
-    entries
-        .iter()
-        .filter(|e| {
-            if major != 0 && e.major == major && e.minor == minor {
-                return true;
-            }
+) -> DeviceMounts<'a> {
+    let (desc_devs, desc_names) = collect_block_descendants_at(sysfs_root, major, minor);
+    let desc_dev_paths: HashSet<PathBuf> = desc_names.iter().map(|n| PathBuf::from("/dev").join(n)).collect();
+    let mut out = DeviceMounts::default();
+
+    for e in entries {
+        let mut is_direct = major != 0 && e.major == major && e.minor == minor;
+        let mut is_indirect = !is_direct && e.major != 0 && desc_devs.contains(&(e.major, e.minor));
+        if !is_direct && !is_indirect {
             for src in trusted_block_mount_source_paths(e) {
+                let src_path = Path::new(src);
+                if src_path == canon_dev {
+                    is_direct = true;
+                    break;
+                }
+                if desc_dev_paths.contains(src_path) {
+                    is_indirect = true;
+                }
                 let (canon, rdev) = resolve_src(src);
                 if canon.as_deref() == Some(canon_dev) {
-                    return true;
+                    is_direct = true;
+                    break;
                 }
-                if major != 0
-                    && let Some((bmaj, bmin)) = rdev
-                {
-                    if (bmaj, bmin) == (major, minor) {
-                        return true;
+                if canon.as_deref().is_some_and(|c| desc_dev_paths.contains(c)) {
+                    is_indirect = true;
+                }
+                if let Some((bmaj, bmin)) = rdev {
+                    if major != 0 && (bmaj, bmin) == (major, minor) {
+                        is_direct = true;
+                        break;
+                    }
+                    if desc_devs.contains(&(bmaj, bmin)) {
+                        is_indirect = true;
                     }
                     if e.fs_type == "btrfs"
-                        && btrfs_sibling_devs_at(sysfs_root, bmaj, bmin)
-                            .is_ok_and(|sibs| sibs.contains(&(major, minor)))
+                        && let Ok(sibs) = btrfs_sibling_devs_at(sysfs_root, bmaj, bmin)
                     {
-                        return true;
+                        if major != 0 && sibs.contains(&(major, minor)) {
+                            is_direct = true;
+                            break;
+                        }
+                        if sibs.iter().any(|s| desc_devs.contains(s)) {
+                            is_indirect = true;
+                        }
                     }
                 }
             }
-            false
-        })
-        .collect()
+        }
+        if is_direct {
+            out.direct.push(e);
+        } else if is_indirect {
+            out.indirect.push(e);
+        }
+    }
+    out
 }
 
-fn find_mounts_for_device<'a>(
-    entries: &'a [MountEntry],
-    major: u32,
-    minor: u32,
-    canon_dev: &Path,
-) -> Vec<&'a MountEntry> {
+fn find_mounts_for_device<'a>(entries: &'a [MountEntry], major: u32, minor: u32, canon_dev: &Path) -> DeviceMounts<'a> {
     find_mounts_for_device_at(entries, major, minor, canon_dev, Path::new("/sys"), |src| {
         (std::fs::canonicalize(src).ok(), stat_block_rdev(src))
     })
@@ -1059,7 +1087,7 @@ fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
     let mounts = read_mountinfo().unwrap_or_default();
     let dev_mounts = find_mounts_for_device(&mounts, maj, min, &resolved.resolved);
 
-    let Some(&mount) = dev_mounts.first() else {
+    if dev_mounts.direct.is_empty() && dev_mounts.indirect.is_empty() {
         flush_bdev_cache(fd.as_fd(), dev_path);
         return Ok(Captured {
             fd,
@@ -1069,11 +1097,28 @@ fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
             stat_meta: None,
             guard: CaptureGuard::None,
         });
-    };
+    }
 
     if is_lvm_device(maj, min) {
+        let has_indirect = !dev_mounts.indirect.is_empty();
+        if has_indirect {
+            // `dm_suspend` during `lvcreate -s` does not quiesce filesystems mounted on upper
+            // holders (e.g. LUKS-on-LVM), so sync indirect superblocks first and mark crash-consistent.
+            sync_mount_superblocks(&dev_mounts.indirect);
+        }
         match capture_device_lvm(&resolved.resolved, maj, min) {
-            Ok(c) => return Ok(c),
+            Ok(mut c) => {
+                if has_indirect {
+                    c.snapshot_consistent = false;
+                    log::warn!(
+                        "captured LVM device {} via snapshot with mounted holder(s) ({}) after syncfs: \
+                         backup is crash-consistent only (LVM suspend does not quiesce upper holder filesystems)",
+                        dev_path.display(),
+                        format_mount_points(&dev_mounts.indirect),
+                    );
+                }
+                return Ok(c);
+            }
             Err(e) => {
                 log::warn!(
                     "LVM snapshot capture of {} failed ({e:#}); falling back to freeze/live capture",
@@ -1083,103 +1128,180 @@ fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
         }
     }
 
-    let any_forbidden = dev_mounts.iter().any(|m| is_forbidden_freeze_mount(&m.mount_point));
-    let freeze_allowed =
-        matches!(mount.fs_type.as_str(), "ext4" | "xfs") && size_bytes <= MAX_FIFREEZE_SIZE && !any_forbidden;
-    if freeze_allowed {
-        if let Some(buf_fd) = copy_frozen_device(
+    if dev_mounts.direct.is_empty() {
+        return capture_live_device(fd, size_bytes, dev_path, &dev_mounts.indirect);
+    }
+
+    let primary = dev_mounts.direct[0];
+    let any_forbidden = dev_mounts.direct.iter().any(|m| is_forbidden_freeze_mount(&m.mount_point));
+    let freeze_allowed = dev_mounts.indirect.is_empty()
+        && matches!(primary.fs_type.as_str(), "ext4" | "xfs")
+        && size_bytes <= MAX_FIFREEZE_SIZE
+        && !any_forbidden;
+    if freeze_allowed
+        && let Some(buf_fd) = copy_frozen_device(
             resolved.parent_fd.as_fd(),
             &resolved.leaf,
             &resolved.resolved,
             rdev,
-            &mount.mount_point,
+            &primary.mount_point,
             size_bytes,
-        )? {
-            return Ok(Captured {
-                fd: buf_fd,
-                size_bytes,
-                snapshot_consistent: true,
-                force_resync: true,
-                stat_meta: None,
-                guard: CaptureGuard::None,
-            });
-        }
-        return capture_live_device(fd, rdev, size_bytes, dev_path, mount);
+        )?
+    {
+        return Ok(Captured {
+            fd: buf_fd,
+            size_bytes,
+            snapshot_consistent: true,
+            force_resync: true,
+            stat_meta: None,
+            guard: CaptureGuard::None,
+        });
     }
 
-    capture_live_device(fd, rdev, size_bytes, dev_path, mount)
+    let mut all_mounts = Vec::with_capacity(dev_mounts.direct.len() + dev_mounts.indirect.len());
+    all_mounts.extend_from_slice(&dev_mounts.direct);
+    all_mounts.extend_from_slice(&dev_mounts.indirect);
+    capture_live_device(fd, size_bytes, dev_path, &all_mounts)
 }
 
 // Verifies an opened mountpoint directory fd still matches `mount` before calling `syncfs()`:
-// single-device mounts match `st_dev == rdev`, while anonymous-superblock multi-device mounts
-// (`btrfs`, `bcachefs`: `mount.major == 0`) match `fd_mount_id == mount.mount_id` and `major == 0`.
+// block-backed superblocks (`mount.major != 0`, including child partitions and `dm`/`md` holders)
+// match `st_dev == makedev(mount.major, mount.minor)`, while anonymous-superblock mounts (`btrfs`,
+// `bcachefs`: `mount.major == 0`) match `fd_mount_id == mount.mount_id` and `major == 0`.
 // Rejecting `FUSE_SUPER_MAGIC` on non-`fuseblk` entries defends against rapid `mnt_id` reuse.
-fn verify_syncfs_target(
-    mount: &MountEntry,
-    rdev: u64,
-    mount_st_dev: u64,
-    actual_mnt_id: Option<u64>,
-    f_type: u64,
-) -> bool {
+fn verify_syncfs_target(mount: &MountEntry, mount_st_dev: u64, actual_mnt_id: Option<u64>, f_type: u64) -> bool {
     if actual_mnt_id != Some(mount.mount_id) {
         return false;
     }
-    let dev_ok = if mount.major != 0 { mount_st_dev == rdev } else { rustix::fs::major(mount_st_dev) == 0 };
+    let dev_ok = if mount.major != 0 {
+        mount_st_dev == rustix::fs::makedev(mount.major, mount.minor)
+    } else {
+        rustix::fs::major(mount_st_dev) == 0
+    };
     let fs_ok = mount.fs_type == "fuseblk" || f_type != FUSE_SUPER_MAGIC;
     dev_ok && fs_ok
 }
 
-fn capture_live_device(
-    fd: OwnedFd,
-    rdev: u64,
-    size_bytes: u64,
-    dev_path: &Path,
-    mount: &MountEntry,
-) -> anyhow::Result<Captured> {
-    if let Ok(mount_fd) = rustix::fs::open(
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SuperblockKey<'a> {
+    Dev(u32, u32),
+    Anon(&'a str, &'a str),
+}
+
+fn superblock_key(mount: &MountEntry) -> SuperblockKey<'_> {
+    if mount.major != 0 {
+        SuperblockKey::Dev(mount.major, mount.minor)
+    } else {
+        SuperblockKey::Anon(&mount.fs_type, &mount.mount_source)
+    }
+}
+
+fn sync_mount_superblocks_with(mounts: &[&MountEntry], mut try_sync: impl FnMut(&MountEntry) -> bool) -> usize {
+    let mut synced = HashSet::new();
+    let mut count = 0usize;
+    for &mount in mounts {
+        let key = superblock_key(mount);
+        if synced.contains(&key) {
+            continue;
+        }
+        // Only record `key` after `try_sync` succeeds so overmounted earlier mountpoints fall
+        // through to subsequent mountpoints of the same superblock.
+        if try_sync(mount) {
+            synced.insert(key);
+            count += 1;
+        }
+    }
+    count
+}
+
+fn try_sync_mount(mount: &MountEntry) -> bool {
+    let mount_fd = match rustix::fs::open(
         &mount.mount_point,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
-        let actual_mnt_id = fd_mount_id(mount_fd.as_fd());
-        match (rustix::fs::fstat(&mount_fd), rustix::fs::fstatfs(&mount_fd)) {
-            (Ok(st), Ok(fs)) if verify_syncfs_target(mount, rdev, st.st_dev, actual_mnt_id, fs.f_type as u64) => {
-                if let Err(e) = rustix::fs::syncfs(&mount_fd) {
+        Ok(fd) => fd,
+        Err(e) => {
+            log::warn!("opening {} before syncfs failed: {}", mount.mount_point.display(), io::Error::from(e));
+            return false;
+        }
+    };
+    let actual_mnt_id = fd_mount_id(mount_fd.as_fd());
+    match (rustix::fs::fstat(&mount_fd), rustix::fs::fstatfs(&mount_fd)) {
+        (Ok(st), Ok(fs)) if verify_syncfs_target(mount, st.st_dev, actual_mnt_id, fs.f_type as u64) => {
+            match rustix::fs::syncfs(&mount_fd) {
+                Ok(()) => true,
+                Err(e) => {
                     log::warn!("syncfs({}) failed: {e}", mount.mount_point.display());
+                    false
                 }
             }
-            (Ok(st), Ok(_)) => {
-                log::warn!(
-                    "skipping syncfs on {}: mountpoint mismatch (mnt_id={actual_mnt_id:?} expected {}, dev {}:{} vs {}:{})",
-                    mount.mount_point.display(),
-                    mount.mount_id,
-                    rustix::fs::major(st.st_dev),
-                    rustix::fs::minor(st.st_dev),
-                    rustix::fs::major(rdev),
-                    rustix::fs::minor(rdev),
-                );
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                log::warn!("fstat/fstatfs({}) failed before syncfs: {e}", mount.mount_point.display());
-            }
+        }
+        (Ok(st), Ok(_)) => {
+            log::warn!(
+                "skipping syncfs on {}: mountpoint mismatch (mnt_id={actual_mnt_id:?} expected {}, dev {}:{} vs {}:{})",
+                mount.mount_point.display(),
+                mount.mount_id,
+                rustix::fs::major(st.st_dev),
+                rustix::fs::minor(st.st_dev),
+                mount.major,
+                mount.minor,
+            );
+            false
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            log::warn!("fstat/fstatfs({}) failed before syncfs: {e}", mount.mount_point.display());
+            false
         }
     }
+}
+
+fn sync_mount_superblocks(mounts: &[&MountEntry]) -> usize {
+    sync_mount_superblocks_with(mounts, try_sync_mount)
+}
+
+fn format_mount_points(mounts: &[&MountEntry]) -> String {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for m in mounts {
+        if seen.insert(m.mount_point.as_path()) {
+            out.push(m.mount_point.display().to_string());
+        }
+    }
+    out.join(", ")
+}
+
+fn format_fs_types(mounts: &[&MountEntry]) -> String {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for m in mounts {
+        if seen.insert(m.fs_type.as_str()) {
+            out.push(m.fs_type.as_str());
+        }
+    }
+    out.join("+")
+}
+
+fn capture_live_device(
+    fd: OwnedFd,
+    size_bytes: u64,
+    dev_path: &Path,
+    mounts: &[&MountEntry],
+) -> anyhow::Result<Captured> {
+    sync_mount_superblocks(mounts);
     flush_bdev_cache(fd.as_fd(), dev_path);
+    let fs_summary = format_fs_types(mounts);
+    let mp_summary = format_mount_points(mounts);
     if size_bytes > LARGE_LIVE_WARN_SIZE {
         log::warn!(
-            "capturing large mounted {} device {} ({} bytes, mounted at {}) live without a snapshot: \
+            "capturing large mounted {fs_summary} device {} ({size_bytes} bytes, mounted at {mp_summary}) live without a snapshot: \
              backup is crash-consistent only; use ZFS or LVM for snapshot-consistent backups",
-            mount.fs_type,
             dev_path.display(),
-            size_bytes,
-            mount.mount_point.display()
         );
     } else {
         log::warn!(
-            "capturing mounted {} device {} (mounted at {}) live after syncfs: backup is crash-consistent only",
-            mount.fs_type,
+            "capturing mounted {fs_summary} device {} (mounted at {mp_summary}) live after syncfs: backup is crash-consistent only",
             dev_path.display(),
-            mount.mount_point.display()
         );
     }
     Ok(Captured {
@@ -1774,26 +1896,40 @@ mod tests {
         assert_eq!(mb.mount_point, PathBuf::from("/mnt/btrfs"));
         assert!(find_mount_for_file(&bm, Some(999), 0, 45, Path::new("/mnt/btrfs/vm.img")).is_none());
 
-        // `verify_syncfs_target` accepts mounted btrfs/bcachefs (`major == 0`) and single-device
-        // mounts when `mnt_id` matches, and rejects mismatched `mnt_id`, device, or FUSE magic.
-        let rdev_btrfs = rustix::fs::makedev(259, 1);
+        // `verify_syncfs_target` matches block mounts (including child partitions and `dm` holders)
+        // against `makedev(mount.major, mount.minor)`, matches `btrfs`/`bcachefs` against
+        // `major == 0`, and rejects mismatched `mnt_id`, device, or FUSE magic.
         let rdev_ext4 = rustix::fs::makedev(259, 3);
+        let rdev_other = rustix::fs::makedev(259, 1);
         let rdev_fuseblk = rustix::fs::makedev(8, 33);
         let anon_subvol = rustix::fs::makedev(0, 99);
-        assert!(verify_syncfs_target(&bm[0], rdev_btrfs, anon_subvol, Some(70), BTRFS_SUPER_MAGIC));
-        assert!(!verify_syncfs_target(&bm[0], rdev_btrfs, anon_subvol, Some(71), BTRFS_SUPER_MAGIC));
-        assert!(!verify_syncfs_target(&bm[0], rdev_btrfs, anon_subvol, Some(70), FUSE_SUPER_MAGIC));
-        assert!(!verify_syncfs_target(&bm[0], rdev_btrfs, rdev_btrfs, Some(70), BTRFS_SUPER_MAGIC));
-        assert!(verify_syncfs_target(&bm[1], rdev_btrfs, anon_subvol, Some(71), 0xca45_1a4e));
-        assert!(!verify_syncfs_target(&bm[1], rdev_btrfs, anon_subvol, None, 0xca45_1a4e));
-        assert!(verify_syncfs_target(&bm[2], rdev_ext4, rdev_ext4, Some(72), 0xef53));
-        assert!(!verify_syncfs_target(&bm[2], rdev_ext4, rdev_btrfs, Some(72), 0xef53));
-        assert!(verify_syncfs_target(&bm[3], rdev_fuseblk, rdev_fuseblk, Some(73), FUSE_SUPER_MAGIC));
+        assert!(verify_syncfs_target(&bm[0], anon_subvol, Some(70), BTRFS_SUPER_MAGIC));
+        assert!(!verify_syncfs_target(&bm[0], anon_subvol, Some(71), BTRFS_SUPER_MAGIC));
+        assert!(!verify_syncfs_target(&bm[0], anon_subvol, Some(70), FUSE_SUPER_MAGIC));
+        assert!(!verify_syncfs_target(&bm[0], rdev_other, Some(70), BTRFS_SUPER_MAGIC));
+        assert!(verify_syncfs_target(&bm[1], anon_subvol, Some(71), 0xca45_1a4e));
+        assert!(!verify_syncfs_target(&bm[1], anon_subvol, None, 0xca45_1a4e));
+        assert!(verify_syncfs_target(&bm[2], rdev_ext4, Some(72), 0xef53));
+        assert!(!verify_syncfs_target(&bm[2], rdev_other, Some(72), 0xef53));
+        assert!(!verify_syncfs_target(&bm[2], rdev_ext4, Some(72), FUSE_SUPER_MAGIC));
+        assert!(verify_syncfs_target(&bm[3], rdev_fuseblk, Some(73), FUSE_SUPER_MAGIC));
+
+        let holder_entries = strata_disk::linux::parse_mountinfo(
+            "74 1 8:1 / /mnt/part1 rw - ext4 /dev/sda1 rw\n\
+             75 1 253:0 / /mnt/crypt rw - ext4 /dev/mapper/crypt rw\n",
+        );
+        assert!(verify_syncfs_target(&holder_entries[0], rustix::fs::makedev(8, 1), Some(74), 0xef53));
+        assert!(!verify_syncfs_target(&holder_entries[0], rustix::fs::makedev(8, 0), Some(74), 0xef53));
+        assert!(verify_syncfs_target(&holder_entries[1], rustix::fs::makedev(253, 0), Some(75), 0xef53));
+        assert!(!verify_syncfs_target(&holder_entries[1], rustix::fs::makedev(259, 2), Some(75), 0xef53));
+        assert!(!verify_syncfs_target(&holder_entries[1], rustix::fs::makedev(253, 0), Some(99), 0xef53));
+        assert!(!verify_syncfs_target(&holder_entries[1], rustix::fs::makedev(253, 0), Some(75), FUSE_SUPER_MAGIC));
 
         // Multi-mount check catches forbidden bind-mount under /var/lib even when first mount is /mnt/data.
         let dev_mounts = find_mounts_for_device(&entries, 253, 2, Path::new("/dev/dm-2"));
-        assert_eq!(dev_mounts.len(), 2);
-        assert!(dev_mounts.iter().any(|e| is_forbidden_freeze_mount(&e.mount_point)));
+        assert_eq!(dev_mounts.direct.len(), 2);
+        assert!(dev_mounts.indirect.is_empty());
+        assert!(dev_mounts.direct.iter().any(|e| is_forbidden_freeze_mount(&e.mount_point)));
         assert!(is_forbidden_freeze_mount(Path::new("/")));
         assert!(is_forbidden_freeze_mount(Path::new("/var")));
         assert!(is_forbidden_freeze_mount(Path::new("/var/log")));
@@ -1849,14 +1985,13 @@ rpool/vms@strata-file-zz
 69 1 0:47 / /mnt/bch rw - bcachefs /dev/zero:/dev/null rw
 ";
         let entries = strata_disk::linux::parse_mountinfo(sample);
-        let found: Vec<&Path> = find_mounts_for_device(&entries, 259, 99, Path::new("/dev/null"))
-            .into_iter()
-            .map(|e| e.mount_point.as_path())
-            .collect();
+        let found = find_mounts_for_device(&entries, 259, 99, Path::new("/dev/null"));
+        let found_direct: Vec<&Path> = found.direct.into_iter().map(|e| e.mount_point.as_path()).collect();
         assert_eq!(
-            found,
+            found_direct,
             vec![Path::new("/mnt/ext4"), Path::new("/mnt/btrfs"), Path::new("/mnt/fuseblk"), Path::new("/mnt/bch")]
         );
+        assert!(found.indirect.is_empty());
 
         // Secondary multi-device btrfs member discovered via `/sys/fs/btrfs/<fsid>/devices/*`.
         let tmp = tempfile::tempdir().unwrap();
@@ -1876,17 +2011,139 @@ rpool/vms@strata-file-zz
             "80 1 0:50 / /mnt/btrfs-raid rw - btrfs /dev/nvme0n1p1 rw\n\
              81 1 0:51 / /mnt/bch-raid rw - bcachefs /dev/nvme0n1p2:/dev/sdb1 rw\n",
         );
-        let found_secondary: Vec<&Path> =
-            find_mounts_for_device_at(&multi, 8, 17, Path::new("/dev/sdb1"), sys, |src| match src {
-                "/dev/nvme0n1p1" => (Some(PathBuf::from(src)), Some((259, 1))),
-                "/dev/nvme0n1p2" => (Some(PathBuf::from(src)), Some((259, 2))),
-                "/dev/sdb1" => (Some(PathBuf::from(src)), Some((8, 17))),
-                _ => (None, None),
-            })
-            .into_iter()
-            .map(|e| e.mount_point.as_path())
-            .collect();
-        assert_eq!(found_secondary, vec![Path::new("/mnt/btrfs-raid"), Path::new("/mnt/bch-raid")]);
+        let found_secondary = find_mounts_for_device_at(&multi, 8, 17, Path::new("/dev/sdb1"), sys, |src| match src {
+            "/dev/nvme0n1p1" => (Some(PathBuf::from(src)), Some((259, 1))),
+            "/dev/nvme0n1p2" => (Some(PathBuf::from(src)), Some((259, 2))),
+            "/dev/sdb1" => (Some(PathBuf::from(src)), Some((8, 17))),
+            _ => (None, None),
+        });
+        let direct_mps: Vec<&Path> = found_secondary.direct.into_iter().map(|e| e.mount_point.as_path()).collect();
+        assert_eq!(direct_mps, vec![Path::new("/mnt/btrfs-raid"), Path::new("/mnt/bch-raid")]);
+        assert!(found_secondary.indirect.is_empty());
+    }
+
+    #[test]
+    fn find_mounts_classifies_direct_vs_indirect_holders_and_dedups_syncfs_with_fallback() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sys = tmp.path();
+        let dev_block = sys.join("dev/block");
+        std::fs::create_dir_all(&dev_block).unwrap();
+
+        let disk = sys.join("devices/pci0000:00/nvme0/nvme0n1");
+        let p1 = disk.join("nvme0n1p1");
+        let p2 = disk.join("nvme0n1p2");
+        let dm0 = sys.join("devices/virtual/block/dm-0");
+        let dm1 = sys.join("devices/virtual/block/dm-1");
+        let sda1 = sys.join("devices/sda1");
+        for d in [&disk, &p1, &p2, &dm0, &dm1, &sda1] {
+            std::fs::create_dir_all(d.join("holders")).unwrap();
+        }
+        std::fs::write(disk.join("dev"), "259:0\n").unwrap();
+        std::fs::write(p1.join("partition"), "1\n").unwrap();
+        std::fs::write(p1.join("dev"), "259:1\n").unwrap();
+        std::fs::write(p2.join("partition"), "2\n").unwrap();
+        std::fs::write(p2.join("dev"), "259:2\n").unwrap();
+        std::fs::write(dm0.join("dev"), "253:0\n").unwrap();
+        std::fs::write(dm1.join("dev"), "253:1\n").unwrap();
+        std::fs::write(sda1.join("dev"), "8:1\n").unwrap();
+
+        symlink(&dm0, p2.join("holders/dm-0")).unwrap();
+        symlink(&dm1, dm0.join("holders/dm-1")).unwrap();
+        symlink(&disk, dev_block.join("259:0")).unwrap();
+        symlink(&p1, dev_block.join("259:1")).unwrap();
+        symlink(&p2, dev_block.join("259:2")).unwrap();
+        symlink(&dm0, dev_block.join("253:0")).unwrap();
+        symlink(&dm1, dev_block.join("253:1")).unwrap();
+
+        let btrfs_devs = sys.join("fs/btrfs/22222222-3333-4444-5555-666666666666/devices");
+        std::fs::create_dir_all(&btrfs_devs).unwrap();
+        symlink(&sda1, btrfs_devs.join("sda1")).unwrap();
+        symlink(&dm1, btrfs_devs.join("dm-1")).unwrap();
+
+        let sample = "\
+90 1 259:1 / /mnt/p1 rw - ext4 /dev/nvme0n1p1 rw
+91 1 253:1 / /mnt/crypt rw - ext4 /dev/mapper/crypt rw
+92 1 0:60 / /mnt/btrfs-holder rw - btrfs /dev/sda1 rw
+93 1 0:61 / /mnt/bch-holder rw - bcachefs /dev/sdb1:/dev/mapper/crypt rw
+94 1 0:62 / /tmp/spoof-fuse rw - fuse /dev/dm-1 rw
+95 1 0:63 / /tmp/spoof-sshfs rw - fuse.sshfs /dev/nvme0n1p1 rw
+96 1 0:64 / /tmp/spoof-dotdot rw - ext4 /dev/../dev/dm-1 rw
+97 1 0:65 / /tmp/spoof-bch rw - bcachefs /dev/dm-1:/dev/shm/x rw
+";
+        let entries = strata_disk::linux::parse_mountinfo(sample);
+        let resolver = |src: &str| match src {
+            "/dev/nvme0n1p1" => (Some(PathBuf::from("/dev/nvme0n1p1")), Some((259, 1))),
+            "/dev/mapper/crypt" => (Some(PathBuf::from("/dev/dm-1")), Some((253, 1))),
+            "/dev/sda1" => (Some(PathBuf::from("/dev/sda1")), Some((8, 1))),
+            "/dev/sdb1" => (Some(PathBuf::from("/dev/sdb1")), Some((8, 17))),
+            other => panic!("must not resolve untrusted or unexpected mount source: {other}"),
+        };
+        fn mps<'a>(v: &[&'a MountEntry]) -> Vec<&'a Path> {
+            v.iter().map(|e| e.mount_point.as_path()).collect()
+        }
+
+        // Whole disk `nvme0n1`: child partition + recursive holder + holder btrfs/bcachefs are all indirect.
+        let disk_m = find_mounts_for_device_at(&entries, 259, 0, Path::new("/dev/nvme0n1"), sys, resolver);
+        assert!(disk_m.direct.is_empty());
+        assert_eq!(
+            mps(&disk_m.indirect),
+            vec![
+                Path::new("/mnt/p1"),
+                Path::new("/mnt/crypt"),
+                Path::new("/mnt/btrfs-holder"),
+                Path::new("/mnt/bch-holder"),
+            ]
+        );
+
+        // Partition `nvme0n1p2` and LV `dm-0` (LUKS-on-LVM): see `dm-1` mounts as indirect, never sibling `p1`.
+        for (maj, min, dev) in [(259, 2, "/dev/nvme0n1p2"), (253, 0, "/dev/dm-0")] {
+            let m = find_mounts_for_device_at(&entries, maj, min, Path::new(dev), sys, resolver);
+            assert!(m.direct.is_empty(), "{dev} must have no direct mounts");
+            assert_eq!(
+                mps(&m.indirect),
+                vec![Path::new("/mnt/crypt"), Path::new("/mnt/btrfs-holder"), Path::new("/mnt/bch-holder")],
+            );
+        }
+
+        // Leaf holder `dm-1`: mounts are direct, indirect is empty (root excluded from descendants).
+        let leaf_m = find_mounts_for_device_at(&entries, 253, 1, Path::new("/dev/dm-1"), sys, resolver);
+        assert_eq!(
+            mps(&leaf_m.direct),
+            vec![Path::new("/mnt/crypt"), Path::new("/mnt/btrfs-holder"), Path::new("/mnt/bch-holder")],
+        );
+        assert!(leaf_m.indirect.is_empty());
+
+        // Superblock dedup + overmount fallback across block and anonymous (`major == 0`) mounts.
+        let sync_entries = strata_disk::linux::parse_mountinfo(
+            "100 1 8:1 / /mnt/a-overmounted rw - ext4 /dev/sda1 rw\n\
+             101 1 8:1 / /mnt/b-ok rw - ext4 /dev/sda1 rw\n\
+             102 1 8:1 / /mnt/c-dup rw - ext4 /dev/sda1 rw\n\
+             103 1 253:1 / /mnt/crypt rw - ext4 /dev/mapper/crypt rw\n\
+             104 1 0:70 /@root /mnt/b1-overmounted rw - btrfs /dev/sda1 rw\n\
+             105 1 0:71 /@home /mnt/b2-ok rw - btrfs /dev/sda1 rw\n\
+             106 1 0:72 /@var /mnt/b3-dup rw - btrfs /dev/sda1 rw\n\
+             107 1 0:73 / /mnt/bch rw - bcachefs /dev/sdb1:/dev/dm-1 rw\n",
+        );
+        let refs: Vec<&MountEntry> = sync_entries.iter().collect();
+        let mut attempted = Vec::new();
+        let synced = sync_mount_superblocks_with(&refs, |m| {
+            attempted.push(m.mount_point.clone());
+            !m.mount_point.to_string_lossy().contains("overmounted")
+        });
+        assert_eq!(synced, 4);
+        assert_eq!(
+            attempted,
+            vec![
+                PathBuf::from("/mnt/a-overmounted"),
+                PathBuf::from("/mnt/b-ok"),
+                PathBuf::from("/mnt/crypt"),
+                PathBuf::from("/mnt/b1-overmounted"),
+                PathBuf::from("/mnt/b2-ok"),
+                PathBuf::from("/mnt/bch"),
+            ]
+        );
     }
 
     #[test]

@@ -77,11 +77,12 @@ Verifies `strata-open` and Linux raw-device restore against real Linux `btrfs` a
 1. **`btrfs` file snapshot (directly mounted vs nested unmounted subvolume):** On a root-owned (`0755`) mounted `btrfs` subvolume `/mnt/btrfs`, backing up a regular file directly in `/mnt/btrfs/vm.img` resolves the mount via `/proc/self/fdinfo` `mnt_id`, passes `fstat(&parent_fd).st_dev == pre_meta.dev`, creates and cleans up `.strata-file-snap-*` cleanly (`snapshot_consistent = true`), and restores byte for byte. Backing up a file inside a nested unmounted subvolume `/mnt/btrfs/nested/vm.img` fails fast before calling `btrfs subvolume snapshot` with a warning (`nested unmounted btrfs subvolume`) and falls back to live read cleanly.
 2. **Mounted `btrfs` / `bcachefs` raw-device `syncfs()`:** Backing up a mounted `btrfs` or `bcachefs` raw block device verifies `fd_mount_id == mount.mount_id` and non-FUSE superblock magic and invokes `syncfs()` without logging `"skipping syncfs"`.
 3. **Multi-device `btrfs` and `bcachefs` members:** On a 2-device `btrfs` filesystem (`/dev/vdb1` + `/dev/vdc1`, where `/proc/self/mountinfo` lists only `/dev/vdb1`) and a 2-device `bcachefs` filesystem (`mount_source = /dev/vdd1:/dev/vde1`), `strata-open` recognizes secondary members as mounted (running `syncfs()`), `strata restore --to <secondary-member>` refuses to overwrite the mounted member, and attaching a USB secondary member causes `strata-open` to refuse files on that mount.
+4. **Mounted child partitions and `dm-crypt` / LVM holders:** Backing up a raw whole disk with a mounted child partition (e.g., `/dev/loop4` with `/dev/loop4p1` mounted) or a raw partition / LVM LV with a mounted `dm-crypt` holder (`/dev/loop4p2` or `/dev/vg/lv` -> `/dev/mapper/strata-crypt` mounted) detects the indirect mount via `/sys/dev/block/<maj>:<min>` child partitions / recursive `holders/*`, verifies `st_dev == makedev(mount.major, mount.minor)`, runs `syncfs()` on each distinct mounted superblock without logging `"skipping syncfs"` (never attempting `FIFREEZE` on indirect mounts), and logs the crash-consistent warning (marking LUKS-on-LVM snapshots `snapshot_consistent = false`).
 
-The dev sandbox has no root mount privileges and no kernel `btrfs`/`bcachefs` mounts.
+The dev sandbox has no root mount privileges and no kernel `btrfs`/`bcachefs`/`dm-crypt` mounts.
 
 ```sh
-# As root on a Linux host with btrfs-progs (and bcachefs-tools for bcachefs):
+# As root on a Linux host with btrfs-progs (and bcachefs-tools / cryptsetup):
 # 1. Directly mounted btrfs subvolume + nested unmounted subvolume:
 mkfs.btrfs -f /dev/loop0 /dev/loop1
 install -d -m 0755 /mnt/strata-btrfs
@@ -102,9 +103,30 @@ install -d -m 0755 /mnt/strata-bch
 mount -t bcachefs /dev/loop2:/dev/loop3 /mnt/strata-bch
 # Configure device source `bch_dev2` (/dev/loop3), run backup via strata-open (runs `syncfs` without "skipping syncfs"),
 # and confirm `strata restore bch_dev2 latest --to /dev/loop3 --yes` refuses the mounted secondary bcachefs member.
+
+# 3. Whole-disk child partition and dm-crypt/LVM holder:
+truncate -s 128M /tmp/strata-holder.img
+LOOP=$(losetup -fP --show /tmp/strata-holder.img)
+sfdisk "$LOOP" <<'EOF'
+label: gpt
+size=40M, type=L
+type=L
+EOF
+mkfs.ext4 -q "${LOOP}p1"
+install -d -m 0755 /mnt/strata-part1 /mnt/strata-crypt
+mount "${LOOP}p1" /mnt/strata-part1
+printf 'strata-test-pass' | cryptsetup luksFormat --batch-mode "${LOOP}p2" -
+printf 'strata-test-pass' | cryptsetup open "${LOOP}p2" strata-crypt -
+mkfs.ext4 -q /dev/mapper/strata-crypt
+mount /dev/mapper/strata-crypt /mnt/strata-crypt
+# Configure device sources `whole_disk` ($LOOP) and `luks_backing` (${LOOP}p2) (and optionally a LUKS-on-LVM LV),
+# run backups via strata-open, and inspect `journalctl -u strata-open`:
+# - `whole_disk` detects both `/mnt/strata-part1` and `/mnt/strata-crypt`, runs `syncfs` without "skipping syncfs",
+#   and logs the crash-consistent warning (`snapshot_consistent = false`).
+# - `luks_backing` detects `/mnt/strata-crypt`, runs `syncfs` without "skipping syncfs", and logs the crash-consistent warning.
 ```
 
-Expected: `btrfs_direct` snapshots cleanly and leaves zero `.strata-file-snap-*` subvolumes; `btrfs_nested` logs the nested-subvolume warning and falls back to live read; `btrfs_dev2` and `bch_dev2` invoke `syncfs` without skipping; restoring onto either mounted secondary member is refused; and files on a multi-device `btrfs`/`bcachefs` mount containing a USB member are refused.
+Expected: `btrfs_direct` snapshots cleanly and leaves zero `.strata-file-snap-*` subvolumes; `btrfs_nested` logs the nested-subvolume warning and falls back to live read; `btrfs_dev2`, `bch_dev2`, `whole_disk`, and `luks_backing` invoke `syncfs` on each mounted superblock without logging `"skipping syncfs"` and log the crash-consistent warning; restoring onto either mounted secondary member is refused; and files on a multi-device `btrfs`/`bcachefs` mount containing a USB member are refused.
 
 Latest result: not run yet.
 

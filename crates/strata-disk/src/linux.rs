@@ -279,8 +279,9 @@ fn mounted_set_from_entries(entries: &[MountEntry], stat_sources: bool) -> Mount
     }
 }
 
-fn collect_disk_devs_and_names(
+fn collect_block_tree(
     dir: &Path,
+    include_self: bool,
     devs: &mut BTreeSet<(u32, u32)>,
     names: &mut BTreeSet<String>,
     visited: &mut HashSet<PathBuf>,
@@ -289,40 +290,66 @@ fn collect_disk_devs_and_names(
     if depth > 8 {
         return;
     }
-    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if !visited.insert(key) {
+    let Ok(canon) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !canon.is_dir() || !visited.insert(canon.clone()) {
         return;
     }
-    if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
-        names.insert(name.to_string());
-    }
-    if let Some(raw) = read_trimmed(&dir.join("dev"))
-        && let Some(pair) = parse_maj_min(&raw)
-    {
-        devs.insert(pair);
+    if include_self {
+        // Use the canonical kobject name so `/sys/dev/block/<maj>:<min>` resolves to `<name>` rather than `<maj>:<min>`.
+        if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
+            names.insert(name.to_string());
+        }
+        if let Some(raw) = read_trimmed(&canon.join("dev"))
+            && let Some(pair) = parse_maj_min(&raw)
+        {
+            devs.insert(pair);
+        }
     }
 
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    if let Ok(entries) = std::fs::read_dir(&canon) {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.join("partition").exists() {
-                collect_disk_devs_and_names(&p, devs, names, visited, depth + 1);
+                collect_block_tree(&p, true, devs, names, visited, depth + 1);
             }
         }
     }
-    let holders = dir.join("holders");
-    if let Ok(entries) = std::fs::read_dir(holders) {
+    if let Ok(entries) = std::fs::read_dir(canon.join("holders")) {
         for entry in entries.flatten() {
-            collect_disk_devs_and_names(&entry.path(), devs, names, visited, depth + 1);
+            collect_block_tree(&entry.path(), true, devs, names, visited, depth + 1);
         }
     }
+}
+
+pub fn collect_block_descendants_at(
+    sysfs_root: &Path,
+    major: u32,
+    minor: u32,
+) -> (BTreeSet<(u32, u32)>, BTreeSet<String>) {
+    let mut devs = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    if major == 0 {
+        return (devs, names);
+    }
+    let root = sysfs_root.join("dev/block").join(format!("{major}:{minor}"));
+    let mut visited = HashSet::new();
+    collect_block_tree(&root, false, &mut devs, &mut names, &mut visited, 0);
+    devs.remove(&(major, minor));
+    if let Ok(canon) = std::fs::canonicalize(&root)
+        && let Some(root_name) = canon.file_name().and_then(|n| n.to_str())
+    {
+        names.remove(root_name);
+    }
+    (devs, names)
 }
 
 fn is_sys_block_mounted(disk_dir: &Path, mounted: &MountedSet) -> bool {
     let mut devs = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut visited = HashSet::new();
-    collect_disk_devs_and_names(disk_dir, &mut devs, &mut names, &mut visited, 0);
+    collect_block_tree(disk_dir, true, &mut devs, &mut names, &mut visited, 0);
     if devs.iter().any(|d| mounted.devs.contains(d)) {
         return true;
     }
@@ -1984,5 +2011,62 @@ mod tests {
         {
             assert!(probe_is_block_device(&trusted_link).unwrap());
         }
+    }
+
+    #[test]
+    fn collect_block_descendants_walks_partitions_recursive_holders_and_excludes_self() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sys = tmp.path();
+        let dev_block = sys.join("dev/block");
+        std::fs::create_dir_all(&dev_block).unwrap();
+
+        let disk = sys.join("devices/pci0000:00/nvme0/nvme0n1");
+        let p1 = disk.join("nvme0n1p1");
+        let p2 = disk.join("nvme0n1p2");
+        let dm0 = sys.join("devices/virtual/block/dm-0");
+        let dm1 = sys.join("devices/virtual/block/dm-1");
+        for d in [&disk, &p1, &p2, &dm0, &dm1] {
+            std::fs::create_dir_all(d.join("holders")).unwrap();
+        }
+        std::fs::write(disk.join("dev"), "259:0\n").unwrap();
+        std::fs::write(p1.join("partition"), "1\n").unwrap();
+        std::fs::write(p1.join("dev"), "259:1\n").unwrap();
+        std::fs::write(p2.join("partition"), "2\n").unwrap();
+        std::fs::write(p2.join("dev"), "259:2\n").unwrap();
+        std::fs::write(dm0.join("dev"), "253:0\n").unwrap();
+        std::fs::write(dm1.join("dev"), "253:1\n").unwrap();
+
+        symlink(&dm0, p2.join("holders/dm-0")).unwrap();
+        symlink(&dm1, dm0.join("holders/dm-1")).unwrap();
+        // Cycle back-link verifies visited-set termination and strict self-exclusion.
+        symlink(&dm0, dm1.join("holders/dm-0")).unwrap();
+
+        symlink(&disk, dev_block.join("259:0")).unwrap();
+        symlink(&p1, dev_block.join("259:1")).unwrap();
+        symlink(&p2, dev_block.join("259:2")).unwrap();
+        symlink(&dm0, dev_block.join("253:0")).unwrap();
+        symlink(&dm1, dev_block.join("253:1")).unwrap();
+
+        let (devs, names) = collect_block_descendants_at(sys, 259, 0);
+        assert_eq!(devs, BTreeSet::from([(259, 1), (259, 2), (253, 0), (253, 1)]));
+        assert_eq!(names, BTreeSet::from(["nvme0n1p1".into(), "nvme0n1p2".into(), "dm-0".into(), "dm-1".into()]));
+
+        let (devs, names) = collect_block_descendants_at(sys, 259, 2);
+        assert_eq!(devs, BTreeSet::from([(253, 0), (253, 1)]));
+        assert_eq!(names, BTreeSet::from(["dm-0".into(), "dm-1".into()]));
+
+        let (devs, names) = collect_block_descendants_at(sys, 253, 0);
+        assert_eq!(devs, BTreeSet::from([(253, 1)]));
+        assert_eq!(names, BTreeSet::from(["dm-1".into()]));
+
+        assert_eq!(collect_block_descendants_at(sys, 0, 42), (BTreeSet::new(), BTreeSet::new()));
+        assert_eq!(collect_block_descendants_at(sys, 99, 99), (BTreeSet::new(), BTreeSet::new()));
+
+        // `is_sys_block_mounted` via `/sys/dev/block/<maj>:<min>` resolves canonical name `nvme0n1`.
+        let mut mounted = MountedSet::default();
+        mounted.sources.insert("/dev/nvme0n1".into());
+        assert!(is_sys_block_mounted(&dev_block.join("259:0"), &mounted));
     }
 }
