@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, bail, ensure};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -16,8 +17,8 @@ pub use strata_blockio::restore::BlockRestoreStats;
 use strata_blockio::restore::{RestoreEvent, RestoreTarget, RestoreTransport, restore_delta, restore_full};
 use strata_blockio::write_all_at;
 use strata_disk::linux::{
-    ResolvedPath, WalkOpts, blkzeroout_or_write_zeros, clear_nonblock, ioctl_blkflsbuf, open_block_device_excl_at,
-    probe_path_nofollow, resolve_path_nofollow,
+    ResolvedPath, WalkOpts, blkzeroout_or_write_zeros, clear_nonblock, invalidate_offline_cbt_stores, ioctl_blkflsbuf,
+    open_block_device_excl_at, probe_path_nofollow, resolve_path_nofollow,
 };
 use strata_disk::plan::{file_read_padded_at, sparse_zero_file};
 use strata_proto::BusyBackoff;
@@ -58,6 +59,7 @@ fn open_device_rw_at(
         display_path.display(),
         opened.size_bytes
     );
+    let _ = invalidate_offline_cbt_stores(None, Some((resolved_path, &opened.file)), &AtomicBool::new(false))?;
     if let Err(e) = ioctl_blkflsbuf(opened.file.as_fd()) {
         log::warn!("BLKFLSBUF on {} failed: {e}", display_path.display());
     }

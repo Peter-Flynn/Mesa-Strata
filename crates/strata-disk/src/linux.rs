@@ -746,7 +746,7 @@ fn invalidate_offline_cbt_stores_on_disks(
     Ok(invalidated)
 }
 
-fn invalidate_offline_cbt_stores(
+pub fn invalidate_offline_cbt_stores(
     skip_disk_dev: Option<&Path>,
     open_target: Option<(&Path, &File)>,
     cancel: &AtomicBool,
