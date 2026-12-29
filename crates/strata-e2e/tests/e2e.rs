@@ -2101,10 +2101,10 @@ fn with_svc_session<T>(
     auth: &strata_svc::backup::ClientAuth,
     f: impl FnOnce(&mut strata_svc::backup::NetSession<DuplexPipe, DuplexPipe>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let (p_ctl, mut c_ctl) = DuplexPipe::pair()?;
-    let (p_data, mut c_data) = DuplexPipe::pair()?;
+    let (p_ctl, c_ctl) = DuplexPipe::pair()?;
+    let (p_data, c_data) = DuplexPipe::pair()?;
     // Zero keys or restore tokens cross into the sandboxed network worker thread.
-    let worker = std::thread::spawn(move || strata_svc::net_child::run_net_child(&mut c_ctl, &mut c_data));
+    let worker = std::thread::spawn(move || strata_svc::net_child::run_net_child_owned(c_ctl, c_data, None));
     let res = (|| {
         let mut sess = strata_svc::backup::NetSession::connect(
             p_ctl,
@@ -2125,6 +2125,53 @@ fn with_svc_session<T>(
         Ok(Err(e)) => bail!("net_child exited with error: {e:#}"),
         Err(_) => bail!("net_child panicked"),
     }
+}
+
+fn e2e_block_backup(
+    session: &mut strata_svc::backup::NetSession<DuplexPipe, DuplexPipe>,
+    source_name: &str,
+    geometry: strata_proto::msg::BlockGeometry,
+    interval_secs: Option<u64>,
+    image: &[u8],
+    checkpoint_bytes: u64,
+) -> anyhow::Result<strata_svc::backup::BlockBackupOutcome> {
+    strata_svc::backup::run_planned_block_backup(
+        session,
+        source_name,
+        geometry,
+        interval_secs,
+        strata_svc::tracker::ChangeMap {
+            dirty_blocks: strata_svc::bitmap::BlockMask::empty(0),
+            allocated_blocks: None,
+            full_resync: true,
+        },
+        strata_svc::exclusions::ExclusionSet::empty(),
+        None,
+        checkpoint_bytes,
+        None,
+        |_mask, _excl| Ok(SliceSource(image)),
+    )
+}
+
+fn e2e_disk_restore<B: strata_disk::plan::RawDiskBackend>(
+    session: &mut strata_svc::backup::NetSession<DuplexPipe, DuplexPipe>,
+    source: &str,
+    snapshot: &str,
+    backend: &mut B,
+    opts: &strata_disk::plan::DiskRestoreOptions,
+    replace: bool,
+    cancel: &AtomicBool,
+) -> anyhow::Result<strata_disk::plan::DiskRestoreStats> {
+    strata_svc::restore::ensure_replace_allowed(session.role(), replace)?;
+    let layout = strata_disk::DiskLayout::from_json_bytes(&session.get_disk_layout(source, snapshot)?)?;
+    let stats = {
+        let mut transport = strata_svc::restore::SessionDiskRestoreTransport::new(session, source, snapshot);
+        strata_disk::plan::DiskRestoreEngine::restore(backend, &mut transport, &layout, opts, cancel)?
+    };
+    if replace {
+        session.rebase(source, snapshot)?;
+    }
+    Ok(stats)
 }
 
 fn make_cbt_cursor(cont_byte: u8, server_gen: u64, snap: &str) -> strata_svc::tracker::PersistedCbtState {
@@ -2183,8 +2230,8 @@ fn t_svc_net_child_block_and_corrupt() -> anyhow::Result<()> {
     use strata_proto::crypto::{RestoreToken, Role};
     use strata_proto::msg::{BlockGeometry, SourceKind};
     use strata_proto::session::Compression;
-    use strata_svc::backup::{ClientAuth, NetSession, run_block_backup};
-    use strata_svc::net_child::run_net_child;
+    use strata_svc::backup::{ClientAuth, NetSession};
+    use strata_svc::net_child::run_net_child_owned;
     use strata_svc::restore::{FileRestoreTarget, run_block_restore};
 
     // Flips one payload byte in the first ReadOp::Extent frame on the data pipe to prove
@@ -2251,22 +2298,22 @@ fn t_svc_net_child_block_and_corrupt() -> anyhow::Result<()> {
 
     let (s1, s2) = with_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()), |sess| {
         ensure!(sess.role() == Role::ReadWrite);
-        let out1 = run_block_backup(
+        let out1 = e2e_block_backup(
             sess,
             "winvol",
             BlockGeometry { size_bytes: img1.len() as u64, block_size: bs },
             Some(900),
-            &mut SliceSource(&img1),
+            &img1,
             64 * 1024,
         )?;
         ensure!(out1.stats.blocks_sent > 0 && out1.stats.checkpoints > 0, "expected blocks+checkpoints: {out1:?}");
 
-        let out2 = run_block_backup(
+        let out2 = e2e_block_backup(
             sess,
             "winvol",
             BlockGeometry { size_bytes: img2.len() as u64, block_size: bs },
             Some(900),
-            &mut SliceSource(&img2),
+            &img2,
             256 * 1024,
         )?;
         ensure!(out2.stats.groups_matched >= 1 && out2.stats.blocks_discarded >= 1, "{out2:?}");
@@ -2309,9 +2356,9 @@ fn t_svc_net_child_block_and_corrupt() -> anyhow::Result<()> {
 
     // 3. Corrupted block over data pipe rejected via XXH3-128 before mutating target.
     {
-        let (p_ctl, mut c_ctl) = DuplexPipe::pair()?;
-        let (p_data, mut c_data) = DuplexPipe::pair()?;
-        let bad_child = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+        let (p_ctl, c_ctl) = DuplexPipe::pair()?;
+        let (p_data, c_data) = DuplexPipe::pair()?;
+        let bad_child = std::thread::spawn(move || run_net_child_owned(c_ctl, c_data, None));
         let corrupt_data = CorruptFirstExtent { inner: p_data, buf: Vec::new(), pos: 0, corrupted: false };
         let mut bad_sess = NetSession::connect(
             p_ctl,
@@ -2558,7 +2605,7 @@ fn t_svc_net_child_disk_backup_and_restore() -> anyhow::Result<()> {
     use strata_proto::msg::SourceKind;
     use strata_svc::backup::{ClientAuth, NetSession, PlannedPartitionBackup, run_planned_disk_backup};
     use strata_svc::bitmap::BlockMask;
-    use strata_svc::restore::{FileRestoreTarget, run_disk_restore, run_partition_restore};
+    use strata_svc::restore::{FileRestoreTarget, run_partition_restore};
     use strata_svc::tracker::ChangeMap;
 
     let w = World::new()?;
@@ -2653,17 +2700,17 @@ fn t_svc_net_child_disk_backup_and_restore() -> anyhow::Result<()> {
         DiskRestoreOptions { mode: DiskRestoreMode::Delta, verify: true, keep_guids: true, run_post_restore: false };
 
     with_svc_session(&w, &ClientAuth::RestoreToken(token), |ro_sess| {
-        let err = run_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &full_opts, true, &cancel)
+        let err = e2e_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &full_opts, true, &cancel)
             .expect_err("RestoreOnly disk --replace must fail");
         ensure!(err.to_string().contains("--replace requires a ReadWrite key"), "{err}");
 
-        let full_st = run_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &full_opts, false, &cancel)?;
+        let full_st = e2e_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &full_opts, false, &cancel)?;
         ensure!(full_st.partitions_restored == 2 && full_st.total_verify.is_some());
         let disk_bytes = std::fs::read(&disk_img_path)?;
         ensure!(&disk_bytes[ONE_MIB as usize..ONE_MIB as usize + esp_len as usize] == esp_img.as_slice());
         ensure!(&disk_bytes[2 * ONE_MIB as usize..2 * ONE_MIB as usize + os_len as usize] == os_img.as_slice());
 
-        let delta_st = run_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &delta_opts, false, &cancel)?;
+        let delta_st = e2e_disk_restore(ro_sess, "windisk", &ds2, &mut backend, &delta_opts, false, &cancel)?;
         ensure!(delta_st.total_restore.blocks_written == 0 && delta_st.total_verify.is_some());
 
         let part_path = w.path("svc-disk-p2.img");
@@ -2674,7 +2721,7 @@ fn t_svc_net_child_disk_backup_and_restore() -> anyhow::Result<()> {
     })?;
 
     with_svc_session(&w, &ClientAuth::Seed(rw_seed), |rw_sess| {
-        let st = run_disk_restore(rw_sess, "windisk", &ds1, &mut backend, &delta_opts, true, &cancel)?;
+        let st = e2e_disk_restore(rw_sess, "windisk", &ds1, &mut backend, &delta_opts, true, &cancel)?;
         ensure!(st.total_restore.blocks_written == 2 && st.total_verify.is_some());
         ensure!(
             w.server.get_prop("tank/strata/nas/blk", "strata:rebase:windisk")?.is_some(),
@@ -3245,7 +3292,7 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
     use strata_disk::vhdx::VhdxFile;
     use strata_proto::crypto::{RestoreToken, Role};
     use strata_proto::msg::BlockGeometry;
-    use strata_svc::backup::{ClientAuth, run_block_backup};
+    use strata_svc::backup::ClientAuth;
     use strata_svc::restore::materialize_browse_vhdx;
 
     let read_vhdx = |path: &Path, off: u64, len: usize| -> anyhow::Result<Vec<u8>> {
@@ -3272,8 +3319,8 @@ fn t_vhdx_browse_block_and_disk_full_and_delta() -> anyhow::Result<()> {
 
     let (vol_s1, vol_s2) = with_svc_session(&w, &ClientAuth::Seed(rw_seed.clone()), |sess| {
         let geom = BlockGeometry { size_bytes: vol_size as u64, block_size: bs };
-        let o1 = run_block_backup(sess, "winvol", geom, Some(900), &mut SliceSource(&vol_g1), 1024 * 1024)?;
-        let o2 = run_block_backup(sess, "winvol", geom, Some(900), &mut SliceSource(&vol_g2), 1024 * 1024)?;
+        let o1 = e2e_block_backup(sess, "winvol", geom, Some(900), &vol_g1, 1024 * 1024)?;
+        let o2 = e2e_block_backup(sess, "winvol", geom, Some(900), &vol_g2, 1024 * 1024)?;
         Ok((o1.snapshot, o2.snapshot))
     })?;
 

@@ -19,29 +19,18 @@ fn kill_and_wait(net: NetClient, mut child: Child) {
     let _ = child.wait();
 }
 
-fn spawn_net_child_inner(
-    exe: &Path,
-    args: &[&str],
-    cfg: &ClientConfig,
-    seed: &Ed25519Seed,
-    require_priv_drop: bool,
-    extra_env: &[(String, String)],
-) -> anyhow::Result<(NetClient, Child)> {
-    let server_pk = cfg.server_pubkey()?;
+fn build_net_child_cmd(exe: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args).env_clear().current_dir("/").stdout(Stdio::null());
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    if rustix::process::geteuid().is_root() {
-        strata_zfs::zvalidate::drop_to_nobody(&mut cmd);
-    } else if require_priv_drop {
-        anyhow::bail!(
-            "cannot drop privileges to nobody for net-child when running as uid {} \
-             (run as root or use the socket-activated strata-client-net service)",
-            rustix::process::geteuid().as_raw()
-        );
-    }
+    cmd
+}
+
+fn finish_spawn_net_child(
+    mut cmd: Command,
+    cfg: &ClientConfig,
+    seed: &Ed25519Seed,
+) -> anyhow::Result<(NetClient, Child)> {
+    let server_pk = cfg.server_pubkey()?;
     let (ours, theirs) = LocalSock::pair()?;
     cmd.stdin(Stdio::from(OwnedFd::from(theirs)));
     let child = cmd.spawn()?;
@@ -79,11 +68,22 @@ pub fn spawn_net_child(
     cfg: &ClientConfig,
     seed: &Ed25519Seed,
 ) -> anyhow::Result<(NetClient, Child)> {
-    spawn_net_child_inner(exe, args, cfg, seed, true, &[])
+    let mut cmd = build_net_child_cmd(exe, args);
+    if rustix::process::geteuid().is_root() {
+        strata_zfs::zvalidate::drop_to_nobody(&mut cmd);
+    } else {
+        anyhow::bail!(
+            "cannot drop privileges to nobody for net-child when running as uid {} \
+             (run as root or use the socket-activated strata-client-net service)",
+            rustix::process::geteuid().as_raw()
+        );
+    }
+    finish_spawn_net_child(cmd, cfg, seed)
 }
 
 /// Test-only helper for unprivileged sandbox e2e runs where dropping to `nobody` requires
 /// root and fault-injection environment variables must be forwarded explicitly.
+#[cfg(feature = "test-support")]
 pub fn spawn_net_child_for_test(
     exe: &Path,
     args: &[&str],
@@ -91,7 +91,14 @@ pub fn spawn_net_child_for_test(
     seed: &Ed25519Seed,
     extra_env: &[(String, String)],
 ) -> anyhow::Result<(NetClient, Child)> {
-    spawn_net_child_inner(exe, args, cfg, seed, false, extra_env)
+    let mut cmd = build_net_child_cmd(exe, args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    if rustix::process::geteuid().is_root() {
+        strata_zfs::zvalidate::drop_to_nobody(&mut cmd);
+    }
+    finish_spawn_net_child(cmd, cfg, seed)
 }
 
 /// Relocates the inherited net-child IPC socket from stdin onto fd 3, redirects stdin to

@@ -17,6 +17,7 @@ path = "src/bin/strata-open.rs"
 [features]
 lzc = ["strata-zfs/lzc"]
 fault-injection = ["strata-proto/fault-injection"]
+test-support = []
 
 [dependencies]
 anyhow.workspace = true
@@ -32,6 +33,9 @@ strata-proto.workspace = true
 strata-zfs.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+strata-zfs = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

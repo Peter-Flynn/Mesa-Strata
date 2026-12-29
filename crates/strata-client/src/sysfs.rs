@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
-use strata_disk::linux::{MountEntry, read_mountinfo};
+use strata_disk::linux::{MountEntry, is_trusted_block_mount_source, read_mountinfo};
 
 pub fn check_not_removable_bus(dev: u64) -> anyhow::Result<()> {
     check_not_removable_bus_at(Path::new("/sys"), rustix::fs::major(dev), rustix::fs::minor(dev))
@@ -99,7 +99,7 @@ fn check_anon_dev_mounts(
         }
     }
     for m in matched {
-        if !m.mount_source.starts_with("/dev/") {
+        if !is_trusted_block_mount_source(m) {
             continue;
         }
         let Some((bmaj, bmin)) = resolve_dev(Path::new(&m.mount_source)) else {
@@ -329,5 +329,33 @@ mod tests {
         symlink(&usb_part, btrfs_devs.join("sdb1")).unwrap();
         assert!(check_anon_dev_mounts(sys, &mounts, 42, Some(Path::new("/mnt/btrfs/vm.img")), resolver).is_err());
         assert!(check_anon_dev_mounts(sys, &mounts, 99, Some(Path::new("/mnt/btrfs/sub/vm.img")), resolver).is_err());
+
+        // Unprivileged FUSE and non-/dev, /dev/shm, or `..` mount sources must be skipped before
+        // touching the filesystem path.
+        let spoofed: Vec<MountEntry> = [
+            ("fuse", "/dev/sdb1"),
+            ("fuse.sshfs", "/dev/sdb1"),
+            ("btrfs", "/dev/../tmp/hang"),
+            ("btrfs", "/dev/shm/x"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (fs_type, mount_source))| MountEntry {
+            major: 0,
+            minor: 70 + i as u32,
+            root: "/".into(),
+            mount_point: PathBuf::from(format!("/mnt/spoof{i}")),
+            mount_options: "rw".into(),
+            fs_type: fs_type.into(),
+            mount_source: mount_source.into(),
+            super_options: "rw".into(),
+        })
+        .collect();
+        for (i, entry) in spoofed.iter().enumerate() {
+            check_anon_dev_mounts(sys, &spoofed, entry.minor, Some(&entry.mount_point.join("f")), |p| {
+                panic!("must not resolve untrusted mount source #{i}: {}", p.display())
+            })
+            .unwrap();
+        }
     }
 }

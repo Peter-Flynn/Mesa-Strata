@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 mod lzc;
 pub mod real;
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(any(test, feature = "test-support"))]
 pub use fake::{Fake, WrappedZfs, ZfsWrap};
 pub use real::Real;
 pub use zvalidate::{ZValidate, ZValidateOpts, ZValidateStatus};

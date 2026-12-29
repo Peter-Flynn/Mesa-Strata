@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use strata_blockio::store::AlignedBuf;
 use strata_disk::linux::{
     MountEntry, ResolvedPath, WalkOpts, check_trusted_dir_stat, clear_nonblock, ioctl_blkflsbuf, ioctl_blkgetsize64,
-    read_mountinfo, resolve_path_nofollow,
+    is_trusted_block_mount_source, read_mountinfo, resolve_path_nofollow,
 };
 use strata_proto::fs::clean_tool_command;
 pub use strata_proto::fs::{ZFS_SUPER_MAGIC, lookup_user};
@@ -476,8 +476,8 @@ pub(crate) fn find_mounts_for_device<'a>(
     entries
         .iter()
         .filter(|e| {
-            (e.major == major && e.minor == minor)
-                || (e.mount_source.starts_with('/')
+            (major != 0 && e.major == major && e.minor == minor)
+                || (is_trusted_block_mount_source(e)
                     && std::fs::canonicalize(&e.mount_source).ok().as_deref() == Some(canon_dev))
         })
         .collect()
@@ -1712,6 +1712,28 @@ rpool/vms@strata-file-zz
 -bad/ds@strata-file-0123
 ";
         assert_eq!(parse_stale_zfs_snaps(zfs_out), vec!["rpool/vms@strata-file-0123abcd"]);
+    }
+
+    #[test]
+    fn find_mounts_for_device_rejects_fuse_and_untrusted_sources() {
+        // `/dev/null` exists on every Linux host, so `canonicalize` would match both `/dev/null`
+        // and `/dev/../dev/null` if `is_trusted_block_mount_source` did not filter them first.
+        let sample = "\
+60 1 0:40 / /tmp/spoof-fuse rw - fuse /dev/null rw
+61 1 0:41 / /tmp/spoof-sshfs rw - fuse.sshfs /dev/null rw
+62 1 0:42 / /tmp/spoof-dotdot rw - ext4 /dev/../dev/null rw
+63 1 0:43 / /tmp/spoof-hang rw - ext4 /dev/../tmp/hang rw
+64 1 0:44 / /tmp/spoof-shm rw - ext4 /dev/shm/x rw
+65 1 259:1 / /mnt/ext4 rw - ext4 /dev/null rw
+66 1 0:45 / /mnt/btrfs rw - btrfs /dev/null rw
+67 1 8:33 / /mnt/fuseblk rw - fuseblk /dev/null rw
+";
+        let entries = strata_disk::linux::parse_mountinfo(sample);
+        let found: Vec<&Path> = find_mounts_for_device(&entries, 259, 99, Path::new("/dev/null"))
+            .into_iter()
+            .map(|e| e.mount_point.as_path())
+            .collect();
+        assert_eq!(found, vec![Path::new("/mnt/ext4"), Path::new("/mnt/btrfs"), Path::new("/mnt/fuseblk")]);
     }
 
     #[test]

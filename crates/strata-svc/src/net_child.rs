@@ -253,30 +253,6 @@ fn handle_select_partition<C: Read + Write>(
     })
 }
 
-enum DataChannel<'a, D> {
-    Borrowed(&'a mut D),
-    Owned(Option<D>),
-}
-
-impl<D: Read + Write> DataChannel<'_, D> {
-    fn as_mut(&mut self) -> Option<&mut D> {
-        match self {
-            DataChannel::Borrowed(d) => Some(d),
-            DataChannel::Owned(opt) => opt.as_mut(),
-        }
-    }
-
-    fn close_owned(&mut self) -> bool {
-        match self {
-            DataChannel::Owned(opt) => {
-                opt.take();
-                true
-            }
-            DataChannel::Borrowed(_) => false,
-        }
-    }
-}
-
 struct BlockWriteShared<'a> {
     sess: &'a mut Session,
     pending_cps: VecDeque<(u64, u64)>,
@@ -312,7 +288,7 @@ enum BlockWriteExit {
 /// or Unix.
 fn serve_block_write<C, D>(
     ctl: &mut C,
-    data: &mut DataChannel<'_, D>,
+    data: &mut Option<D>,
     cancel_data: Option<&Arc<AtomicBool>>,
     s: &mut Session,
 ) -> anyhow::Result<BlockWriteExit>
@@ -338,7 +314,7 @@ where
         scope.spawn(|| {
             loop {
                 if cancel_data.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    data.close_owned();
+                    data.take();
                     let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                     st.data_done = true;
                     cv.notify_all();
@@ -385,13 +361,11 @@ where
                         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                         if st.failed {
                             drop(st);
-                            if data.close_owned() {
-                                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                st.data_done = true;
-                                cv.notify_all();
-                                break;
-                            }
-                            continue;
+                            data.take();
+                            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            st.data_done = true;
+                            cv.notify_all();
+                            break;
                         }
                         let mut fatal_now = false;
                         match op {
@@ -428,15 +402,14 @@ where
                         if fatal_now {
                             cv.notify_all();
                             drop(st);
-                            // Close owned data pipe immediately so the parent fails fast with
+                            // Close the data pipe immediately so the parent fails fast with
                             // `BrokenPipe` and queries `ctl` instead of reading up to 256 MiB
                             // more disk blocks into a dead session.
-                            if data.close_owned() {
-                                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                st.data_done = true;
-                                cv.notify_all();
-                                break;
-                            }
+                            data.take();
+                            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            st.data_done = true;
+                            cv.notify_all();
+                            break;
                         }
                     }
                 }
@@ -672,33 +645,14 @@ fn handle_restore_stream<C: Read + Write, D: Read + Write>(
     }
 }
 
-pub fn run_net_child<C, D>(ctl: &mut C, data: &mut D) -> anyhow::Result<()>
-where
-    C: Read + Write,
-    D: Read + Write + Send,
-{
-    let mut data_chan = DataChannel::Borrowed(data);
-    run_net_child_inner(ctl, &mut data_chan, None)
-}
-
 pub fn run_net_child_owned<C, D>(mut ctl: C, data: D, cancel_data: Option<Arc<AtomicBool>>) -> anyhow::Result<()>
 where
     C: Read + Write,
     D: Read + Write + Send,
 {
-    let mut data_chan = DataChannel::Owned(Some(data));
-    run_net_child_inner(&mut ctl, &mut data_chan, cancel_data.as_ref())
-}
-
-fn run_net_child_inner<C, D>(
-    ctl: &mut C,
-    data: &mut DataChannel<'_, D>,
-    cancel_data: Option<&Arc<AtomicBool>>,
-) -> anyhow::Result<()>
-where
-    C: Read + Write,
-    D: Read + Write + Send,
-{
+    let ctl = &mut ctl;
+    let mut data = Some(data);
+    let cancel_data = cancel_data.as_ref();
     let Some(first) = recv_msg::<_, WReq>(ctl)? else {
         return Ok(());
     };
@@ -884,7 +838,7 @@ where
                     }
                     WReq::StartBlockWrite => {
                         send_msg(ctl, &WResp::Ok)?;
-                        match serve_block_write(ctl, data, cancel_data, sess.as_mut().unwrap())? {
+                        match serve_block_write(ctl, &mut data, cancel_data, sess.as_mut().unwrap())? {
                             BlockWriteExit::Committed => {}
                             BlockWriteExit::SelectPartition { part, geometry } => {
                                 handle_select_partition(ctl, &mut sess, part, geometry)?;
@@ -1003,7 +957,7 @@ mod tests {
     use strata_proto::msg::{BlockGeometry, ErrorCode, Msg, PROTOCOL_VERSION, SourceKind};
     use strata_proto::session::Compression;
 
-    use super::run_net_child;
+    use super::run_net_child_owned;
     use crate::backup::{ClientAuth, NetSession};
     use crate::daemon::MemoryPipeEnd;
     use crate::ipc::RestoreMode;
@@ -1061,9 +1015,9 @@ mod tests {
         client: impl FnOnce(&mut NetSession<MemoryPipeEnd, MemoryPipeEnd>),
     ) {
         let (addr, srv_pk, cli_seed, server) = spawn_test_server(serve);
-        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-        let (p_data, mut c_data) = MemoryPipeEnd::pair(64 * 1024);
-        let child = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+        let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, c_data) = MemoryPipeEnd::pair(64 * 1024);
+        let child = std::thread::spawn(move || run_net_child_owned(c_ctl, c_data, None));
 
         let mut sess =
             NetSession::connect(p_ctl, p_data, &addr, srv_pk, "win11", Compression::Off, &ClientAuth::Seed(cli_seed))
@@ -1081,9 +1035,9 @@ mod tests {
             let (addr, srv_pk, cli_seed, server) = spawn_restore_test_server(move |sess| {
                 sess.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size }).unwrap();
             });
-            let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-            let (p_data, mut c_data) = MemoryPipeEnd::pair(64 * 1024);
-            let child = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+            let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+            let (p_data, c_data) = MemoryPipeEnd::pair(64 * 1024);
+            let child = std::thread::spawn(move || run_net_child_owned(c_ctl, c_data, None));
 
             let mut sess = NetSession::connect(
                 p_ctl,
@@ -1126,9 +1080,9 @@ mod tests {
                 sess.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
                 sess.writer.send_now(&bad_msg).unwrap();
             });
-            let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-            let (p_data, mut c_data) = MemoryPipeEnd::pair(64 * 1024);
-            let child = std::thread::spawn(move || run_net_child(&mut c_ctl, &mut c_data));
+            let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+            let (p_data, c_data) = MemoryPipeEnd::pair(64 * 1024);
+            let child = std::thread::spawn(move || run_net_child_owned(c_ctl, c_data, None));
 
             let mut sess = NetSession::connect(
                 p_ctl,

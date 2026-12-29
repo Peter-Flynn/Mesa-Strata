@@ -197,36 +197,6 @@ where
     Ok(stats)
 }
 
-pub fn run_disk_restore<C, D, B>(
-    session: &mut NetSession<C, D>,
-    source: &str,
-    snapshot: &str,
-    backend: &mut B,
-    opts: &DiskRestoreOptions,
-    replace: bool,
-    cancel: &AtomicBool,
-) -> anyhow::Result<DiskRestoreStats>
-where
-    C: Read + Write,
-    D: Read + Write,
-    B: RawDiskBackend,
-{
-    ensure_replace_allowed(session.role(), replace)?;
-
-    let layout_bytes = session.get_disk_layout(source, snapshot)?;
-    let layout = DiskLayout::from_json_bytes(&layout_bytes)?;
-    let stats = {
-        let mut transport = SessionDiskRestoreTransport::new(session, source, snapshot);
-        DiskRestoreEngine::restore(backend, &mut transport, &layout, opts, cancel)?
-    };
-
-    if replace {
-        session.rebase(source, snapshot)?;
-    }
-
-    Ok(stats)
-}
-
 #[derive(Debug, Clone)]
 pub struct BrowseMaterializeResult {
     pub source_kind: SourceKind,

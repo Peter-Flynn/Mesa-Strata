@@ -142,6 +142,22 @@ pub fn read_mountinfo() -> io::Result<Vec<MountEntry>> {
     Ok(parse_mountinfo(&text))
 }
 
+// Unprivileged nodev FUSE mounts (`fuse` / `fuse.<subtype>`) accept attacker-controlled `fsname=`
+// strings that appear verbatim in `/proc/self/mountinfo`. Reject them and any non-`/dev`,
+// `/dev/shm`, or `..`-traversing source before touching the path. Privileged block-backed FUSE
+// (`fuseblk`) and multi-device filesystems (`btrfs`/`bcachefs`, major 0 with `/dev/...`) stay
+// trusted.
+pub fn is_trusted_block_mount_source(entry: &MountEntry) -> bool {
+    if entry.fs_type == "fuse" || entry.fs_type.starts_with("fuse.") {
+        return false;
+    }
+    let p = Path::new(&entry.mount_source);
+    p.starts_with("/dev")
+        && p != Path::new("/dev")
+        && !p.starts_with("/dev/shm")
+        && !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
 #[derive(Default)]
 struct MountedSet {
     devs: BTreeSet<(u32, u32)>,
@@ -152,7 +168,7 @@ fn mounted_set_from_entries(entries: &[MountEntry], stat_sources: bool) -> Mount
     let mut out = MountedSet::default();
     for entry in entries {
         out.devs.insert((entry.major, entry.minor));
-        if entry.mount_source.starts_with("/dev/") {
+        if is_trusted_block_mount_source(entry) {
             out.sources.insert(entry.mount_source.clone());
             if stat_sources {
                 if let Ok(canon) = std::fs::canonicalize(&entry.mount_source) {
@@ -1359,6 +1375,37 @@ mod tests {
 
         // Octal escapes above 0377 stay literal rather than overflowing u8.
         assert_eq!(unescape_mountinfo(r"/a\040b\400c\777d"), r"/a b\400c\777d");
+    }
+
+    #[test]
+    fn trusted_block_mount_source_rejects_fuse_and_untrusted_paths() {
+        let sample = "\
+50 1 0:40 / /tmp/spoof1 rw - fuse /dev/sdb1 rw
+51 1 0:41 / /tmp/spoof2 rw - fuse.sshfs /dev/sdb2 rw
+52 1 0:42 / /tmp/spoof3 rw - ext4 /dev/../tmp/hang rw
+53 1 0:43 / /tmp/spoof4 rw - ext4 /dev/shm/x rw
+54 1 0:44 / /tmp/spoof5 rw - ext4 /dev rw
+55 1 259:1 / /mnt/ext4 rw - ext4 /dev/nvme0n1p1 rw
+56 1 0:45 / /mnt/btrfs rw - btrfs /dev/nvme0n1p2 rw
+57 1 8:33 / /mnt/ntfs rw - fuseblk /dev/sdc1 rw
+";
+        let entries = parse_mountinfo(sample);
+        assert_eq!(entries.len(), 8);
+        for e in &entries[..5] {
+            assert!(!is_trusted_block_mount_source(e), "must reject {e:?}");
+        }
+        for e in &entries[5..] {
+            assert!(is_trusted_block_mount_source(e), "must accept {e:?}");
+        }
+
+        let mounted = mounted_set_from_entries(&entries, false);
+        assert!(!mounted.sources.contains("/dev/sdb1"));
+        assert!(!mounted.sources.contains("/dev/sdb2"));
+        assert!(!mounted.sources.contains("/dev/../tmp/hang"));
+        assert!(!mounted.sources.contains("/dev/shm/x"));
+        assert!(mounted.sources.contains("/dev/nvme0n1p1"));
+        assert!(mounted.sources.contains("/dev/nvme0n1p2"));
+        assert!(mounted.sources.contains("/dev/sdc1"));
     }
 
     #[test]

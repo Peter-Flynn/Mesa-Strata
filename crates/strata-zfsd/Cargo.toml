@@ -26,6 +26,7 @@ strata-zstream.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+strata-zfs = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

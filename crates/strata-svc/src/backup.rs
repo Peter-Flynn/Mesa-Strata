@@ -1,7 +1,7 @@
 //! Parent-side authenticated `NetSession` client, portable volume/disk/file backup pipelines
-//! (`run_block_backup`, `run_planned_block_backup`, `run_planned_disk_backup`,
-//! `run_planned_file_backup`), and Windows VSS + `VolumeCbtHub` + AppContainer orchestrators
-//! (`backup_volume_source`, `backup_disk_source`, `backup_file_source`).
+//! (`run_planned_block_backup`, `run_planned_disk_backup`, `run_planned_file_backup`), and
+//! Windows VSS + `VolumeCbtHub` + AppContainer orchestrators (`backup_volume_source`,
+//! `backup_disk_source`, `backup_file_source`).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -846,45 +846,6 @@ impl<C: Read + Write, D: Read + Write> ResyncSink for ProgressResyncSink<'_, '_,
     fn hash_range(&mut self, level: u8, start_index: u64, count: u32) -> strata_blockio::Result<Vec<[u8; 16]>> {
         self.inner.hash_range(level, start_index, count)
     }
-}
-
-struct BorrowedSource<'a, S>(&'a mut S);
-
-impl<S: ResyncSource> ResyncSource for BorrowedSource<'_, S> {
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-        self.0.read_at(offset, buf)
-    }
-
-    fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
-        self.0.is_zero_range(offset, len)
-    }
-}
-
-pub fn run_block_backup<C, D, S>(
-    session: &mut NetSession<C, D>,
-    source_name: &str,
-    geometry: BlockGeometry,
-    interval_secs: Option<u64>,
-    source: &mut S,
-    checkpoint_bytes: u64,
-) -> anyhow::Result<BlockBackupOutcome>
-where
-    C: Read + Write,
-    D: Read + Write,
-    S: ResyncSource,
-{
-    run_planned_block_backup(
-        session,
-        source_name,
-        geometry,
-        interval_secs,
-        ChangeMap { dirty_blocks: BlockMask::empty(0), allocated_blocks: None, full_resync: true },
-        ExclusionSet::empty(),
-        None,
-        checkpoint_bytes,
-        None,
-        |_mask, _excl| Ok(BorrowedSource(source)),
-    )
 }
 
 fn fetch_exact_hash_range<S: ResyncSink>(
@@ -3302,9 +3263,9 @@ mod tests {
             let _ = authed.session.close();
         });
 
-        let (p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-        let (unused_data, mut c_data) = MemoryPipeEnd::pair(64 * 1024);
-        let net_child = std::thread::spawn(move || crate::net_child::run_net_child(&mut c_ctl, &mut c_data));
+        let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (unused_data, c_data) = MemoryPipeEnd::pair(64 * 1024);
+        let net_child = std::thread::spawn(move || crate::net_child::run_net_child_owned(c_ctl, c_data, None));
 
         let mut sess = NetSession::connect(
             p_ctl,
@@ -3380,9 +3341,9 @@ mod tests {
             assert!(authed.session.reader.recv().is_err());
         });
 
-        let (mut p_ctl, mut c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-        let (p_data, mut c_data) = MemoryPipeEnd::pair(64 * 1024);
-        let net_child = std::thread::spawn(move || crate::net_child::run_net_child(&mut c_ctl, &mut c_data));
+        let (mut p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+        let (p_data, c_data) = MemoryPipeEnd::pair(64 * 1024);
+        let net_child = std::thread::spawn(move || crate::net_child::run_net_child_owned(c_ctl, c_data, None));
 
         send_msg(
             &mut p_ctl,
