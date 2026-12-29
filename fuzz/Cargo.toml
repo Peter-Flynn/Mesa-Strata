@@ -18,7 +18,7 @@ strata-proto = { path = "../crates/strata-proto" }
 strata-svc = { path = "../crates/strata-svc" }
 strata-zfs = { path = "../crates/strata-zfs" }
 strata-zfsd = { path = "../crates/strata-zfsd" }
-strata-zstream = { path = "../crates/strata-zstream" }
+strata-zstream = { path = "../crates/strata-zstream", features = ["test-support"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

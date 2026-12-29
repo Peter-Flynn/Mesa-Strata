@@ -3212,55 +3212,16 @@ mod tests {
 
     #[test]
     fn net_child_count_zero_hash_range_probe_recovers_async_server_error() {
-        use std::net::TcpListener;
-        use strata_proto::crypto::{client_auth_message, random32};
-        use strata_proto::hs::server_handshake;
-        use strata_proto::msg::{Msg, PROTOCOL_VERSION};
+        use strata_proto::msg::Msg;
 
-        let srv_seed = Ed25519Seed::generate();
-        let srv_pk = srv_seed.public_key();
-        let cli_seed = Ed25519Seed::generate();
-        let cli_pk = cli_seed.public_key();
+        let (addr, srv_pk, cli_seed, server) = crate::net_child::tests::spawn_test_server(|sess| {
+            assert!(matches!(sess.reader.recv().unwrap(), Msg::BeginBackup { .. }));
+            sess.writer.send_now(&Msg::Ready { server_gen: 0, head: None, in_progress: false, resume: None }).unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-
-        let server = std::thread::spawn(move || {
-            let (tcp, _) = listener.accept().unwrap();
-            let nonce = random32();
-            let sign_seed = srv_seed.clone();
-            let mut authed = server_handshake(
-                tcp,
-                srv_pk,
-                move |payload| Ok(sign_seed.sign(payload)),
-                || Ok(nonce),
-                move |_ver, _client, ekm, pk, sig| {
-                    let msg = client_auth_message(&srv_pk, &ekm, &nonce);
-                    assert_eq!(pk, cli_pk.0);
-                    cli_pk.verify(msg.as_slice(), &sig).unwrap();
-                    Ok(Ok((PROTOCOL_VERSION, Role::ReadWrite)))
-                },
-                Compression::Off,
-                1,
-                None,
-            )
-            .unwrap()
-            .unwrap();
-
-            assert!(matches!(authed.session.reader.recv().unwrap(), Msg::BeginBackup { .. }));
-            authed
-                .session
-                .writer
-                .send_now(&Msg::Ready { server_gen: 0, head: None, in_progress: false, resume: None })
-                .unwrap();
-
-            assert!(matches!(authed.session.reader.recv().unwrap(), Msg::HashRange { count: 0, .. }));
-            authed
-                .session
-                .writer
+            assert!(matches!(sess.reader.recv().unwrap(), Msg::HashRange { count: 0, .. }));
+            sess.writer
                 .send_now(&Msg::Error { code: ErrorCode::Validation, message: "async server hash mismatch".into() })
                 .unwrap();
-            let _ = authed.session.close();
         });
 
         let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
@@ -3296,50 +3257,16 @@ mod tests {
 
     #[test]
     fn net_child_rejects_commit_on_premature_data_pipe_eof() {
-        use std::net::TcpListener;
-        use strata_proto::crypto::{client_auth_message, random32};
-        use strata_proto::hs::server_handshake;
-        use strata_proto::msg::{Msg, PROTOCOL_VERSION};
+        use strata_proto::crypto::client_auth_message;
+        use strata_proto::msg::Msg;
 
-        let srv_seed = Ed25519Seed::generate();
-        let srv_pk = srv_seed.public_key();
-        let cli_seed = Ed25519Seed::generate();
-        let cli_pk = cli_seed.public_key();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-
-        let server = std::thread::spawn(move || {
-            let (tcp, _) = listener.accept().unwrap();
-            let nonce = random32();
-            let sign_seed = srv_seed.clone();
-            let mut authed = server_handshake(
-                tcp,
-                srv_pk,
-                move |payload| Ok(sign_seed.sign(payload)),
-                || Ok(nonce),
-                move |_ver, _client, ekm, pk, sig| {
-                    let msg = client_auth_message(&srv_pk, &ekm, &nonce);
-                    assert_eq!(pk, cli_pk.0);
-                    cli_pk.verify(msg.as_slice(), &sig).unwrap();
-                    Ok(Ok((PROTOCOL_VERSION, Role::ReadWrite)))
-                },
-                Compression::Off,
-                1,
-                None,
-            )
-            .unwrap()
-            .unwrap();
-
-            assert!(matches!(authed.session.reader.recv().unwrap(), Msg::BeginBackup { .. }));
-            authed
-                .session
-                .writer
-                .send_now(&Msg::Ready { server_gen: 0, head: None, in_progress: false, resume: None })
-                .unwrap();
+        let (addr, srv_pk, cli_seed, server) = crate::net_child::tests::spawn_test_server(|sess| {
+            assert!(matches!(sess.reader.recv().unwrap(), Msg::BeginBackup { .. }));
+            sess.writer.send_now(&Msg::Ready { server_gen: 0, head: None, in_progress: false, resume: None }).unwrap();
             // Session must close without ever receiving `Msg::Commit`.
-            assert!(authed.session.reader.recv().is_err());
+            assert!(sess.reader.recv().is_err());
         });
+        let cli_pk = cli_seed.public_key();
 
         let (mut p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
         let (p_data, c_data) = MemoryPipeEnd::pair(64 * 1024);

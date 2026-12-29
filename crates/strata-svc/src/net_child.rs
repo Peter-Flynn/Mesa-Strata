@@ -946,7 +946,7 @@ pub unsafe fn run_net_child_handles(ctl_raw: usize, data_raw: usize) -> anyhow::
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -963,7 +963,7 @@ mod tests {
     use crate::ipc::RestoreMode;
     use crate::restore::{FileRestoreTarget, run_block_restore};
 
-    fn spawn_test_server(
+    pub(crate) fn spawn_test_server(
         serve: impl FnOnce(&mut strata_proto::session::Session) + Send + 'static,
     ) -> (String, strata_proto::crypto::Ed25519PublicKey, Ed25519Seed, std::thread::JoinHandle<()>) {
         let srv_seed = Ed25519Seed::generate();
@@ -1001,15 +1001,6 @@ mod tests {
         (addr, srv_pk, cli_seed, handle)
     }
 
-    fn spawn_restore_test_server(
-        respond: impl FnOnce(&mut strata_proto::session::Session) + Send + 'static,
-    ) -> (String, strata_proto::crypto::Ed25519PublicKey, Ed25519Seed, std::thread::JoinHandle<()>) {
-        spawn_test_server(move |sess| {
-            assert!(matches!(sess.reader.recv().unwrap(), Msg::BeginRestore { .. }));
-            respond(sess);
-        })
-    }
-
     fn with_test_net_child(
         serve: impl FnOnce(&mut strata_proto::session::Session) + Send + 'static,
         client: impl FnOnce(&mut NetSession<MemoryPipeEnd, MemoryPipeEnd>),
@@ -1032,31 +1023,20 @@ mod tests {
     fn handle_restore_stream_rejects_invalid_geometry_without_hanging() {
         let cases = [(4096u64, 0u32), (4096u64, 3000u32), (MAX_BLOCK_SIZE_BYTES + 1, DEFAULT_BLOCK_SIZE)];
         for (size_bytes, block_size) in cases {
-            let (addr, srv_pk, cli_seed, server) = spawn_restore_test_server(move |sess| {
-                sess.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size }).unwrap();
-            });
-            let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-            let (p_data, c_data) = MemoryPipeEnd::pair(64 * 1024);
-            let child = std::thread::spawn(move || run_net_child_owned(c_ctl, c_data, None));
-
-            let mut sess = NetSession::connect(
-                p_ctl,
-                p_data,
-                &addr,
-                srv_pk,
-                "win11",
-                Compression::Off,
-                &ClientAuth::Seed(cli_seed),
-            )
-            .unwrap();
-            let err = sess.begin_block_restore("data", "snap1", RestoreMode::Full).unwrap_err();
-            assert!(
-                err.to_string().contains("Validation") && err.to_string().contains("invalid block restore geometry"),
-                "case ({size_bytes}, {block_size}) got {err:#}"
+            with_test_net_child(
+                move |srv| {
+                    assert!(matches!(srv.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+                    srv.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size }).unwrap();
+                },
+                |sess| {
+                    let err = sess.begin_block_restore("data", "snap1", RestoreMode::Full).unwrap_err();
+                    assert!(
+                        err.to_string().contains("Validation")
+                            && err.to_string().contains("invalid block restore geometry"),
+                        "case ({size_bytes}, {block_size}) got {err:#}"
+                    );
+                },
             );
-            drop(sess);
-            child.join().unwrap().unwrap();
-            server.join().unwrap();
         }
     }
 
@@ -1076,34 +1056,20 @@ mod tests {
         let path = std::env::temp_dir().join(format!("strata-net-child-restore-{}.img", hex::encode(rnd)));
 
         for (label, bad_msg, expect_substr) in cases {
-            let (addr, srv_pk, cli_seed, server) = spawn_restore_test_server(move |sess| {
-                sess.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
-                sess.writer.send_now(&bad_msg).unwrap();
-            });
-            let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
-            let (p_data, c_data) = MemoryPipeEnd::pair(64 * 1024);
-            let child = std::thread::spawn(move || run_net_child_owned(c_ctl, c_data, None));
-
-            let mut sess = NetSession::connect(
-                p_ctl,
-                p_data,
-                &addr,
-                srv_pk,
-                "win11",
-                Compression::Off,
-                &ClientAuth::Seed(cli_seed),
-            )
-            .unwrap();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let mut target = FileRestoreTarget::new(&path, Arc::clone(&cancel));
-            let err =
-                run_block_restore(&mut sess, "data", "snap1", &mut target, false, false, false, &cancel).unwrap_err();
-            assert!(err.to_string().contains(expect_substr), "{label}: expected {expect_substr:?} in {err:#}");
-
-            drop(target);
-            drop(sess);
-            child.join().unwrap().unwrap();
-            server.join().unwrap();
+            with_test_net_child(
+                move |srv| {
+                    assert!(matches!(srv.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+                    srv.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
+                    srv.writer.send_now(&bad_msg).unwrap();
+                },
+                |sess| {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let mut target = FileRestoreTarget::new(&path, Arc::clone(&cancel));
+                    let err = run_block_restore(sess, "data", "snap1", &mut target, false, false, false, &cancel)
+                        .unwrap_err();
+                    assert!(err.to_string().contains(expect_substr), "{label}: expected {expect_substr:?} in {err:#}");
+                },
+            );
         }
         let _ = std::fs::remove_file(&path);
     }

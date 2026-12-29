@@ -26,6 +26,7 @@ pub const DATA_TYPE_UINT8_ARRAY: i32 = 26;
 
 pub const NV_ENCODE_NATIVE: u8 = 0;
 pub const NV_ENCODE_XDR: u8 = 1;
+#[cfg(any(test, feature = "test-support"))]
 const NV_UNIQUE_NAME: u32 = 1;
 // sizeof(nvlist_t) in OpenZFS include/sys/nvpair.h (version, nvflag, priv, flag, pad).
 const NVLIST_SIZE: usize = 24;
@@ -61,6 +62,7 @@ impl NvList {
     pub fn has(&self, name: &str) -> bool {
         self.get(name).is_some()
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn push(&mut self, name: &str, v: Value) -> &mut Self {
         self.0.push((name.to_string(), v));
         self
@@ -234,12 +236,14 @@ pub fn decode_xdr(b: &[u8]) -> Result<NvList, StreamError> {
     Ok(l)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn xdr_string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u32).to_be_bytes());
     out.extend_from_slice(s.as_bytes());
     out.resize(out.len() + (4 - s.len() % 4) % 4, 0);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn xdr_list(out: &mut Vec<u8>, l: &NvList) {
     out.extend_from_slice(&0i32.to_be_bytes());
     out.extend_from_slice(&NV_UNIQUE_NAME.to_be_bytes());
@@ -285,6 +289,7 @@ fn xdr_list(out: &mut Vec<u8>, l: &NvList) {
     out.extend_from_slice(&[0; 8]);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_xdr(l: &NvList) -> Vec<u8> {
     let mut out = vec![NV_ENCODE_XDR, 1, 0, 0];
     xdr_list(&mut out, l);
@@ -422,6 +427,7 @@ pub fn decode_packed(b: &[u8]) -> Result<NvList, StreamError> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn encode_native_pairs(out: &mut Vec<u8>, l: &NvList) {
     for (name, v) in &l.0 {
         let name_sz = name.len() + 1;
@@ -465,6 +471,7 @@ fn encode_native_pairs(out: &mut Vec<u8>, l: &NvList) {
     out.extend_from_slice(&0i32.to_le_bytes());
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_native(l: &NvList) -> Vec<u8> {
     let mut out = vec![NV_ENCODE_NATIVE, 1, 0, 0];
     out.extend_from_slice(&0i32.to_le_bytes());

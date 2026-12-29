@@ -3,10 +3,14 @@
 //! length, hex>-<hex of the zlib-compressed native nvlist>`. When zlib can't shrink the
 //! nvlist the kernel stores it uncompressed, in which case the two lengths are equal.
 
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(any(test, feature = "test-support"))]
+use std::io::Write;
 
 use crate::fletcher::Fletcher4;
-use crate::nvlist::{NvList, Value, decode_native, encode_native};
+#[cfg(any(test, feature = "test-support"))]
+use crate::nvlist::{NvList, encode_native};
+use crate::nvlist::{Value, decode_native};
 use crate::{StreamError, invalid};
 
 const MAX_TOKEN: usize = 8192;
@@ -114,6 +118,7 @@ impl ResumeToken {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn encode(&self) -> String {
         let mut nv = NvList::default();
         if self.fromguid != 0 {

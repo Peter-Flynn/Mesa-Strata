@@ -209,9 +209,11 @@ pub fn u32_at(h: &[u8], off: usize) -> u32 {
 pub fn u64_at(h: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(h[off..off + 8].try_into().unwrap())
 }
+#[cfg(any(test, feature = "test-support"))]
 pub fn put_u32(h: &mut [u8], off: usize, v: u32) {
     h[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
+#[cfg(any(test, feature = "test-support"))]
 pub fn put_u64(h: &mut [u8], off: usize, v: u64) {
     h[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
@@ -222,6 +224,7 @@ pub fn hdrtype(versioninfo: u64) -> u64 {
 pub fn features(versioninfo: u64) -> u64 {
     (versioninfo >> 2) & ((1u64 << 56) - 1)
 }
+#[cfg(any(test, feature = "test-support"))]
 pub fn versioninfo(hdrtype: u64, features: u64) -> u64 {
     hdrtype | (features << 2)
 }

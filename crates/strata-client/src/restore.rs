@@ -843,46 +843,46 @@ mod tests {
         assert!(classify_receive(ZValidateStatus::Truncated, CResp::Ok, Ok(()), false).is_err());
     }
 
+    struct SpyZfs<'a> {
+        inner: &'a Fake,
+        volume_ds: Option<&'a str>,
+        fail_set_props_ds: Option<&'a str>,
+        events: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl strata_zfs::ZfsWrap for SpyZfs<'_> {
+        fn inner(&self) -> &dyn Zfs {
+            self.inner
+        }
+
+        fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType> {
+            if self.volume_ds == Some(ds) { Ok(DsType::Volume) } else { self.inner.dataset_type(ds) }
+        }
+
+        fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<strata_zfs::Receiving> {
+            self.events.lock().unwrap().push(format!("receive:{target}:no_mount={}", opts.no_mount));
+            self.inner.receive(target, opts)
+        }
+
+        fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()> {
+            let kv = props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+            self.events.lock().unwrap().push(format!("set_props:{target}:{kv}"));
+            if self.fail_set_props_ds == Some(target) {
+                return Err(strata_zfs::ZfsError::Failed("injected set_props failure".into()));
+            }
+            self.inner.set_props(target, props)
+        }
+
+        fn mount(&self, ds: &str) -> strata_zfs::Result<()> {
+            self.events.lock().unwrap().push(format!("mount:{ds}"));
+            self.inner.mount(ds)
+        }
+    }
+
     #[test]
     fn restore_hardens_non_replace_filesystem_before_mount_and_skips_zvol() {
         use std::sync::Mutex;
-        use strata_zfs::{Receiving, SendFlags, WrappedZfs, ZfsError, ZfsWrap};
-
-        struct SpyZfs<'a> {
-            inner: &'a Fake,
-            volume_ds: Option<&'a str>,
-            fail_set_props_ds: Option<&'a str>,
-            events: Mutex<Vec<String>>,
-        }
-
-        impl ZfsWrap for SpyZfs<'_> {
-            fn inner(&self) -> &dyn Zfs {
-                self.inner
-            }
-
-            fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType> {
-                if self.volume_ds == Some(ds) { Ok(DsType::Volume) } else { self.inner.dataset_type(ds) }
-            }
-
-            fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<Receiving> {
-                self.events.lock().unwrap().push(format!("receive:{target}:no_mount={}", opts.no_mount));
-                self.inner.receive(target, opts)
-            }
-
-            fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()> {
-                let kv = props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
-                self.events.lock().unwrap().push(format!("set_props:{target}:{kv}"));
-                if self.fail_set_props_ds == Some(target) {
-                    return Err(ZfsError::Failed("injected set_props failure".into()));
-                }
-                self.inner.set_props(target, props)
-            }
-
-            fn mount(&self, ds: &str) -> strata_zfs::Result<()> {
-                self.events.lock().unwrap().push(format!("mount:{ds}"));
-                self.inner.mount(ds)
-            }
-        }
+        use strata_zfs::{SendFlags, WrappedZfs};
 
         let cli_dir = tempfile::tempdir().unwrap();
         let srv_dir = tempfile::tempdir().unwrap();
@@ -980,39 +980,7 @@ mod tests {
     fn restore_raw_requires_raw_stream_and_hardens_non_replace_fs() {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use strata_zfs::{Receiving, SendFlags, WrappedZfs, ZfsWrap};
-
-        struct SpyZfs<'a> {
-            inner: &'a Fake,
-            volume_ds: Option<&'a str>,
-            events: Mutex<Vec<String>>,
-        }
-
-        impl ZfsWrap for SpyZfs<'_> {
-            fn inner(&self) -> &dyn Zfs {
-                self.inner
-            }
-
-            fn dataset_type(&self, ds: &str) -> strata_zfs::Result<DsType> {
-                if self.volume_ds == Some(ds) { Ok(DsType::Volume) } else { self.inner.dataset_type(ds) }
-            }
-
-            fn receive(&self, target: &str, opts: &RecvOpts) -> strata_zfs::Result<Receiving> {
-                self.events.lock().unwrap().push(format!("receive:{target}:no_mount={}", opts.no_mount));
-                self.inner.receive(target, opts)
-            }
-
-            fn set_props(&self, target: &str, props: &[(&str, &str)]) -> strata_zfs::Result<()> {
-                let kv = props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
-                self.events.lock().unwrap().push(format!("set_props:{target}:{kv}"));
-                self.inner.set_props(target, props)
-            }
-
-            fn mount(&self, ds: &str) -> strata_zfs::Result<()> {
-                self.events.lock().unwrap().push(format!("mount:{ds}"));
-                self.inner.mount(ds)
-            }
-        }
+        use strata_zfs::{SendFlags, WrappedZfs};
 
         let cli_dir = tempfile::tempdir().unwrap();
         let srv_dir = tempfile::tempdir().unwrap();
@@ -1081,7 +1049,8 @@ mod tests {
 
         // 2. Valid raw filesystem restore hardens setuid/devices/exec without mounting.
         send_raw.store(true, Ordering::SeqCst);
-        let fs_spy = WrappedZfs(SpyZfs { inner: &z, volume_ds: None, events: Mutex::new(Vec::new()) });
+        let fs_spy =
+            WrappedZfs(SpyZfs { inner: &z, volume_ds: None, fail_set_props_ds: None, events: Mutex::new(Vec::new()) });
         assert_eq!(
             restore(&fs_spy, &net, Some(&raw_src), &mk_opts("rpool/secret-staged")).unwrap(),
             "rpool/secret-staged"
@@ -1105,8 +1074,12 @@ mod tests {
         );
 
         // 3. Valid raw zvol restore skips filesystem-only properties and mount cleanly.
-        let vol_spy =
-            WrappedZfs(SpyZfs { inner: &z, volume_ds: Some("rpool/secret-zvol"), events: Mutex::new(Vec::new()) });
+        let vol_spy = WrappedZfs(SpyZfs {
+            inner: &z,
+            volume_ds: Some("rpool/secret-zvol"),
+            fail_set_props_ds: None,
+            events: Mutex::new(Vec::new()),
+        });
         assert_eq!(
             restore(&vol_spy, &net, Some(&raw_src), &mk_opts("rpool/secret-zvol")).unwrap(),
             "rpool/secret-zvol"
