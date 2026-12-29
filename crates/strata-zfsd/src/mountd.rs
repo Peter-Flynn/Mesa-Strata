@@ -162,6 +162,16 @@ pub enum MountTarget {
     Clone { owner: CloneOwner, clone_id: String },
 }
 
+impl MountTarget {
+    pub fn mount_path(&self, blk: &Path, blk_parts: &Path, clones: &Path) -> PathBuf {
+        match self {
+            MountTarget::Block { client, member } => blk.join(client).join(member),
+            MountTarget::BlockPart { client, member, part } => blk_parts.join(client).join(member).join(part),
+            MountTarget::Clone { clone_id, .. } => clones.join(clone_id),
+        }
+    }
+}
+
 pub fn validate_mount_dataset(pool: &str, dataset: &str) -> Result<MountTarget, String> {
     if !valid_pool_name(pool) {
         return Err(format!("invalid pool {pool:?}"));
@@ -221,17 +231,16 @@ fn ensure_locked_dir(parent_fd: &OwnedFd, name: &str, label: &Path, is_root: boo
     Ok(fd)
 }
 
-pub fn unmount_direct(pool: &str, dataset: &str) -> Result<(), String> {
-    let target = validate_mount_dataset(pool, dataset)?;
-    let mp = match &target {
-        MountTarget::Block { client, member } => PathBuf::from(BLK_MOUNT_PREFIX).join(client).join(member),
-        MountTarget::BlockPart { client, member, part } => {
-            PathBuf::from(BLK_PARTS_MOUNT_PREFIX).join(client).join(member).join(part)
-        }
-        MountTarget::Clone { clone_id, .. } => PathBuf::from(CLONE_MOUNT_PREFIX).join(clone_id),
-    };
-    let mounts = strata_disk::linux::read_mountinfo().map_err(|e| format!("reading /proc/self/mountinfo: {e}"))?;
-    if let Some(entry) = find_mount_at(&mounts, &mp)
+fn unmount_path_idempotent(os: &dyn OsMount, mp: &Path) -> Result<(), String> {
+    match os.unmount_path(mp) {
+        Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(format!("unmounting {}: {e}", mp.display())),
+    }
+}
+
+fn unmount_expected(os: &dyn OsMount, dataset: &str, mp: &Path) -> Result<(), String> {
+    let mounts = os.read_mountinfo().map_err(|e| format!("reading /proc/self/mountinfo: {e}"))?;
+    if let Some(entry) = find_mount_at(&mounts, mp)
         && (entry.fs_type != "zfs" || entry.mount_source != dataset)
     {
         return Err(format!(
@@ -241,15 +250,36 @@ pub fn unmount_direct(pool: &str, dataset: &str) -> Result<(), String> {
             entry.fs_type
         ));
     }
-    match rustix::mount::unmount(&mp, UnmountFlags::empty()) {
-        Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => {}
-        Err(e) => return Err(format!("unmounting {}: {e}", mp.display())),
-    }
+    unmount_path_idempotent(os, mp)
+}
+
+fn unmount_target(
+    os: &dyn OsMount,
+    pool: &str,
+    blk: &Path,
+    blk_parts: &Path,
+    clones: &Path,
+    dataset: &str,
+) -> Result<(), String> {
+    let target = validate_mount_dataset(pool, dataset)?;
+    let mp = target.mount_path(blk, blk_parts, clones);
+    unmount_expected(os, dataset, &mp)?;
     let _ = std::fs::remove_dir(&mp);
     if let MountTarget::BlockPart { client, member, .. } = target {
-        let _ = std::fs::remove_dir(PathBuf::from(BLK_PARTS_MOUNT_PREFIX).join(client).join(member));
+        let _ = std::fs::remove_dir(blk_parts.join(client).join(member));
     }
     Ok(())
+}
+
+pub fn unmount_direct(pool: &str, dataset: &str) -> Result<(), String> {
+    unmount_target(
+        &RealOsMount,
+        pool,
+        Path::new(BLK_MOUNT_PREFIX),
+        Path::new(BLK_PARTS_MOUNT_PREFIX),
+        Path::new(CLONE_MOUNT_PREFIX),
+        dataset,
+    )
 }
 
 pub struct Mountd {
@@ -295,38 +325,6 @@ impl Mountd {
     fn with_os_mount(mut self, os: Arc<dyn OsMount>) -> Self {
         self.os = os;
         self
-    }
-
-    fn mount_path(&self, target: &MountTarget) -> PathBuf {
-        match target {
-            MountTarget::Block { client, member } => self.blk_prefix.join(client).join(member),
-            MountTarget::BlockPart { client, member, part } => {
-                self.blk_parts_prefix.join(client).join(member).join(part)
-            }
-            MountTarget::Clone { clone_id, .. } => self.clone_prefix.join(clone_id),
-        }
-    }
-
-    fn unmount_path_idempotent(&self, mp: &Path) -> Result<(), String> {
-        match self.os.unmount_path(mp) {
-            Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => Ok(()),
-            Err(e) => Err(format!("unmounting {}: {e}", mp.display())),
-        }
-    }
-
-    fn unmount_expected(&self, dataset: &str, mp: &Path) -> Result<(), String> {
-        let mounts = self.os.read_mountinfo().map_err(|e| format!("reading /proc/self/mountinfo: {e}"))?;
-        if let Some(entry) = find_mount_at(&mounts, mp)
-            && (entry.fs_type != "zfs" || entry.mount_source != dataset)
-        {
-            return Err(format!(
-                "refusing to unmount {}: mounted as {:?} ({:?}), expected {dataset:?}",
-                mp.display(),
-                entry.mount_source,
-                entry.fs_type
-            ));
-        }
-        self.unmount_path_idempotent(mp)
     }
 
     // Walks from `/` with `O_NOFOLLOW | O_DIRECTORY`, creating/verifying every directory under the
@@ -574,7 +572,7 @@ impl Mountd {
             Ok(dir_fd) => (MountResp::Ok, Some(dir_fd)),
             Err(msg) => {
                 if did_mount {
-                    let _ = self.unmount_path_idempotent(&full_mp);
+                    let _ = unmount_path_idempotent(self.os.as_ref(), &full_mp);
                 }
                 if did_mount || created_leaf {
                     let _ = std::fs::remove_dir(&full_mp);
@@ -585,19 +583,17 @@ impl Mountd {
     }
 
     fn unmount(&self, dataset: &str) -> MountResp {
-        let target = match validate_mount_dataset(&self.pool, dataset) {
-            Ok(t) => t,
-            Err(e) => return MountResp::err(e),
-        };
-        let mp = self.mount_path(&target);
-        if let Err(e) = self.unmount_expected(dataset, &mp) {
-            return MountResp::err(e);
+        match unmount_target(
+            self.os.as_ref(),
+            &self.pool,
+            &self.blk_prefix,
+            &self.blk_parts_prefix,
+            &self.clone_prefix,
+            dataset,
+        ) {
+            Ok(()) => MountResp::Ok,
+            Err(e) => MountResp::err(e),
         }
-        let _ = std::fs::remove_dir(&mp);
-        if let MountTarget::BlockPart { client, member, .. } = target {
-            let _ = std::fs::remove_dir(self.blk_parts_prefix.join(client).join(member));
-        }
-        MountResp::Ok
     }
 
     fn sweep_clones(&self, owner: CloneOwner) -> MountResp {
@@ -617,7 +613,7 @@ impl Mountd {
                 continue;
             }
             let mp = self.clone_prefix.join(&clone_id);
-            if let Err(e) = self.unmount_expected(&name, &mp) {
+            if let Err(e) = unmount_expected(self.os.as_ref(), &name, &mp) {
                 first_err.get_or_insert(e);
                 continue;
             }
@@ -1034,12 +1030,13 @@ mod tests {
 
         // Default production mount paths separate Block and BlockPart onto independent host roots.
         let prod = Mountd::new("tank".into(), my_uid, my_gid, Arc::new(fake.clone())).unwrap();
+        let prod_path = |t: &MountTarget| t.mount_path(&prod.blk_prefix, &prod.blk_parts_prefix, &prod.clone_prefix);
         assert_eq!(
-            prod.mount_path(&MountTarget::Block { client: "nas".into(), member: "sysdisk".into() }),
+            prod_path(&MountTarget::Block { client: "nas".into(), member: "sysdisk".into() }),
             PathBuf::from("/var/lib/strata/blk/nas/sysdisk")
         );
         assert_eq!(
-            prod.mount_path(&MountTarget::BlockPart {
+            prod_path(&MountTarget::BlockPart {
                 client: "nas".into(),
                 member: "sysdisk".into(),
                 part: "p1_esp".into(),
@@ -1047,7 +1044,7 @@ mod tests {
             PathBuf::from("/var/lib/strata/blk-parts/nas/sysdisk/p1_esp")
         );
         assert_eq!(
-            prod.mount_path(&MountTarget::Clone { owner: CloneOwner::Zfsd, clone_id: "z-0123abcd".into() }),
+            prod_path(&MountTarget::Clone { owner: CloneOwner::Zfsd, clone_id: "z-0123abcd".into() }),
             PathBuf::from("/run/strata-mountd/z-0123abcd")
         );
 

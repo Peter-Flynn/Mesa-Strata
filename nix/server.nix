@@ -81,7 +81,7 @@ let
   # Host-mount-namespace hardening for root helpers (strata-init, strata-mountd).
   # Omit mount-namespace directives (ProtectSystem, ProtectHome, PrivateMounts, PrivateTmp)
   # because systemd downgrades propagation to MS_SLAVE in any mount namespace, which would
-  # hide `zfs mount` results from the host namespace and break host tools / forget unmounts.
+  # hide ZFS mounts (`zfs mount` / `mount(2)`) from the host namespace and break host tools / `forget` unmounts.
   rootHardening = {
     PrivateNetwork = true;
     RestrictAddressFamilies = [ "AF_UNIX" ];
