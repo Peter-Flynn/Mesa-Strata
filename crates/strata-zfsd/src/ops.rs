@@ -75,9 +75,7 @@ fn destroy_ckpt_list(zfs: &dyn Zfs, doomed: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Takes a monotonic `@ckpt-<next_seq>` snapshot on `ds` first, then destroys older `@ckpt-*`
-/// snapshots so a crash in between always keeps at least one durable checkpoint snapshot.
-pub fn take_ckpt_snapshot(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<String> {
+fn collect_ckpt_state(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<(Vec<String>, String)> {
     let snaps = zfs.snapshots(ds, &[])?;
     let mut old = Vec::new();
     let mut max_seq = 0u64;
@@ -88,7 +86,13 @@ pub fn take_ckpt_snapshot(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<String> {
         }
     }
     let next_seq = max_seq.checked_add(1).ok_or_else(|| anyhow::anyhow!("{ds}: checkpoint sequence overflow"))?;
-    let new_snap = full(ds, &ckpt_snapshot_name(next_seq));
+    Ok((old, full(ds, &ckpt_snapshot_name(next_seq))))
+}
+
+/// Takes a monotonic `@ckpt-<next_seq>` snapshot on `ds` first, then destroys older `@ckpt-*`
+/// snapshots so a crash in between always keeps at least one durable checkpoint snapshot.
+pub fn take_ckpt_snapshot(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<String> {
+    let (old, new_snap) = collect_ckpt_state(zfs, ds)?;
     zfs.snapshot(std::slice::from_ref(&new_snap), &[])?;
     if !old.is_empty() {
         for (snap, err) in zfs.destroy_snapshots(&old)? {
@@ -96,6 +100,29 @@ pub fn take_ckpt_snapshot(zfs: &dyn Zfs, ds: &str) -> anyhow::Result<String> {
         }
     }
     Ok(new_snap)
+}
+
+/// Takes monotonic pre-commit `@ckpt-<next_seq>` snapshots across `datasets` in one atomic
+/// `zfs.snapshot` TXG without prematurely destroying older `@ckpt-*` snapshots; returns every
+/// existing and newly created `@ckpt-*` snapshot so the caller destroys them together after commit.
+pub fn take_precommit_ckpts(zfs: &dyn Zfs, datasets: &[&str]) -> anyhow::Result<Vec<String>> {
+    let mut seen = Vec::with_capacity(datasets.len());
+    let mut all_ckpts = Vec::new();
+    let mut new_snaps = Vec::with_capacity(datasets.len());
+    for &ds in datasets {
+        if seen.contains(&ds) {
+            continue;
+        }
+        seen.push(ds);
+        let (old, new_snap) = collect_ckpt_state(zfs, ds)?;
+        all_ckpts.extend(old);
+        new_snaps.push(new_snap);
+    }
+    if !new_snaps.is_empty() {
+        zfs.snapshot(&new_snaps, &[])?;
+        all_ckpts.extend(new_snaps);
+    }
+    Ok(all_ckpts)
 }
 
 pub fn kind_matches(kind: SourceKind, t: DsType) -> bool {
@@ -1842,9 +1869,10 @@ pub fn finalize_head(
 
 /// Applies retention across the set, then destroys members left with no snapshots at all
 /// (an abandoned sibling whose snapshots were all pruned). For Disk sources, checks `has_clones`
-/// across parent and all snapshotted children, destroys each generation via one atomic
-/// `destroy_snapshots_atomic` call, prunes 0-snapshot removed-partition children, and unmounts
-/// and destroys children strictly before their parent sibling. Returns what was destroyed.
+/// across parent and all snapshotted children, batches multi-generation destroys into one
+/// `destroy_snapshots_atomic` call with per-generation atomic fallback, prunes 0-snapshot
+/// removed-partition children, and unmounts and destroys children strictly before their parent
+/// sibling. Returns what was destroyed.
 pub fn prune(
     zfs: &dyn Zfs,
     mount: Option<&MountClient>,
@@ -1872,6 +1900,7 @@ pub fn prune(
     let mut member_busy: BTreeMap<&str, bool> = BTreeMap::new();
 
     if is_disk {
+        let mut planned_gens: Vec<(&str, String, Vec<String>)> = Vec::new();
         for snap_name in planned {
             let Some((member_ds, parent_snap)) = set.find(&snap_name) else { continue };
             if parent_snap.has_clones {
@@ -1894,16 +1923,38 @@ pub fn prune(
                 log::info!("retention kept {}: partition snapshot has clones", full(member_ds, &snap_name));
                 continue;
             }
-            match zfs.destroy_snapshots_atomic(&targets) {
-                Ok(()) => {
-                    if let Some(children) = member_children.get_mut(member_ds) {
-                        for (_, csnaps) in children.iter_mut() {
-                            csnaps.retain(|s| s.name != snap_name);
-                        }
+            planned_gens.push((member_ds.as_str(), snap_name, targets));
+        }
+
+        let batched_ok = if planned_gens.len() > 1 {
+            let all_targets: Vec<String> = planned_gens.iter().flat_map(|(_, _, t)| t.iter().cloned()).collect();
+            zfs.destroy_snapshots_atomic(&all_targets).is_ok()
+        } else {
+            false
+        };
+
+        if batched_ok {
+            for (member_ds, snap_name, targets) in planned_gens {
+                if let Some(children) = member_children.get_mut(member_ds) {
+                    for (_, csnaps) in children.iter_mut() {
+                        csnaps.retain(|s| s.name != snap_name);
                     }
-                    gone.extend(targets);
                 }
-                Err(e) => log::info!("retention kept {}: {e}", full(member_ds, &snap_name)),
+                gone.extend(targets);
+            }
+        } else {
+            for (member_ds, snap_name, targets) in planned_gens {
+                match zfs.destroy_snapshots_atomic(&targets) {
+                    Ok(()) => {
+                        if let Some(children) = member_children.get_mut(member_ds) {
+                            for (_, csnaps) in children.iter_mut() {
+                                csnaps.retain(|s| s.name != snap_name);
+                            }
+                        }
+                        gone.extend(targets);
+                    }
+                    Err(e) => log::info!("retention kept {}: {e}", full(member_ds, &snap_name)),
+                }
             }
         }
 
@@ -3397,5 +3448,242 @@ mod tests {
         for attacker in [&b8, &b9, &b10] {
             assert!(after_backdate.find(attacker).is_none(), "backdated attacker snap {attacker} stole a daily slot");
         }
+    }
+
+    #[test]
+    fn disk_prune_batches_multi_generation_destroy_and_falls_back_on_pin() {
+        use std::sync::Mutex;
+        use strata_zfs::{WrappedZfs, ZfsWrap};
+
+        struct SpyAtomicDestroy {
+            inner: Fake,
+            batches: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl ZfsWrap for SpyAtomicDestroy {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
+            }
+
+            fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()> {
+                self.batches.lock().unwrap().push(snaps.to_vec());
+                self.inner.destroy_snapshots_atomic(snaps)
+            }
+        }
+
+        let env = TestBlkEnv::new();
+        let disk = "tank/strata/nas/blk/sysdisk";
+        let p1 = "tank/strata/nas/blk/sysdisk/p1";
+        let p2 = "tank/strata/nas/blk/sysdisk/p2";
+        env.z.create(disk, &[(KIND_PROP, KIND_DISK)]).unwrap();
+        env.z.create(p1, &[]).unwrap();
+        env.z.create(p2, &[]).unwrap();
+
+        let snaps = [
+            "strata-20260101T000000Z-g1",
+            "strata-20260101T000001Z-g2",
+            "strata-20260101T000002Z-g3",
+            "strata-20260101T000003Z-g4",
+        ];
+        for s in snaps {
+            env.z.snapshot(&[full(disk, s), full(p1, s), full(p2, s)], &[]).unwrap();
+        }
+        let spy = WrappedZfs(SpyAtomicDestroy { inner: env.z.clone(), batches: Mutex::new(Vec::new()) });
+        let set = SourceSet::load(&spy, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&spy, &set, true, None).unwrap();
+
+        // 1. Multi-generation happy path: g1..g3 (9 snapshots) destroy in one atomic batch.
+        let gone = prune(
+            &spy,
+            Some(&env.mount),
+            &set,
+            true,
+            None,
+            Retention { keep: 1, dailies: 0 },
+            strata_proto::names::unix_now(),
+        )
+        .unwrap();
+        assert_eq!(gone.len(), 9);
+        let calls = std::mem::take(&mut *spy.batches.lock().unwrap());
+        assert_eq!(calls.len(), 1, "expected 1 batched destroy_snapshots_atomic call, got {calls:?}");
+        assert_eq!(calls[0].len(), 9);
+        for ds in [disk, p1, p2] {
+            let rem: Vec<String> = env.z.snapshots(ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
+            assert_eq!(rem, vec![snaps[3]]);
+        }
+
+        // 2. Foreign hold pinning one partition snapshot in g6 forces per-generation fallback:
+        //    g4, g5, g7 destroy atomically while all 3 snapshots of g6 stay intact.
+        let more = [
+            "strata-20260101T000004Z-g5",
+            "strata-20260101T000005Z-g6",
+            "strata-20260101T000006Z-g7",
+            "strata-20260101T000007Z-g8",
+        ];
+        for s in more {
+            env.z.snapshot(&[full(disk, s), full(p1, s), full(p2, s)], &[]).unwrap();
+        }
+        env.z.hold(&full(p2, more[1]), "foreign").unwrap();
+        let set2 = SourceSet::load(&spy, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&spy, &set2, true, None).unwrap();
+
+        let gone2 = prune(
+            &spy,
+            Some(&env.mount),
+            &set2,
+            true,
+            None,
+            Retention { keep: 1, dailies: 0 },
+            strata_proto::names::unix_now(),
+        )
+        .unwrap();
+        assert_eq!(gone2.len(), 9, "g4, g5, and g7 (9 snaps) should be pruned: {gone2:?}");
+        let calls2 = std::mem::take(&mut *spy.batches.lock().unwrap());
+        assert_eq!(calls2.len(), 5, "1 failed batch (12) + 4 per-generation fallbacks (3 each): {calls2:?}");
+        assert_eq!(calls2[0].len(), 12);
+        assert!(calls2[1..].iter().all(|b| b.len() == 3));
+        for ds in [disk, p1, p2] {
+            let rem: Vec<String> = env.z.snapshots(ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
+            assert_eq!(rem, vec![more[1], more[3]], "{ds} must retain pinned g6 and head g8");
+        }
+    }
+
+    #[test]
+    fn take_precommit_ckpts_batches_single_txg_defers_old_destroy_and_recovers_cleanly() {
+        use std::sync::Mutex;
+        use strata_zfs::{WrappedZfs, ZfsWrap};
+
+        struct SpyCkptZfs {
+            inner: Fake,
+            snap_calls: Mutex<Vec<Vec<String>>>,
+            destroy_calls: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl ZfsWrap for SpyCkptZfs {
+            fn inner(&self) -> &dyn Zfs {
+                &self.inner
+            }
+
+            fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> strata_zfs::Result<()> {
+                self.snap_calls.lock().unwrap().push(snaps.to_vec());
+                self.inner.snapshot(snaps, props)
+            }
+
+            fn destroy_snapshots(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>> {
+                self.destroy_calls.lock().unwrap().push(snaps.to_vec());
+                self.inner.destroy_snapshots(snaps)
+            }
+        }
+
+        let env = TestBlkEnv::new();
+        let geom = BlockGeometry { size_bytes: 8192, block_size: 4096 };
+        let b0 = vec![0x11u8; 4096];
+        let h0 = strata_blockio::hash::canonical_hash(&b0);
+        let b1 = vec![0x22u8; 4096];
+        let b2 = vec![0x33u8; 4096];
+        let h2 = strata_blockio::hash::canonical_hash(&b2);
+        let layout = br#"{"partitions":[{"partName":"p1_os"}]}"#;
+
+        let d1 = open_disk_write(&env.z, &env.mount, &env.cfg, "nas", "disk1", None).ok().unwrap();
+        let disk_ds = d1.target_ds.clone();
+        let part_ds = format!("{disk_ds}/p1_os");
+        write_layout_atomic(d1.dir_fd.as_fd(), layout).unwrap();
+        env.write_part_block0("disk1", &disk_ds, "p1_os", geom, &b0);
+        drop(d1);
+        let s1 = "strata-20260101T000000Z-g1";
+        env.commit_disk_gen("disk1", &disk_ds, &["p1_os"], s1);
+
+        // Start g2: checkpoint b1 into `@ckpt-2` on partition + `@ckpt-0` on parent, then write b2.
+        let d2 = open_disk_write(&env.z, &env.mount, &env.cfg, "nas", "disk1", None).ok().unwrap();
+        env.write_part_block0("disk1", &disk_ds, "p1_os", geom, &b1);
+        env.z.snapshot(&[full(&disk_ds, "ckpt-0"), full(&part_ds, "ckpt-2")], &[]).unwrap();
+        let (pfd, mut pst, p_ip) = open_disk_part_write(
+            &env.z, &env.mount, &env.cfg, "nas", "disk1", &disk_ds, "p1_os", geom, false, false, None,
+        )
+        .ok()
+        .unwrap();
+        assert!(p_ip);
+        pst.write_extent(0, &b2, &[h2]).unwrap();
+        pst.checkpoint().unwrap();
+        pst.set_writable(false).unwrap();
+        drop((pst, pfd, d2));
+
+        let spy = WrappedZfs(SpyCkptZfs {
+            inner: env.z.clone(),
+            snap_calls: Mutex::new(Vec::new()),
+            destroy_calls: Mutex::new(Vec::new()),
+        });
+        let returned = take_precommit_ckpts(&spy, &[&part_ds, &disk_ds, &part_ds]).unwrap();
+        assert_eq!(
+            *spy.snap_calls.lock().unwrap(),
+            vec![vec![full(&part_ds, "ckpt-3"), full(&disk_ds, "ckpt-1")]],
+            "must take both pre-commit checkpoints in one snapshot TXG and deduplicate inputs"
+        );
+        assert!(spy.destroy_calls.lock().unwrap().is_empty(), "must not destroy older @ckpt-* before commit");
+        assert_eq!(
+            returned,
+            vec![
+                full(&part_ds, "ckpt-2"),
+                full(&disk_ds, "ckpt-0"),
+                full(&part_ds, "ckpt-3"),
+                full(&disk_ds, "ckpt-1"),
+            ]
+        );
+
+        // Crash before inherit(IN_PROGRESS_PROP): resume picks newest @ckpt-3 (b2) and prunes @ckpt-2 + parent ckpts.
+        let resumed = open_disk_write(&env.z, &env.mount, &env.cfg, "nas", "disk1", None).ok().unwrap();
+        assert!(resumed.in_progress);
+        assert_eq!(
+            env.z.snapshots(&disk_ds, &[]).unwrap().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec![s1]
+        );
+        assert_eq!(
+            env.z.snapshots(&part_ds, &[]).unwrap().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec![s1, "ckpt-3"]
+        );
+        let mut out = Vec::new();
+        let (pfd, mut pst, p_ip) = open_disk_part_write(
+            &env.z,
+            &env.mount,
+            &env.cfg,
+            "nas",
+            "disk1",
+            &disk_ds,
+            "p1_os",
+            geom,
+            resumed.resumed_in_progress,
+            false,
+            None,
+        )
+        .ok()
+        .unwrap();
+        assert!(p_ip);
+        assert_eq!(pst.read_block(0, &mut out).unwrap(), h2);
+        drop((pst, pfd, resumed));
+
+        // Crash after pre-commit ckpts + inherit(IN_PROGRESS_PROP) before committed snapshot:
+        // reopen detects tip @ckpt-* and strips both old (@ckpt-3) and new (@ckpt-4 / @ckpt-1), rolling back to g1.
+        let ckpts2 = take_precommit_ckpts(&env.z, &[&part_ds, &disk_ds]).unwrap();
+        assert_eq!(ckpts2.len(), 3);
+        env.z.inherit(&disk_ds, IN_PROGRESS_PROP).unwrap();
+
+        let reopened = open_disk_write(&env.z, &env.mount, &env.cfg, "nas", "disk1", None).ok().unwrap();
+        assert!(!reopened.in_progress);
+        assert_eq!(
+            env.z.snapshots(&disk_ds, &[]).unwrap().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec![s1]
+        );
+        assert_eq!(
+            env.z.snapshots(&part_ds, &[]).unwrap().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec![s1]
+        );
+        let (pfd, mut pst, p_ip) = open_disk_part_write(
+            &env.z, &env.mount, &env.cfg, "nas", "disk1", &disk_ds, "p1_os", geom, false, false, None,
+        )
+        .ok()
+        .unwrap();
+        assert!(!p_ip);
+        assert_eq!(pst.read_block(0, &mut out).unwrap(), h0);
+        drop((pst, pfd, reopened));
     }
 }

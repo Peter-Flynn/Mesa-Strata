@@ -51,7 +51,7 @@ use crate::ops::{
     is_ancestor, kind_matches, list_client_sources, load_member_children, locate_source, open_disk_part_write,
     parse_and_validate_layout, parse_ckpt_snapshot_name, prune, read_layout_at, rollback_block_member,
     rollback_disk_member, set_block_rebase, set_layout_readonly, set_rebase, sibling, snapshot_info, sweep_clones,
-    take_ckpt_snapshot, try_open_block_write, try_open_disk_write, write_layout_atomic,
+    take_ckpt_snapshot, take_precommit_ckpts, try_open_block_write, try_open_disk_write, write_layout_atomic,
 };
 
 const BUSY_RETRY_MS: u32 = 30_000;
@@ -3435,7 +3435,7 @@ impl Conn {
         }
         // Ensure a tip `@ckpt-*` snapshot exists before clearing `strata:in_progress` so a crash
         // before `zfs.snapshot` always triggers rollback on the next `try_open_block_write`.
-        let ckpt_snap = match take_ckpt_snapshot(zfs, &bb.target_ds) {
+        let ckpts = match take_precommit_ckpts(zfs, &[bb.target_ds.as_str()]) {
             Ok(s) => s,
             Err(e) => {
                 return err(
@@ -3456,14 +3456,15 @@ impl Conn {
             let _ = zfs.set_props(&bb.target_ds, &[(IN_PROGRESS_PROP, cprops.gen_s.as_str())]);
             return err(ErrorCode::Internal, format!("creating snapshot {target_snap}: {e}"));
         }
-        // Destroy the pre-commit @ckpt-* snapshot via lzc_destroy_snaps only after commit is durable.
-        match zfs.destroy_snapshots(std::slice::from_ref(&ckpt_snap)) {
+        // Destroy all pre-commit and prior @ckpt-* snapshots in one lzc_destroy_snaps call only
+        // after the committed snapshot is durable.
+        match zfs.destroy_snapshots(&ckpts) {
             Ok(failed) => {
                 for (snap, err) in failed {
                     log::warn!("{}: destroying checkpoint snapshot {snap} after commit: {err}", bb.target_ds);
                 }
             }
-            Err(e) => log::warn!("{}: destroying checkpoint snapshot {ckpt_snap} after commit: {e}", bb.target_ds),
+            Err(e) => log::warn!("{}: destroying checkpoint snapshots after commit: {e}", bb.target_ds),
         }
         let set =
             SourceSet::load(zfs, &client_blk, &bb.source).map_err(|e| reply_err(ErrorCode::Internal, e.to_string()))?;
@@ -3529,27 +3530,22 @@ impl Conn {
         if generation != next_gen {
             log::warn!("{}: client committed generation {generation}, server assigned {next_gen}", db.target_ds);
         }
-        let mut ckpts: Vec<String> = Vec::with_capacity(db.finalized_parts.len() + 2);
+        let mut ckpts: Vec<String> = Vec::with_capacity(db.finalized_parts.len() + 4);
         ckpts.extend(db.finalized_parts.into_values());
-        // Ensure tip `@ckpt-*` snapshots exist on the final partition and parent before clearing
-        // `strata:in_progress` so a crash before atomic `zfs.snapshot` rolls back cleanly.
+        // Ensure tip `@ckpt-*` snapshots exist on the final partition and parent in one atomic
+        // `zfs.snapshot` TXG before clearing `strata:in_progress`, deferring destruction of any
+        // prior `@ckpt-*` snapshots to the post-commit `destroy_snapshots` batch.
+        let mut precommit_ds = Vec::with_capacity(2);
         if let Some((_, ref part_ds)) = last_part {
-            match take_ckpt_snapshot(zfs, part_ds) {
-                Ok(s) => ckpts.push(s),
-                Err(e) => {
-                    return err(
-                        ErrorCode::Internal,
-                        format!("taking pre-commit checkpoint snapshot on {part_ds}: {e}"),
-                    );
-                }
-            }
+            precommit_ds.push(part_ds.as_str());
         }
-        match take_ckpt_snapshot(zfs, &db.target_ds) {
-            Ok(s) => ckpts.push(s),
+        precommit_ds.push(db.target_ds.as_str());
+        match take_precommit_ckpts(zfs, &precommit_ds) {
+            Ok(snaps) => ckpts.extend(snaps),
             Err(e) => {
                 return err(
                     ErrorCode::Internal,
-                    format!("taking pre-commit checkpoint snapshot on {}: {e}", db.target_ds),
+                    format!("taking pre-commit checkpoint snapshots on {}: {e}", precommit_ds.join(", ")),
                 );
             }
         }
