@@ -15,10 +15,9 @@ use strata_blockio::pipe::ReadOp;
 pub use strata_blockio::restore::BlockRestoreStats;
 use strata_blockio::restore::{RestoreEvent, RestoreTarget, RestoreTransport, restore_delta, restore_full};
 use strata_blockio::write_all_at;
-use strata_disk::layout::valid_logical_sector_size;
 use strata_disk::linux::{
-    ResolvedPath, WalkOpts, blkzeroout_or_write_zeros, clear_nonblock, ioctl_blkflsbuf, ioctl_blkgetsize64,
-    ioctl_blksszget, probe_path_nofollow, read_mountinfo, resolve_path_nofollow,
+    ResolvedPath, WalkOpts, blkzeroout_or_write_zeros, clear_nonblock, ioctl_blkflsbuf, open_block_device_excl_at,
+    probe_path_nofollow, resolve_path_nofollow,
 };
 use strata_disk::plan::{file_read_padded_at, sparse_zero_file};
 use strata_proto::BusyBackoff;
@@ -28,7 +27,7 @@ use crate::block_backup::remove_stat_cache;
 use crate::config::{SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp, RestoreMode};
 use crate::net::{NetClient, retry_busy};
-use crate::open_helper::{find_mounts_for_device, random_hex};
+use crate::open_helper::random_hex;
 use crate::restore::{confirm, list_snapshots, select_snapshot};
 
 // Linux `NAME_MAX` (255 bytes); clamp temp filename prefix so rename staging never hits ENAMETOOLONG.
@@ -45,13 +44,6 @@ pub struct BlockRestoreOpts {
     pub state_dir: Option<PathBuf>,
 }
 
-fn mounted_at(resolved: &Path, rdev: u64) -> Option<PathBuf> {
-    let mounts = read_mountinfo().unwrap_or_default();
-    find_mounts_for_device(&mounts, rustix::fs::major(rdev), rustix::fs::minor(rdev), resolved)
-        .first()
-        .map(|m| m.mount_point.clone())
-}
-
 fn open_device_rw_at(
     parent_fd: BorrowedFd<'_>,
     leaf: &OsStr,
@@ -59,55 +51,17 @@ fn open_device_rw_at(
     resolved_path: &Path,
     required_size: u64,
 ) -> anyhow::Result<(File, u32)> {
-    let fd = match rustix::fs::openat(
-        parent_fd,
-        leaf,
-        OFlags::RDWR | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::BUSY) => {
-            if let Some(mp) = rustix::fs::statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
-                .ok()
-                .and_then(|st| mounted_at(resolved_path, st.st_rdev))
-            {
-                bail!(
-                    "refusing to overwrite mounted block device {} (mounted at {}); unmount it first",
-                    display_path.display(),
-                    mp.display()
-                );
-            }
-            bail!("refusing to overwrite busy block device {} (mounted or held exclusively)", display_path.display());
-        }
-        Err(e) => {
-            return Err(io::Error::from(e)).with_context(|| format!("opening block device {}", display_path.display()));
-        }
-    };
-    let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    let opened = open_block_device_excl_at(parent_fd, leaf, display_path, resolved_path, false)?;
     ensure!(
-        FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice,
-        "{} is not a block device",
-        display_path.display()
+        opened.size_bytes >= required_size,
+        "target block device {} ({} bytes) is smaller than snapshot ({required_size} bytes)",
+        display_path.display(),
+        opened.size_bytes
     );
-    clear_nonblock(fd.as_fd())?;
-    if let Some(mp) = mounted_at(resolved_path, st.st_rdev) {
-        bail!(
-            "refusing to overwrite mounted block device {} (mounted at {}); unmount it first",
-            display_path.display(),
-            mp.display()
-        );
-    }
-    let dev_size = ioctl_blkgetsize64(fd.as_fd())?;
-    ensure!(
-        dev_size >= required_size,
-        "target block device {} ({dev_size} bytes) is smaller than snapshot ({required_size} bytes)",
-        display_path.display()
-    );
-    let logical_sector_size = ioctl_blksszget(fd.as_fd()).ok().filter(|&s| valid_logical_sector_size(s)).unwrap_or(512);
-    if let Err(e) = ioctl_blkflsbuf(fd.as_fd()) {
+    if let Err(e) = ioctl_blkflsbuf(opened.file.as_fd()) {
         log::warn!("BLKFLSBUF on {} failed: {e}", display_path.display());
     }
-    Ok((File::from(fd), logical_sector_size))
+    Ok((opened.file, opened.logical_sector_size))
 }
 
 #[cfg(test)]

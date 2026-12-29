@@ -73,6 +73,7 @@ fn parse_maj_min(text: &str) -> Option<(u32, u32)> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
+    pub mount_id: u64,
     pub major: u32,
     pub minor: u32,
     pub root: String,
@@ -112,6 +113,9 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
         if fields.len() < 9 {
             continue;
         }
+        let Ok(mount_id) = fields[0].parse::<u64>() else {
+            continue;
+        };
         let Some((major, minor)) = parse_maj_min(fields[2]) else {
             continue;
         };
@@ -124,6 +128,7 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
             continue;
         }
         entries.push(MountEntry {
+            mount_id,
             major,
             minor,
             root: unescape_mountinfo(fields[3]),
@@ -142,20 +147,83 @@ pub fn read_mountinfo() -> io::Result<Vec<MountEntry>> {
     Ok(parse_mountinfo(&text))
 }
 
-// Unprivileged nodev FUSE mounts (`fuse` / `fuse.<subtype>`) accept attacker-controlled `fsname=`
-// strings that appear verbatim in `/proc/self/mountinfo`. Reject them and any non-`/dev`,
-// `/dev/shm`, or `..`-traversing source before touching the path. Privileged block-backed FUSE
-// (`fuseblk`) and multi-device filesystems (`btrfs`/`bcachefs`, major 0 with `/dev/...`) stay
-// trusted.
-pub fn is_trusted_block_mount_source(entry: &MountEntry) -> bool {
-    if entry.fs_type == "fuse" || entry.fs_type.starts_with("fuse.") {
+fn parse_fdinfo_mount_id(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+}
+
+pub fn fd_mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    parse_fdinfo_mount_id(&text)
+}
+
+fn is_trusted_dev_path(s: &str) -> bool {
+    if s.is_empty() {
         return false;
     }
-    let p = Path::new(&entry.mount_source);
+    let p = Path::new(s);
     p.starts_with("/dev")
         && p != Path::new("/dev")
         && !p.starts_with("/dev/shm")
         && !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+// Unprivileged nodev FUSE mounts (`fuse` / `fuse.<subtype>`) accept attacker-controlled `fsname=`
+// strings that appear verbatim in `/proc/self/mountinfo`. Reject them and any non-`/dev`,
+// `/dev/shm`, or `..`-traversing source before touching the path. Multi-device `bcachefs` joins
+// its block member paths with `:` and is fail-closed if any component is untrusted.
+pub fn trusted_block_mount_source_paths(entry: &MountEntry) -> Vec<&str> {
+    if entry.fs_type == "fuse" || entry.fs_type.starts_with("fuse.") {
+        return Vec::new();
+    }
+    if entry.fs_type == "bcachefs" {
+        let parts: Vec<&str> = entry.mount_source.split(':').collect();
+        if parts.is_empty() || !parts.iter().all(|s| is_trusted_dev_path(s)) {
+            return Vec::new();
+        }
+        return parts;
+    }
+    if is_trusted_dev_path(&entry.mount_source) { vec![entry.mount_source.as_str()] } else { Vec::new() }
+}
+
+// Resolves all member `(major, minor)` devices of the btrfs filesystem containing `(seed_maj, seed_min)`
+// via `<sysfs_root>/fs/btrfs/<fsid>/devices/*`, since `/proc/self/mountinfo` lists only one member.
+pub fn btrfs_sibling_devs_at(sysfs_root: &Path, seed_maj: u32, seed_min: u32) -> io::Result<Vec<(u32, u32)>> {
+    let btrfs_dir = sysfs_root.join("fs/btrfs");
+    let entries = match std::fs::read_dir(&btrfs_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let seed_canon = std::fs::canonicalize(sysfs_root.join(format!("dev/block/{seed_maj}:{seed_min}"))).ok();
+    for entry in entries.flatten() {
+        let devices_dir = entry.path().join("devices");
+        if !devices_dir.is_dir() {
+            continue;
+        }
+        let Ok(dir_entries) = std::fs::read_dir(&devices_dir) else {
+            continue;
+        };
+        let mut devs: Vec<PathBuf> = dir_entries.flatten().map(|e| e.path()).collect();
+        devs.sort();
+        let mut pairs = Vec::with_capacity(devs.len());
+        let mut matched = false;
+        for d in &devs {
+            let pair = read_trimmed(&d.join("dev")).and_then(|t| parse_maj_min(&t));
+            if let Some(p) = pair {
+                pairs.push(p);
+            }
+            if pair == Some((seed_maj, seed_min))
+                || seed_canon.as_deref().is_some_and(|sc| std::fs::canonicalize(d).ok().as_deref() == Some(sc))
+            {
+                matched = true;
+            }
+        }
+        if matched {
+            return Ok(pairs);
+        }
+    }
+    Ok(Vec::new())
 }
 
 #[derive(Default)]
@@ -164,25 +232,51 @@ struct MountedSet {
     sources: BTreeSet<String>,
 }
 
-fn mounted_set_from_entries(entries: &[MountEntry], stat_sources: bool) -> MountedSet {
+fn stat_block_rdev(path: &str) -> Option<(u32, u32)> {
+    let st = rustix::fs::stat(path).ok()?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::BlockDevice {
+        return None;
+    }
+    Some((rustix::fs::major(st.st_rdev), rustix::fs::minor(st.st_rdev)))
+}
+
+fn mounted_set_from_entries_with(
+    entries: &[MountEntry],
+    sysfs_root: Option<&Path>,
+    mut resolve_source: impl FnMut(&str) -> (Option<String>, Option<(u32, u32)>),
+) -> MountedSet {
     let mut out = MountedSet::default();
     for entry in entries {
         out.devs.insert((entry.major, entry.minor));
-        if is_trusted_block_mount_source(entry) {
-            out.sources.insert(entry.mount_source.clone());
-            if stat_sources {
-                if let Ok(canon) = std::fs::canonicalize(&entry.mount_source) {
-                    out.sources.insert(canon.to_string_lossy().into_owned());
-                }
-                if let Ok(st) = rustix::fs::stat(&entry.mount_source)
-                    && FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice
+        for src in trusted_block_mount_source_paths(entry) {
+            out.sources.insert(src.to_string());
+            let (canon, rdev) = resolve_source(src);
+            if let Some(c) = canon {
+                out.sources.insert(c);
+            }
+            if let Some((bmaj, bmin)) = rdev {
+                out.devs.insert((bmaj, bmin));
+                if entry.fs_type == "btrfs"
+                    && let Some(sys) = sysfs_root
+                    && let Ok(siblings) = btrfs_sibling_devs_at(sys, bmaj, bmin)
                 {
-                    out.devs.insert((rustix::fs::major(st.st_rdev), rustix::fs::minor(st.st_rdev)));
+                    out.devs.extend(siblings);
                 }
             }
         }
     }
     out
+}
+
+fn mounted_set_from_entries(entries: &[MountEntry], stat_sources: bool) -> MountedSet {
+    if stat_sources {
+        mounted_set_from_entries_with(entries, Some(Path::new("/sys")), |src| {
+            let canon = std::fs::canonicalize(src).ok().map(|p| p.to_string_lossy().into_owned());
+            (canon, stat_block_rdev(src))
+        })
+    } else {
+        mounted_set_from_entries_with(entries, None, |_| (None, None))
+    }
 }
 
 fn collect_disk_devs_and_names(
@@ -1034,6 +1128,65 @@ fn check_block_device_not_mounted(resolved: &Path, rdev: u64) -> anyhow::Result<
     Ok(())
 }
 
+pub struct OpenedBlockDevice {
+    pub file: File,
+    pub size_bytes: u64,
+    pub logical_sector_size: u32,
+}
+
+pub fn open_block_device_excl_at(
+    parent_fd: BorrowedFd<'_>,
+    leaf: &OsStr,
+    display_path: &Path,
+    resolved_path: &Path,
+    require_sector_size: bool,
+) -> anyhow::Result<OpenedBlockDevice> {
+    let fd = match rustix::fs::openat(
+        parent_fd,
+        leaf,
+        OFlags::RDWR | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::BUSY) => {
+            if let Ok(st) = rustix::fs::statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                && FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice
+            {
+                check_block_device_not_mounted(resolved_path, st.st_rdev)?;
+            }
+            return Err(io::Error::from(Errno::BUSY))
+                .with_context(|| format!("opening {} exclusively (O_RDWR | O_EXCL)", display_path.display()));
+        }
+        Err(e) => {
+            return Err(io::Error::from(e))
+                .with_context(|| format!("opening {} exclusively (O_RDWR | O_EXCL)", display_path.display()));
+        }
+    };
+
+    let st = rustix::fs::fstat(&fd)
+        .map_err(io::Error::from)
+        .with_context(|| format!("fstat({})", display_path.display()))?;
+    ensure!(
+        FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice,
+        "{} is not a block device",
+        display_path.display()
+    );
+    clear_nonblock(fd.as_fd()).with_context(|| format!("clearing O_NONBLOCK on {}", display_path.display()))?;
+    check_block_device_not_mounted(resolved_path, st.st_rdev)?;
+
+    let size_bytes =
+        ioctl_blkgetsize64(fd.as_fd()).with_context(|| format!("BLKGETSIZE64({})", display_path.display()))?;
+    let logical_sector_size = if require_sector_size {
+        let ssz = ioctl_blksszget(fd.as_fd()).with_context(|| format!("BLKSSZGET({})", display_path.display()))?;
+        ensure!(valid_logical_sector_size(ssz), "{}: unsupported logical sector size {ssz}", display_path.display());
+        ssz
+    } else {
+        ioctl_blksszget(fd.as_fd()).ok().filter(|&s| valid_logical_sector_size(s)).unwrap_or(512)
+    };
+
+    Ok(OpenedBlockDevice { file: File::from(fd), size_bytes, logical_sector_size })
+}
+
 pub struct LinuxRawDiskBackend {
     device_path: PathBuf,
     file: File,
@@ -1051,55 +1204,19 @@ impl LinuxRawDiskBackend {
         )
         .with_context(|| format!("resolving block device {}", device_path.display()))?;
 
-        let fd = match rustix::fs::openat(
-            &resolved.parent_fd,
+        let opened = open_block_device_excl_at(
+            resolved.parent_fd.as_fd(),
             &resolved.leaf,
-            OFlags::RDWR | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::BUSY) => {
-                if let Ok(st) = rustix::fs::statat(&resolved.parent_fd, &resolved.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                    && FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice
-                {
-                    check_block_device_not_mounted(&resolved.resolved, st.st_rdev)?;
-                }
-                return Err(io::Error::from(Errno::BUSY))
-                    .with_context(|| format!("opening {} exclusively (O_RDWR | O_EXCL)", resolved.resolved.display()));
-            }
-            Err(e) => {
-                return Err(io::Error::from(e))
-                    .with_context(|| format!("opening {} exclusively (O_RDWR | O_EXCL)", resolved.resolved.display()));
-            }
-        };
-
-        let st = rustix::fs::fstat(&fd)
-            .map_err(io::Error::from)
-            .with_context(|| format!("fstat({})", resolved.resolved.display()))?;
-        ensure!(
-            FileType::from_raw_mode(st.st_mode) == FileType::BlockDevice,
-            "{} is not a block device",
-            resolved.resolved.display()
-        );
-        clear_nonblock(fd.as_fd())
-            .with_context(|| format!("clearing O_NONBLOCK on {}", resolved.resolved.display()))?;
-        check_block_device_not_mounted(&resolved.resolved, st.st_rdev)?;
-
-        let disk_size_bytes =
-            ioctl_blkgetsize64(fd.as_fd()).with_context(|| format!("BLKGETSIZE64({})", resolved.resolved.display()))?;
-        let logical_sector_size =
-            ioctl_blksszget(fd.as_fd()).with_context(|| format!("BLKSSZGET({})", resolved.resolved.display()))?;
-        ensure!(
-            valid_logical_sector_size(logical_sector_size),
-            "{}: unsupported logical sector size {logical_sector_size}",
-            resolved.resolved.display()
-        );
+            &resolved.resolved,
+            &resolved.resolved,
+            true,
+        )?;
 
         Ok(Self {
             device_path: resolved.resolved,
-            file: File::from(fd),
-            disk_size_bytes,
-            logical_sector_size,
+            file: opened.file,
+            disk_size_bytes: opened.size_bytes,
+            logical_sector_size: opened.logical_sector_size,
             zeroout_supported: true,
             cancel,
         })
@@ -1355,6 +1472,7 @@ mod tests {
         let entries = parse_mountinfo(sample);
         assert_eq!(entries.len(), 3);
 
+        assert_eq!(entries[0].mount_id, 36);
         assert_eq!(entries[0].major, 0);
         assert_eq!(entries[0].minor, 44);
         assert_eq!(entries[0].root, "/sub dir");
@@ -1364,48 +1482,97 @@ mod tests {
         assert_eq!(entries[0].mount_source, "rpool/my vms");
         assert_eq!(entries[0].super_options, "rw,xattr");
 
+        assert_eq!(entries[1].mount_id, 42);
         assert_eq!(entries[1].mount_point, PathBuf::from("/mnt/a - b"));
         assert_eq!(entries[1].fs_type, "ext4");
         assert_eq!(entries[1].mount_source, "/dev/nvme0n1p1");
 
         // Literal `-` in field 4 must not confuse the optional-field separator at index >= 6.
+        assert_eq!(entries[2].mount_id, 43);
         assert_eq!(entries[2].mount_point, PathBuf::from("-"));
         assert_eq!(entries[2].fs_type, "xfs");
         assert_eq!(entries[2].mount_source, "/dev/sdb1");
 
         // Octal escapes above 0377 stay literal rather than overflowing u8.
         assert_eq!(unescape_mountinfo(r"/a\040b\400c\777d"), r"/a b\400c\777d");
+
+        assert_eq!(parse_fdinfo_mount_id("pos:\t0\nflags:\t00\nmnt_id:\t77\nino:\t123\n"), Some(77));
+        assert_eq!(parse_fdinfo_mount_id("pos:\t0\nflags:\t00\n"), None);
+        let tf = tempfile::tempfile().unwrap();
+        assert!(fd_mount_id(tf.as_fd()).is_some());
     }
 
     #[test]
-    fn trusted_block_mount_source_rejects_fuse_and_untrusted_paths() {
+    fn trusted_block_mount_source_paths_handles_bcachefs_btrfs_siblings_and_rejects_untrusted() {
+        use std::os::unix::fs::symlink;
+
         let sample = "\
 50 1 0:40 / /tmp/spoof1 rw - fuse /dev/sdb1 rw
 51 1 0:41 / /tmp/spoof2 rw - fuse.sshfs /dev/sdb2 rw
 52 1 0:42 / /tmp/spoof3 rw - ext4 /dev/../tmp/hang rw
 53 1 0:43 / /tmp/spoof4 rw - ext4 /dev/shm/x rw
 54 1 0:44 / /tmp/spoof5 rw - ext4 /dev rw
-55 1 259:1 / /mnt/ext4 rw - ext4 /dev/nvme0n1p1 rw
-56 1 0:45 / /mnt/btrfs rw - btrfs /dev/nvme0n1p2 rw
-57 1 8:33 / /mnt/ntfs rw - fuseblk /dev/sdc1 rw
+55 1 0:45 / /tmp/spoof6 rw - bcachefs /dev/nvme0n1p1:/dev/shm/x rw
+56 1 0:46 / /tmp/spoof7 rw - bcachefs /dev/nvme0n1p1:/dev/../tmp/hang rw
+57 1 0:47 / /tmp/spoof8 rw - bcachefs /dev/nvme0n1p1: rw
+58 1 259:1 / /mnt/ext4 rw - ext4 /dev/disk/by-path/pci-0000:00:1f.2-ata-1 rw
+59 1 0:48 / /mnt/btrfs rw - btrfs /dev/nvme0n1p2 rw
+60 1 8:33 / /mnt/ntfs rw - fuseblk /dev/sdc1 rw
+61 1 0:49 / /mnt/bch rw - bcachefs /dev/nvme1n1p1:/dev/sdd1 rw
 ";
         let entries = parse_mountinfo(sample);
-        assert_eq!(entries.len(), 8);
-        for e in &entries[..5] {
-            assert!(!is_trusted_block_mount_source(e), "must reject {e:?}");
+        assert_eq!(entries.len(), 12);
+        for e in &entries[..8] {
+            assert!(trusted_block_mount_source_paths(e).is_empty(), "must reject {e:?}");
         }
-        for e in &entries[5..] {
-            assert!(is_trusted_block_mount_source(e), "must accept {e:?}");
-        }
+        // Non-bcachefs paths containing `:` (such as PCI by-path symlinks) must not be split.
+        assert_eq!(trusted_block_mount_source_paths(&entries[8]), vec!["/dev/disk/by-path/pci-0000:00:1f.2-ata-1"]);
+        assert_eq!(trusted_block_mount_source_paths(&entries[9]), vec!["/dev/nvme0n1p2"]);
+        assert_eq!(trusted_block_mount_source_paths(&entries[10]), vec!["/dev/sdc1"]);
+        assert_eq!(trusted_block_mount_source_paths(&entries[11]), vec!["/dev/nvme1n1p1", "/dev/sdd1"]);
 
-        let mounted = mounted_set_from_entries(&entries, false);
+        // Wire multi-device btrfs sysfs sibling discovery and multi-device bcachefs into MountedSet.
+        let tmp = tempfile::tempdir().unwrap();
+        let sys = tmp.path();
+        let p2 = sys.join("devices/nvme0n1p2");
+        let sde1 = sys.join("devices/sde1");
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::create_dir_all(&sde1).unwrap();
+        std::fs::write(p2.join("dev"), "259:2\n").unwrap();
+        std::fs::write(sde1.join("dev"), "8:65\n").unwrap();
+        let btrfs_devs = sys.join("fs/btrfs/11111111-2222-3333-4444-555555555555/devices");
+        std::fs::create_dir_all(&btrfs_devs).unwrap();
+        symlink(&p2, btrfs_devs.join("nvme0n1p2")).unwrap();
+        symlink(&sde1, btrfs_devs.join("sde1")).unwrap();
+        assert_eq!(btrfs_sibling_devs_at(sys, 259, 2).unwrap(), vec![(259, 2), (8, 65)]);
+        assert_eq!(btrfs_sibling_devs_at(sys, 8, 65).unwrap(), vec![(259, 2), (8, 65)]);
+        assert!(btrfs_sibling_devs_at(sys, 8, 99).unwrap().is_empty());
+
+        let mounted = mounted_set_from_entries_with(&entries, Some(sys), |src| match src {
+            "/dev/nvme0n1p2" => (Some(src.to_string()), Some((259, 2))),
+            "/dev/nvme1n1p1" => (Some(src.to_string()), Some((259, 10))),
+            "/dev/sdd1" => (Some(src.to_string()), Some((8, 49))),
+            _ => (None, None),
+        });
         assert!(!mounted.sources.contains("/dev/sdb1"));
         assert!(!mounted.sources.contains("/dev/sdb2"));
         assert!(!mounted.sources.contains("/dev/../tmp/hang"));
         assert!(!mounted.sources.contains("/dev/shm/x"));
-        assert!(mounted.sources.contains("/dev/nvme0n1p1"));
         assert!(mounted.sources.contains("/dev/nvme0n1p2"));
         assert!(mounted.sources.contains("/dev/sdc1"));
+        assert!(mounted.sources.contains("/dev/nvme1n1p1"));
+        assert!(mounted.sources.contains("/dev/sdd1"));
+        assert!(mounted.devs.contains(&(259, 2)));
+        assert!(mounted.devs.contains(&(8, 65)), "secondary btrfs member must be marked mounted");
+        assert!(mounted.devs.contains(&(259, 10)));
+        assert!(mounted.devs.contains(&(8, 49)), "secondary bcachefs member must be marked mounted");
+
+        // Unified exclusive open helper rejects regular files and FIFOs cleanly.
+        let reg = tmp.path().join("disk.img");
+        std::fs::write(&reg, b"x").unwrap();
+        let res = resolve_path_nofollow(&reg, WalkOpts::default()).unwrap();
+        assert!(open_block_device_excl_at(res.parent_fd.as_fd(), &res.leaf, &reg, &res.resolved, false).is_err());
+        assert!(open_block_device_excl_at(res.parent_fd.as_fd(), &res.leaf, &reg, &res.resolved, true).is_err());
     }
 
     #[test]

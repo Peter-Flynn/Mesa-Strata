@@ -866,6 +866,7 @@ mod tests {
         fn mk_entry(mp: &Path, ds: &str, ro: bool) -> MountEntry {
             let mode = if ro { "ro" } else { "rw" };
             MountEntry {
+                mount_id: 0,
                 major: 0,
                 minor: 99,
                 root: "/".into(),

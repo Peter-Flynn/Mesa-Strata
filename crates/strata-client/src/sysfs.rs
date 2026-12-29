@@ -11,20 +11,24 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
-use strata_disk::linux::{MountEntry, is_trusted_block_mount_source, read_mountinfo};
+use strata_disk::linux::{MountEntry, btrfs_sibling_devs_at, read_mountinfo, trusted_block_mount_source_paths};
 
 pub fn check_not_removable_bus(dev: u64) -> anyhow::Result<()> {
     check_not_removable_bus_at(Path::new("/sys"), rustix::fs::major(dev), rustix::fs::minor(dev))
 }
 
-pub fn check_not_removable_bus_for_file(dev: u64, file_path: Option<&Path>) -> anyhow::Result<()> {
+pub fn check_not_removable_bus_for_file(
+    dev: u64,
+    mount_id: Option<u64>,
+    file_path: Option<&Path>,
+) -> anyhow::Result<()> {
     let maj = rustix::fs::major(dev);
     let min = rustix::fs::minor(dev);
     if maj != 0 {
         return check_not_removable_bus_at_opt(Path::new("/sys"), maj, min, false);
     }
     let mounts = read_mountinfo().unwrap_or_default();
-    check_anon_dev_mounts(Path::new("/sys"), &mounts, min, file_path, stat_block_rdev)
+    check_anon_dev_mounts(Path::new("/sys"), &mounts, mount_id, min, file_path, stat_block_rdev)
 }
 
 fn stat_block_rdev(path: &Path) -> Option<(u32, u32)> {
@@ -35,79 +39,51 @@ fn stat_block_rdev(path: &Path) -> Option<(u32, u32)> {
     Some((rustix::fs::major(st.st_rdev), rustix::fs::minor(st.st_rdev)))
 }
 
-fn parse_dev_pair(text: &str) -> Option<(u32, u32)> {
-    let (maj, min) = text.trim().split_once(':')?;
-    Some((maj.parse().ok()?, min.parse().ok()?))
-}
-
-fn check_btrfs_sibling_devices(sysfs_root: &Path, seed_maj: u32, seed_min: u32) -> anyhow::Result<()> {
-    let btrfs_dir = sysfs_root.join("fs/btrfs");
-    let entries = match std::fs::read_dir(&btrfs_dir) {
-        Ok(it) => it,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", btrfs_dir.display())),
-    };
-    let seed_canon = std::fs::canonicalize(sysfs_root.join(format!("dev/block/{seed_maj}:{seed_min}"))).ok();
-    for entry in entries.flatten() {
-        let devices_dir = entry.path().join("devices");
-        if !devices_dir.is_dir() {
-            continue;
-        }
-        let mut devs: Vec<PathBuf> = match std::fs::read_dir(&devices_dir) {
-            Ok(it) => it.flatten().map(|e| e.path()).collect(),
-            Err(_) => continue,
-        };
-        devs.sort();
-        let matched = devs.iter().any(|d| {
-            std::fs::read_to_string(d.join("dev")).ok().and_then(|t| parse_dev_pair(&t)) == Some((seed_maj, seed_min))
-                || seed_canon.as_deref().is_some_and(|sc| std::fs::canonicalize(d).ok().as_deref() == Some(sc))
-        });
-        if matched {
-            for d in &devs {
-                if let Some((maj, min)) = std::fs::read_to_string(d.join("dev")).ok().and_then(|t| parse_dev_pair(&t)) {
-                    check_not_removable_bus_at(sysfs_root, maj, min)?;
-                } else {
-                    let mut visited = HashSet::new();
-                    visit_block_dir(d, &mut visited)?;
-                }
-            }
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
 fn check_anon_dev_mounts(
     sysfs_root: &Path,
     mounts: &[MountEntry],
+    mount_id: Option<u64>,
     minor: u32,
     file_path: Option<&Path>,
     mut resolve_dev: impl FnMut(&Path) -> Option<(u32, u32)>,
 ) -> anyhow::Result<()> {
-    let mut matched: Vec<&MountEntry> = mounts.iter().filter(|e| e.major == 0 && e.minor == minor).collect();
-    if let Some(p) = file_path {
-        let prefixed: Vec<&MountEntry> = matched.iter().copied().filter(|e| p.starts_with(&e.mount_point)).collect();
-        if !prefixed.is_empty() {
-            matched = prefixed;
-        } else if matched.is_empty()
-            && let Some(best) =
-                mounts.iter().filter(|e| p.starts_with(&e.mount_point)).max_by_key(|e| e.mount_point.as_os_str().len())
-        {
-            // Nested unmounted btrfs subvolumes get a fresh anonymous st_dev minor absent from
-            // mountinfo; fall back to the enclosing mountpoint so their backing disks are checked.
-            matched.push(best);
+    // Match `mnt_id` from `/proc/self/fdinfo` first: on real Linux btrfs every subvolume
+    // (including the mounted root) gets a distinct anonymous `st_dev` minor that never matches
+    // the superblock minor in `/proc/self/mountinfo`.
+    let mut matched: Vec<&MountEntry> =
+        mount_id.map(|id| mounts.iter().filter(|e| e.mount_id == id).collect()).unwrap_or_default();
+    if matched.is_empty() {
+        matched = mounts.iter().filter(|e| e.major == 0 && e.minor == minor).collect();
+        if let Some(p) = file_path {
+            let prefixed: Vec<&MountEntry> =
+                matched.iter().copied().filter(|e| p.starts_with(&e.mount_point)).collect();
+            if !prefixed.is_empty() {
+                matched = prefixed;
+            } else if matched.is_empty()
+                && let Some(best) = mounts
+                    .iter()
+                    .filter(|e| p.starts_with(&e.mount_point))
+                    .max_by_key(|e| e.mount_point.as_os_str().len())
+            {
+                matched.push(best);
+            }
         }
     }
     for m in matched {
-        if !is_trusted_block_mount_source(m) {
-            continue;
-        }
-        let Some((bmaj, bmin)) = resolve_dev(Path::new(&m.mount_source)) else {
-            continue;
-        };
-        check_not_removable_bus_at(sysfs_root, bmaj, bmin)?;
-        if m.fs_type == "btrfs" {
-            check_btrfs_sibling_devices(sysfs_root, bmaj, bmin)?;
+        for src in trusted_block_mount_source_paths(m) {
+            let Some((bmaj, bmin)) = resolve_dev(Path::new(src)) else {
+                continue;
+            };
+            check_not_removable_bus_at(sysfs_root, bmaj, bmin)?;
+            if m.fs_type == "btrfs" {
+                let siblings = btrfs_sibling_devs_at(sysfs_root, bmaj, bmin)
+                    .with_context(|| format!("reading {}/fs/btrfs", sysfs_root.display()))?;
+                for (smaj, smin) in siblings {
+                    if (smaj, smin) != (bmaj, bmin) {
+                        check_not_removable_bus_at(sysfs_root, smaj, smin)?;
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -308,39 +284,77 @@ mod tests {
         let btrfs_devs = sys.join("fs/btrfs/11111111-2222-3333-4444-555555555555/devices");
         std::fs::create_dir_all(&btrfs_devs).unwrap();
         symlink(&nvme_part, btrfs_devs.join("nvme0n1p1")).unwrap();
-        let mounts = vec![MountEntry {
-            major: 0,
-            minor: 42,
-            root: "/".into(),
-            mount_point: PathBuf::from("/mnt/btrfs"),
-            mount_options: "rw,relatime".into(),
-            fs_type: "btrfs".into(),
-            mount_source: "/dev/nvme0n1p1".into(),
-            super_options: "rw".into(),
-        }];
+        let mounts = vec![
+            MountEntry {
+                mount_id: 100,
+                major: 0,
+                minor: 42,
+                root: "/".into(),
+                mount_point: PathBuf::from("/mnt/btrfs"),
+                mount_options: "rw,relatime".into(),
+                fs_type: "btrfs".into(),
+                mount_source: "/dev/nvme0n1p1".into(),
+                super_options: "rw".into(),
+            },
+            // Overmount at the same mountpoint to verify `mount_id` pins the underlying btrfs mount.
+            MountEntry {
+                mount_id: 101,
+                major: 0,
+                minor: 43,
+                root: "/".into(),
+                mount_point: PathBuf::from("/mnt/btrfs"),
+                mount_options: "rw".into(),
+                fs_type: "tmpfs".into(),
+                mount_source: "tmpfs".into(),
+                super_options: "rw".into(),
+            },
+            MountEntry {
+                mount_id: 102,
+                major: 0,
+                minor: 44,
+                root: "/".into(),
+                mount_point: PathBuf::from("/mnt/bch"),
+                mount_options: "rw".into(),
+                fs_type: "bcachefs".into(),
+                mount_source: "/dev/nvme0n1p1:/dev/sdb1".into(),
+                super_options: "rw".into(),
+            },
+        ];
         let resolver = |p: &Path| match p.to_str() {
             Some("/dev/nvme0n1p1") => Some((259, 1)),
+            Some("/dev/sdb1") => Some((8, 17)),
             _ => None,
         };
-        check_anon_dev_mounts(sys, &mounts, 42, Some(Path::new("/mnt/btrfs/vm.img")), resolver).unwrap();
+        check_anon_dev_mounts(sys, &mounts, Some(100), 99, Some(Path::new("/mnt/btrfs/vm.img")), resolver).unwrap();
 
         // Adding a USB sibling device to the btrfs filesystem must refuse files on that mount
-        // (including nested unmounted subvolumes with a distinct anonymous minor).
+        // (including distinct btrfs subvolume minors and overmount-shadowed mountpoints via mount_id).
         symlink(&usb_part, btrfs_devs.join("sdb1")).unwrap();
-        assert!(check_anon_dev_mounts(sys, &mounts, 42, Some(Path::new("/mnt/btrfs/vm.img")), resolver).is_err());
-        assert!(check_anon_dev_mounts(sys, &mounts, 99, Some(Path::new("/mnt/btrfs/sub/vm.img")), resolver).is_err());
+        assert!(
+            check_anon_dev_mounts(sys, &mounts, Some(100), 99, Some(Path::new("/mnt/btrfs/vm.img")), resolver).is_err()
+        );
+        assert!(
+            check_anon_dev_mounts(sys, &mounts[..1], None, 99, Some(Path::new("/mnt/btrfs/sub/vm.img")), resolver)
+                .is_err()
+        );
+        // Multi-device bcachefs with a secondary USB member must be refused.
+        assert!(
+            check_anon_dev_mounts(sys, &mounts, Some(102), 44, Some(Path::new("/mnt/bch/vm.img")), resolver).is_err()
+        );
 
-        // Unprivileged FUSE and non-/dev, /dev/shm, or `..` mount sources must be skipped before
-        // touching the filesystem path.
+        // Unprivileged FUSE and non-/dev, /dev/shm, `..`, or untrusted bcachefs sources must be
+        // skipped before touching the filesystem path.
         let spoofed: Vec<MountEntry> = [
             ("fuse", "/dev/sdb1"),
             ("fuse.sshfs", "/dev/sdb1"),
             ("btrfs", "/dev/../tmp/hang"),
             ("btrfs", "/dev/shm/x"),
+            ("bcachefs", "/dev/nvme0n1p1:/dev/shm/x"),
         ]
         .into_iter()
         .enumerate()
         .map(|(i, (fs_type, mount_source))| MountEntry {
+            mount_id: 200 + i as u64,
             major: 0,
             minor: 70 + i as u32,
             root: "/".into(),
@@ -352,9 +366,14 @@ mod tests {
         })
         .collect();
         for (i, entry) in spoofed.iter().enumerate() {
-            check_anon_dev_mounts(sys, &spoofed, entry.minor, Some(&entry.mount_point.join("f")), |p| {
-                panic!("must not resolve untrusted mount source #{i}: {}", p.display())
-            })
+            check_anon_dev_mounts(
+                sys,
+                &spoofed,
+                Some(entry.mount_id),
+                entry.minor,
+                Some(&entry.mount_point.join("f")),
+                |p| panic!("must not resolve untrusted mount source #{i}: {}", p.display()),
+            )
             .unwrap();
         }
     }

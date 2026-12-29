@@ -71,6 +71,43 @@ Expected: `zfs get -Hp` shows `creation` reflecting the sender's `DRR_BEGIN.drr_
 
 Latest result: not run yet.
 
+## Real-Linux `btrfs` / `bcachefs` snapshots, raw-device `syncfs`, and multi-device members
+
+Verifies `strata-open` and Linux raw-device restore against real Linux `btrfs` and `bcachefs` mounts (where `sb->s_dev` uses anonymous `major == 0`, every `btrfs` subvolume has a distinct `st_dev` minor `0:M_root != 0:M_sb`, multi-device `btrfs` exposes secondary members only under `/sys/fs/btrfs/<fsid>/devices/*`, and multi-device `bcachefs` joins members with `:` in `/proc/self/mountinfo`):
+1. **`btrfs` file snapshot (directly mounted vs nested unmounted subvolume):** On a root-owned (`0755`) mounted `btrfs` subvolume `/mnt/btrfs`, backing up a regular file directly in `/mnt/btrfs/vm.img` resolves the mount via `/proc/self/fdinfo` `mnt_id`, passes `fstat(&parent_fd).st_dev == pre_meta.dev`, creates and cleans up `.strata-file-snap-*` cleanly (`snapshot_consistent = true`), and restores byte for byte. Backing up a file inside a nested unmounted subvolume `/mnt/btrfs/nested/vm.img` fails fast before calling `btrfs subvolume snapshot` with a warning (`nested unmounted btrfs subvolume`) and falls back to live read cleanly.
+2. **Mounted `btrfs` / `bcachefs` raw-device `syncfs()`:** Backing up a mounted `btrfs` or `bcachefs` raw block device verifies `fd_mount_id == mount.mount_id` and non-FUSE superblock magic and invokes `syncfs()` without logging `"skipping syncfs"`.
+3. **Multi-device `btrfs` and `bcachefs` members:** On a 2-device `btrfs` filesystem (`/dev/vdb1` + `/dev/vdc1`, where `/proc/self/mountinfo` lists only `/dev/vdb1`) and a 2-device `bcachefs` filesystem (`mount_source = /dev/vdd1:/dev/vde1`), `strata-open` recognizes secondary members as mounted (running `syncfs()`), `strata restore --to <secondary-member>` refuses to overwrite the mounted member, and attaching a USB secondary member causes `strata-open` to refuse files on that mount.
+
+The dev sandbox has no root mount privileges and no kernel `btrfs`/`bcachefs` mounts.
+
+```sh
+# As root on a Linux host with btrfs-progs (and bcachefs-tools for bcachefs):
+# 1. Directly mounted btrfs subvolume + nested unmounted subvolume:
+mkfs.btrfs -f /dev/loop0 /dev/loop1
+install -d -m 0755 /mnt/strata-btrfs
+mount /dev/loop0 /mnt/strata-btrfs
+dd if=/dev/urandom of=/mnt/strata-btrfs/direct.img bs=1M count=2 status=none
+btrfs subvolume create /mnt/strata-btrfs/nested
+dd if=/dev/urandom of=/mnt/strata-btrfs/nested/nested.img bs=1M count=2 status=none
+# Configure file sources `btrfs_direct` (/mnt/strata-btrfs/direct.img), `btrfs_nested` (/mnt/strata-btrfs/nested/nested.img),
+# and device source `btrfs_dev2` (/dev/loop1), then run backups via strata-open and inspect journalctl -u strata-open:
+# - `btrfs_direct`: creates & deletes `.strata-file-snap-*` (0 leftover subvols)
+# - `btrfs_nested`: warns "nested unmounted btrfs subvolume", falls back to live read without running `btrfs subvolume snapshot`
+# - `btrfs_dev2`: detects `/mnt/strata-btrfs` via `/sys/fs/btrfs/<fsid>/devices/*` and runs `syncfs` without "skipping syncfs"
+# - `strata restore btrfs_dev2 latest --to /dev/loop1 --yes`: refuses mounted secondary btrfs member
+
+# 2. Multi-device bcachefs:
+bcachefs format -f /dev/loop2 /dev/loop3
+install -d -m 0755 /mnt/strata-bch
+mount -t bcachefs /dev/loop2:/dev/loop3 /mnt/strata-bch
+# Configure device source `bch_dev2` (/dev/loop3), run backup via strata-open (runs `syncfs` without "skipping syncfs"),
+# and confirm `strata restore bch_dev2 latest --to /dev/loop3 --yes` refuses the mounted secondary bcachefs member.
+```
+
+Expected: `btrfs_direct` snapshots cleanly and leaves zero `.strata-file-snap-*` subvolumes; `btrfs_nested` logs the nested-subvolume warning and falls back to live read; `btrfs_dev2` and `bch_dev2` invoke `syncfs` without skipping; restoring onto either mounted secondary member is refused; and files on a multi-device `btrfs`/`bcachefs` mount containing a USB member are refused.
+
+Latest result: not run yet.
+
 ## Windows 11 Enterprise service, AppContainer sandbox, VSS backup, refusals, and restore (Hyper-V Gen 2)
 
 Verifies `strata-svc.exe` and `strata.exe` (`strata-cli`) end-to-end against a reachable NixOS Strata server from a clean `Checkpoint-VM` baseline on a Windows 11 Enterprise Hyper-V Gen 2 VM via PowerShell Direct (`Invoke-Command -VMName`):
