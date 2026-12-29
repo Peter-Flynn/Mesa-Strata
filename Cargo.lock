@@ -966,7 +966,6 @@ dependencies = [
  "serde",
  "serde_json",
  "strata-blockio",
- "strata-disk",
  "strata-proto",
  "strata-zfs",
  "strata-zstream",

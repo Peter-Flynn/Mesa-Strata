@@ -21,7 +21,7 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::mount::{MountFlags, UnmountFlags};
 use rustix::process::{Gid, Uid};
-use strata_disk::linux::MountEntry;
+use strata_proto::fs::MountEntry;
 pub use strata_proto::fs::ZFS_SUPER_MAGIC;
 use strata_proto::local::{LocalListener, LocalSock};
 use strata_proto::names::valid_name;
@@ -65,7 +65,7 @@ impl OsMount for RealOsMount {
     }
 
     fn read_mountinfo(&self) -> io::Result<Vec<MountEntry>> {
-        strata_disk::linux::read_mountinfo()
+        strata_proto::fs::read_mountinfo()
     }
 }
 

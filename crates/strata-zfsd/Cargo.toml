@@ -20,7 +20,6 @@ rustix = { workspace = true, features = ["mount"] }
 serde.workspace = true
 serde_json.workspace = true
 strata-blockio.workspace = true
-strata-disk.workspace = true
 strata-proto.workspace = true
 strata-zfs.workspace = true
 strata-zstream.workspace = true

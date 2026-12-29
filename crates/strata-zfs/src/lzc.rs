@@ -194,7 +194,7 @@ mod imp {
     fn run_errlist_with(
         what: &str,
         map_err: fn(&str, c_int) -> ZfsError,
-        f: impl FnOnce(*mut *mut nvlist_t) -> c_int,
+        f: impl FnOnce(&mut *mut nvlist_t) -> c_int,
     ) -> Result<(c_int, Vec<(String, ZfsError)>), ZfsError> {
         let mut raw: *mut nvlist_t = std::ptr::null_mut();
         let rc = f(&mut raw);
@@ -221,7 +221,7 @@ mod imp {
 
     fn with_errlist(
         what: &str,
-        f: impl FnOnce(*mut *mut nvlist_t) -> c_int,
+        f: impl FnOnce(&mut *mut nvlist_t) -> c_int,
     ) -> Result<Vec<(String, ZfsError)>, ZfsError> {
         run_errlist_with(what, errno_err, f).map(|(_, errs)| errs)
     }
@@ -235,7 +235,7 @@ mod imp {
 
     fn finish_hold_one(
         snap: &str,
-        invoke: &mut impl FnMut(&[&str], *mut *mut nvlist_t) -> c_int,
+        invoke: &mut impl FnMut(&[&str], &mut *mut nvlist_t) -> c_int,
     ) -> Result<(), ZfsError> {
         let errs = match run_errlist_with(snap, errno_err, |e| invoke(&[snap], e)) {
             Ok((_, errs)) => errs,
@@ -250,7 +250,7 @@ mod imp {
 
     fn finish_hold_many(
         snaps: &[String],
-        mut invoke: impl FnMut(&[&str], *mut *mut nvlist_t) -> c_int,
+        mut invoke: impl FnMut(&[&str], &mut *mut nvlist_t) -> c_int,
     ) -> Result<(), ZfsError> {
         let mut todo: Vec<&str> = Vec::with_capacity(snaps.len());
         for s in snaps {
@@ -296,7 +296,7 @@ mod imp {
 
     fn finish_release_one(
         snap: &str,
-        invoke: &mut impl FnMut(&[&str], *mut *mut nvlist_t) -> c_int,
+        invoke: &mut impl FnMut(&[&str], &mut *mut nvlist_t) -> c_int,
     ) -> Result<(), ZfsError> {
         let (_, errs) = match run_errlist_with(snap, release_errno_err, |e| invoke(&[snap], e)) {
             Ok(v) => v,
@@ -311,7 +311,7 @@ mod imp {
 
     fn finish_release_many(
         snaps: &[String],
-        mut invoke: impl FnMut(&[&str], *mut *mut nvlist_t) -> c_int,
+        mut invoke: impl FnMut(&[&str], &mut *mut nvlist_t) -> c_int,
     ) -> Result<(), ZfsError> {
         let mut todo: Vec<&str> = Vec::with_capacity(snaps.len());
         for s in snaps {
@@ -371,8 +371,8 @@ mod imp {
             p.add_string(k, v)?;
         }
         let what = snaps.join(" ");
-        // SAFETY: s and p are live nvlists for the duration of the call; e is the out
-        // pointer with_errlist provides.
+        // SAFETY: `s` and `p` are live nvlists for the duration of the call; `e` is a live
+        // `&mut *mut nvlist_t` out-pointer provided by `with_errlist`.
         first_error(with_errlist(&what, |e| unsafe { lzc_snapshot(s.0, p.0, e) }))
     }
 
@@ -394,7 +394,8 @@ mod imp {
             for &s in batch {
                 h.add_string(s, tag).expect("validated NUL-free");
             }
-            // SAFETY: h is live for the call; cleanup_fd -1 makes the holds permanent.
+            // SAFETY: `h` is a live nvlist for the call, `cleanup_fd` -1 makes the holds permanent,
+            // and `e` is a live `&mut *mut nvlist_t` out-pointer provided by `run_errlist_with`.
             unsafe { lzc_hold(h.0, -1, e) }
         })
     }
@@ -419,7 +420,8 @@ mod imp {
             for &s in batch {
                 h.add_list(s, &tags).expect("validated NUL-free");
             }
-            // SAFETY: h is live for the call.
+            // SAFETY: `h` is a live nvlist for the call, and `e` is a live `&mut *mut nvlist_t`
+            // out-pointer provided by `run_errlist_with`.
             unsafe { lzc_release(h.0, e) }
         })
     }
@@ -443,7 +445,8 @@ mod imp {
         for n in snaps {
             s.add_boolean(n)?;
         }
-        // SAFETY: s is live for the call; defer = 0 destroys immediately or fails.
+        // SAFETY: `s` is a live nvlist for the call, `defer = 0` destroys immediately or fails,
+        // and `e` is a live `&mut *mut nvlist_t` out-pointer provided by `with_errlist`.
         with_errlist(&snaps.join(" "), |e| unsafe { lzc_destroy_snaps(s.0, 0, e) })
     }
 
@@ -458,7 +461,8 @@ mod imp {
         init()?;
         let mut b = Nv::new();
         b.add_string(bookmark, snap)?;
-        // SAFETY: b is live for the call.
+        // SAFETY: `b` is a live nvlist for the call, and `e` is a live `&mut *mut nvlist_t`
+        // out-pointer provided by `with_errlist`.
         first_error(with_errlist(bookmark, |e| unsafe { lzc_bookmark(b.0, e) }))
     }
 
@@ -468,7 +472,8 @@ mod imp {
         for n in bookmarks {
             b.add_boolean(n)?;
         }
-        // SAFETY: b is live for the call.
+        // SAFETY: `b` is a live nvlist for the call, and `e` is a live `&mut *mut nvlist_t`
+        // out-pointer provided by `with_errlist`.
         first_error(with_errlist(&bookmarks.join(" "), |e| unsafe { lzc_destroy_bookmarks(b.0, e) }))
     }
 
@@ -586,8 +591,7 @@ mod imp {
             for top_rc in [esrch, 0] {
                 assert!(
                     finish_release_many(&one, |_, e| {
-                        // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
-                        unsafe { *e = make_errlist(&[(snap, esrch)]) };
+                        *e = make_errlist(&[(snap, esrch)]);
                         top_rc
                     })
                     .is_ok()
@@ -595,16 +599,14 @@ mod imp {
             }
             assert!(
                 finish_release_many(&one, |_, e| {
-                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
-                    unsafe { *e = make_errlist(&[(snap, enoent)]) };
+                    *e = make_errlist(&[(snap, enoent)]);
                     enoent
                 })
                 .is_ok()
             );
             assert!(matches!(
                 finish_release_many(&one, |_, e| {
-                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
-                    unsafe { *e = make_errlist(&[(snap, esrch), ("tank/ds@s2", eacces)]) };
+                    *e = make_errlist(&[(snap, esrch), ("tank/ds@s2", eacces)]);
                     eacces
                 }),
                 Err(ZfsError::Failed(_))
@@ -614,8 +616,7 @@ mod imp {
             assert!(matches!(first_error(with_errlist(snap, |_| esrch)), Err(ZfsError::Failed(_))));
             assert!(matches!(
                 first_error(with_errlist(snap, |e| {
-                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
-                    unsafe { *e = make_errlist(&[(snap, esrch)]) };
+                    *e = make_errlist(&[(snap, esrch)]);
                     esrch
                 })),
                 Err(ZfsError::Failed(_))
@@ -634,8 +635,7 @@ mod imp {
             finish_hold_many(&snaps, |batch, e| {
                 hold_batches.push(batch.iter().map(|s| (*s).to_string()).collect());
                 if batch.contains(&"tank/d@s") {
-                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
-                    unsafe { *e = make_errlist(&[("tank/d@s", eexist)]) };
+                    *e = make_errlist(&[("tank/d@s", eexist)]);
                     eexist
                 } else {
                     0
@@ -650,8 +650,7 @@ mod imp {
             // ENOENT in `lzc_hold` errlist (even with rc=0) must propagate as NotFound.
             assert!(matches!(
                 finish_hold_many(&snaps, |_, e| {
-                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
-                    unsafe { *e = make_errlist(&[("tank/d/p2@s", enoent)]) };
+                    *e = make_errlist(&[("tank/d/p2@s", enoent)]);
                     0
                 }),
                 Err(ZfsError::NotFound(_))
@@ -661,8 +660,7 @@ mod imp {
             let mut rel_calls = 0usize;
             finish_release_many(&snaps[..2], |_, e| {
                 rel_calls += 1;
-                // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
-                unsafe { *e = make_errlist(&[("tank/d@s#strata-base", enoent)]) };
+                *e = make_errlist(&[("tank/d@s#strata-base", enoent)]);
                 0
             })
             .unwrap();
