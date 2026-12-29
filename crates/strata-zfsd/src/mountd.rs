@@ -26,7 +26,9 @@ pub use strata_proto::fs::ZFS_SUPER_MAGIC;
 use strata_proto::local::{LocalListener, LocalSock};
 use strata_proto::names::valid_name;
 use strata_proto::zipc::{CloneOwner, DS_MAX, MountReq, MountResp};
-use strata_zfs::{Zfs, ZfsError, unmount_idempotent, valid_pool_name};
+#[cfg(any(test, feature = "test-support"))]
+use strata_zfs::unmount_idempotent;
+use strata_zfs::{Zfs, ZfsError, valid_pool_name};
 
 use crate::config::ServerConfig;
 
@@ -629,6 +631,7 @@ impl Mountd {
 #[derive(Clone, Debug)]
 pub enum MountClient {
     Socket(PathBuf),
+    #[cfg(any(test, feature = "test-support"))]
     Direct,
 }
 
@@ -637,11 +640,13 @@ impl MountClient {
         if let Some(p) = &cfg.mountd_socket {
             return Self::Socket(p.clone());
         }
+        #[cfg(any(test, feature = "test-support"))]
         if zfs.dataset_dir(&cfg.pool).is_some() || zfs.dataset_dir(&cfg.root()).is_some() {
-            Self::Direct
-        } else {
-            Self::Socket(cfg.resolved_mountd_socket())
+            return Self::Direct;
         }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = zfs;
+        Self::Socket(cfg.resolved_mountd_socket())
     }
 
     fn call_socket(path: &Path, req: &MountReq) -> anyhow::Result<(MountResp, Option<OwnedFd>)> {
@@ -657,6 +662,8 @@ impl MountClient {
     }
 
     pub fn mount_open(&self, zfs: &dyn Zfs, dataset: &str, readonly: bool) -> anyhow::Result<OwnedFd> {
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = zfs;
         match self {
             MountClient::Socket(path) => {
                 let (resp, fd) =
@@ -667,6 +674,7 @@ impl MountClient {
                     (MountResp::Err(msg), _) => bail!("strata-mountd MountOpen {dataset}: {msg}"),
                 }
             }
+            #[cfg(any(test, feature = "test-support"))]
             MountClient::Direct => {
                 if zfs.get_prop(dataset, "mounted")?.as_deref() == Some("no") {
                     zfs.mount(dataset).with_context(|| format!("mounting {dataset}"))?;
@@ -685,6 +693,8 @@ impl MountClient {
     }
 
     pub fn unmount(&self, zfs: &dyn Zfs, dataset: &str) -> anyhow::Result<()> {
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = zfs;
         match self {
             MountClient::Socket(path) => {
                 let (resp, fd) = Self::call_socket(path, &MountReq::Unmount { dataset: dataset.to_string() })?;
@@ -696,11 +706,14 @@ impl MountClient {
                     MountResp::Err(msg) => bail!("strata-mountd Unmount {dataset}: {msg}"),
                 }
             }
+            #[cfg(any(test, feature = "test-support"))]
             MountClient::Direct => Ok(unmount_idempotent(zfs, dataset)?),
         }
     }
 
     pub fn sweep_clones(&self, zfs: &dyn Zfs, clones_root: &str, owner: CloneOwner) -> anyhow::Result<()> {
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = (zfs, clones_root);
         match self {
             MountClient::Socket(path) => {
                 let (resp, fd) = Self::call_socket(path, &MountReq::SweepClones { owner })?;
@@ -712,6 +725,7 @@ impl MountClient {
                     MountResp::Err(msg) => bail!("strata-mountd SweepClones: {msg}"),
                 }
             }
+            #[cfg(any(test, feature = "test-support"))]
             MountClient::Direct => {
                 let children = match zfs.children(clones_root) {
                     Ok(c) => c,

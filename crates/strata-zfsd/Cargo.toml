@@ -9,6 +9,7 @@ rust-version.workspace = true
 [features]
 lzc = ["strata-zfs/lzc"]
 fault-injection = ["strata-proto/fault-injection"]
+test-support = ["strata-zfs/test-support"]
 
 [dependencies]
 anyhow.workspace = true

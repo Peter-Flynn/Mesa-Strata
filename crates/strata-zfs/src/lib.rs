@@ -6,6 +6,7 @@ pub mod zvalidate;
 
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
+#[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -338,11 +339,13 @@ pub trait Zfs: Send + Sync {
     /// Rolls `ds` back to its most recent snapshot without destroying any snapshots.
     fn rollback(&self, ds: &str) -> Result<()>;
     fn pool_scrub_status(&self, pool: &str) -> Result<PoolScrubStatus>;
+    #[cfg(any(test, feature = "test-support"))]
     fn dataset_dir(&self, _ds: &str) -> Option<PathBuf> {
         None
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn unmount_idempotent(zfs: &dyn Zfs, ds: &str) -> Result<()> {
     match zfs.unmount(ds) {
         Ok(()) | Err(ZfsError::NotFound(_)) => Ok(()),
