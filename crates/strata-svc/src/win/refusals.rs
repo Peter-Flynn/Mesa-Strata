@@ -872,6 +872,46 @@ pub fn check_disk_bus_non_removable(disk_number: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn collect_sibling_disks<F>(
+    disk_number: u32,
+    is_dynamic: bool,
+    probed: &ProbedDisk,
+    mut query_extents: F,
+) -> anyhow::Result<BTreeSet<u32>>
+where
+    F: FnMut(&str) -> anyhow::Result<Vec<DiskExtent>>,
+{
+    let mut queried_devices = BTreeSet::new();
+    let mut sibling_disks = BTreeSet::new();
+
+    for part in &probed.layout.partitions {
+        if !part.role.has_backup_data() {
+            continue;
+        }
+        let Some(vol_guid) = part.backup_volume_guid.as_deref() else {
+            continue;
+        };
+        let vol_device = vol_guid.trim_end_matches('\\');
+        let is_multi_extent = probed
+            .volumes
+            .iter()
+            .any(|v| v.multi_extent && v.volume_guid.trim_end_matches('\\').eq_ignore_ascii_case(vol_device));
+        if !is_dynamic && !is_multi_extent {
+            continue;
+        }
+        if !queried_devices.insert(vol_device.to_ascii_lowercase()) {
+            continue;
+        }
+        for ext in query_extents(vol_device)? {
+            if ext.disk_number != disk_number {
+                sibling_disks.insert(ext.disk_number);
+            }
+        }
+    }
+
+    Ok(sibling_disks)
+}
+
 pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -> anyhow::Result<()> {
     let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
     let (ro_handle, bus_type) = open_and_check_disk_bus(disk_number)?;
@@ -883,6 +923,14 @@ pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -
             "refusing {drive_path}: Windows Dynamic Disks (LDM) cannot be backed up as Disk sources \
              unless they are the system disk; add individual volumes with 'strata add <name> --volume <drive>' instead"
         );
+    }
+
+    let sibling_disks = collect_sibling_disks(disk_number, is_dynamic, probed, query_volume_extents)?;
+    let mut sibling_disk_info = Vec::with_capacity(sibling_disks.len());
+    for extra_disk in sibling_disks {
+        let (extra_handle, extra_bus) = open_and_check_disk_bus(extra_disk)?;
+        let extra_align = query_adapter_alignment(&extra_handle);
+        sibling_disk_info.push((extra_disk, extra_bus, extra_align));
     }
 
     let mut checked_wmi_guids = BTreeSet::new();
@@ -951,5 +999,143 @@ pub fn check_disk(disk_number: u32, is_system_disk: bool, probed: &ProbedDisk) -
     }
 
     check_tcg_opal(disk_number, bus_type, alignment)?;
+    for (extra_disk, extra_bus, extra_align) in sibling_disk_info {
+        check_tcg_opal(extra_disk, extra_bus, extra_align)?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_disk::win::{DiskInfo, VolumeOnDisk};
+    use strata_disk::{DISK_LAYOUT_VERSION, DiskLayout, PartitionRecord, PartitionRole, PartitionStyle};
+
+    use super::*;
+
+    fn mk_part(num: u32, role: PartitionRole, vol_guid: Option<&str>) -> PartitionRecord {
+        PartitionRecord {
+            part_name: format!("p{num}_{}", role.name_suffix()),
+            partition_number: num,
+            role,
+            start_offset: u64::from(num) * 1024 * 1024,
+            length_bytes: 1024 * 1024,
+            filesystem: vol_guid.map(|_| "NTFS".to_string()),
+            gpt_type_guid: None,
+            gpt_part_guid: None,
+            gpt_attributes: 0,
+            gpt_name: String::new(),
+            mbr_type: None,
+            mbr_bootable: false,
+            backup_volume_guid: vol_guid.map(str::to_string),
+        }
+    }
+
+    fn mk_probed(is_dynamic: bool, partitions: Vec<PartitionRecord>, volumes: Vec<VolumeOnDisk>) -> ProbedDisk {
+        ProbedDisk {
+            info: DiskInfo {
+                disk_number: 0,
+                device_path: r"\\.\PhysicalDrive0".to_string(),
+                model: String::new(),
+                vendor: String::new(),
+                serial: String::new(),
+                bus_type: "NVMe".to_string(),
+                removable: false,
+                size_bytes: 64 * 1024 * 1024,
+                logical_sector_size: 512,
+                physical_sector_size: 4096,
+                style: Some(PartitionStyle::Gpt),
+                disk_guid: None,
+                mbr_signature: None,
+                is_dynamic,
+                is_boot_medium: false,
+            },
+            layout: DiskLayout {
+                version: DISK_LAYOUT_VERSION,
+                style: PartitionStyle::Gpt,
+                disk_size_bytes: 64 * 1024 * 1024,
+                logical_sector_size: 512,
+                physical_sector_size: 4096,
+                disk_guid: None,
+                mbr_signature: None,
+                mbr_boot_code_hex: None,
+                was_dynamic_system_disk: is_dynamic,
+                partitions,
+            },
+            volumes,
+        }
+    }
+
+    #[test]
+    fn collect_sibling_disks_discovers_dynamic_mirror_and_multi_extent_partners() {
+        let esp_guid = r"\\?\Volume{11111111-1111-1111-1111-111111111111}\";
+        let os_guid = r"\\?\Volume{22222222-2222-2222-2222-222222222222}\";
+        let store_guid = r"\\?\Volume{33333333-3333-3333-3333-333333333333}\";
+
+        // Dynamic system disk: mirrored C: spans disks 0 & 1; StrataCbtStore is skipped.
+        let dyn_probed = mk_probed(
+            true,
+            vec![
+                mk_part(1, PartitionRole::Esp, Some(esp_guid)),
+                mk_part(2, PartitionRole::Msr, None),
+                mk_part(3, PartitionRole::WindowsOs, Some(os_guid)),
+                mk_part(4, PartitionRole::StrataCbtStore, Some(store_guid)),
+            ],
+            vec![],
+        );
+        let mut queried = Vec::new();
+        let siblings = collect_sibling_disks(0, true, &dyn_probed, |dev| {
+            queried.push(dev.to_string());
+            if dev.eq_ignore_ascii_case(os_guid.trim_end_matches('\\')) {
+                Ok(vec![
+                    DiskExtent { disk_number: 0, starting_offset: 0, extent_length: 1024 },
+                    DiskExtent { disk_number: 1, starting_offset: 0, extent_length: 1024 },
+                ])
+            } else {
+                Ok(vec![DiskExtent { disk_number: 0, starting_offset: 0, extent_length: 1024 }])
+            }
+        })
+        .unwrap();
+        assert_eq!(siblings, BTreeSet::from([1]));
+        assert_eq!(queried.len(), 2);
+        assert!(!queried.iter().any(|d| d.eq_ignore_ascii_case(store_guid.trim_end_matches('\\'))));
+
+        // Basic single-extent disk skips extent queries completely.
+        let basic_probed = mk_probed(
+            false,
+            vec![mk_part(1, PartitionRole::WindowsOs, Some(os_guid))],
+            vec![VolumeOnDisk {
+                volume_guid: os_guid.to_string(),
+                volume_device: os_guid.trim_end_matches('\\').to_string(),
+                disk_number: 0,
+                starting_offset: 0,
+                extent_length: 1024,
+                multi_extent: false,
+                filesystem: Some("NTFS".to_string()),
+                mount_points: vec![r"C:\".to_string()],
+            }],
+        );
+        let mut called = 0usize;
+        let siblings = collect_sibling_disks(0, false, &basic_probed, |_| {
+            called += 1;
+            Ok(vec![])
+        })
+        .unwrap();
+        assert!(siblings.is_empty());
+        assert_eq!(called, 0);
+
+        // Non-dynamic disk with a multi-extent volume still queries and collects sibling disk 2.
+        let mut multi_probed = basic_probed;
+        multi_probed.volumes[0].multi_extent = true;
+        let siblings = collect_sibling_disks(0, false, &multi_probed, |_| {
+            Ok(vec![
+                DiskExtent { disk_number: 0, starting_offset: 0, extent_length: 1024 },
+                DiskExtent { disk_number: 2, starting_offset: 0, extent_length: 1024 },
+            ])
+        })
+        .unwrap();
+        assert_eq!(siblings, BTreeSet::from([2]));
+
+        // Extent query failure fails closed.
+        assert!(collect_sibling_disks(0, false, &multi_probed, |_| anyhow::bail!("extent ioctl failed")).is_err());
+    }
 }
