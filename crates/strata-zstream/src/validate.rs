@@ -1,10 +1,10 @@
 //! Incremental send-stream validator.
 //!
-//! Bytes go in through `push_with` (or `push`) in chunks of any size; only bytes that have
-//! fully passed validation are emitted. A record is released once the next record's header
-//! passes both its running Fletcher-4 checksum (which covers the previous record's payload)
-//! and all OpenZFS PR #18725 / #18861 record invariants. END is released as soon as it
-//! checks out, and `finish` fails unless END was seen and nothing followed it.
+//! Bytes go in through `push_with` in chunks of any size; only bytes that have fully passed
+//! validation are emitted. A record is released once the next record's header passes both its
+//! running Fletcher-4 checksum (which covers the previous record's payload) and all OpenZFS
+//! PR #18725 / #18861 record invariants. END is released as soon as it checks out, and
+//! `is_done` becomes true only once END has been verified (any trailing bytes after END fail).
 //!
 //! Two reusable `Vec<u8>` buffers (`cur` and `prev`) swap on each completed record so
 //! forwarding writes directly from `prev` without per-record allocation or extra copying.
@@ -22,6 +22,7 @@ pub struct Expect {
     pub require_raw: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub toguid: u64,
@@ -30,6 +31,13 @@ pub struct Summary {
     pub features: u64,
     pub objset_type: u32,
     pub resume: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BeginMeta {
+    toguid: u64,
+    features: u64,
+    objset_type: u32,
 }
 
 #[derive(Debug)]
@@ -74,6 +82,8 @@ pub struct Validator {
     cur: Vec<u8>,
     prev: Vec<u8>,
     ck: Fletcher4,
+    begin: Option<BeginMeta>,
+    #[cfg(any(test, feature = "test-support"))]
     summary: Option<Summary>,
     spill_flag: bool,
     object_range: Option<(u64, u64)>,
@@ -284,6 +294,8 @@ impl Validator {
             cur: Vec::with_capacity(HEADER),
             prev: Vec::new(),
             ck: Fletcher4::default(),
+            begin: None,
+            #[cfg(any(test, feature = "test-support"))]
             summary: None,
             spill_flag: false,
             object_range: None,
@@ -368,8 +380,9 @@ impl Validator {
         let toname = std::str::from_utf8(&name[..end])
             .ok()
             .filter(|s| s.bytes().all(|c| c.is_ascii_graphic() || c == b' '))
-            .ok_or(StreamError::Invalid("toname is not printable ASCII".into()))?
-            .to_string();
+            .ok_or(StreamError::Invalid("toname is not printable ASCII".into()))?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = toname;
         let plen = u32_at(h, 4);
         if plen > MAX_BEGIN_PAYLOAD || !plen.is_multiple_of(4) {
             return invalid("BEGIN payload length out of range or unaligned");
@@ -381,15 +394,26 @@ impl Validator {
             return invalid("BEGIN missing required payload");
         }
         self.spill_flag = flags & DRR_FLAG_SPILL_BLOCK != 0;
-        self.summary = Some(Summary { toguid, fromguid, toname, features: feat, objset_type, resume: None });
+        self.begin = Some(BeginMeta { toguid, features: feat, objset_type });
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.summary = Some(Summary {
+                toguid,
+                fromguid,
+                toname: toname.to_string(),
+                features: feat,
+                objset_type,
+                resume: None,
+            });
+        }
         Ok(plen as usize)
     }
 
     fn begin_payload(&mut self) -> Result<(), StreamError> {
         let nv = decode_packed(&self.cur[HEADER..])?;
-        let s = self.summary.as_mut().unwrap();
-        let resuming = s.features & FEATURE_RESUMING != 0;
-        let raw = s.features & FEATURE_RAW != 0;
+        let feat = self.begin.unwrap().features;
+        let resuming = feat & FEATURE_RESUMING != 0;
+        let raw = feat & FEATURE_RAW != 0;
         let mut saw_crypt = false;
         for (name, v) in &nv.0 {
             match (name.as_str(), v) {
@@ -403,7 +427,14 @@ impl Validator {
         }
         if resuming {
             match (nv.u64("resume_object"), nv.u64("resume_offset")) {
-                (Some(o), Some(f)) => s.resume = Some((o, f)),
+                (Some(o), Some(f)) => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        self.summary.as_mut().unwrap().resume = Some((o, f));
+                    }
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    let _ = (o, f);
+                }
                 _ => return invalid("resuming stream lacks resume_object/resume_offset"),
             }
         }
@@ -889,8 +920,8 @@ impl Validator {
 
     fn header<E>(&mut self, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), PushError<E>> {
         let t = u32_at(&self.cur, 0);
-        let len = if let Some(summary) = &self.summary {
-            let (toguid, feat, objset_type) = (summary.toguid, summary.features, summary.objset_type);
+        let len = if let Some(begin) = self.begin {
+            let (toguid, feat, objset_type) = (begin.toguid, begin.features, begin.objset_type);
             match t {
                 DRR_OBJECT | DRR_FREEOBJECTS | DRR_WRITE | DRR_FREE | DRR_END | DRR_SPILL | DRR_WRITE_EMBEDDED
                 | DRR_OBJECT_RANGE => {}
@@ -959,7 +990,7 @@ impl Validator {
                     let n = (HEADER - self.cur.len()).min(input.len());
                     self.cur.extend_from_slice(&input[..n]);
                     input = &input[n..];
-                    if self.summary.is_none() {
+                    if self.begin.is_none() {
                         self.check_begin_prefix()?;
                     }
                     if self.cur.len() == HEADER {
@@ -991,6 +1022,7 @@ impl Validator {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), StreamError> {
         self.push_with(input, |chunk| {
             out.extend_from_slice(chunk);
@@ -1002,6 +1034,7 @@ impl Validator {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn finish(&self) -> Result<Summary, StreamError> {
         if self.state != State::Done {
             return invalid("stream ended before its END record");

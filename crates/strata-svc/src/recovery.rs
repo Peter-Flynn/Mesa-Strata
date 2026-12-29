@@ -1269,7 +1269,7 @@ mod tests {
         assert_eq!(obj["serverPubkey"], cfg.server_pubkey);
         assert_eq!(obj["client"], "win11-workstation");
 
-        let parsed = RecoveryConfig::parse_json(&raw_json).unwrap();
+        let parsed = RecoveryConfig::from_json_bytes(raw_json.as_bytes()).unwrap();
         assert_eq!(parsed.client, cfg.name);
 
         assert!(!dest.join("client.key.dpapi").exists());

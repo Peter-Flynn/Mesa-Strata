@@ -627,7 +627,7 @@ mod tests {
     fn recovery_json_merges_with_cli_overrides() {
         let pk = Ed25519Seed::generate().public_key().encode();
         let json = format!(r#"{{"server":"backup.lan:7420","serverPubkey":"{pk}","client":"win11"}}"#);
-        let cfg = RecoveryConfig::parse_json(&json).unwrap();
+        let cfg = RecoveryConfig::from_json_bytes(json.as_bytes()).unwrap();
         let args = GlobalConnArgs {
             server: Some("10.0.0.1:7420".into()),
             client: Some("override".into()),

@@ -801,10 +801,12 @@ impl VhdxFile {
         self.logical_sector_size
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn sequence_number(&self) -> u64 {
         self.header.sequence_number
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn data_write_guid(&self) -> [u8; 16] {
         self.header.data_write_guid
     }

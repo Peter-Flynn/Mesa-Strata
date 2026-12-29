@@ -40,10 +40,6 @@ impl RecoveryConfig {
         Ok(())
     }
 
-    pub fn parse_json(raw: &str) -> anyhow::Result<Self> {
-        Self::from_json_bytes(raw.as_bytes())
-    }
-
     pub fn from_json_bytes(raw: &[u8]) -> anyhow::Result<Self> {
         ensure!(
             raw.len() <= MAX_RECOVERY_CONFIG_BYTES,
@@ -96,7 +92,7 @@ mod tests {
         // Unknown / secret fields must be rejected.
         let with_secret =
             format!(r#"{{"server":"backup.lan:7420","serverPubkey":"{pk}","client":"win11","restoreToken":"abc"}}"#);
-        assert!(RecoveryConfig::parse_json(&with_secret).is_err());
+        assert!(RecoveryConfig::from_json_bytes(with_secret.as_bytes()).is_err());
 
         // Whitespace, NUL, and empty server addresses must be rejected.
         for bad_server in ["", "   ", "backup.lan:7420 extra", "backup.lan:7420\n", "backup.lan\0:7420"] {
@@ -106,13 +102,13 @@ mod tests {
 
         // Bad pubkey and bad client name must fail.
         assert!(
-            RecoveryConfig::parse_json(r#"{"server":"backup.lan:7420","serverPubkey":"bad","client":"win11"}"#)
+            RecoveryConfig::from_json_bytes(br#"{"server":"backup.lan:7420","serverPubkey":"bad","client":"win11"}"#)
                 .is_err()
         );
         assert!(
-            RecoveryConfig::parse_json(&format!(
-                r#"{{"server":"backup.lan:7420","serverPubkey":"{pk}","client":"_bad"}}"#
-            ))
+            RecoveryConfig::from_json_bytes(
+                format!(r#"{{"server":"backup.lan:7420","serverPubkey":"{pk}","client":"_bad"}}"#).as_bytes()
+            )
             .is_err()
         );
     }

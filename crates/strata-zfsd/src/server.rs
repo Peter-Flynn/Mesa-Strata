@@ -404,10 +404,6 @@ impl Server {
     }
 }
 
-pub fn serve(srv: Arc<Server>, listener: LocalListener) -> anyhow::Result<()> {
-    serve_with_admin(srv, listener, None)
-}
-
 pub fn serve_with_admin(
     srv: Arc<Server>,
     listener: LocalListener,
@@ -4181,7 +4177,7 @@ mod tests {
         let listener = LocalListener::bind(&path).unwrap();
         let s2 = srv.clone();
         std::thread::spawn(move || {
-            let _ = serve(s2, listener);
+            let _ = serve_with_admin(s2, listener, None);
         });
 
         let c1 = LocalSock::connect(&path).unwrap();

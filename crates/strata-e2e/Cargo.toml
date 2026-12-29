@@ -13,7 +13,7 @@ rustix.workspace = true
 serde_json.workspace = true
 strata-blockio.workspace = true
 strata-client = { workspace = true, features = ["fault-injection", "test-support"] }
-strata-disk.workspace = true
+strata-disk = { workspace = true, features = ["test-support"] }
 strata-netd = { workspace = true, features = ["fault-injection", "test-support"] }
 strata-proto = { workspace = true, features = ["fault-injection", "test-support"] }
 strata-svc = { workspace = true, features = ["test-support"] }
