@@ -15,7 +15,7 @@ strata-blockio.workspace = true
 strata-client = { workspace = true, features = ["fault-injection", "test-support"] }
 strata-disk.workspace = true
 strata-netd = { workspace = true, features = ["fault-injection", "test-support"] }
-strata-proto = { workspace = true, features = ["fault-injection"] }
+strata-proto = { workspace = true, features = ["fault-injection", "test-support"] }
 strata-svc.workspace = true
 strata-zfs = { workspace = true, features = ["test-support"] }
 strata-zfsd = { workspace = true, features = ["fault-injection"] }

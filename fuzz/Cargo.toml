@@ -14,7 +14,7 @@ libfuzzer-sys = "0.4"
 strata-blockio = { path = "../crates/strata-blockio" }
 strata-client = { path = "../crates/strata-client" }
 strata-disk = { path = "../crates/strata-disk" }
-strata-proto = { path = "../crates/strata-proto" }
+strata-proto = { path = "../crates/strata-proto", features = ["test-support"] }
 strata-svc = { path = "../crates/strata-svc" }
 strata-zfs = { path = "../crates/strata-zfs" }
 strata-zfsd = { path = "../crates/strata-zfsd" }

@@ -19,5 +19,8 @@ rustix.workspace = true
 strata-blockio.workspace = true
 strata-proto.workspace = true
 
+[dev-dependencies]
+strata-proto = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

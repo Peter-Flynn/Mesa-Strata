@@ -1089,12 +1089,14 @@ impl Drop for MsgWriter {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 struct SyncReader {
     stream: Box<dyn Read + Send>,
     enc: Vec<u8>,
     unzstd: Option<zstd::bulk::Decompressor<'static>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl SyncReader {
     fn next_batch(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let mut hdr = [0u8; BATCH_HEADER];
@@ -1284,6 +1286,7 @@ impl Drop for ParallelReader {
 }
 
 enum ReaderBackend {
+    #[cfg(any(test, feature = "test-support"))]
     Sync(SyncReader),
     Parallel(ParallelReader),
 }
@@ -1296,6 +1299,7 @@ pub struct MsgReader {
 
 impl MsgReader {
     /// Synchronous batch/message reader over any byte source (fuzzing, unit tests).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn plain(r: impl Read + Send + 'static) -> MsgReader {
         MsgReader {
             backend: ReaderBackend::Sync(SyncReader { stream: Box::new(r), enc: Vec::new(), unzstd: None }),
@@ -1389,14 +1393,17 @@ impl MsgReader {
     }
 
     fn mark_clean_close(&mut self) {
-        if let ReaderBackend::Parallel(pr) = &mut self.backend {
-            pr.clean_close = true;
+        match &mut self.backend {
+            #[cfg(any(test, feature = "test-support"))]
+            ReaderBackend::Sync(_) => {}
+            ReaderBackend::Parallel(pr) => pr.clean_close = true,
         }
     }
 
     fn read_batch(&mut self, timeout: Option<Duration>) -> Result<()> {
         self.pos = 0;
         match &mut self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             ReaderBackend::Sync(sr) => {
                 self.batch.clear();
                 sr.next_batch(&mut self.batch)?;
@@ -1479,6 +1486,7 @@ impl Session {
         self.reader.expect()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn call_raw(&mut self, msg: &Msg) -> Result<Msg> {
         self.writer.send_now(msg)?;
         self.reader.recv()
