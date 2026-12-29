@@ -1380,7 +1380,6 @@ mod win_cli {
                         replace,
                         &cancel,
                     )?;
-                    target.finish_verified()?;
                     drop(target);
                     let verified = if verify { ", verified=ok" } else { "" };
                     println!(
@@ -1430,7 +1429,6 @@ mod win_cli {
                                 verify,
                                 &cancel,
                             )?;
-                            target.finish_verified()?;
                             drop(target);
                             let verified = if verify { ", verified=ok" } else { "" };
                             println!(

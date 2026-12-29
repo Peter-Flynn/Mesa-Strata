@@ -18,6 +18,9 @@ path = "src/bin/strata-svc.rs"
 name = "strata-cli"
 path = "src/bin/strata-cli.rs"
 
+[features]
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

@@ -326,6 +326,7 @@ impl<C: Read + Write, D: Read + Write> NetSession<C, D> {
         Ok(Self { ctl, data, role, in_block_write: false, busy_retry_scale: 1.0, cancel: None })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_busy_retry_scale(&mut self, scale: f64) {
         self.busy_retry_scale = scale;
     }

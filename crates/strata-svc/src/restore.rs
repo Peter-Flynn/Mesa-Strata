@@ -162,6 +162,10 @@ where
         stats
     };
 
+    // Finalize the target (flush, CBT baseline reset, unlock/remount, volume extension) strictly
+    // before rebasing server history so a finalization error cannot discard newer snapshots.
+    target.finish_verified()?;
+
     if replace {
         session.rebase(source, snapshot)?;
     }
@@ -194,6 +198,7 @@ where
     if verify {
         verify_target(&mut transport, target, stats.size_bytes, stats.block_size, cancel)?;
     }
+    target.finish_verified()?;
     Ok(stats)
 }
 
@@ -468,6 +473,111 @@ mod tests {
             );
             drop(sess);
             peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn run_block_restore_finishes_verified_before_rebase() {
+        use std::sync::Mutex;
+
+        use strata_blockio::hash::{HASH_ZERO, group_hash};
+        use strata_proto::msg::Msg;
+        use strata_proto::session::Compression;
+
+        use crate::backup::ClientAuth;
+        use crate::daemon::MemoryPipeEnd;
+        use crate::net_child::{run_net_child_owned, tests::spawn_test_server};
+
+        struct OrderingTarget {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            fail_finish_verified: bool,
+        }
+
+        impl RestoreTarget for OrderingTarget {
+            fn prepare(&mut self, _size_bytes: u64, _delta: bool) -> strata_blockio::Result<()> {
+                Ok(())
+            }
+            fn read_padded(&mut self, _offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
+                buf.fill(0);
+                Ok(())
+            }
+            fn write_at(&mut self, _offset: u64, _data: &[u8]) -> strata_blockio::Result<()> {
+                Ok(())
+            }
+            fn zero_range(&mut self, _offset: u64, _len: u64) -> strata_blockio::Result<()> {
+                Ok(())
+            }
+            fn finish(&mut self, _size_bytes: u64) -> strata_blockio::Result<()> {
+                self.events.lock().unwrap().push("finish");
+                Ok(())
+            }
+            fn finish_verified(&mut self) -> strata_blockio::Result<()> {
+                self.events.lock().unwrap().push("finish_verified");
+                if self.fail_finish_verified {
+                    return Err(strata_blockio::Error::Io(std::io::Error::other("extend failed")));
+                }
+                Ok(())
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        for fail_finish_verified in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let srv_events = Arc::clone(&events);
+            let (addr, srv_pk, cli_seed, server) = spawn_test_server(move |srv| {
+                assert!(matches!(srv.reader.recv().unwrap(), Msg::BeginRestore { .. }));
+                srv.writer.send_now(&Msg::BlockRestoreReady { size_bytes: 65_536, block_size: 65_536 }).unwrap();
+                srv.writer.send_now(&Msg::Discard { offset: 0, len: 65_536 }).unwrap();
+                srv.writer.send_now(&Msg::RestoreDone).unwrap();
+
+                assert!(matches!(
+                    srv.reader.recv().unwrap(),
+                    Msg::HashRange { level: 1, start_index: 0, count: 1, .. }
+                ));
+                srv_events.lock().unwrap().push("verify_hash_range");
+                srv.writer.send_now(&Msg::HashRangeReply { hashes: vec![group_hash(&[HASH_ZERO])] }).unwrap();
+
+                match srv.reader.recv() {
+                    Ok(Msg::Rebase { source, snapshot }) => {
+                        assert_eq!(source, "data");
+                        assert_eq!(snapshot, "snap1");
+                        srv_events.lock().unwrap().push("rebase");
+                        srv.writer.send_now(&Msg::Rebased).unwrap();
+                    }
+                    Err(_) => {}
+                    Ok(other) => panic!("unexpected message after verify: {other:?}"),
+                }
+            });
+
+            let (p_ctl, c_ctl) = MemoryPipeEnd::pair(64 * 1024);
+            let (p_data, c_data) = MemoryPipeEnd::pair(64 * 1024);
+            let child = std::thread::spawn(move || run_net_child_owned(c_ctl, c_data, None));
+
+            let mut sess = NetSession::connect(
+                p_ctl,
+                p_data,
+                &addr,
+                srv_pk,
+                "win11",
+                Compression::Off,
+                &ClientAuth::Seed(cli_seed),
+            )
+            .unwrap();
+            let mut target = OrderingTarget { events: Arc::clone(&events), fail_finish_verified };
+            let res = run_block_restore(&mut sess, "data", "snap1", &mut target, false, true, true, &cancel);
+
+            drop(sess);
+            child.join().unwrap().unwrap();
+            server.join().unwrap();
+
+            if !fail_finish_verified {
+                res.unwrap();
+                assert_eq!(*events.lock().unwrap(), vec!["finish", "verify_hash_range", "finish_verified", "rebase"]);
+            } else {
+                let err = res.unwrap_err();
+                assert!(err.to_string().contains("extend failed"), "unexpected error: {err:#}");
+                assert_eq!(*events.lock().unwrap(), vec!["finish", "verify_hash_range", "finish_verified"]);
+            }
         }
     }
 }

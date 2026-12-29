@@ -1279,10 +1279,6 @@ impl DiskVhdxBackend {
         let vhdx = VhdxFile::open_existing(path)?;
         Ok(Self { vhdx, cancel })
     }
-
-    pub fn vhdx_mut(&mut self) -> &mut VhdxFile {
-        &mut self.vhdx
-    }
 }
 
 impl RawDiskSliceIo for DiskVhdxBackend {
@@ -1758,8 +1754,8 @@ mod tests {
 
         let mut got_p1 = vec![0u8; p1.len()];
         let mut got_p2 = vec![0u8; p2.len()];
-        backend2.vhdx_mut().read_at(ONE_MIB, &mut got_p1).unwrap();
-        backend2.vhdx_mut().read_at(3 * ONE_MIB, &mut got_p2).unwrap();
+        backend2.vhdx.read_at(ONE_MIB, &mut got_p1).unwrap();
+        backend2.vhdx.read_at(3 * ONE_MIB, &mut got_p2).unwrap();
         assert_eq!(got_p1, p1);
         assert_eq!(got_p2, p2);
     }

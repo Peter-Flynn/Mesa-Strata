@@ -59,7 +59,8 @@ impl AuthManager {
         self.csrf_token.as_str()
     }
 
-    pub fn path_scope(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn path_scope(&self) -> &str {
         self.path_scope.as_str()
     }
 
