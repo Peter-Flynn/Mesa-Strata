@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
+use strata_proto::local::ConnSemaphore;
 use strata_svc::ipc::SourceRunState;
 use strata_svc::win::{
     OwnedHandle, ProcThreadAttrList, SecurityDescriptor, TokenUserSid, is_win32_error, last_os_error, last_win32_error,
@@ -84,6 +85,7 @@ const WM_APP_STATE_UPDATE: u32 = WM_APP + 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
 const MAX_MENU_SOURCES: usize = 8;
+const MAX_CONCURRENT_TRAY_ACTIONS: usize = 4;
 const CMD_OPEN: u32 = 1001;
 const CMD_RELOAD: u32 = 1002;
 const CMD_EXIT: u32 = 1003;
@@ -623,6 +625,7 @@ struct TrayAppState {
     hwnd: HWND,
     server: Arc<LoopbackServer>,
     backend: Arc<dyn UiBackend>,
+    action_sem: Arc<ConnSemaphore>,
     latest_snapshot: Arc<Mutex<Option<DashboardSnapshot>>>,
     poller_signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     taskbar_created_msg: u32,
@@ -790,9 +793,18 @@ impl TrayAppState {
     }
 
     fn spawn_tray_action(&self, label: String, action: impl FnOnce(&dyn UiBackend) -> ActionOutcome + Send + 'static) {
+        let Some(permit) = self.action_sem.try_acquire() else {
+            log::warn!("tray {label} rejected: too many tray actions in progress");
+            self.show_error_balloon(
+                "MesaStrata busy",
+                "Too many tray actions are already in progress; wait a moment and retry.",
+            );
+            return;
+        };
         let backend = Arc::clone(&self.backend);
         let signal = Arc::clone(&self.poller_signal);
         if let Err(e) = thread::Builder::new().name("strata-ui-action".to_string()).spawn(move || {
+            let _permit = permit;
             let outcome = action(backend.as_ref());
             match &outcome {
                 ActionOutcome::Failed(err) => log::warn!("tray {label} failed: {err}"),
@@ -1193,6 +1205,7 @@ pub fn run_tray(
         hwnd: raw_hwnd,
         server: Arc::clone(&server),
         backend: Arc::clone(&backend),
+        action_sem: ConnSemaphore::new(MAX_CONCURRENT_TRAY_ACTIONS),
         latest_snapshot: Arc::clone(&latest_snapshot),
         poller_signal: Arc::clone(&poller_signal),
         taskbar_created_msg,

@@ -1334,6 +1334,20 @@ pub(crate) const WIN_DACL_UNTRUSTED_WRITE_MASK: u32 = 0x0000_0002
 // deletion, attribute/EA writes, and ACL takeover remain forbidden.
 #[cfg(any(windows, test))]
 pub(crate) const WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND: u32 = WIN_DACL_UNTRUSTED_WRITE_MASK & !0x0000_0004;
+// Non-root traversed ancestor immutability mask (`FILE_DELETE_CHILD | DELETE | WRITE_DAC |
+// WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL` = `0x500D_0040`). Permits stock Windows 11
+// `C:\ProgramData` (`Users:(CI)(WD,AD,WEA,WA)` = `0x0000_0116`, non-empty so NTFS rejects
+// `FSCTL_SET_REPARSE_POINT`) while rejecting non-root directories inheriting
+// `Authenticated Users:(M)` (`0x0013_01BF`, which grants `DELETE`).
+#[cfg(any(windows, test))]
+pub(crate) const WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK: u32 =
+    0x0000_0040 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
+// Volume-root ancestor immutability mask (`FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER |
+// GENERIC_WRITE | GENERIC_ALL` = `0x500C_0040`). NTFS forbids deleting or renaming a volume root
+// even when `DELETE` is granted, so stock secondary NTFS roots (`D:\` with
+// `Authenticated Users:(M)` = `0x0013_01BF`) pass while `Everyone:(F)` (`0x001F_01FF`) fails.
+#[cfg(any(windows, test))]
+pub(crate) const WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK: u32 = WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK & !0x0001_0000;
 // Windows `winnt.h` `INHERIT_ONLY_ACE` (`0x08`).
 #[cfg(any(windows, test))]
 pub(crate) const WIN_INHERIT_ONLY_ACE: u8 = 0x08;
@@ -3309,8 +3323,11 @@ mod tests {
 
     #[test]
     fn dacl_write_mask_and_inherit_only_helpers() {
+        assert_eq!(WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK, 0x500D_0040);
+        assert_eq!(WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK, 0x500C_0040);
+
         // Read + Execute + READ_CONTROL (== STANDARD_RIGHTS_WRITE) + SYNCHRONIZE + GENERIC_READ/EXECUTE
-        // must never trip either forbidden write mask.
+        // must never trip any forbidden mask.
         for benign in [
             0,
             0x0012_0089,               // FILE_GENERIC_READ
@@ -3320,6 +3337,8 @@ mod tests {
         ] {
             assert!(!dacl_mask_matches(benign, WIN_DACL_UNTRUSTED_WRITE_MASK));
             assert!(!dacl_mask_matches(benign, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND));
+            assert!(!dacl_mask_matches(benign, WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK));
+            assert!(!dacl_mask_matches(benign, WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK));
         }
 
         // `FILE_APPEND_DATA` / `FILE_ADD_SUBDIRECTORY` (`0x0000_0004`) is forbidden by the strict
@@ -3327,6 +3346,32 @@ mod tests {
         assert!(dacl_mask_matches(0x0000_0004, WIN_DACL_UNTRUSTED_WRITE_MASK));
         assert!(!dacl_mask_matches(0x0000_0004, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND));
         assert!(!dacl_mask_matches(0x0012_00A9 | 0x0000_0004, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND));
+
+        // Stock Windows 11 active untrusted ACEs on `C:\` (`Users:(RX)` + `Authenticated Users:(AD)`),
+        // `C:\ProgramData` (`Users:(RX)` + `Users:(CI)(WD,AD,WEA,WA)`), and `C:\Windows` (`Users:(RX)`)
+        // must pass both ancestor immutability masks.
+        for stock_ancestor in [
+            0x0012_00A9, // Users:(OI)(CI)(RX) on C:\, C:\ProgramData, C:\Windows
+            0x0000_0004, // Authenticated Users:(AD) on C:\
+            0x0000_0116, // Users:(CI)(WD,AD,WEA,WA) on C:\ProgramData
+            0x0010_0116, // Users:(CI)(S,WD,AD,WEA,WA)
+        ] {
+            assert!(
+                !dacl_mask_matches(stock_ancestor, WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK),
+                "stock Windows 11 ancestor mask 0x{stock_ancestor:08X} unexpectedly rejected"
+            );
+            assert!(
+                !dacl_mask_matches(stock_ancestor, WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK),
+                "stock Windows 11 root mask 0x{stock_ancestor:08X} unexpectedly rejected"
+            );
+        }
+
+        // Stock secondary NTFS volume root `D:\` grants active `Authenticated Users:(M)` (`0x0013_01BF`),
+        // which passes the root mask (NTFS forbids deleting/renaming a volume root) while `Everyone:(F)`
+        // (`0x001F_01FF`) fails; non-root `D:\Temp` / `C:\Temp` inheriting `0x0013_01BF` fails the dir mask.
+        assert!(!dacl_mask_matches(0x0013_01BF, WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK));
+        assert!(dacl_mask_matches(0x001F_01FF, WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK));
+        assert!(dacl_mask_matches(0x0013_01BF, WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK));
 
         for bit in [
             0x0000_0002, // FILE_WRITE_DATA / FILE_ADD_FILE
@@ -3343,6 +3388,25 @@ mod tests {
             assert!(
                 dacl_mask_matches(bit, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND),
                 "expected write bit 0x{bit:08X} to remain forbidden under ALLOW_APPEND"
+            );
+        }
+
+        for bit in [
+            0x0000_0040, // FILE_DELETE_CHILD
+            0x0001_0000, // DELETE
+            0x0004_0000, // WRITE_DAC
+            0x0008_0000, // WRITE_OWNER
+            0x4000_0000, // GENERIC_WRITE
+            0x1000_0000, // GENERIC_ALL
+        ] {
+            assert!(
+                dacl_mask_matches(bit, WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK),
+                "expected dir mutate bit 0x{bit:08X} to match"
+            );
+            assert_eq!(
+                dacl_mask_matches(bit, WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK),
+                bit != 0x0001_0000,
+                "unexpected root mutate match for bit 0x{bit:08X}"
             );
         }
 

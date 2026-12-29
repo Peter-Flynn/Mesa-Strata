@@ -112,25 +112,32 @@ fn dos_parent_relative_tail(dos_leaf: &Path) -> Option<&str> {
     }
 }
 
-fn verify_dos_path_under_pinned_parent(parent: &VerifiedDir, dos_path: &Path, label: &str) -> anyhow::Result<()> {
+fn verify_dos_path_under_pinned_parent(
+    parent: &VerifiedDir,
+    dos_path: &Path,
+    label: &str,
+) -> anyhow::Result<Option<VerifiedDir>> {
     // When `VOLUME_NAME_DOS` resolves through a mounted-folder prefix (volume without a drive
-    // letter), verify every ancestor along `dos_path` is admin-owned and resolves to `parent`.
+    // letter), verify every ancestor along `dos_path` is admin-owned and resolves to `parent`,
+    // returning the pinned `dos_parent` (with its cross-volume prefix pins) so callers keep the
+    // mounted-folder prefix pinned across Win32 DOS-path APIs.
     let direct_drive = volume_relative_tail(parent.canonical_path())
         .zip(dos_parent_relative_tail(dos_path))
         .is_some_and(|(vol_tail, dos_tail)| vol_tail.eq_ignore_ascii_case(dos_tail));
-    if !direct_drive {
-        let (dos_parent, _) = open_verified_parent_and_leaf_strict_admin(dos_path)
-            .with_context(|| format!("verifying canonical DOS path {}", dos_path.display()))?;
-        let p1 = parent.canonical_path().to_str().unwrap_or("");
-        let p2 = dos_parent.canonical_path().to_str().unwrap_or("");
-        ensure!(
-            !p1.is_empty() && p1.eq_ignore_ascii_case(p2),
-            "refusing {label}: canonical DOS path {} does not resolve to pinned parent {}",
-            dos_path.display(),
-            parent.canonical_path().display()
-        );
+    if direct_drive {
+        return Ok(None);
     }
-    Ok(())
+    let (dos_parent, _) = open_verified_parent_and_leaf_strict_admin(dos_path)
+        .with_context(|| format!("verifying canonical DOS path {}", dos_path.display()))?;
+    let p1 = parent.canonical_path().to_str().unwrap_or("");
+    let p2 = dos_parent.canonical_path().to_str().unwrap_or("");
+    ensure!(
+        !p1.is_empty() && p1.eq_ignore_ascii_case(p2),
+        "refusing {label}: canonical DOS path {} does not resolve to pinned parent {}",
+        dos_path.display(),
+        parent.canonical_path().display()
+    );
+    Ok(Some(dos_parent))
 }
 
 fn verify_acl_backed_strict_admin_handle(
@@ -147,37 +154,67 @@ fn verify_acl_backed_strict_admin_handle(
     Ok(())
 }
 
-fn verify_non_reparse_empty_leaf(
+#[derive(Clone, Copy)]
+enum ChildDosKind {
+    MountDir,
+    VhdxFile,
+}
+
+fn verify_strict_admin_child_dos(
     parent: &VerifiedDir,
-    leaf: &str,
-    expected_dos: Option<&Path>,
+    leaf_handle: &OwnedHandle,
+    kind: ChildDosKind,
     label: &str,
-) -> anyhow::Result<PathBuf> {
-    let leaf_dir = open_child_dir_pinned_in_dir(parent, leaf, false)
-        .with_context(|| format!("--mount-dir {label} must be an existing non-reparse directory"))?;
+    expected_dos: Option<&Path>,
+    err_ctx: &str,
+) -> anyhow::Result<(PathBuf, Option<VerifiedDir>)> {
+    let (parent_kind, leaf_kind, allow_dir) = match kind {
+        ChildDosKind::MountDir => ("--mount-dir parent", "--mount-dir", true),
+        ChildDosKind::VhdxFile => ("VHDX parent directory", "VHDX file", false),
+    };
+    let leaf_label = format!("{leaf_kind} {label}");
     verify_acl_backed_strict_admin_handle(
         parent.handle(),
         true,
-        &format!("--mount-dir parent {}", parent.canonical_path().display()),
+        &format!("{parent_kind} {}", parent.canonical_path().display()),
     )
-    .with_context(|| format!("mounting at --mount-dir {label} {MOUNT_DIR_CUSTODY_HINT}"))?;
-    verify_acl_backed_strict_admin_handle(leaf_dir.handle(), false, &format!("--mount-dir {label}"))
-        .with_context(|| format!("mounting at --mount-dir {label} {MOUNT_DIR_CUSTODY_HINT}"))?;
-
-    let dos_raw = final_path_by_handle(leaf_dir.handle(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label)?;
-    let dos_path = format_verified_dos_path(&dos_raw, label, false, true)?;
-    verify_dos_path_under_pinned_parent(parent, &dos_path, &format!("--mount-dir {label}"))?;
-
+    .with_context(|| err_ctx.to_string())?;
+    verify_acl_backed_strict_admin_handle(leaf_handle, false, &leaf_label).with_context(|| err_ctx.to_string())?;
+    let dos_raw = final_path_by_handle(leaf_handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, label)
+        .with_context(|| format!("{err_ctx}: failed to resolve canonical DOS path"))?;
+    let dos_path = format_verified_dos_path(&dos_raw, label, false, allow_dir)?;
+    let dos_pin =
+        verify_dos_path_under_pinned_parent(parent, &dos_path, &leaf_label).with_context(|| err_ctx.to_string())?;
     if let Some(exp) = expected_dos {
         let exp_s = exp.to_str().unwrap_or("");
         let got_s = dos_path.to_str().unwrap_or("");
         ensure!(
             !exp_s.is_empty() && exp_s.eq_ignore_ascii_case(got_s),
-            "refusing --mount-dir {label}: canonical DOS path changed from {} to {}",
+            "refusing {leaf_label}: canonical DOS path changed from {} to {}",
             exp.display(),
             dos_path.display()
         );
     }
+    Ok((dos_path, dos_pin))
+}
+
+fn verify_non_reparse_empty_leaf(
+    parent: &VerifiedDir,
+    leaf: &str,
+    expected_dos: Option<&Path>,
+    label: &str,
+) -> anyhow::Result<(PathBuf, Option<VerifiedDir>)> {
+    let leaf_dir = open_child_dir_pinned_in_dir(parent, leaf, false)
+        .with_context(|| format!("--mount-dir {label} must be an existing non-reparse directory"))?;
+    let err_ctx = format!("mounting at --mount-dir {label} {MOUNT_DIR_CUSTODY_HINT}");
+    let (dos_path, dos_pin) = verify_strict_admin_child_dos(
+        parent,
+        leaf_dir.handle(),
+        ChildDosKind::MountDir,
+        label,
+        expected_dos,
+        &err_ctx,
+    )?;
 
     // Enumerate via `leaf_dir`'s canonical volume path while `leaf_dir` (non-`FILE_SHARE_DELETE`)
     // pins the leaf directory against concurrent rename or swap.
@@ -191,16 +228,17 @@ fn verify_non_reparse_empty_leaf(
     }
 
     // Release `leaf_dir` before returning so `SetVolumeMountPointW` does not hit a sharing conflict
-    // on the leaf while `parent` keeps all ancestors pinned.
+    // on the leaf while `parent` and `dos_pin` keep ancestors and mounted-folder prefixes pinned.
     drop(leaf_dir);
-    Ok(dos_path)
+    Ok((dos_path, dos_pin))
 }
 
-/// Verified empty mount-point target holding a pinned non-`FILE_SHARE_DELETE` handle on the parent
-/// directory (pinning all ancestors on NTFS without blocking `SetVolumeMountPointW` /
-/// `DeleteVolumeMountPointW` on the leaf).
+/// Verified empty mount-point target holding pinned non-`FILE_SHARE_DELETE` handles on the parent
+/// directory (and any mounted-folder DOS prefix), pinning all ancestors on NTFS without blocking
+/// `SetVolumeMountPointW` / `DeleteVolumeMountPointW` on the leaf.
 pub struct VerifiedMountDir {
     parent: VerifiedDir,
+    _dos_parent_pin: Option<VerifiedDir>,
     leaf: String,
     dos_path: PathBuf,
     dos_wide: Vec<u16>,
@@ -267,10 +305,10 @@ pub fn validate_mount_dir(dir: &Path) -> anyhow::Result<VerifiedMountDir> {
     let (parent, raw_leaf) = open_verified_parent_and_leaf_strict_admin(&cleaned)
         .with_context(|| format!("mounting at --mount-dir {} {MOUNT_DIR_CUSTODY_HINT}", dir.display()))?;
     let label = dir.display().to_string();
-    let dos_path = verify_non_reparse_empty_leaf(&parent, &raw_leaf, None, &label)?;
+    let (dos_path, dos_parent_pin) = verify_non_reparse_empty_leaf(&parent, &raw_leaf, None, &label)?;
     let leaf = dos_path.file_name().and_then(|n| n.to_str()).unwrap_or(&raw_leaf).to_string();
     let dos_wide = mount_dir_wide_with_trailing_sep(&dos_path);
-    Ok(VerifiedMountDir { parent, leaf, dos_path, dos_wide })
+    Ok(VerifiedMountDir { parent, _dos_parent_pin: dos_parent_pin, leaf, dos_path, dos_wide })
 }
 
 fn select_mount_volume(volumes: &[VolumeOnDisk]) -> Option<&VolumeOnDisk> {
@@ -372,17 +410,15 @@ impl AttachedVhdx {
             0,
         )
         .with_context(|| format!("verifying regular VHDX file {}", abs_vhdx.display()))?;
-        verify_acl_backed_strict_admin_handle(
-            vhdx_parent.handle(),
-            true,
-            &format!("VHDX parent directory {}", vhdx_parent.canonical_path().display()),
-        )
-        .with_context(|| format!("mounting VHDX {} {MOUNT_OUT_CUSTODY_HINT}", abs_vhdx.display()))?;
-        verify_acl_backed_strict_admin_handle(&leaf_handle, false, &format!("VHDX file {vhdx_label}"))
-            .with_context(|| format!("mounting VHDX {} {MOUNT_OUT_CUSTODY_HINT}", abs_vhdx.display()))?;
-        let dos_raw = final_path_by_handle(&leaf_handle, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &vhdx_label)?;
-        let verified_vhdx_dos = format_verified_dos_path(&dos_raw, &vhdx_label, false, false)?;
-        verify_dos_path_under_pinned_parent(&vhdx_parent, &verified_vhdx_dos, &vhdx_label)?;
+        let err_ctx = format!("mounting VHDX {} {MOUNT_OUT_CUSTODY_HINT}", abs_vhdx.display());
+        let (verified_vhdx_dos, vhdx_dos_pin) = verify_strict_admin_child_dos(
+            &vhdx_parent,
+            &leaf_handle,
+            ChildDosKind::VhdxFile,
+            &vhdx_label,
+            None,
+            &err_ctx,
+        )?;
 
         let storage_type = VIRTUAL_STORAGE_TYPE {
             DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
@@ -429,10 +465,12 @@ impl AttachedVhdx {
             return Err(win32_io_error(rc))
                 .with_context(|| format!("AttachVirtualDisk({})", verified_vhdx_dos.display()));
         }
-        // `leaf_handle` (`FILE_READ_DATA`, `FILE_SHARE_READ` only) blocked writers/deleters across
-        // both `OpenVirtualDisk` and `AttachVirtualDisk`; now that `vhdmp.sys` holds its own open
-        // handle to the backing file, drop `leaf_handle` before teardown can ever run.
+        // `leaf_handle` (`FILE_READ_DATA`, `FILE_SHARE_READ` only) and `vhdx_dos_pin` blocked
+        // writers, deleters, and mounted-folder prefix swaps across `OpenVirtualDisk` and
+        // `AttachVirtualDisk`; now that `vhdmp.sys` holds its own open handle, drop both before
+        // teardown can ever run.
         drop(leaf_handle);
+        drop(vhdx_dos_pin);
 
         // Keep `keep_file = true` during setup so an error before `attach()` returns only detaches
         // without double-deleting a temp file owned by the caller's pre-attach cleanup guard.
@@ -456,7 +494,7 @@ impl AttachedVhdx {
         let volumes = poll_attached_volumes(disk_number, mount_dir.is_none(), expected_volumes, cancel)?;
         guard.volumes = volumes;
 
-        if let Some(pinned) = mount_dir {
+        if let Some(mut pinned) = mount_dir {
             let selected = select_mount_volume(&guard.volumes).ok_or_else(|| {
                 anyhow::anyhow!(
                     "no volume appeared on {} (PhysicalDrive{disk_number}) to bind at {}",
@@ -469,12 +507,14 @@ impl AttachedVhdx {
             })?;
             let vol_wide = to_wide(&vol_guid);
             let label = pinned.dos_path.display().to_string();
-            verify_non_reparse_empty_leaf(&pinned.parent, &pinned.leaf, Some(&pinned.dos_path), &label)?;
+            let (_, fresh_dos_pin) =
+                verify_non_reparse_empty_leaf(&pinned.parent, &pinned.leaf, Some(&pinned.dos_path), &label)?;
             // SAFETY: Both `dos_wide` and `vol_wide` are NUL-terminated UTF-16 paths with trailing backslashes.
             if unsafe { SetVolumeMountPointW(pinned.dos_wide.as_ptr(), vol_wide.as_ptr()) } == 0 {
                 return Err(last_os_error())
                     .with_context(|| format!("SetVolumeMountPointW({}, {vol_guid})", pinned.dos_path.display()));
             }
+            pinned._dos_parent_pin = fresh_dos_pin;
             guard.bound_mount = Some(BoundMountPoint { pinned, volume_guid: vol_guid });
         }
 
@@ -508,63 +548,49 @@ impl AttachedVhdx {
         if let Some(bound) = self.bound_mount.take() {
             let dir_disp = bound.pinned.dos_path.display().to_string();
             let unmount_res: anyhow::Result<()> = (|| {
-                let leaf_h = open_child_dir_no_follow(&bound.pinned.parent, &bound.pinned.leaf).with_context(|| {
-                    format!("refusing DeleteVolumeMountPointW({dir_disp}): failed to reopen pinned mount point")
-                })?;
-                verify_acl_backed_strict_admin_handle(
-                    bound.pinned.parent.handle(),
-                    true,
-                    &format!("--mount-dir parent {}", bound.pinned.parent.canonical_path().display()),
-                )
-                .with_context(|| format!("refusing DeleteVolumeMountPointW({dir_disp})"))?;
-                verify_acl_backed_strict_admin_handle(&leaf_h, false, &format!("--mount-dir {dir_disp}"))
-                    .with_context(|| format!("refusing DeleteVolumeMountPointW({dir_disp})"))?;
-                let cur_dos_raw = final_path_by_handle(&leaf_h, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS, &dir_disp)
-                    .with_context(|| {
-                        format!("refusing DeleteVolumeMountPointW({dir_disp}): failed to resolve canonical DOS path")
-                    })?;
-                let cur_dos = format_verified_dos_path(&cur_dos_raw, &dir_disp, false, true)?;
-                verify_dos_path_under_pinned_parent(&bound.pinned.parent, &cur_dos, &format!("--mount-dir {dir_disp}"))
-                    .with_context(|| format!("refusing DeleteVolumeMountPointW({dir_disp})"))?;
-                let exp_s = bound.pinned.dos_path.to_str().unwrap_or("");
-                let got_s = cur_dos.to_str().unwrap_or("");
-                ensure!(
-                    !exp_s.is_empty() && exp_s.eq_ignore_ascii_case(got_s),
-                    "refusing DeleteVolumeMountPointW({dir_disp}): canonical DOS path changed to {}",
-                    cur_dos.display()
-                );
-                let target = read_reparse_mount_target(&leaf_h).with_context(|| {
-                    format!(
-                        "refusing DeleteVolumeMountPointW({dir_disp}): failed to inspect mount point reparse target"
-                    )
-                })?;
-                // Drop `leaf_h` before `DeleteVolumeMountPointW` removes the reparse point.
+                let err_ctx = format!("refusing DeleteVolumeMountPointW({dir_disp})");
+                let leaf_h = open_child_dir_no_follow(&bound.pinned.parent, &bound.pinned.leaf)
+                    .with_context(|| format!("{err_ctx}: failed to reopen pinned mount point"))?;
+                let (_, dos_pin) = verify_strict_admin_child_dos(
+                    &bound.pinned.parent,
+                    &leaf_h,
+                    ChildDosKind::MountDir,
+                    &dir_disp,
+                    Some(&bound.pinned.dos_path),
+                    &err_ctx,
+                )?;
+                let target = read_reparse_mount_target(&leaf_h)
+                    .with_context(|| format!("{err_ctx}: failed to inspect mount point reparse target"))?;
+                // Drop `leaf_h` before `DeleteVolumeMountPointW` removes the reparse point while
+                // `bound.pinned.parent` and `dos_pin` keep ancestors and mounted-folder prefixes pinned.
                 drop(leaf_h);
-                match target {
+                let res = match target {
                     Some(actual) if actual.eq_ignore_ascii_case(&bound.volume_guid) => {
                         // SAFETY: `dos_wide` is a NUL-terminated UTF-16 canonical DOS path with
                         // trailing backslash whose pinned leaf was just verified to target `volume_guid`.
                         if unsafe { DeleteVolumeMountPointW(bound.pinned.dos_wide.as_ptr()) } == 0 {
-                            return Err(last_os_error())
-                                .with_context(|| format!("DeleteVolumeMountPointW({dir_disp})"));
+                            Err(last_os_error()).with_context(|| format!("DeleteVolumeMountPointW({dir_disp})"))
+                        } else {
+                            Ok(())
                         }
-                        Ok(())
                     }
-                    Some(other) => bail!(
-                        "refusing DeleteVolumeMountPointW({dir_disp}): mount point target {other:?} does not match expected {}",
+                    Some(other) => Err(anyhow::anyhow!(
+                        "{err_ctx}: mount point target {other:?} does not match expected {}",
                         bound.volume_guid
-                    ),
-                    None => bail!(
-                        "refusing DeleteVolumeMountPointW({dir_disp}): directory is no longer a volume mount point for {}",
+                    )),
+                    None => Err(anyhow::anyhow!(
+                        "{err_ctx}: directory is no longer a volume mount point for {}",
                         bound.volume_guid
-                    ),
-                }
+                    )),
+                };
+                drop(dos_pin);
+                res
             })();
             if let Err(err) = unmount_res {
                 log::warn!("{err:#}");
                 first_err.get_or_insert(err);
             }
-            // Drop `bound` (releasing the parent `VerifiedDir` pin) before detaching the VHDX.
+            // Drop `bound` (releasing the parent `VerifiedDir` pins) before detaching the VHDX.
             drop(bound);
         }
 

@@ -71,11 +71,12 @@ pub use crate::layout::MAX_SECTOR_SIZE;
 use crate::layout::{format_guid, new_guid_v4, read_u32_le, read_u64_le, valid_logical_sector_size};
 pub(crate) use crate::plan::RzatTrimGeometry;
 use crate::plan::{
-    IO_REPARSE_TAG_MOUNT_POINT, MAX_WIN_PATH_COMPONENTS, ParsedReparsePoint, WIN_DACL_UNTRUSTED_WRITE_MASK,
-    WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND, WIN_INHERIT_ONLY_ACE, WinLocalPath, ace_flags_inherit_only,
-    dacl_inherit_only_allows_creator_owner, dacl_mask_matches, final_path_matches_verified_parent,
-    has_win_device_prefix, is_allowed_compact_os_wof_reparse_buffer, parse_reparse_data_buffer,
-    parse_win_local_abs_path, reject_unsafe_win_file_prefix, validate_win_path_component,
+    IO_REPARSE_TAG_MOUNT_POINT, MAX_WIN_PATH_COMPONENTS, ParsedReparsePoint, WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK,
+    WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK, WIN_DACL_UNTRUSTED_WRITE_MASK, WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND,
+    WIN_INHERIT_ONLY_ACE, WinLocalPath, ace_flags_inherit_only, dacl_inherit_only_allows_creator_owner,
+    dacl_mask_matches, final_path_matches_verified_parent, has_win_device_prefix,
+    is_allowed_compact_os_wof_reparse_buffer, parse_reparse_data_buffer, parse_win_local_abs_path,
+    reject_unsafe_win_file_prefix, validate_win_path_component,
 };
 
 // Win32 `VirtualAlloc` always returns memory aligned to the 64 KiB allocation granularity.
@@ -127,6 +128,11 @@ const _: () = {
     assert!(0x0000_0004 == FILE_APPEND_DATA);
     assert!(0x0000_0006 == (FILE_WRITE_DATA | FILE_APPEND_DATA));
     assert!(WIN_DACL_UNTRUSTED_WRITE_MASK_ALLOW_APPEND == (WIN_DACL_UNTRUSTED_WRITE_MASK & !FILE_APPEND_DATA));
+    assert!(
+        WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK
+            == (FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL)
+    );
+    assert!(WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK == (WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK & !DELETE));
     assert!(WIN_INHERIT_ONLY_ACE == INHERIT_ONLY_ACE as u8);
 };
 
@@ -1009,13 +1015,14 @@ pub fn verify_handle_admin_owner(handle: &OwnedHandle, allow_trusted_installer: 
     if unsafe { GetSecurityDescriptorOwner(buf.as_mut_ptr().cast(), &mut owner_sid, &mut defaulted) } == 0 {
         return Err(last_os_error());
     }
-    // SAFETY: `owner_sid` is checked non-null and validated via `IsValidSid` inside live `buf`.
+    // SAFETY: `owner_sid` is non-null inside live `buf`; `IsValidSid(owner_sid) != 0` short-circuits
+    // before `IsWellKnownSid` or `is_trusted_installer_sid` inspect its sub-authorities.
     let is_admin = !owner_sid.is_null()
-        && unsafe { IsValidSid(owner_sid) } != 0
         && unsafe {
-            IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
-                || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
-                || (allow_trusted_installer && is_trusted_installer_sid(owner_sid))
+            IsValidSid(owner_sid) != 0
+                && (IsWellKnownSid(owner_sid, WinLocalSystemSid) != 0
+                    || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != 0
+                    || (allow_trusted_installer && is_trusted_installer_sid(owner_sid)))
         };
     if is_admin {
         return Ok(());
@@ -1197,6 +1204,33 @@ pub fn verify_handle_admin_only_write_dacl(
     )
 }
 
+fn verify_handle_admin_immutable_dir(
+    handle: &OwnedHandle,
+    allow_trusted_installer: bool,
+    is_volume_root: bool,
+    label: &str,
+) -> io::Result<()> {
+    if !volume_has_persistent_acls(handle)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing {label}: hosting volume does not support persistent NTFS/ReFS ACLs"),
+        ));
+    }
+    verify_handle_admin_owner(handle, allow_trusted_installer, label)?;
+    let forbidden_mask =
+        if is_volume_root { WIN_DACL_UNTRUSTED_ROOT_MUTATE_MASK } else { WIN_DACL_UNTRUSTED_DIR_MUTATE_MASK };
+    verify_handle_no_untrusted_dacl_mask(
+        handle,
+        DaclPolicy {
+            allow_trusted_installer,
+            allow_creator_owner_inherit_only: true,
+            allow_untrusted_inherit_only: true,
+            forbidden_mask,
+        },
+        label,
+    )
+}
+
 pub fn verify_handle_strict_admin_dacl(handle: &OwnedHandle, forbidden_mask: u32, label: &str) -> anyhow::Result<()> {
     ensure!(
         volume_has_persistent_acls(handle).with_context(|| format!("querying volume ACL support for {label}"))?,
@@ -1328,7 +1362,7 @@ fn validate_single_component(comp: &str) -> io::Result<()> {
 // concurrent directory rename/swap) when `DesiredAccess` includes a data right
 // (`FILE_LIST_DIRECTORY == FILE_READ_DATA`). Never use `DIR_FALLBACK_ACCESS` for leaf `VerifiedDir`
 // handles or non-admin-owned directories; only admin-owned intermediate traverse-only ancestors
-// may fall back, and only after immediate owner verification.
+// may fall back, and only after immediate owner and immutability DACL verification.
 const DIR_PIN_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE;
 const DIR_FALLBACK_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL | SYNCHRONIZE;
 const DIR_PIN_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
@@ -1517,7 +1551,7 @@ unsafe fn open_child_dir_pinned(
                 DIR_PIN_OPTS,
             )? {
                 Ok((handle, _)) => {
-                    verify_handle_admin_owner(&handle, true, label)?;
+                    verify_handle_admin_immutable_dir(&handle, true, false, label)?;
                     return Ok(OpenedChildDir {
                         handle,
                         used_fallback: true,
@@ -1571,7 +1605,7 @@ unsafe fn open_child_dir_pinned(
                         DIR_PIN_OPTS,
                     )?
                     .map_err(ntstatus_to_io_error)?;
-                    verify_handle_admin_owner(&handle, true, label)?;
+                    verify_handle_admin_immutable_dir(&handle, true, false, label)?;
                     Ok(OpenedChildDir { handle, used_fallback: true, created: false, rollback_delete_added: false })
                 }
                 Err(st) => Err(ntstatus_to_io_error(st)),
@@ -1589,7 +1623,7 @@ unsafe fn open_child_dir_pinned(
                 FILE_OPEN,
                 DIR_PIN_OPTS,
             )? {
-                verify_handle_admin_owner(&handle, true, label)?;
+                verify_handle_admin_immutable_dir(&handle, true, false, label)?;
                 Ok(OpenedChildDir { handle, used_fallback: true, created: false, rollback_delete_added: false })
             } else {
                 Err(ntstatus_to_io_error(STATUS_ACCESS_DENIED))
@@ -1655,7 +1689,7 @@ fn reopen_verified_child_dir(
         ));
     }
     if require_strict_admin_owner {
-        verify_handle_admin_owner(&handle, false, label)?;
+        verify_handle_admin_immutable_dir(&handle, false, false, label)?;
     }
     let child_canon = final_path_matching_namespace(&handle, parent_canon, label)?;
     if !final_path_matches_verified_parent(&child_canon, parent_canon, Some(comp)) {
@@ -1775,10 +1809,12 @@ pub fn read_reparse_mount_target(handle: &OwnedHandle) -> io::Result<Option<Stri
 }
 
 /// Pinned verified directory holding an open handle (without `FILE_SHARE_DELETE` on non-root
-/// directories) and its canonical local path (`\\?\Volume{uuid}\...` or `\\?\X:\...`).
+/// directories), its canonical local path (`\\?\Volume{uuid}\...` or `\\?\X:\...`), and pinned
+/// handles for any reparse points / volume mount points crossed to reach it.
 pub struct VerifiedDir {
     handle: OwnedHandle,
     canonical_path: PathBuf,
+    _prefix_pins: Vec<OwnedHandle>,
 }
 
 impl VerifiedDir {
@@ -1838,6 +1874,7 @@ fn resolve_win_local_path(path: &Path, allow_bare_root: bool, reject_trailing_se
 ///
 /// `create_sd` must be null or point to a valid, properly aligned Win32 `SECURITY_DESCRIPTOR`
 /// that remains live for the duration of the call.
+#[allow(clippy::too_many_arguments)]
 unsafe fn walk_dir_chain(
     target: &WinLocalPath,
     create_missing: bool,
@@ -1846,8 +1883,9 @@ unsafe fn walk_dir_chain(
     require_admin_ancestors: bool,
     create_sd: *const c_void,
     hops: usize,
-) -> io::Result<VerifiedDir> {
-    if hops > MAX_REPARSE_HOPS {
+    prefix_pins: &mut Vec<OwnedHandle>,
+) -> io::Result<(OwnedHandle, PathBuf)> {
+    if hops > MAX_REPARSE_HOPS || prefix_pins.len() > MAX_REPARSE_HOPS {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("refusing path under {}: exceeded maximum of {MAX_REPARSE_HOPS} reparse hops", target.root),
@@ -1863,7 +1901,7 @@ unsafe fn walk_dir_chain(
     let (root_attrs, _) = query_dir_attributes(&root_h, &target.root)?;
     let mut verified_count = 0usize;
     if require_admin_ancestors {
-        verify_handle_admin_owner(&root_h, true, &target.root)?;
+        verify_handle_admin_immutable_dir(&root_h, true, true, &target.root)?;
         verified_count = 1;
     }
     if (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -1874,7 +1912,7 @@ unsafe fn walk_dir_chain(
             ));
         }
         if verified_count == 0 {
-            verify_handle_admin_owner(&root_h, true, &target.root)?;
+            verify_handle_admin_immutable_dir(&root_h, true, true, &target.root)?;
             verified_count = 1;
         }
         let raw_buf = read_reparse_point_buffer(&root_h, &target.root)?;
@@ -1915,10 +1953,10 @@ unsafe fn walk_dir_chain(
             )
         }?;
         let dir_guard = CreationGuard::new(opened.handle, opened.created);
-        let mut dir_owner_verified = opened.used_fallback;
+        let mut dir_verified = opened.used_fallback;
         if opened.used_fallback {
-            for (anc_path, anc_h, _) in &ancestors[verified_count..] {
-                verify_handle_admin_owner(anc_h, true, anc_path)?;
+            for (anc_idx, (anc_path, anc_h, _)) in ancestors.iter().enumerate().skip(verified_count) {
+                verify_handle_admin_immutable_dir(anc_h, true, anc_idx == 0, anc_path)?;
             }
             verified_count = ancestors.len();
         }
@@ -1926,11 +1964,11 @@ unsafe fn walk_dir_chain(
 
         if require_admin_ancestors {
             if opened.created {
-                verify_handle_admin_owner(dir_guard.handle(), false, &comp_path)?;
-                dir_owner_verified = true;
-            } else if !dir_owner_verified {
-                verify_handle_admin_owner(dir_guard.handle(), true, &comp_path)?;
-                dir_owner_verified = true;
+                verify_handle_admin_immutable_dir(dir_guard.handle(), false, false, &comp_path)?;
+                dir_verified = true;
+            } else if !dir_verified {
+                verify_handle_admin_immutable_dir(dir_guard.handle(), true, false, &comp_path)?;
+                dir_verified = true;
             }
         }
 
@@ -1941,12 +1979,13 @@ unsafe fn walk_dir_chain(
                     format!("refusing reparse point / junction / symlink directory {comp_path}"),
                 ));
             }
-            if !dir_owner_verified {
-                verify_handle_admin_owner(dir_guard.handle(), true, &comp_path)?;
-                dir_owner_verified = true;
+            if !dir_verified {
+                verify_handle_admin_immutable_dir(dir_guard.handle(), true, false, &comp_path)?;
+                dir_verified = true;
             }
-            for (anc_path, anc_h, _) in &ancestors[verified_count..] {
-                verify_handle_admin_owner(anc_h, true, anc_path)?;
+            verify_handle_admin_only_write_dacl(dir_guard.handle(), true, &comp_path)?;
+            for (anc_idx, (anc_path, anc_h, _)) in ancestors.iter().enumerate().skip(verified_count) {
+                verify_handle_admin_immutable_dir(anc_h, true, anc_idx == 0, anc_path)?;
             }
             verified_count = ancestors.len();
 
@@ -1954,9 +1993,10 @@ unsafe fn walk_dir_chain(
             if let ParsedReparsePoint::Redirect(redirected) =
                 parse_reparse_data_buffer(&raw_buf, &target.root, &cur_comps)?
             {
-                // Drop pinned source handles before recursing so chained hops do not stack
-                // redundant ancestor pins; all source ancestors were already owner-verified.
-                drop(dir_guard);
+                // Retain the reparse point's non-`FILE_SHARE_DELETE` handle so the source-volume
+                // ancestor chain stays pinned across cross-volume redirects; earlier same-volume
+                // `ancestors` handles can be released because NTFS pins ancestors of any open handle.
+                prefix_pins.push(dir_guard.disarm());
                 drop(ancestors);
                 if is_last {
                     // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
@@ -1969,17 +2009,19 @@ unsafe fn walk_dir_chain(
                             require_admin_ancestors,
                             null(),
                             hops + 1,
+                            prefix_pins,
                         )
                     };
                 }
                 // SAFETY: Passing null `create_sd` with `create_missing = false` performs `FILE_OPEN` only.
-                let verified_target =
-                    unsafe { walk_dir_chain(&redirected, false, true, 0, require_admin_ancestors, null(), hops + 1) }?;
-                let canon_str = verified_target.canonical_path().to_str().ok_or_else(|| {
+                let (target_handle, target_canon) = unsafe {
+                    walk_dir_chain(&redirected, false, true, 0, require_admin_ancestors, null(), hops + 1, prefix_pins)
+                }?;
+                let canon_str = target_canon.to_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "resolved reparse target is not valid UTF-8")
                 })?;
                 let mut next_target = parse_win_local_abs_path(canon_str, true)?;
-                drop(verified_target);
+                drop(target_handle);
                 next_target.components.extend(target.components[idx + 1..].iter().cloned());
                 // SAFETY: Caller guarantees `create_sd` is null or a valid live `SECURITY_DESCRIPTOR`.
                 return unsafe {
@@ -1991,6 +2033,7 @@ unsafe fn walk_dir_chain(
                         require_admin_ancestors,
                         create_sd,
                         hops + 1,
+                        prefix_pins,
                     )
                 };
             }
@@ -2020,19 +2063,49 @@ unsafe fn walk_dir_chain(
         };
         cur_comps.push(comp.clone());
         ancestors.push((comp_path, dir_h, child_canon));
-        if dir_owner_verified {
+        if dir_verified {
             verified_count = ancestors.len();
         }
     }
 
     let (_, handle, canonical_path) = ancestors.pop().expect("volume root handle always present");
-    Ok(VerifiedDir { handle, canonical_path: PathBuf::from(canonical_path) })
+    Ok((handle, PathBuf::from(canonical_path)))
 }
 
-/// Walks `path` from the volume root downward, requiring every existing directory component to be
-/// owned by `LocalSystem`, `BUILTIN\Administrators`, or `NT SERVICE\TrustedInstaller`, and every
-/// newly created directory component to be created with `create_sd` and owned strictly by
-/// `LocalSystem` or `BUILTIN\Administrators`.
+/// # Safety
+///
+/// `create_sd` must be null or point to a valid, properly aligned Win32 `SECURITY_DESCRIPTOR`
+/// that remains live for the duration of the call.
+unsafe fn walk_verified_dir(
+    target: &WinLocalPath,
+    create_missing: bool,
+    allow_leaf_reparse: bool,
+    extra_leaf_access: u32,
+    require_admin_ancestors: bool,
+    create_sd: *const c_void,
+) -> io::Result<VerifiedDir> {
+    let mut prefix_pins = Vec::new();
+    // SAFETY: Caller guarantees `create_sd` is null or a valid live `SECURITY_DESCRIPTOR`.
+    let (handle, canonical_path) = unsafe {
+        walk_dir_chain(
+            target,
+            create_missing,
+            allow_leaf_reparse,
+            extra_leaf_access,
+            require_admin_ancestors,
+            create_sd,
+            0,
+            &mut prefix_pins,
+        )
+    }?;
+    Ok(VerifiedDir { handle, canonical_path, _prefix_pins: prefix_pins })
+}
+
+/// Walks `path` from the volume root downward on a persistent-ACL volume, requiring every existing
+/// directory component to be owned by `LocalSystem`, `BUILTIN\Administrators`, or
+/// `NT SERVICE\TrustedInstaller` without untrusted directory-mutation ACEs (and any followed
+/// reparse point to carry an admin-only write DACL), and every newly created directory component to
+/// be created with `create_sd` and owned strictly by `LocalSystem` or `BUILTIN\Administrators`.
 ///
 /// # Safety
 ///
@@ -2049,13 +2122,13 @@ pub unsafe fn open_verified_dir_strict_admin(
     let target = resolve_win_local_path(path, true, false)?;
     let sd = if create_missing { create_sd.cast_const() } else { null() };
     // SAFETY: Caller guarantees `create_sd` is null or a valid live `SECURITY_DESCRIPTOR`.
-    unsafe { walk_dir_chain(&target, create_missing, allow_leaf_reparse, extra_leaf_access, true, sd, 0) }
+    unsafe { walk_verified_dir(&target, create_missing, allow_leaf_reparse, extra_leaf_access, true, sd) }
 }
 
 pub fn open_verified_dir(path: &Path, create_missing: bool, allow_leaf_reparse: bool) -> io::Result<VerifiedDir> {
     let target = resolve_win_local_path(path, true, false)?;
     // SAFETY: Passing null `create_sd` uses default NT security inheritance.
-    unsafe { walk_dir_chain(&target, create_missing, allow_leaf_reparse, 0, false, null(), 0) }
+    unsafe { walk_verified_dir(&target, create_missing, allow_leaf_reparse, 0, false, null()) }
 }
 
 fn open_verified_parent_and_leaf_inner(
@@ -2068,7 +2141,7 @@ fn open_verified_parent_and_leaf_inner(
         io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no parent directory", path.display()))
     })?;
     // SAFETY: Passing null `create_sd` uses default NT security inheritance (and `FILE_OPEN` only when `!create_missing`).
-    let parent = unsafe { walk_dir_chain(&parsed, create_missing, true, 0, require_admin_ancestors, null(), 0) }?;
+    let parent = unsafe { walk_verified_dir(&parsed, create_missing, true, 0, require_admin_ancestors, null()) }?;
     Ok((parent, leaf))
 }
 
@@ -2253,9 +2326,13 @@ pub fn open_child_dir_pinned_in_dir_with_access(
         drop(handle);
         let (reopened_h, reopened_path) =
             reopen_verified_child_dir(parent.handle(), parent_str, leaf, extra_access, false, dir_id, &label)?;
-        return Ok(VerifiedDir { handle: reopened_h, canonical_path: PathBuf::from(reopened_path) });
+        return Ok(VerifiedDir {
+            handle: reopened_h,
+            canonical_path: PathBuf::from(reopened_path),
+            _prefix_pins: Vec::new(),
+        });
     }
-    Ok(VerifiedDir { handle, canonical_path: PathBuf::from(final_path) })
+    Ok(VerifiedDir { handle, canonical_path: PathBuf::from(final_path), _prefix_pins: Vec::new() })
 }
 
 pub fn open_child_dir_pinned_in_dir(parent: &VerifiedDir, leaf: &str, create_missing: bool) -> io::Result<VerifiedDir> {

@@ -68,6 +68,44 @@ pub trait UiBackend: Send + Sync {
     fn begin_shutdown(&self) {}
 }
 
+#[cfg(any(windows, test))]
+const MAX_CONCURRENT_BACKUP_TRIGGERS: usize = 4;
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct BackupTriggerSlots {
+    active: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+#[cfg(any(windows, test))]
+struct BackupTriggerGuard {
+    slots: std::sync::Arc<BackupTriggerSlots>,
+    source: String,
+}
+
+#[cfg(any(windows, test))]
+impl BackupTriggerSlots {
+    fn try_acquire(self: &std::sync::Arc<Self>, source: &str) -> Result<BackupTriggerGuard, String> {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        if active.contains(source) {
+            return Err(format!("backup trigger for '{source}' is already in progress"));
+        }
+        if active.len() >= MAX_CONCURRENT_BACKUP_TRIGGERS {
+            return Err("too many backup triggers in progress; wait a moment and retry".to_string());
+        }
+        active.insert(source.to_string());
+        Ok(BackupTriggerGuard { slots: std::sync::Arc::clone(self), source: source.to_string() })
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for BackupTriggerGuard {
+    fn drop(&mut self) {
+        let mut active = self.slots.active.lock().unwrap_or_else(|p| p.into_inner());
+        active.remove(&self.source);
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::mem::size_of;
@@ -89,23 +127,25 @@ mod win_impl {
     use strata_svc::win::{OwnedHandle, last_win32_error, open_process_token, to_wide, to_wide_os, win32_io_error};
     use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
-    use super::{ActionOutcome, DashboardSnapshot, ExportJobState, SnapshotOutcome, UiBackend};
+    use super::{ActionOutcome, BackupTriggerSlots, DashboardSnapshot, ExportJobState, SnapshotOutcome, UiBackend};
     use crate::state::{quote_win32_arg, validate_source_name, validate_target_dir};
     use crate::win::ComStaGuard;
 
     // Bounded synchronous wait for fast `strata reload` after UAC approval so the UI gets an immediate outcome.
-    const RELOAD_SYNC_WAIT_MS: u32 = 4_000;
+    const RELOAD_SYNC_WAIT: Duration = Duration::from_secs(4);
     // Cap concurrent snapshot queries well below `MAX_HTTP_CONNS = 8` so stalled server RPCs cannot starve `/api/state`.
     const MAX_CONCURRENT_SNAPSHOT_QUERIES: usize = 2;
-    const EXPORT_WATCH_POLL_MS: u32 = 100;
+    const WATCH_POLL_MS: u32 = 100;
     // Allow `pnputil`'s timeout plus driver-tree copy / startup headroom before detaching an elevated child watcher.
     const EXPORT_WATCH_TIMEOUT: Duration = Duration::from_secs(PNPUTIL_TIMEOUT.as_secs() + 120);
+    // Upper bound for detached elevated `strata backup` watchers; shutdown still cancels within `WATCH_POLL_MS`.
+    const BACKUP_WATCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
     // Keep tray exit well inside the WiX `util:CloseApplication` 5s `WM_CLOSE` budget.
     const EXPORT_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
@@ -220,7 +260,7 @@ mod win_impl {
             if rem.is_zero() {
                 return ProcessWait::TimedOut;
             }
-            let slice_ms = rem.as_millis().min(u128::from(EXPORT_WATCH_POLL_MS)) as u32;
+            let slice_ms = rem.as_millis().min(u128::from(WATCH_POLL_MS)) as u32;
             match wait_process_exit_code(handle, slice_ms.max(1)) {
                 ProcessWait::TimedOut => continue,
                 other => return other,
@@ -318,7 +358,8 @@ mod win_impl {
     pub struct WindowsBackend {
         elevated: bool,
         snapshot_sem: Arc<ConnSemaphore>,
-        export_cancel: Arc<AtomicBool>,
+        backup_slots: Arc<BackupTriggerSlots>,
+        shutdown: Arc<AtomicBool>,
         export_job: Arc<(Mutex<ExportJobSlot>, Condvar)>,
     }
 
@@ -327,7 +368,8 @@ mod win_impl {
             Self {
                 elevated: detect_process_elevation(),
                 snapshot_sem: ConnSemaphore::new(MAX_CONCURRENT_SNAPSHOT_QUERIES),
-                export_cancel: Arc::new(AtomicBool::new(false)),
+                backup_slots: Arc::new(BackupTriggerSlots::default()),
+                shutdown: Arc::new(AtomicBool::new(false)),
                 export_job: Arc::new((Mutex::new(ExportJobSlot::default()), Condvar::new())),
             }
         }
@@ -339,7 +381,7 @@ mod win_impl {
         fn begin_export_job(&self, target_dir: &str) -> Result<ExportJobGuard, ActionOutcome> {
             let prev_worker = {
                 let mut slot = self.export_job.0.lock().unwrap_or_else(|p| p.into_inner());
-                if slot.shutting_down || self.export_cancel.load(Ordering::Acquire) {
+                if slot.shutting_down || self.shutdown.load(Ordering::Acquire) {
                     return Err(ActionOutcome::Failed("application is shutting down".to_string()));
                 }
                 if slot.busy || slot.worker_active {
@@ -428,17 +470,27 @@ mod win_impl {
             if !validate_source_name(source) {
                 return ActionOutcome::Failed("invalid source name".to_string());
             }
+            if self.shutdown.load(Ordering::Acquire) {
+                return ActionOutcome::Failed("application is shutting down".to_string());
+            }
+            let guard = match self.backup_slots.try_acquire(source) {
+                Ok(guard) => guard,
+                Err(msg) => return ActionOutcome::Failed(msg),
+            };
             let source_owned = source.to_string();
             if self.elevated {
                 if !pipe_exists(ADMIN_PIPE_NAME) {
                     return ActionOutcome::Failed("MesaStrata service is not running".to_string());
                 }
-                std::thread::spawn(move || {
+                match std::thread::Builder::new().name("strata-ui-backup".to_string()).spawn(move || {
+                    let _guard = guard;
                     if let Err(e) = trigger_backup(&source_owned) {
                         log::warn!("backup trigger for '{source_owned}' failed: {e:#}");
                     }
-                });
-                return ActionOutcome::Accepted(format!("Backup started for '{source}'"));
+                }) {
+                    Ok(_) => return ActionOutcome::Accepted(format!("Backup started for '{source}'")),
+                    Err(e) => return ActionOutcome::Failed(format!("failed to start backup worker: {e}")),
+                }
             }
 
             let cli = match resolve_sibling_strata_cli() {
@@ -447,13 +499,17 @@ mod win_impl {
             };
             match shell_execute_elevated(&cli, &["backup", source], SW_HIDE) {
                 Ok(Some(handle)) => {
-                    std::thread::spawn(move || {
-                        let wait = wait_process_exit_code(&handle, INFINITE);
-                        if wait != ProcessWait::Exited(0) {
-                            log::warn!("elevated strata backup '{source_owned}' exited with {wait:?}");
+                    let shutdown = Arc::clone(&self.shutdown);
+                    match std::thread::Builder::new().name("strata-ui-backup".to_string()).spawn(move || {
+                        let _guard = guard;
+                        match wait_process_exit_code_bounded(&handle, BACKUP_WATCH_TIMEOUT, &shutdown) {
+                            ProcessWait::Exited(0) | ProcessWait::Cancelled => {}
+                            other => log::warn!("elevated strata backup '{source_owned}' ended with {other:?}"),
                         }
-                    });
-                    ActionOutcome::Accepted(format!("Elevated backup started for '{source}'"))
+                    }) {
+                        Ok(_) => ActionOutcome::Accepted(format!("Elevated backup started for '{source}'")),
+                        Err(e) => ActionOutcome::Failed(format!("failed to watch backup worker: {e}")),
+                    }
                 }
                 Ok(None) => ActionOutcome::Accepted(format!("Elevated backup started for '{source}'")),
                 Err(ShellExecError::Cancelled) => ActionOutcome::Cancelled,
@@ -475,7 +531,7 @@ mod win_impl {
                 Err(e) => return ActionOutcome::Failed(format!("{e:#}")),
             };
             match shell_execute_elevated(&cli, &["reload"], SW_HIDE) {
-                Ok(Some(handle)) => match wait_process_exit_code(&handle, RELOAD_SYNC_WAIT_MS) {
+                Ok(Some(handle)) => match wait_process_exit_code_bounded(&handle, RELOAD_SYNC_WAIT, &self.shutdown) {
                     ProcessWait::Exited(0) => ActionOutcome::Completed("Configuration reloaded".to_string()),
                     ProcessWait::Exited(code) => {
                         ActionOutcome::Failed(format!("strata reload exited with code {code}"))
@@ -513,7 +569,7 @@ mod win_impl {
                 if !guard.try_mark_running() {
                     return ActionOutcome::Cancelled;
                 }
-                let cancel = Arc::clone(&self.export_cancel);
+                let cancel = Arc::clone(&self.shutdown);
                 match std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
                     let result =
                         export_recovery_bundle(&config_path, Path::new(&target_owned), include_drivers, Some(&cancel));
@@ -574,7 +630,7 @@ mod win_impl {
                     if !guard.try_mark_running() {
                         return ActionOutcome::Cancelled;
                     }
-                    let cancel = Arc::clone(&self.export_cancel);
+                    let cancel = Arc::clone(&self.shutdown);
                     match std::thread::Builder::new().name("strata-ui-export".to_string()).spawn(move || {
                         let next = match wait_process_exit_code_bounded(&handle, EXPORT_WATCH_TIMEOUT, &cancel) {
                             ProcessWait::Exited(0) => ExportJobState::Done {
@@ -644,7 +700,7 @@ mod win_impl {
         }
 
         fn begin_shutdown(&self) {
-            self.export_cancel.store(true, Ordering::Release);
+            self.shutdown.store(true, Ordering::Release);
             let (lock, cv) = &*self.export_job;
             let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
             slot.shutting_down = true;
@@ -671,3 +727,26 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::WindowsBackend;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{BackupTriggerSlots, MAX_CONCURRENT_BACKUP_TRIGGERS};
+
+    #[test]
+    fn backup_trigger_slots_deduplicate_cap_and_release() {
+        let slots = Arc::new(BackupTriggerSlots::default());
+        let g0 = slots.try_acquire("src0").unwrap();
+        assert!(slots.try_acquire("src0").is_err(), "duplicate in-flight source must be rejected");
+
+        let mut guards = vec![g0];
+        for i in 1..MAX_CONCURRENT_BACKUP_TRIGGERS {
+            guards.push(slots.try_acquire(&format!("src{i}")).unwrap());
+        }
+        assert!(slots.try_acquire("overflow").is_err(), "global cap must reject concurrent trigger");
+
+        guards.remove(0);
+        assert!(slots.try_acquire("src0").is_ok(), "dropping guard must release slot for retry");
+    }
+}
