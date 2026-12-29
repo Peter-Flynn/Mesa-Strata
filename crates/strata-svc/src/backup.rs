@@ -177,6 +177,30 @@ impl<'a> ProgressTracker<'a> {
             self.emit_now();
         }
     }
+
+    fn tick_batcher<S: BlockWriteSink>(
+        &mut self,
+        stride: &mut u64,
+        batcher: &mut BlockWriteBatcher<'_, S>,
+        bytes_done: Option<u64>,
+        base: (u64, u64),
+    ) -> strata_blockio::Result<()> {
+        const PROGRESS_BLOCK_STRIDE: u64 = 64;
+        *stride += 1;
+        if *stride < PROGRESS_BLOCK_STRIDE {
+            return Ok(());
+        }
+        *stride = 0;
+        batcher.maybe_keepalive()?;
+        let st = batcher.stats();
+        if let Some(bytes) = bytes_done {
+            self.bytes_done = bytes;
+        }
+        self.blocks_sent = base.0.saturating_add(st.blocks_sent);
+        self.blocks_discarded = base.1.saturating_add(st.blocks_discarded);
+        self.emit_throttled();
+        Ok(())
+    }
 }
 
 pub trait ReadWrite: Read + Write {}
@@ -884,7 +908,6 @@ where
     D: Read + Write,
     S: ResyncSource,
 {
-    const PROGRESS_BLOCK_STRIDE: u64 = 64;
     // Coalesce L1 queries across dirty discard groups within one `MAX_CLIENT_HASH_RANGE`
     // (4,096-group = 4 GiB) window without over-fetching past the last dirty group in a span.
     const DISCARD_L1_MAX_GAP: u64 = MAX_CLIENT_HASH_RANGE as u64;
@@ -901,6 +924,7 @@ where
     let mut batcher = BlockWriteBatcher::new(&mut sink, block_size, n_blocks, checkpoint_bytes)?;
     let mut done_in_part = 0u64;
     let mut blocks_since_check = 0u64;
+    let base_counts = (base_sent, base_discarded);
 
     let is_discard_candidate = |blk: u64| -> bool {
         let blk_off = blk * bs;
@@ -942,16 +966,8 @@ where
                     batcher.push_discard(blk_off, blk_len)?;
                 }
                 done_in_part = done_in_part.saturating_add(blk_len);
-                blocks_since_check += 1;
-                if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
-                    blocks_since_check = 0;
-                    batcher.maybe_keepalive()?;
-                    let st = batcher.stats();
-                    tracker.bytes_done = base_bytes.saturating_add(done_in_part);
-                    tracker.blocks_sent = base_sent.saturating_add(st.blocks_sent);
-                    tracker.blocks_discarded = base_discarded.saturating_add(st.blocks_discarded);
-                    tracker.emit_throttled();
-                }
+                let done = base_bytes.saturating_add(done_in_part);
+                tracker.tick_batcher(&mut blocks_since_check, &mut batcher, Some(done), base_counts)?;
             }
         }
         batcher.maybe_keepalive()?;
@@ -978,16 +994,8 @@ where
         })?;
 
         done_in_part = done_in_part.saturating_add(blk_len as u64);
-        blocks_since_check += 1;
-        if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
-            blocks_since_check = 0;
-            batcher.maybe_keepalive()?;
-            let st = batcher.stats();
-            tracker.bytes_done = base_bytes.saturating_add(done_in_part);
-            tracker.blocks_sent = base_sent.saturating_add(st.blocks_sent);
-            tracker.blocks_discarded = base_discarded.saturating_add(st.blocks_discarded);
-            tracker.emit_throttled();
-        }
+        let done = base_bytes.saturating_add(done_in_part);
+        tracker.tick_batcher(&mut blocks_since_check, &mut batcher, Some(done), base_counts)?;
     }
 
     let stats = batcher.finish()?;
@@ -1474,7 +1482,6 @@ where
 {
     const SPARSE_L1_MAX_GAP: u64 = 64;
     const L0_MAX_GAP: u64 = 256;
-    const PROGRESS_BLOCK_STRIDE: u64 = 64;
 
     validate_block_geometry(logical_size, block_size)?;
     if logical_size == 0 {
@@ -1534,15 +1541,7 @@ where
                             let len = block_len(logical_size, block_size, blk) as u64;
                             batcher.push_discard(off, len)?;
                         }
-                        sparse_checked += 1;
-                        if sparse_checked >= PROGRESS_BLOCK_STRIDE {
-                            sparse_checked = 0;
-                            batcher.maybe_keepalive()?;
-                            let st = batcher.stats();
-                            tracker.blocks_sent = st.blocks_sent;
-                            tracker.blocks_discarded = st.blocks_discarded;
-                            tracker.emit_throttled();
-                        }
+                        tracker.tick_batcher(&mut sparse_checked, &mut batcher, None, (0, 0))?;
                     }
                     Ok(())
                 })?;
@@ -1612,16 +1611,7 @@ where
                             }
                         }
                         done_bytes = done_bytes.saturating_add(len as u64);
-                        blocks_since_check += 1;
-                        if blocks_since_check >= PROGRESS_BLOCK_STRIDE {
-                            blocks_since_check = 0;
-                            batcher.maybe_keepalive()?;
-                            let st = batcher.stats();
-                            tracker.bytes_done = done_bytes;
-                            tracker.blocks_sent = st.blocks_sent;
-                            tracker.blocks_discarded = st.blocks_discarded;
-                            tracker.emit_throttled();
-                        }
+                        tracker.tick_batcher(&mut blocks_since_check, &mut batcher, Some(done_bytes), (0, 0))?;
                     }
                     idx = run_end;
                 }
@@ -1823,6 +1813,26 @@ fn commit_volume_cbt_lease(
     })
 }
 
+#[cfg(any(windows, test))]
+fn commit_cbt_with_exclusions(
+    label: &str,
+    lease: crate::cbt_hub::CaptureLease,
+    logical_size: u64,
+    server_gen: u64,
+    snapshot: &str,
+    exclusions: Option<ExclusionSet>,
+) -> Option<(PersistedCbtState, Option<PersistedExclusionMap>)> {
+    let exclusions = exclusions.filter(|e| !e.is_empty());
+    let cbt = commit_volume_cbt_lease(label, lease, logical_size, server_gen, snapshot, exclusions.is_some())?;
+    let persisted_map = exclusions.filter(|_| !cbt.head_snapshot.is_empty()).map(|exclusions| PersistedExclusionMap {
+        head_snapshot: cbt.head_snapshot.clone(),
+        continuity_id: cbt.continuity_id,
+        logical_size,
+        exclusions,
+    });
+    Some((cbt, persisted_map))
+}
+
 #[cfg(windows)]
 mod win_backup {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1850,7 +1860,7 @@ mod win_backup {
 
     use super::{
         BlockBackupOutcome, ClientAuth, DynPipe, NetSession, PlannedPartitionBackup, ProgressCallback,
-        apply_exclusion_cbt_diff, build_volume_change_map, commit_volume_cbt_lease, emit_phase,
+        apply_exclusion_cbt_diff, build_volume_change_map, commit_cbt_with_exclusions, emit_phase,
         run_planned_block_backup, run_planned_disk_backup, run_planned_file_backup,
     };
     use crate::bitmap::BlockMask;
@@ -1859,7 +1869,7 @@ mod win_backup {
         DiskSelector, SourceTarget, SvcConfig, normalize_volume, parse_disk_selector, volume_drive_letter,
     };
     use crate::daemon::PersistedFileIdentity;
-    use crate::exclusions::{ExclusionMapKey, ExclusionSet, PersistedExclusionMap};
+    use crate::exclusions::{ExclusionMapKey, ExclusionSet};
     use crate::file_cbt::{
         FileDirtyPlan, PersistedExtentMap, RetrievalExtents, build_allocated_file_mask,
         intersect_extents_with_dirty_bitmap,
@@ -2071,25 +2081,108 @@ mod win_backup {
         }
     }
 
-    enum VolumeBackupReader {
+    enum BlockBackupReader {
         Vss(iocp_reader::IocpVolumeReader),
         LockedVolume(LockedVolumeSliceReader),
+        RawDisk(RawDiskSliceReader),
     }
 
-    impl ResyncSource for VolumeBackupReader {
+    impl ResyncSource for BlockBackupReader {
         fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
             match self {
-                VolumeBackupReader::Vss(r) => r.is_zero_range(offset, len),
-                VolumeBackupReader::LockedVolume(_) => Ok(false),
+                BlockBackupReader::Vss(r) => r.is_zero_range(offset, len),
+                BlockBackupReader::LockedVolume(_) | BlockBackupReader::RawDisk(_) => Ok(false),
             }
         }
 
         fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
             match self {
-                VolumeBackupReader::Vss(r) => r.read_at(offset, buf),
-                VolumeBackupReader::LockedVolume(r) => r.read_at(offset, buf),
+                BlockBackupReader::Vss(r) => r.read_at(offset, buf),
+                BlockBackupReader::LockedVolume(r) => r.read_at(offset, buf),
+                BlockBackupReader::RawDisk(r) => r.read_at(offset, buf),
             }
         }
+    }
+
+    enum VssPlanMode<'a, 'p> {
+        Volume { source_name: &'a str, progress: Option<ProgressCallback<'p>> },
+        DiskPartition { source_name: &'a str, part_name: &'a str, expected_len: u64 },
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_vss_volume(
+        cfg: &SvcConfig,
+        src: &crate::config::SourceConfig,
+        snap_dev: &str,
+        vol_guid: &str,
+        drive_letter: Option<char>,
+        lease: Option<&crate::cbt_hub::CaptureLease>,
+        prev_cbt: Option<&PersistedCbtState>,
+        cancel: &AtomicBool,
+        mode: VssPlanMode<'_, '_>,
+    ) -> anyhow::Result<(u64, iocp_reader::OpenedVolumeLayout, ChangeMap, ExclusionSet)> {
+        let block_size = src.resolved_block_size();
+        let (mut layout, cbt_label, excl_label, excl_key, cancel_kind, warn_non_ntfs) = match mode {
+            VssPlanMode::Volume { source_name, progress } => {
+                let layout = iocp_reader::query_volume_layout(snap_dev, block_size)?;
+                emit_phase(progress, BackupPhase::Scanning, 0, layout.geometry().logical_size, None);
+                let label = format!("source {source_name}");
+                (layout, label.clone(), label, ExclusionMapKey::Volume { source: source_name }, "volume", true)
+            }
+            VssPlanMode::DiskPartition { source_name, part_name, expected_len } => {
+                let layout = iocp_reader::query_volume_layout(snap_dev, block_size)
+                    .with_context(|| format!("querying VSS volume layout for partition {part_name}"))?;
+                let logical_size = layout.geometry().logical_size;
+                ensure!(
+                    logical_size == expected_len,
+                    "partition {part_name} VSS volume size {logical_size} != layout partition length {expected_len}"
+                );
+                (
+                    layout,
+                    format!("partition {part_name}"),
+                    format!("disk {source_name} partition {part_name}"),
+                    ExclusionMapKey::DiskPartition { source: source_name, part: part_name },
+                    "disk",
+                    false,
+                )
+            }
+        };
+        let geom = layout.geometry();
+        let check_cancel = || -> anyhow::Result<()> {
+            ensure!(!cancel.load(Ordering::Acquire), "{cancel_kind} backup cancelled");
+            Ok(())
+        };
+        check_cancel()?;
+        let exclusions = if geom.is_ntfs {
+            exclusions_win::collect_volume_exclusions(
+                snap_dev,
+                vol_guid,
+                drive_letter,
+                geom.bytes_per_cluster,
+                geom.logical_size,
+                &src.exclude_globs,
+                cancel,
+            )?
+        } else {
+            if warn_non_ntfs && !src.exclude_globs.is_empty() {
+                log::warn!("{cbt_label}: skipping cluster-level exclusions on non-NTFS volume");
+            }
+            ExclusionSet::empty()
+        };
+        check_cancel()?;
+        let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
+        let mut change_map = build_volume_change_map(&cbt_label, lease, allocated, geom.logical_size, block_size);
+        apply_exclusion_cbt_diff(
+            &excl_label,
+            &cfg.state_dir,
+            excl_key,
+            prev_cbt,
+            &exclusions,
+            geom.logical_size,
+            block_size,
+            &mut change_map,
+        );
+        Ok((geom.logical_size, layout, change_map, exclusions))
     }
 
     enum PreparedVolumeSource {
@@ -2139,12 +2232,12 @@ mod win_backup {
                             reader_exclusions,
                             cancel,
                         )?;
-                        Ok(VolumeBackupReader::Vss(reader))
+                        Ok(BlockBackupReader::Vss(reader))
                     }
                     PreparedVolumeSource::LockedVolume { volume_guid, logical_size } => {
                         let reader = LockedVolumeSliceReader::open(&volume_guid, logical_size, cancel)
                             .map_err(LockedVolumeOpenError::into_error)?;
-                        Ok(VolumeBackupReader::LockedVolume(reader))
+                        Ok(BlockBackupReader::LockedVolume(reader))
                     }
                 },
             )
@@ -2238,46 +2331,18 @@ mod win_backup {
         check_cancel()?;
         emit_phase(progress, BackupPhase::Scanning, 0, 0, None);
         let (logical_size, source, change_map, exclusions) = if let Some(snap) = snapshot.as_ref() {
-            let mut layout = iocp_reader::query_volume_layout(snap.device_object(), block_size)?;
-            let geom = layout.geometry();
-            emit_phase(progress, BackupPhase::Scanning, 0, geom.logical_size, None);
-            check_cancel()?;
-            let exclusions = if geom.is_ntfs {
-                exclusions_win::collect_volume_exclusions(
-                    snap.device_object(),
-                    &check.volume_guid,
-                    drive_letter,
-                    geom.bytes_per_cluster,
-                    geom.logical_size,
-                    &src.exclude_globs,
-                    cancel,
-                )?
-            } else {
-                if !src.exclude_globs.is_empty() {
-                    log::warn!("source {source_name}: skipping cluster-level exclusions on non-NTFS volume");
-                }
-                ExclusionSet::empty()
-            };
-            check_cancel()?;
-            let allocated = layout.take_allocated_mask().context("volume layout missing allocated mask")?;
-            let mut change_map = build_volume_change_map(
-                &format!("source {source_name}"),
+            let (logical_size, layout, change_map, exclusions) = plan_vss_volume(
+                cfg,
+                src,
+                snap.device_object(),
+                &check.volume_guid,
+                drive_letter,
                 lease.as_ref(),
-                allocated,
-                geom.logical_size,
-                block_size,
-            );
-            apply_exclusion_cbt_diff(
-                &format!("source {source_name}"),
-                &cfg.state_dir,
-                ExclusionMapKey::Volume { source: source_name },
                 prev_cbt.as_ref(),
-                &exclusions,
-                geom.logical_size,
-                block_size,
-                &mut change_map,
-            );
-            (geom.logical_size, PreparedVolumeSource::Vss(layout), change_map, exclusions)
+                cancel,
+                VssPlanMode::Volume { source_name, progress },
+            )?;
+            (logical_size, PreparedVolumeSource::Vss(layout), change_map, exclusions)
         } else {
             let dev_path = check.volume_guid.trim_end_matches('\\');
             let probe_handle = open_device(dev_path, 0, FILE_SHARE_ALL, 0)
@@ -2299,8 +2364,7 @@ mod win_backup {
             )
         };
         let expected_cbt = if change_map.full_resync { None } else { prev_cbt };
-        let has_exclusions = !exclusions.is_empty();
-        let persisted_exclusions = (lease.is_some() && has_exclusions).then(|| exclusions.clone());
+        let persisted_exclusions = (lease.is_some() && !exclusions.is_empty()).then(|| exclusions.clone());
 
         let prepared = PreparedVolumeBackup {
             source_name: source_name.to_string(),
@@ -2319,25 +2383,18 @@ mod win_backup {
             run_transfer(prepared)?
         };
 
-        outcome.cbt_state = lease.and_then(|l| {
-            commit_volume_cbt_lease(
+        if let Some(l) = lease
+            && let Some((cbt_st, excl_map)) = commit_cbt_with_exclusions(
                 &format!("source {source_name}"),
                 l,
                 logical_size,
                 outcome.server_gen,
                 &outcome.snapshot,
-                has_exclusions,
+                persisted_exclusions,
             )
-        });
-        if let (Some(cbt_st), Some(exclusions)) = (&outcome.cbt_state, persisted_exclusions)
-            && !cbt_st.head_snapshot.is_empty()
         {
-            outcome.volume_exclusions = Some(PersistedExclusionMap {
-                head_snapshot: cbt_st.head_snapshot.clone(),
-                continuity_id: cbt_st.continuity_id,
-                logical_size,
-                exclusions,
-            });
+            outcome.cbt_state = Some(cbt_st);
+            outcome.volume_exclusions = excl_map;
         }
 
         // Non-cancellable completion so VSS writers receive `BackupComplete` after commit; any
@@ -2672,29 +2729,6 @@ mod win_backup {
         }
     }
 
-    enum DiskPartReader {
-        Vss(iocp_reader::IocpVolumeReader),
-        LockedVolume(LockedVolumeSliceReader),
-        RawDisk(RawDiskSliceReader),
-    }
-
-    impl ResyncSource for DiskPartReader {
-        fn is_zero_range(&mut self, offset: u64, len: u64) -> strata_blockio::Result<bool> {
-            match self {
-                DiskPartReader::Vss(r) => r.is_zero_range(offset, len),
-                DiskPartReader::LockedVolume(_) | DiskPartReader::RawDisk(_) => Ok(false),
-            }
-        }
-
-        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> strata_blockio::Result<()> {
-            match self {
-                DiskPartReader::Vss(r) => r.read_at(offset, buf),
-                DiskPartReader::LockedVolume(r) => r.read_at(offset, buf),
-                DiskPartReader::RawDisk(r) => r.read_at(offset, buf),
-            }
-        }
-    }
-
     enum PreparedPartSource {
         Vss(iocp_reader::OpenedVolumeLayout),
         VolumeLockOrRaw { volume_guid: String, disk_number: u32, start_offset: u64, length_bytes: u64 },
@@ -2743,7 +2777,7 @@ mod win_backup {
                                 reader_exclusions,
                                 Arc::clone(&cancel),
                             )?;
-                            Ok(DiskPartReader::Vss(reader))
+                            Ok(BlockBackupReader::Vss(reader))
                         }
                         PreparedPartSource::VolumeLockOrRaw {
                             volume_guid,
@@ -2751,7 +2785,7 @@ mod win_backup {
                             start_offset,
                             length_bytes,
                         } => match LockedVolumeSliceReader::open(&volume_guid, length_bytes, Arc::clone(&cancel)) {
-                            Ok(r) => Ok(DiskPartReader::LockedVolume(r)),
+                            Ok(r) => Ok(BlockBackupReader::LockedVolume(r)),
                             Err(LockedVolumeOpenError::Fatal(e)) => Err(e),
                             Err(LockedVolumeOpenError::Fallback(e)) => {
                                 if cancel.load(Ordering::Acquire) {
@@ -2760,7 +2794,7 @@ mod win_backup {
                                 log::warn!(
                                     "partition {part_name}: locked volume open/lock failed ({e:#}); falling back to raw physical disk read"
                                 );
-                                Ok(DiskPartReader::RawDisk(RawDiskSliceReader::open(
+                                Ok(BlockBackupReader::RawDisk(RawDiskSliceReader::open(
                                     disk_number,
                                     start_offset,
                                     length_bytes,
@@ -2769,7 +2803,7 @@ mod win_backup {
                             }
                         },
                         PreparedPartSource::RawDiskSlice { disk_number, start_offset, length_bytes } => {
-                            Ok(DiskPartReader::RawDisk(RawDiskSliceReader::open(
+                            Ok(BlockBackupReader::RawDisk(RawDiskSliceReader::open(
                                 disk_number,
                                 start_offset,
                                 length_bytes,
@@ -2895,54 +2929,28 @@ mod win_backup {
             if let Some(vol_guid) = part.backup_volume_guid.as_deref()
                 && let Some(snap_dev) = vss_snap.as_ref().and_then(|s| s.device_object_for(vol_guid))
             {
-                let mut vol_layout = iocp_reader::query_volume_layout(snap_dev, block_size)
-                    .with_context(|| format!("querying VSS volume layout for partition {}", part.part_name))?;
-                let geom = vol_layout.geometry();
-                ensure!(
-                    geom.logical_size == part.length_bytes,
-                    "partition {} VSS volume size {} != layout partition length {}",
-                    part.part_name,
-                    geom.logical_size,
-                    part.length_bytes
-                );
-                part_lengths.insert(part.part_name.clone(), part.length_bytes);
                 let drive_letter =
                     probed.volumes.iter().find(|v| v.volume_guid.eq_ignore_ascii_case(vol_guid)).and_then(|v| {
                         v.mount_points
                             .iter()
                             .find_map(|mp| normalize_volume(mp).ok().and_then(|n| volume_drive_letter(&n)))
                     });
-                let exclusions = if geom.is_ntfs {
-                    exclusions_win::collect_volume_exclusions(
-                        snap_dev,
-                        vol_guid,
-                        drive_letter,
-                        geom.bytes_per_cluster,
-                        geom.logical_size,
-                        &src.exclude_globs,
-                        cancel,
-                    )?
-                } else {
-                    ExclusionSet::empty()
-                };
-                let allocated = vol_layout.take_allocated_mask().context("volume layout missing allocated mask")?;
-                let mut change_map = build_volume_change_map(
-                    &format!("partition {}", part.part_name),
+                let (_, vol_layout, change_map, exclusions) = plan_vss_volume(
+                    cfg,
+                    src,
+                    snap_dev,
+                    vol_guid,
+                    drive_letter,
                     part_leases.get(&part.part_name),
-                    allocated,
-                    geom.logical_size,
-                    block_size,
-                );
-                apply_exclusion_cbt_diff(
-                    &format!("disk {source_name} partition {}", part.part_name),
-                    &cfg.state_dir,
-                    ExclusionMapKey::DiskPartition { source: source_name, part: &part.part_name },
                     prev_partition_cbt.get(&part.part_name),
-                    &exclusions,
-                    geom.logical_size,
-                    block_size,
-                    &mut change_map,
-                );
+                    cancel,
+                    VssPlanMode::DiskPartition {
+                        source_name,
+                        part_name: &part.part_name,
+                        expected_len: part.length_bytes,
+                    },
+                )?;
+                part_lengths.insert(part.part_name.clone(), part.length_bytes);
                 if part_leases.contains_key(&part.part_name) && !exclusions.is_empty() {
                     part_exclusions.insert(part.part_name.clone(), exclusions.clone());
                 }
@@ -3015,28 +3023,16 @@ mod win_backup {
                 );
                 continue;
             };
-            let excl = part_exclusions.remove(&part_name);
-            let has_exclusions = excl.is_some();
-            if let Some(cbt) = commit_volume_cbt_lease(
+            if let Some((cbt, excl_map)) = commit_cbt_with_exclusions(
                 &format!("disk {source_name} partition {part_name}"),
                 lease,
                 expected_size,
                 outcome.server_gen,
                 &outcome.snapshot,
-                has_exclusions,
+                part_exclusions.remove(&part_name),
             ) {
-                if let Some(exclusions) = excl
-                    && !cbt.head_snapshot.is_empty()
-                {
-                    committed_exclusions.insert(
-                        part_name.clone(),
-                        PersistedExclusionMap {
-                            head_snapshot: cbt.head_snapshot.clone(),
-                            continuity_id: cbt.continuity_id,
-                            logical_size: expected_size,
-                            exclusions,
-                        },
-                    );
+                if let Some(excl_map) = excl_map {
+                    committed_exclusions.insert(part_name.clone(), excl_map);
                 }
                 committed_cbt.insert(part_name, cbt);
             }
@@ -4344,14 +4340,27 @@ mod tests {
                 .full_resync
         );
         assert!(
-            super::commit_volume_cbt_lease("data", lease1, 8 * u64::from(bs), 1, "strata-test-g1", false).is_none()
+            super::commit_cbt_with_exclusions("data", lease1, 8 * u64::from(bs), 1, "strata-test-g1", None).is_none()
         );
 
         let lease2 = hub.prepare_epoch_capture(vol, sub.clone(), meta(2, 8), None, None);
         assert!(lease2.full_resync());
-        let cbt2 =
-            super::commit_volume_cbt_lease("data", lease2, 8 * u64::from(bs), 2, "strata-test-g2", true).unwrap();
+        let excl2 = ExclusionSet::from_ranges(std::iter::once(0..u64::from(bs)), 8 * u64::from(bs));
+        let (cbt2, map2) = super::commit_cbt_with_exclusions(
+            "data",
+            lease2,
+            8 * u64::from(bs),
+            2,
+            "strata-test-g2",
+            Some(excl2.clone()),
+        )
+        .unwrap();
         assert_eq!((cbt2.server_gen, cbt2.next_epoch_id, cbt2.has_exclusions), (2, 3, true));
+        let map2 = map2.expect("non-empty exclusions with head_snapshot must produce PersistedExclusionMap");
+        assert_eq!(map2.head_snapshot, "strata-test-g2");
+        assert_eq!(map2.continuity_id, cbt2.continuity_id);
+        assert_eq!(map2.logical_size, 8 * u64::from(bs));
+        assert_eq!(map2.exclusions, excl2);
 
         let mut dirty = BlockMask::empty(8);
         dirty.set(1);
@@ -4366,11 +4375,22 @@ mod tests {
                 .full_resync
         );
         assert!(
-            super::commit_volume_cbt_lease("data", lease3, 12 * u64::from(bs), 3, "strata-test-g3", false).is_none()
+            super::commit_cbt_with_exclusions("data", lease3, 12 * u64::from(bs), 3, "strata-test-g3", None).is_none()
         );
 
         let lease4 = hub.prepare_epoch_capture(vol, sub, meta(4, 12), Some(BlockMask::empty(12)), None);
         assert!(lease4.full_resync());
+        let (cbt4, map4) = super::commit_cbt_with_exclusions(
+            "data",
+            lease4,
+            12 * u64::from(bs),
+            4,
+            "strata-test-g4",
+            Some(ExclusionSet::empty()),
+        )
+        .unwrap();
+        assert_eq!((cbt4.server_gen, cbt4.next_epoch_id, cbt4.has_exclusions), (4, 5, false));
+        assert!(map4.is_none());
     }
 
     #[test]

@@ -32,8 +32,9 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetSidIdentifierAuthority, GetSidSubAuthority,
     GetSidSubAuthorityCount, GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid, IsWellKnownSid, LUID_AND_ATTRIBUTES,
     LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSID, SE_PRIVILEGE_ENABLED, SECURITY_NT_AUTHORITY,
-    SECURITY_QUALITY_OF_SERVICE, SECURITY_STATIC_TRACKING, SecurityAnonymous, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
+    SECURITY_QUALITY_OF_SERVICE, SECURITY_STATIC_TRACKING, SecurityAnonymous, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
+    TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenElevationType,
+    TokenIsAppContainer, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -881,6 +882,89 @@ unsafe fn is_trusted_installer_sid(sid: PSID) -> bool {
     true
 }
 
+pub fn query_token_info_aligned(
+    token: &OwnedHandle,
+    class: TOKEN_INFORMATION_CLASS,
+    min_bytes: usize,
+    max_bytes: usize,
+    label: &str,
+) -> io::Result<Vec<u64>> {
+    let mut needed = 0u32;
+    // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
+    let ok = unsafe { GetTokenInformation(token.as_raw(), class, null_mut(), 0, &mut needed) };
+    if ok != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GetTokenInformation({label}) unexpectedly succeeded with zero-length buffer"),
+        ));
+    }
+    let err = last_win32_error();
+    if err != ERROR_INSUFFICIENT_BUFFER {
+        return Err(win32_io_error(err));
+    }
+    let needed_usize = needed as usize;
+    if needed_usize < min_bytes || needed_usize > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GetTokenInformation({label}) buffer size {needed} out of bounds"),
+        ));
+    }
+
+    let mut buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
+    let buf_bytes = u32::try_from(buf.len() * size_of::<u64>()).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("GetTokenInformation({label}) buffer size overflow"))
+    })?;
+    let mut ret_len = 0u32;
+    // SAFETY: `token` is open with `TOKEN_QUERY` and `buf` is 8-byte aligned and writable for `buf_bytes`.
+    if unsafe { GetTokenInformation(token.as_raw(), class, buf.as_mut_ptr().cast(), buf_bytes, &mut ret_len) } == 0 {
+        return Err(last_os_error());
+    }
+    if (ret_len as usize) < min_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GetTokenInformation({label}) returned truncated size {ret_len}"),
+        ));
+    }
+    Ok(buf)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenDwordClass {
+    SessionId,
+    ElevationType,
+    IsElevated,
+    IsAppContainer,
+}
+
+pub fn query_token_dword(token: &OwnedHandle, class: TokenDwordClass) -> io::Result<u32> {
+    const _: () = assert!(size_of::<TOKEN_ELEVATION>() == size_of::<u32>());
+    const _: () = assert!(offset_of!(TOKEN_ELEVATION, TokenIsElevated) == 0);
+    const _: () = assert!(size_of::<TOKEN_ELEVATION_TYPE>() == size_of::<u32>());
+
+    let (info_class, label) = match class {
+        TokenDwordClass::SessionId => (TokenSessionId, "TokenSessionId"),
+        TokenDwordClass::ElevationType => (TokenElevationType, "TokenElevationType"),
+        TokenDwordClass::IsElevated => (TokenElevation, "TokenElevation"),
+        TokenDwordClass::IsAppContainer => (TokenIsAppContainer, "TokenIsAppContainer"),
+    };
+    let mut val = 0u32;
+    let mut ret_len = 0u32;
+    // SAFETY: `token` is open with `TOKEN_QUERY`; each `TokenDwordClass` variant writes one 4-byte DWORD/enum.
+    if unsafe {
+        GetTokenInformation(token.as_raw(), info_class, (&raw mut val).cast(), size_of::<u32>() as u32, &mut ret_len)
+    } == 0
+    {
+        return Err(last_os_error());
+    }
+    if ret_len != size_of::<u32>() as u32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("GetTokenInformation({label}) returned unexpected size {ret_len}"),
+        ));
+    }
+    Ok(val)
+}
+
 pub struct TokenUserSid {
     // 8-byte aligned backing storage for `TOKEN_USER` and its trailing SID.
     buf: Vec<u64>,
@@ -889,44 +973,8 @@ pub struct TokenUserSid {
 impl TokenUserSid {
     pub fn query(token: &OwnedHandle) -> io::Result<Self> {
         const _: () = assert!(align_of::<TOKEN_USER>() <= align_of::<u64>());
-
-        let mut needed = 0u32;
-        // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
-        let ok = unsafe { GetTokenInformation(token.as_raw(), TokenUser, null_mut(), 0, &mut needed) };
-        if ok != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "GetTokenInformation(TokenUser) unexpectedly succeeded with zero-length buffer",
-            ));
-        }
-        let err = last_win32_error();
-        if err != ERROR_INSUFFICIENT_BUFFER {
-            return Err(win32_io_error(err));
-        }
-        let needed_usize = needed as usize;
-        if needed_usize < size_of::<TOKEN_USER>() || needed_usize > MAX_TOKEN_USER_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("TokenUser buffer size {needed} out of bounds"),
-            ));
-        }
-
-        let mut buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
-        let buf_bytes = buf.len() * size_of::<u64>();
-        let mut ret_len = 0u32;
-        // SAFETY: `token` is open with `TOKEN_QUERY` and `buf` is 8-byte aligned and writable for `buf_bytes`.
-        if unsafe {
-            GetTokenInformation(token.as_raw(), TokenUser, buf.as_mut_ptr().cast(), buf_bytes as u32, &mut ret_len)
-        } == 0
-        {
-            return Err(last_os_error());
-        }
-        if (ret_len as usize) < size_of::<TOKEN_USER>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("GetTokenInformation(TokenUser) returned truncated size {ret_len}"),
-            ));
-        }
+        let buf =
+            query_token_info_aligned(token, TokenUser, size_of::<TOKEN_USER>(), MAX_TOKEN_USER_BYTES, "TokenUser")?;
         let user = Self { buf };
         let sid = user.sid();
         if sid.is_null() {

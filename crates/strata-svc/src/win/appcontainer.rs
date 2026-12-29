@@ -23,9 +23,9 @@ use strata_proto::session::Compression;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
-    FreeSid, GetTokenInformation, ImpersonateLoggedOnUser, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
-    PSID, RevertToSelf, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY,
-    TokenIsAppContainer, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid,
+    FreeSid, ImpersonateLoggedOnUser, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, LogonUserW, PSID, RevertToSelf,
+    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, WinCapabilityInternetClientSid,
+    WinCapabilityPrivateNetworkClientServerSid,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::{
@@ -46,8 +46,8 @@ use windows_sys::core::{HRESULT, w};
 use crate::backup::{ClientAuth, DynPipe, NetSession};
 use crate::win::pipe::{PipeEnd, create_session_pipe_pair};
 use crate::win::{
-    OwnedHandle, WellKnownSid, format_hresult, last_os_error, last_win32_error, open_process_token,
-    resolve_svc_exe_path, system_windows_directory, to_wide_os,
+    OwnedHandle, TokenDwordClass, WellKnownSid, format_hresult, last_os_error, last_win32_error, open_process_token,
+    query_token_dword, resolve_svc_exe_path, system_windows_directory, to_wide_os,
 };
 
 const CTL_PIPE_BUF_BYTES: u32 = 64 * 1024;
@@ -259,21 +259,8 @@ fn create_sandbox_job() -> anyhow::Result<OwnedHandle> {
 fn verify_suspended_child(process: &OwnedHandle, job: &OwnedHandle) -> anyhow::Result<()> {
     let token = open_process_token(Some(process), TOKEN_QUERY).context("OpenProcessToken(net-child)")?;
 
-    let mut is_appcontainer = 0u32;
-    let mut ret_len = 0u32;
-    // SAFETY: `TokenIsAppContainer` writes a `u32` (DWORD) flag.
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw(),
-            TokenIsAppContainer,
-            (&raw mut is_appcontainer).cast(),
-            size_of::<u32>() as u32,
-            &mut ret_len,
-        )
-    } == 0
-    {
-        return Err(last_os_error()).context("GetTokenInformation(TokenIsAppContainer)");
-    }
+    let is_appcontainer = query_token_dword(&token, TokenDwordClass::IsAppContainer)
+        .context("GetTokenInformation(TokenIsAppContainer)")?;
     if is_appcontainer == 0 {
         bail!("fail-closed sandbox check failed: net-child token has TokenIsAppContainer == 0");
     }

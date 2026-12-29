@@ -6,7 +6,7 @@
 //! status poller.
 
 use std::cell::RefCell;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::ptr::{from_ref, null, null_mut};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,16 +17,17 @@ use anyhow::{Context, anyhow, bail};
 use strata_proto::local::ConnSemaphore;
 use strata_svc::ipc::SourceRunState;
 use strata_svc::win::{
-    OwnedHandle, ProcThreadAttrList, SecurityDescriptor, TokenUserSid, is_win32_error, last_os_error, last_win32_error,
-    open_process_token, system_windows_directory, to_wide, verify_handle_admin_owner, win32_io_error,
+    OwnedHandle, ProcThreadAttrList, SecurityDescriptor, TokenDwordClass, TokenUserSid, is_win32_error, last_os_error,
+    last_win32_error, open_process_token, query_token_dword, query_token_info_aligned, system_windows_directory,
+    to_wide, verify_handle_admin_owner, win32_io_error,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Security::{
-    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-    SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_ELEVATION_TYPE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevationType,
-    TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel, TokenSessionId,
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, IsValidSid,
+    SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_ELEVATION_TYPE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -283,84 +284,25 @@ fn query_process_image_path(proc_handle: &OwnedHandle) -> anyhow::Result<String>
 }
 
 fn token_session_id(token: &OwnedHandle) -> anyhow::Result<u32> {
-    let mut session_id = 0u32;
-    let mut ret_len = 0u32;
-    // SAFETY: `token` is open with `TOKEN_QUERY`; `TokenSessionId` writes a single `u32`.
-    let ok = unsafe {
-        GetTokenInformation(
-            token.as_raw(),
-            TokenSessionId,
-            (&raw mut session_id).cast(),
-            size_of::<u32>() as u32,
-            &mut ret_len,
-        )
-    };
-    if ok == 0 {
-        return Err(last_os_error()).context("GetTokenInformation(TokenSessionId)");
-    }
-    if ret_len != size_of::<u32>() as u32 {
-        bail!("GetTokenInformation(TokenSessionId) returned unexpected size {ret_len}");
-    }
-    Ok(session_id)
+    query_token_dword(token, TokenDwordClass::SessionId).context("GetTokenInformation(TokenSessionId)")
 }
 
 fn token_elevation_type(token: &OwnedHandle) -> anyhow::Result<TOKEN_ELEVATION_TYPE> {
-    let mut elevation_type: TOKEN_ELEVATION_TYPE = 0;
-    let mut ret_len = 0u32;
-    // SAFETY: `token` is open with `TOKEN_QUERY`; `TokenElevationType` writes a single `TOKEN_ELEVATION_TYPE`.
-    let ok = unsafe {
-        GetTokenInformation(
-            token.as_raw(),
-            TokenElevationType,
-            (&raw mut elevation_type).cast(),
-            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
-            &mut ret_len,
-        )
-    };
-    if ok == 0 {
-        return Err(last_os_error()).context("GetTokenInformation(TokenElevationType)");
-    }
-    if ret_len != size_of::<TOKEN_ELEVATION_TYPE>() as u32 {
-        bail!("GetTokenInformation(TokenElevationType) returned unexpected size {ret_len}");
-    }
-    Ok(elevation_type)
+    query_token_dword(token, TokenDwordClass::ElevationType)
+        .map(|v| v as TOKEN_ELEVATION_TYPE)
+        .context("GetTokenInformation(TokenElevationType)")
 }
 
 fn token_integrity_rid(token: &OwnedHandle) -> anyhow::Result<u32> {
-    let mut needed = 0u32;
-    // SAFETY: `token` is open with `TOKEN_QUERY`; sizing query passes null buffer with length 0.
-    let ok = unsafe { GetTokenInformation(token.as_raw(), TokenIntegrityLevel, null_mut(), 0, &mut needed) };
-    if ok != 0 {
-        bail!("GetTokenInformation(TokenIntegrityLevel) unexpectedly succeeded with zero-length buffer");
-    }
-    let err = last_win32_error();
-    if err != ERROR_INSUFFICIENT_BUFFER {
-        return Err(win32_io_error(err)).context("GetTokenInformation(TokenIntegrityLevel, size)");
-    }
-    let needed_usize = needed as usize;
-    if needed_usize < size_of::<TOKEN_MANDATORY_LABEL>() || needed_usize > MAX_TOKEN_INFO_BYTES {
-        bail!("GetTokenInformation(TokenIntegrityLevel) size {needed} out of bounds");
-    }
-
-    let mut buf = vec![0u64; needed_usize.div_ceil(size_of::<u64>())];
-    let buf_bytes = buf.len() * size_of::<u64>();
-    let mut ret_len = 0u32;
-    // SAFETY: `token` is open with `TOKEN_QUERY` and `buf` is 8-byte aligned and writable for `buf_bytes`.
-    let ok = unsafe {
-        GetTokenInformation(
-            token.as_raw(),
-            TokenIntegrityLevel,
-            buf.as_mut_ptr().cast(),
-            buf_bytes as u32,
-            &mut ret_len,
-        )
-    };
-    if ok == 0 {
-        return Err(last_os_error()).context("GetTokenInformation(TokenIntegrityLevel)");
-    }
-    if (ret_len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
-        bail!("GetTokenInformation(TokenIntegrityLevel) returned truncated payload ({ret_len} bytes)");
-    }
+    const _: () = assert!(align_of::<TOKEN_MANDATORY_LABEL>() <= align_of::<u64>());
+    let buf = query_token_info_aligned(
+        token,
+        TokenIntegrityLevel,
+        size_of::<TOKEN_MANDATORY_LABEL>(),
+        MAX_TOKEN_INFO_BYTES,
+        "TokenIntegrityLevel",
+    )
+    .context("GetTokenInformation(TokenIntegrityLevel)")?;
 
     // SAFETY: `buf` is 8-byte aligned (satisfying `TOKEN_MANDATORY_LABEL` alignment) and holds at
     // least `size_of::<TOKEN_MANDATORY_LABEL>()` bytes populated by `GetTokenInformation`.

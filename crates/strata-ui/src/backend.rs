@@ -124,9 +124,12 @@ mod win_impl {
         is_pipe_access_denied, pipe_exists, query_driver_status, query_recent_events, query_snapshots, query_status,
         request_reload, trigger_backup,
     };
-    use strata_svc::win::{OwnedHandle, last_win32_error, open_process_token, to_wide, to_wide_os, win32_io_error};
+    use strata_svc::win::{
+        OwnedHandle, TokenDwordClass, last_win32_error, open_process_token, query_token_dword, to_wide, to_wide_os,
+        win32_io_error,
+    };
     use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -153,19 +156,7 @@ mod win_impl {
         let Ok(token) = open_process_token(None, TOKEN_QUERY) else {
             return false;
         };
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut ret_len = 0u32;
-        // SAFETY: `token` is valid with `TOKEN_QUERY`; `elevation` matches `TokenElevation` output size.
-        let ok = unsafe {
-            GetTokenInformation(
-                token.as_raw(),
-                TokenElevation,
-                (&raw mut elevation).cast(),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut ret_len,
-            )
-        };
-        ok != 0 && elevation.TokenIsElevated != 0
+        query_token_dword(&token, TokenDwordClass::IsElevated).is_ok_and(|v| v != 0)
     }
 
     fn resolve_sibling_strata_cli() -> anyhow::Result<PathBuf> {
