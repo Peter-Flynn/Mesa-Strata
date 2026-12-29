@@ -28,6 +28,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 strata-blockio = { workspace = true, features = ["test-support"] }
+strata-proto = { workspace = true, features = ["test-support"] }
 strata-zfs = { workspace = true, features = ["test-support"] }
 strata-zstream = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

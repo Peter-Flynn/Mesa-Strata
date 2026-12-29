@@ -27,7 +27,7 @@ pub fn check_not_removable_bus_for_file(
     if maj != 0 {
         return check_not_removable_bus_at_opt(Path::new("/sys"), maj, min, false);
     }
-    let mounts = read_mountinfo().unwrap_or_default();
+    let mounts = read_mountinfo().context("reading /proc/self/mountinfo")?;
     check_anon_dev_mounts(Path::new("/sys"), &mounts, mount_id, min, file_path, stat_block_rdev)
 }
 

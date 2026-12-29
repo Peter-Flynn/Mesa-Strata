@@ -295,7 +295,9 @@ pub trait Zfs: Send + Sync {
     /// Creates the snapshots atomically, with user properties set at creation.
     fn snapshot(&self, snaps: &[String], props: &[(&str, &str)]) -> Result<()>;
     fn hold(&self, snap: &str, tag: &str) -> Result<()>;
+    fn hold_many(&self, snaps: &[String], tag: &str) -> Result<()>;
     fn release(&self, snap: &str, tag: &str) -> Result<()>;
+    fn release_many(&self, snaps: &[String], tag: &str) -> Result<()>;
     fn holds(&self, snap: &str) -> Result<Vec<String>>;
     /// Destroys what it can and returns the snapshots it could not destroy.
     fn destroy_snapshots(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>>;

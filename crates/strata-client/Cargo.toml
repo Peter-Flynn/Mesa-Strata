@@ -35,6 +35,7 @@ tempfile.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+strata-proto = { workspace = true, features = ["test-support"] }
 strata-zfs = { workspace = true, features = ["test-support"] }
 
 [lints]

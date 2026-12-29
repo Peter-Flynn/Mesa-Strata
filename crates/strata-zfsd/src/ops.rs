@@ -1759,27 +1759,20 @@ pub fn load_member_children(zfs: &dyn Zfs, set: &SourceSet) -> Result<MemberChil
     Ok(out)
 }
 
-/// Queries read-only holds before calling `zfs.release` so foreign-held snapshots
-/// (`userrefs > 0` without `BASE_HOLD`) never trigger unnecessary TXG syncs.
-pub(crate) fn release_base_hold_if_present(zfs: &dyn Zfs, snap: &str) -> Result<(), ZfsError> {
-    let holds = match zfs.holds(snap) {
-        Ok(h) => h,
-        Err(ZfsError::NotFound(_)) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if holds.iter().any(|h| h == BASE_HOLD) {
-        match zfs.release(snap, BASE_HOLD) {
-            Ok(()) | Err(ZfsError::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+pub(crate) fn has_base_hold_if_exists(zfs: &dyn Zfs, snap: &str) -> Result<bool, ZfsError> {
+    match zfs.holds(snap) {
+        Ok(h) => Ok(h.iter().any(|t| t == BASE_HOLD)),
+        Err(ZfsError::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 /// Puts the `strata-base` hold on the newest snapshot and takes it off every other one.
 /// For Disk sources, mirrors the hold across all snapshotted child partitions of head and
-/// releases previous holds across all children of all members. The new holds go on first, so
-/// a crash in between leaves two holds, never none.
+/// releases previous holds across all children of all members. Skips already-held targets
+/// via read-only `zfs.holds` checks (zero TXGs on healthy `BeginBackup`) and batches
+/// missing holds / stale releases into at most one `hold_many` and one `release_many` call.
+/// The new holds go on first, so a crash in between leaves two holds, never none.
 pub fn finalize_head(
     zfs: &dyn Zfs,
     set: &SourceSet,
@@ -1796,19 +1789,34 @@ pub fn finalize_head(
     } else {
         None
     };
+
+    let mut to_hold = Vec::new();
     let head_full = full(head_ds, &head.name);
-    zfs.hold(&head_full, BASE_HOLD)?;
+    if head.userrefs == 0 || !zfs.holds(&head_full)?.iter().any(|h| h == BASE_HOLD) {
+        to_hold.push(head_full);
+    }
     if let Some(children) = member_children.and_then(|mc| mc.get(head_ds)) {
         for (child, snaps) in children {
-            if snaps.iter().any(|s| s.name == head.name) {
-                zfs.hold(&full(child, &head.name), BASE_HOLD)?;
+            if let Some(cs) = snaps.iter().find(|s| s.name == head.name) {
+                let child_full = full(child, &head.name);
+                if cs.userrefs == 0 || !zfs.holds(&child_full)?.iter().any(|h| h == BASE_HOLD) {
+                    to_hold.push(child_full);
+                }
             }
         }
     }
+    if !to_hold.is_empty() {
+        zfs.hold_many(&to_hold, BASE_HOLD)?;
+    }
     fault::point("zfsd.finalize.held");
+
+    let mut to_release = Vec::new();
     for (ds, s) in &set.snaps[..set.snaps.len() - 1] {
         if s.userrefs > 0 {
-            release_base_hold_if_present(zfs, &full(ds, &s.name))?;
+            let snap = full(ds, &s.name);
+            if has_base_hold_if_exists(zfs, &snap)? {
+                to_release.push(snap);
+            }
         }
     }
     if let Some(member_children) = member_children {
@@ -1817,11 +1825,17 @@ pub fn finalize_head(
                 for s in snaps {
                     let is_current_head = m == head_ds && s.name == head.name;
                     if !is_current_head && s.userrefs > 0 {
-                        release_base_hold_if_present(zfs, &full(child, &s.name))?;
+                        let snap = full(child, &s.name);
+                        if has_base_hold_if_exists(zfs, &snap)? {
+                            to_release.push(snap);
+                        }
                     }
                 }
             }
         }
+    }
+    if !to_release.is_empty() {
+        zfs.release_many(&to_release, BASE_HOLD)?;
     }
     Ok(())
 }
@@ -2972,65 +2986,132 @@ mod tests {
     }
 
     #[test]
-    fn finalize_head_skips_foreign_holds_and_releases_prev_head() {
+    fn finalize_head_batches_holds_releases_and_skips_healthy_head() {
         use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
         use strata_zfs::{WrappedZfs, ZfsWrap};
 
-        struct StrictReleaseZfs {
+        struct SpyHoldZfs {
             inner: Fake,
-            releases: Mutex<Vec<(String, String)>>,
+            events: Mutex<Vec<String>>,
+            hold_batches: Mutex<Vec<(Vec<String>, String)>>,
+            release_batches: Mutex<Vec<(Vec<String>, String)>>,
+            single_calls: Mutex<Vec<String>>,
+            fail_release_once: AtomicBool,
         }
 
-        impl ZfsWrap for StrictReleaseZfs {
+        impl ZfsWrap for SpyHoldZfs {
             fn inner(&self) -> &dyn Zfs {
                 &self.inner
             }
 
+            fn hold(&self, snap: &str, tag: &str) -> strata_zfs::Result<()> {
+                self.single_calls.lock().unwrap().push(format!("hold:{snap}:{tag}"));
+                self.inner.hold(snap, tag)
+            }
+
+            fn hold_many(&self, snaps: &[String], tag: &str) -> strata_zfs::Result<()> {
+                self.events.lock().unwrap().push("hold_many".into());
+                self.hold_batches.lock().unwrap().push((snaps.to_vec(), tag.to_string()));
+                self.inner.hold_many(snaps, tag)
+            }
+
             fn release(&self, snap: &str, tag: &str) -> strata_zfs::Result<()> {
-                self.releases.lock().unwrap().push((snap.to_string(), tag.to_string()));
-                if !self.inner.holds(snap)?.iter().any(|h| h == tag) {
-                    return Err(ZfsError::Failed(format!("{snap}: simulated ESRCH for missing tag {tag}")));
-                }
+                self.single_calls.lock().unwrap().push(format!("release:{snap}:{tag}"));
                 self.inner.release(snap, tag)
+            }
+
+            fn release_many(&self, snaps: &[String], tag: &str) -> strata_zfs::Result<()> {
+                self.events.lock().unwrap().push("release_many".into());
+                self.release_batches.lock().unwrap().push((snaps.to_vec(), tag.to_string()));
+                for snap in snaps {
+                    if !self.inner.holds(snap)?.iter().any(|h| h == tag) {
+                        return Err(ZfsError::Failed(format!("{snap}: simulated ESRCH for missing tag {tag}")));
+                    }
+                }
+                if self.fail_release_once.swap(false, Ordering::AcqRel) {
+                    return Err(ZfsError::Failed("simulated crash before release_many".into()));
+                }
+                self.inner.release_many(snaps, tag)
             }
         }
 
         let env = TestBlkEnv::new();
         let disk = "tank/strata/nas/blk/sysdisk";
-        let part = "tank/strata/nas/blk/sysdisk/p1";
+        let p1 = "tank/strata/nas/blk/sysdisk/p1";
+        let p2 = "tank/strata/nas/blk/sysdisk/p2";
         env.z.create(disk, &[(KIND_PROP, KIND_DISK)]).unwrap();
-        env.z.create(part, &[]).unwrap();
+        env.z.create(p1, &[]).unwrap();
+        env.z.create(p2, &[]).unwrap();
 
         let s1 = "strata-20260101T000000Z-g1";
         let s2 = "strata-20260101T000001Z-g2";
         let s3 = "strata-20260101T000002Z-g3";
         for s in [s1, s2, s3] {
-            env.z.snapshot(&[full(disk, s), full(part, s)], &[]).unwrap();
+            env.z.snapshot(&[full(disk, s), full(p1, s), full(p2, s)], &[]).unwrap();
         }
         // Older snapshot carries only a foreign hold; previous head carries BASE_HOLD.
-        env.z.hold(&full(disk, s1), "other").unwrap();
-        env.z.hold(&full(part, s1), "other").unwrap();
-        env.z.hold(&full(disk, s2), BASE_HOLD).unwrap();
-        env.z.hold(&full(part, s2), BASE_HOLD).unwrap();
+        for ds in [disk, p1, p2] {
+            env.z.hold(&full(ds, s1), "other").unwrap();
+            env.z.hold(&full(ds, s2), BASE_HOLD).unwrap();
+        }
 
-        let z = WrappedZfs(StrictReleaseZfs { inner: env.z.clone(), releases: Mutex::new(Vec::new()) });
+        let z = WrappedZfs(SpyHoldZfs {
+            inner: env.z.clone(),
+            events: Mutex::new(Vec::new()),
+            hold_batches: Mutex::new(Vec::new()),
+            release_batches: Mutex::new(Vec::new()),
+            single_calls: Mutex::new(Vec::new()),
+            fail_release_once: AtomicBool::new(true),
+        });
         let set = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
-        finalize_head(&z, &set, true, None).unwrap();
 
+        // First call simulates failure after hold_many: both new and old holds remain intact.
+        assert!(finalize_head(&z, &set, true, None).is_err());
+        assert_eq!(*z.events.lock().unwrap(), vec!["hold_many", "release_many"]);
         assert_eq!(
-            *z.releases.lock().unwrap(),
-            vec![(full(disk, s2), BASE_HOLD.into()), (full(part, s2), BASE_HOLD.into())]
+            *z.hold_batches.lock().unwrap(),
+            vec![(vec![full(disk, s3), full(p1, s3), full(p2, s3)], BASE_HOLD.into())]
         );
-        assert_eq!(env.z.holds(&full(disk, s1)).unwrap(), vec!["other"]);
-        assert_eq!(env.z.holds(&full(part, s1)).unwrap(), vec!["other"]);
-        assert!(env.z.holds(&full(disk, s2)).unwrap().is_empty());
-        assert!(env.z.holds(&full(part, s2)).unwrap().is_empty());
-        assert_eq!(env.z.holds(&full(disk, s3)).unwrap(), vec![BASE_HOLD]);
-        assert_eq!(env.z.holds(&full(part, s3)).unwrap(), vec![BASE_HOLD]);
+        assert_eq!(
+            *z.release_batches.lock().unwrap(),
+            vec![(vec![full(disk, s2), full(p1, s2), full(p2, s2)], BASE_HOLD.into())]
+        );
+        for ds in [disk, p1, p2] {
+            assert_eq!(env.z.holds(&full(ds, s2)).unwrap(), vec![BASE_HOLD]);
+            assert_eq!(env.z.holds(&full(ds, s3)).unwrap(), vec![BASE_HOLD]);
+        }
 
-        // Missing snapshot is tolerated without invoking release.
-        release_base_hold_if_present(&z, &full(disk, "strata-20260101T000099Z-g99")).unwrap();
-        assert_eq!(z.releases.lock().unwrap().len(), 2);
+        // Recovery retry: s3 is already held so 0 hold_many calls and 1 batched release_many call.
+        z.events.lock().unwrap().clear();
+        z.hold_batches.lock().unwrap().clear();
+        z.release_batches.lock().unwrap().clear();
+        let set2 = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&z, &set2, true, None).unwrap();
+        assert_eq!(*z.events.lock().unwrap(), vec!["release_many"]);
+        assert!(z.hold_batches.lock().unwrap().is_empty());
+        assert_eq!(
+            *z.release_batches.lock().unwrap(),
+            vec![(vec![full(disk, s2), full(p1, s2), full(p2, s2)], BASE_HOLD.into())]
+        );
+        for ds in [disk, p1, p2] {
+            assert_eq!(env.z.holds(&full(ds, s1)).unwrap(), vec!["other"]);
+            assert!(env.z.holds(&full(ds, s2)).unwrap().is_empty());
+            assert_eq!(env.z.holds(&full(ds, s3)).unwrap(), vec![BASE_HOLD]);
+        }
+
+        // Healthy BeginBackup re-check: zero hold/release calls (0 TXGs) for Disk and non-Disk.
+        z.events.lock().unwrap().clear();
+        z.hold_batches.lock().unwrap().clear();
+        z.release_batches.lock().unwrap().clear();
+        let set3 = SourceSet::load(&z, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&z, &set3, true, None).unwrap();
+        finalize_head(&z, &set3, false, None).unwrap();
+        assert!(z.events.lock().unwrap().is_empty());
+        assert!(z.single_calls.lock().unwrap().is_empty());
+
+        // Missing snapshot is tolerated without error.
+        assert!(!has_base_hold_if_exists(&z, &full(disk, "strata-20260101T000099Z-g99")).unwrap());
     }
 
     #[test]

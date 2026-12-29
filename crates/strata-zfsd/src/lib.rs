@@ -61,7 +61,7 @@ pub fn run(cfg_path: &Path, zfs: Arc<dyn Zfs>, sd_fds: Vec<(Option<String>, Owne
         None => {
             let path =
                 srv.cfg.socket.as_ref().context("no socket passed by systemd and no \"socket\" in the config")?;
-            LocalListener::bind(path)?
+            LocalListener::bind_group(path, None, 0o600)?
         }
     };
     if admin_listener.is_none() && (srv.cfg.admin_socket.is_some() || srv.cfg.socket.is_some()) {

@@ -261,8 +261,22 @@ impl Zfs for Real {
         lzc::hold(snap, tag)
     }
 
+    fn hold_many(&self, snaps: &[String], tag: &str) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        lzc::hold_many(snaps, tag)
+    }
+
     fn release(&self, snap: &str, tag: &str) -> Result<()> {
         lzc::release(snap, tag)
+    }
+
+    fn release_many(&self, snaps: &[String], tag: &str) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        lzc::release_many(snaps, tag)
     }
 
     fn holds(&self, snap: &str) -> Result<Vec<String>> {

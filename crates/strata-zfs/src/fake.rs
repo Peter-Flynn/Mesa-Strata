@@ -1038,10 +1038,39 @@ impl Zfs for Fake {
         })
     }
 
+    fn hold_many(&self, snaps: &[String], tag: &str) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        self.with(|st| {
+            for s in snaps {
+                st.snap(s)?;
+            }
+            for s in snaps {
+                st.snap_mut(s)?.holds.insert(tag.to_string());
+            }
+            Ok(())
+        })
+    }
+
     fn release(&self, snap: &str, tag: &str) -> Result<()> {
         self.with(|st| {
             if let Ok(s) = st.snap_mut(snap) {
                 s.holds.remove(tag);
+            }
+            Ok(())
+        })
+    }
+
+    fn release_many(&self, snaps: &[String], tag: &str) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        self.with(|st| {
+            for s in snaps {
+                if let Ok(snap) = st.snap_mut(s) {
+                    snap.holds.remove(tag);
+                }
             }
             Ok(())
         })
@@ -1463,8 +1492,14 @@ pub trait ZfsWrap: Send + Sync {
     fn hold(&self, snap: &str, tag: &str) -> Result<()> {
         self.inner().hold(snap, tag)
     }
+    fn hold_many(&self, snaps: &[String], tag: &str) -> Result<()> {
+        self.inner().hold_many(snaps, tag)
+    }
     fn release(&self, snap: &str, tag: &str) -> Result<()> {
         self.inner().release(snap, tag)
+    }
+    fn release_many(&self, snaps: &[String], tag: &str) -> Result<()> {
+        self.inner().release_many(snaps, tag)
     }
     fn holds(&self, snap: &str) -> Result<Vec<String>> {
         self.inner().holds(snap)
@@ -1597,8 +1632,14 @@ impl<T: ZfsWrap> Zfs for WrappedZfs<T> {
     fn hold(&self, snap: &str, tag: &str) -> Result<()> {
         self.0.hold(snap, tag)
     }
+    fn hold_many(&self, snaps: &[String], tag: &str) -> Result<()> {
+        self.0.hold_many(snaps, tag)
+    }
     fn release(&self, snap: &str, tag: &str) -> Result<()> {
         self.0.release(snap, tag)
+    }
+    fn release_many(&self, snaps: &[String], tag: &str) -> Result<()> {
+        self.0.release_many(snaps, tag)
     }
     fn holds(&self, snap: &str) -> Result<Vec<String>> {
         self.0.holds(snap)

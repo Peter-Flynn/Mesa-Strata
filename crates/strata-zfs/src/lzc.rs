@@ -191,11 +191,11 @@ mod imp {
         errno_err(what, rc)
     }
 
-    fn with_errlist_with(
+    fn run_errlist_with(
         what: &str,
         map_err: fn(&str, c_int) -> ZfsError,
         f: impl FnOnce(*mut *mut nvlist_t) -> c_int,
-    ) -> Result<Vec<(String, ZfsError)>, ZfsError> {
+    ) -> Result<(c_int, Vec<(String, ZfsError)>), ZfsError> {
         let mut raw: *mut nvlist_t = std::ptr::null_mut();
         let rc = f(&mut raw);
         let errlist = OwnedNv(raw);
@@ -216,14 +216,14 @@ mod imp {
         if rc != 0 && errs.is_empty() {
             return Err(map_err(what, rc));
         }
-        Ok(errs)
+        Ok((rc, errs))
     }
 
     fn with_errlist(
         what: &str,
         f: impl FnOnce(*mut *mut nvlist_t) -> c_int,
     ) -> Result<Vec<(String, ZfsError)>, ZfsError> {
-        with_errlist_with(what, errno_err, f)
+        run_errlist_with(what, errno_err, f).map(|(_, errs)| errs)
     }
 
     fn first_error(r: Result<Vec<(String, ZfsError)>, ZfsError>) -> Result<(), ZfsError> {
@@ -233,15 +233,125 @@ mod imp {
         }
     }
 
-    fn finish_release(snap: &str, f: impl FnOnce(*mut *mut nvlist_t) -> c_int) -> Result<(), ZfsError> {
-        let errs = match with_errlist_with(snap, release_errno_err, f) {
-            Ok(errs) => errs,
+    fn finish_hold_one(
+        snap: &str,
+        invoke: &mut impl FnMut(&[&str], *mut *mut nvlist_t) -> c_int,
+    ) -> Result<(), ZfsError> {
+        let errs = match run_errlist_with(snap, errno_err, |e| invoke(&[snap], e)) {
+            Ok((_, errs)) => errs,
+            Err(ZfsError::Exists(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Some(pos) = errs.iter().position(|(_, e)| !matches!(e, ZfsError::Exists(_))) {
+            return Err(errs.into_iter().nth(pos).unwrap().1);
+        }
+        Ok(())
+    }
+
+    fn finish_hold_many(
+        snaps: &[String],
+        mut invoke: impl FnMut(&[&str], *mut *mut nvlist_t) -> c_int,
+    ) -> Result<(), ZfsError> {
+        let mut todo: Vec<&str> = Vec::with_capacity(snaps.len());
+        for s in snaps {
+            if !todo.contains(&s.as_str()) {
+                todo.push(s.as_str());
+            }
+        }
+        // OpenZFS `dsl_dataset_user_hold_check` aborts the entire batch on the first EEXIST
+        // without creating any holds; strip already-held snapshots and retry the rest.
+        while !todo.is_empty() {
+            let what = todo.join(" ");
+            let errs = match run_errlist_with(&what, errno_err, |e| invoke(&todo, e)) {
+                Ok((_, errs)) => errs,
+                Err(ZfsError::Exists(_)) if todo.len() == 1 => return Ok(()),
+                Err(ZfsError::Exists(_)) => {
+                    for s in todo {
+                        finish_hold_one(s, &mut invoke)?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            if errs.is_empty() {
+                return Ok(());
+            }
+            if let Some(pos) = errs.iter().position(|(_, e)| !matches!(e, ZfsError::Exists(_))) {
+                return Err(errs.into_iter().nth(pos).unwrap().1);
+            }
+            let before = todo.len();
+            todo.retain(|s| !errs.iter().any(|(f, _)| f == s));
+            if todo.len() == before {
+                return Err(errs.into_iter().next().unwrap().1);
+            }
+        }
+        Ok(())
+    }
+
+    fn release_err_snap(name: &str) -> &str {
+        // OpenZFS `dsl_dataset_user_release_check_one` keys missing hold tags as `<snap>#<tag>`
+        // and missing snapshots as `<snap>`.
+        name.split_once('#').map_or(name, |(snap, _)| snap)
+    }
+
+    fn finish_release_one(
+        snap: &str,
+        invoke: &mut impl FnMut(&[&str], *mut *mut nvlist_t) -> c_int,
+    ) -> Result<(), ZfsError> {
+        let (_, errs) = match run_errlist_with(snap, release_errno_err, |e| invoke(&[snap], e)) {
+            Ok(v) => v,
             Err(ZfsError::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
-        for (_, e) in errs {
-            if !matches!(e, ZfsError::NotFound(_)) {
-                return Err(e);
+        if let Some(pos) = errs.iter().position(|(_, e)| !matches!(e, ZfsError::NotFound(_))) {
+            return Err(errs.into_iter().nth(pos).unwrap().1);
+        }
+        Ok(())
+    }
+
+    fn finish_release_many(
+        snaps: &[String],
+        mut invoke: impl FnMut(&[&str], *mut *mut nvlist_t) -> c_int,
+    ) -> Result<(), ZfsError> {
+        let mut todo: Vec<&str> = Vec::with_capacity(snaps.len());
+        for s in snaps {
+            if !todo.contains(&s.as_str()) {
+                todo.push(s.as_str());
+            }
+        }
+        while !todo.is_empty() {
+            let what = todo.join(" ");
+            let (rc, errs) = match run_errlist_with(&what, release_errno_err, |e| invoke(&todo, e)) {
+                Ok(v) => v,
+                Err(ZfsError::NotFound(_)) if todo.len() == 1 => return Ok(()),
+                Err(ZfsError::NotFound(_)) => {
+                    // Non-root `zfs_secpolicy_release` returns top-level ENOENT with an empty
+                    // errlist if any entry's parent dataset vanished, skipping the whole batch.
+                    for s in todo {
+                        finish_release_one(s, &mut invoke)?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(pos) = errs.iter().position(|(_, e)| !matches!(e, ZfsError::NotFound(_))) {
+                return Err(errs.into_iter().nth(pos).unwrap().1);
+            }
+            if rc == 0 || errs.is_empty() {
+                // `dsl_dataset_user_release_check` skips ENOENT snapshots/tags and still syncs
+                // all remaining holds with rc == 0.
+                return Ok(());
+            }
+            let before = todo.len();
+            todo.retain(|s| !errs.iter().any(|(f, _)| release_err_snap(f) == *s));
+            if todo.len() == before {
+                if todo.len() == 1 {
+                    return Ok(());
+                }
+                for s in todo {
+                    finish_release_one(s, &mut invoke)?;
+                }
+                return Ok(());
             }
         }
         Ok(())
@@ -267,24 +377,51 @@ mod imp {
     }
 
     pub fn hold(snap: &str, tag: &str) -> Result<(), ZfsError> {
-        init()?;
-        let mut h = Nv::new();
-        h.add_string(snap, tag)?;
-        // SAFETY: h is live for the call; cleanup_fd -1 makes the hold permanent.
-        match first_error(with_errlist(snap, |e| unsafe { lzc_hold(h.0, -1, e) })) {
-            Ok(()) | Err(ZfsError::Exists(_)) => Ok(()),
-            Err(e) => Err(e),
+        hold_many(&[snap.to_string()], tag)
+    }
+
+    pub fn hold_many(snaps: &[String], tag: &str) -> Result<(), ZfsError> {
+        if snaps.is_empty() {
+            return Ok(());
         }
+        init()?;
+        cstr(tag)?;
+        for s in snaps {
+            cstr(s)?;
+        }
+        finish_hold_many(snaps, |batch, e| {
+            let mut h = Nv::new();
+            for &s in batch {
+                h.add_string(s, tag).expect("validated NUL-free");
+            }
+            // SAFETY: h is live for the call; cleanup_fd -1 makes the holds permanent.
+            unsafe { lzc_hold(h.0, -1, e) }
+        })
     }
 
     pub fn release(snap: &str, tag: &str) -> Result<(), ZfsError> {
+        release_many(&[snap.to_string()], tag)
+    }
+
+    pub fn release_many(snaps: &[String], tag: &str) -> Result<(), ZfsError> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
         init()?;
-        let mut tags = Nv::new();
-        tags.add_boolean(tag)?;
-        let mut h = Nv::new();
-        h.add_list(snap, &tags)?;
-        // SAFETY: h is live for the call.
-        finish_release(snap, |e| unsafe { lzc_release(h.0, e) })
+        cstr(tag)?;
+        for s in snaps {
+            cstr(s)?;
+        }
+        finish_release_many(snaps, |batch, e| {
+            let mut tags = Nv::new();
+            tags.add_boolean(tag).expect("validated NUL-free");
+            let mut h = Nv::new();
+            for &s in batch {
+                h.add_list(s, &tags).expect("validated NUL-free");
+            }
+            // SAFETY: h is live for the call.
+            unsafe { lzc_release(h.0, e) }
+        })
     }
 
     pub fn get_holds(snap: &str) -> Result<Vec<String>, ZfsError> {
@@ -422,7 +559,7 @@ mod imp {
 
         fn make_errlist(entries: &[(&str, i32)]) -> *mut nvlist_t {
             // SAFETY: fnvlist_alloc aborts on OOM and returns a fresh nvlist owned by the caller
-            // (adopted and freed by OwnedNv inside with_errlist_with).
+            // (adopted and freed by OwnedNv inside run_errlist_with).
             let nvl = unsafe { fnvlist_alloc() };
             for &(name, err) in entries {
                 let c = CString::new(name).unwrap();
@@ -438,17 +575,18 @@ mod imp {
             let enoent = Errno::NOENT.raw_os_error();
             let eacces = Errno::ACCESS.raw_os_error();
             let snap = "tank/ds@s1";
+            let one = [snap.to_string()];
 
             // Top-level rc without errlist.
-            assert!(finish_release(snap, |_| esrch).is_ok());
-            assert!(finish_release(snap, |_| enoent).is_ok());
-            assert!(matches!(finish_release(snap, |_| eacces), Err(ZfsError::Failed(_))));
+            assert!(finish_release_many(&one, |_, _| esrch).is_ok());
+            assert!(finish_release_many(&one, |_, _| enoent).is_ok());
+            assert!(matches!(finish_release_many(&one, |_, _| eacces), Err(ZfsError::Failed(_))));
 
             // Per-entry errlist (with matching top-level rc and with rc=0).
             for top_rc in [esrch, 0] {
                 assert!(
-                    finish_release(snap, |e| {
-                        // SAFETY: `e` is the valid out-pointer passed by `with_errlist_with`.
+                    finish_release_many(&one, |_, e| {
+                        // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
                         unsafe { *e = make_errlist(&[(snap, esrch)]) };
                         top_rc
                     })
@@ -456,16 +594,16 @@ mod imp {
                 );
             }
             assert!(
-                finish_release(snap, |e| {
-                    // SAFETY: `e` is the valid out-pointer passed by `with_errlist_with`.
+                finish_release_many(&one, |_, e| {
+                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
                     unsafe { *e = make_errlist(&[(snap, enoent)]) };
                     enoent
                 })
                 .is_ok()
             );
             assert!(matches!(
-                finish_release(snap, |e| {
-                    // SAFETY: `e` is the valid out-pointer passed by `with_errlist_with`.
+                finish_release_many(&one, |_, e| {
+                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
                     unsafe { *e = make_errlist(&[(snap, esrch), ("tank/ds@s2", eacces)]) };
                     eacces
                 }),
@@ -476,10 +614,75 @@ mod imp {
             assert!(matches!(first_error(with_errlist(snap, |_| esrch)), Err(ZfsError::Failed(_))));
             assert!(matches!(
                 first_error(with_errlist(snap, |e| {
-                    // SAFETY: `e` is the valid out-pointer passed by `with_errlist_with`.
+                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
                     unsafe { *e = make_errlist(&[(snap, esrch)]) };
                     esrch
                 })),
+                Err(ZfsError::Failed(_))
+            ));
+        }
+
+        #[test]
+        fn hold_many_and_release_many_handle_partial_batch_errors() {
+            let eexist = Errno::EXIST.raw_os_error();
+            let enoent = Errno::NOENT.raw_os_error();
+            let eacces = Errno::ACCESS.raw_os_error();
+
+            // `lzc_hold` aborts the whole batch on first EEXIST; retry must strip it and hold the rest.
+            let snaps = vec!["tank/d@s".to_string(), "tank/d/p1@s".to_string(), "tank/d/p2@s".to_string()];
+            let mut hold_batches: Vec<Vec<String>> = Vec::new();
+            finish_hold_many(&snaps, |batch, e| {
+                hold_batches.push(batch.iter().map(|s| (*s).to_string()).collect());
+                if batch.contains(&"tank/d@s") {
+                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
+                    unsafe { *e = make_errlist(&[("tank/d@s", eexist)]) };
+                    eexist
+                } else {
+                    0
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                hold_batches,
+                vec![vec!["tank/d@s", "tank/d/p1@s", "tank/d/p2@s"], vec!["tank/d/p1@s", "tank/d/p2@s"],]
+            );
+
+            // ENOENT in `lzc_hold` errlist (even with rc=0) must propagate as NotFound.
+            assert!(matches!(
+                finish_hold_many(&snaps, |_, e| {
+                    // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
+                    unsafe { *e = make_errlist(&[("tank/d/p2@s", enoent)]) };
+                    0
+                }),
+                Err(ZfsError::NotFound(_))
+            ));
+
+            // `lzc_release` with rc=0 and missing-tag `<snap>#<tag>` ENOENT already synced the rest.
+            let mut rel_calls = 0usize;
+            finish_release_many(&snaps[..2], |_, e| {
+                rel_calls += 1;
+                // SAFETY: `e` is the valid out-pointer passed by `run_errlist_with`.
+                unsafe { *e = make_errlist(&[("tank/d@s#strata-base", enoent)]) };
+                0
+            })
+            .unwrap();
+            assert_eq!(rel_calls, 1);
+
+            // Top-level ENOENT with empty errlist (`zfs_secpolicy_release` on a vanished parent dataset)
+            // falls back per snapshot so live holds are still released.
+            let mut secpolicy_batches: Vec<Vec<String>> = Vec::new();
+            finish_release_many(&snaps[..2], |batch, _| {
+                secpolicy_batches.push(batch.iter().map(|s| (*s).to_string()).collect());
+                if batch.contains(&"tank/d@s") { enoent } else { 0 }
+            })
+            .unwrap();
+            assert_eq!(secpolicy_batches, vec![vec!["tank/d@s", "tank/d/p1@s"], vec!["tank/d@s"], vec!["tank/d/p1@s"]]);
+
+            // Non-NotFound error during fallback propagates.
+            assert!(matches!(
+                finish_release_many(&snaps[..2], |batch, _| {
+                    if batch.contains(&"tank/d@s") { enoent } else { eacces }
+                }),
                 Err(ZfsError::Failed(_))
             ));
         }
@@ -500,7 +703,19 @@ mod imp {
     pub fn hold(_: &str, _: &str) -> Result<(), ZfsError> {
         Err(ZfsError::Unsupported)
     }
+    pub fn hold_many(snaps: &[String], _: &str) -> Result<(), ZfsError> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        Err(ZfsError::Unsupported)
+    }
     pub fn release(_: &str, _: &str) -> Result<(), ZfsError> {
+        Err(ZfsError::Unsupported)
+    }
+    pub fn release_many(snaps: &[String], _: &str) -> Result<(), ZfsError> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
         Err(ZfsError::Unsupported)
     }
     pub fn get_holds(_: &str) -> Result<Vec<String>, ZfsError> {

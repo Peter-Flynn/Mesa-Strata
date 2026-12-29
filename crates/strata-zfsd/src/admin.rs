@@ -20,9 +20,9 @@ use crate::auth::MAX_RESTORE_TOKEN_TTL_SECS;
 use crate::config::ServerConfig;
 use crate::mountd::MountClient;
 use crate::ops::{
-    ClientSource, ListSourcesError, LocatedSource, PROP_INTERVAL, RoCloneGuard, SourceSet, SourceTree, full,
-    list_client_sources, locate_source, parse_and_validate_layout, read_layout_at, rebase_prop,
-    release_base_hold_if_present, server_snap_time, sweep_clones,
+    BASE_HOLD, ClientSource, ListSourcesError, LocatedSource, PROP_INTERVAL, RoCloneGuard, SourceSet, SourceTree, full,
+    has_base_hold_if_exists, list_client_sources, locate_source, parse_and_validate_layout, read_layout_at,
+    rebase_prop, server_snap_time, sweep_clones,
 };
 
 pub struct SourceStatus {
@@ -289,9 +289,13 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
             bail!("not confirmed");
         }
     }
+    let mut to_release = Vec::new();
     for (ds, s) in &set.snaps {
         if s.userrefs > 0 {
-            release_base_hold_if_present(zfs, &full(ds, &s.name))?;
+            let snap = full(ds, &s.name);
+            if has_base_hold_if_exists(zfs, &snap)? {
+                to_release.push(snap);
+            }
         }
     }
     let mut member_children = Vec::new();
@@ -302,12 +306,18 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
             for child in &children {
                 for s in zfs.snapshots(child, &[])? {
                     if s.userrefs > 0 {
-                        release_base_hold_if_present(zfs, &full(child, &s.name))?;
+                        let snap = full(child, &s.name);
+                        if has_base_hold_if_exists(zfs, &snap)? {
+                            to_release.push(snap);
+                        }
                     }
                 }
             }
             member_children.push(children);
         }
+    }
+    if !to_release.is_empty() {
+        zfs.release_many(&to_release, BASE_HOLD)?;
     }
     let _ = zfs.inherit(&set.client_ds, &rebase_prop(source));
     let mount = is_block.then(|| MountClient::for_config(cfg, zfs));

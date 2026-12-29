@@ -955,7 +955,13 @@ fn sweep_stale_btrfs_under(mount_point: &Path) {
 fn sweep_stale_mounts() {
     let mut swept_zfs = HashSet::new();
     let mut swept_lvm = HashSet::new();
-    let mounts = read_mountinfo().unwrap_or_default();
+    let mounts = match read_mountinfo() {
+        Ok(m) => m,
+        Err(e) => {
+            log::warn!("reading /proc/self/mountinfo during stale mount sweep: {e}");
+            Vec::new()
+        }
+    };
     for entry in mounts.iter().rev() {
         let Some(kind) = stale_open_target(entry) else {
             continue;
@@ -1084,7 +1090,7 @@ fn capture_device(dev_path: &Path) -> anyhow::Result<Captured> {
     let (fd, rdev, size_bytes, resolved) = open_checked_block_device(dev_path, false)?;
     let maj = rustix::fs::major(rdev);
     let min = rustix::fs::minor(rdev);
-    let mounts = read_mountinfo().unwrap_or_default();
+    let mounts = read_mountinfo().context("reading /proc/self/mountinfo")?;
     let dev_mounts = find_mounts_for_device(&mounts, maj, min, &resolved.resolved);
 
     if dev_mounts.direct.is_empty() && dev_mounts.indirect.is_empty() {
@@ -1433,7 +1439,7 @@ fn capture_file(file_path: &Path) -> anyhow::Result<Captured> {
     let live = open_live_file(file_path)?;
     let maj = rustix::fs::major(live.meta.dev);
     let min = rustix::fs::minor(live.meta.dev);
-    let mounts = read_mountinfo().unwrap_or_default();
+    let mounts = read_mountinfo().context("reading /proc/self/mountinfo")?;
     let mount = find_mount_for_file(&mounts, live.mount_id, maj, min, &live.canon);
 
     if live.f_type == ZFS_SUPER_MAGIC

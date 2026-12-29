@@ -703,6 +703,7 @@ impl LocalListener {
         LocalListener { fd }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn bind(path: &Path) -> io::Result<LocalListener> {
         let _ = std::fs::remove_file(path);
         let fd = rustix::net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
