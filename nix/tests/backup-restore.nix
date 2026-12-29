@@ -241,10 +241,30 @@ in
                 finally:
                     sock.close()
 
+            def mountd_call(tag, body, expect_fd=False):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                sock.connect("/run/strata/mountd.sock")
+                try:
+                    rtag, data, fds = call(sock, frame(tag, body), expect_fd=expect_fd)
+                    for fd in fds:
+                        os.close(fd)
+                    if rtag != 1:
+                        mlen = struct.unpack_from("<H", data, 2)[0]
+                        msg = data[4 : 4 + mlen].decode("utf-8", "replace")
+                        raise RuntimeError(f"mountd error: {msg}")
+                    if expect_fd:
+                        assert len(fds) == 1, f"expected 1 fd from mountd, got {len(fds)}"
+                finally:
+                    sock.close()
+
             if sys.argv[1] == "push":
                 push_disk(sys.argv[2], int(sys.argv[3], 0), int(sys.argv[4], 0), sys.argv[5] if len(sys.argv) > 5 else None)
             elif sys.argv[1] == "rebase":
                 rebase_disk(sys.argv[2], sys.argv[3])
+            elif sys.argv[1] == "mount-open":
+                mountd_call(1, enc_str(sys.argv[2], SNAP_MAX) + bytes([1 if sys.argv[3] == "ro" else 0]), expect_fd=True)
+            elif sys.argv[1] == "unmount":
+                mountd_call(2, enc_str(sys.argv[2], SNAP_MAX), expect_fd=False)
             else:
                 raise SystemExit(f"unknown cmd {sys.argv[1]}")
           '';
@@ -367,8 +387,11 @@ in
         assert server.succeed("zfs get -H -o value mountpoint tank/strata").strip() == "none"
         assert server.succeed("zfs get -H -o value checksum tank/strata").strip() == "blake3"
         assert server.succeed("zfs get -H -o value mountpoint tank/strata/_server").strip() == "/var/lib/strata/server"
+        assert server.succeed("zfs get -H -o value canmount tank/strata/_clones").strip() == "off"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/_clones").strip() == "legacy"
         assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/ds").strip() == "none"
-        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk").strip() == "none"
+        assert server.succeed("zfs get -H -o value canmount tank/strata/client/blk").strip() == "off"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk").strip() == "legacy"
         assert server.succeed("zfs get -H -o value logbias tank/strata/client/ds").strip() == "latency"
         assert server.succeed("zfs get -H -o value logbias tank/strata/client/blk").strip() == "throughput"
         assert server.succeed("cat /var/lib/strata/server/server.pub").strip() == "${serverPub}"
@@ -681,8 +704,10 @@ in
         assert server.succeed("zfs get -H -o value checksum tank/strata/client/blk/vmimg").strip() == "blake3"
         assert server.succeed("zfs get -H -o value dedup tank/strata/client/blk/vmimg").strip() == "off"
         assert server.succeed("zfs get -H -o value logbias tank/strata/client/blk/vmimg").strip() == "throughput"
-        assert server.succeed("zfs get -H -o value canmount tank/strata/client/blk/vmimg").strip() == "noauto"
-        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk/vmimg").strip() == "/var/lib/strata/blk/client/vmimg"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk/vmimg").strip() == "legacy"
+        vmimg_mnt = server.succeed("findmnt -no SOURCE,FSTYPE,OPTIONS /var/lib/strata/blk/client/vmimg").split()
+        assert vmimg_mnt[0] == "tank/strata/client/blk/vmimg" and vmimg_mnt[1] == "zfs", vmimg_mnt
+        assert {"rw", "nosuid", "nodev", "noexec", "noatime"}.issubset(vmimg_mnt[2].split(",")), vmimg_mnt
         assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/blk").strip() == "root:root 700"
         assert server.succeed("zfs get -H -o value strata:in_progress tank/strata/client/blk/vmimg").strip() == "-"
         assert server.succeed(f"zfs get -H -o value strata:interval {vsnaps[0]}").strip() == "3900"
@@ -729,6 +754,55 @@ in
         server.succeed("strata-server restore-token revoke client")
         assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
         client.succeed("rm -f /tmp/vmimg-full.img")
+
+    with subtest("mountpoint=legacy prevents canmount=on descendant auto-mount during MountOpen and zfs mount -a"):
+        vsnap = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/blk/vmimg").split()[-1]
+        # As delegated non-root strata-zfs, create canmount=on children under blk and _clones.
+        server.succeed(
+            'zfs_bin=$(command -v zfs) && runuser -u strata-zfs -- "$zfs_bin" create tank/strata/client/blk/vmimg/roguechild',
+            f'zfs_bin=$(command -v zfs) && runuser -u strata-zfs -- "$zfs_bin" clone {vsnap} tank/strata/_clones/z-000000000000beef',
+            'zfs_bin=$(command -v zfs) && runuser -u strata-zfs -- "$zfs_bin" create tank/strata/_clones/z-000000000000beef/rogueclonechild',
+        )
+        for ds in (
+            "tank/strata/client/blk/vmimg/roguechild",
+            "tank/strata/_clones/z-000000000000beef",
+            "tank/strata/_clones/z-000000000000beef/rogueclonechild",
+        ):
+            assert server.succeed(f"zfs get -H -o value canmount,mountpoint,mounted {ds}").split() == [
+                "on",
+                "legacy",
+                "no",
+            ], ds
+            server.fail(f'zfs_bin=$(command -v zfs) && runuser -u strata-zfs -- "$zfs_bin" set mountpoint=/tmp/pwn {ds}')
+            server.fail(f'zfs_bin=$(command -v zfs) && runuser -u strata-zfs -- "$zfs_bin" set canmount=noauto {ds}')
+
+        # Unmount and re-open vmimg via strata-mountd MountOpen + zfs mount -a: roguechild must stay unmounted.
+        server.succeed("/etc/strata-disk-push.py unmount tank/strata/client/blk/vmimg")
+        assert server.succeed("zfs get -H -o value mounted tank/strata/client/blk/vmimg").strip() == "no"
+        server.succeed(
+            "/etc/strata-disk-push.py mount-open tank/strata/client/blk/vmimg rw",
+            "/etc/strata-disk-push.py mount-open tank/strata/_clones/z-000000000000beef ro",
+            "zfs mount -a",
+        )
+        clone_mnt = server.succeed("findmnt -no SOURCE,FSTYPE,OPTIONS /run/strata-mountd/z-000000000000beef").split()
+        assert clone_mnt[0] == "tank/strata/_clones/z-000000000000beef" and clone_mnt[1] == "zfs", clone_mnt
+        assert {"ro", "nosuid", "nodev", "noexec", "noatime"}.issubset(clone_mnt[2].split(",")), clone_mnt
+        mounted_sources = set(server.succeed("findmnt -t zfs -no SOURCE").splitlines())
+        for rogue in (
+            "tank/strata/client/blk/vmimg/roguechild",
+            "tank/strata/_clones/z-000000000000beef/rogueclonechild",
+        ):
+            assert server.succeed(f"zfs get -H -o value mountpoint,mounted {rogue}").split() == ["legacy", "no"], rogue
+            assert rogue not in mounted_sources, mounted_sources
+        server.fail("test -e /var/lib/strata/blk/client/vmimg/roguechild")
+        server.fail("test -e /run/strata-mountd/z-000000000000beef/rogueclonechild")
+        server.succeed(
+            "/etc/strata-disk-push.py unmount tank/strata/_clones/z-000000000000beef",
+            "zfs destroy tank/strata/_clones/z-000000000000beef/rogueclonechild",
+            "zfs destroy tank/strata/_clones/z-000000000000beef",
+            "zfs destroy tank/strata/client/blk/vmimg/roguechild",
+        )
+        assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
 
     with subtest("raw block devices via strata-open: ext4 FIFREEZE, vfat syncfs live read, and blockSources override"):
         client.succeed("systemctl start strata-backup@rawdev.service")
@@ -895,8 +969,10 @@ in
 
         assert server.succeed("zfs get -H -o value strata:kind tank/strata/client/blk/sysdisk").strip() == "disk"
         assert server.succeed("zfs get -H -o value strata:in_progress tank/strata/client/blk/sysdisk").strip() == "-"
-        assert server.succeed("zfs get -H -o value canmount tank/strata/client/blk/sysdisk").strip() == "noauto"
-        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk/sysdisk").strip() == "/var/lib/strata/blk/client/sysdisk"
+        assert server.succeed("zfs get -H -o value mountpoint tank/strata/client/blk/sysdisk").strip() == "legacy"
+        sysdisk_mnt = server.succeed("findmnt -no SOURCE,FSTYPE,OPTIONS /var/lib/strata/blk/client/sysdisk").split()
+        assert sysdisk_mnt[0] == "tank/strata/client/blk/sysdisk" and sysdisk_mnt[1] == "zfs", sysdisk_mnt
+        assert {"rw", "nosuid", "nodev", "noexec", "noatime"}.issubset(sysdisk_mnt[2].split(",")), sysdisk_mnt
         assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/blk-parts").strip() == "root:root 700"
         assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/blk/client/sysdisk/layout.json").strip() == "strata-zfs:strata-zfs 400"
         txgs = {server.succeed(f"zfs get -Hp -o value createtxg tank/strata/client/blk/sysdisk@{g2}").strip()}
@@ -906,8 +982,10 @@ in
             assert server.succeed(f"zfs get -H -o value direct {pds}").strip() == "disabled"
             assert server.succeed(f"zfs get -H -o value compression {pds}").strip() == "zstd-3"
             assert server.succeed(f"zfs get -H -o value checksum {pds}").strip() == "blake3"
-            assert server.succeed(f"zfs get -H -o value canmount {pds}").strip() == "noauto"
-            assert server.succeed(f"zfs get -H -o value mountpoint {pds}").strip() == f"/var/lib/strata/blk-parts/client/sysdisk/{part}"
+            assert server.succeed(f"zfs get -H -o value mountpoint {pds}").strip() == "legacy"
+            pmnt = server.succeed(f"findmnt -no SOURCE,FSTYPE,OPTIONS /var/lib/strata/blk-parts/client/sysdisk/{part}").split()
+            assert pmnt[0] == pds and pmnt[1] == "zfs", pmnt
+            assert {"rw", "nosuid", "nodev", "noexec", "noatime"}.issubset(pmnt[2].split(",")), pmnt
             server.fail(f"test -e /var/lib/strata/blk/client/sysdisk/{part}")
             txgs.add(server.succeed(f"zfs get -Hp -o value createtxg {pds}@{g2}").strip())
             assert "strata-base" in server.succeed(f"zfs holds -H {pds}@{g2}")
@@ -1028,8 +1106,9 @@ in
 
         # Negative corruption check: corrupt hashes.l1 on a scratch block dataset and confirm exit 1.
         server.succeed(
-            "zfs create -o canmount=noauto -o mountpoint=/var/lib/strata/blk/client/corrupttest -o recordsize=64K -o direct=disabled -o compression=zstd-3 -o checksum=blake3 tank/strata/client/blk/corrupttest",
-            "zfs mount tank/strata/client/blk/corrupttest",
+            "zfs create -o recordsize=64K -o direct=disabled -o compression=zstd-3 -o checksum=blake3 tank/strata/client/blk/corrupttest",
+            "install -d -m 0700 /var/lib/strata/blk/client/corrupttest",
+            "mount -t zfs -o nosuid,nodev,noexec,noatime tank/strata/client/blk/corrupttest /var/lib/strata/blk/client/corrupttest",
             "cp /var/lib/strata/blk-parts/client/sysdisk.g3/p1_esp/data /var/lib/strata/blk-parts/client/sysdisk.g3/p1_esp/hashes /var/lib/strata/blk-parts/client/sysdisk.g3/p1_esp/hashes.l1 /var/lib/strata/blk/client/corrupttest/",
             "chmod 0600 /var/lib/strata/blk/client/corrupttest/hashes.l1",
             "printf '\\xde\\xad\\xbe\\xef\\xca\\xfe\\xba\\xbe' | dd of=/var/lib/strata/blk/client/corrupttest/hashes.l1 bs=1 seek=64 count=8 conv=notrunc status=none",

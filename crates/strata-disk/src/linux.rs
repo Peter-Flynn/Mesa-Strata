@@ -77,8 +77,10 @@ pub struct MountEntry {
     pub minor: u32,
     pub root: String,
     pub mount_point: PathBuf,
+    pub mount_options: String,
     pub fs_type: String,
     pub mount_source: String,
+    pub super_options: String,
 }
 
 pub fn unescape_mountinfo(s: &str) -> String {
@@ -126,8 +128,10 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
             minor,
             root: unescape_mountinfo(fields[3]),
             mount_point: PathBuf::from(unescape_mountinfo(fields[4])),
+            mount_options: unescape_mountinfo(fields[5]),
             fs_type: unescape_mountinfo(fields[sep + 1]),
             mount_source: unescape_mountinfo(fields[sep + 2]),
+            super_options: fields.get(sep + 3).map(|s| unescape_mountinfo(s)).unwrap_or_default(),
         });
     }
     entries
@@ -1339,8 +1343,10 @@ mod tests {
         assert_eq!(entries[0].minor, 44);
         assert_eq!(entries[0].root, "/sub dir");
         assert_eq!(entries[0].mount_point, PathBuf::from("/tank/my vms\ttab\nnl\\bs"));
+        assert_eq!(entries[0].mount_options, "rw,noatime");
         assert_eq!(entries[0].fs_type, "zfs");
         assert_eq!(entries[0].mount_source, "rpool/my vms");
+        assert_eq!(entries[0].super_options, "rw,xattr");
 
         assert_eq!(entries[1].mount_point, PathBuf::from("/mnt/a - b"));
         assert_eq!(entries[1].fs_type, "ext4");

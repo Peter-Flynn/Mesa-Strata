@@ -313,8 +313,10 @@ mod tests {
             minor: 42,
             root: "/".into(),
             mount_point: PathBuf::from("/mnt/btrfs"),
+            mount_options: "rw,relatime".into(),
             fs_type: "btrfs".into(),
             mount_source: "/dev/nvme0n1p1".into(),
+            super_options: "rw".into(),
         }];
         let resolver = |p: &Path| match p.to_str() {
             Some("/dev/nvme0n1p1") => Some((259, 1)),

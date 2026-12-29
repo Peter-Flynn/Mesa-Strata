@@ -6,6 +6,7 @@
 
 use std::io::{self, ErrorKind};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
@@ -20,18 +21,48 @@ use crate::{Error, Result};
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const PER_ADDR_CONNECT_CAP: Duration = Duration::from_secs(10);
+const PER_ADDR_CONNECT_MIN: Duration = Duration::from_secs(1);
+
+fn next_connect_attempt_timeout(remaining: Duration, rem_addrs: usize) -> Duration {
+    if rem_addrs > 1 {
+        let share = remaining / u32::try_from(rem_addrs).unwrap_or(u32::MAX);
+        share.min(PER_ADDR_CONNECT_CAP).max(PER_ADDR_CONNECT_MIN).min(remaining)
+    } else {
+        remaining
+    }
+}
 
 pub fn connect_tcp(server: &str) -> io::Result<TcpStream> {
+    connect_tcp_cancellable(server, None)
+}
+
+pub fn connect_tcp_cancellable(server: &str, cancel: Option<&AtomicBool>) -> io::Result<TcpStream> {
     use std::net::ToSocketAddrs;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(io::Error::new(ErrorKind::Interrupted, "operation cancelled"));
+    }
     let addrs: Vec<_> = server.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(ErrorKind::AddrNotAvailable, format!("{server} resolved to no address")));
+    }
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut last = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+    for (i, addr) in addrs.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "operation cancelled"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let budget = next_connect_attempt_timeout(remaining, addrs.len() - i);
+        match TcpStream::connect_timeout(addr, budget) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| io::Error::new(ErrorKind::AddrNotAvailable, format!("{server} resolved to no address"))))
+    Err(last.unwrap_or_else(|| io::Error::new(ErrorKind::TimedOut, format!("timed out connecting to {server}"))))
 }
 
 pub struct AuthedSession {
@@ -261,5 +292,20 @@ mod tests {
         });
         assert!(matches!(res3, Err(Error::Rejected(RejectReason::AuthFailed))));
         assert!(srv_t3.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn connect_timeout_budget_and_cancel() {
+        assert_eq!(next_connect_attempt_timeout(Duration::from_secs(30), 1), Duration::from_secs(30));
+        assert_eq!(next_connect_attempt_timeout(Duration::from_secs(30), 2), Duration::from_secs(10));
+        assert_eq!(next_connect_attempt_timeout(Duration::from_secs(30), 3), Duration::from_secs(10));
+        assert_eq!(next_connect_attempt_timeout(Duration::from_secs(30), 4), Duration::from_millis(7500));
+        assert_eq!(next_connect_attempt_timeout(Duration::from_secs(30), 60), Duration::from_secs(1));
+        assert_eq!(next_connect_attempt_timeout(Duration::from_millis(400), 4), Duration::from_millis(400));
+        assert_eq!(next_connect_attempt_timeout(Duration::from_millis(400), 1), Duration::from_millis(400));
+
+        let cancel = AtomicBool::new(true);
+        let err = connect_tcp_cancellable("127.0.0.1:1", Some(&cancel)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
     }
 }

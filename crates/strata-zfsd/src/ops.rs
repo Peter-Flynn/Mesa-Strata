@@ -733,8 +733,8 @@ impl RoClone {
         let r = strata_proto::crypto::random32();
         let id = u64::from_le_bytes(r[..8].try_into().unwrap());
         let clone_ds = format!("{clones_root}/{}{id:016x}", owner.prefix());
-        // Clone inherits mountpoint=none and readonly=on from _clones; root strata-mountd
-        // applies canmount=noauto,readonly=on,mountpoint=/run/strata-mountd/<id> on MountOpen.
+        // Clone inherits mountpoint=legacy and readonly=on from _clones; root strata-mountd
+        // mounts strictly this single dataset via mount(2) at /run/strata-mountd/<id>.
         zfs.clone_snapshot(origin_snap, &clone_ds, &[])?;
         match mount.mount_open(zfs, &clone_ds, true) {
             Ok(dir_fd) => Ok(Self { clone_ds, dir_fd }),
@@ -927,9 +927,9 @@ fn ensure_blk_dataset(
 ) -> Result<(), ZfsError> {
     let opts = cfg.block_source_opts(client, source);
     let dedup = if opts.dedup { "on" } else { "off" };
-    // Non-delegated properties (mountpoint=none/atime/exec/setuid/devices/volmode/sync/
-    // primarycache/logbias) inherit from <pool>/strata and <client>/blk; strata-mountd sets
-    // canmount=noauto before assigning a host-rootfs mountpoint on MountOpen.
+    // Non-delegated properties (mountpoint=legacy/atime/exec/setuid/devices/volmode/sync/
+    // primarycache/logbias) inherit from <pool>/strata and <client>/blk; strata-mountd mounts
+    // strictly this single dataset via mount(2) on MountOpen.
     let mut props = Vec::with_capacity(6);
     props.extend_from_slice(&[
         ("recordsize", opts.zfs_recordsize()),

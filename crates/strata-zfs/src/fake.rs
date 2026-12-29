@@ -990,7 +990,7 @@ impl Zfs for Fake {
             let canmount = d.props.get("canmount").map(String::as_str);
             let mountpoint =
                 d.props.get("mountpoint").map(String::as_str).or_else(|| st.inherited_prop(parent, "mountpoint"));
-            d.mounted = !matches!(canmount, Some("off" | "noauto")) && mountpoint != Some("none");
+            d.mounted = !matches!(canmount, Some("off" | "noauto")) && !matches!(mountpoint, Some("none" | "legacy"));
             st.datasets.insert(ds.to_string(), d);
             std::fs::create_dir_all(self.ds_files_dir(ds))?;
             Ok(())
@@ -1370,8 +1370,9 @@ impl Zfs for Fake {
             let readonly =
                 d.props.get("readonly").map(String::as_str).or_else(|| st.inherited_prop(parent, "readonly"))
                     == Some("on");
-            d.mounted =
-                kind == DsType::Filesystem && !matches!(canmount, Some("off" | "noauto")) && mountpoint != Some("none");
+            d.mounted = kind == DsType::Filesystem
+                && !matches!(canmount, Some("off" | "noauto"))
+                && !matches!(mountpoint, Some("none" | "legacy"));
             if kind == DsType::Filesystem {
                 self.restore_dir_files(target_ds, &s.files, readonly)?;
             }

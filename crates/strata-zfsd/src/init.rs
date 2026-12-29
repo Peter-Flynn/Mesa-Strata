@@ -85,7 +85,7 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
     let pubkey = ensure_server_key(&cfg.server_key_path(), &cfg.server_pub_path(), zfsd_user)?;
 
     let clones_ds = cfg.clones_root();
-    let clones_props = [("canmount", "off"), ("mountpoint", "none"), ("readonly", "on")];
+    let clones_props = [("canmount", "off"), ("mountpoint", "legacy"), ("readonly", "on")];
     ensure(zfs, &clones_ds, &clones_props)?;
     zfs.set_props(&clones_ds, &clones_props).with_context(|| format!("setting properties on {clones_ds}"))?;
     // Delegate strictly per subtree so `<pool>/strata`, `_server`, and `<client>` carry zero
@@ -106,11 +106,12 @@ pub fn init(cfg: &ServerConfig, zfs: &dyn Zfs, zfsd_user: &str) -> anyhow::Resul
 
         let blk_ds = cfg.client_blk(name);
         // Set sync/primarycache/logbias on <client>/blk so child block datasets inherit them
-        // without delegating those properties to non-root strata-zfs. Keep mountpoint=none so
-        // new children never auto-mount; strata-mountd assigns host-rootfs mountpoints on demand.
+        // without delegating those properties to non-root strata-zfs. Inherit mountpoint=legacy so
+        // neither OpenZFS changelist_postfix nor zfs-mount.service can auto-mount any descendant;
+        // strata-mountd mounts strictly single datasets via mount(2) on demand.
         let blk_props = [
             ("canmount", "off"),
-            ("mountpoint", "none"),
+            ("mountpoint", "legacy"),
             ("logbias", "throughput"),
             ("sync", "standard"),
             ("primarycache", "all"),
@@ -220,7 +221,7 @@ mod tests {
         );
         assert!(z.exists("tank/strata/_clones").unwrap());
         assert_eq!(z.get_prop("tank/strata/_clones", "canmount").unwrap().as_deref(), Some("off"));
-        assert_eq!(z.get_prop("tank/strata/_clones", "mountpoint").unwrap().as_deref(), Some("none"));
+        assert_eq!(z.get_prop("tank/strata/_clones", "mountpoint").unwrap().as_deref(), Some("legacy"));
         assert_eq!(z.get_prop("tank/strata/_clones", "readonly").unwrap().as_deref(), Some("on"));
         assert!(z.exists("tank/strata/nas/ds").unwrap());
         assert_eq!(z.get_prop("tank/strata/nas/ds", "mountpoint").unwrap().as_deref(), Some("none"));
@@ -228,10 +229,14 @@ mod tests {
         assert_eq!(z.get_prop("tank/strata/nas/ds", "logbias").unwrap(), None);
         assert!(z.exists("tank/strata/nas/blk").unwrap());
         assert_eq!(z.get_prop("tank/strata/nas/blk", "canmount").unwrap().as_deref(), Some("off"));
-        assert_eq!(z.get_prop("tank/strata/nas/blk", "mountpoint").unwrap().as_deref(), Some("none"));
+        assert_eq!(z.get_prop("tank/strata/nas/blk", "mountpoint").unwrap().as_deref(), Some("legacy"));
         assert_eq!(z.get_prop("tank/strata/nas/blk", "logbias").unwrap().as_deref(), Some("throughput"));
         assert_eq!(z.get_prop("tank/strata/nas/blk", "overlay").unwrap().as_deref(), Some("off"));
         assert_eq!(z.get_prop("tank/strata/nas", "quota").unwrap().as_deref(), Some("1T"));
+
+        z.create("tank/strata/nas/blk/child", &[]).unwrap();
+        assert_eq!(z.get_prop("tank/strata/nas/blk/child", "mountpoint").unwrap().as_deref(), Some("legacy"));
+        assert_eq!(z.get_prop("tank/strata/nas/blk/child", "mounted").unwrap().as_deref(), Some("no"));
 
         // Zero delegations on root, _server, and per-client parent.
         for zero_ds in ["tank/strata", "tank/strata/_server", "tank/strata/nas"] {

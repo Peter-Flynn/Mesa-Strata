@@ -13,7 +13,7 @@ use strata_proto::local::LocalSock;
 use strata_proto::msg::SourceKind;
 use strata_proto::names::{DurationError, parse_duration_secs, utc_readable, valid_name};
 use strata_proto::zipc::{CloneOwner, ZReq, ZResp};
-use strata_zfs::{PoolScrubStatus, ScanFunction, ScanState, Zfs, ZfsError, unmount_idempotent};
+use strata_zfs::{PoolScrubStatus, ScanFunction, ScanState, Zfs, ZfsError};
 use zeroize::Zeroizing;
 
 use crate::auth::MAX_RESTORE_TOKEN_TTL_SECS;
@@ -314,7 +314,8 @@ pub fn forget(cfg: &ServerConfig, zfs: &dyn Zfs, target: &str, yes: bool) -> any
     let unmount_one = |mc: &MountClient, ds: &str| -> anyhow::Result<()> {
         if let Err(e) = mc.unmount(zfs, ds) {
             if rustix::process::geteuid().is_root() {
-                unmount_idempotent(zfs, ds).map_err(|_| e)?;
+                // `zfs unmount` refuses `mountpoint=legacy` datasets; fall back to direct `umount2`.
+                crate::mountd::unmount_direct(&cfg.pool, ds).map_err(|_| e)?;
             } else {
                 return Err(e);
             }
@@ -1006,7 +1007,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use strata_blockio::hash::{HASH_LEN, HEADER_LEN, MIN_BLOCK_SIZE, canonical_hash};
     use strata_proto::msg::BlockGeometry;
-    use strata_zfs::{Fake, VdevErrorSummary};
+    use strata_zfs::{Fake, VdevErrorSummary, unmount_idempotent};
 
     use crate::ops::{open_block_write, open_disk_part_write, open_disk_write, write_layout_atomic};
 

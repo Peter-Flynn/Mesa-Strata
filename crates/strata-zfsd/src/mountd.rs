@@ -3,21 +3,25 @@
 //! Linux cannot delegate `mount`, `unmount`, `mountpoint`, or `canmount` to non-root users.
 //! `strata-mountd` authenticates callers via `SO_PEERCRED` (allowing only `zfs_uid` or root),
 //! enforces a strict dataset allowlist (`<pool>/strata/<client>/blk/<source>[.g<N>][/<part>]` and
-//! `<pool>/strata/_clones/{z,s}-<id>`), sets `canmount=noauto` before assigning a host-rootfs
-//! `0700 root:root` mountpoint completely outside any `strata-zfs`-delegated ZFS dataset
-//! (`/var/lib/strata/blk`, `/var/lib/strata/blk-parts`, `/run/strata-mountd`), verifies
-//! `fstatfs(dir_fd).f_type == ZFS_SUPER_MAGIC` across a mount boundary, applies
-//! `fchown`/`fchmod(0700)` on `dir_fd` itself for writable mounts, and passes `dir_fd` back over
-//! `SCM_RIGHTS`.
+//! `<pool>/strata/_clones/{z,s}-<id>`), verifies `type=filesystem` and `mountpoint=legacy`
+//! (never mutating `mountpoint` or `canmount`), prepares a plain host-rootfs `0700 root:root`
+//! mountpoint completely outside any `strata-zfs`-delegated ZFS dataset (`/var/lib/strata/blk`,
+//! `/var/lib/strata/blk-parts`, `/run/strata-mountd`), mounts strictly that single dataset via
+//! Linux `mount(2)`, verifies `fstatfs(dir_fd).f_type == ZFS_SUPER_MAGIC`, cross-`st_dev` mount
+//! boundary, and `/proc/self/mountinfo` source/dev/mode match, applies `fchown`/`fchmod(0700)` on
+//! `dir_fd` itself for writable mounts, and passes `dir_fd` back over `SCM_RIGHTS`.
 
+use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
+use rustix::mount::{MountFlags, UnmountFlags};
 use rustix::process::{Gid, Uid};
+use strata_disk::linux::MountEntry;
 pub use strata_proto::fs::ZFS_SUPER_MAGIC;
 use strata_proto::local::{LocalListener, LocalSock};
 use strata_proto::names::valid_name;
@@ -29,6 +33,127 @@ use crate::config::ServerConfig;
 pub const CLONE_MOUNT_PREFIX: &str = "/run/strata-mountd";
 pub const BLK_MOUNT_PREFIX: &str = "/var/lib/strata/blk";
 pub const BLK_PARTS_MOUNT_PREFIX: &str = "/var/lib/strata/blk-parts";
+
+trait OsMount: Send + Sync {
+    fn mount_zfs(&self, dataset: &str, target: &Path, readonly: bool) -> Result<(), Errno>;
+    fn unmount_path(&self, target: &Path) -> Result<(), Errno>;
+    fn read_mountinfo(&self) -> io::Result<Vec<MountEntry>>;
+}
+
+struct RealOsMount;
+
+impl OsMount for RealOsMount {
+    fn mount_zfs(&self, dataset: &str, target: &Path, readonly: bool) -> Result<(), Errno> {
+        let mut flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::NOATIME;
+        // Linux `fs_context_for_mount` initializes `fc->sb_flags_mask = 0`, and OpenZFS
+        // `zpl_get_tree` only sets `vfs_do_readonly` (preventing `zfs_register_callbacks` from
+        // clearing `SB_RDONLY` on a `readonly=off` dataset) when `sb_flags_mask & SB_RDONLY` is
+        // set via `"ro"`. Pass `None` for writable mounts so `readonly=on` is never overridden.
+        let data = if readonly {
+            flags |= MountFlags::RDONLY;
+            Some(c"ro")
+        } else {
+            None
+        };
+        rustix::mount::mount(dataset, target, "zfs", flags, data)
+    }
+
+    fn unmount_path(&self, target: &Path) -> Result<(), Errno> {
+        rustix::mount::unmount(target, UnmountFlags::empty())
+    }
+
+    fn read_mountinfo(&self) -> io::Result<Vec<MountEntry>> {
+        strata_disk::linux::read_mountinfo()
+    }
+}
+
+fn has_mount_opt(opts: &str, key: &str) -> bool {
+    opts.split(',').any(|o| o == key)
+}
+
+fn find_mount_at<'a>(entries: &'a [MountEntry], mount_point: &Path) -> Option<&'a MountEntry> {
+    // `/proc/self/mountinfo` lists mounts in stack order; the last match is the topmost mount.
+    entries.iter().rev().find(|e| e.mount_point == mount_point)
+}
+
+fn verify_mount_entry(
+    entry: &MountEntry,
+    expected_mp: &Path,
+    dataset: &str,
+    readonly: bool,
+    expected_dev: Option<(u32, u32)>,
+) -> Result<(), String> {
+    if entry.fs_type != "zfs" {
+        return Err(format!(
+            "refusing mountpoint {}: mounted fs_type {:?} != \"zfs\"",
+            expected_mp.display(),
+            entry.fs_type
+        ));
+    }
+    if entry.mount_source != dataset {
+        return Err(format!(
+            "refusing mountpoint {}: mounted source {:?} != expected {dataset:?}",
+            expected_mp.display(),
+            entry.mount_source
+        ));
+    }
+    if entry.root != "/" {
+        return Err(format!("refusing mountpoint {}: mounted root {:?} != \"/\"", expected_mp.display(), entry.root));
+    }
+    let mnt_ro = has_mount_opt(&entry.mount_options, "ro");
+    let mnt_rw = has_mount_opt(&entry.mount_options, "rw");
+    let sb_ro = has_mount_opt(&entry.super_options, "ro");
+    let sb_rw = has_mount_opt(&entry.super_options, "rw");
+    if readonly {
+        if !mnt_ro || mnt_rw || !sb_ro || sb_rw {
+            return Err(format!(
+                "refusing mountpoint {}: expected read-only mount (mount_opts={:?}, super_opts={:?})",
+                expected_mp.display(),
+                entry.mount_options,
+                entry.super_options
+            ));
+        }
+    } else if !mnt_rw || mnt_ro || !sb_rw || sb_ro {
+        return Err(format!(
+            "refusing mountpoint {}: expected read-write mount (mount_opts={:?}, super_opts={:?})",
+            expected_mp.display(),
+            entry.mount_options,
+            entry.super_options
+        ));
+    }
+    if let Some((maj, min)) = expected_dev
+        && (entry.major, entry.minor) != (maj, min)
+    {
+        return Err(format!(
+            "refusing mountpoint {}: mountinfo dev {}:{} != opened fd dev {maj}:{min}",
+            expected_mp.display(),
+            entry.major,
+            entry.minor
+        ));
+    }
+    Ok(())
+}
+
+// Preserves OpenZFS `overlay=off` semantics on direct `mount(2)` by refusing to overmount a
+// non-empty host-rootfs directory.
+fn ensure_empty_unmounted_dir(parent_fd: &OwnedFd, leaf: &str, label: &Path) -> Result<(), String> {
+    let fd = rustix::fs::openat(
+        parent_fd,
+        leaf,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("opening {}: {e}", label.display()))?;
+    let mut dir = Dir::new(fd).map_err(|e| format!("reading {}: {e}", label.display()))?;
+    for entry in &mut dir {
+        let entry = entry.map_err(|e| format!("reading {}: {e}", label.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            return Err(format!("refusing mount on non-empty directory {}", label.display()));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountTarget {
@@ -96,11 +221,43 @@ fn ensure_locked_dir(parent_fd: &OwnedFd, name: &str, label: &Path, is_root: boo
     Ok(fd)
 }
 
+pub fn unmount_direct(pool: &str, dataset: &str) -> Result<(), String> {
+    let target = validate_mount_dataset(pool, dataset)?;
+    let mp = match &target {
+        MountTarget::Block { client, member } => PathBuf::from(BLK_MOUNT_PREFIX).join(client).join(member),
+        MountTarget::BlockPart { client, member, part } => {
+            PathBuf::from(BLK_PARTS_MOUNT_PREFIX).join(client).join(member).join(part)
+        }
+        MountTarget::Clone { clone_id, .. } => PathBuf::from(CLONE_MOUNT_PREFIX).join(clone_id),
+    };
+    let mounts = strata_disk::linux::read_mountinfo().map_err(|e| format!("reading /proc/self/mountinfo: {e}"))?;
+    if let Some(entry) = find_mount_at(&mounts, &mp)
+        && (entry.fs_type != "zfs" || entry.mount_source != dataset)
+    {
+        return Err(format!(
+            "refusing to unmount {}: mounted as {:?} ({:?}), expected {dataset:?}",
+            mp.display(),
+            entry.mount_source,
+            entry.fs_type
+        ));
+    }
+    match rustix::mount::unmount(&mp, UnmountFlags::empty()) {
+        Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => {}
+        Err(e) => return Err(format!("unmounting {}: {e}", mp.display())),
+    }
+    let _ = std::fs::remove_dir(&mp);
+    if let MountTarget::BlockPart { client, member, .. } = target {
+        let _ = std::fs::remove_dir(PathBuf::from(BLK_PARTS_MOUNT_PREFIX).join(client).join(member));
+    }
+    Ok(())
+}
+
 pub struct Mountd {
     pool: String,
     zfs_uid: u32,
     zfs_gid: u32,
     zfs: Arc<dyn Zfs>,
+    os: Arc<dyn OsMount>,
     blk_prefix: PathBuf,
     blk_parts_prefix: PathBuf,
     clone_prefix: PathBuf,
@@ -117,6 +274,7 @@ impl Mountd {
             zfs_uid,
             zfs_gid,
             zfs,
+            os: Arc::new(RealOsMount),
             blk_prefix: PathBuf::from(BLK_MOUNT_PREFIX),
             blk_parts_prefix: PathBuf::from(BLK_PARTS_MOUNT_PREFIX),
             clone_prefix: PathBuf::from(CLONE_MOUNT_PREFIX),
@@ -133,6 +291,12 @@ impl Mountd {
         self
     }
 
+    #[cfg(test)]
+    fn with_os_mount(mut self, os: Arc<dyn OsMount>) -> Self {
+        self.os = os;
+        self
+    }
+
     fn mount_path(&self, target: &MountTarget) -> PathBuf {
         match target {
             MountTarget::Block { client, member } => self.blk_prefix.join(client).join(member),
@@ -141,6 +305,28 @@ impl Mountd {
             }
             MountTarget::Clone { clone_id, .. } => self.clone_prefix.join(clone_id),
         }
+    }
+
+    fn unmount_path_idempotent(&self, mp: &Path) -> Result<(), String> {
+        match self.os.unmount_path(mp) {
+            Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(format!("unmounting {}: {e}", mp.display())),
+        }
+    }
+
+    fn unmount_expected(&self, dataset: &str, mp: &Path) -> Result<(), String> {
+        let mounts = self.os.read_mountinfo().map_err(|e| format!("reading /proc/self/mountinfo: {e}"))?;
+        if let Some(entry) = find_mount_at(&mounts, mp)
+            && (entry.fs_type != "zfs" || entry.mount_source != dataset)
+        {
+            return Err(format!(
+                "refusing to unmount {}: mounted as {:?} ({:?}), expected {dataset:?}",
+                mp.display(),
+                entry.mount_source,
+                entry.fs_type
+            ));
+        }
+        self.unmount_path_idempotent(mp)
     }
 
     // Walks from `/` with `O_NOFOLLOW | O_DIRECTORY`, creating/verifying every directory under the
@@ -315,54 +501,40 @@ impl Mountd {
 
         let mut did_mount = false;
         let open_res = (|| -> Result<OwnedFd, String> {
-            let props = self
-                .zfs
-                .get_props(dataset, &["mounted", "canmount", "mountpoint", "readonly"])
-                .map_err(|e| e.to_string())?;
-            let mut mounted =
-                props[0].as_deref().ok_or_else(|| format!("{dataset}: missing mounted property"))?.to_string();
-            let canmount = props[1].as_deref();
-            let cur_mp = props[2].as_deref();
-            let cur_ro = props[3].as_deref();
-
-            // Non-root strata-zfs has no canmount/mountpoint delegation. Always set
-            // `canmount=noauto` strictly BEFORE `mountpoint=<mp>` so `zfs set mountpoint` never
-            // auto-mounts early and `zfs-mount.service` never auto-mounts block datasets at boot.
-            match target {
-                MountTarget::Clone { .. } => {
-                    if canmount != Some("noauto") || cur_ro != Some("on") {
-                        self.zfs
-                            .set_props(dataset, &[("canmount", "noauto"), ("readonly", "on")])
-                            .map_err(|e| e.to_string())?;
-                    }
+            let props = self.zfs.get_props(dataset, &["type", "mountpoint", "readonly"]).map_err(|e| e.to_string())?;
+            let ds_type = props[0].as_deref();
+            if ds_type != Some("filesystem") {
+                return Err(format!("{dataset}: expected type=filesystem, got {ds_type:?}"));
+            }
+            let cur_mp = props[1].as_deref();
+            if cur_mp != Some("legacy") {
+                return Err(format!("{dataset}: expected mountpoint=legacy, got {cur_mp:?}"));
+            }
+            let cur_ro = props[2].as_deref();
+            if matches!(target, MountTarget::Clone { .. }) {
+                if cur_ro != Some("on") {
+                    self.zfs.set_props(dataset, &[("readonly", "on")]).map_err(|e| e.to_string())?;
                 }
-                MountTarget::Block { .. } | MountTarget::BlockPart { .. } => {
-                    if canmount != Some("noauto") {
-                        self.zfs.set_props(dataset, &[("canmount", "noauto")]).map_err(|e| e.to_string())?;
-                    }
-                }
+            } else if !readonly && cur_ro == Some("on") {
+                return Err(format!("{dataset}: refusing writable mount of readonly=on dataset"));
             }
 
-            if cur_mp != Some(expected_mp) {
-                if mounted == "yes" {
-                    unmount_idempotent(&*self.zfs, dataset).map_err(|e| e.to_string())?;
-                }
-                self.zfs.set_props(dataset, &[("mountpoint", expected_mp)]).map_err(|e| e.to_string())?;
-                let updated = self.zfs.get_props(dataset, &["mounted", "mountpoint"]).map_err(|e| e.to_string())?;
-                mounted =
-                    updated[0].as_deref().ok_or_else(|| format!("{dataset}: missing mounted property"))?.to_string();
-                let actual_mp =
-                    updated[1].as_deref().ok_or_else(|| format!("{dataset}: missing mountpoint property"))?;
-                if actual_mp != expected_mp {
-                    return Err(format!("{dataset}: mountpoint {actual_mp:?} != expected {expected_mp:?}"));
-                }
-            }
-
-            if mounted != "yes" {
-                match self.zfs.mount(dataset) {
+            let pre_mounts = self.os.read_mountinfo().map_err(|e| format!("reading /proc/self/mountinfo: {e}"))?;
+            if let Some(existing) = find_mount_at(&pre_mounts, &full_mp) {
+                verify_mount_entry(existing, &full_mp, dataset, readonly, None)?;
+            } else {
+                ensure_empty_unmounted_dir(&parent_fd, &leaf, &full_mp)?;
+                match self.os.mount_zfs(dataset, &full_mp, readonly) {
                     Ok(()) => did_mount = true,
-                    Err(ZfsError::Failed(e)) if e.contains("already mounted") => {}
-                    Err(e) => return Err(e.to_string()),
+                    Err(Errno::BUSY) => {
+                        let cur_mounts =
+                            self.os.read_mountinfo().map_err(|e| format!("reading /proc/self/mountinfo: {e}"))?;
+                        let existing = find_mount_at(&cur_mounts, &full_mp).ok_or_else(|| {
+                            format!("mount({dataset} -> {expected_mp}): EBUSY (not mounted at {expected_mp})")
+                        })?;
+                        verify_mount_entry(existing, &full_mp, dataset, readonly, None)?;
+                    }
+                    Err(e) => return Err(format!("mount({dataset} -> {expected_mp}): {e}")),
                 }
             }
 
@@ -383,6 +555,12 @@ impl Mountd {
             if dir_st.st_dev == parent_st.st_dev {
                 return Err(format!("refusing unmounted directory {expected_mp} (same st_dev as parent)"));
             }
+            let post_mounts = self.os.read_mountinfo().map_err(|e| format!("reading /proc/self/mountinfo: {e}"))?;
+            let mounted_entry = find_mount_at(&post_mounts, &full_mp)
+                .ok_or_else(|| format!("refusing unverified mountpoint {expected_mp}: absent from mountinfo"))?;
+            let dir_dev = (rustix::fs::major(dir_st.st_dev), rustix::fs::minor(dir_st.st_dev));
+            verify_mount_entry(mounted_entry, &full_mp, dataset, readonly, Some(dir_dev))?;
+
             if !readonly {
                 rustix::fs::fchown(&dir_fd, Some(Uid::from_raw(self.zfs_uid)), Some(Gid::from_raw(self.zfs_gid)))
                     .map_err(|e| format!("fchown {expected_mp}: {e}"))?;
@@ -396,7 +574,7 @@ impl Mountd {
             Ok(dir_fd) => (MountResp::Ok, Some(dir_fd)),
             Err(msg) => {
                 if did_mount {
-                    let _ = unmount_idempotent(&*self.zfs, dataset);
+                    let _ = self.unmount_path_idempotent(&full_mp);
                 }
                 if did_mount || created_leaf {
                     let _ = std::fs::remove_dir(&full_mp);
@@ -411,10 +589,10 @@ impl Mountd {
             Ok(t) => t,
             Err(e) => return MountResp::err(e),
         };
-        if let Err(e) = unmount_idempotent(&*self.zfs, dataset) {
-            return MountResp::err(e.to_string());
-        }
         let mp = self.mount_path(&target);
+        if let Err(e) = self.unmount_expected(dataset, &mp) {
+            return MountResp::err(e);
+        }
         let _ = std::fs::remove_dir(&mp);
         if let MountTarget::BlockPart { client, member, .. } = target {
             let _ = std::fs::remove_dir(self.blk_parts_prefix.join(client).join(member));
@@ -438,11 +616,12 @@ impl Mountd {
             if child_owner != owner {
                 continue;
             }
-            if let Err(e) = unmount_idempotent(&*self.zfs, &name) {
-                first_err.get_or_insert(e.to_string());
+            let mp = self.clone_prefix.join(&clone_id);
+            if let Err(e) = self.unmount_expected(&name, &mp) {
+                first_err.get_or_insert(e);
                 continue;
             }
-            let _ = std::fs::remove_dir(self.clone_prefix.join(&clone_id));
+            let _ = std::fs::remove_dir(&mp);
         }
         match first_err {
             Some(e) => MountResp::err(e),
@@ -676,15 +855,71 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct MockOsState {
+        log: Vec<String>,
+        mounts: Vec<MountEntry>,
+        busy_unmounts: std::collections::BTreeSet<PathBuf>,
+        mount_errno: Option<Errno>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockOsMount(Arc<std::sync::Mutex<MockOsState>>);
+
+    impl MockOsMount {
+        fn mk_entry(mp: &Path, ds: &str, ro: bool) -> MountEntry {
+            let mode = if ro { "ro" } else { "rw" };
+            MountEntry {
+                major: 0,
+                minor: 99,
+                root: "/".into(),
+                mount_point: mp.to_path_buf(),
+                mount_options: format!("{mode},nosuid,nodev,noexec,noatime"),
+                fs_type: "zfs".into(),
+                mount_source: ds.into(),
+                super_options: format!("{mode},xattr,noacl,casesensitive"),
+            }
+        }
+    }
+
+    impl OsMount for MockOsMount {
+        fn mount_zfs(&self, dataset: &str, target: &Path, readonly: bool) -> Result<(), Errno> {
+            let mut st = self.0.lock().unwrap();
+            let mode = if readonly { "ro" } else { "rw" };
+            st.log.push(format!("mount_zfs:{dataset}:{}:{mode}", target.display()));
+            if let Some(err) = st.mount_errno {
+                return Err(err);
+            }
+            st.mounts.push(Self::mk_entry(target, dataset, readonly));
+            Ok(())
+        }
+
+        fn unmount_path(&self, target: &Path) -> Result<(), Errno> {
+            let mut st = self.0.lock().unwrap();
+            st.log.push(format!("unmount:{}", target.display()));
+            if st.busy_unmounts.contains(target) {
+                return Err(Errno::BUSY);
+            }
+            let before = st.mounts.len();
+            st.mounts.retain(|e| e.mount_point != target);
+            if st.mounts.len() == before { Err(Errno::INVAL) } else { Ok(()) }
+        }
+
+        fn read_mountinfo(&self) -> io::Result<Vec<MountEntry>> {
+            Ok(self.0.lock().unwrap().mounts.clone())
+        }
+    }
+
     #[test]
     fn mountd_sweep_clones_scopes_to_owner_over_socket() {
         let dir = tempfile::tempdir().unwrap();
         let fake = strata_zfs::Fake::open(dir.path().join("zfs")).unwrap();
         fake.create_pool("tank").unwrap();
-        fake.create("tank/strata", &[]).unwrap();
-        fake.create("tank/strata/_clones", &[("canmount", "off"), ("readonly", "on")]).unwrap();
-        fake.create("tank/strata/nas", &[]).unwrap();
-        fake.create("tank/strata/nas/blk", &[]).unwrap();
+        fake.create("tank/strata", &[("canmount", "off"), ("mountpoint", "none")]).unwrap();
+        fake.create("tank/strata/_clones", &[("canmount", "off"), ("mountpoint", "legacy"), ("readonly", "on")])
+            .unwrap();
+        fake.create("tank/strata/nas", &[("canmount", "off")]).unwrap();
+        fake.create("tank/strata/nas/blk", &[("canmount", "off"), ("mountpoint", "legacy")]).unwrap();
         fake.create("tank/strata/nas/blk/vm1", &[]).unwrap();
         fake.snapshot(&["tank/strata/nas/blk/vm1@strata-20260101T000000Z-g1".into()], &[]).unwrap();
         let snap = "tank/strata/nas/blk/vm1@strata-20260101T000000Z-g1";
@@ -692,37 +927,58 @@ mod tests {
         let z_clone = "tank/strata/_clones/z-0123456789abcdef";
         let s_idle = "tank/strata/_clones/s-0123456789abcdef";
         let s_busy = "tank/strata/_clones/s-fedcba9876543210";
-        for ds in [z_clone, s_idle, s_busy] {
+        let clones_root = dir.path().join("strata-mountd");
+        std::fs::create_dir_all(&clones_root).unwrap();
+
+        let os = MockOsMount::default();
+        for (ds, id) in
+            [(z_clone, "z-0123456789abcdef"), (s_idle, "s-0123456789abcdef"), (s_busy, "s-fedcba9876543210")]
+        {
             fake.clone_snapshot(snap, ds, &[]).unwrap();
-            fake.mount(ds).unwrap();
+            let mp = clones_root.join(id);
+            std::fs::create_dir_all(&mp).unwrap();
+            os.0.lock().unwrap().mounts.push(MockOsMount::mk_entry(&mp, ds, true));
         }
-        fake.set_props(s_busy, &[("fake:busy", "on")]).unwrap();
+        os.0.lock().unwrap().busy_unmounts.insert(clones_root.join("s-fedcba9876543210"));
 
         let zfs: Arc<dyn Zfs> = Arc::new(fake.clone());
         let sock_path = dir.path().join("mountd.sock");
         let listener = LocalListener::bind(&sock_path).unwrap();
         let mountd =
             Mountd::new("tank".into(), rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw(), zfs)
-                .unwrap();
+                .unwrap()
+                .with_mount_roots(dir.path().join("blk"), dir.path().join("blk-parts"), clones_root.clone())
+                .with_os_mount(Arc::new(os.clone()));
         std::thread::spawn(move || {
             let _ = mountd.serve(listener);
         });
 
         let client = MountClient::Socket(sock_path);
         client.sweep_clones(&fake, "tank/strata/_clones", CloneOwner::Zfsd).unwrap();
-        assert_eq!(fake.get_prop(z_clone, "mounted").unwrap().as_deref(), Some("no"));
-        assert_eq!(fake.get_prop(s_idle, "mounted").unwrap().as_deref(), Some("yes"));
-        assert_eq!(fake.get_prop(s_busy, "mounted").unwrap().as_deref(), Some("yes"));
+        {
+            let st = os.0.lock().unwrap();
+            assert!(!st.mounts.iter().any(|e| e.mount_source == z_clone));
+            assert!(st.mounts.iter().any(|e| e.mount_source == s_idle));
+            assert!(st.mounts.iter().any(|e| e.mount_source == s_busy));
+        }
+        assert!(!clones_root.join("z-0123456789abcdef").exists());
 
-        fake.mount(z_clone).unwrap();
+        let z_mp = clones_root.join("z-0123456789abcdef");
+        std::fs::create_dir_all(&z_mp).unwrap();
+        os.0.lock().unwrap().mounts.push(MockOsMount::mk_entry(&z_mp, z_clone, true));
         assert!(client.sweep_clones(&fake, "tank/strata/_clones", CloneOwner::Scrub).is_err());
-        assert_eq!(fake.get_prop(z_clone, "mounted").unwrap().as_deref(), Some("yes"));
-        assert_eq!(fake.get_prop(s_idle, "mounted").unwrap().as_deref(), Some("no"));
-        assert_eq!(fake.get_prop(s_busy, "mounted").unwrap().as_deref(), Some("yes"));
+        {
+            let st = os.0.lock().unwrap();
+            assert!(st.mounts.iter().any(|e| e.mount_source == z_clone));
+            assert!(!st.mounts.iter().any(|e| e.mount_source == s_idle));
+            assert!(st.mounts.iter().any(|e| e.mount_source == s_busy));
+        }
+        assert!(!clones_root.join("s-0123456789abcdef").exists());
+        assert!(clones_root.join("s-fedcba9876543210").exists());
     }
 
     #[test]
-    fn block_and_block_part_host_rootfs_mounts_and_noauto_order() {
+    fn legacy_direct_mount_validation_and_rollback() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         use std::sync::Mutex;
         use strata_zfs::{WrappedZfs, ZfsWrap};
@@ -742,11 +998,11 @@ mod tests {
                 self.inner.set_props(target, props)
             }
             fn mount(&self, ds: &str) -> strata_zfs::Result<()> {
-                self.log.lock().unwrap().push(format!("mount:{ds}"));
+                self.log.lock().unwrap().push(format!("zfs_mount:{ds}"));
                 self.inner.mount(ds)
             }
             fn unmount(&self, ds: &str) -> strata_zfs::Result<()> {
-                self.log.lock().unwrap().push(format!("unmount:{ds}"));
+                self.log.lock().unwrap().push(format!("zfs_unmount:{ds}"));
                 self.inner.unmount(ds)
             }
         }
@@ -755,13 +1011,23 @@ mod tests {
         let fake = strata_zfs::Fake::open(dir.path().join("zfs")).unwrap();
         fake.create_pool("tank").unwrap();
         fake.create("tank/strata", &[("canmount", "off"), ("mountpoint", "none")]).unwrap();
+        fake.create("tank/strata/_clones", &[("canmount", "off"), ("mountpoint", "legacy")]).unwrap();
         fake.create("tank/strata/nas", &[("canmount", "off")]).unwrap();
-        fake.create("tank/strata/nas/blk", &[("canmount", "off"), ("mountpoint", "none")]).unwrap();
+        fake.create("tank/strata/nas/blk", &[("canmount", "off"), ("mountpoint", "legacy")]).unwrap();
         fake.create("tank/strata/nas/blk/sysdisk", &[]).unwrap();
         fake.create("tank/strata/nas/blk/sysdisk/p1_esp", &[]).unwrap();
         fake.create("tank/strata/nas/blk/sysdisk/p2_os", &[]).unwrap();
         fake.create("tank/strata/nas/blk/badmember", &[]).unwrap();
         fake.create("tank/strata/nas/blk/badmember/p1", &[]).unwrap();
+        fake.create("tank/strata/nas/blk/nonlegacy", &[("mountpoint", "/tmp/evil")]).unwrap();
+        fake.create("tank/strata/nas/blk/roblock", &[("readonly", "on")]).unwrap();
+        fake.snapshot(&["tank/strata/nas/blk/sysdisk@strata-20260101T000000Z-g1".into()], &[]).unwrap();
+        fake.clone_snapshot(
+            "tank/strata/nas/blk/sysdisk@strata-20260101T000000Z-g1",
+            "tank/strata/_clones/z-0123abcd",
+            &[],
+        )
+        .unwrap();
 
         let my_uid = rustix::process::geteuid().as_raw();
         let my_gid = rustix::process::getegid().as_raw();
@@ -785,76 +1051,135 @@ mod tests {
             PathBuf::from("/run/strata-mountd/z-0123abcd")
         );
 
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let spy: Arc<dyn Zfs> = Arc::new(WrappedZfs(RecordingZfs { inner: fake.clone(), log: log.clone() }));
+        let zfs_log = Arc::new(Mutex::new(Vec::new()));
+        let spy: Arc<dyn Zfs> = Arc::new(WrappedZfs(RecordingZfs { inner: fake.clone(), log: zfs_log.clone() }));
+        let os = MockOsMount::default();
         let blk_root = dir.path().join("strata").join("blk");
         let parts_root = dir.path().join("strata").join("blk-parts");
         let clones_root = dir.path().join("strata-mountd");
-        let mountd = Mountd::new("tank".into(), my_uid, my_gid, spy).unwrap().with_mount_roots(
-            blk_root.clone(),
-            parts_root.clone(),
-            clones_root,
-        );
+        let mountd = Mountd::new("tank".into(), my_uid, my_gid, spy)
+            .unwrap()
+            .with_mount_roots(blk_root.clone(), parts_root.clone(), clones_root.clone())
+            .with_os_mount(Arc::new(os.clone()));
 
-        // Mount BlockPart independently (without mounting parent sysdisk first): must set
-        // canmount=noauto strictly before mountpoint under blk-parts, lock down every directory
-        // to 0700, and roll back mount + leaf dir when sandbox non-ZFS fstatfs check rejects it.
+        // BlockPart mounts directly via mount(2) without mutating ZFS canmount/mountpoint, locks
+        // every directory to 0700, and rolls back mount + leaf dir when sandbox fstatfs rejects it.
         let part_ds = "tank/strata/nas/blk/sysdisk/p1_esp";
         let (resp, fd) = mountd.mount_open(part_ds, false);
         assert!(fd.is_none());
         let MountResp::Err(msg) = resp else { panic!("expected non-ZFS fstatfs rejection in sandbox") };
         assert!(msg.contains("non-ZFS") || msg.contains("same st_dev"), "{msg}");
-
         let exp_part_mp = parts_root.join("nas").join("sysdisk").join("p1_esp");
+        assert!(zfs_log.lock().unwrap().is_empty(), "must never mutate ZFS props or call zfs mount");
         assert_eq!(
-            *log.lock().unwrap(),
+            os.0.lock().unwrap().log,
             vec![
-                format!("set_props:{part_ds}:canmount=noauto"),
-                format!("set_props:{part_ds}:mountpoint={}", exp_part_mp.display()),
-                format!("mount:{part_ds}"),
-                format!("unmount:{part_ds}"),
+                format!("mount_zfs:{part_ds}:{}:rw", exp_part_mp.display()),
+                format!("unmount:{}", exp_part_mp.display()),
             ]
         );
-        assert_eq!(fake.get_prop(part_ds, "canmount").unwrap().as_deref(), Some("noauto"));
-        assert_eq!(fake.get_prop(part_ds, "mountpoint").unwrap().as_deref(), exp_part_mp.to_str());
-        assert_eq!(fake.get_prop(part_ds, "mounted").unwrap().as_deref(), Some("no"));
+        assert_eq!(fake.get_prop(part_ds, "mountpoint").unwrap().as_deref(), Some("legacy"));
         assert!(!exp_part_mp.exists(), "created leaf dir must be removed on failed mount");
         for d in [parts_root.clone(), parts_root.join("nas"), parts_root.join("nas").join("sysdisk")] {
             assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
         }
 
-        // Mount Block dataset under blk/<client>/<member> with identical canmount=noauto ordering.
-        log.lock().unwrap().clear();
-        let blk_ds = "tank/strata/nas/blk/sysdisk";
-        let (resp, fd) = mountd.mount_open(blk_ds, false);
-        assert!(fd.is_none());
+        // Clone missing readonly=on enforces only readonly=on (never canmount/mountpoint) and mounts ro.
+        os.0.lock().unwrap().log.clear();
+        let clone_ds = "tank/strata/_clones/z-0123abcd";
+        let (resp, _) = mountd.mount_open(clone_ds, true);
         assert!(matches!(resp, MountResp::Err(_)));
-        let exp_blk_mp = blk_root.join("nas").join("sysdisk");
+        let exp_clone_mp = clones_root.join("z-0123abcd");
+        assert_eq!(*zfs_log.lock().unwrap(), vec![format!("set_props:{clone_ds}:readonly=on")]);
         assert_eq!(
-            *log.lock().unwrap(),
+            os.0.lock().unwrap().log,
             vec![
-                format!("set_props:{blk_ds}:canmount=noauto"),
-                format!("set_props:{blk_ds}:mountpoint={}", exp_blk_mp.display()),
-                format!("mount:{blk_ds}"),
-                format!("unmount:{blk_ds}"),
+                format!("mount_zfs:{clone_ds}:{}:ro", exp_clone_mp.display()),
+                format!("unmount:{}", exp_clone_mp.display()),
             ]
         );
-        for d in [blk_root.clone(), blk_root.join("nas")] {
-            assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
-        }
 
-        // Planted symlinks at leaf or intermediate path components must be rejected before any ZFS call.
-        log.lock().unwrap().clear();
+        // Non-legacy mountpoint and writable mount on readonly=on dataset fail before mount(2).
+        zfs_log.lock().unwrap().clear();
+        os.0.lock().unwrap().log.clear();
+        let (resp, _) = mountd.mount_open("tank/strata/nas/blk/nonlegacy", false);
+        assert!(matches!(resp, MountResp::Err(m) if m.contains("mountpoint=legacy")));
+        let (resp, _) = mountd.mount_open("tank/strata/nas/blk/roblock", false);
+        assert!(matches!(resp, MountResp::Err(m) if m.contains("readonly=on")));
+        assert!(os.0.lock().unwrap().log.is_empty());
+
+        // Non-empty unmounted host leaf directory must be refused before mount(2) (overlay=off).
+        let exp_blk_mp = blk_root.join("nas").join("sysdisk");
+        std::fs::create_dir_all(&exp_blk_mp).unwrap();
+        std::fs::write(exp_blk_mp.join("stray"), b"x").unwrap();
+        let (resp, _) = mountd.mount_open("tank/strata/nas/blk/sysdisk", false);
+        assert!(matches!(resp, MountResp::Err(m) if m.contains("non-empty")));
+        assert!(os.0.lock().unwrap().log.is_empty());
+        std::fs::remove_file(exp_blk_mp.join("stray")).unwrap();
+
+        // Already-mounted mismatch (dataset or ro/rw) is rejected without calling unmount(2).
+        os.0.lock().unwrap().mounts.push(MockOsMount::mk_entry(&exp_blk_mp, "tank/strata/nas/blk/other", false));
+        let (resp, _) = mountd.mount_open("tank/strata/nas/blk/sysdisk", false);
+        assert!(matches!(resp, MountResp::Err(m) if m.contains("mounted source")));
+        assert!(os.0.lock().unwrap().log.is_empty());
+
+        os.0.lock().unwrap().mounts.clear();
+        os.0.lock().unwrap().mounts.push(MockOsMount::mk_entry(&exp_blk_mp, "tank/strata/nas/blk/sysdisk", true));
+        let (resp, _) = mountd.mount_open("tank/strata/nas/blk/sysdisk", false);
+        assert!(matches!(resp, MountResp::Err(m) if m.contains("expected read-write")));
+        assert!(os.0.lock().unwrap().log.is_empty());
+
+        // EBUSY race with mismatched mountinfo rejects cleanly without unmounting.
+        os.0.lock().unwrap().mounts.clear();
+        os.0.lock().unwrap().mount_errno = Some(Errno::BUSY);
+        let (resp, _) = mountd.mount_open("tank/strata/nas/blk/sysdisk", false);
+        assert!(matches!(resp, MountResp::Err(m) if m.contains("EBUSY")));
+        assert_eq!(
+            os.0.lock().unwrap().log,
+            vec![format!("mount_zfs:tank/strata/nas/blk/sysdisk:{}:rw", exp_blk_mp.display())]
+        );
+        os.0.lock().unwrap().mount_errno = None;
+
+        // Unmount rejects mismatched mountinfo, is idempotent on EINVAL, and propagates EBUSY.
+        os.0.lock().unwrap().log.clear();
+        os.0.lock().unwrap().mounts.push(MockOsMount::mk_entry(&exp_blk_mp, "tank/strata/nas/blk/other", false));
+        assert!(
+            matches!(mountd.unmount("tank/strata/nas/blk/sysdisk"), MountResp::Err(m) if m.contains("refusing to unmount"))
+        );
+        os.0.lock().unwrap().mounts.clear();
+        assert_eq!(mountd.unmount("tank/strata/nas/blk/sysdisk"), MountResp::Ok);
+        assert!(!exp_blk_mp.exists());
+
+        std::fs::create_dir_all(&exp_blk_mp).unwrap();
+        os.0.lock().unwrap().mounts.push(MockOsMount::mk_entry(&exp_blk_mp, "tank/strata/nas/blk/sysdisk", false));
+        os.0.lock().unwrap().busy_unmounts.insert(exp_blk_mp.clone());
+        assert!(matches!(mountd.unmount("tank/strata/nas/blk/sysdisk"), MountResp::Err(_)));
+        assert!(exp_blk_mp.exists());
+
+        // Planted symlinks at leaf or intermediate path components must be rejected before any call.
+        zfs_log.lock().unwrap().clear();
+        os.0.lock().unwrap().log.clear();
         let decoy = dir.path().join("decoy");
         std::fs::create_dir(&decoy).unwrap();
         symlink(&decoy, parts_root.join("nas").join("sysdisk").join("p2_os")).unwrap();
         let (resp, _) = mountd.mount_open("tank/strata/nas/blk/sysdisk/p2_os", false);
         assert!(matches!(resp, MountResp::Err(m) if m.contains("non-directory")));
-        assert!(log.lock().unwrap().is_empty());
+        assert!(zfs_log.lock().unwrap().is_empty() && os.0.lock().unwrap().log.is_empty());
 
         symlink(&decoy, parts_root.join("nas").join("badmember")).unwrap();
         let (resp, _) = mountd.mount_open("tank/strata/nas/blk/badmember/p1", false);
         assert!(matches!(resp, MountResp::Err(_)));
-        assert!(log.lock().unwrap().is_empty());
+        assert!(zfs_log.lock().unwrap().is_empty() && os.0.lock().unwrap().log.is_empty());
+
+        // Direct verify_mount_entry checks: fs_type, root, ro/rw super-options, and st_dev binding.
+        let good = MockOsMount::mk_entry(&exp_blk_mp, "tank/strata/nas/blk/sysdisk", true);
+        verify_mount_entry(&good, &exp_blk_mp, "tank/strata/nas/blk/sysdisk", true, Some((0, 99))).unwrap();
+        assert!(verify_mount_entry(&good, &exp_blk_mp, "tank/strata/nas/blk/sysdisk", true, Some((0, 100))).is_err());
+        let mut bad_root = good.clone();
+        bad_root.root = "/sub".into();
+        assert!(verify_mount_entry(&bad_root, &exp_blk_mp, "tank/strata/nas/blk/sysdisk", true, None).is_err());
+        let mut mixed_sb = good;
+        mixed_sb.super_options = "rw,xattr".into();
+        assert!(verify_mount_entry(&mixed_sb, &exp_blk_mp, "tank/strata/nas/blk/sysdisk", true, None).is_err());
     }
 }

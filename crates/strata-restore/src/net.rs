@@ -209,7 +209,8 @@ impl DirectClient {
         if cancel.load(Ordering::Acquire) {
             bail!("operation cancelled");
         }
-        let tcp = hs::connect_tcp(server).with_context(|| format!("connecting to {server}"))?;
+        let tcp = hs::connect_tcp_cancellable(server, Some(cancel.as_ref()))
+            .with_context(|| format!("connecting to {server}"))?;
         let threads = std::thread::available_parallelism().map(|n| n.get().clamp(1, 4)).unwrap_or(2);
         let pubkey = seed.public_key().0;
         let (session, role) = hs::client_handshake(

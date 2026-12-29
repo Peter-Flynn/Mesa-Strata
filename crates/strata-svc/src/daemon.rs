@@ -1156,7 +1156,9 @@ mod win_daemon {
     const SCHEDULER_POLL_MAX: Duration = Duration::from_millis(500);
     const STATUS_PIPE_IO_TIMEOUT: Duration = Duration::from_secs(2);
     const DRIVER_STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
-    const METADATA_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+    // 5 s headroom under `pipe::METADATA_QUERY_TIMEOUT` (30 s) so `--net-child` reap
+    // (`appcontainer::CHILD_DROP_WAIT_MS` = 2 s) finishes and `CliResp::Err` reaches the caller.
+    const METADATA_SESSION_TIMEOUT: Duration = Duration::from_secs(25);
 
     struct ActiveCliGuard<'a>(&'a AtomicUsize);
 
