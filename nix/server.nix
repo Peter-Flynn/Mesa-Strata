@@ -60,38 +60,7 @@ let
     )
   );
 
-  hardening = {
-    ProtectSystem = "strict";
-    ProtectHome = true;
-    PrivateTmp = true;
-    NoNewPrivileges = true;
-    CapabilityBoundingSet = "";
-    SystemCallFilter = [ "@system-service" ];
-    SystemCallArchitectures = "native";
-    MemoryDenyWriteExecute = true;
-    ProtectKernelTunables = true;
-    ProtectKernelModules = true;
-    ProtectKernelLogs = true;
-    RestrictNamespaces = true;
-    LockPersonality = true;
-    RestrictRealtime = true;
-    RestrictSUIDSGID = true;
-  };
-
-  # Host-mount-namespace hardening for root helpers (strata-init, strata-mountd).
-  # Omit mount-namespace directives (ProtectSystem, ProtectHome, PrivateMounts, PrivateTmp)
-  # because systemd downgrades propagation to MS_SLAVE in any mount namespace, which would
-  # hide ZFS mounts (`zfs mount` / `mount(2)`) from the host namespace and break host tools / `forget` unmounts.
-  rootHardening = {
-    PrivateNetwork = true;
-    RestrictAddressFamilies = [ "AF_UNIX" ];
-    NoNewPrivileges = true;
-    MemoryDenyWriteExecute = true;
-    SystemCallArchitectures = "native";
-    RestrictNamespaces = true;
-    LockPersonality = true;
-    RestrictRealtime = true;
-  };
+  inherit (import ./hardening.nix) hardening rootHardening;
 
   blockSourceModule = {
     options = {

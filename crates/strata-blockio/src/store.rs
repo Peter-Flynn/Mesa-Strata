@@ -16,12 +16,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
+#[cfg(any(test, feature = "test-support"))]
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{BorrowedFd, OwnedFd};
 
 use crate::hash::{
     GROUP_BLOCKS, HASH_LEN, HASH_ZERO, HEADER_LEN, MAGIC_L0, MAGIC_L1, MAX_BLOCK_SIZE_BYTES, MAX_DISCARD_BYTES,
@@ -206,9 +207,12 @@ impl BlockStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_path(dir: &Path, readonly: bool, create_if_missing: Option<(u64, u32)>) -> Result<Self> {
         #[cfg(unix)]
         {
+            use std::os::fd::AsFd;
+
             use rustix::fs::{Mode, OFlags};
             let dir_fd = rustix::fs::open(
                 dir,
@@ -893,8 +897,7 @@ impl BlockStore {
         }
     }
 
-    /// Reads block `block_idx` into `out` and verifies its canonical XXH3-128 hash. When the
-    /// manifest records `HASH_ZERO`, leaves `out` empty without reading `data`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn read_block(&mut self, block_idx: u64, out: &mut Vec<u8>) -> Result<[u8; 16]> {
         let n_blocks = self.block_count();
         if block_idx >= n_blocks {

@@ -963,7 +963,7 @@ pub unsafe fn run_worker(tcp_fd: std::os::fd::RawFd, zfsd_fd: std::os::fd::RawFd
     serve_connected(tcp, zfsd_sock, true)
 }
 
-pub fn spawn_worker(
+fn spawn_worker_inner(
     worker_exe: &Path,
     worker_args: &[&str],
     tcp: &TcpStream,
@@ -999,6 +999,26 @@ pub fn spawn_worker(
     cmd.spawn().with_context(|| format!("spawning worker {}", worker_exe.display()))
 }
 
+pub fn spawn_worker(
+    worker_exe: &Path,
+    worker_args: &[&str],
+    tcp: &TcpStream,
+    zfsd_sock: &LocalSock,
+) -> anyhow::Result<Child> {
+    spawn_worker_inner(worker_exe, worker_args, tcp, zfsd_sock, &[])
+}
+
+#[cfg(feature = "test-support")]
+pub fn spawn_worker_for_test(
+    worker_exe: &Path,
+    worker_args: &[&str],
+    tcp: &TcpStream,
+    zfsd_sock: &LocalSock,
+    extra_env: &[(String, String)],
+) -> anyhow::Result<Child> {
+    spawn_worker_inner(worker_exe, worker_args, tcp, zfsd_sock, extra_env)
+}
+
 pub fn accept_loop(
     listener: TcpListener,
     zfsd_socket: &Path,
@@ -1030,7 +1050,7 @@ pub fn accept_loop(
                 continue;
             }
         };
-        let mut child = match spawn_worker(worker_exe, worker_args, &tcp, &zfsd_sock, &[]) {
+        let mut child = match spawn_worker(worker_exe, worker_args, &tcp, &zfsd_sock) {
             Ok(c) => c,
             Err(e) => {
                 log::error!("{peer}: spawning worker failed: {e}");

@@ -62,5 +62,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Wmi",
 ] }
 
+[dev-dependencies]
+strata-blockio = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

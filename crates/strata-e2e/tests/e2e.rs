@@ -337,7 +337,7 @@ impl World {
                 let Ok(zfsd_sock) = LocalSock::connect(&sock) else { continue };
                 let mut env = env_shared.lock().unwrap().clone();
                 env.push(("RUST_LOG".into(), quiet()));
-                if let Ok(c) = strata_netd::spawn_worker(&exe, &["netd-worker"], &tcp, &zfsd_sock, &env) {
+                if let Ok(c) = strata_netd::spawn_worker_for_test(&exe, &["netd-worker"], &tcp, &zfsd_sock, &env) {
                     netds.lock().unwrap().push(c);
                 }
             }

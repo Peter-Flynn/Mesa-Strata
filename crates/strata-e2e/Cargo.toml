@@ -14,12 +14,12 @@ serde_json.workspace = true
 strata-blockio.workspace = true
 strata-client = { workspace = true, features = ["fault-injection", "test-support"] }
 strata-disk.workspace = true
-strata-netd = { workspace = true, features = ["fault-injection"] }
+strata-netd = { workspace = true, features = ["fault-injection", "test-support"] }
 strata-proto = { workspace = true, features = ["fault-injection"] }
 strata-svc.workspace = true
 strata-zfs = { workspace = true, features = ["test-support"] }
 strata-zfsd = { workspace = true, features = ["fault-injection"] }
-strata-zstream.workspace = true
+strata-zstream = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [[test]]

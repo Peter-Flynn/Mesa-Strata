@@ -61,7 +61,7 @@ fn sandboxed_netd_worker_completes_option_c_session() {
     let (s_tcp, _) = listener.accept().unwrap();
 
     let worker_exe = Path::new(env!("CARGO_BIN_EXE_strata-netd"));
-    let mut child = strata_netd::spawn_worker(worker_exe, &["--worker"], &s_tcp, &worker_zfsd_end, &[]).unwrap();
+    let mut child = strata_netd::spawn_worker(worker_exe, &["--worker"], &s_tcp, &worker_zfsd_end).unwrap();
     drop(s_tcp);
     drop(worker_zfsd_end);
 
@@ -89,6 +89,6 @@ fn sandboxed_netd_worker_completes_option_c_session() {
     let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let _c2 = TcpStream::connect(l2.local_addr().unwrap()).unwrap();
     let (s2, _) = l2.accept().unwrap();
-    assert!(strata_netd::spawn_worker(Path::new("/nonexistent/strata-netd"), &["--worker"], &s2, &b, &[]).is_err());
+    assert!(strata_netd::spawn_worker(Path::new("/nonexistent/strata-netd"), &["--worker"], &s2, &b).is_err());
     drop((a, b, s2));
 }

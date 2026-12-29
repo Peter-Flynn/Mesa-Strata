@@ -307,7 +307,7 @@ impl Server {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_limits(
+    fn new_with_limits(
         cfg: ServerConfig,
         zfs: Arc<dyn Zfs>,
         server_seed: Ed25519Seed,

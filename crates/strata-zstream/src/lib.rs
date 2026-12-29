@@ -3,6 +3,7 @@ pub mod nvlist;
 pub mod record;
 pub mod token;
 pub mod validate;
+#[cfg(any(test, feature = "test-support"))]
 pub mod writer;
 
 pub use validate::{Expect, PushError, Summary, Validator};

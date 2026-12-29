@@ -236,6 +236,7 @@ pub struct PoolScrubStatus {
     pub vdev_errors: VdevErrorSummary,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PoolScrubStatus {
     pub fn online_never_scrubbed(pool: impl Into<String>) -> Self {
         Self {

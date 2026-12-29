@@ -10,7 +10,7 @@ rust-version.workspace = true
 # Links libzfs_core and libnvpair. Without it the real backend's hot-path calls return
 # `ZfsError::Unsupported`; tests use the fake.
 lzc = []
-test-support = ["dep:hex", "dep:postcard", "dep:sha2", "dep:strata-zstream"]
+test-support = ["dep:hex", "dep:postcard", "dep:sha2", "dep:strata-zstream", "strata-zstream?/test-support"]
 
 [dependencies]
 hex = { workspace = true, optional = true }
@@ -26,7 +26,7 @@ thiserror.workspace = true
 hex.workspace = true
 postcard.workspace = true
 sha2.workspace = true
-strata-zstream.workspace = true
+strata-zstream = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

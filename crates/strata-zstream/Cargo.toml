@@ -6,10 +6,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 flate2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+strata-zstream = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

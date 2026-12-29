@@ -282,6 +282,67 @@ impl KernelCbtClient {
     }
 }
 
+pub fn plan_cbt_slot_invalidations_on_handle(
+    handle: &OwnedHandle,
+    device_path: &str,
+    slot_a_offset: u64,
+    slot_b_offset: u64,
+    read_page_a: &mut PageAlignedBuf,
+    read_page_b: &mut PageAlignedBuf,
+) -> anyhow::Result<Vec<u64>> {
+    ensure!(
+        read_page_a.len() >= STRATA_STORE_PAGE_SIZE && read_page_b.len() >= STRATA_STORE_PAGE_SIZE,
+        "CBT store slot read buffers must be at least {STRATA_STORE_PAGE_SIZE} bytes"
+    );
+    let got_a = read_aligned(handle, device_path, slot_a_offset, read_page_a, STRATA_STORE_PAGE_SIZE)
+        .with_context(|| format!("reading Model 1B CBT store Slot A on {device_path}@{slot_a_offset}"))?;
+    ensure!(
+        got_a == STRATA_STORE_PAGE_SIZE,
+        "short read on Model 1B CBT store Slot A on {device_path}@{slot_a_offset}: got {got_a} of {STRATA_STORE_PAGE_SIZE} bytes"
+    );
+    let got_b = read_aligned(handle, device_path, slot_b_offset, read_page_b, STRATA_STORE_PAGE_SIZE)
+        .with_context(|| format!("reading Model 1B CBT store Slot B on {device_path}@{slot_b_offset}"))?;
+    ensure!(
+        got_b == STRATA_STORE_PAGE_SIZE,
+        "short read on Model 1B CBT store Slot B on {device_path}@{slot_b_offset}: got {got_b} of {STRATA_STORE_PAGE_SIZE} bytes"
+    );
+    Ok(plan_slot_header_invalidations(
+        read_page_a.as_slice()[..STRATA_STORE_PAGE_SIZE]
+            .try_into()
+            .expect("read_page_a verified >= STRATA_STORE_PAGE_SIZE"),
+        read_page_b.as_slice()[..STRATA_STORE_PAGE_SIZE]
+            .try_into()
+            .expect("read_page_b verified >= STRATA_STORE_PAGE_SIZE"),
+        slot_a_offset,
+        slot_b_offset,
+    ))
+}
+
+pub fn zero_cbt_slots_on_handle(
+    handle: &OwnedHandle,
+    device_path: &str,
+    slot_offsets: &[u64],
+    zero_buf: &PageAlignedBuf,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<()> {
+    ensure!(
+        zero_buf.len() >= STRATA_STORE_PAGE_SIZE
+            && zero_buf.as_slice()[..STRATA_STORE_PAGE_SIZE].iter().all(|&b| b == 0),
+        "CBT store zero buffer must contain at least {STRATA_STORE_PAGE_SIZE} zero bytes"
+    );
+    for &off in slot_offsets {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(strata_blockio::Error::Cancelled.into());
+        }
+        write_aligned(handle, device_path, off, zero_buf, STRATA_STORE_PAGE_SIZE)
+            .with_context(|| format!("zeroing Model 1B CBT store slot header on {device_path}@{off}"))?;
+        // Flush after each slot so device write reordering cannot clear the newer slot before the older one.
+        flush_file_buffers(handle, device_path)
+            .with_context(|| format!("flushing {device_path} after Model 1B CBT store invalidation@{off}"))?;
+    }
+    Ok(())
+}
+
 // Invalidates Model 1B CBT store state before raw disk or volume restore writes:
 // 1. If `strata-drv` is running with a configured store, issues `STRATA_STORE_ACTION_INVALIDATE`
 //    to close `BootLoadAttempted`, drop unconsumed `PendingEntries`, and invalidate its bound store
@@ -380,26 +441,14 @@ pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: 
                 "CBT store slot headers on {device_path} exceed disk size {disk_size}"
             );
 
-            let got_a = read_aligned(&ro_handle, &device_path, slot_a, &mut read_page_a, STRATA_STORE_PAGE_SIZE)
-                .with_context(|| format!("reading Model 1B CBT store Slot A on {device_path}@{slot_a}"))?;
-            ensure!(
-                got_a == STRATA_STORE_PAGE_SIZE,
-                "short read on Model 1B CBT store Slot A on {device_path}@{slot_a}: got {got_a} of {STRATA_STORE_PAGE_SIZE} bytes"
-            );
-
-            let got_b = read_aligned(&ro_handle, &device_path, slot_b, &mut read_page_b, STRATA_STORE_PAGE_SIZE)
-                .with_context(|| format!("reading Model 1B CBT store Slot B on {device_path}@{slot_b}"))?;
-            ensure!(
-                got_b == STRATA_STORE_PAGE_SIZE,
-                "short read on Model 1B CBT store Slot B on {device_path}@{slot_b}: got {got_b} of {STRATA_STORE_PAGE_SIZE} bytes"
-            );
-
-            let planned = plan_slot_header_invalidations(
-                read_page_a.as_slice().try_into().expect("PageAlignedBuf allocated for STRATA_STORE_PAGE_SIZE"),
-                read_page_b.as_slice().try_into().expect("PageAlignedBuf allocated for STRATA_STORE_PAGE_SIZE"),
+            let planned = plan_cbt_slot_invalidations_on_handle(
+                &ro_handle,
+                &device_path,
                 slot_a,
                 slot_b,
-            );
+                &mut read_page_a,
+                &mut read_page_b,
+            )?;
             if !planned.is_empty() {
                 needing.push((part, planned));
             }
@@ -434,16 +483,7 @@ pub(crate) fn invalidate_cbt_stores_for_restore(skip_disk: Option<u32>, cancel: 
                 planned.iter().all(|off| off.checked_add(page).is_some_and(|e| e <= rw_disk_size)),
                 "CBT store slot headers on {device_path} exceed disk size {rw_disk_size}"
             );
-            for off in planned {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(strata_blockio::Error::Cancelled.into());
-                }
-                write_aligned(&handle, &device_path, off, zero_buf, STRATA_STORE_PAGE_SIZE)
-                    .with_context(|| format!("zeroing Model 1B CBT store slot header on {device_path}@{off}"))?;
-                // Flush after each slot so device write reordering cannot clear the newer slot before the older one.
-                flush_file_buffers(&handle, &device_path)
-                    .with_context(|| format!("flushing {device_path} after Model 1B CBT store invalidation@{off}"))?;
-            }
+            zero_cbt_slots_on_handle(&handle, &device_path, &planned, zero_buf, Some(cancel))?;
             log::info!(
                 "invalidated offline Model 1B CBT store partition on {device_path} (offset={}, length={})",
                 part.start_offset,

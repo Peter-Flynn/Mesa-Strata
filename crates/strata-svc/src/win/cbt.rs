@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use strata_disk::layout::{PartitionRole, PartitionStyle, STRATA_CBT_STORE_TYPE_GUID, format_guid};
 pub use strata_disk::win::cbt::KernelCbtClient;
+use strata_disk::win::cbt::{plan_cbt_slot_invalidations_on_handle, zero_cbt_slots_on_handle};
 use strata_disk::win::probe::{enumerate_physical_disks, probe_disk_layout};
-use strata_disk::win::raw_io::{PageAlignedBuf, flush_file_buffers, read_aligned, write_aligned};
+use strata_disk::win::raw_io::{PageAlignedBuf, flush_file_buffers, write_aligned};
 use strata_proto::local::sanitize_bounded;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH};
@@ -33,7 +34,7 @@ use crate::cbt_ioctl::{
     STRATA_STORE_PAGE_SIZE, STRATA_VOL_FLAG_NO_FLUSH_BARRIER, STRATA_VOL_FLAG_OVERFLOW,
     STRATA_VOL_FLAG_RESYNC_REQUIRED, STRATA_VOL_FLAG_SUPPRESSED, STRATA_VOL_FLAG_TRACKING, StrataDriverInfoOut,
     StrataVolumeInfoOut, build_consumed_slot_header, format_boot_id, format_driver_flags, format_volume_flags,
-    plan_slot_header_invalidations, store_slot_bytes,
+    store_slot_bytes,
 };
 use crate::config::{SourceConfig, SourceTarget, SvcConfig, normalize_volume};
 use crate::ipc::{DriverSummary, DriverVolumeInfo, NAME_MAX, STATE_MAX, SUMMARY_MAX, VOLUME_MAX};
@@ -1014,38 +1015,19 @@ pub fn bind_cbt_store(partition_guid: [u8; 16]) -> anyhow::Result<CbtStoreBindRe
     let mut slot_b_buf =
         PageAlignedBuf::new(STRATA_STORE_PAGE_SIZE).context("allocating 4 KiB Slot B header read buffer")?;
 
-    let got_a = read_aligned(&disk_handle, &drive_path, start_offset, &mut page_buf, STRATA_STORE_PAGE_SIZE)
-        .with_context(|| format!("reading existing Model 1B CBT store Slot A header on {drive_path}@{start_offset}"))?;
-    ensure!(
-        got_a == STRATA_STORE_PAGE_SIZE,
-        "short read on Model 1B CBT store Slot A header on {drive_path}@{start_offset}: got {got_a} of {STRATA_STORE_PAGE_SIZE} bytes"
-    );
-    let got_b = read_aligned(&disk_handle, &drive_path, slot_b_offset, &mut slot_b_buf, STRATA_STORE_PAGE_SIZE)
-        .with_context(|| {
-            format!("reading existing Model 1B CBT store Slot B header on {drive_path}@{slot_b_offset}")
-        })?;
-    ensure!(
-        got_b == STRATA_STORE_PAGE_SIZE,
-        "short read on Model 1B CBT store Slot B header on {drive_path}@{slot_b_offset}: got {got_b} of {STRATA_STORE_PAGE_SIZE} bytes"
-    );
-
-    let planned = plan_slot_header_invalidations(
-        page_buf.as_slice().try_into().expect("PageAlignedBuf allocated for STRATA_STORE_PAGE_SIZE"),
-        slot_b_buf.as_slice().try_into().expect("PageAlignedBuf allocated for STRATA_STORE_PAGE_SIZE"),
+    let planned = plan_cbt_slot_invalidations_on_handle(
+        &disk_handle,
+        &drive_path,
         start_offset,
         slot_b_offset,
-    );
+        &mut page_buf,
+        &mut slot_b_buf,
+    )?;
     if !planned.is_empty() {
+        // Clear existing VALID_SHUTDOWN headers lower-SlotSeq-first with a flush per slot before
+        // writing CONSUMED(0) so a power cut cannot leave an older VALID_SHUTDOWN outranking seq 0.
         page_buf.as_mut_slice().fill(0);
-        for off in planned {
-            // Clear existing VALID_SHUTDOWN headers lower-SlotSeq-first with a flush per slot before
-            // writing CONSUMED(0) so a power cut cannot leave an older VALID_SHUTDOWN outranking seq 0.
-            write_aligned(&disk_handle, &drive_path, off, &page_buf, STRATA_STORE_PAGE_SIZE)
-                .with_context(|| format!("clearing existing Model 1B CBT store slot header on {drive_path}@{off}"))?;
-            flush_file_buffers(&disk_handle, &drive_path).with_context(|| {
-                format!("flushing {drive_path} after clearing Model 1B CBT store slot header@{off}")
-            })?;
-        }
+        zero_cbt_slots_on_handle(&disk_handle, &drive_path, &planned, &page_buf, None)?;
     }
 
     let hdr_bytes = build_consumed_slot_header(partition_guid, 0);
