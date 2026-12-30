@@ -701,6 +701,7 @@ _Use_decl_annotations_ VOID StrataEvtSelfManagedIoCleanup(WDFDEVICE Device)
 
     StrataLockVolumeState(vol);
     WriteRelease(&vol->TrackingEligible, -1);
+    WriteRelease(&vol->ShutdownPersisted, 0);
     STRATA_BITMAP_STATE *oldState = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
     WritePointerRelease(&vol->ActiveState, NULL);
     if (vol->TeardownRundown != NULL && !vol->TeardownDrained) {
@@ -719,6 +720,8 @@ _Use_decl_annotations_ VOID StrataEvtSelfManagedIoCleanup(WDFDEVICE Device)
     if (vol->ResizeWorkItem != NULL) {
         WdfWorkItemFlush(vol->ResizeWorkItem);
     }
+    /* Drain any post-shutdown deferred IRPs before KMDF detaches this filter device. */
+    StrataStoreFlushPostShutdownWorkItem();
 
     WdfWaitLockAcquire(g_Global.VolumeListLock, NULL);
     if (vol->InVolumeList) {
@@ -786,6 +789,7 @@ StrataMarkWriteInState(_Inout_ PSTRATA_VOLUME_CTX Vol, _Inout_ STRATA_BITMAP_STA
 _Use_decl_annotations_ NTSTATUS StrataPreprocessWrite(WDFDEVICE Device, PIRP Irp)
 {
     PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(Device);
+    BOOLEAN needPostShutdownInvalidate = FALSE;
     if (!g_Global.PassthroughMode && ReadAcquire(&vol->TrackingEligible) >= 0 &&
         ReadAcquire(&vol->Suppressed) == 0) {
         PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -799,6 +803,12 @@ _Use_decl_annotations_ NTSTATUS StrataPreprocessWrite(WDFDEVICE Device, PIRP Irp
                         (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
                     if (state != NULL) {
                         StrataMarkWriteInState(vol, state, offset, len);
+                        if (ReadAcquire(&g_Global.ShuttingDown) != 0 &&
+                            ReadAcquire(&vol->ShutdownPersisted) != 0) {
+                            /* Publish inside WriteRundown so post-commit drain observes it. */
+                            (VOID) InterlockedExchange(&g_Global.PostShutdownWriteSeen, 1);
+                            needPostShutdownInvalidate = TRUE;
+                        }
                     } else if (ReadAcquire(&vol->UntrackedWriteObserved) == 0) {
                         WriteRelease(&vol->UntrackedWriteObserved, 1);
                     }
@@ -807,36 +817,41 @@ _Use_decl_annotations_ NTSTATUS StrataPreprocessWrite(WDFDEVICE Device, PIRP Irp
             }
         }
     }
+    /* Outside WriteRundown (zero locks held): invalidate slot BEFORE write reaches disk. */
+    if (needPostShutdownInvalidate && StrataStoreNeedsPostShutdownInvalidate()) {
+        return StrataStoreInvalidateOrDeferIrp(Device, Irp);
+    }
     IoSkipCurrentIrpStackLocation(Irp);
     return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
 }
 
-_IRQL_requires_max_(DISPATCH_LEVEL) static VOID
+_Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL) static BOOLEAN
 StrataHandleDsmAttributes(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ PIRP Irp,
                           _In_ PIO_STACK_LOCATION IrpSp)
 {
     if (ReadAcquire(&Vol->TrackingEligible) < 0 || ReadAcquire(&Vol->Suppressed) != 0) {
-        return;
+        return FALSE;
     }
 
     ULONG inLen = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
     if (Irp->AssociatedIrp.SystemBuffer == NULL || inLen < sizeof(DEVICE_DSM_INPUT)) {
-        return;
+        return FALSE;
     }
     const DEVICE_DSM_INPUT *dsm = (const DEVICE_DSM_INPUT *)Irp->AssociatedIrp.SystemBuffer;
     if (dsm->Action == DeviceDsmAction_None || IsDsmActionNonDestructive(dsm->Action)) {
-        return;
+        return FALSE;
     }
 
     BOOLEAN entireRange =
         ((dsm->Flags & DEVICE_DSM_FLAG_ENTIRE_DATA_SET_RANGE) != 0u) ? TRUE : FALSE;
     if (!entireRange && dsm->DataSetRangesLength == 0u && dsm->Action == DeviceDsmAction_Trim) {
-        return;
+        return FALSE;
     }
 
+    BOOLEAN needPostShutdownInvalidate = FALSE;
     STRATA_WRITE_GUARD guard = {0};
     if (!StrataAcquireWriteRundown(Vol, &guard)) {
-        return;
+        return FALSE;
     }
     if (ReadAcquire(&Vol->Suppressed) == 0) {
         STRATA_BITMAP_STATE *state = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
@@ -849,6 +864,11 @@ StrataHandleDsmAttributes(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ PIRP Irp,
                 /* Fail closed to CONSUMED if any destructive DSM/TRIM races with
                  * LastChanceShutdown. */
                 StrataCbtMarkResyncRequired(state);
+                if (ReadAcquire(&Vol->ShutdownPersisted) != 0) {
+                    /* Publish before releasing WriteRundown so post-commit drain observes it. */
+                    (VOID) InterlockedExchange(&g_Global.PostShutdownWriteSeen, 1);
+                    needPostShutdownInvalidate = TRUE;
+                }
             }
             BOOLEAN overflow = FALSE;
             if (entireRange) {
@@ -931,6 +951,7 @@ StrataHandleDsmAttributes(_Inout_ PSTRATA_VOLUME_CTX Vol, _In_ PIRP Irp,
         }
     }
     StrataReleaseWriteRundown(Vol, &guard);
+    return needPostShutdownInvalidate;
 }
 
 #if defined(IOCTL_STORAGE_MANAGE_BYPASS_IO) && defined(STORAGE_SUPPORTED_FEATURES_BYPASS_IO)
@@ -1053,8 +1074,10 @@ _Use_decl_annotations_ NTSTATUS StrataPreprocessDeviceControl(WDFDEVICE Device, 
         break;
 
     case IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES:
-        if (!g_Global.PassthroughMode) {
-            StrataHandleDsmAttributes(vol, Irp, irpSp);
+        if (!g_Global.PassthroughMode && StrataHandleDsmAttributes(vol, Irp, irpSp) &&
+            StrataStoreNeedsPostShutdownInvalidate()) {
+            /* Outside WriteRundown (zero locks held): invalidate slot BEFORE DSM reaches disk. */
+            return StrataStoreInvalidateOrDeferIrp(Device, Irp);
         }
         break;
 

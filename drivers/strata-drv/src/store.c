@@ -16,7 +16,9 @@
  *   snapshot WDFDEVICE references) or vol->StateLock. StoreLock is NEVER nested
  *   with BootGuardLock or vol->ReconcileLock, and PnP enumeration, registration,
  *   unregistration, ZwOpenFile/ZwClose/IOCTL probes, and ObDereferenceObject are
- *   ALWAYS performed strictly outside StoreLock.
+ *   ALWAYS performed strictly outside StoreLock. PostShutdownIrpLock is a leaf
+ *   KSPIN_LOCK (<= DISPATCH_LEVEL) protecting PostShutdownIrpList and is never
+ *   held while acquiring StoreLock.
  */
 
 #include "driver.h"
@@ -88,17 +90,23 @@ typedef struct _STRATA_STORE_BINDING {
 
 typedef struct _STRATA_STORE_CTX {
     KMUTEX Lock;
+    KSPIN_LOCK PostShutdownIrpLock;
     PDRIVER_OBJECT DriverObject;
     WDFDEVICE ControlDevice;
     WDFWORKITEM ProbeWorkItem;
     WDFWORKITEM UnregisterTargetWorkItem;
+    WDFWORKITEM PostShutdownWorkItem;
     volatile LONG ProbePending;
     volatile LONG Unloading;
+    volatile LONG ShutdownCommitArmed;
+    volatile LONG ShutdownSlotCommitted;
+    volatile LONG ShutdownInvalidated;
     volatile LONG64 NextBindGen;
     PVOID InterfaceNotifyEntry;
     PSTRATA_STORE_BINDING ActiveBinding;
     LIST_ENTRY PendingRemoveList;
     LIST_ENTRY UnregisterList;
+    LIST_ENTRY PostShutdownIrpList;
     ULONG64 SlotSeq;
     LONG LastSlot;
     ULONG PersistedVolumes;
@@ -118,6 +126,7 @@ static STRATA_STORE_CTX g_Store;
 
 static EVT_WDF_WORKITEM StrataStoreProbeWorkItem;
 static EVT_WDF_WORKITEM StrataStoreUnregisterWorkItem;
+static EVT_WDF_WORKITEM StrataStorePostShutdownWorkItem;
 static DRIVER_NOTIFICATION_CALLBACK_ROUTINE StrataStoreInterfaceCallback;
 static DRIVER_NOTIFICATION_CALLBACK_ROUTINE StrataStoreTargetChangeCallback;
 static IO_COMPLETION_ROUTINE StrataStoreSyncIrpCompletion;
@@ -1636,9 +1645,11 @@ _Use_decl_annotations_ VOID StrataStoreInit(PDRIVER_OBJECT DriverObject, WDFDEVI
 {
     RtlZeroMemory(&g_Store, sizeof(g_Store));
     KeInitializeMutex(&g_Store.Lock, 0u);
+    KeInitializeSpinLock(&g_Store.PostShutdownIrpLock);
     g_Store.LockInitialized = TRUE;
     InitializeListHead(&g_Store.PendingRemoveList);
     InitializeListHead(&g_Store.UnregisterList);
+    InitializeListHead(&g_Store.PostShutdownIrpList);
     g_Store.DriverObject = DriverObject;
     g_Store.ControlDevice = ControlDevice;
     g_Store.LastSlot = -1;
@@ -1662,6 +1673,17 @@ _Use_decl_annotations_ VOID StrataStoreInit(PDRIVER_OBJECT DriverObject, WDFDEVI
     WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
     wiAttrs.ParentObject = ControlDevice;
     status = WdfWorkItemCreate(&wiCfg, &wiAttrs, &g_Store.UnregisterTargetWorkItem);
+    if (!NT_SUCCESS(status)) {
+        g_Store.LastStatus = status;
+        return;
+    }
+
+    /* Preallocated at boot so > PASSIVE_LEVEL post-shutdown invalidation never allocates pool. */
+    WDF_WORKITEM_CONFIG_INIT(&wiCfg, StrataStorePostShutdownWorkItem);
+    wiCfg.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
+    wiAttrs.ParentObject = ControlDevice;
+    status = WdfWorkItemCreate(&wiCfg, &wiAttrs, &g_Store.PostShutdownWorkItem);
     if (!NT_SUCCESS(status)) {
         g_Store.LastStatus = status;
         return;
@@ -1700,6 +1722,9 @@ _Use_decl_annotations_ VOID StrataStoreUnload(VOID)
     if (g_Store.ProbeWorkItem != NULL) {
         WdfWorkItemFlush(g_Store.ProbeWorkItem);
     }
+    if (g_Store.PostShutdownWorkItem != NULL) {
+        WdfWorkItemFlush(g_Store.PostShutdownWorkItem);
+    }
 
     LIST_ENTRY toRetire;
     InitializeListHead(&toRetire);
@@ -1720,6 +1745,9 @@ _Use_decl_annotations_ VOID StrataStoreUnload(VOID)
     }
     if (g_Store.ProbeWorkItem != NULL) {
         WdfWorkItemFlush(g_Store.ProbeWorkItem);
+    }
+    if (g_Store.PostShutdownWorkItem != NULL) {
+        WdfWorkItemFlush(g_Store.PostShutdownWorkItem);
     }
 }
 
@@ -2211,6 +2239,7 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         StrataStoreOrderNonLastFirst(g_Store.LastSlot, &firstMask, &secondMask);
         g_Store.LastStatus = StrataStoreWriteConsumedOrderedLocked(
             binding, firstMask, secondMask, g_Store.SlotSeq, g_Global.StorePartitionGuid);
+        (VOID) InterlockedExchange(&g_Store.ShutdownInvalidated, 1);
         StrataUnlockStore();
         return;
     }
@@ -2227,6 +2256,7 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
             g_Store.LastSlot = -1;
         }
         g_Store.LastStatus = STATUS_INTEGER_OVERFLOW;
+        (VOID) InterlockedExchange(&g_Store.ShutdownInvalidated, 1);
         StrataUnlockStore();
         return;
     }
@@ -2269,8 +2299,17 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
             StrataDrainWritePath(vol);
             STRATA_BITMAP_STATE *state =
                 (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-            if (StrataStoreIsVolumeCleanLocked(vol, state) && vol->HasGptPartitionGuid &&
-                !StrataStoreGuidIsZero(vol->GptPartitionGuid) &&
+            /*
+             * Never persist or arm ShutdownPersisted on StrataCbtStore itself: store I/O traverses
+             * the Volume filter stack under g_Store.Lock and must never self-invalidate or recurse.
+             */
+            BOOLEAN isStoreVolume =
+                (vol->HasGptPartitionGuid &&
+                 StrataStoreGuidEquals(vol->GptPartitionGuid, g_Global.StorePartitionGuid)) ||
+                (binding->FileObject != NULL && binding->FileObject->DeviceObject != NULL &&
+                 WdfDeviceWdmGetPhysicalDevice(dev) == binding->FileObject->DeviceObject);
+            if (!isStoreVolume && StrataStoreIsVolumeCleanLocked(vol, state) &&
+                vol->HasGptPartitionGuid && !StrataStoreGuidIsZero(vol->GptPartitionGuid) &&
                 !StrataStoreGuidIsZero(vol->ContinuityId)) {
                 BOOLEAN dup = FALSE;
                 for (ULONG j = 0u; j < acceptedCount; j++) {
@@ -2301,6 +2340,7 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
                         if (!allZero) {
                             rawPayloadUsed += state->BitmapBytes;
                         }
+                        WriteRelease(&vol->ShutdownPersisted, 1);
                         accepted = TRUE;
                     }
                 }
@@ -2330,6 +2370,7 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
             g_Store.LastSlot = targetSlot;
         }
         g_Store.LastStatus = cStatus;
+        (VOID) InterlockedExchange(&g_Store.ShutdownInvalidated, 1);
         StrataUnlockStore();
         return;
     }
@@ -2409,12 +2450,24 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         status = StrataStoreFlushLocked(binding);
     }
 
-    /* Re-verify AllZero and clean flags/epoch/continuity right before committing VALID_SHUTDOWN. */
-    if (NT_SUCCESS(status) &&
-        !StrataStoreVerifyShutdownVolumesLocked(binding, dirEntries, acceptedCount)) {
-        status = STATUS_INVALID_DEVICE_STATE;
+    /*
+     * Arm ShutdownCommitArmed strictly before Pass 3 drains every accepted volume's WriteRundown:
+     * writers entering before Pass 3 are caught by Pass 3 (preventing VALID_SHUTDOWN), while
+     * writers entering after Pass 3 are guaranteed to observe ShutdownCommitArmed == 1 and wait
+     * on g_Store.Lock (or PostShutdownWorkItem) before their IRP reaches disk.
+     */
+    if (NT_SUCCESS(status)) {
+        (VOID) InterlockedExchange(&g_Global.PostShutdownWriteSeen, 0);
+        (VOID) InterlockedExchange(&g_Store.ShutdownCommitArmed, 1);
+
+        if (ReadAcquire(&g_Global.PostShutdownWriteSeen) != 0 ||
+            !StrataStoreVerifyShutdownVolumesLocked(binding, dirEntries, acceptedCount) ||
+            ReadAcquire(&g_Global.PostShutdownWriteSeen) != 0) {
+            status = STATUS_INVALID_DEVICE_STATE;
+        }
     }
 
+    BOOLEAN validShutdownWritten = FALSE;
     if (NT_SUCCESS(status)) {
         STRATA_U8 payloadDigest[STRATA_STORE_SHA256_LEN];
         StrataSha256Final(&payloadSha, payloadDigest);
@@ -2422,6 +2475,7 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
                                STRATA_STORE_STATE_VALID_SHUTDOWN, nextSeq,
                                g_Global.StorePartitionGuid, acceptedCount, dirBytes, payloadBytes,
                                payloadDigest);
+        validShutdownWritten = TRUE;
         status = StrataStoreTransferBounceLocked(binding, IRP_MJ_WRITE, STRATA_STORE_PAGE_SIZE,
                                                  slotBase);
         if (NT_SUCCESS(status)) {
@@ -2429,24 +2483,156 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         }
     }
 
+    /*
+     * Re-drain accepted volumes and recheck PostShutdownWriteSeen while STILL holding g_Store.Lock
+     * so any write/DSM racing during VALID_SHUTDOWN header write or flush immediately rolls back
+     * to CONSUMED + flush before releasing g_Store.Lock.
+     */
+    if (NT_SUCCESS(status) &&
+        (ReadAcquire(&g_Global.PostShutdownWriteSeen) != 0 ||
+         !StrataStoreVerifyShutdownVolumesLocked(binding, dirEntries, acceptedCount) ||
+         ReadAcquire(&g_Global.PostShutdownWriteSeen) != 0)) {
+        status = STATUS_INVALID_DEVICE_STATE;
+    }
+
     if (NT_SUCCESS(status)) {
         g_Store.SlotSeq = nextSeq;
         g_Store.LastSlot = targetSlot;
+        (VOID) InterlockedExchange(&g_Store.ShutdownSlotCommitted, 1);
     } else {
-        /* Fail closed: supersede any earlier boot's VALID_SHUTDOWN slot with CONSUMED + flush. */
+        /* Fail closed: supersede any earlier or aborted VALID_SHUTDOWN slot with CONSUMED. */
         NTSTATUS cStatus = StrataStoreWriteConsumedOrderedLocked(
             binding, targetSlotMask, 0u, nextSeq, g_Global.StorePartitionGuid);
         if (NT_SUCCESS(cStatus)) {
             g_Store.SlotSeq = nextSeq;
             g_Store.LastSlot = targetSlot;
+            (VOID) InterlockedExchange(&g_Store.ShutdownInvalidated, 1);
+        } else if (!validShutdownWritten) {
+            (VOID) InterlockedExchange(&g_Store.ShutdownInvalidated, 1);
+        } else {
+            /* Keep ShutdownInvalidated == 0 so a subsequent late write retries CONSUMED + flush. */
+            g_Store.SlotSeq = nextSeq;
+            g_Store.LastSlot = targetSlot;
+            (VOID) InterlockedExchange(&g_Store.ShutdownSlotCommitted, 1);
         }
     }
     g_Store.LastStatus = status;
 
+    BOOLEAN clearPersisted = (ReadAcquire(&g_Store.ShutdownInvalidated) != 0) ? TRUE : FALSE;
     for (ULONG i = 0u; i < acceptedCount; i++) {
+        if (clearPersisted) {
+            PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(binding->ShutdownVols[i].Device);
+            WriteRelease(&vol->ShutdownPersisted, 0);
+        }
         WdfObjectDereference(binding->ShutdownVols[i].Device);
         binding->ShutdownVols[i].Device = NULL;
     }
 
     StrataUnlockStore();
+}
+
+/*
+ * Synchronously overwrites a committed LastChanceShutdown VALID_SHUTDOWN slot with CONSUMED +
+ * IRP_MJ_FLUSH_BUFFERS before any late volume write or destructive DSM reaches disk.
+ * Zero heap allocations, zero file/registry I/O; strictly called outside WriteRundown and
+ * vol->StateLock (preserving lock order g_Store.Lock -> vol->StateLock).
+ */
+_IRQL_requires_(PASSIVE_LEVEL) static VOID StrataStoreInvalidatePostShutdown(VOID)
+{
+    if (!g_Store.LockInitialized || ReadAcquire(&g_Store.ShutdownCommitArmed) == 0 ||
+        ReadAcquire(&g_Store.ShutdownInvalidated) != 0) {
+        return;
+    }
+
+    StrataLockStore();
+    if (ReadAcquire(&g_Store.ShutdownInvalidated) == 0 &&
+        ReadAcquire(&g_Store.ShutdownSlotCommitted) != 0) {
+        PSTRATA_STORE_BINDING binding = g_Store.ActiveBinding;
+        NTSTATUS invSt = STATUS_DEVICE_NOT_READY;
+        if (StrataStoreBindingReady(binding) && (g_Store.LastSlot == 0 || g_Store.LastSlot == 1)) {
+            STRATA_U32 slotMask =
+                (g_Store.LastSlot == 0) ? STRATA_STORE_SLOT_MASK_A : STRATA_STORE_SLOT_MASK_B;
+            invSt = StrataStoreWriteConsumedOrderedLocked(binding, slotMask, 0u, g_Store.SlotSeq,
+                                                          g_Global.StorePartitionGuid);
+        }
+        g_Store.LastStatus = NT_SUCCESS(invSt) ? STATUS_INVALID_DEVICE_STATE : invSt;
+        (VOID) InterlockedExchange(&g_Store.ShutdownSlotCommitted, 0);
+        (VOID) InterlockedExchange(&g_Store.ShutdownInvalidated, 1);
+    }
+    StrataUnlockStore();
+}
+
+_Use_decl_annotations_ static VOID StrataStorePostShutdownWorkItem(WDFWORKITEM WorkItem)
+{
+    UNREFERENCED_PARAMETER(WorkItem);
+
+    StrataStoreInvalidatePostShutdown();
+
+    for (;;) {
+        PIRP irp = NULL;
+        WDFDEVICE device = NULL;
+        KIRQL oldIrql = PASSIVE_LEVEL;
+        KeAcquireSpinLock(&g_Store.PostShutdownIrpLock, &oldIrql);
+        if (!IsListEmpty(&g_Store.PostShutdownIrpList)) {
+            PLIST_ENTRY entry = RemoveHeadList(&g_Store.PostShutdownIrpList);
+            InitializeListHead(entry);
+            irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+            device = (WDFDEVICE)irp->Tail.Overlay.DriverContext[0];
+            irp->Tail.Overlay.DriverContext[0] = NULL;
+        }
+        KeReleaseSpinLock(&g_Store.PostShutdownIrpLock, oldIrql);
+
+        if (irp == NULL) {
+            break;
+        }
+        /*
+         * Irp was marked pending in StrataStoreInvalidateOrDeferIrp; copy (never skip) so
+         * SL_PENDING_RETURNED remains set on our preprocess stack location with next Control == 0.
+         */
+        IoCopyCurrentIrpStackLocationToNext(irp);
+        (VOID) WdfDeviceWdmDispatchPreprocessedIrp(device, irp);
+        WdfObjectDereference(device);
+    }
+}
+
+_Use_decl_annotations_ BOOLEAN StrataStoreNeedsPostShutdownInvalidate(VOID)
+{
+    return (ReadAcquire(&g_Store.ShutdownCommitArmed) != 0 &&
+            ReadAcquire(&g_Store.ShutdownInvalidated) == 0)
+               ? TRUE
+               : FALSE;
+}
+
+_Use_decl_annotations_ NTSTATUS StrataStoreInvalidateOrDeferIrp(WDFDEVICE Device, PIRP Irp)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        StrataStoreInvalidatePostShutdown();
+        IoSkipCurrentIrpStackLocation(Irp);
+        return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+    }
+
+    KIRQL oldIrql = PASSIVE_LEVEL;
+    KeAcquireSpinLock(&g_Store.PostShutdownIrpLock, &oldIrql);
+    if (ReadAcquire(&g_Store.ShutdownInvalidated) != 0 || ReadAcquire(&g_Store.Unloading) != 0 ||
+        g_Store.PostShutdownWorkItem == NULL) {
+        KeReleaseSpinLock(&g_Store.PostShutdownIrpLock, oldIrql);
+        IoSkipCurrentIrpStackLocation(Irp);
+        return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+    }
+    WdfObjectReference(Device);
+    IoMarkIrpPending(Irp);
+    /* Only DriverContext[2..3] are reserved by KMDF; slot 0 is cleared before WDF dispatch. */
+    Irp->Tail.Overlay.DriverContext[0] = Device;
+    InsertTailList(&g_Store.PostShutdownIrpList, &Irp->Tail.Overlay.ListEntry);
+    WdfWorkItemEnqueue(g_Store.PostShutdownWorkItem);
+    KeReleaseSpinLock(&g_Store.PostShutdownIrpLock, oldIrql);
+    return STATUS_PENDING;
+}
+
+_Use_decl_annotations_ VOID StrataStoreFlushPostShutdownWorkItem(VOID)
+{
+    if (g_Store.Initialized && ReadAcquire(&g_Store.ShutdownCommitArmed) != 0 &&
+        g_Store.PostShutdownWorkItem != NULL) {
+        WdfWorkItemFlush(g_Store.PostShutdownWorkItem);
+    }
 }

@@ -37,7 +37,8 @@ ServiceType    = 1              ; SERVICE_KERNEL_DRIVER
 StartType      = 0              ; SERVICE_BOOT_START
 ErrorControl   = 0              ; SERVICE_ERROR_IGNORE (never halt boot)
 ServiceBinary  = %13%\strata_drv.sys
-LoadOrderGroup = PnP Filter
+; Filter loads after WdfLoadGroup/storage and before Boot File System/File System so LIFO LastChanceShutdown runs after filesystems flush.
+LoadOrderGroup = Filter
 AddReg         = StrataDrv.Service.AddReg
 
 [StrataDrv.Service.AddReg]

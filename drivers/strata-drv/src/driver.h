@@ -34,8 +34,13 @@
  *     and is released before acquiring StoreLock or VolumeListLock. StrataFreeBitmapState()
  *     is never called while holding StateLock (the resize-failure retry path frees the drained
  *     old state under ReconcileLock before retrying allocation).
- * - Neither StoreLock, VolumeListLock, ReconcileLock, nor StateLock is touched in
- *   StrataPreprocessWrite or StrataPreprocessDeviceControl (<= DISPATCH_LEVEL).
+ * - Outside LastChanceShutdown, neither StoreLock, VolumeListLock, ReconcileLock, nor StateLock
+ *   is touched in StrataPreprocessWrite or StrataPreprocessDeviceControl (<= DISPATCH_LEVEL).
+ *   After LastChanceShutdown arms ShutdownCommitArmed, a late write or destructive DSM on a
+ *   ShutdownPersisted volume releases WriteRundown first (holding zero locks), then calls
+ *   StrataStoreInvalidateOrDeferIrp(): at PASSIVE_LEVEL it acquires StoreLock inline to flush
+ *   CONSUMED before forwarding; at > PASSIVE_LEVEL it queues the pended IRP under leaf spinlock
+ *   PostShutdownIrpLock to the preallocated PostShutdownWorkItem (PASSIVE_LEVEL).
  * - Write-path synchronization uses one permanent TeardownRundown (allocated from ExAllocatePool2
  *   in DeviceAdd, run down strictly once in StrataEvtSelfManagedIoCleanup, freed in
  *   StrataEvtVolumeDestroy) paired with a monotonic 64-bit ActiveGen and per-CPU cache-line-aligned
@@ -90,6 +95,7 @@ typedef struct _STRATA_GLOBAL_CTX {
     volatile LONG BootStrikeCount;
     volatile LONG CheckedIn;
     volatile LONG ShuttingDown;
+    volatile LONG PostShutdownWriteSeen;
     volatile LONG StoreInvalidatedRegDirty;
     BOOLEAN PassthroughMode;
     BOOLEAN DisabledByReg;
@@ -122,6 +128,8 @@ typedef struct _STRATA_VOLUME_CTX {
     /* Tristate: 0 = pending SelfManagedIoInit, 1 = eligible, -1 = rejected or cleaned up. */
     volatile LONG TrackingEligible;
     volatile LONG UntrackedWriteObserved;
+    /* Set to 1 in LastChanceShutdown Pass 1 only for non-store volumes persisted to the slot. */
+    volatile LONG ShutdownPersisted;
     /* Separate hot write-path reads from control mutexes without DECLSPEC_CACHEALIGN (C4324). */
     UCHAR HotControlPad[SYSTEM_CACHE_ALIGNMENT_SIZE];
     KMUTEX StateLock;
@@ -255,6 +263,16 @@ NTSTATUS
 StrataStoreControl(_In_ const STRATA_STORE_CONTROL_IN *In);
 
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreHandleShutdown(VOID);
+
+_Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL)
+BOOLEAN
+StrataStoreNeedsPostShutdownInvalidate(VOID);
+
+_Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS
+StrataStoreInvalidateOrDeferIrp(_In_ WDFDEVICE Device, _Inout_ PIRP Irp);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreFlushPostShutdownWorkItem(VOID);
 
 _IRQL_requires_(PASSIVE_LEVEL) ULONG StrataSnapshotVolumeBatch(_Inout_ PULONG64 LastInstanceId,
                                                                _Out_writes_to_(MaxCount, return)

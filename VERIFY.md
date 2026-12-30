@@ -1134,38 +1134,44 @@ Latest result: not run yet.
 
 Verifies optional cross-reboot Model 1B CBT persistence via a dedicated raw 16–64 MiB GPT partition (`STRATA_CBT_STORE_TYPE_GUID = {9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`) and `WdfDeviceShutdownLastChance` on a Windows 11 Enterprise Hyper-V Gen 2 VM (cannot run in the Linux dev sandbox because KMDF `LastChanceShutdown`, `IoRegisterPlugPlayNotification`, raw kernel partition I/O, Driver Verifier, and real cold reboot / hard power-off transitions require Windows kernel hardware/VM execution):
 
-1. **WDK static analysis, Driver Verifier & `kdnet` gate:**
-   - Build `drivers/strata-drv/strata_drv.vcxproj` (`Release|x64`) with WDK `/analyze`, Static Driver Verifier (SDV), and CodeQL (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`): require zero errors/defects across `cbt_core.c`, `cbt_store.c`, `driver.c`, `volume.c`, `control.c`, and `store.c`, explicitly validating `StrataFlushRegistryKey` (`WdfRegistryWdmGetHandle` -> `ZwFlushKey`) at `PASSIVE_LEVEL` with zero C6031/C28193/IRQL/handle findings.
-   - Enable WDF Verifier (`Wdf\VerifierOn = 1`, matching M4 B1) and Driver Verifier with standard + IRQL + pool + Code Integrity checks (`verifier /flags 0x020009BB /driver strata_drv.sys` — standard checks `0x000009BB` + Code Integrity `0x02000000`) and attach `kdnet` over Hyper-V Gen 2 VM debugging. Confirm zero bugchecks across `ZwFlushKey` registry flushes (strictly `PASSIVE_LEVEL`), zero pageable-code/pool accesses, zero heap allocations, zero file I/O, and zero registry/flush calls during `StrataEvtControlShutdown` (`LastChanceShutdown`), and clean PnP target removal / driver unload.
+1. **WDK static analysis, Driver Verifier & `kdnet` gate (`LoadOrderGroup = Filter` + stack order):**
+   - Build `drivers/strata-drv/strata_drv.vcxproj` (`Release|x64`) with WDK `/analyze`, Static Driver Verifier (SDV), and CodeQL (`microsoft/windows-drivers:windows-driver-suites/recommended.qls`): require zero errors/defects across `cbt_core.c`, `cbt_store.c`, `driver.c`, `volume.c`, `control.c`, and `store.c`, explicitly validating `StrataFlushRegistryKey` (`WdfRegistryWdmGetHandle` -> `ZwFlushKey`) at `PASSIVE_LEVEL`, `StrataStoreInvalidateOrDeferIrp` (`PASSIVE_LEVEL` inline vs `> PASSIVE_LEVEL` deferred `WDFWORKITEM`), and `IoCopyCurrentIrpStackLocationToNext` on pended IRPs with zero C6031/C28193/C28121/IRQL/handle findings.
+   - Enable WDF Verifier (`Wdf\VerifierOn = 1`, matching M4 B1) and Driver Verifier with standard + IRQL + pool + Code Integrity checks (`verifier /flags 0x020009BB /driver strata_drv.sys` — standard checks `0x000009BB` + Code Integrity `0x02000000`) and attach `kdnet` over Hyper-V Gen 2 VM debugging. Confirm `HKLM\SYSTEM\CurrentControlSet\Services\strata_drv\Group == "Filter"` (`LoadOrderGroup = Filter`), and run `!devstack <C: HarddiskVolumeX PDO>` in `kdnet` (locate via `!drvobj \Driver\strata_drv 2` or `!object \GLOBAL??\C:`) to confirm `strata_drv` remains strictly above `volsnap` on `C:` (PnP `Volume\UpperFilters` order unaffected) while registering `WdfDeviceShutdownLastChance` after `WdfLoadGroup`/storage and before `Boot File System` (`ntfs.sys`) / `File System` (`refs`/`fastfat`/`exfat`) so LIFO `IoShutdownSystem(1)` runs filesystems before `StrataStoreHandleShutdown`. Confirm zero bugchecks (including zero `0xC9` I/O Manager violations) across `ZwFlushKey` registry flushes (strictly `PASSIVE_LEVEL`), zero pageable-code/pool accesses, zero heap allocations, zero file I/O, and zero registry/flush calls during `StrataEvtControlShutdown` (`LastChanceShutdown`) and `StrataStoreInvalidatePostShutdown`, and clean PnP target removal / driver unload.
 2. **Create 32 MiB GPT partition & bind Model 1B store:**
    - Shrink or attach a fixed (non-removable) GPT disk and create a 32 MiB raw partition (no drive letter, unformatted) with GPT Type GUID `{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}`.
    - Verify admission refusals first: binding a wrong Type GUID, a `< 16 MiB` or `> 64 MiB` partition, a removable USB/SD disk, or a formatted NTFS partition fails loudly without modifying disk sectors.
    - Run `strata cbt-store bind --partition-guid <GUID>`, `strata cbt-store status --json`, `strata driver status --json`, and check `strata-ui` CBT Driver Health card: confirm `configured=true`, `bound=true`, `loadedOnBoot=false` (initial bind; re-binding a populated store clears any existing `VALID_SHUTDOWN` headers lower-`SlotSeq`-first with per-slot flush before writing `CONSUMED(0)`), `slotSeq=0`, `lastStatus=0x00000000 (STATUS_SUCCESS)`, and `strata-drv` does NOT self-track the store partition.
-3. **Clean cold reboot preserves `mode=cbt` (pre-shutdown + post-boot writes):**
-   - Run baseline + incremental backup on a GPT NTFS volume (`D:\` or `disk:system`) so `mode=cbt` is active.
-   - Write known pattern A (`D:\pre-reboot.bin`), then cleanly reboot (`Restart-Computer -Force`) — NOT Fast Startup/hibernation, a true cold reboot.
-   - After reboot, check `strata cbt-store status --json`, `strata driver status --json`, and `strata-ui` CBT Driver Health card: confirm `configured=true`, `bound=true`, `loadedOnBoot=true`, `slotSeq=1`, `persistedVolumes >= 1`, and `BootId` changed while the volume's `ContinuityId` and `CurrentEpochId` were preserved with `PERSISTED_BOOT` set and `RESYNC_REQUIRED` cleared.
-   - Write known pattern B (`D:\post-reboot.bin`) and run `strata backup data`: verify it completes in `mode=cbt` (zero post-reboot full resync!), and verify restored SHA-256 matches both `pre-reboot.bin` and `post-reboot.bin`. Also verify that renaming a previously excluded file out of `%TEMP%` / `exclude_globs` (or adding an unexcluded hardlink) across the clean reboot still recovers its live non-zero contents in `mode=cbt` via `exclusions.vol.data.bin` symmetric-difference diffing, and that tampering/deleting the sidecar forces `mode=resync`.
-4. **Hard power-off (`Stop-VM -TurnOff`) fails closed to Model 1A `mode=resync`:**
+3. **Clean cold reboot preserves `mode=cbt` on both `disk:system` (`C:`) and `D:\` (with restored `chkdsk /scan` & byte-exact SHA-256):**
+   - Run baseline + incremental backups on BOTH `disk:system` (`C:`) and a GPT NTFS data volume (`D:\`) so `mode=cbt` is active on both volumes.
+   - Write known pre-reboot marker files (`C:\Temp\pre-reboot.bin` and `D:\pre-reboot.bin`) and record their SHA-256 digests, then cleanly cold reboot (`Restart-Computer -Force`) — NOT Fast Startup/hibernation.
+   - After reboot, check `strata cbt-store status --json`, `strata driver status --json`, and `strata-ui` CBT Driver Health card: confirm `configured=true`, `bound=true`, `loadedOnBoot=true`, `slotSeq=1`, `persistedVolumes >= 2` (both `C:` and `D:`), zero post-shutdown invalidations (`loadedOnBoot=true` with `g_Store.ShutdownInvalidated == 0` on `kdnet` before power-off), and `BootId` changed while both volumes preserved `ContinuityId` and `CurrentEpochId` with `PERSISTED_BOOT` set and `RESYNC_REQUIRED` cleared.
+   - Write known post-reboot marker files (`C:\Temp\post-reboot.bin` and `D:\post-reboot.bin`) and record their SHA-256 digests, then run `strata backup data` and `strata backup sysdisk` (covering `C:`): verify BOTH complete in `mode=cbt` (zero post-reboot full resync!).
+   - Restore the post-reboot `mode=cbt` backups for BOTH `C:` (materialize via `strata browse sysdisk latest --out C:\Temp\sysdisk-cbt.vhdx --no-mount --verify` or restore the `C:` volume backup to a spare target volume/VHDX) and `D:\` (restore to a spare target volume/VHDX), mount the restored volumes, run `chkdsk <TargetLetter>: /scan` on each asserting **0 errors**, and verify byte-exact SHA-256 on both pre-reboot and post-reboot marker files (`pre-reboot.bin` and `post-reboot.bin`) on both volumes. Also verify that renaming a previously excluded file out of `%TEMP%` / `exclude_globs` (or adding an unexcluded hardlink) across the clean reboot still recovers its live non-zero contents in `mode=cbt` via `exclusions.vol.data.bin` symmetric-difference diffing, and that tampering/deleting the sidecar forces `mode=resync`.
+4. **Negative check — late write after `VALID_SHUTDOWN` commit fails closed synchronously to `CONSUMED` -> `mode=resync`:**
+   - With `mode=cbt` active on `C:` / `D:\` and `kdnet` attached under Driver Verifier (`0x020009BB`), trigger a clean reboot (`Restart-Computer -Force`) and break immediately after `StrataStoreHandleShutdown` commits `VALID_SHUTDOWN` (`g_Store.ShutdownCommitArmed == 1`, `g_Store.ShutdownSlotCommitted == 1`, `g_Store.ShutdownInvalidated == 0`).
+   - Issue or allow a late `IRP_MJ_WRITE` (or destructive `IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES`) to a persisted volume (`C:` or `D:`) after `VALID_SHUTDOWN` commit (verifying both `PASSIVE_LEVEL` inline invalidation and elevated-IRQL `StrataStorePostShutdownWorkItem` deferral if triggered, with zero `0xC9` / IRQL / pool bugchecks): confirm via `kdnet` breakpoint on `strata_drv!StrataStoreInvalidatePostShutdown` that `StrataStoreWriteConsumedOrderedLocked` synchronously overwrites the committed slot to `CONSUMED` + `IRP_MJ_FLUSH_BUFFERS` (`g_Store.ShutdownSlotCommitted == 0`, `g_Store.ShutdownInvalidated == 1`) strictly BEFORE forwarding the late write IRP down the storage stack, and confirm store partition I/O never self-recurses.
+   - Let the VM finish rebooting and confirm `strata cbt-store status --json` reports `loadedOnBoot=false`, `strata driver status --json` reports `RESYNC_REQUIRED`, and the next backup of the mutated volume fails closed to `mode=resync` (capturing the late write with byte-exact restored SHA-256).
+5. **Hard power-off (`Stop-VM -TurnOff`) fails closed to Model 1A `mode=resync`:**
    - From the Hyper-V host, abruptly power off the VM (`Stop-VM -Name <VM> -TurnOff`) and power it back on (`Start-VM -Name <VM>`).
    - Confirm `strata cbt-store status --json` shows `loadedOnBoot=false` (on the prior boot, `strata-drv` independently reads both A/B headers, preserves readable slots on single-slot read error or detaches fail-closed on dual read error, clears any dormant lower-`SlotSeq` `VALID_SHUTDOWN` slot with `CONSUMED(maxSeq)` + `IRP_MJ_FLUSH_BUFFERS` strictly before overwriting and flushing the active `VALID_SHUTDOWN` slot, and performs zero extra writes when the alternate slot is already `CONSUMED`, all before clearing `RESYNC_REQUIRED`), `strata driver status` shows `RESYNC_REQUIRED`, and the next `strata backup data` fails closed to `mode=resync` (exact restored SHA-256), then resumes `mode=cbt`.
-5. **`DisableTracking=1` passthrough round-trip & post-`NtInitializeRegistry` `ZwFlushKey` durability:**
+6. **`DisableTracking=1` passthrough round-trip & post-`NtInitializeRegistry` `ZwFlushKey` durability:**
    - Set `HKLM\SYSTEM\CurrentControlSet\Services\strata_drv\Parameters\DisableTracking = 1` (`REG_DWORD`) and cleanly reboot.
    - Confirm `strata driver status` reports `state: passthrough` and `Parameters\StoreInvalidatedByPassthrough == 1` (written by `StrataBootReinit` with zero raw disk I/O in passthrough; note: if `StrataBootReinit` runs before `smss.exe` invokes `NtInitializeRegistry`, `CmpNoWrite == TRUE` causes `CmFlushKey` to return `STATUS_SUCCESS` and `NtInitializeRegistry` flushes dirty boot cells via `CmpDoFlushAll(TRUE)` before Win32 services start, while post-`NtInitializeRegistry` `IOCTL_STRATA_CHECKIN` / `StrataStoreSyncInvalidatedRegistry` / `STRATA_STORE_ACTION_INVALIDATE` calls flush `SYSTEM` synchronously via `ZwFlushKey`).
    - Also verify immediate hard power-off (`Stop-VM -TurnOff`) right after a post-`NtInitializeRegistry` `StoreInvalidatedByPassthrough` update (e.g. `IOCTL_STRATA_CHECKIN` or `strata cbt-store invalidate` in passthrough) preserves `StoreInvalidatedByPassthrough == 1` on disk across power loss.
    - Write a file on `D:\` while in passthrough, reset `DisableTracking = 0`, and cleanly reboot.
    - Confirm `strata cbt-store status --json` reports `loadedOnBoot=false` (`StoreInvalidatedByPassthrough` cleared + flushed via `ZwFlushKey` after ordered lower-`SlotSeq`-first per-slot `CONSUMED` + flush of any `VALID_SHUTDOWN` slots; if `StoreInvalidatedByPassthrough` remains set into a clean shutdown, `LastChanceShutdown` refuses to emit `VALID_SHUTDOWN` and instead writes + flushes `CONSUMED(SlotSeq)` to `1 - LastSlot` then `LastSlot` with zero heap/file/registry I/O) and the next `strata backup data` runs in `mode=resync` capturing the passthrough-era write.
-6. **Whole-disk backup & restore with `PartitionRole::StrataCbtStore`:**
+7. **Whole-disk backup & restore with `PartitionRole::StrataCbtStore`:**
    - Add the GPT disk hosting the 32 MiB CBT store partition as a Disk source and run `strata backup sysdisk`: verify backup succeeds, `layout.json` records the `strataCbtStore` partition entry with `gptTypeGuid = 9b7e52c4-3f8a-4d61-a82e-1c4f7b90e352`, and `strata-zfsd` creates NO child dataset for it.
    - Materialize a full VHDX (`strata browse sysdisk latest --out C:\Temp\sysdisk.vhdx --no-mount --verify`) or perform a Full bare-metal disk restore to a spare VHDX: verify the recreated GPT contains the `strataCbtStore` partition with the same Type GUID, a fresh Partition GUID, and all-zero partition contents; verify offline Delta disk restore invalidates any co-resident `strataCbtStore` `VALID_SHUTDOWN` headers lower-`SlotSeq`-first with per-slot flush before linearly zeroing and flushing the partition; and verify that while a read-only `strata browse sysdisk` VHDX is attached, a concurrent volume or offline disk restore still succeeds cleanly (read-only slot pre-check skips already-zeroed/`CONSUMED` stores without opening RW, while still failing closed if a read-only disk holds a live `VALID_SHUTDOWN` slot).
-7. **Manual invalidation escape hatch (attached + detached power-loss durability) & clean disable (`clear`):**
+8. **Manual invalidation escape hatch (attached + detached power-loss durability) & clean disable (`clear`):**
    - Run `strata cbt-store invalidate` with the store partition attached (verifies `1 - LastSlot` then `LastSlot` overwritten to `CONSUMED` with per-slot `IRP_MJ_FLUSH_BUFFERS` cleanly and `StoreInvalidatedByPassthrough = 0` flushed via `ZwFlushKey`).
    - Verify detached-store `ZwFlushKey` power-loss durability: on a dedicated SCSI store VHDX (`$StoreVhdx`) holding a `VALID_SHUTDOWN` slot from a clean shutdown (detached before boot with `MesaStrata` stopped so `StoreInvalidatedByPassthrough == 0` and `ActiveBinding == NULL`, or hot-detached via `Remove-VMHardDiskDrive` while `StoreInvalidatedByPassthrough == 0`), run `strata cbt-store invalidate` (persisting `StoreInvalidatedByPassthrough = 1` synchronously via `ZwFlushKey`) and **immediately** issue `Stop-VM -Name $VM -TurnOff` (inside the ~5s CM lazy-flush window). Re-attach `$StoreVhdx` and boot: confirm `StoreInvalidatedByPassthrough == 1` survived power loss on disk, causing `strata-drv` to reject the stale `VALID_SHUTDOWN` slot (`loadedOnBoot=false`, slot overwritten to `CONSUMED`) and force `mode=resync`.
    - Run `strata cbt-store clear` (verifies same ordered non-`LastSlot`-first per-slot `CONSUMED` + flush before `StrataDeleteStoreParams()` + `ZwFlushKey`), verify `strata cbt-store status` reports `configured=false, bound=false`, reboot (or hard power-off) and confirm the system reverts cleanly to Model 1A (`configured=false, loadedOnBoot=false`, `mode=resync` after reboot).
 
 ```powershell
 # On Hyper-V host (reuses Invoke-VM and Restart-StrataVM defined in Milestone 4 above;
-# assumes configured 'data' volume source on GPT disk D:\ with >= 32 MiB free space on Disk 1):
+# assumes configured 'sysdisk' Disk source covering C: and 'data' Volume source on GPT disk D:\
+# with >= 32 MiB free space on Disk 1):
 function Wait-StrataVMReady([int]$TimeoutSec = 180) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     Wait-VM -Name $VM -For Heartbeat -Timeout $TimeoutSec
@@ -1183,8 +1189,13 @@ function Wait-StrataVMReady([int]$TimeoutSec = 180) {
     throw "Timed out waiting for VM '$VM' to become ready"
 }
 
-# 1–3. Create 32 MiB raw GPT partition, bind Model 1B store, baseline CBT, write pre-reboot file:
-Invoke-VM {
+# 1–3. Verify LoadOrderGroup=Filter (plus kdnet `!devstack` on C: PDO confirming strata_drv above
+#      volsnap), create 32 MiB raw GPT partition, bind Model 1B store, baseline CBT on C: & D:\,
+#      write pre-reboot marker files on both volumes:
+$preHashes = Invoke-VM {
+    $grp = (Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\strata_drv).Group
+    if ($grp -ne 'Filter') { throw "Expected strata_drv LoadOrderGroup=Filter, got '$grp'" }
+
     $storeTypeGuid = "{9B7E52C4-3F8A-4D61-A82E-1C4F7B90E352}"
     $p = New-Partition -DiskNumber 1 -Size 32MB -GptType $storeTypeGuid
     $partGuid = $p.Guid
@@ -1195,20 +1206,63 @@ Invoke-VM {
     Invoke-Native { & "$bin\strata.exe" driver status --json } | Out-Host
 
     Invoke-Native { & "$bin\strata.exe" backup data } | Out-Host
-    Set-Content D:\pre-reboot.txt "before-clean-reboot-$(Get-Date -Format o)"
+    Invoke-Native { & "$bin\strata.exe" backup sysdisk } | Out-Host
+    New-Item -ItemType Directory -Force -Path C:\Temp | Out-Null
+    Set-Content C:\Temp\pre-reboot.bin "c-before-clean-reboot-$(Get-Date -Format o)"
+    Set-Content D:\pre-reboot.bin "d-before-clean-reboot-$(Get-Date -Format o)"
+    @{
+        CPre = (Get-FileHash C:\Temp\pre-reboot.bin -Algorithm SHA256).Hash
+        DPre = (Get-FileHash D:\pre-reboot.bin -Algorithm SHA256).Hash
+    }
 }
 Restart-StrataVM
 
-# 4. After clean cold reboot: verify loadedOnBoot=true and mode=cbt on post-reboot backup:
+# 3 (cont.). After clean cold reboot: verify loadedOnBoot=true (zero post-shutdown invalidations),
+#            mode=cbt on both C: (sysdisk) and D:\, restore post-reboot CBT backups to VHDX/target
+#            volumes, assert chkdsk /scan passes with 0 errors and byte-exact SHA-256 on all markers:
 Invoke-VM {
+    param($Pre)
     $st = (Invoke-Native { & "$bin\strata.exe" cbt-store status --json }) | ConvertFrom-Json
-    if (-not ($st.configured -and $st.bound -and $st.loadedOnBoot -and $st.slotSeq -ge 1 -and $st.persistedVolumes -ge 1)) {
-        throw "Expected Model 1B loadedOnBoot=true after clean reboot: $($st | ConvertTo-Json -Compress)"
+    if (-not ($st.configured -and $st.bound -and $st.loadedOnBoot -and $st.slotSeq -ge 1 -and $st.persistedVolumes -ge 2)) {
+        throw "Expected Model 1B loadedOnBoot=true across C: and D: after clean reboot: $($st | ConvertTo-Json -Compress)"
     }
-    Set-Content D:\post-reboot.txt "after-clean-reboot-$(Get-Date -Format o)"
-    $bAfter = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $bAfter
-    if ($bAfter -notmatch 'mode=cbt') { throw "Expected mode=cbt after clean Model 1B reboot: $bAfter" }
-}
+    Set-Content C:\Temp\post-reboot.bin "c-after-clean-reboot-$(Get-Date -Format o)"
+    Set-Content D:\post-reboot.bin "d-after-clean-reboot-$(Get-Date -Format o)"
+    $cPost = (Get-FileHash C:\Temp\post-reboot.bin -Algorithm SHA256).Hash
+    $dPost = (Get-FileHash D:\post-reboot.bin -Algorithm SHA256).Hash
+
+    $bData = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $bData
+    if ($bData -notmatch 'mode=cbt') { throw "Expected mode=cbt on D: after clean Model 1B reboot: $bData" }
+    $bSys = Invoke-Native { & "$bin\strata.exe" backup sysdisk }; Write-Host $bSys
+    if ($bSys -notmatch 'mode=cbt') { throw "Expected mode=cbt on disk:system (C:) after clean Model 1B reboot: $bSys" }
+
+    # Materialize post-reboot sysdisk VHDX and restore data volume to verify chkdsk /scan + SHA-256:
+    $vhdx = "C:\Temp\sysdisk-post-reboot.vhdx"
+    Remove-Item -Force -ErrorAction SilentlyContinue $vhdx
+    Invoke-Native { & "$bin\strata.exe" browse sysdisk latest --out $vhdx --no-mount --verify } | Out-Host
+    $img = Mount-DiskImage -ImagePath $vhdx -PassThru
+    try {
+        $cPart = Get-Partition -DiskNumber ($img | Get-Disk).Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+        if (-not $cPart) {
+            $cPart = Get-Partition -DiskNumber ($img | Get-Disk).Number | Where-Object { $_.Size -gt 1GB } | Select-Object -First 1
+            $cPart | Add-PartitionAccessPath -AssignDriveLetter
+            $cPart = Get-Partition -DiskNumber $cPart.DiskNumber -PartitionNumber $cPart.PartitionNumber
+        }
+        $dl = $cPart.DriveLetter
+        Invoke-Native { chkdsk "${dl}:" /scan } | Out-Host
+        if ((Get-FileHash "${dl}:\Temp\pre-reboot.bin" -Algorithm SHA256).Hash -ne $Pre.CPre) { throw "C: pre-reboot SHA-256 mismatch" }
+        if ((Get-FileHash "${dl}:\Temp\post-reboot.bin" -Algorithm SHA256).Hash -ne $cPost) { throw "C: post-reboot SHA-256 mismatch" }
+    } finally {
+        Dismount-DiskImage -ImagePath $vhdx
+    }
+    # Restore 'data' latest to spare target volume (e.g. X:\), run `chkdsk X: /scan`, and assert
+    # X:\pre-reboot.bin == $Pre.DPre and X:\post-reboot.bin == $dPost.
+} -ArgumentList $preHashes
+
+# 4. Negative check (run with kdnet attached): break after StrataStoreHandleShutdown commits
+#    VALID_SHUTDOWN, trigger a late write to a persisted volume, confirm StrataStoreInvalidatePostShutdown
+#    synchronously writes + flushes CONSUMED before forwarding the write IRP, and verify loadedOnBoot=false
+#    + mode=resync on the subsequent boot.
 
 # 5. Hard power-off fails closed to Model 1A mode=resync:
 Stop-VM -Name $VM -TurnOff
@@ -1239,7 +1293,7 @@ Invoke-VM {
     $bPass = Invoke-Native { & "$bin\strata.exe" backup data }; Write-Host $bPass
     if ($bPass -notmatch 'mode=resync') { throw "Expected mode=resync after passthrough round-trip: $bPass" }
 
-    # 7. Escape hatch (attached invalidate; for detached-store ZwFlushKey durability, hot-detach $StoreVhdx
+    # 8. Escape hatch (attached invalidate; for detached-store ZwFlushKey durability, hot-detach $StoreVhdx
     #    after clean shutdown/boot while StoreInvalidatedByPassthrough=0, run `strata cbt-store invalidate`,
     #    immediately `Stop-VM -Name $VM -TurnOff`, re-attach $StoreVhdx, start VM, and confirm loadedOnBoot=false
     #    + mode=resync) & clean revert to Model 1A:
@@ -1249,6 +1303,6 @@ Invoke-VM {
 }
 ```
 
-Expected: WDK `/analyze`, SDV, CodeQL, WDF Verifier (`Wdf\VerifierOn = 1`), and Driver Verifier `0x020009BB` pass with zero errors/bugchecks across shutdown, boot load, and `StrataFlushRegistryKey` (`ZwFlushKey`); clean cold reboot preserves `mode=cbt` with `loadedOnBoot=true` and zero missed pre-shutdown or post-boot writes; hard power-off and `DisableTracking=1` passthrough round-trip (including ordered lower-`SlotSeq`-first per-slot `CONSUMED` flush, `StoreInvalidatedByPassthrough` clean-shutdown slot clearing, and immediate `Stop-VM -TurnOff` durability of post-`NtInitializeRegistry` `StoreInvalidatedByPassthrough` updates) both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload, recreating it zeroed with a fresh Partition GUID on Full restore and zeroing co-resident `strataCbtStore` partitions on Delta restore; and detached-store `strata cbt-store invalidate` followed immediately by `Stop-VM -TurnOff` persists `StoreInvalidatedByPassthrough=1` on disk across power loss (failing closed on re-attach), while `clear` reverts cleanly to Model 1A.
+Expected: WDK `/analyze`, SDV, CodeQL, WDF Verifier (`Wdf\VerifierOn = 1`), and Driver Verifier `0x020009BB` pass with zero errors/bugchecks (including zero `0xC9` I/O Manager or IRQL violations) across shutdown, post-shutdown invalidation/deferral, boot load, and `StrataFlushRegistryKey` (`ZwFlushKey`); `kdnet` `!devstack` confirms `strata_drv` remains strictly above `volsnap` on `C:` under `LoadOrderGroup = Filter`; clean cold reboot (`Restart-Computer -Force`) preserves `mode=cbt` with `loadedOnBoot=true` and zero post-shutdown invalidations across BOTH `disk:system` (`C:`) and `D:\`, and restored post-reboot `mode=cbt` backups pass `chkdsk /scan` with 0 errors and byte-exact SHA-256 on pre-reboot and post-reboot marker files; a late write arriving after `VALID_SHUTDOWN` commit synchronously overwrites the slot to `CONSUMED` + `IRP_MJ_FLUSH_BUFFERS` strictly before forwarding and forces `mode=resync` on next boot; hard power-off and `DisableTracking=1` passthrough round-trip (including ordered lower-`SlotSeq`-first per-slot `CONSUMED` flush, `StoreInvalidatedByPassthrough` clean-shutdown slot clearing, and immediate `Stop-VM -TurnOff` durability of post-`NtInitializeRegistry` `StoreInvalidatedByPassthrough` updates) both fail closed to `mode=resync`; Disk backups preserve `strataCbtStore` geometry in `layout.json` while skipping volatile raw data upload, recreating it zeroed with a fresh Partition GUID on Full restore and zeroing co-resident `strataCbtStore` partitions on Delta restore; and detached-store `strata cbt-store invalidate` followed immediately by `Stop-VM -TurnOff` persists `StoreInvalidatedByPassthrough=1` on disk across power loss (failing closed on re-attach), while `clear` reverts cleanly to Model 1A.
 
 Latest result: not run yet.
