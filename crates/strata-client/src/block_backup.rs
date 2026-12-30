@@ -1,8 +1,11 @@
 //! Client-side block backup pipeline for Linux `file` and `device` sources.
 //!
-//! Opens the source via `OpenClient` (`strata-open` socket or direct mode), skips unchanged
-//! regular files whose cached `stat.json` matches `(server_gen, head_snapshot, dev, ino, size,
-//! mtime, ctime)` with a 1-second mtime tick guard, and otherwise runs single-pass two-step
+//! Opens the source via `OpenClient` (`strata-open` socket or direct mode). Unchanged regular
+//! files matching `stat.json` (`server_gen`, `head_snapshot`, `dev`, `ino`, `size`, `mtime`,
+//! `ctime`, 1-second tick guard) skip with zero ZFS TXGs while `interval_secs` matches and the
+//! head snapshot is younger than `interval_secs / 2`; once that freshness window elapses or
+//! `interval_secs` changes, a zero-read heartbeat commit refreshes `strata:time` / `strata:interval`
+//! so `strata-stale.service` does not fire false positives. Otherwise runs single-pass two-step
 //! checksum resync streaming `WriteOp`s over a 1 MiB pipe to the unprivileged network half.
 
 use std::fs::File;
@@ -24,7 +27,7 @@ use strata_proto::crypto::Role;
 use strata_proto::fault;
 use strata_proto::fs::atomic_write_file;
 use strata_proto::msg::BlockGeometry;
-use strata_proto::names::parse_server_snapshot_name;
+use strata_proto::names::{parse_server_snapshot_name, parse_server_snapshot_time};
 
 use crate::config::{DEFAULT_STATE_DIR, SourceConfig, SourceTarget};
 use crate::ipc::{CReq, CResp};
@@ -38,6 +41,7 @@ pub struct StatCache {
     pub server_gen: u64,
     pub head_snapshot: String,
     pub meta: FileStatMeta,
+    pub interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +101,65 @@ fn older_than_one_tick(meta: &FileStatMeta, now: SystemTime) -> bool {
     };
     let cutoff = (dur.as_secs() as i64 - 1, dur.subsec_nanos() as i64);
     (meta.mtime_sec, meta.mtime_nsec) <= cutoff && (meta.ctime_sec, meta.ctime_nsec) <= cutoff
+}
+
+// Skip committing unchanged files only when the reported interval still matches the cached
+// head snapshot and its server timestamp is younger than `iv / 2`, so scheduled runs emit a
+// zero-read heartbeat well before `strata-stale.service`'s `2 * interval` threshold while
+// rapid re-runs incur zero ZFS TXGs.
+fn can_skip_unchanged(cache: &StatCache, interval_secs: Option<u64>, now: SystemTime) -> bool {
+    if cache.interval_secs != interval_secs {
+        return false;
+    }
+    let Some(iv) = interval_secs.filter(|&iv| iv > 0) else {
+        return true;
+    };
+    let Ok(dur) = now.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    let Some(head_ts) = parse_server_snapshot_time(&cache.head_snapshot) else {
+        return false;
+    };
+    let age = (i128::from(dur.as_secs()) - i128::from(head_ts)).max(0);
+    age < i128::from(iv / 2)
+}
+
+fn commit_zero_delta_heartbeat(
+    net: &NetClient,
+    source: &str,
+    prev_gen: u64,
+    next_gen: u64,
+    interval_secs: Option<u64>,
+    meta: FileStatMeta,
+    opts: &BlockBackupOpts,
+) -> anyhow::Result<BlockBackupOutcome> {
+    let (pipe_r, pipe_w) = strata_zfs::pipe()?;
+    net.send(&CReq::StartBlockWrite, Some(&pipe_r))?;
+    drop(pipe_r);
+    match net.recv()? {
+        CResp::Ok => {}
+        CResp::Error { code, message } => bail!("server: {code:?}: {message}"),
+        other => bail!("unexpected reply to StartBlockWrite: {other:?}"),
+    }
+    let mut sink = NetResyncSink { net, pipe: File::from(pipe_w) };
+    sink.finish()?;
+    drop(sink);
+
+    let snapshot = match net.call(&CReq::BlockCommit { generation: next_gen, interval_secs })? {
+        CResp::Committed { snapshot } => snapshot,
+        CResp::Error { code, message } => bail!("commit failed: {code:?}: {message}"),
+        other => bail!("unexpected reply to BlockCommit: {other:?}"),
+    };
+    let committed_gen = parse_server_snapshot_name(&snapshot).unwrap_or(next_gen);
+    if let Err(e) = save_stat_cache(
+        &opts.state_dir,
+        source,
+        &StatCache { server_gen: committed_gen, head_snapshot: snapshot.clone(), meta, interval_secs },
+    ) {
+        log::warn!("{source}: saving stat cache: {e:#}");
+    }
+    log::info!("{source}: unchanged since gen {prev_gen}; committed heartbeat {snapshot}");
+    Ok(BlockBackupOutcome { committed: Some(snapshot), skipped: false, stats: ResyncStats::default() })
 }
 
 fn check_block_head(net: &NetClient, source: &str) -> anyhow::Result<(u64, Option<String>, bool)> {
@@ -322,6 +385,11 @@ pub fn backup_block(
 
     let cached = if is_file { load_stat_cache(&opts.state_dir, source) } else { None };
 
+    // If a pre-check heartbeat calls `begin_block` and sees a concurrent server head change,
+    // reuse that already-open session when the local file size still matches (`CReq::Abort`
+    // tears down the `NetClient` TLS session, so aborting cannot retry `begin_block` on `net`).
+    let mut preopened_session: Option<(u64, Option<String>, bool, u64)> = None;
+
     // Read-only pre-check: skip unchanged regular files before taking any temporary snapshot in
     // `strata-open` or opening a mutating `BeginBackup` session on the server (zero ZFS TXGs).
     if is_file
@@ -339,8 +407,28 @@ pub fn backup_block(
             && server_gen == cache.server_gen
             && head_snapshot.as_deref() == Some(cache.head_snapshot.as_str())
         {
-            log::info!("{source}: unchanged since gen {}; skipping backup", cache.server_gen);
-            return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
+            if can_skip_unchanged(cache, interval_secs, SystemTime::now()) {
+                log::info!("{source}: unchanged since gen {}; skipping backup", cache.server_gen);
+                return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
+            }
+            // Drop cached stat before opening a mutating session so a crash while
+            // `strata:in_progress` is set can never trigger a false pre-check skip on restart.
+            remove_stat_cache(&opts.state_dir, source);
+            let geom = BlockGeometry { size_bytes: cache.meta.size, block_size: opts.block_size };
+            let (bg_gen, bg_head, bg_in_progress) =
+                begin_block(net, source, geom, Some(cache.server_gen), opts.busy_retry_scale)?;
+            if !bg_in_progress && bg_gen == cache.server_gen && bg_head.as_deref() == Some(cache.head_snapshot.as_str())
+            {
+                let next_gen = bg_gen.checked_add(1).context("server generation overflow")?;
+                return commit_zero_delta_heartbeat(net, source, bg_gen, next_gen, interval_secs, cache.meta, opts);
+            }
+            log::info!(
+                "{source}: server head changed during heartbeat ({} -> {:?}, in_progress={bg_in_progress}); \
+                 falling back to full resync",
+                cache.head_snapshot,
+                bg_head
+            );
+            preopened_session = Some((bg_gen, bg_head, bg_in_progress, cache.meta.size));
         }
     }
 
@@ -349,16 +437,34 @@ pub fn backup_block(
     // as capture; otherwise a same-tick post-capture write keeps identical timestamps and would
     // be skipped forever once >1s passes.
     let mut capture_time = SystemTime::now();
-    let opened = open_client.open(source, src)?;
-    // Drop cached stat before opening a mutating server session so a crash while
-    // `strata:in_progress` is set can never trigger a false pre-check skip on restart.
-    if is_file && cached.is_some() {
-        remove_stat_cache(&opts.state_dir, source);
-    }
-
-    let geom = BlockGeometry { size_bytes: opened.size_bytes, block_size: opts.block_size };
+    let opened = match open_client.open(source, src) {
+        Ok(o) => o,
+        Err(e) => {
+            if preopened_session.is_some() {
+                let _ = net.call(&CReq::Abort);
+            }
+            return Err(e);
+        }
+    };
     let (server_gen, head_snapshot, in_progress) =
-        begin_block(net, source, geom, cached.as_ref().map(|c| c.server_gen), opts.busy_retry_scale)?;
+        if let Some((bg_gen, bg_head, bg_in_progress, expected_size)) = preopened_session {
+            if opened.size_bytes != expected_size {
+                let _ = net.call(&CReq::Abort);
+                bail!(
+                    "{source}: file resized ({expected_size} -> {}) after concurrent server head change; retry backup",
+                    opened.size_bytes
+                );
+            }
+            (bg_gen, bg_head, bg_in_progress)
+        } else {
+            // Drop cached stat before opening a mutating server session so a crash while
+            // `strata:in_progress` is set can never trigger a false pre-check skip on restart.
+            if is_file && cached.is_some() {
+                remove_stat_cache(&opts.state_dir, source);
+            }
+            let geom = BlockGeometry { size_bytes: opened.size_bytes, block_size: opts.block_size };
+            begin_block(net, source, geom, cached.as_ref().map(|c| c.server_gen), opts.busy_retry_scale)?
+        };
     let next_gen = server_gen.checked_add(1).context("server generation overflow")?;
 
     // Fallback unchanged-file guard when pre-check did not run (e.g. stat_file unavailable).
@@ -374,11 +480,16 @@ pub fn backup_block(
         && cache.meta == meta
         && older_than_one_tick(&meta, SystemTime::now())
     {
-        log::info!("{source}: unchanged since gen {server_gen}; skipping backup");
-        if matches!(net.call(&CReq::Abort), Ok(CResp::Ok)) {
-            let _ = save_stat_cache(&opts.state_dir, source, cache);
+        if can_skip_unchanged(cache, interval_secs, SystemTime::now()) {
+            log::info!("{source}: unchanged since gen {server_gen}; skipping backup");
+            if matches!(net.call(&CReq::Abort), Ok(CResp::Ok)) {
+                let _ = save_stat_cache(&opts.state_dir, source, cache);
+            }
+            return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
         }
-        return Ok(BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
+        // Release any temporary `strata-open` snapshot lease before waiting on network commit.
+        drop(opened);
+        return commit_zero_delta_heartbeat(net, source, server_gen, next_gen, interval_secs, meta, opts);
     }
 
     let (pipe_r, pipe_w) = strata_zfs::pipe()?;
@@ -476,7 +587,7 @@ pub fn backup_block(
         if let Err(e) = save_stat_cache(
             &opts.state_dir,
             source,
-            &StatCache { server_gen: committed_gen, head_snapshot: snapshot.clone(), meta },
+            &StatCache { server_gen: committed_gen, head_snapshot: snapshot.clone(), meta, interval_secs },
         ) {
             log::warn!("{source}: saving stat cache: {e:#}");
         }
@@ -590,7 +701,8 @@ mod tests {
         if !older_than_one_tick(&meta, SystemTime::now()) {
             std::thread::sleep(std::time::Duration::from_millis(1100));
         }
-        let cache = StatCache { server_gen: 1, head_snapshot: "strata-20260101T000000Z-g1".into(), meta };
+        let cache =
+            StatCache { server_gen: 1, head_snapshot: "strata-20260101T000000Z-g1".into(), meta, interval_secs: None };
         save_stat_cache(&state_dir, "vm1", &cache).unwrap();
 
         let (client_sock, peer_sock) = LocalSock::pair().unwrap();
@@ -605,6 +717,367 @@ mod tests {
         assert!(err.to_string().contains("transient disconnect"), "{err:#}");
         assert_eq!(load_stat_cache(&state_dir, "vm1"), Some(cache), "stat.json must be preserved on pre-check error");
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn can_skip_unchanged_respects_freshness_window_and_interval_changes() {
+        use strata_proto::names::server_snapshot_name;
+
+        let head_ts = 1_794_918_896i64;
+        let base_meta = FileStatMeta {
+            dev: 1,
+            ino: 2,
+            size: 4096,
+            mtime_sec: head_ts - 10,
+            mtime_nsec: 100,
+            ctime_sec: head_ts - 10,
+            ctime_nsec: 100,
+        };
+        let mk = |snap: String, iv: Option<u64>| StatCache {
+            server_gen: 1,
+            head_snapshot: snap,
+            meta: base_meta,
+            interval_secs: iv,
+        };
+        let at = |t: i64| UNIX_EPOCH + std::time::Duration::from_secs(t as u64);
+        let snap = server_snapshot_name(head_ts, 1);
+
+        // Matching None or iv == 0 skips; any interval change forces a heartbeat.
+        assert!(can_skip_unchanged(&mk(snap.clone(), None), None, at(head_ts + 99_999)));
+        assert!(can_skip_unchanged(&mk(snap.clone(), Some(0)), Some(0), at(head_ts + 99_999)));
+        assert!(!can_skip_unchanged(&mk(snap.clone(), Some(3600)), None, at(head_ts + 1)));
+        assert!(!can_skip_unchanged(&mk(snap.clone(), None), Some(3600), at(head_ts + 1)));
+        assert!(!can_skip_unchanged(&mk(snap.clone(), Some(3600)), Some(1800), at(head_ts + 1)));
+
+        // Freshness boundary is strictly `< iv / 2` (with small server-ahead skew clamped to 0).
+        let c = mk(snap.clone(), Some(3600));
+        assert!(can_skip_unchanged(&c, Some(3600), at(head_ts - 2)));
+        assert!(can_skip_unchanged(&c, Some(3600), at(head_ts)));
+        assert!(can_skip_unchanged(&c, Some(3600), at(head_ts + 1799)));
+        assert!(!can_skip_unchanged(&c, Some(3600), at(head_ts + 1800)));
+        assert!(!can_skip_unchanged(&c, Some(3600), at(head_ts + 7200)));
+
+        // iv == 1 has iv / 2 == 0 and unparseable snapshot names fail safe to heartbeat.
+        assert!(!can_skip_unchanged(&mk(snap, Some(1)), Some(1), at(head_ts)));
+        assert!(!can_skip_unchanged(&mk("not-a-strata-snap".into(), Some(3600)), Some(3600), at(head_ts)));
+    }
+
+    #[test]
+    fn unchanged_file_fresh_skip_heartbeat_interval_change_and_concurrent_head_mismatch() {
+        use strata_proto::local::LocalSock;
+        use strata_proto::names::{server_snapshot_name, unix_now};
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("disk.img");
+        std::fs::write(&img, vec![0x33u8; 4096]).unwrap();
+        let state_dir = dir.path().join("state");
+        let src: SourceConfig = serde_json::from_value(serde_json::json!({ "file": img })).unwrap();
+        let open_client = OpenClient::Direct;
+        let (_, meta) = open_client.stat_file("vm1", &src).unwrap();
+        let old = rustix::fs::Timespec { tv_sec: meta.mtime_sec - 10, tv_nsec: 123 };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            &img,
+            &rustix::fs::Timestamps { last_access: old, last_modification: old },
+            rustix::fs::AtFlags::empty(),
+        )
+        .unwrap();
+        let (_, meta) = open_client.stat_file("vm1", &src).unwrap();
+        if !older_than_one_tick(&meta, SystemTime::now()) {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        let now = unix_now();
+        let opts = BlockBackupOpts { state_dir: state_dir.clone(), ..Default::default() };
+
+        // 1. Fresh unchanged file (age < iv / 2, same interval_secs) skips with zero commits/reads.
+        let fresh_snap = server_snapshot_name(now - 10, 1);
+        let cache = StatCache { server_gen: 1, head_snapshot: fresh_snap.clone(), meta, interval_secs: Some(3600) };
+        save_stat_cache(&state_dir, "vm1", &cache).unwrap();
+        {
+            let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+            let snap_c = fresh_snap.clone();
+            let peer = std::thread::spawn(move || {
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::CheckBlockHead { source: "vm1".into() });
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 1, head_snapshot: Some(snap_c), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+                assert!(peer_sock.recv().unwrap().is_none(), "fresh skip must not send BeginBlockBackup");
+            });
+            let net = NetClient::new(client_sock);
+            let out = backup_block(&open_client, &net, "vm1", &src, Some(3600), &opts).unwrap();
+            drop(net);
+            peer.join().unwrap();
+            assert_eq!(out, BlockBackupOutcome { committed: None, skipped: true, stats: ResyncStats::default() });
+            assert_eq!(load_stat_cache(&state_dir, "vm1"), Some(cache));
+        }
+
+        // 2. Stale-age unchanged file (age >= iv / 2) emits a zero-read heartbeat commit and advances StatCache.
+        let stale_snap = server_snapshot_name(now - 2000, 1);
+        let hb_snap = server_snapshot_name(now, 2);
+        save_stat_cache(
+            &state_dir,
+            "vm1",
+            &StatCache { server_gen: 1, head_snapshot: stale_snap.clone(), meta, interval_secs: Some(3600) },
+        )
+        .unwrap();
+        {
+            let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+            let stale_c = stale_snap.clone();
+            let hb_c = hb_snap.clone();
+            let peer = std::thread::spawn(move || {
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::CheckBlockHead { source: "vm1".into() });
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 1, head_snapshot: Some(stale_c.clone()), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(
+                    CReq::decode(&rcv.msg).unwrap(),
+                    CReq::BeginBlockBackup {
+                        source: "vm1".into(),
+                        geometry: BlockGeometry { size_bytes: meta.size, block_size: DEFAULT_BLOCK_SIZE },
+                        base_gen: Some(1),
+                    }
+                );
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 1, head_snapshot: Some(stale_c), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::StartBlockWrite);
+                let mut pipe_r = File::from(rcv.fds.into_iter().next().unwrap());
+                peer_sock.send(&CResp::Ok.encode().unwrap(), &[]).unwrap();
+                assert_eq!(WriteOp::read_from(&mut pipe_r).unwrap(), Some(WriteOp::Finish));
+                assert_eq!(WriteOp::read_from(&mut pipe_r).unwrap(), None);
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(
+                    CReq::decode(&rcv.msg).unwrap(),
+                    CReq::BlockCommit { generation: 2, interval_secs: Some(3600) }
+                );
+                peer_sock.send(&CResp::Committed { snapshot: hb_c }.encode().unwrap(), &[]).unwrap();
+            });
+            let net = NetClient::new(client_sock);
+            let out = backup_block(&open_client, &net, "vm1", &src, Some(3600), &opts).unwrap();
+            drop(net);
+            peer.join().unwrap();
+            assert_eq!(
+                out,
+                BlockBackupOutcome { committed: Some(hb_snap.clone()), skipped: false, stats: ResyncStats::default() }
+            );
+            assert_eq!(
+                load_stat_cache(&state_dir, "vm1"),
+                Some(StatCache { server_gen: 2, head_snapshot: hb_snap.clone(), meta, interval_secs: Some(3600) })
+            );
+        }
+
+        // 3. Changed interval_secs on a fresh unchanged file emits a zero-read heartbeat propagating the new interval.
+        let iv_snap = server_snapshot_name(now + 1, 3);
+        {
+            let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+            let prev_c = hb_snap.clone();
+            let iv_c = iv_snap.clone();
+            let peer = std::thread::spawn(move || {
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::CheckBlockHead { source: "vm1".into() });
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 2, head_snapshot: Some(prev_c.clone()), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert!(matches!(CReq::decode(&rcv.msg).unwrap(), CReq::BeginBlockBackup { base_gen: Some(2), .. }));
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 2, head_snapshot: Some(prev_c), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::StartBlockWrite);
+                let mut pipe_r = File::from(rcv.fds.into_iter().next().unwrap());
+                peer_sock.send(&CResp::Ok.encode().unwrap(), &[]).unwrap();
+                assert_eq!(WriteOp::read_from(&mut pipe_r).unwrap(), Some(WriteOp::Finish));
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(
+                    CReq::decode(&rcv.msg).unwrap(),
+                    CReq::BlockCommit { generation: 3, interval_secs: Some(900) }
+                );
+                peer_sock.send(&CResp::Committed { snapshot: iv_c }.encode().unwrap(), &[]).unwrap();
+            });
+            let net = NetClient::new(client_sock);
+            let out = backup_block(&open_client, &net, "vm1", &src, Some(900), &opts).unwrap();
+            drop(net);
+            peer.join().unwrap();
+            assert_eq!(
+                out,
+                BlockBackupOutcome { committed: Some(iv_snap.clone()), skipped: false, stats: ResyncStats::default() }
+            );
+            assert_eq!(
+                load_stat_cache(&state_dir, "vm1"),
+                Some(StatCache { server_gen: 3, head_snapshot: iv_snap, meta, interval_secs: Some(900) })
+            );
+        }
+
+        // 4. Concurrent server head mismatch during heartbeat BeginBlockBackup falls through to full open + resync
+        //    on the already-open session (no Abort tearing down the TLS session) and updates StatCache.
+        let old_snap = server_snapshot_name(now - 2000, 3);
+        let rebased_snap = server_snapshot_name(now - 5000, 1);
+        let resync_snap = server_snapshot_name(now + 2, 4);
+        save_stat_cache(
+            &state_dir,
+            "vm1",
+            &StatCache { server_gen: 3, head_snapshot: old_snap.clone(), meta, interval_secs: Some(900) },
+        )
+        .unwrap();
+        {
+            let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+            let old_c = old_snap.clone();
+            let rebased_c = rebased_snap.clone();
+            let resync_c = resync_snap.clone();
+            let peer = std::thread::spawn(move || {
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::CheckBlockHead { source: "vm1".into() });
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 3, head_snapshot: Some(old_c), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert!(matches!(CReq::decode(&rcv.msg).unwrap(), CReq::BeginBlockBackup { base_gen: Some(3), .. }));
+                // Server head changed concurrently (e.g. out-of-band rebase onto g1).
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 3, head_snapshot: Some(rebased_c), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::StartBlockWrite);
+                let mut pipe_r = File::from(rcv.fds.into_iter().next().unwrap());
+                peer_sock.send(&CResp::Ok.encode().unwrap(), &[]).unwrap();
+
+                // Resync queries L1 then L0 hashes; reply with mismatched non-zero hashes + ListEnd
+                // so the 4 KiB block is sent.
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(
+                    CReq::decode(&rcv.msg).unwrap(),
+                    CReq::HashRange { source: None, snapshot: None, level: 1, start_index: 0, count: 1 }
+                );
+                peer_sock.send(&CResp::HashChunk { hashes: vec![[0xAAu8; 16]] }.encode().unwrap(), &[]).unwrap();
+                peer_sock.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(
+                    CReq::decode(&rcv.msg).unwrap(),
+                    CReq::HashRange { source: None, snapshot: None, level: 0, start_index: 0, count: 1 }
+                );
+                peer_sock.send(&CResp::HashChunk { hashes: vec![[0xBBu8; 16]] }.encode().unwrap(), &[]).unwrap();
+                peer_sock.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();
+
+                let mut ops = Vec::new();
+                while let Some(op) = WriteOp::read_from(&mut pipe_r).unwrap() {
+                    ops.push(op);
+                }
+                assert!(matches!(ops.first(), Some(WriteOp::Extent { offset: 0, data, .. }) if data.len() == 4096));
+                assert_eq!(ops.last(), Some(&WriteOp::Finish));
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(
+                    CReq::decode(&rcv.msg).unwrap(),
+                    CReq::BlockCommit { generation: 4, interval_secs: Some(900) }
+                );
+                peer_sock.send(&CResp::Committed { snapshot: resync_c }.encode().unwrap(), &[]).unwrap();
+            });
+            let net = NetClient::new(client_sock);
+            let out = backup_block(&open_client, &net, "vm1", &src, Some(900), &opts).unwrap();
+            drop(net);
+            peer.join().unwrap();
+            assert_eq!(out.committed, Some(resync_snap.clone()));
+            assert!(!out.skipped);
+            assert_eq!(out.stats.blocks_sent, 1);
+            assert_eq!(
+                load_stat_cache(&state_dir, "vm1"),
+                Some(StatCache { server_gen: 4, head_snapshot: resync_snap, meta, interval_secs: Some(900) })
+            );
+        }
+
+        // 5. Double race: concurrent server head change + local file resize aborts cleanly and clears stat.json.
+        save_stat_cache(
+            &state_dir,
+            "vm1",
+            &StatCache { server_gen: 4, head_snapshot: old_snap.clone(), meta, interval_secs: Some(900) },
+        )
+        .unwrap();
+        {
+            let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+            let img_c = img.clone();
+            let peer = std::thread::spawn(move || {
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::CheckBlockHead { source: "vm1".into() });
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 4, head_snapshot: Some(old_snap), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert!(matches!(CReq::decode(&rcv.msg).unwrap(), CReq::BeginBlockBackup { .. }));
+                std::fs::write(&img_c, vec![0x44u8; 8192]).unwrap();
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 4, head_snapshot: Some(rebased_snap), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::Abort);
+                peer_sock.send(&CResp::Ok.encode().unwrap(), &[]).unwrap();
+            });
+            let net = NetClient::new(client_sock);
+            let err = backup_block(&open_client, &net, "vm1", &src, Some(900), &opts).unwrap_err();
+            drop(net);
+            peer.join().unwrap();
+            assert!(err.to_string().contains("file resized"), "{err:#}");
+            assert!(load_stat_cache(&state_dir, "vm1").is_none());
+        }
     }
 
     #[test]
