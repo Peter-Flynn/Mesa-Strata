@@ -377,7 +377,7 @@ fn write_recovery_files_into(
         if let Some(meta) = check_not_symlink(&recovery_dst, "recovery.json")? {
             ensure!(meta.is_file(), "target path {} exists and is not a regular file", recovery_dst.display());
         }
-        strata_proto::fs::atomic_copy_file(restore_exe_src, &restore_dst)
+        strata_proto::fs::atomic_write_file(&restore_dst, &fs::read(restore_exe_src)?, 0o755)
             .with_context(|| format!("copying {} -> {}", restore_exe_src.display(), restore_dst.display()))?;
         strata_proto::fs::atomic_write_file(&recovery_dst, recovery_bytes, 0o644)
             .with_context(|| format!("writing {}", recovery_dst.display()))?;

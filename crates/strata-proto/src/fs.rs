@@ -1,9 +1,13 @@
-//! Portable atomic file writing, bounded secret reading, and Unix filesystem/subprocess helpers.
+//! Bounded secret reading and Unix atomic file writing, filesystem, and subprocess helpers.
 
 #[cfg(unix)]
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -17,11 +21,12 @@ use zeroize::Zeroizing;
 #[cfg(unix)]
 pub const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
 
-fn atomic_stage_and_replace<T>(
+#[cfg(unix)]
+fn atomic_stage_and_replace(
     path: &Path,
-    #[cfg_attr(not(unix), allow(unused_variables))] initial_mode: Option<u32>,
-    populate: impl FnOnce(&mut File) -> io::Result<T>,
-) -> io::Result<T> {
+    initial_mode: u32,
+    populate: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|e| io::Error::other(format!("getrandom failed: {e}")))?;
@@ -29,85 +34,49 @@ fn atomic_stage_and_replace<T>(
     let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(rnd)));
 
     let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if let Some(mode) = initial_mode {
-        opts.mode(mode);
-    }
+    opts.write(true).create_new(true).mode(initial_mode);
 
-    let write_res: io::Result<T> = (|| {
+    let write_res: io::Result<()> = (|| {
         let mut f = opts.open(&tmp)?;
-        let out = populate(&mut f)?;
-        f.sync_all()?;
-        Ok(out)
+        populate(&mut f)?;
+        f.sync_all()
     })();
 
-    let out = match write_res {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
-
-    if let Err(e) = replace_file(&tmp, path) {
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
 
-    #[cfg(unix)]
-    sync_parent_dir(parent)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
 
-    Ok(out)
+    sync_parent_dir(parent)
 }
 
-/// Writes `data` to a unique sibling temp file, applies `fchmod`/`fchown` (Unix), fsyncs the
-/// file, atomically replaces `path` (`rename` + parent-dir fsync on Unix, `MoveFileExW` with
-/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows).
-pub fn atomic_write_file_opts(
-    path: &Path,
-    data: &[u8],
-    #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
-    #[cfg_attr(not(unix), allow(unused_variables))] owner: Option<(u32, u32)>,
-) -> io::Result<()> {
-    atomic_stage_and_replace(path, Some(mode), |f| {
+/// Writes `data` to a unique sibling temp file, applies `fchmod`/`fchown`, fsyncs the file,
+/// atomically renames it over `path`, and fsyncs the parent directory.
+#[cfg(unix)]
+pub fn atomic_write_file_opts(path: &Path, data: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<()> {
+    atomic_stage_and_replace(path, mode, |f| {
         f.write_all(data)?;
-        #[cfg(unix)]
-        {
-            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            if let Some((uid, gid)) = owner {
-                rustix::fs::fchown(
-                    &*f,
-                    Some(rustix::process::Uid::from_raw(uid)),
-                    Some(rustix::process::Gid::from_raw(gid)),
-                )
-                .map_err(io::Error::from)?;
-            }
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        if let Some((uid, gid)) = owner {
+            rustix::fs::fchown(
+                &*f,
+                Some(rustix::process::Uid::from_raw(uid)),
+                Some(rustix::process::Gid::from_raw(gid)),
+            )
+            .map_err(io::Error::from)?;
         }
         Ok(())
     })
 }
 
+#[cfg(unix)]
 pub fn atomic_write_file(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     atomic_write_file_opts(path, data, mode, None)
-}
-
-pub fn atomic_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
-    let mut src_file = File::open(src)?;
-    #[cfg(unix)]
-    let src_mode = src_file.metadata().ok().map(|m| m.permissions().mode() & 0o777);
-    #[cfg(not(unix))]
-    let src_mode: Option<u32> = None;
-
-    atomic_stage_and_replace(dst, src_mode, |tmp| {
-        let copied = io::copy(&mut src_file, tmp)?;
-        #[cfg(unix)]
-        if let Some(mode) = src_mode {
-            // Best-effort: removable FAT/exFAT targets reject fchmod while still accepting writes.
-            let _ = tmp.set_permissions(std::fs::Permissions::from_mode(mode));
-        }
-        Ok(copied)
-    })
 }
 
 pub(crate) fn read_exact_bounded(mut reader: impl Read, dst: &mut [u8]) -> io::Result<Option<usize>> {
@@ -162,38 +131,6 @@ fn sync_parent_dir(parent: &Path) -> io::Result<()> {
     let dir = rustix::fs::open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
         .map_err(io::Error::from)?;
     rustix::fs::fsync(&dir).map_err(io::Error::from)
-}
-
-#[cfg(not(windows))]
-fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    std::fs::rename(src, dst)
-}
-
-#[cfg(windows)]
-fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    // Win32 `MOVEFILE_REPLACE_EXISTING` (0x1) | `MOVEFILE_WRITE_THROUGH` (0x8).
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    // SAFETY: `MoveFileExW` is a standard `kernel32.dll` export matching this exact Win32 ABI signature.
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-
-    let mut src_w: Vec<u16> = src.as_os_str().encode_wide().collect();
-    src_w.push(0);
-    let mut dst_w: Vec<u16> = dst.as_os_str().encode_wide().collect();
-    dst_w.push(0);
-
-    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 paths valid for the call duration.
-    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -295,6 +232,7 @@ pub fn read_mountinfo() -> io::Result<Vec<MountEntry>> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn atomic_write_replaces_and_sets_mode() {
         let dir = std::env::temp_dir().join(format!("strata-proto-fs-test-{}", std::process::id()));
@@ -304,16 +242,24 @@ mod tests {
 
         atomic_write_file(&target, b"first", 0o600).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
-        #[cfg(unix)]
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
 
         atomic_write_file(&target, b"second", 0o644).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"second");
-        #[cfg(unix)]
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644);
 
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1, "no temp files should remain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bounded_secret_enforces_limit() {
+        let dir = std::env::temp_dir().join(format!("strata-proto-fs-secret-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret.txt");
+        std::fs::write(&target, b"second").unwrap();
 
         assert_eq!(&*read_bounded_secret(&target, 6).unwrap(), b"second");
         let err = read_bounded_secret(&target, 5).unwrap_err();
@@ -332,33 +278,6 @@ mod tests {
         assert_eq!(vars.get("TZ"), Some(&"UTC"));
         assert!(vars.get("PATH").is_some_and(|p| !p.is_empty()));
         assert!(!vars.contains_key("HOME"));
-    }
-
-    #[test]
-    fn atomic_copy_file_replaces_preserves_mode_and_leaves_no_temps() {
-        let dir = std::env::temp_dir().join(format!("strata-proto-fs-copy-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("src.bin");
-        let dst = dir.join("dst.bin");
-
-        atomic_write_file(&src, b"payload-v1", 0o755).unwrap();
-        assert_eq!(atomic_copy_file(&src, &dst).unwrap(), 10);
-        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-v1");
-        #[cfg(unix)]
-        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o755);
-
-        atomic_write_file(&src, b"payload-v2-longer", 0o640).unwrap();
-        assert_eq!(atomic_copy_file(&src, &dst).unwrap(), 17);
-        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-v2-longer");
-        #[cfg(unix)]
-        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
-
-        let err = atomic_copy_file(&dir.join("missing"), &dst).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-v2-longer");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temp files should remain");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

@@ -1481,6 +1481,7 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn call(&mut self, msg: &Msg) -> Result<Msg> {
         self.writer.send_now(msg)?;
         self.reader.expect()
@@ -1600,10 +1601,6 @@ impl BusyBackoff {
 
     pub fn restore(scale: f64) -> Self {
         Self { attempt: 0, max_retries: 20, exponential: true, jitter_fraction: 0.25, scale: scale.max(0.0) }
-    }
-
-    pub fn attempt(&self) -> u32 {
-        self.attempt
     }
 
     pub fn next_delay(&mut self, retry_after_ms: u32) -> Option<Duration> {
@@ -1739,7 +1736,7 @@ mod tests {
         let mut b = BusyBackoff::backup(1.0);
         for i in 1..=40 {
             let d = b.next_delay(1_000).unwrap();
-            assert_eq!(b.attempt(), i);
+            assert_eq!(b.attempt, i);
             assert!(d >= Duration::from_millis(1_000) && d <= Duration::from_millis(1_501));
         }
         assert!(b.next_delay(1_000).is_none());
@@ -1754,7 +1751,7 @@ mod tests {
         let mut r = BusyBackoff::restore(1.0);
         for i in 1..=20 {
             let d = r.next_delay(30_000).unwrap();
-            assert_eq!(r.attempt(), i);
+            assert_eq!(r.attempt, i);
             let expected_base = (250u64 << (i - 1).min(5)).min(5_000);
             assert!(d >= Duration::from_millis(expected_base));
             assert!(d <= Duration::from_millis(expected_base * 125 / 100 + 2));
@@ -2061,7 +2058,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(val, "ready");
-        assert_eq!(b.attempt(), 2);
+        assert_eq!(b.attempt, 2);
         assert_eq!(waits, vec![(Duration::ZERO, 1), (Duration::ZERO, 2)]);
 
         // Fallible on_wait aborts immediately without retrying further.
