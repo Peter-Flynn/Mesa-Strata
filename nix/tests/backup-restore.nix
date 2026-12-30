@@ -694,7 +694,7 @@ in
             "systemctl start strata-backup@snaps.service",
         )
 
-    with subtest("block file source: mountd dir_fd, ZFS properties, stat skip, incremental resync, full and delta restore"):
+    with subtest("block file source: mountd dir_fd, ZFS properties, stat skip, heartbeat, incremental resync, full and delta restore"):
         client.succeed("systemctl start strata-backup@vmimg.service")
         vsnaps = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/blk/vmimg").split()
         assert len(vsnaps) == 1 and vsnaps[0].endswith("-g1"), vsnaps
@@ -724,6 +724,53 @@ in
         client.succeed("systemctl start strata-backup@vmimg.service")
         client.succeed("journalctl -u strata-backup@vmimg.service --no-pager | grep -q 'unchanged since gen 1; skipping backup'")
         assert len(server.succeed("zfs list -H -t snapshot -o name tank/strata/client/blk/vmimg").split()) == 1
+        # Changing interval_secs in vmimg.stat.json triggers a zero-read heartbeat commit
+        # without opening /rpool/files/vm.img or creating a temporary rpool/files ZFS snapshot.
+        stat_before = json.loads(client.succeed("cat /var/lib/strata-client/vmimg.stat.json"))
+        assert (
+            stat_before["server_gen"] == 1
+            and stat_before["interval_secs"] == 3900
+            and stat_before["head_snapshot"] == vsnaps[0].split("@", 1)[1]
+        ), (stat_before, vsnaps)
+        client.succeed(
+            "jq '.interval_secs = 60' /var/lib/strata-client/vmimg.stat.json > /var/lib/strata-client/vmimg.stat.json.tmp",
+            "chown strata:strata /var/lib/strata-client/vmimg.stat.json.tmp",
+            "chmod 0600 /var/lib/strata-client/vmimg.stat.json.tmp",
+            "mv /var/lib/strata-client/vmimg.stat.json.tmp /var/lib/strata-client/vmimg.stat.json",
+        )
+        rpool_hist_before = sum(
+            1
+            for line in client.succeed("zpool history rpool").splitlines()
+            if "snapshot" in line and "rpool/files@strata-file-" in line
+        )
+        assert rpool_hist_before == 1, rpool_hist_before
+        open_log_before = client.succeed("journalctl -u strata-open.service --no-pager")
+        client.succeed("systemctl start strata-backup@vmimg.service")
+        hb_log = client.succeed("journalctl -u strata-backup@vmimg.service --no-pager")
+        assert "unchanged since gen 1; committed heartbeat" in hb_log, hb_log
+        rpool_hist_after = sum(
+            1
+            for line in client.succeed("zpool history rpool").splitlines()
+            if "snapshot" in line and "rpool/files@strata-file-" in line
+        )
+        assert rpool_hist_after == rpool_hist_before, (rpool_hist_before, rpool_hist_after)
+        assert client.succeed("journalctl -u strata-open.service --no-pager") == open_log_before
+        vsnaps = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/blk/vmimg").split()
+        assert len(vsnaps) == 2 and vsnaps[-1].endswith("-g2"), vsnaps
+        assert server.succeed("zfs get -H -o value strata:in_progress tank/strata/client/blk/vmimg").strip() == "-"
+        assert server.succeed(f"zfs get -H -o value strata:interval {vsnaps[-1]}").strip() == "3900"
+        assert "strata-base" in server.succeed(f"zfs holds -H {vsnaps[-1]}")
+        assert "strata-base" not in server.succeed(f"zfs holds -H {vsnaps[0]}")
+        for fname in ("data", "hashes", "hashes.l1"):
+            st = server.succeed(f"stat -c '%U:%G %a' /var/lib/strata/blk/client/vmimg/{fname}").strip()
+            assert st == "strata-zfs:strata-zfs 400", f"{fname}: {st}"
+        stat_after = json.loads(client.succeed("cat /var/lib/strata-client/vmimg.stat.json"))
+        assert (
+            stat_after["server_gen"] == 2
+            and stat_after["interval_secs"] == 3900
+            and stat_after["head_snapshot"] == vsnaps[-1].split("@", 1)[1]
+            and stat_after["meta"] == stat_before["meta"]
+        ), (stat_before, stat_after, vsnaps)
         # Modify block 1, punch a 1 MiB hole at 4 MiB, and grow to an unaligned 9 MiB + 12345 byte size.
         client.succeed(
             "dd if=/dev/urandom of=/rpool/files/vm.img bs=64K seek=1 count=1 conv=notrunc status=none",
@@ -732,8 +779,14 @@ in
             "dd if=/dev/urandom of=/rpool/files/vm.img bs=12345 count=1 seek=9437184 oflag=seek_bytes conv=notrunc status=none",
         )
         client.succeed("systemctl start strata-backup@vmimg.service")
+        rpool_hist_mut = sum(
+            1
+            for line in client.succeed("zpool history rpool").splitlines()
+            if "snapshot" in line and "rpool/files@strata-file-" in line
+        )
+        assert rpool_hist_mut == rpool_hist_before + 1, (rpool_hist_before, rpool_hist_mut)
         vsnaps = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/blk/vmimg").split()
-        assert len(vsnaps) == 2 and vsnaps[-1].endswith("-g2"), vsnaps
+        assert len(vsnaps) == 3 and vsnaps[-1].endswith("-g3"), vsnaps
         b_log = client.succeed("journalctl -u strata-backup@vmimg.service --no-pager")
         assert "18 blocks sent, 16 discarded, 111 unchanged" in b_log, b_log
         for fname in ("data", "hashes", "hashes.l1"):
@@ -872,12 +925,12 @@ in
         )
         vhead = client.succeed("strata snapshots vmimg | awk 'END {print $1}'").strip()
         vsib = "tank/strata/client/blk/vmimg.g" + vhead.rsplit("-g", 1)[1]
-        assert vsib.endswith(".g3"), vsib
+        assert vsib.endswith(".g4"), vsib
         assert server.succeed(f"zfs get -H -o value origin {vsib}").strip() == "-"
         assert server.succeed("zfs get -H -o value origin tank/strata/client/blk/vmimg").strip() == "-"
         assert server.succeed("zfs get -H -o value strata:rebase:vmimg tank/strata/client/blk").strip() == "-"
         assert server.succeed("zfs list -H -o name -d 1 tank/strata/_clones").split() == ["tank/strata/_clones"]
-        client.succeed("strata restore vmimg latest --to /tmp/vmimg-g3.img", "cmp /rpool/files/vm.img /tmp/vmimg-g3.img")
+        client.succeed("strata restore vmimg latest --to /tmp/vmimg-g4.img", "cmp /rpool/files/vm.img /tmp/vmimg-g4.img")
         for _ in range(3):
             client.succeed(
                 "dd if=/dev/urandom of=/rpool/files/vm.img bs=64K count=1 conv=notrunc status=none",
@@ -886,7 +939,7 @@ in
         server.fail("zfs list tank/strata/client/blk/vmimg")
         out = client.succeed("strata sources")
         assert out.count("vmimg") == 1, out
-        client.succeed("rm -f /tmp/vmimg-g1.img /tmp/vmimg-g3.img")
+        client.succeed("rm -f /tmp/vmimg-g1.img /tmp/vmimg-g4.img")
 
     with subtest("server status and hardened non-root stale check"):
         out = server.succeed("strata-server status")
