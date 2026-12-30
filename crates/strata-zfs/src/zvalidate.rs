@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
@@ -55,12 +56,7 @@ pub fn drop_to_nobody(cmd: &mut Command) {
     }
 }
 
-pub fn find_binary() -> PathBuf {
-    if let Some(p) = std::env::var_os("STRATA_ZVALIDATE")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
+fn find_binary() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -68,21 +64,24 @@ pub fn find_binary() -> PathBuf {
         if sibling.is_file() {
             return sibling;
         }
-        if dir.file_name() == Some(OsStr::new("deps"))
-            && let Some(parent) = dir.parent()
+        #[cfg(any(test, feature = "test-support"))]
         {
-            let candidate = parent.join("strata-zvalidate");
-            if candidate.is_file() {
-                return candidate;
+            if dir.file_name() == Some(OsStr::new("deps"))
+                && let Some(parent) = dir.parent()
+            {
+                let candidate = parent.join("strata-zvalidate");
+                if candidate.is_file() {
+                    return candidate;
+                }
             }
-        }
-        if dir.file_name() == Some(OsStr::new("out"))
-            && let Some(build_dir) = dir.ancestors().find(|p| p.file_name() == Some(OsStr::new("build")))
-            && let Some(profile_dir) = build_dir.parent()
-        {
-            let candidate = profile_dir.join("strata-zvalidate");
-            if candidate.is_file() {
-                return candidate;
+            if dir.file_name() == Some(OsStr::new("out"))
+                && let Some(build_dir) = dir.ancestors().find(|p| p.file_name() == Some(OsStr::new("build")))
+                && let Some(profile_dir) = build_dir.parent()
+            {
+                let candidate = profile_dir.join("strata-zvalidate");
+                if candidate.is_file() {
+                    return candidate;
+                }
             }
         }
     }

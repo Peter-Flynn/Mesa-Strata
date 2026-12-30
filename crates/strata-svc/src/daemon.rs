@@ -277,7 +277,7 @@ pub struct SourceRuntimeStatus {
     pub busy_attempts: u32,
     identity: u64,
     retry_at_unix: Option<i64>,
-    // Set when a brand-new source arrives via `reload_config` so its first automatic backup waits
+    // Set when a brand-new source arrives via `reload_config_with_persisted` so its first automatic backup waits
     // for its normal interval + jitter instead of racing with an immediate `strata backup <source>`.
     added_at_unix: Option<i64>,
 }
@@ -630,7 +630,8 @@ impl ServiceState {
         matched
     }
 
-    pub fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<ReloadInvalidation> {
+    #[cfg(test)]
+    fn reload_config(&mut self, new_cfg: SvcConfig, now_unix: i64) -> anyhow::Result<ReloadInvalidation> {
         self.reload_config_with_persisted(new_cfg, None, now_unix)
     }
 
