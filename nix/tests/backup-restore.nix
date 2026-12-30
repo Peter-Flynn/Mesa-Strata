@@ -746,7 +746,7 @@ in
             "dd if=/dev/urandom of=/tmp/vmimg-full.img bs=64K seek=16 count=1 conv=notrunc status=none",
         )
         btok = server.succeed("strata-server restore-token client --ttl 10m").strip()
-        delta_out = client.succeed(f"strata --restore-token '{btok}' restore vmimg latest --to /tmp/vmimg-full.img --delta 2>&1")
+        delta_out = client.succeed(f"strata --restore-token '{btok}' restore vmimg latest --to /tmp/vmimg-full.img --delta --yes 2>&1")
         assert "2 written, 0 discarded, 143 unchanged" in delta_out, delta_out
         client.succeed("cmp /rpool/files/vm.img /tmp/vmimg-full.img")
         rep_err = client.fail(f"strata --restore-token '{btok}' restore vmimg latest --replace --yes 2>&1")

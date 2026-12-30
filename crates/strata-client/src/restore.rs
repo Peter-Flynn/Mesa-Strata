@@ -47,14 +47,18 @@ pub struct RestoreOpts {
     pub full: bool,
 }
 
-pub(crate) fn confirm(prompt: &str, expected: &str) -> anyhow::Result<()> {
+pub(crate) fn confirm_from(mut r: impl BufRead, prompt: &str, expected: &str) -> anyhow::Result<()> {
     eprint!("{prompt} Type {expected:?} to confirm: ");
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    r.read_line(&mut line)?;
     if line.trim() != expected {
         bail!("not confirmed");
     }
     Ok(())
+}
+
+pub(crate) fn confirm(prompt: &str, expected: &str) -> anyhow::Result<()> {
+    confirm_from(std::io::stdin().lock(), prompt, expected)
 }
 
 pub(crate) fn select_snapshot<'a>(

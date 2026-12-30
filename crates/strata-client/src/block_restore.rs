@@ -438,6 +438,15 @@ pub fn restore_block(
     src: Option<&SourceConfig>,
     o: &BlockRestoreOpts,
 ) -> anyhow::Result<(PathBuf, BlockRestoreStats)> {
+    restore_block_with_confirm(net, src, o, confirm)
+}
+
+fn restore_block_with_confirm(
+    net: &NetClient,
+    src: Option<&SourceConfig>,
+    o: &BlockRestoreOpts,
+    confirm_fn: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<(PathBuf, BlockRestoreStats)> {
     if o.replace && net.role() == Some(Role::RestoreOnly) {
         bail!(
             "--replace requires a ReadWrite key to rebase server history; \
@@ -456,7 +465,7 @@ pub fn restore_block(
         let (p, is_dev) = match src.target()? {
             SourceTarget::File(p) => {
                 if !o.yes {
-                    confirm(
+                    confirm_fn(
                         &format!("Replace {} with {}@{}?", p.display(), o.source, snap.name),
                         &p.to_string_lossy(),
                     )?;
@@ -465,7 +474,7 @@ pub fn restore_block(
             }
             SourceTarget::Device(p) => {
                 if !o.yes {
-                    confirm(
+                    confirm_fn(
                         &format!("Overwrite raw block device {} with {}@{}?", p.display(), o.source, snap.name),
                         &p.to_string_lossy(),
                     )?;
@@ -479,6 +488,19 @@ pub fn restore_block(
     } else {
         let p = o.target.clone().context("block restore requires --to <path> (or --replace)")?;
         let (is_blk, pinned, exists) = detect_to_target(&p)?;
+        if !o.yes {
+            if is_blk {
+                confirm_fn(
+                    &format!("Overwrite raw block device {} with {}@{}?", p.display(), o.source, snap.name),
+                    &p.to_string_lossy(),
+                )?;
+            } else if exists {
+                confirm_fn(
+                    &format!("Overwrite existing file {} with {}@{}?", p.display(), o.source, snap.name),
+                    &p.to_string_lossy(),
+                )?;
+            }
+        }
         (p, is_blk, pinned, exists)
     };
 
@@ -792,5 +814,108 @@ mod tests {
         drop(t);
         assert!(!work2_moved.join(&tmp_name).exists(), "Drop must unlink staged sibling via pinned parent_fd");
         assert_eq!(std::fs::read(victim.join(&tmp_name)).unwrap(), b"decoy");
+    }
+
+    #[test]
+    fn to_target_confirmation_guards_existing_file_without_mutating() {
+        use strata_blockio::hash::canonical_hash;
+        use strata_proto::msg::SnapshotInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.img");
+        let fresh = dir.path().join("fresh.img");
+        let orig = vec![0x11u8; 4096];
+        let payload = vec![0x5Au8; 4096];
+        let payload_hash = canonical_hash(&payload);
+        std::fs::write(&existing, &orig).unwrap();
+
+        let snap = SnapshotInfo {
+            name: "strata-20260101T000000Z-g1".into(),
+            guid: 1,
+            generation: 1,
+            unix_time: 1,
+            used_bytes: 4096,
+        };
+
+        let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+        let peer_payload = payload.clone();
+        let peer_snap = snap.clone();
+        let peer = std::thread::spawn(move || {
+            let send_snaps = |sock: &LocalSock| {
+                let rec = sock.recv().unwrap().unwrap();
+                assert!(matches!(CReq::decode(&rec.msg).unwrap(), CReq::ListSnapshots { .. }));
+                sock.send(&CResp::Snapshot(peer_snap.clone()).encode().unwrap(), &[]).unwrap();
+                sock.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();
+            };
+            let send_full = |sock: &LocalSock| {
+                let rec = sock.recv().unwrap().unwrap();
+                assert!(matches!(
+                    CReq::decode(&rec.msg).unwrap(),
+                    CReq::StartBlockRestore { mode: RestoreMode::Full, .. }
+                ));
+                let (r, w) = strata_zfs::pipe().unwrap();
+                sock.send(
+                    &CResp::BlockRestoreReady { size_bytes: peer_payload.len() as u64, block_size: 4096 }
+                        .encode()
+                        .unwrap(),
+                    &[r.as_fd()],
+                )
+                .unwrap();
+                drop(r);
+                let mut wf = File::from(w);
+                ReadOp::Extent { offset: 0, hashes: vec![payload_hash], data: peer_payload.clone() }
+                    .write_to(&mut wf)
+                    .unwrap();
+                ReadOp::Done.write_to(&mut wf).unwrap();
+                drop(wf);
+                sock.send(&CResp::Restored.encode().unwrap(), &[]).unwrap();
+            };
+
+            // 1-2. Existing file with yes=false & absent/declined confirmation stops before StartBlockRestore.
+            send_snaps(&peer_sock);
+            send_snaps(&peer_sock);
+            // 3. Brand-new file with yes=false succeeds prompt-free.
+            send_snaps(&peer_sock);
+            send_full(&peer_sock);
+            // 4. Existing file with yes=true succeeds without prompting.
+            send_snaps(&peer_sock);
+            send_full(&peer_sock);
+        });
+
+        let net = NetClient::new(client_sock);
+        let mk_opts = |target: &Path, yes: bool| BlockRestoreOpts {
+            source: "vm1".into(),
+            snapshot: Some(snap.name.clone()),
+            target: Some(target.to_path_buf()),
+            delta: false,
+            replace: false,
+            yes,
+            full: false,
+            state_dir: None,
+        };
+
+        for reply in [&b""[..], &b"wrong\n"[..]] {
+            let mut saw_prompt = None;
+            let err = restore_block_with_confirm(&net, None, &mk_opts(&existing, false), |prompt, expected| {
+                saw_prompt = Some((prompt.to_string(), expected.to_string()));
+                crate::restore::confirm_from(reply, prompt, expected)
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("not confirmed"), "{err}");
+            let (prompt, expected) = saw_prompt.expect("must prompt before overwriting existing file");
+            assert!(prompt.contains("Overwrite existing file"), "{prompt}");
+            assert_eq!(expected, existing.to_string_lossy());
+            assert_eq!(std::fs::read(&existing).unwrap(), orig, "existing file must remain untouched");
+        }
+
+        let (path, _) = restore_block(&net, None, &mk_opts(&fresh, false)).unwrap();
+        assert_eq!(path, fresh);
+        assert_eq!(std::fs::read(&fresh).unwrap(), payload);
+
+        let (path, _) = restore_block(&net, None, &mk_opts(&existing, true)).unwrap();
+        assert_eq!(path, existing);
+        assert_eq!(std::fs::read(&existing).unwrap(), payload);
+
+        peer.join().unwrap();
     }
 }
