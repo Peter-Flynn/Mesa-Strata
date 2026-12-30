@@ -50,7 +50,6 @@ pub struct BlockBackupOpts {
     pub window_bytes: usize,
     pub checkpoint_bytes: u64,
     pub state_dir: PathBuf,
-    pub busy_retry_scale: f64,
 }
 
 impl Default for BlockBackupOpts {
@@ -60,7 +59,6 @@ impl Default for BlockBackupOpts {
             window_bytes: DEFAULT_WINDOW_BYTES,
             checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
-            busy_retry_scale: 1.0,
         }
     }
 }
@@ -175,9 +173,8 @@ fn begin_block(
     source: &str,
     geometry: BlockGeometry,
     base_gen: Option<u64>,
-    retry_scale: f64,
 ) -> anyhow::Result<(u64, Option<String>, bool)> {
-    retry_busy(BusyBackoff::backup(retry_scale), "block backup", || {
+    retry_busy(BusyBackoff::backup(net.retry_scale()), "block backup", || {
         match net.call(&CReq::BeginBlockBackup { source: source.into(), geometry, base_gen })? {
             CResp::BlockReady { server_gen, head_snapshot, in_progress } => {
                 Ok(Ok((server_gen, head_snapshot, in_progress)))
@@ -415,8 +412,7 @@ pub fn backup_block(
             // `strata:in_progress` is set can never trigger a false pre-check skip on restart.
             remove_stat_cache(&opts.state_dir, source);
             let geom = BlockGeometry { size_bytes: cache.meta.size, block_size: opts.block_size };
-            let (bg_gen, bg_head, bg_in_progress) =
-                begin_block(net, source, geom, Some(cache.server_gen), opts.busy_retry_scale)?;
+            let (bg_gen, bg_head, bg_in_progress) = begin_block(net, source, geom, Some(cache.server_gen))?;
             if !bg_in_progress && bg_gen == cache.server_gen && bg_head.as_deref() == Some(cache.head_snapshot.as_str())
             {
                 let next_gen = bg_gen.checked_add(1).context("server generation overflow")?;
@@ -463,7 +459,7 @@ pub fn backup_block(
                 remove_stat_cache(&opts.state_dir, source);
             }
             let geom = BlockGeometry { size_bytes: opened.size_bytes, block_size: opts.block_size };
-            begin_block(net, source, geom, cached.as_ref().map(|c| c.server_gen), opts.busy_retry_scale)?
+            begin_block(net, source, geom, cached.as_ref().map(|c| c.server_gen))?
         };
     let next_gen = server_gen.checked_add(1).context("server generation overflow")?;
 

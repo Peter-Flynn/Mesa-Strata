@@ -50,7 +50,9 @@ fn spawn_net(cfg: &ClientConfig, seed: &Ed25519Seed) -> anyhow::Result<(strata_c
             extra.push((k.to_string(), v));
         }
     }
-    strata_client::spawn::spawn_net_child_for_test(&std::env::current_exe()?, &["net-child"], cfg, seed, &extra)
+    let (net, child) =
+        strata_client::spawn::spawn_net_child_for_test(&std::env::current_exe()?, &["net-child"], cfg, seed, &extra)?;
+    Ok((net.with_retry_scale(0.01), child))
 }
 
 fn client_role() -> anyhow::Result<()> {
@@ -77,7 +79,6 @@ fn client_role() -> anyhow::Result<()> {
             if src.is_block() {
                 let mut opts = strata_client::block_backup::BlockBackupOpts {
                     state_dir: cfg.resolved_state_dir(),
-                    busy_retry_scale: 0.01,
                     ..Default::default()
                 };
                 if let Ok(cp) = std::env::var("STRATA_E2E_CHECKPOINT_BYTES") {
@@ -103,7 +104,7 @@ fn client_role() -> anyhow::Result<()> {
                     println!("{snap}");
                 }
             } else {
-                let out = strata_client::backup::backup(&zfs, &net, &args[1], src, Some(3600), 0.01)?;
+                let out = strata_client::backup::backup(&zfs, &net, &args[1], src, Some(3600))?;
                 println!("{}", out.committed.join(" "));
             }
             Ok(())

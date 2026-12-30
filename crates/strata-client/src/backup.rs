@@ -80,8 +80,8 @@ fn expect_ready(r: CResp) -> anyhow::Result<Result<Ready, u32>> {
     }
 }
 
-fn begin(net: &NetClient, source: &str, kind: SourceKind, raw: bool, retry_scale: f64) -> anyhow::Result<Ready> {
-    retry_busy(BusyBackoff::backup(retry_scale), "backup", || {
+fn begin(net: &NetClient, source: &str, kind: SourceKind, raw: bool) -> anyhow::Result<Ready> {
+    retry_busy(BusyBackoff::backup(net.retry_scale()), "backup", || {
         expect_ready(net.call(&CReq::Backup { source: source.into(), kind, raw })?)
     })
 }
@@ -228,7 +228,6 @@ pub fn backup(
     source: &str,
     src: &SourceConfig,
     interval_secs: Option<u64>,
-    busy_retry_scale: f64,
 ) -> anyhow::Result<Outcome> {
     let ds = src.dataset.as_deref().with_context(|| format!("source {source} is not a dataset source"))?;
     let kind = match zfs.dataset_type(ds).with_context(|| format!("source {source}: dataset {ds}"))? {
@@ -237,7 +236,7 @@ pub fn backup(
     };
     let cx = Ctx { zfs, net, source, src, ds, flags: SendFlags::standard(src.raw), interval_secs };
     let mut out = Outcome::default();
-    let mut ready = begin(net, source, kind, src.raw, busy_retry_scale)?;
+    let mut ready = begin(net, source, kind, src.raw)?;
     for _round in 0..3 {
         let base = cx.base(&ready.head)?;
         let keep = ready.resume.map(|r| r.toguid);
@@ -275,7 +274,7 @@ pub fn backup(
                 fault::point("client.committed");
                 cx.advance(&snap, base.as_ref())?;
                 out.committed.push(committed);
-                ready = begin(net, source, kind, src.raw, busy_retry_scale)?;
+                ready = begin(net, source, kind, src.raw)?;
             } else {
                 log::info!("{source}: the server's partial receive can't be resumed from here; discarding it");
                 ready = expect_ready(net.call(&CReq::DiscardResume)?)?
@@ -359,7 +358,7 @@ mod tests {
             }
             log
         });
-        (NetClient::new(a), t)
+        (NetClient::new(a).with_retry_scale(0.0), t)
     }
 
     fn setup() -> (tempfile::TempDir, Fake, SourceConfig) {
@@ -396,7 +395,7 @@ mod tests {
             z.snapshot(&[format!("rpool/home@{}", own_snapshot_name("home", 1))], &[]).unwrap();
             let r = case(z.snapshots("rpool/home", &[]).unwrap()[0].guid);
             let (net, t) = fake_net(r);
-            let out = backup(&z, &net, "home", &src, None, 0.0).unwrap();
+            let out = backup(&z, &net, "home", &src, None).unwrap();
             drop(net);
             let log = t.join().unwrap();
             assert_eq!(out.committed.len(), 1);
@@ -515,8 +514,8 @@ mod tests {
             assert!(matches!(CReq::decode(&m.msg).unwrap(), CReq::Backup { .. }));
             b.send(&CResp::Ready { server_gen: u64::MAX, head: None, resume: None }.encode().unwrap(), &[]).unwrap();
         });
-        let net = NetClient::new(a);
-        let err = backup(&z, &net, "home", &src, None, 0.0).unwrap_err();
+        let net = NetClient::new(a).with_retry_scale(0.0);
+        let err = backup(&z, &net, "home", &src, None).unwrap_err();
         assert!(err.to_string().contains("server generation overflow"), "{err:#}");
         assert!(z.snapshots("rpool/home", &[]).unwrap().is_empty(), "must not snapshot on server_gen overflow");
         drop(net);

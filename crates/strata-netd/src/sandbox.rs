@@ -65,7 +65,7 @@ pub unsafe fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io
     // `tcp_tmp` and `zfsd_tmp` were dropped above; only `tcp_fd` (3) and `zfsd_fd` (4) are live.
     unsafe { close_fds_from(5)? };
 
-    install_net_worker_seccomp(cfg!(feature = "fault-injection"))?;
+    install_net_worker_seccomp()?;
     Ok((TcpStream::from(tcp_fd), LocalSock::from_fd(zfsd_fd)))
 }
 

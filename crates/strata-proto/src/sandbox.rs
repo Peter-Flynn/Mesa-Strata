@@ -262,8 +262,11 @@ pub unsafe fn close_fds_from(min_fd: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn build_net_worker_filter(allow_open_for_fault_injection: bool) -> Vec<SockFilter> {
-    let open_slice = if allow_open_for_fault_injection { &[][..] } else { OPEN_DENIED_SYSCALLS };
+fn build_net_worker_filter(#[cfg(any(test, feature = "fault-injection"))] allow_open: bool) -> Vec<SockFilter> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    let open_slice: &[u32] = if allow_open { &[] } else { OPEN_DENIED_SYSCALLS };
+    #[cfg(not(any(test, feature = "fault-injection")))]
+    let open_slice: &[u32] = OPEN_DENIED_SYSCALLS;
     let total_denied = BASE_DENIED_SYSCALLS.len() + open_slice.len();
     assert!(total_denied <= u8::MAX as usize);
 
@@ -288,10 +291,7 @@ fn build_net_worker_filter(allow_open_for_fault_injection: bool) -> Vec<SockFilt
     filter
 }
 
-/// Warms up `aws-lc-rs` RNG and `X25519MLKEM768` key exchange, sets `PR_SET_NO_NEW_PRIVS`, and
-/// installs the network-worker seccomp-BPF denylist via `seccomp(SECCOMP_SET_MODE_FILTER, 0, ...)`,
-/// returning `EPERM` for denied syscalls and killing wrong-arch or x32-ABI syscalls.
-pub fn install_net_worker_seccomp(allow_open_for_fault_injection: bool) -> io::Result<()> {
+fn install_net_worker_seccomp_with(#[cfg(any(test, feature = "fault-injection"))] allow_open: bool) -> io::Result<()> {
     // Exercise aws-lc-rs RNG and X25519MLKEM768 keygen before installing seccomp so lazy CPU
     // feature detection or /dev/urandom / /proc initialization never triggers post-sandbox.
     let provider = crate::crypto::default_crypto_provider();
@@ -304,7 +304,10 @@ pub fn install_net_worker_seccomp(allow_open_for_fault_injection: bool) -> io::R
     }
 
     rustix::thread::set_no_new_privs(true).map_err(io::Error::from)?;
-    let filter = build_net_worker_filter(allow_open_for_fault_injection);
+    #[cfg(any(test, feature = "fault-injection"))]
+    let filter = build_net_worker_filter(allow_open);
+    #[cfg(not(any(test, feature = "fault-injection")))]
+    let filter = build_net_worker_filter();
     let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
     // SAFETY: `prog` points to `filter` which remains live for the duration of the syscall, and
     // the kernel copies the BPF program before `seccomp(SECCOMP_SET_MODE_FILTER)` returns.
@@ -312,6 +315,25 @@ pub fn install_net_worker_seccomp(allow_open_for_fault_injection: bool) -> io::R
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Warms up `aws-lc-rs` RNG and `X25519MLKEM768` key exchange, sets `PR_SET_NO_NEW_PRIVS`, and
+/// installs the network-worker seccomp-BPF denylist via `seccomp(SECCOMP_SET_MODE_FILTER, 0, ...)`,
+/// returning `EPERM` for denied syscalls and killing wrong-arch or x32-ABI syscalls.
+pub fn install_net_worker_seccomp() -> io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    {
+        // `fault::point` opens `STRATA_FAULT_TRACE` post-sandbox when fault-injection is enabled.
+        install_net_worker_seccomp_with(true)
+    }
+    #[cfg(all(test, not(feature = "fault-injection")))]
+    {
+        install_net_worker_seccomp_with(false)
+    }
+    #[cfg(not(any(test, feature = "fault-injection")))]
+    {
+        install_net_worker_seccomp_with()
+    }
 }
 
 #[cfg(test)]
@@ -345,8 +367,10 @@ mod tests {
 
     #[test]
     fn filter_jumps_land_on_eperm_and_thread_seccomp_enforces_denylist() {
-        for allow_open in [false, true] {
-            let f = build_net_worker_filter(allow_open);
+        let strict = build_net_worker_filter(false);
+        let relaxed = build_net_worker_filter(true);
+        assert_eq!(strict.len(), relaxed.len() + OPEN_DENIED_SYSCALLS.len());
+        for f in [strict, relaxed] {
             let eperm_idx = f.len() - 1;
             assert_eq!(f[eperm_idx].k, SECCOMP_RET_ERRNO | EPERM);
             let check_start = if cfg!(target_arch = "x86_64") { 6 } else { 4 };
@@ -359,7 +383,7 @@ mod tests {
 
         // Install seccomp on a dedicated thread so the test process itself stays unrestricted.
         let res = std::thread::spawn(|| -> io::Result<()> {
-            install_net_worker_seccomp(false)?;
+            install_net_worker_seccomp_with(false)?;
             let open_err = std::fs::File::open("/dev/null").unwrap_err();
             assert_eq!(open_err.raw_os_error(), Some(EPERM as i32));
             let unlink_err = std::fs::remove_file("/nonexistent-strata-seccomp-probe").unwrap_err();
@@ -373,5 +397,22 @@ mod tests {
         .join()
         .unwrap();
         res.unwrap();
+
+        let pub_res = std::thread::spawn(|| -> io::Result<()> {
+            install_net_worker_seccomp()?;
+            if cfg!(feature = "fault-injection") {
+                std::fs::File::open("/dev/null")?;
+            } else {
+                assert_eq!(std::fs::File::open("/dev/null").unwrap_err().raw_os_error(), Some(EPERM as i32));
+            }
+            assert_eq!(
+                std::fs::remove_file("/nonexistent-strata-seccomp-probe").unwrap_err().raw_os_error(),
+                Some(EPERM as i32)
+            );
+            Ok(())
+        })
+        .join()
+        .unwrap();
+        pub_res.unwrap();
     }
 }

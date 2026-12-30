@@ -49,7 +49,7 @@ fn connect_and_auth(st: &Settings, local: &LocalSock) -> strata_proto::Result<(S
     let tcp = connect_tcp(&st.server)?;
     // Query parallelism before seccomp denies open/openat so cgroup/sysfs probes never fail post-sandbox.
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
-    strata_proto::sandbox::install_net_worker_seccomp(cfg!(feature = "fault-injection"))?;
+    strata_proto::sandbox::install_net_worker_seccomp()?;
 
     client_handshake(
         tcp,
@@ -845,13 +845,13 @@ impl NetClient {
         NetClient { sock, role: OnceLock::new(), retry_scale: 1.0 }
     }
 
-    #[cfg(test)]
-    fn with_retry_scale(mut self, retry_scale: f64) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_retry_scale(mut self, retry_scale: f64) -> Self {
         self.retry_scale = retry_scale;
         self
     }
 
-    pub fn retry_scale(&self) -> f64 {
+    pub(crate) fn retry_scale(&self) -> f64 {
         self.retry_scale
     }
 

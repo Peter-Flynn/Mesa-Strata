@@ -115,7 +115,7 @@ fn run_backup(
         Ok(out.committed.is_some())
     } else {
         let zfs = strata_zfs::Real::default();
-        let out = backup::backup(&zfs, net, source, src, interval_secs, 1.0)?;
+        let out = backup::backup(&zfs, net, source, src, interval_secs)?;
         Ok(!out.committed.is_empty())
     }
 }
