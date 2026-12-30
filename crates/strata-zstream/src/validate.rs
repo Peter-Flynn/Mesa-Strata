@@ -101,11 +101,11 @@ fn check_object_id(object: u64, what: &str) -> Result<(), StreamError> {
     Ok(())
 }
 
-// Mirrors OpenZFS zpl_get_file_info() (module/zfs/zfs_quota.c): when sa_magic matches
-// SA_MAGIC (native or byteswapped), zpl_get_file_info() dereferences hdrsize + 16..56 and
-// (when ZFS_PROJID is set) hdrsize + 128..136 without checking bonus/spill buffer length.
+// Mirrors OpenZFS zpl_get_file_info() (module/zfs/zfs_quota.c): reads sa_hdr_phys_t (8 B)
+// and, when sa_magic matches SA_MAGIC (native or byteswapped), dereferences hdrsize + 16..56
+// and (when ZFS_PROJID is set) hdrsize + 128..136 without checking bonus/spill buffer length.
 fn check_sa_payload(prefix: &[u8], logical_len: usize, what: &str) -> Result<(), StreamError> {
-    if prefix.len() < SA_HDR_MIN_SIZE {
+    if logical_len < SA_HDR_MIN_SIZE || prefix.len() < SA_HDR_MIN_SIZE {
         return invalid(format!("{what} SA payload shorter than sa_hdr_phys_t"));
     }
     let magic = u32_at(prefix, 0);
@@ -125,7 +125,7 @@ fn check_sa_payload(prefix: &[u8], logical_len: usize, what: &str) -> Result<(),
         return invalid(format!("{what} SA hdrsize {hdrsize} < {SA_HDR_MIN_SIZE}"));
     }
     let flags_end = hdrsize + SA_FLAGS_OFFSET + 8;
-    if flags_end > logical_len {
+    if flags_end > logical_len || flags_end > prefix.len() {
         return invalid(format!("{what} SA payload truncated before flags (len {logical_len} < {flags_end})"));
     }
     let mut flags = u64_at(prefix, hdrsize + SA_FLAGS_OFFSET);
@@ -1050,7 +1050,7 @@ mod tests {
 
     fn stream(fromguid: u64, toguid: u64) -> Vec<u8> {
         let mut w = StreamWriter::begin(Vec::new(), &Begin::new(toguid, fromguid, "pool/fs@s")).unwrap();
-        w.object(1, 131072, &[1, 2, 3]).unwrap();
+        w.object(1, 131072, &[1; 8]).unwrap();
         w.write(1, 0, &vec![0xab; 131072]).unwrap();
         w.write(1, 131072, &[5; 512]).unwrap();
         w.free(1, 262144, u64::MAX).unwrap();
@@ -2385,9 +2385,28 @@ mod tests {
             }
         }
 
+        // Non-empty DMU_OT_SA bonuses shorter than sa_hdr_phys_t (1..=7 B) are rejected on non-raw
+        // DMU_OST_ZFS even though wire payloads pad to 8 B; bonuslen 0 and >= 8 still pass.
+        run(&make_sa_obj(DMU_OST_ZFS, 0, &[]), ex(0), 64).unwrap();
+        run(&make_sa_obj(DMU_OST_ZFS, 8, &[1; 8]), ex(0), 64).unwrap();
+        for bonuslen in 1..SA_HDR_MIN_SIZE {
+            for payload in [&[1u8; 8][..bonuslen], &SA_MAGIC.to_le_bytes()[..bonuslen.min(4)]] {
+                let s = make_sa_obj(DMU_OST_ZFS, bonuslen, payload);
+                let mut v = Validator::new(ex(0));
+                let mut out = Vec::new();
+                let err = s.chunks(1).try_for_each(|c| v.push(c, &mut out)).and_then(|()| v.finish()).unwrap_err();
+                assert!(
+                    matches!(err, StreamError::Invalid(ref m) if m.contains("shorter than sa_hdr_phys_t")),
+                    "bonuslen={bonuslen} err={err:?}"
+                );
+                assert_eq!(out.len(), HEADER);
+            }
+        }
+
         // ZVOL and raw encrypted streams do not invoke zpl_get_file_info().
         let bad_sa = make_sa_buf(64, 504, ZFS_PROJID, false);
         run(&make_sa_obj(DMU_OST_ZVOL, 64, &bad_sa), ex(0), 64).unwrap();
+        run(&make_sa_obj(DMU_OST_ZVOL, 3, &[1, 2, 3]), ex(0), 64).unwrap();
         let mut w = StreamWriter::begin(Vec::new(), &raw_begin(true)).unwrap();
         write_object_range(&mut w, 0);
         let mut o = [0u8; HEADER];
@@ -2414,6 +2433,7 @@ mod tests {
         put_u64(&mut sp, 40, 512);
         put_u32(&mut sp, 84, DMU_OT_SA);
         w.raw_record(sp, &make_sa_buf(512, 504, ZFS_PROJID, false)).unwrap();
+        write_raw_object(&mut w, 2, DMU_OT_SA, 3, 4096, 1, 0, 1, 0);
         run(&w.end().unwrap(), allow, 64).unwrap();
     }
 

@@ -5009,7 +5009,7 @@ mod tests {
         // Valid 2 MiB stream forces strata-zvalidate's 256 KiB stdout BufWriter to flush into
         // pipe2 so the failing receiver's drop triggers `strata-zvalidate: stdout: Broken pipe`.
         let mut sw = StreamWriter::begin(Vec::new(), &Begin::new(77, 0, "rpool/home@s1")).unwrap();
-        sw.object(1, 131_072, &[1, 2, 3]).unwrap();
+        sw.object(1, 131_072, &[1; 8]).unwrap();
         let blk = vec![0xABu8; 131_072];
         for i in 0..16u64 {
             sw.write(1, i * 131_072, &blk).unwrap();
