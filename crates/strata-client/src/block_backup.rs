@@ -436,7 +436,11 @@ pub fn backup_block(
     let opened = match open_client.open(source, src) {
         Ok(o) => o,
         Err(e) => {
-            if preopened_session.is_some() {
+            // Preserve durable `@ckpt-*` checkpoints when resuming (`bg_in_progress`): disconnecting
+            // keeps `strata:in_progress` intact, whereas `Abort` destroys them and rolls back.
+            if let Some((_, _, bg_in_progress, _)) = preopened_session
+                && !bg_in_progress
+            {
                 let _ = net.call(&CReq::Abort);
             }
             return Err(e);
@@ -445,7 +449,9 @@ pub fn backup_block(
     let (server_gen, head_snapshot, in_progress) =
         if let Some((bg_gen, bg_head, bg_in_progress, expected_size)) = preopened_session {
             if opened.size_bytes != expected_size {
-                let _ = net.call(&CReq::Abort);
+                if !bg_in_progress {
+                    let _ = net.call(&CReq::Abort);
+                }
                 bail!(
                     "{source}: file resized ({expected_size} -> {}) after concurrent server head change; retry backup",
                     opened.size_bytes
@@ -1102,5 +1108,109 @@ mod tests {
         let err = backup_block(&OpenClient::Direct, &net, "vm1", &src, None, &opts).unwrap_err();
         assert!(err.to_string().contains("server generation overflow"), "{err:#}");
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn preopened_heartbeat_abort_respects_bg_in_progress() {
+        use strata_proto::local::LocalSock;
+        use strata_proto::names::{server_snapshot_name, unix_now};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let open_client = OpenClient::Direct;
+        let now = unix_now();
+        let stale_snap = server_snapshot_name(now - 2000, 1);
+        let rebased_snap = server_snapshot_name(now - 5000, 1);
+        let opts = BlockBackupOpts { state_dir: state_dir.clone(), ..Default::default() };
+
+        let imgs: Vec<(PathBuf, SourceConfig)> = ["open_err_resume.img", "resize_resume.img", "open_err_fresh.img"]
+            .into_iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, vec![0x33u8; 4096]).unwrap();
+                let src: SourceConfig = serde_json::from_value(serde_json::json!({ "file": path })).unwrap();
+                (path, src)
+            })
+            .collect();
+        let metas: Vec<FileStatMeta> =
+            imgs.iter().map(|(_, src)| open_client.stat_file("vm1", src).unwrap().1).collect();
+        if metas.iter().any(|m| !older_than_one_tick(m, SystemTime::now())) {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+
+        let run_case = |idx: usize,
+                        bg_head: &str,
+                        bg_in_progress: bool,
+                        mutate: fn(&Path),
+                        expect_abort: bool,
+                        err_substr: Option<&str>| {
+            let (ref img, ref src) = imgs[idx];
+            save_stat_cache(
+                &state_dir,
+                "vm1",
+                &StatCache {
+                    server_gen: 1,
+                    head_snapshot: stale_snap.clone(),
+                    meta: metas[idx],
+                    interval_secs: Some(3600),
+                },
+            )
+            .unwrap();
+            let (client_sock, peer_sock) = LocalSock::pair().unwrap();
+            let stale_c = stale_snap.clone();
+            let bg_head_c = bg_head.to_string();
+            let img_c = img.clone();
+            let peer = std::thread::spawn(move || {
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert_eq!(CReq::decode(&rcv.msg).unwrap(), CReq::CheckBlockHead { source: "vm1".into() });
+                peer_sock
+                    .send(
+                        &CResp::BlockReady { server_gen: 1, head_snapshot: Some(stale_c), in_progress: false }
+                            .encode()
+                            .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let rcv = peer_sock.recv().unwrap().unwrap();
+                assert!(matches!(CReq::decode(&rcv.msg).unwrap(), CReq::BeginBlockBackup { .. }));
+                mutate(&img_c);
+                peer_sock
+                    .send(
+                        &CResp::BlockReady {
+                            server_gen: 1,
+                            head_snapshot: Some(bg_head_c),
+                            in_progress: bg_in_progress,
+                        }
+                        .encode()
+                        .unwrap(),
+                        &[],
+                    )
+                    .unwrap();
+
+                let next = peer_sock.recv().unwrap().map(|r| CReq::decode(&r.msg).unwrap());
+                if expect_abort {
+                    assert_eq!(next, Some(CReq::Abort));
+                    peer_sock.send(&CResp::Ok.encode().unwrap(), &[]).unwrap();
+                } else {
+                    assert_eq!(next, None, "bg_in_progress session must disconnect without CReq::Abort");
+                }
+            });
+            let net = NetClient::new(client_sock);
+            let err = backup_block(&open_client, &net, "vm1", src, Some(3600), &opts).unwrap_err();
+            drop(net);
+            peer.join().unwrap();
+            if let Some(sub) = err_substr {
+                assert!(err.to_string().contains(sub), "{err:#}");
+            }
+            assert!(load_stat_cache(&state_dir, "vm1").is_none());
+        };
+
+        let remove = |p: &Path| std::fs::remove_file(p).unwrap();
+        let resize = |p: &Path| std::fs::write(p, vec![0x44u8; 8192]).unwrap();
+
+        run_case(0, &stale_snap, true, remove, false, None);
+        run_case(1, &stale_snap, true, resize, false, Some("file resized"));
+        run_case(2, &rebased_snap, false, remove, true, None);
     }
 }
