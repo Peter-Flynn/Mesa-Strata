@@ -681,8 +681,9 @@ StrataStoreMergeAttachedVolumesLocked(VOID)
  */
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 _Requires_lock_held_(g_Store.Lock) static NTSTATUS
-StrataStoreReadBothHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding, _Out_ PNTSTATUS OutStatusA,
-                                 _Out_ PNTSTATUS OutStatusB)
+StrataStoreReadBothHeadersLocked(_In_ PSTRATA_STORE_BINDING Binding,
+                                 _Always_(_Out_) PNTSTATUS OutStatusA,
+                                 _Always_(_Out_) PNTSTATUS OutStatusB)
 {
     *OutStatusA = STATUS_DEVICE_NOT_READY;
     *OutStatusB = STATUS_DEVICE_NOT_READY;

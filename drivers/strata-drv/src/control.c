@@ -202,7 +202,8 @@ _Use_decl_annotations_ VOID StrataEvtControlFileCleanup(WDFFILEOBJECT FileObject
 }
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL) static NTSTATUS
-StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode, _Out_ SIZE_T *OutBytes)
+StrataDispatchVolumeIoctl(_In_ WDFREQUEST Request, _In_ ULONG IoControlCode,
+                          _Always_(_Out_) SIZE_T *OutBytes)
 {
     *OutBytes = 0u;
 
