@@ -700,6 +700,16 @@ _Use_decl_annotations_ VOID StrataEvtSelfManagedIoCleanup(WDFDEVICE Device)
     PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(Device);
 
     StrataLockVolumeState(vol);
+    if (ReadAcquire(&vol->ShutdownPersisted) != 0 && !StrataStoreIsShutdownInvalidated()) {
+        /*
+         * Drop StateLock to preserve g_Store.Lock -> vol->StateLock while ensuring
+         * ShutdownInvalidated = 1 (and durable CONSUMED flush) strictly precedes
+         * TrackingEligible = -1 and PostShutdownWorkItem flush.
+         */
+        StrataUnlockVolumeState(vol);
+        StrataStoreInvalidateForTeardown();
+        StrataLockVolumeState(vol);
+    }
     WriteRelease(&vol->TrackingEligible, -1);
     WriteRelease(&vol->ShutdownPersisted, 0);
     STRATA_BITMAP_STATE *oldState = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);

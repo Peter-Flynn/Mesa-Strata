@@ -19,9 +19,10 @@
  *     slot I/O, pending boot-merge entries, and LastChanceShutdown persistence. PnP enumeration,
  *     registration/unregistration, ZwOpenFile/ZwClose/IOCTL probes, and ObDereferenceObject are
  *     NEVER invoked while holding StoreLock. StoreLock may briefly acquire VolumeListLock (to
- *     snapshot WDFDEVICE references) or vol->StateLock (for boot-time merge or shutdown bitmap
- *     reads), and is NEVER acquired while holding BootGuardLock, VolumeListLock, ReconcileLock,
- *     or StateLock.
+ *     snapshot WDFDEVICE references), vol->StateLock (for boot-time merge or shutdown bitmap
+ *     reads), or leaf spinlock PostShutdownIrpLock (to publish ShutdownInvalidated = 1), and is
+ *     NEVER acquired while holding BootGuardLock, VolumeListLock, ReconcileLock, StateLock, or
+ *     PostShutdownIrpLock.
  *   - g_Global.VolumeListLock is a leaf lock protecting VolumeList (sorted by ascending
  *     InstanceId) and AttachedVolumeCount. VolumeListLock is NEVER held while acquiring
  *     StoreLock, vol->ReconcileLock, vol->StateLock, waiting on TeardownRundown, or calling
@@ -40,7 +41,12 @@
  *   ShutdownPersisted volume releases WriteRundown first (holding zero locks), then calls
  *   StrataStoreInvalidateOrDeferIrp(): at PASSIVE_LEVEL it acquires StoreLock inline to flush
  *   CONSUMED before forwarding; at > PASSIVE_LEVEL it queues the pended IRP under leaf spinlock
- *   PostShutdownIrpLock to the preallocated PostShutdownWorkItem (PASSIVE_LEVEL).
+ *   PostShutdownIrpLock to the preallocated PostShutdownWorkItem (PASSIVE_LEVEL), which flushes
+ *   CONSUMED and forwards directly to the lower WDM device via IoCopyCurrentIrpStackLocationToNext
+ *   + IoCallDriver (volume filters register no KMDF I/O queues). StrataEvtSelfManagedIoCleanup
+ *   drops vol->StateLock before calling StrataStoreInvalidateForTeardown(), then sets
+ *   TrackingEligible = -1, drains TeardownRundown, and runs the PostShutdownIrpLock publish
+ *   barrier + unconditional WdfWorkItemFlush before KMDF detaches the filter device.
  * - Write-path synchronization uses one permanent TeardownRundown (allocated from ExAllocatePool2
  *   in DeviceAdd, run down strictly once in StrataEvtSelfManagedIoCleanup, freed in
  *   StrataEvtVolumeDestroy) paired with a monotonic 64-bit ActiveGen and per-CPU cache-line-aligned
@@ -267,6 +273,12 @@ _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreHandleShutdown(VOID);
 _Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL)
 BOOLEAN
 StrataStoreNeedsPostShutdownInvalidate(VOID);
+
+_Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL)
+BOOLEAN
+StrataStoreIsShutdownInvalidated(VOID);
+
+_IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreInvalidateForTeardown(VOID);
 
 _Must_inspect_result_ _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS
