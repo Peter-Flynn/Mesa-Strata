@@ -214,6 +214,35 @@ StrataIsRemovableBusDescriptor(_In_ const STORAGE_DEVICE_DESCRIPTOR *Desc)
                : FALSE;
 }
 
+/*
+ * Model 1B CBT store requires a fixed, local, boot-safe disk: reject RemovableMedia and
+ * non-local/virtual buses (guest-attached VHDX BusTypeFileBackedVirtual, BusTypeVirtual,
+ * BusTypeiScsi, BusTypeNvmeof, USB/SD/1394/ATAPI/Unknown) while permitting soldered eMMC.
+ */
+_IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE BOOLEAN
+StrataStoreIsAllowedBusDescriptor(_In_ const STORAGE_DEVICE_DESCRIPTOR *Desc)
+{
+    if (Desc->RemovableMedia != FALSE) {
+        return FALSE;
+    }
+    switch (Desc->BusType) {
+    case BusTypeNvme:
+    case BusTypeSata:
+    case BusTypeScsi:
+    case BusTypeSas:
+    case BusTypeAta:
+    case BusTypeRAID:
+    case BusTypeFibre:
+    case BusTypeSpaces:
+    case BusTypeSCM:
+    case BusTypeUfs:
+    case BusTypeMmc:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_REINITIALIZE StrataBootReinit;
 EVT_WDF_DRIVER_DEVICE_ADD StrataEvtDeviceAdd;

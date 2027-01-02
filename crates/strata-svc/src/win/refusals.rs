@@ -14,8 +14,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme,
-    BusTypeRAID, BusTypeSCM, BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUfs, BusTypeUsb,
-    BusTypeVirtual, BusTypeiScsi, FILE_FLAG_NO_BUFFERING, STORAGE_BUS_TYPE,
+    BusTypeRAID, BusTypeSCM, BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeSsa, BusTypeUfs,
+    BusTypeUnknown, BusTypeUsb, BusTypeVirtual, BusTypeiScsi, FILE_FLAG_NO_BUFFERING, STORAGE_BUS_TYPE,
 };
 use windows_sys::Win32::Storage::IscsiDisc::{
     ATA_FLAGS_DATA_IN, ATA_FLAGS_USE_DMA, ATA_PASS_THROUGH_DIRECT, IOCTL_ATA_PASS_THROUGH_DIRECT,
@@ -867,9 +867,39 @@ pub fn check_volume(volume: &str) -> anyhow::Result<VolumeCheck> {
     Ok(VolumeCheck { volume_guid, volume_device, extents, is_dynamic })
 }
 
-pub fn check_disk_bus_non_removable(disk_number: u32) -> anyhow::Result<()> {
-    let _ = open_and_check_disk_bus(disk_number)?;
-    Ok(())
+const _: () = {
+    use crate::cbt_ioctl::*;
+    assert!(STORAGE_BUS_TYPE_UNKNOWN == BusTypeUnknown as u32);
+    assert!(STORAGE_BUS_TYPE_SCSI == BusTypeScsi as u32);
+    assert!(STORAGE_BUS_TYPE_ATAPI == BusTypeAtapi as u32);
+    assert!(STORAGE_BUS_TYPE_ATA == BusTypeAta as u32);
+    assert!(STORAGE_BUS_TYPE_1394 == BusType1394 as u32);
+    assert!(STORAGE_BUS_TYPE_SSA == BusTypeSsa as u32);
+    assert!(STORAGE_BUS_TYPE_FIBRE == BusTypeFibre as u32);
+    assert!(STORAGE_BUS_TYPE_USB == BusTypeUsb as u32);
+    assert!(STORAGE_BUS_TYPE_RAID == BusTypeRAID as u32);
+    assert!(STORAGE_BUS_TYPE_ISCSI == BusTypeiScsi as u32);
+    assert!(STORAGE_BUS_TYPE_SAS == BusTypeSas as u32);
+    assert!(STORAGE_BUS_TYPE_SATA == BusTypeSata as u32);
+    assert!(STORAGE_BUS_TYPE_SD == BusTypeSd as u32);
+    assert!(STORAGE_BUS_TYPE_MMC == BusTypeMmc as u32);
+    assert!(STORAGE_BUS_TYPE_VIRTUAL == BusTypeVirtual as u32);
+    assert!(STORAGE_BUS_TYPE_FILE_BACKED_VIRTUAL == BusTypeFileBackedVirtual as u32);
+    assert!(STORAGE_BUS_TYPE_SPACES == BusTypeSpaces as u32);
+    assert!(STORAGE_BUS_TYPE_NVME == BusTypeNvme as u32);
+    assert!(STORAGE_BUS_TYPE_SCM == BusTypeSCM as u32);
+    assert!(STORAGE_BUS_TYPE_UFS == BusTypeUfs as u32);
+};
+
+pub fn check_disk_bus_for_cbt_store(disk_number: u32) -> anyhow::Result<()> {
+    let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
+    let ro_handle = open_device(&drive_path, 0, FILE_SHARE_ALL, 0)?;
+    let (bus_type, removable) =
+        query_storage_bus(&ro_handle).with_context(|| format!("querying storage bus for {drive_path}"))?;
+    let bus_u32 = u32::try_from(bus_type)
+        .map_err(|_| anyhow::anyhow!("refusing {drive_path} for Model 1B CBT store: invalid bus type {bus_type}"))?;
+    crate::cbt_ioctl::check_cbt_store_bus_type(bus_u32, removable)
+        .with_context(|| format!("refusing {drive_path} for Model 1B CBT store"))
 }
 
 fn collect_sibling_disks<F>(
@@ -1137,5 +1167,32 @@ mod tests {
 
         // Extent query failure fails closed.
         assert!(collect_sibling_disks(0, false, &multi_probed, |_| anyhow::bail!("extent ioctl failed")).is_err());
+    }
+
+    #[test]
+    fn cbt_store_bus_allowlist_rejects_virtual_and_removable_while_check_bus_type_unchanged() {
+        for bus in [
+            BusTypeNvme,
+            BusTypeSata,
+            BusTypeScsi,
+            BusTypeSas,
+            BusTypeAta,
+            BusTypeRAID,
+            BusTypeFibre,
+            BusTypeSpaces,
+            BusTypeSCM,
+            BusTypeUfs,
+            BusTypeMmc,
+        ] {
+            crate::cbt_ioctl::check_cbt_store_bus_type(bus as u32, false).unwrap();
+            assert!(crate::cbt_ioctl::check_cbt_store_bus_type(bus as u32, true).is_err());
+        }
+        for bus in [BusTypeFileBackedVirtual, BusTypeVirtual, BusTypeiScsi, BusTypeUsb, BusTypeSd, BusTypeUnknown] {
+            assert!(crate::cbt_ioctl::check_cbt_store_bus_type(bus as u32, false).is_err());
+        }
+        // Regular volume/disk bus checks keep permitting non-removable virtual/iSCSI disks.
+        for bus in [BusTypeFileBackedVirtual, BusTypeVirtual, BusTypeiScsi] {
+            check_bus_type(1, bus, false).unwrap();
+        }
     }
 }

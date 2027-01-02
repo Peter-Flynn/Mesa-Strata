@@ -987,8 +987,8 @@ pub fn bind_cbt_store(partition_guid: [u8; 16]) -> anyhow::Result<CbtStoreBindRe
         "refusing to initialize GPT partition {} on PhysicalDrive{disk_number}: partition has a mounted filesystem or assigned mount point",
         format_guid(&partition_guid)
     );
-    refusals::check_disk_bus_non_removable(disk_number).with_context(|| {
-        format!("Model 1B CBT store partition {} requires a non-removable disk", format_guid(&partition_guid))
+    refusals::check_disk_bus_for_cbt_store(disk_number).with_context(|| {
+        format!("Model 1B CBT store partition {} requires a fixed local boot-safe disk", format_guid(&partition_guid))
     })?;
 
     let sector = u64::from(logical_sector);

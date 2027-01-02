@@ -118,7 +118,7 @@ typedef struct _STRATA_STORE_CTX {
     BOOLEAN BootLoadAttempted;
     STRATA_STORE_VOL_ENTRY PendingEntries[STRATA_STORE_MAX_VOLUMES];
     BOOLEAN PendingConsumed[STRATA_STORE_MAX_VOLUMES];
-    ULONG PendingCount;
+    _Field_range_(0, STRATA_STORE_MAX_VOLUMES) ULONG PendingCount;
     PUCHAR PendingPayload;
     ULONG64 PendingPayloadBytes;
 } STRATA_STORE_CTX;
@@ -580,7 +580,11 @@ StrataStoreWriteConsumedOrderedLocked(_In_ PSTRATA_STORE_BINDING Binding,
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(g_Store.Lock) static BOOLEAN
 StrataStoreAllPendingConsumedLocked(VOID)
 {
-    for (ULONG i = 0u; i < g_Store.PendingCount; i++) {
+    ULONG pendingCount = g_Store.PendingCount;
+    if (pendingCount > STRATA_STORE_MAX_VOLUMES) {
+        pendingCount = STRATA_STORE_MAX_VOLUMES;
+    }
+    for (ULONG i = 0u; i < pendingCount; i++) {
         if (!g_Store.PendingConsumed[i]) {
             return FALSE;
         }
@@ -591,16 +595,20 @@ StrataStoreAllPendingConsumedLocked(VOID)
 _IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(g_Store.Lock) static VOID
 StrataStoreTryMergeVolumeLocked(_Inout_ PSTRATA_VOLUME_CTX Vol)
 {
-    if (g_Store.PendingCount == 0u) {
+    ULONG pendingCount = g_Store.PendingCount;
+    if (pendingCount == 0u) {
         return;
+    }
+    if (pendingCount > STRATA_STORE_MAX_VOLUMES) {
+        pendingCount = STRATA_STORE_MAX_VOLUMES;
     }
 
     BOOLEAN merged = FALSE;
-    ULONG matchIdx = g_Store.PendingCount;
+    ULONG matchIdx = pendingCount;
 
     StrataLockVolumeState(Vol);
     if (Vol->HasGptPartitionGuid) {
-        for (ULONG i = 0u; i < g_Store.PendingCount; i++) {
+        for (ULONG i = 0u; i < pendingCount; i++) {
             if (!g_Store.PendingConsumed[i] &&
                 StrataStoreGuidEquals(g_Store.PendingEntries[i].GptPartitionGuid,
                                       Vol->GptPartitionGuid)) {
@@ -608,7 +616,7 @@ StrataStoreTryMergeVolumeLocked(_Inout_ PSTRATA_VOLUME_CTX Vol)
                 break;
             }
         }
-        if (matchIdx < g_Store.PendingCount) {
+        if (matchIdx < pendingCount) {
             const STRATA_STORE_VOL_ENTRY *entry = &g_Store.PendingEntries[matchIdx];
             BOOLEAN allZero = ((entry->Flags & STRATA_STORE_VOL_ALL_ZERO) != 0u) ? TRUE : FALSE;
             const STRATA_U8 *bitmapPtr = NULL;
@@ -637,7 +645,7 @@ StrataStoreTryMergeVolumeLocked(_Inout_ PSTRATA_VOLUME_CTX Vol)
     }
     StrataUnlockVolumeState(Vol);
 
-    if (matchIdx < g_Store.PendingCount) {
+    if (matchIdx < pendingCount) {
         g_Store.PendingConsumed[matchIdx] = TRUE;
         if (merged) {
             g_Store.PersistedVolumes++;
@@ -1167,7 +1175,7 @@ StrataStoreVerifyPartitionDevice(_In_ PDEVICE_OBJECT DevObj, _In_ PFILE_OBJECT F
                                      sizeof(propQuery), &devDesc, sizeof(devDesc), &bytes);
     if ((!NT_SUCCESS(status) && status != STATUS_BUFFER_OVERFLOW) ||
         bytes < RTL_SIZEOF_THROUGH_FIELD(STORAGE_DEVICE_DESCRIPTOR, BusType) ||
-        StrataIsRemovableBusDescriptor(&devDesc)) {
+        !StrataStoreIsAllowedBusDescriptor(&devDesc)) {
         return STATUS_ACCESS_DENIED;
     }
 
@@ -2182,8 +2190,12 @@ _Requires_lock_held_(g_Store.Lock) static BOOLEAN
 StrataStoreVerifyShutdownVolumesLocked(_In_ PSTRATA_STORE_BINDING Binding,
                                        _In_reads_(AcceptedCount)
                                        const STRATA_STORE_VOL_ENTRY *DirEntries,
-                                       _In_ ULONG AcceptedCount)
+                                       _In_ _In_range_(0, STRATA_STORE_MAX_VOLUMES)
+                                           ULONG AcceptedCount)
 {
+    if (AcceptedCount > STRATA_STORE_MAX_VOLUMES) {
+        return FALSE;
+    }
     for (ULONG i = 0u; i < AcceptedCount; i++) {
         PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(Binding->ShutdownVols[i].Device);
         BOOLEAN ok = FALSE;
@@ -2218,7 +2230,8 @@ StrataStoreVerifyShutdownVolumesLocked(_In_ PSTRATA_STORE_BINDING Binding,
  * publication (and is drained by PostShutdownWorkItem) or observes ShutdownInvalidated == 1
  * and skips deferral. Lock order: g_Store.Lock -> PostShutdownIrpLock.
  */
-_IRQL_requires_max_(DISPATCH_LEVEL) static VOID StrataStorePublishShutdownInvalidated(VOID)
+_IRQL_requires_(PASSIVE_LEVEL) _Requires_lock_held_(g_Store.Lock) static VOID
+StrataStorePublishShutdownInvalidatedLocked(VOID)
 {
     KIRQL oldIrql = PASSIVE_LEVEL;
     KeAcquireSpinLock(&g_Store.PostShutdownIrpLock, &oldIrql);
@@ -2258,7 +2271,7 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         StrataStoreOrderNonLastFirst(g_Store.LastSlot, &firstMask, &secondMask);
         g_Store.LastStatus = StrataStoreWriteConsumedOrderedLocked(
             binding, firstMask, secondMask, g_Store.SlotSeq, g_Global.StorePartitionGuid);
-        StrataStorePublishShutdownInvalidated();
+        StrataStorePublishShutdownInvalidatedLocked();
         StrataUnlockStore();
         return;
     }
@@ -2275,7 +2288,7 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
             g_Store.LastSlot = -1;
         }
         g_Store.LastStatus = STATUS_INTEGER_OVERFLOW;
-        StrataStorePublishShutdownInvalidated();
+        StrataStorePublishShutdownInvalidatedLocked();
         StrataUnlockStore();
         return;
     }
@@ -2389,7 +2402,7 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
             g_Store.LastSlot = targetSlot;
         }
         g_Store.LastStatus = cStatus;
-        StrataStorePublishShutdownInvalidated();
+        StrataStorePublishShutdownInvalidatedLocked();
         StrataUnlockStore();
         return;
     }
@@ -2525,9 +2538,9 @@ _Use_decl_annotations_ VOID StrataStoreHandleShutdown(VOID)
         if (NT_SUCCESS(cStatus)) {
             g_Store.SlotSeq = nextSeq;
             g_Store.LastSlot = targetSlot;
-            StrataStorePublishShutdownInvalidated();
+            StrataStorePublishShutdownInvalidatedLocked();
         } else if (!validShutdownWritten) {
-            StrataStorePublishShutdownInvalidated();
+            StrataStorePublishShutdownInvalidatedLocked();
         } else {
             /* Keep ShutdownInvalidated == 0 so a subsequent late write retries CONSUMED + flush. */
             g_Store.SlotSeq = nextSeq;
@@ -2575,7 +2588,7 @@ StrataStoreInvalidateLocked(VOID)
         g_Store.LastStatus = NT_SUCCESS(invSt) ? STATUS_INVALID_DEVICE_STATE : invSt;
         (VOID) InterlockedExchange(&g_Store.ShutdownSlotCommitted, 0);
     }
-    StrataStorePublishShutdownInvalidated();
+    StrataStorePublishShutdownInvalidatedLocked();
 }
 
 /*

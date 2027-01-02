@@ -329,6 +329,68 @@ pub fn build_consumed_slot_header(store_partition_guid: [u8; 16], slot_seq: u64)
     page
 }
 
+// WDK `STORAGE_BUS_TYPE` (`ntddstor.h`) values mirrored for Model 1B CBT store fixed-local
+// bus allowlisting (must stay identical to `StrataStoreIsAllowedBusDescriptor` in `driver.h`).
+pub const STORAGE_BUS_TYPE_UNKNOWN: u32 = 0x00;
+pub const STORAGE_BUS_TYPE_SCSI: u32 = 0x01;
+pub const STORAGE_BUS_TYPE_ATAPI: u32 = 0x02;
+pub const STORAGE_BUS_TYPE_ATA: u32 = 0x03;
+pub const STORAGE_BUS_TYPE_1394: u32 = 0x04;
+pub const STORAGE_BUS_TYPE_SSA: u32 = 0x05;
+pub const STORAGE_BUS_TYPE_FIBRE: u32 = 0x06;
+pub const STORAGE_BUS_TYPE_USB: u32 = 0x07;
+pub const STORAGE_BUS_TYPE_RAID: u32 = 0x08;
+pub const STORAGE_BUS_TYPE_ISCSI: u32 = 0x09;
+pub const STORAGE_BUS_TYPE_SAS: u32 = 0x0A;
+pub const STORAGE_BUS_TYPE_SATA: u32 = 0x0B;
+pub const STORAGE_BUS_TYPE_SD: u32 = 0x0C;
+pub const STORAGE_BUS_TYPE_MMC: u32 = 0x0D;
+pub const STORAGE_BUS_TYPE_VIRTUAL: u32 = 0x0E;
+pub const STORAGE_BUS_TYPE_FILE_BACKED_VIRTUAL: u32 = 0x0F;
+pub const STORAGE_BUS_TYPE_SPACES: u32 = 0x10;
+pub const STORAGE_BUS_TYPE_NVME: u32 = 0x11;
+pub const STORAGE_BUS_TYPE_SCM: u32 = 0x12;
+pub const STORAGE_BUS_TYPE_UFS: u32 = 0x13;
+pub const STORAGE_BUS_TYPE_NVMEOF: u32 = 0x14;
+
+pub fn check_cbt_store_bus_type(bus_type: u32, removable_media: bool) -> anyhow::Result<()> {
+    if removable_media {
+        anyhow::bail!("Model 1B CBT store requires non-removable media (bus type {bus_type}, RemovableMedia=1)");
+    }
+    match bus_type {
+        STORAGE_BUS_TYPE_NVME
+        | STORAGE_BUS_TYPE_SATA
+        | STORAGE_BUS_TYPE_SCSI
+        | STORAGE_BUS_TYPE_SAS
+        | STORAGE_BUS_TYPE_ATA
+        | STORAGE_BUS_TYPE_RAID
+        | STORAGE_BUS_TYPE_FIBRE
+        | STORAGE_BUS_TYPE_SPACES
+        | STORAGE_BUS_TYPE_SCM
+        | STORAGE_BUS_TYPE_UFS
+        | STORAGE_BUS_TYPE_MMC => Ok(()),
+        STORAGE_BUS_TYPE_FILE_BACKED_VIRTUAL => anyhow::bail!(
+            "bus type BusTypeFileBackedVirtual ({bus_type}) is not boot-safe for Model 1B CBT store (guest-attached VHD/VHDX)"
+        ),
+        STORAGE_BUS_TYPE_VIRTUAL => {
+            anyhow::bail!("bus type BusTypeVirtual ({bus_type}) is not boot-safe for Model 1B CBT store")
+        }
+        STORAGE_BUS_TYPE_ISCSI => {
+            anyhow::bail!("bus type BusTypeiScsi ({bus_type}) is not boot-safe for Model 1B CBT store")
+        }
+        STORAGE_BUS_TYPE_NVMEOF => {
+            anyhow::bail!("bus type BusTypeNvmeof ({bus_type}) is not boot-safe for Model 1B CBT store")
+        }
+        STORAGE_BUS_TYPE_USB => {
+            anyhow::bail!("bus type BusTypeUsb ({bus_type}) is removable and unsupported for Model 1B CBT store")
+        }
+        STORAGE_BUS_TYPE_SD => {
+            anyhow::bail!("bus type BusTypeSd ({bus_type}) is removable and unsupported for Model 1B CBT store")
+        }
+        _ => anyhow::bail!("bus type {bus_type} is not in the fixed-local boot-safe Model 1B CBT store allowlist"),
+    }
+}
+
 // Matches `StrataFindVolumeByName` in `drivers/strata-drv/src/control.c`.
 pub fn encode_nt_device_name(name: &str) -> anyhow::Result<([u16; STRATA_CBT_MAX_NAME_CHARS], u32)> {
     ensure!(!name.is_empty(), "NT device name must not be empty");
@@ -553,5 +615,44 @@ mod tests {
             format_volume_flags(STRATA_VOL_FLAG_TRACKING | STRATA_VOL_FLAG_FROZEN | STRATA_VOL_FLAG_PERSISTED_BOOT),
             "TRACKING|FROZEN|PERSISTED_BOOT"
         );
+    }
+
+    #[test]
+    fn cbt_store_bus_type_enforces_fixed_local_allowlist() {
+        let allowed = [
+            STORAGE_BUS_TYPE_NVME,
+            STORAGE_BUS_TYPE_SATA,
+            STORAGE_BUS_TYPE_SCSI,
+            STORAGE_BUS_TYPE_SAS,
+            STORAGE_BUS_TYPE_ATA,
+            STORAGE_BUS_TYPE_RAID,
+            STORAGE_BUS_TYPE_FIBRE,
+            STORAGE_BUS_TYPE_SPACES,
+            STORAGE_BUS_TYPE_SCM,
+            STORAGE_BUS_TYPE_UFS,
+            STORAGE_BUS_TYPE_MMC,
+        ];
+        for bus in allowed {
+            check_cbt_store_bus_type(bus, false).unwrap_or_else(|e| panic!("bus {bus} should be allowed: {e}"));
+            assert!(check_cbt_store_bus_type(bus, true).is_err(), "removable_media=true must be rejected on bus {bus}");
+        }
+
+        let rejected = [
+            STORAGE_BUS_TYPE_UNKNOWN,
+            STORAGE_BUS_TYPE_ATAPI,
+            STORAGE_BUS_TYPE_1394,
+            STORAGE_BUS_TYPE_SSA,
+            STORAGE_BUS_TYPE_USB,
+            STORAGE_BUS_TYPE_ISCSI,
+            STORAGE_BUS_TYPE_SD,
+            STORAGE_BUS_TYPE_VIRTUAL,
+            STORAGE_BUS_TYPE_FILE_BACKED_VIRTUAL,
+            STORAGE_BUS_TYPE_NVMEOF,
+            0x7f,
+        ];
+        for bus in rejected {
+            assert!(check_cbt_store_bus_type(bus, false).is_err(), "bus {bus} must be rejected");
+            assert!(check_cbt_store_bus_type(bus, true).is_err(), "bus {bus} (removable) must be rejected");
+        }
     }
 }
