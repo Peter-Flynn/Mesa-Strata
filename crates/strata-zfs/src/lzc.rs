@@ -440,6 +440,9 @@ mod imp {
     }
 
     pub fn destroy_snaps(snaps: &[String]) -> Result<Vec<(String, ZfsError)>, ZfsError> {
+        if snaps.is_empty() {
+            return Ok(Vec::new());
+        }
         init()?;
         let mut s = Nv::new();
         for n in snaps {
@@ -448,13 +451,6 @@ mod imp {
         // SAFETY: `s` is a live nvlist for the call, `defer = 0` destroys immediately or fails,
         // and `e` is a live `&mut *mut nvlist_t` out-pointer provided by `with_errlist`.
         with_errlist(&snaps.join(" "), |e| unsafe { lzc_destroy_snaps(s.0, 0, e) })
-    }
-
-    pub fn destroy_snaps_atomic(snaps: &[String]) -> Result<(), ZfsError> {
-        if snaps.is_empty() {
-            return Ok(());
-        }
-        first_error(destroy_snaps(snaps))
     }
 
     pub fn bookmark(snap: &str, bookmark: &str) -> Result<(), ZfsError> {
@@ -719,10 +715,10 @@ mod imp {
     pub fn get_holds(_: &str) -> Result<Vec<String>, ZfsError> {
         Err(ZfsError::Unsupported)
     }
-    pub fn destroy_snaps(_: &[String]) -> Result<Vec<(String, ZfsError)>, ZfsError> {
-        Err(ZfsError::Unsupported)
-    }
-    pub fn destroy_snaps_atomic(_: &[String]) -> Result<(), ZfsError> {
+    pub fn destroy_snaps(snaps: &[String]) -> Result<Vec<(String, ZfsError)>, ZfsError> {
+        if snaps.is_empty() {
+            return Ok(Vec::new());
+        }
         Err(ZfsError::Unsupported)
     }
     pub fn bookmark(_: &str, _: &str) -> Result<(), ZfsError> {

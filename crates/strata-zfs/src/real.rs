@@ -2,7 +2,7 @@
 //! bookmark, and resumed send; the `zfs` command (`-Hp` where it prints) for killable
 //! non-resumed send, receive, and everything else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::OwnedFd;
@@ -291,7 +291,8 @@ impl Zfs for Real {
         while !todo.is_empty() {
             let errs = lzc::destroy_snaps(&todo)?;
             let before = todo.len();
-            todo.retain(|s| !errs.iter().any(|(f, _)| f == s));
+            let err_names: HashSet<&str> = errs.iter().map(|(f, _)| f.as_str()).collect();
+            todo.retain(|s| !err_names.contains(s.as_str()));
             failed.extend(errs);
             if todo.len() == before {
                 break;
@@ -300,11 +301,11 @@ impl Zfs for Real {
         Ok(failed)
     }
 
-    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()> {
+    fn try_destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
         if snaps.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        lzc::destroy_snaps_atomic(snaps)
+        lzc::destroy_snaps(snaps)
     }
 
     fn bookmark(&self, snap: &str, bookmark: &str) -> Result<()> {

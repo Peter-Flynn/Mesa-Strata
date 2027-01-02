@@ -16,7 +16,7 @@
 //! (no BRT, no permanent clones, no `zfs promote`), tears down the RO clone immediately, and
 //! clears `strata:rebase:<source>` once the first snapshot on `<source>.g<N>` commits.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -1869,10 +1869,10 @@ pub fn finalize_head(
 
 /// Applies retention across the set, then destroys members left with no snapshots at all
 /// (an abandoned sibling whose snapshots were all pruned). For Disk sources, checks `has_clones`
-/// across parent and all snapshotted children, batches multi-generation destroys into one
-/// `destroy_snapshots_atomic` call with per-generation atomic fallback, prunes 0-snapshot
-/// removed-partition children, and unmounts and destroys children strictly before their parent
-/// sibling. Returns what was destroyed.
+/// across parent and all snapshotted children, batches multi-generation destroys through
+/// errlist-guided `try_destroy_snapshots_atomic` retries with per-generation fallback, prunes
+/// 0-snapshot removed-partition children, and unmounts and destroys children strictly before
+/// their parent sibling. Returns what was destroyed.
 pub fn prune(
     zfs: &dyn Zfs,
     mount: Option<&MountClient>,
@@ -1888,6 +1888,10 @@ pub fn prune(
         .map(|(_, s)| Candidate { name: s.name.clone(), creation: server_snap_time(s), createtxg: s.createtxg })
         .collect();
     let planned = plan(&cands, policy, now);
+    let mut snap_index: HashMap<&str, (&str, &Snap)> = HashMap::with_capacity(set.snaps.len());
+    for (ds, s) in &set.snaps {
+        snap_index.entry(s.name.as_str()).or_insert((ds.as_str(), s));
+    }
     let mut gone: Vec<String> = Vec::new();
     let mut member_children: MemberChildren = if is_disk {
         match preloaded_children {
@@ -1901,59 +1905,114 @@ pub fn prune(
 
     if is_disk {
         let mut planned_gens: Vec<(&str, String, Vec<String>)> = Vec::new();
-        for snap_name in planned {
-            let Some((member_ds, parent_snap)) = set.find(&snap_name) else { continue };
-            if parent_snap.has_clones {
-                continue;
-            }
-            let mut targets = vec![full(member_ds, &snap_name)];
-            let mut any_cloned = false;
-            if let Some(children) = member_children.get(member_ds) {
+        if !planned.is_empty() {
+            let planned_set: HashSet<&str> = planned.iter().map(String::as_str).collect();
+            let mut child_snaps: HashMap<(&str, &str), Vec<(&str, bool)>> = HashMap::with_capacity(planned.len());
+            for (member_ds, children) in &member_children {
                 for (child, csnaps) in children {
-                    if let Some(cs) = csnaps.iter().find(|s| s.name == snap_name) {
-                        if cs.has_clones {
+                    for cs in csnaps {
+                        if planned_set.contains(cs.name.as_str()) {
+                            child_snaps
+                                .entry((member_ds.as_str(), cs.name.as_str()))
+                                .or_default()
+                                .push((child.as_str(), cs.has_clones));
+                        }
+                    }
+                }
+            }
+            for snap_name in planned {
+                let Some(&(member_ds, parent_snap)) = snap_index.get(snap_name.as_str()) else { continue };
+                if parent_snap.has_clones {
+                    continue;
+                }
+                let mut targets = vec![full(member_ds, &snap_name)];
+                let mut any_cloned = false;
+                if let Some(matches) = child_snaps.get(&(member_ds, snap_name.as_str())) {
+                    for &(child, has_clones) in matches {
+                        if has_clones {
                             any_cloned = true;
                             break;
                         }
                         targets.push(full(child, &snap_name));
                     }
                 }
+                if any_cloned {
+                    log::info!("retention kept {}: partition snapshot has clones", full(member_ds, &snap_name));
+                    continue;
+                }
+                planned_gens.push((member_ds, snap_name, targets));
             }
-            if any_cloned {
-                log::info!("retention kept {}: partition snapshot has clones", full(member_ds, &snap_name));
-                continue;
-            }
-            planned_gens.push((member_ds.as_str(), snap_name, targets));
         }
 
-        let batched_ok = if planned_gens.len() > 1 {
-            let all_targets: Vec<String> = planned_gens.iter().flat_map(|(_, _, t)| t.iter().cloned()).collect();
-            zfs.destroy_snapshots_atomic(&all_targets).is_ok()
-        } else {
-            false
-        };
-
-        if batched_ok {
-            for (member_ds, snap_name, targets) in planned_gens {
-                if let Some(children) = member_children.get_mut(member_ds) {
-                    for (_, csnaps) in children.iter_mut() {
-                        csnaps.retain(|s| s.name != snap_name);
-                    }
-                }
-                gone.extend(targets);
-            }
-        } else {
-            for (member_ds, snap_name, targets) in planned_gens {
-                match zfs.destroy_snapshots_atomic(&targets) {
-                    Ok(()) => {
-                        if let Some(children) = member_children.get_mut(member_ds) {
-                            for (_, csnaps) in children.iter_mut() {
-                                csnaps.retain(|s| s.name != snap_name);
-                            }
-                        }
+        // OpenZFS `lzc_destroy_snaps` checks every target before syncing and destroys none when
+        // any entry fails; strip only generations implicated by `errlist` and retry the rest
+        // together in one atomic TXG, falling back per-generation only on empty-errlist errors.
+        let mut destroyed_by_member: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut remaining = planned_gens;
+        let mut fallback = false;
+        while !remaining.is_empty() {
+            let res = if remaining.len() == 1 {
+                zfs.try_destroy_snapshots_atomic(&remaining[0].2)
+            } else {
+                let all_targets: Vec<String> = remaining.iter().flat_map(|(_, _, t)| t.iter().cloned()).collect();
+                zfs.try_destroy_snapshots_atomic(&all_targets)
+            };
+            match res {
+                Ok(errs) if errs.is_empty() => {
+                    for (member_ds, snap_name, targets) in remaining.drain(..) {
+                        destroyed_by_member.entry(member_ds).or_default().insert(snap_name);
                         gone.extend(targets);
                     }
+                }
+                Ok(errs) => {
+                    let failed_snaps: HashMap<&str, &ZfsError> = errs.iter().map(|(s, e)| (s.as_str(), e)).collect();
+                    let before = remaining.len();
+                    let mut next = Vec::with_capacity(remaining.len());
+                    for (member_ds, snap_name, targets) in remaining {
+                        if let Some(err) = targets.iter().find_map(|t| failed_snaps.get(t.as_str()).copied()) {
+                            log::info!("retention kept {}: {err}", full(member_ds, &snap_name));
+                        } else {
+                            next.push((member_ds, snap_name, targets));
+                        }
+                    }
+                    remaining = next;
+                    if remaining.len() == before {
+                        if remaining.len() > 1 {
+                            fallback = true;
+                        } else if let Some((member_ds, snap_name, _)) = remaining.first() {
+                            log::info!("retention kept {}: {}", full(member_ds, snap_name), errs[0].1);
+                        }
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if remaining.len() > 1 {
+                        fallback = true;
+                    } else if let Some((member_ds, snap_name, _)) = remaining.first() {
+                        log::info!("retention kept {}: {e}", full(member_ds, snap_name));
+                    }
+                    break;
+                }
+            }
+        }
+        if fallback {
+            for (member_ds, snap_name, targets) in remaining {
+                match zfs.try_destroy_snapshots_atomic(&targets) {
+                    Ok(errs) if errs.is_empty() => {
+                        destroyed_by_member.entry(member_ds).or_default().insert(snap_name);
+                        gone.extend(targets);
+                    }
+                    Ok(errs) => {
+                        log::info!("retention kept {}: {}", full(member_ds, &snap_name), errs[0].1);
+                    }
                     Err(e) => log::info!("retention kept {}: {e}", full(member_ds, &snap_name)),
+                }
+            }
+        }
+        for (member_ds, names) in destroyed_by_member {
+            if let Some(children) = member_children.get_mut(member_ds) {
+                for (_, csnaps) in children.iter_mut() {
+                    csnaps.retain(|s| !names.contains(&s.name));
                 }
             }
         }
@@ -1999,7 +2058,7 @@ pub fn prune(
     } else {
         let doomed: Vec<String> = planned
             .into_iter()
-            .filter_map(|n| set.find(&n))
+            .filter_map(|n| snap_index.get(n.as_str()).copied())
             .filter(|(_, s)| !s.has_clones)
             .map(|(ds, s)| full(ds, &s.name))
             .collect();
@@ -2007,7 +2066,8 @@ pub fn prune(
         for (name, err) in &failed {
             log::info!("retention kept {name}: {err}");
         }
-        gone.extend(doomed.into_iter().filter(|d| !failed.iter().any(|(f, _)| f == d)));
+        let failed_set: HashSet<&str> = failed.iter().map(|(f, _)| f.as_str()).collect();
+        gone.extend(doomed.into_iter().filter(|d| !failed_set.contains(d.as_str())));
     }
 
     let head_ds = set.head().map(|(d, _)| d.as_str());
@@ -2542,7 +2602,11 @@ mod tests {
         // Active RO clone on p2_os@g1 blocks atomic destruction and pruning of ALL g1 snapshots.
         let ro =
             RoClone::create(&env.z, &env.mount, &env.cfg.clones_root(), CloneOwner::Zfsd, &full(&p2_ds, s1)).unwrap();
-        assert!(env.z.destroy_snapshots_atomic(&[full(&parent_ds, s1), full(&p1_ds, s1), full(&p2_ds, s1)]).is_err());
+        let errs =
+            env.z.try_destroy_snapshots_atomic(&[full(&parent_ds, s1), full(&p1_ds, s1), full(&p2_ds, s1)]).unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, full(&p2_ds, s1));
+        assert!(matches!(errs[0].1, ZfsError::Exists(_)));
         assert!(env.z.snapshots(&parent_ds, &[]).unwrap().iter().any(|s| s.name == s1));
         assert!(env.z.snapshots(&p1_ds, &[]).unwrap().iter().any(|s| s.name == s1));
         assert!(env.z.snapshots(&p2_ds, &[]).unwrap().iter().any(|s| s.name == s1));
@@ -3458,6 +3522,7 @@ mod tests {
         struct SpyAtomicDestroy {
             inner: Fake,
             batches: Mutex<Vec<Vec<String>>>,
+            fail_batch_err: AtomicBool,
         }
 
         impl ZfsWrap for SpyAtomicDestroy {
@@ -3465,9 +3530,12 @@ mod tests {
                 &self.inner
             }
 
-            fn destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<()> {
+            fn try_destroy_snapshots_atomic(&self, snaps: &[String]) -> strata_zfs::Result<Vec<(String, ZfsError)>> {
                 self.batches.lock().unwrap().push(snaps.to_vec());
-                self.inner.destroy_snapshots_atomic(snaps)
+                if self.fail_batch_err.load(Ordering::Relaxed) && snaps.len() > 3 {
+                    return Err(ZfsError::Failed("simulated empty-errlist batch failure".into()));
+                }
+                self.inner.try_destroy_snapshots_atomic(snaps)
             }
         }
 
@@ -3488,7 +3556,11 @@ mod tests {
         for s in snaps {
             env.z.snapshot(&[full(disk, s), full(p1, s), full(p2, s)], &[]).unwrap();
         }
-        let spy = WrappedZfs(SpyAtomicDestroy { inner: env.z.clone(), batches: Mutex::new(Vec::new()) });
+        let spy = WrappedZfs(SpyAtomicDestroy {
+            inner: env.z.clone(),
+            batches: Mutex::new(Vec::new()),
+            fail_batch_err: AtomicBool::new(false),
+        });
         let set = SourceSet::load(&spy, "tank/strata/nas/blk", "sysdisk").unwrap();
         finalize_head(&spy, &set, true, None).unwrap();
 
@@ -3505,15 +3577,15 @@ mod tests {
         .unwrap();
         assert_eq!(gone.len(), 9);
         let calls = std::mem::take(&mut *spy.batches.lock().unwrap());
-        assert_eq!(calls.len(), 1, "expected 1 batched destroy_snapshots_atomic call, got {calls:?}");
+        assert_eq!(calls.len(), 1, "expected 1 batched try_destroy_snapshots_atomic call, got {calls:?}");
         assert_eq!(calls[0].len(), 9);
         for ds in [disk, p1, p2] {
             let rem: Vec<String> = env.z.snapshots(ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
             assert_eq!(rem, vec![snaps[3]]);
         }
 
-        // 2. Foreign hold pinning one partition snapshot in g6 forces per-generation fallback:
-        //    g4, g5, g7 destroy atomically while all 3 snapshots of g6 stay intact.
+        // 2. Foreign hold pinning one partition snapshot in g6: errlist identifies p2@g6, so
+        //    g6 is dropped and remaining g4, g5, g7 (9 snaps) destroy together in 1 TXG sync.
         let more = [
             "strata-20260101T000004Z-g5",
             "strata-20260101T000005Z-g6",
@@ -3539,12 +3611,42 @@ mod tests {
         .unwrap();
         assert_eq!(gone2.len(), 9, "g4, g5, and g7 (9 snaps) should be pruned: {gone2:?}");
         let calls2 = std::mem::take(&mut *spy.batches.lock().unwrap());
-        assert_eq!(calls2.len(), 5, "1 failed batch (12) + 4 per-generation fallbacks (3 each): {calls2:?}");
+        assert_eq!(calls2.len(), 2, "1 check-failed batch (12) + 1 errlist-filtered batch (9): {calls2:?}");
         assert_eq!(calls2[0].len(), 12);
-        assert!(calls2[1..].iter().all(|b| b.len() == 3));
+        assert_eq!(calls2[1].len(), 9);
+        assert!(calls2[1].iter().all(|s| !s.ends_with(more[1])), "pinned g6 must be stripped from retry: {calls2:?}");
         for ds in [disk, p1, p2] {
             let rem: Vec<String> = env.z.snapshots(ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
             assert_eq!(rem, vec![more[1], more[3]], "{ds} must retain pinned g6 and head g8");
+        }
+
+        // 3. Top-level Err (empty errlist) falls back per-generation while keeping pinned g6 intact.
+        let tail = ["strata-20260101T000008Z-g9", "strata-20260101T000009Z-g10"];
+        for s in tail {
+            env.z.snapshot(&[full(disk, s), full(p1, s), full(p2, s)], &[]).unwrap();
+        }
+        let set3 = SourceSet::load(&spy, "tank/strata/nas/blk", "sysdisk").unwrap();
+        finalize_head(&spy, &set3, true, None).unwrap();
+        spy.fail_batch_err.store(true, Ordering::Relaxed);
+
+        let gone3 = prune(
+            &spy,
+            Some(&env.mount),
+            &set3,
+            true,
+            None,
+            Retention { keep: 1, dailies: 0 },
+            strata_proto::names::unix_now(),
+        )
+        .unwrap();
+        assert_eq!(gone3.len(), 6, "g8 and g9 (6 snaps) should be pruned on fallback: {gone3:?}");
+        let calls3 = std::mem::take(&mut *spy.batches.lock().unwrap());
+        assert_eq!(calls3.len(), 4, "1 Err batch (9) + 3 per-generation fallbacks (3 each): {calls3:?}");
+        assert_eq!(calls3[0].len(), 9);
+        assert!(calls3[1..].iter().all(|b| b.len() == 3));
+        for ds in [disk, p1, p2] {
+            let rem: Vec<String> = env.z.snapshots(ds, &[]).unwrap().into_iter().map(|s| s.name).collect();
+            assert_eq!(rem, vec![more[1], tail[1]], "{ds} must retain pinned g6 and head g10");
         }
     }
 

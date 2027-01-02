@@ -1110,25 +1110,32 @@ impl Zfs for Fake {
         })
     }
 
-    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()> {
+    fn try_destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
         if snaps.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.with(|st| {
+            let mut errs = Vec::new();
             for s in snaps {
-                let snap = st.snap(s)?;
-                if !snap.holds.is_empty() {
-                    return Err(ZfsError::Busy(s.clone()));
+                match st.snap(s) {
+                    Ok(snap) => {
+                        if !snap.holds.is_empty() {
+                            errs.push((s.clone(), ZfsError::Busy(s.clone())));
+                        } else if st.has_clones(s) {
+                            errs.push((s.clone(), ZfsError::Exists(format!("{s} has dependent clones"))));
+                        }
+                    }
+                    Err(e) => errs.push((s.clone(), e)),
                 }
-                if st.has_clones(s) {
-                    return Err(ZfsError::Exists(format!("{s} has dependent clones")));
-                }
+            }
+            if !errs.is_empty() {
+                return Ok(errs);
             }
             for s in snaps {
                 let (ds, name) = s.split_once('@').unwrap();
                 st.ds_mut(ds)?.snaps.retain(|x| x.name != name);
             }
-            Ok(())
+            Ok(Vec::new())
         })
     }
 
@@ -1513,8 +1520,8 @@ pub trait ZfsWrap: Send + Sync {
     fn destroy_snapshots(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
         self.inner().destroy_snapshots(snaps)
     }
-    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()> {
-        self.inner().destroy_snapshots_atomic(snaps)
+    fn try_destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
+        self.inner().try_destroy_snapshots_atomic(snaps)
     }
     fn bookmark(&self, snap: &str, bookmark: &str) -> Result<()> {
         self.inner().bookmark(snap, bookmark)
@@ -1653,8 +1660,8 @@ impl<T: ZfsWrap> Zfs for WrappedZfs<T> {
     fn destroy_snapshots(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
         self.0.destroy_snapshots(snaps)
     }
-    fn destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<()> {
-        self.0.destroy_snapshots_atomic(snaps)
+    fn try_destroy_snapshots_atomic(&self, snaps: &[String]) -> Result<Vec<(String, ZfsError)>> {
+        self.0.try_destroy_snapshots_atomic(snaps)
     }
     fn bookmark(&self, snap: &str, bookmark: &str) -> Result<()> {
         self.0.bookmark(snap, bookmark)
@@ -1832,6 +1839,12 @@ mod tests {
         a.create("p/d", &[]).unwrap();
         a.snapshot(&["p/d@1".into(), "p/d@2".into()], &[("strata:gen", "1")]).unwrap();
         a.hold("p/d@1", "x").unwrap();
+        let atomic_errs =
+            a.try_destroy_snapshots_atomic(&["p/d@1".into(), "p/d@2".into(), "p/d@missing".into()]).unwrap();
+        assert_eq!(atomic_errs.len(), 2);
+        assert!(matches!(atomic_errs[0], (ref n, ZfsError::Busy(_)) if n == "p/d@1"));
+        assert!(matches!(atomic_errs[1], (ref n, ZfsError::NotFound(_)) if n == "p/d@missing"));
+        assert_eq!(a.snapshots("p/d", &[]).unwrap().len(), 2, "atomic failure must destroy zero snapshots");
         let errs = a.destroy_snapshots(&["p/d@1".into(), "p/d@2".into()]).unwrap();
         assert_eq!(errs.len(), 1);
         assert_eq!(a.snapshots("p/d", &["strata:gen"]).unwrap()[0].props["strata:gen"], "1");
