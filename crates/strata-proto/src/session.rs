@@ -256,23 +256,28 @@ struct TlsCore {
     conn: Mutex<rustls::Connection>,
     write_sock: Mutex<BufWriter<SharedTcp>>,
     base: Instant,
-    last_io_ms: AtomicU64,
+    last_io_us: AtomicU64,
     idle_timeout: Option<Duration>,
 }
 
 impl TlsCore {
     fn record_io(&self) {
-        let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_io_ms.fetch_max(ms, Ordering::Relaxed);
+        let us = u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.last_io_us.fetch_max(us, Ordering::Relaxed);
     }
 
-    fn remaining_idle_ms(&self) -> Option<u64> {
-        let limit_ms = u64::try_from(self.idle_timeout?.as_millis()).unwrap_or(u64::MAX).max(1);
-        let now_ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let last_ms = self.last_io_ms.load(Ordering::Relaxed);
-        Some(limit_ms.saturating_sub(now_ms.saturating_sub(last_ms)))
+    fn elapsed_since_io(&self) -> Duration {
+        let now_us = u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let last_us = self.last_io_us.load(Ordering::Relaxed);
+        Duration::from_micros(now_us.saturating_sub(last_us))
     }
 
+    fn remaining_idle(&self) -> Option<Duration> {
+        let limit = self.idle_timeout?;
+        Some(limit.saturating_sub(self.elapsed_since_io()))
+    }
+
+    // Peer-triggered TLS control replies (e.g. KeyUpdate) must not refresh `last_io_us`.
     fn flush_tls_out(&self, ct_buf: &mut Vec<u8>, flush_sock: bool) -> io::Result<()> {
         let mut sock = self.write_sock.lock().unwrap();
         {
@@ -285,7 +290,6 @@ impl TlsCore {
         if !ct_buf.is_empty() {
             sock.write_all(ct_buf)?;
             ct_buf.clear();
-            self.record_io();
         }
         if flush_sock {
             sock.flush()?;
@@ -351,6 +355,11 @@ impl TlsWriteHalf {
     }
 }
 
+fn ceil_ms(d: Duration) -> u64 {
+    let ns = d.as_nanos();
+    u64::try_from(ns.saturating_add(999_999) / 1_000_000).unwrap_or(u64::MAX).max(1)
+}
+
 pub(crate) struct TlsReadHalf {
     core: Arc<TlsCore>,
     read_sock: BufReader<SharedTcp>,
@@ -358,7 +367,7 @@ pub(crate) struct TlsReadHalf {
     eof: bool,
     closed: Option<Arc<AtomicBool>>,
     #[cfg(not(windows))]
-    shortened_timeout: bool,
+    current_rcvtimeo: Option<Duration>,
 }
 
 impl TlsReadHalf {
@@ -366,12 +375,26 @@ impl TlsReadHalf {
         self.closed.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
     }
 
+    fn remaining_timeout(&self, deadline: Option<Instant>) -> Option<Duration> {
+        match deadline {
+            Some(dl) => Some(dl.saturating_duration_since(Instant::now())),
+            None => self.core.remaining_idle(),
+        }
+    }
+
+    fn timeout_err(deadline: Option<Instant>) -> io::Error {
+        io::Error::new(
+            ErrorKind::TimedOut,
+            if deadline.is_some() { "batch read timed out" } else { "session idle timeout" },
+        )
+    }
+
     // Winsock2 leaves a TCP socket in an indeterminate state after `SO_RCVTIMEO`
     // (`WSAETIMEDOUT`) due to `afd.sys` IRP cancellation, which corrupts TLS 1.3 record
     // framing if reading resumes. Poll non-destructively in <=50 ms slices instead so live
     // Windows sockets never set `SO_RCVTIMEO`.
     #[cfg(windows)]
-    fn wait_readable(&self) -> io::Result<()> {
+    fn wait_readable(&self, deadline: Option<Instant>) -> io::Result<()> {
         use std::os::windows::io::AsRawSocket;
 
         let fd = self.read_sock.get_ref().0.as_raw_socket() as usize;
@@ -379,8 +402,9 @@ impl TlsReadHalf {
             if self.is_closed() {
                 return Err(io::Error::new(ErrorKind::BrokenPipe, "session closed"));
             }
-            let slice_ms = match self.core.remaining_idle_ms() {
-                Some(rem) => rem.min(WSAPOLL_SLICE_MS) as i32,
+            let slice_ms = match self.remaining_timeout(deadline) {
+                Some(rem) if rem.is_zero() => return Err(Self::timeout_err(deadline)),
+                Some(rem) => ceil_ms(rem).min(WSAPOLL_SLICE_MS) as i32,
                 None => WSAPOLL_SLICE_MS as i32,
             };
             let mut pfd = WsaPollFd { fd, events: POLLRDNORM, revents: 0 };
@@ -401,21 +425,28 @@ impl TlsReadHalf {
             if rc > 0 {
                 return Ok(());
             }
-            if self.core.remaining_idle_ms() == Some(0) {
-                return Err(io::Error::new(ErrorKind::TimedOut, "session idle timeout"));
+            if matches!(self.remaining_timeout(deadline), Some(rem) if rem.is_zero()) {
+                return Err(Self::timeout_err(deadline));
             }
         }
     }
-}
 
-impl Read for TlsReadHalf {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+    // Reads decrypted application plaintext while enforcing either a fixed `batch_deadline`
+    // (`Some`) or the idle window since the last outbound write or completed inbound batch (`None`).
+    // Never calls `core.record_io()` so partial ciphertext, 0-byte TLS records, KeyUpdate, and
+    // mid-batch trickles cannot extend deadlines.
+    fn read_until(&mut self, out: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
         loop {
             if self.eof {
                 return Ok(0);
+            }
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(Self::timeout_err(deadline));
             }
             // Drain any plaintext already decrypted inside rustls before blocking on the socket.
             {
@@ -425,10 +456,7 @@ impl Read for TlsReadHalf {
                         self.eof = true;
                         return Ok(0);
                     }
-                    Ok(n) => {
-                        self.core.record_io();
-                        return Ok(n);
-                    }
+                    Ok(n) => return Ok(n),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     Err(e) => return Err(e),
                 }
@@ -439,9 +467,23 @@ impl Read for TlsReadHalf {
                 return Ok(0);
             }
 
+            if let Some(rem) = self.remaining_timeout(deadline) {
+                if rem.is_zero() {
+                    return Err(Self::timeout_err(deadline));
+                }
+                #[cfg(not(windows))]
+                if self.read_sock.buffer().is_empty() {
+                    let target = Duration::from_millis(ceil_ms(rem));
+                    if self.current_rcvtimeo != Some(target) {
+                        let _ = self.read_sock.get_ref().0.set_read_timeout(Some(target));
+                        self.current_rcvtimeo = Some(target);
+                    }
+                }
+            }
+
             #[cfg(windows)]
             if self.read_sock.buffer().is_empty() {
-                self.wait_readable()?;
+                self.wait_readable(deadline)?;
             }
 
             let raw_empty = match self.read_sock.fill_buf() {
@@ -454,29 +496,22 @@ impl Read for TlsReadHalf {
                         return Ok(0);
                     }
                     // Keep the reader alive across long unidirectional writes (e.g. >15 min
-                    // backups/restores) as long as either direction made progress within the
-                    // socket's idle timeout, shrinking SO_RCVTIMEO to the remaining window.
-                    if let Some(rem) = self.core.remaining_idle_ms()
-                        && rem > 0
-                    {
-                        let _ = self.read_sock.get_ref().0.set_read_timeout(Some(Duration::from_millis(rem)));
-                        self.shortened_timeout = true;
-                        continue;
+                    // backups/restores) when waiting for byte 0 (`deadline == None`) as long as
+                    // outbound writes refreshed `last_io_us`; mid-batch reads use a fixed deadline.
+                    if let Some(rem) = self.remaining_timeout(deadline) {
+                        if !rem.is_zero() {
+                            continue;
+                        }
+                        return Err(Self::timeout_err(deadline));
                     }
                     return Err(e);
                 }
                 Err(e) => return Err(e),
             };
-            #[cfg(not(windows))]
-            if self.shortened_timeout {
-                let _ = self.read_sock.get_ref().0.set_read_timeout(self.core.idle_timeout);
-                self.shortened_timeout = false;
-            }
             if raw_empty {
                 self.eof = true;
                 return Ok(0);
             }
-            self.core.record_io();
             let raw_buf = self.read_sock.buffer();
             let (consumed, got, wants_write, peer_closed) = {
                 let mut conn = self.core.conn.lock().unwrap();
@@ -501,6 +536,16 @@ impl Read for TlsReadHalf {
                 return Err(io::Error::new(ErrorKind::InvalidData, "tls reader made no progress"));
             }
         }
+    }
+
+    fn read_exact_until(&mut self, mut buf: &mut [u8], deadline: Option<Instant>) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.read_until(buf, deadline)? {
+                0 => return Err(io::Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer")),
+                n => buf = &mut buf[n..],
+            }
+        }
+        Ok(())
     }
 }
 
@@ -623,7 +668,7 @@ impl TlsPreAuth {
             conn: Mutex::new(self.conn),
             write_sock: Mutex::new(BufWriter::with_capacity(IO_BUF_SIZE, shared_tcp.clone())),
             base: Instant::now(),
-            last_io_ms: AtomicU64::new(0),
+            last_io_us: AtomicU64::new(0),
             idle_timeout,
         });
         let read = TlsReadHalf {
@@ -633,7 +678,7 @@ impl TlsPreAuth {
             eof: self.eof,
             closed: None,
             #[cfg(not(windows))]
-            shortened_timeout: false,
+            current_rcvtimeo: idle_timeout,
         };
         let write = TlsWriteHalf { core: Arc::clone(&core), ct_buf: Vec::with_capacity(IO_BUF_SIZE + 4096) };
         let reader_shutdown = Arc::clone(&stream);
@@ -1178,7 +1223,28 @@ fn tls_reader_thread(
         if shared.closed.load(Ordering::Acquire) {
             return;
         }
-        if let Err(e) = tr.read_exact(&mut hdr) {
+        let first_n = match tr.read_until(&mut hdr, None) {
+            Ok(0) => {
+                if !shared.closed.load(Ordering::Acquire) {
+                    let _ = res_tx.send((
+                        seq,
+                        Err(Error::Io(io::Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"))),
+                    ));
+                }
+                return;
+            }
+            Ok(n) => n,
+            Err(e) => {
+                if !shared.closed.load(Ordering::Acquire) {
+                    let _ = res_tx.send((seq, Err(Error::Io(e))));
+                }
+                return;
+            }
+        };
+        let batch_deadline = tr.core.idle_timeout.map(|t| Instant::now() + t);
+        if first_n < BATCH_HEADER
+            && let Err(e) = tr.read_exact_until(&mut hdr[first_n..], batch_deadline)
+        {
             if !shared.closed.load(Ordering::Acquire) {
                 let _ = res_tx.send((seq, Err(Error::Io(e))));
             }
@@ -1196,13 +1262,16 @@ fn tls_reader_thread(
         }
         let mut payload = shared.pool.take(enc_len);
         payload.resize(enc_len, 0);
-        if let Err(e) = tr.read_exact(&mut payload) {
+        if let Err(e) = tr.read_exact_until(&mut payload, batch_deadline) {
             shared.pool.put(payload);
             if !shared.closed.load(Ordering::Acquire) {
                 let _ = res_tx.send((seq, Err(Error::Io(e))));
             }
             return;
         }
+        // Only record inbound I/O once a complete batch finishes so partial ciphertext,
+        // 0-byte TLS records, KeyUpdate, and mid-batch trickles cannot extend `idle_timeout`.
+        tr.core.record_io();
         if kind == 0 {
             if res_tx.send((seq, Ok(payload))).is_err() {
                 return;
@@ -2157,5 +2226,145 @@ mod tests {
         assert!(matches!(out, RestoreStreamOutcome::Done));
         assert_eq!(seen, 1);
         drop(peer.join().unwrap());
+    }
+
+    fn raw_client_and_server_session(s_timeout: Duration) -> (TcpStream, Connection, Session) {
+        let srv_seed = Ed25519Seed::generate();
+        let srv_pk = srv_seed.public_key();
+        let scfg = server_tls_config(srv_pk, move |m| Ok(srv_seed.sign(m)));
+        let ccfg = client_tls_config(srv_pk);
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let st = std::thread::spawn(move || {
+            let (tcp, _) = l.accept().unwrap();
+            let mut io = DeadlineTcp::new(tcp, deadline);
+            let mut conn = Connection::Server(ServerConnection::new(scfg).unwrap());
+            while conn.is_handshaking() {
+                conn.complete_io(&mut io).unwrap();
+            }
+            TlsPreAuth::new(io, conn).into_session(Compression::Off, 1, Some(s_timeout)).unwrap()
+        });
+        let ctcp = TcpStream::connect(addr).unwrap();
+        let mut cio = DeadlineTcp::new(ctcp, deadline);
+        let mut cconn =
+            Connection::Client(ClientConnection::new(ccfg, ServerName::try_from("strata.local").unwrap()).unwrap());
+        while cconn.is_handshaking() {
+            cconn.complete_io(&mut cio).unwrap();
+        }
+        let raw_tcp = cio.into_inner().try_clone().unwrap();
+        raw_tcp.set_read_timeout(None).unwrap();
+        raw_tcp.set_write_timeout(None).unwrap();
+        (raw_tcp, cconn, st.join().unwrap())
+    }
+
+    #[test]
+    fn slowloris_trickles_and_key_updates_do_not_extend_idle_timeout() {
+        let idle = Duration::from_millis(200);
+        let step = Duration::from_millis(40);
+        let max_wait = Duration::from_millis(900);
+
+        let mut valid_batch = vec![0u8; BATCH_HEADER];
+        msg::encode(&Msg::ZfsChunk(vec![0x5A; 32]), &mut valid_batch);
+        let raw_len = (valid_batch.len() - BATCH_HEADER) as u32;
+        write_batch_header(&mut valid_batch[..BATCH_HEADER], 0, raw_len, raw_len);
+
+        enum Mode {
+            CiphertextByte,
+            KeyUpdate,
+            HeaderPlaintextByte,
+            PayloadPlaintextByte,
+        }
+
+        for (label, mode) in [
+            ("ciphertext_1byte", Mode::CiphertextByte),
+            ("key_update", Mode::KeyUpdate),
+            ("header_plaintext_1byte", Mode::HeaderPlaintextByte),
+            ("payload_plaintext_1byte", Mode::PayloadPlaintextByte),
+        ] {
+            let (mut ctcp, mut cconn, mut srv) = raw_client_and_server_session(idle);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let batch = valid_batch.clone();
+            let attacker = std::thread::spawn(move || {
+                let flush_tls = |conn: &mut Connection, tcp: &mut TcpStream| -> bool {
+                    let mut ct = Vec::new();
+                    while conn.wants_write() {
+                        if conn.write_tls(&mut ct).is_err() {
+                            return false;
+                        }
+                    }
+                    ct.is_empty() || tcp.write_all(&ct).is_ok()
+                };
+                match mode {
+                    Mode::CiphertextByte => {
+                        cconn.writer().write_all(&batch).unwrap();
+                        let mut ct = Vec::new();
+                        while cconn.wants_write() {
+                            cconn.write_tls(&mut ct).unwrap();
+                        }
+                        for &b in ct.iter().take(25) {
+                            if stop_bg.load(Ordering::Acquire) || ctcp.write_all(&[b]).is_err() {
+                                break;
+                            }
+                            std::thread::sleep(step);
+                        }
+                    }
+                    Mode::KeyUpdate => {
+                        for _ in 0..25 {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if cconn.refresh_traffic_keys().is_err() || !flush_tls(&mut cconn, &mut ctcp) {
+                                break;
+                            }
+                            std::thread::sleep(step);
+                        }
+                    }
+                    Mode::HeaderPlaintextByte => {
+                        for &b in &batch {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if cconn.writer().write_all(&[b]).is_err() || !flush_tls(&mut cconn, &mut ctcp) {
+                                break;
+                            }
+                            std::thread::sleep(step);
+                        }
+                    }
+                    Mode::PayloadPlaintextByte => {
+                        if cconn.writer().write_all(&batch[..BATCH_HEADER]).is_ok() && flush_tls(&mut cconn, &mut ctcp)
+                        {
+                            for &b in &batch[BATCH_HEADER..] {
+                                if stop_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if cconn.writer().write_all(&[b]).is_err() || !flush_tls(&mut cconn, &mut ctcp) {
+                                    break;
+                                }
+                                std::thread::sleep(step);
+                            }
+                        }
+                    }
+                }
+            });
+
+            let t0 = Instant::now();
+            let err = srv.reader.recv().unwrap_err();
+            let elapsed = t0.elapsed();
+            stop.store(true, Ordering::Release);
+            drop(srv);
+            attacker.join().unwrap();
+
+            assert!(
+                matches!(err, Error::Io(ref e) if e.kind() == ErrorKind::TimedOut),
+                "{label}: expected TimedOut, got {err:?} after {elapsed:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(140) && elapsed < max_wait,
+                "{label}: expected timeout near {idle:?}, got {elapsed:?}"
+            );
+        }
     }
 }
