@@ -224,7 +224,7 @@ $dumpbinPath = Resolve-DumpbinPath
 
 $crtForbidden = 'vcruntime.*|ucrtbase.*|api-ms-win-crt-.*'
 $uiForbidden = '^(' + $crtForbidden + ')\.dll$'
-$session0Forbidden = '^(' + $crtForbidden + '|user32|gdi32|shell32)\.dll$'
+$session0Forbidden = '^(' + $crtForbidden + '|user32|gdi32|shell32|ole32|oleaut32)\.dll$'
 $winreForbidden = '^(' + $crtForbidden + '|ole32|oleaut32|userenv|crypt32|setupapi|vssapi|virtdisk|user32|gdi32|shell32|rpcrt4)\.dll$'
 
 Assert-DllImports -DumpbinPath $dumpbinPath -ExePath $svcExe -ForbiddenPattern $session0Forbidden -ProfileName 'Session-0 static'

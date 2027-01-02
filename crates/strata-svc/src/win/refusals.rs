@@ -22,14 +22,11 @@ use windows_sys::Win32::Storage::IscsiDisc::{
     IOCTL_SCSI_PASS_THROUGH_DIRECT, SCSI_IOCTL_DATA_IN, SCSI_PASS_THROUGH_DIRECT,
 };
 use windows_sys::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
-    RPC_C_IMP_LEVEL_IMPERSONATE,
+    CLSCTX_INPROC_SERVER, EOAC_NONE, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows_sys::Win32::System::Ioctl::{STORAGE_ADAPTER_DESCRIPTOR, StorageAdapterProperty};
 use windows_sys::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
-use windows_sys::Win32::System::Variant::{
-    VARIANT, VT_BSTR, VT_I2, VT_I4, VT_INT, VT_UI1, VT_UI2, VT_UI4, VT_UINT, VariantClear, VariantInit,
-};
+use windows_sys::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I2, VT_I4, VT_INT, VT_UI1, VT_UI2, VT_UI4, VT_UINT};
 use windows_sys::Win32::System::Wmi::{
     WBEM_E_INVALID_NAMESPACE, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_FALSE, WBEM_S_TIMEDOUT,
     WbemLocator,
@@ -45,8 +42,8 @@ use strata_disk::win::raw_io::read_aligned;
 use crate::config::normalize_volume;
 use crate::opal_parse::parse_level0_discovery;
 use crate::win::{
-    BStr, ComGuard, ComPtr, FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, device_io_control, format_hresult,
-    open_device, win32_io_error,
+    BStr, ComGuard, ComPtr, FILE_SHARE_ALL, OwnedHandle, PageAlignedBuf, device_io_control, format_hresult, ole32,
+    oleaut32, open_device, win32_io_error,
 };
 
 const FVE_SIGNATURE: &[u8; 8] = b"-FVE-FS-";
@@ -195,13 +192,14 @@ const _: () = {
 struct OwnedVariant(VARIANT);
 
 impl OwnedVariant {
-    fn new() -> Self {
+    fn new() -> anyhow::Result<Self> {
+        let api = oleaut32()?;
         let mut var = VARIANT::default();
         // SAFETY: `var` is a valid writable `VARIANT` storage slot.
         unsafe {
-            VariantInit(&mut var);
+            (api.variant_init)(&mut var);
         }
-        Self(var)
+        Ok(Self(var))
     }
 
     fn as_mut_ptr(&mut self) -> *mut VARIANT {
@@ -242,9 +240,11 @@ impl OwnedVariant {
 
 impl Drop for OwnedVariant {
     fn drop(&mut self) {
-        // SAFETY: `self.0` was initialized via `VariantInit` and is cleared exactly once.
-        unsafe {
-            VariantClear(&mut self.0);
+        if let Ok(api) = oleaut32() {
+            // SAFETY: `self.0` was initialized via `VariantInit` and is cleared exactly once.
+            unsafe {
+                (api.variant_clear)(&mut self.0);
+            }
         }
     }
 }
@@ -334,9 +334,10 @@ fn query_adapter_alignment(disk_handle: &OwnedHandle) -> usize {
 ///
 /// `proxy` must be a valid non-null COM `IUnknown`-derived proxy pointer.
 unsafe fn set_wmi_proxy_blanket(proxy: *mut c_void, label: &str) -> anyhow::Result<()> {
+    let api = ole32()?;
     // SAFETY: Caller guarantees `proxy` is a valid WMI COM proxy; pkt-privacy impersonation is required by WMI.
     let hr = unsafe {
-        CoSetProxyBlanket(
+        (api.co_set_proxy_blanket)(
             proxy,
             RPC_C_AUTHN_WINNT,
             RPC_C_AUTHZ_NONE,
@@ -362,11 +363,18 @@ struct WmiBitLockerSession {
 impl WmiBitLockerSession {
     fn connect() -> anyhow::Result<Self> {
         let com = ComGuard::init()?;
+        let api = ole32()?;
 
         let mut raw_locator: *mut c_void = null_mut();
         // SAFETY: COM is initialized on this thread; `WbemLocator` and `IID_IWBEM_LOCATOR` are valid GUIDs.
         let hr = unsafe {
-            CoCreateInstance(&WbemLocator, null_mut(), CLSCTX_INPROC_SERVER, &IID_IWBEM_LOCATOR, &mut raw_locator)
+            (api.co_create_instance)(
+                &WbemLocator,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IWBEM_LOCATOR,
+                &mut raw_locator,
+            )
         };
         if hr < 0 {
             bail!("CoCreateInstance(CLSID_WbemLocator) failed: {}", format_hresult(hr));
@@ -525,7 +533,7 @@ impl WmiBitLockerSession {
 ///
 /// `prop` must point to a valid NUL-terminated UTF-16 WMI property name.
 unsafe fn wmi_get(obj: &ComPtr<IWbemClassObject>, prop: PCWSTR, label: &str) -> anyhow::Result<OwnedVariant> {
-    let mut var = OwnedVariant::new();
+    let mut var = OwnedVariant::new()?;
     // SAFETY: `obj` is valid, caller guarantees `prop` is NUL-terminated UTF-16, and `var` is initialized.
     let hr = unsafe {
         let vtbl = (*obj.as_raw()).vtbl;

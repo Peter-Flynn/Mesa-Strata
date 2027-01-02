@@ -1,10 +1,11 @@
 //! Shared Win32 RAII primitives, COM/privilege initialization, and I/O priority helpers.
 //!
 //! All static imports stay strictly within `kernel32.dll`, `ntdll.dll`, `advapi32.dll`,
-//! `crypt32.dll`, `userenv.dll`, `ole32.dll`, `oleaut32.dll`, and `virtdisk.dll` (with
+//! `crypt32.dll`, `userenv.dll`, and `virtdisk.dll` (with `ole32.dll`, `oleaut32.dll`,
 //! `vssapi.dll`, `NtQueryInformationThread`, and `NtSetInformationThread` resolved dynamically)
-//! so `strata-svc.exe` and `strata-cli.exe` carry zero static imports of `user32.dll`,
-//! `gdi32.dll`, or `shell32.dll` (required for Session-0 AppContainer).
+//! so `strata-svc.exe` and `strata-cli.exe` carry zero static or transitive imports of
+//! `user32.dll`, `gdi32.dll`, or `shell32.dll` (`ole32.dll` transitively imports `user32.dll`
+//! and `gdi32.dll`, whose `DllMain` fails with `0xC0000142` inside a Session-0 AppContainer).
 
 pub mod appcontainer;
 pub mod cbt;
@@ -41,10 +42,8 @@ use std::mem::{size_of, size_of_val};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
 
-use anyhow::{Context, bail};
-use windows_sys::Win32::Foundation::{
-    HANDLE, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
-};
+use anyhow::{Context, anyhow, bail};
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, LocalFree, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -53,14 +52,16 @@ use windows_sys::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize, EOAC_DYNAMIC_CLOAKING,
-    RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
+    COINIT_MULTITHREADED, EOAC_DYNAMIC_CLOAKING, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
-use windows_sys::core::{BSTR, GUID, HRESULT, w};
+use windows_sys::Win32::System::Variant::VARIANT;
+use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
 
 // NT `THREADINFOCLASS::ThreadIoPriority` (0x16), `IO_PRIORITY_HINT::IoPriorityLow`, and
 // `winbase.h` `THREAD_PRIORITY_ERROR_RETURN` (`MAXLONG`).
@@ -130,13 +131,114 @@ impl<T> Drop for ComPtr<T> {
     }
 }
 
+type CoInitializeExFn = unsafe extern "system" fn(*const c_void, u32) -> HRESULT;
+type CoUninitializeFn = unsafe extern "system" fn();
+type CoInitializeSecurityFn = unsafe extern "system" fn(
+    *const c_void,
+    i32,
+    *const c_void,
+    *const c_void,
+    u32,
+    u32,
+    *const c_void,
+    u32,
+    *const c_void,
+) -> HRESULT;
+type CoCreateInstanceFn =
+    unsafe extern "system" fn(*const GUID, *mut c_void, u32, *const GUID, *mut *mut c_void) -> HRESULT;
+type CoSetProxyBlanketFn =
+    unsafe extern "system" fn(*mut c_void, u32, u32, PCWSTR, u32, u32, *const c_void, u32) -> HRESULT;
+
+pub(crate) struct Ole32Api {
+    pub co_initialize_ex: CoInitializeExFn,
+    pub co_uninitialize: CoUninitializeFn,
+    pub co_initialize_security: CoInitializeSecurityFn,
+    pub co_create_instance: CoCreateInstanceFn,
+    pub co_set_proxy_blanket: CoSetProxyBlanketFn,
+}
+
+type SysAllocStringFn = unsafe extern "system" fn(*const u16) -> BSTR;
+type SysFreeStringFn = unsafe extern "system" fn(BSTR);
+type VariantInitFn = unsafe extern "system" fn(*mut VARIANT);
+type VariantClearFn = unsafe extern "system" fn(*mut VARIANT) -> HRESULT;
+
+pub(crate) struct OleAut32Api {
+    pub sys_alloc_string: SysAllocStringFn,
+    pub sys_free_string: SysFreeStringFn,
+    pub variant_init: VariantInitFn,
+    pub variant_clear: VariantClearFn,
+}
+
+fn load_system32_dll(name_w: PCWSTR, label: &str) -> Result<HMODULE, String> {
+    // SAFETY: `name_w` is a NUL-terminated static UTF-16 DLL name; module stays loaded for process
+    // lifetime so resolved function pointers in `OnceLock` remain valid.
+    let module = unsafe { LoadLibraryExW(name_w, null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
+        return Err(format!("LoadLibraryExW({label}) failed: {}", last_os_error()));
+    }
+    Ok(module)
+}
+
+/// # Safety
+///
+/// `module` must be a loaded DLL handle that stays loaded for `'static`, and `T` must be a
+/// `Copy` `extern "system" fn` pointer whose ABI matches the exported symbol `symbol`.
+unsafe fn resolve_dll_proc<T: Copy>(module: HMODULE, dll: &str, symbol: &CStr) -> Result<T, String> {
+    // SAFETY: `module` is valid and `symbol` is NUL-terminated ASCII.
+    let raw = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) }
+        .ok_or_else(|| format!("GetProcAddress({dll}, {}) failed: {}", symbol.to_string_lossy(), last_os_error()))?;
+    // SAFETY: Caller guarantees `T` matches the exact Win32 ABI of `symbol`.
+    Ok(unsafe { std::mem::transmute_copy(&raw) })
+}
+
+static OLE32_API: OnceLock<Result<Ole32Api, String>> = OnceLock::new();
+static OLEAUT32_API: OnceLock<Result<OleAut32Api, String>> = OnceLock::new();
+
+pub(crate) fn ole32() -> anyhow::Result<&'static Ole32Api> {
+    OLE32_API
+        .get_or_init(|| {
+            let m = load_system32_dll(w!("ole32.dll"), "ole32.dll")?;
+            // SAFETY: Each symbol matches the documented `ole32.dll` Win32 COM ABI signature.
+            unsafe {
+                Ok(Ole32Api {
+                    co_initialize_ex: resolve_dll_proc(m, "ole32.dll", c"CoInitializeEx")?,
+                    co_uninitialize: resolve_dll_proc(m, "ole32.dll", c"CoUninitialize")?,
+                    co_initialize_security: resolve_dll_proc(m, "ole32.dll", c"CoInitializeSecurity")?,
+                    co_create_instance: resolve_dll_proc(m, "ole32.dll", c"CoCreateInstance")?,
+                    co_set_proxy_blanket: resolve_dll_proc(m, "ole32.dll", c"CoSetProxyBlanket")?,
+                })
+            }
+        })
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))
+}
+
+pub(crate) fn oleaut32() -> anyhow::Result<&'static OleAut32Api> {
+    OLEAUT32_API
+        .get_or_init(|| {
+            let m = load_system32_dll(w!("oleaut32.dll"), "oleaut32.dll")?;
+            // SAFETY: Each symbol matches the documented `oleaut32.dll` Win32 Automation ABI signature.
+            unsafe {
+                Ok(OleAut32Api {
+                    sys_alloc_string: resolve_dll_proc(m, "oleaut32.dll", c"SysAllocString")?,
+                    sys_free_string: resolve_dll_proc(m, "oleaut32.dll", c"SysFreeString")?,
+                    variant_init: resolve_dll_proc(m, "oleaut32.dll", c"VariantInit")?,
+                    variant_clear: resolve_dll_proc(m, "oleaut32.dll", c"VariantClear")?,
+                })
+            }
+        })
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))
+}
+
 pub struct BStr(BSTR);
 
 impl BStr {
     pub fn new(s: &str) -> anyhow::Result<Self> {
+        let api = oleaut32()?;
         let wide = to_wide(s);
-        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
-        let raw = unsafe { SysAllocString(wide.as_ptr()) };
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string and `api` resolved `SysAllocString`.
+        let raw = unsafe { (api.sys_alloc_string)(wide.as_ptr()) };
         if raw.is_null() {
             bail!("SysAllocString failed (out of memory)");
         }
@@ -150,10 +252,12 @@ impl BStr {
 
 impl Drop for BStr {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.0.is_null()
+            && let Some(Ok(api)) = OLEAUT32_API.get()
+        {
             // SAFETY: `self.0` was allocated by `SysAllocString` and is freed exactly once.
             unsafe {
-                SysFreeString(self.0);
+                (api.sys_free_string)(self.0);
             }
         }
     }
@@ -266,11 +370,11 @@ pub fn enable_privileges() -> anyhow::Result<()> {
 
 static COM_SECURITY_INIT: OnceLock<Result<(), HRESULT>> = OnceLock::new();
 
-fn init_com_security() -> anyhow::Result<()> {
+fn init_com_security(api: &Ole32Api) -> anyhow::Result<()> {
     let res = *COM_SECURITY_INIT.get_or_init(|| {
         // SAFETY: Standard process-wide COM security setup with default server auth and dynamic cloaking.
         let hr = unsafe {
-            CoInitializeSecurity(
+            (api.co_initialize_security)(
                 null_mut(),
                 -1,
                 null(),
@@ -296,8 +400,9 @@ pub struct ComGuard {
 
 impl ComGuard {
     pub fn init() -> anyhow::Result<Self> {
+        let api = ole32()?;
         // SAFETY: Initializing COM in MTA mode on the current thread with reserved pointer null.
-        let hr = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
+        let hr = unsafe { (api.co_initialize_ex)(null(), COINIT_MULTITHREADED as u32) };
         let should_uninit = match hr {
             S_OK | S_FALSE => true,
             // Thread already initialized COM in another apartment; Microsoft forbids calling CoUninitialize.
@@ -308,17 +413,19 @@ impl ComGuard {
             _ => true,
         };
         let guard = Self { should_uninit, _not_send: PhantomData };
-        init_com_security()?;
+        init_com_security(api)?;
         Ok(guard)
     }
 }
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        if self.should_uninit {
+        if self.should_uninit
+            && let Some(Ok(api)) = OLE32_API.get()
+        {
             // SAFETY: Matches the successful `CoInitializeEx` call on this thread.
             unsafe {
-                CoUninitialize();
+                (api.co_uninitialize)();
             }
         }
     }
