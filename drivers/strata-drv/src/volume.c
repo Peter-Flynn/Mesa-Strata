@@ -443,7 +443,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
         StrataLockVolumeState(Vol);
         tornDown = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&Vol->ActiveState);
         if (tornDown != NULL) {
-            WritePointerRelease(&Vol->ActiveState, NULL);
+            (VOID) InterlockedExchangePointer(&Vol->ActiveState, NULL);
             Vol->OwnerFile = NULL;
             Vol->PersistedOnBoot = FALSE;
             WriteRelease(&Vol->UntrackedWriteObserved, 1);
@@ -713,7 +713,7 @@ _Use_decl_annotations_ VOID StrataEvtSelfManagedIoCleanup(WDFDEVICE Device)
     WriteRelease(&vol->TrackingEligible, -1);
     WriteRelease(&vol->ShutdownPersisted, 0);
     STRATA_BITMAP_STATE *oldState = (STRATA_BITMAP_STATE *)ReadPointerAcquire(&vol->ActiveState);
-    WritePointerRelease(&vol->ActiveState, NULL);
+    (VOID) InterlockedExchangePointer(&vol->ActiveState, NULL);
     if (vol->TeardownRundown != NULL && !vol->TeardownDrained) {
         vol->TeardownDrained = TRUE;
         ExWaitForRundownProtectionReleaseCacheAware(vol->TeardownRundown);

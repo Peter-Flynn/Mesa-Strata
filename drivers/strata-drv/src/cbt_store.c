@@ -210,7 +210,12 @@ _Use_decl_annotations_ void StrataSha256Final(STRATA_SHA256_CTX *Ctx,
     StrataSha256Transform(Ctx->State, Ctx->Block);
 
     for (STRATA_U32 i = 0u; i < 8u; i++) {
-        StrataStoreBe32(OutDigest + ((STRATA_U64)i * 4ULL), Ctx->State[i]);
+        STRATA_U32 v = Ctx->State[i];
+        STRATA_U32 base = i * 4u;
+        OutDigest[base + 0u] = (STRATA_U8)((v >> 24u) & 0xFFu);
+        OutDigest[base + 1u] = (STRATA_U8)((v >> 16u) & 0xFFu);
+        OutDigest[base + 2u] = (STRATA_U8)((v >> 8u) & 0xFFu);
+        OutDigest[base + 3u] = (STRATA_U8)(v & 0xFFu);
     }
 
     Ctx->BlockLen = 0u;

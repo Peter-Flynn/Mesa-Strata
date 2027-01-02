@@ -186,7 +186,6 @@ _Releases_lock_(Vol->StateLock) STRATA_INLINE VOID
 StrataUnlockVolumeState(_Inout_ PSTRATA_VOLUME_CTX Vol)
 {
     (VOID) KeReleaseMutex(&Vol->StateLock, FALSE);
-    _Analysis_assume_lock_released_(Vol->StateLock);
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL) _Acquires_lock_(Vol->ReconcileLock) STRATA_INLINE VOID
@@ -201,7 +200,6 @@ _Releases_lock_(Vol->ReconcileLock) STRATA_INLINE VOID
 StrataUnlockReconcile(_Inout_ PSTRATA_VOLUME_CTX Vol)
 {
     (VOID) KeReleaseMutex(&Vol->ReconcileLock, FALSE);
-    _Analysis_assume_lock_released_(Vol->ReconcileLock);
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE BOOLEAN

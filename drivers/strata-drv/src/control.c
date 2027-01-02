@@ -50,7 +50,7 @@ _Use_decl_annotations_ NTSTATUS StrataCreateControlDevice(WDFDRIVER Driver)
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttr, STRATA_CONTROL_FILE_CTX);
     WdfDeviceInitSetFileObjectConfig(devInit, &fileCfg, &fileAttr);
     WdfControlDeviceInitSetShutdownNotification(devInit, StrataEvtControlShutdown,
-                                                WdfDeviceShutdownLastChance);
+                                                WdfDeviceLastChanceShutdown);
 
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);

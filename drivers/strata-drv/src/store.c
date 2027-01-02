@@ -144,7 +144,6 @@ _Releases_lock_(g_Store.Lock) STRATA_INLINE VOID
 StrataUnlockStore(VOID)
 {
     (VOID) KeReleaseMutex(&g_Store.Lock, FALSE);
-    _Analysis_assume_lock_released_(g_Store.Lock);
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL) STRATA_INLINE BOOLEAN
@@ -270,6 +269,8 @@ StrataStoreIsBindingVpbIntact(_In_ const STRATA_STORE_BINDING *Binding)
 
     KIRQL vpbIrql = PASSIVE_LEVEL;
     IoAcquireVpbSpinLock(&vpbIrql);
+    /* WDK IoAcquireVpbSpinLock synchronizes DEVICE_OBJECT.Vpb for raw-mount detection. */
+#pragma warning(suppress : 28175)
     PVPB devVpb = Binding->FileObject->DeviceObject->Vpb;
     BOOLEAN intact = FALSE;
     if (devVpb == NULL || (devVpb->Flags & VPB_MOUNTED) == 0) {
@@ -404,7 +405,7 @@ StrataStoreFreePendingLocked(VOID)
  * notification unregistration to finish before releasing pool/IRP/MDL memory.
  */
 _IRQL_requires_(PASSIVE_LEVEL) static VOID
-StrataStoreRetireBinding(_In_ _Post_invalid_ PSTRATA_STORE_BINDING Binding)
+StrataStoreRetireBinding(_In_ __drv_freesMem(Mem) PSTRATA_STORE_BINDING Binding)
 {
     PDEVICE_OBJECT dev = Binding->DeviceObject;
     HANDLE handle = Binding->FileHandle;
@@ -1008,6 +1009,8 @@ StrataStoreIsVpbUnmountedOrRaw(_In_ PFILE_OBJECT FileObj, _Out_ PVPB *OutBoundVp
     IoAcquireVpbSpinLock(&vpbIrql);
     PVPB vpbs[2];
     vpbs[0] = FileObj->Vpb;
+    /* WDK IoAcquireVpbSpinLock synchronizes DEVICE_OBJECT.Vpb for \FileSystem\RAW verification. */
+#pragma warning(suppress : 28175)
     vpbs[1] = (FileObj->DeviceObject != NULL) ? FileObj->DeviceObject->Vpb : NULL;
     for (ULONG i = 0u; i < 2u; i++) {
         PVPB vpb = vpbs[i];
@@ -1034,8 +1037,21 @@ StrataStoreIsVpbUnmountedOrRaw(_In_ PFILE_OBJECT FileObj, _Out_ PVPB *OutBoundVp
         if (vpbDevs[i] != NULL) {
             if (ok) {
                 PDRIVER_OBJECT fsDrv = vpbDevs[i]->DriverObject;
-                if (fsDrv == NULL || !RtlEqualUnicodeString(&fsDrv->DriverName, &rawFsName, TRUE)) {
+                if (fsDrv == NULL) {
                     ok = FALSE;
+                } else {
+                    union {
+                        OBJECT_NAME_INFORMATION Info;
+                        UCHAR Raw[256];
+                    } nameBuf;
+                    ULONG retLen = 0u;
+                    RtlZeroMemory(&nameBuf, sizeof(nameBuf));
+                    NTSTATUS nameSt =
+                        ObQueryNameString(fsDrv, &nameBuf.Info, sizeof(nameBuf), &retLen);
+                    if (!NT_SUCCESS(nameSt) ||
+                        !RtlEqualUnicodeString(&nameBuf.Info.Name, &rawFsName, TRUE)) {
+                        ok = FALSE;
+                    }
                 }
             }
             ObDereferenceObject(vpbDevs[i]);
@@ -1154,8 +1170,21 @@ StrataStoreVerifyPartitionDevice(_In_ PDEVICE_OBJECT DevObj, _In_ PFILE_OBJECT F
         return IsStage2 ? STATUS_DEVICE_REMOVED : STATUS_INVALID_PARAMETER;
     }
 
-    if ((DevObj->Flags & DO_DIRECT_IO) == 0u || DevObj->StackSize <= 0 ||
-        (DevObj->SectorSize != 0u && (STRATA_STORE_PAGE_SIZE % DevObj->SectorSize) != 0u)) {
+    if ((DevObj->Flags & DO_DIRECT_IO) == 0u || DevObj->StackSize <= 0) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    union {
+        DISK_GEOMETRY_EX Ex;
+        UCHAR Raw[256];
+    } geom;
+    RtlZeroMemory(&geom, sizeof(geom));
+    status = StrataStoreSendIoctlRaw(DevObj, FileObj, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, NULL, 0u,
+                                     &geom, sizeof(geom), &bytes);
+    if ((!NT_SUCCESS(status) && status != STATUS_BUFFER_OVERFLOW) ||
+        bytes < RTL_SIZEOF_THROUGH_FIELD(DISK_GEOMETRY_EX, Geometry) ||
+        geom.Ex.Geometry.BytesPerSector == 0u ||
+        (STRATA_STORE_PAGE_SIZE % geom.Ex.Geometry.BytesPerSector) != 0u) {
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -1355,6 +1384,7 @@ StrataStorePrepareBinding(_In_reads_bytes_(16) const UCHAR TargetGuid[16],
         StrataStoreReleaseRawHandles(matchedDev, matchedHandle, matchedFile);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(binding, sizeof(*binding));
 
     InitializeListHead(&binding->ListEntry);
     binding->BindGen = (ULONG64)InterlockedIncrement64(&g_Store.NextBindGen);

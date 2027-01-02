@@ -20,13 +20,13 @@ Prerequisites: Visual Studio 2022+ with C++ desktop/driver toolsets and Windows 
 # 1. Build Release|x64 with /W4 /WX /KERNEL /guard:cf /Qspectre /analyze + /CETCOMPAT /INTEGRITYCHECK
 msbuild strata_drv.vcxproj /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=true
 
-# 2. Validate Desktop primitive Volume UpperFilter INF (DIRID 13)
-infverif /v /d strata_drv.inf
+# 2. Validate Desktop primitive Volume UpperFilter INF (DIRID 13; WDK 10.0.26100 removed /d —
+#    /h validates WHQL Desktop drivers, while /w Universal rejects class UpperFilters as expected)
+infverif /v /h /stampinf strata_drv.inf
+infverif /v /h x64\Release\strata_drv\strata_drv.inf
 
-# 3. Static Driver Verifier (SDV)
-msbuild strata_drv.vcxproj /t:sdv /p:Inputs="/check:*" /p:Configuration=Release /p:Platform=x64
-
-# 4. CodeQL Windows Driver queries (must-fix + recommended suites)
+# 3. CodeQL Windows Driver queries (recommended suite; Static Driver Verifier was retired by
+#    Microsoft in WDK 10.0.26100 / VS 2022+ and superseded by /analyze + CodeQL)
 codeql database create strata_drv_db --language=cpp --command="msbuild strata_drv.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:RunCodeAnalysis=false"
 codeql database analyze strata_drv_db microsoft/windows-drivers:windows-driver-suites/recommended.qls --format=sarif-latest --output=strata_drv.sarif
 ```
