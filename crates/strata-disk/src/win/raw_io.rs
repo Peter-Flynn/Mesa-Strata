@@ -152,7 +152,8 @@ pub const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
 // Windows `winnt.h` `FILE_PERSISTENT_ACLS` volume attribute flag.
 const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
-// Windows `winnt.h` `NtLoadKeyEx` process-private application-hive flags.
+// Windows `winnt.h` `NtLoadKeyEx` / `NtUnloadKey2` flags.
+const REG_FORCE_UNLOAD: u32 = 0x0000_0001;
 const REG_APP_HIVE: u32 = 0x0000_0010;
 const REG_PROCESS_PRIVATE: u32 = 0x0000_0020;
 const REG_HIVE_NO_RM: u32 = 0x0000_0100;
@@ -172,8 +173,8 @@ struct ObjectAttributes {
     security_quality_of_service: *const c_void,
 }
 
-// SAFETY: `NtCreateFile`, `NtSetInformationFile`, and `NtLoadKeyEx` are standard `ntdll.dll`
-// exports matching the Windows WDK/NT ABI signatures.
+// SAFETY: `NtCreateFile`, `NtSetInformationFile`, `NtLoadKeyEx`, and `NtUnloadKey2` are standard
+// `ntdll.dll` exports matching the Windows WDK/NT ABI signatures.
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtCreateFile(
@@ -206,6 +207,7 @@ unsafe extern "system" {
         root_handle: *mut HANDLE,
         io_status: *mut IO_STATUS_BLOCK,
     ) -> NTSTATUS;
+    fn NtUnloadKey2(target_key: *const ObjectAttributes, flags: u32) -> NTSTATUS;
 }
 
 pub struct OwnedHandle(HANDLE);
@@ -558,6 +560,84 @@ pub(crate) fn nt_load_private_app_hive(
     let root_key = unsafe { OwnedRegKey::from_raw(root_raw.cast()) }
         .with_context(|| format!("NtLoadKeyEx({hive_file_path}) succeeded with null root handle"))?;
     Ok((root_key, unload_event))
+}
+
+// Mounts a multi-SD system hive (e.g. offline `SYSTEM`) under a randomized `\Registry\Machine\`
+// subkey with `REG_HIVE_NO_RM` (Windows `CmLoadAppKey` rejects real `SYSTEM` hives under
+// `REG_APP_HIVE` with `STATUS_REGISTRY_CORRUPT`).
+pub(crate) fn nt_load_hklm_hive_no_rm(hive_file_path: &str) -> anyhow::Result<String> {
+    let guid_bytes = new_guid_v4().context("generating GUID for offline HKLM hive mount point")?;
+    let subkey_name = format!("StrataPostRestore_{}", format_guid(&guid_bytes));
+    let target_nt = format!(r"\Registry\Machine\{subkey_name}");
+    let source_nt = format!(r"\??\{}", hive_file_path.strip_prefix(r"\\?\").unwrap_or(hive_file_path));
+
+    let (mut target_w, target_len, target_max) = encode_nt_wide_len(&target_nt, "offline HKLM target key path")?;
+    let (mut source_w, source_len, source_max) = encode_nt_wide_len(&source_nt, "offline HKLM source file path")?;
+
+    let target_us = UNICODE_STRING { Length: target_len, MaximumLength: target_max, Buffer: target_w.as_mut_ptr() };
+    let source_us = UNICODE_STRING { Length: source_len, MaximumLength: source_max, Buffer: source_w.as_mut_ptr() };
+    let target_oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: null_mut(),
+        object_name: &raw const target_us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null(),
+        security_quality_of_service: null(),
+    };
+    let source_oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: null_mut(),
+        object_name: &raw const source_us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null(),
+        security_quality_of_service: null(),
+    };
+
+    // SAFETY: `target_oa` and `source_oa` reference live `UNICODE_STRING` buffers for the duration
+    // of the call; non-`REG_APP_HIVE` `NtLoadKeyEx` requires null `event`/`root_handle`.
+    let status = unsafe {
+        NtLoadKeyEx(
+            &raw const target_oa,
+            &raw const source_oa,
+            REG_HIVE_NO_RM,
+            null_mut(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        // SAFETY: `RtlNtStatusToDosError` is a pure status-code lookup in `ntdll.dll`.
+        let win32 = unsafe { RtlNtStatusToDosError(status) };
+        return Err(win32_io_error(win32)).with_context(|| {
+            format!("NtLoadKeyEx(HKLM REG_HIVE_NO_RM, {hive_file_path}, status=0x{:08X})", status as u32)
+        });
+    }
+    Ok(subkey_name)
+}
+
+pub(crate) fn nt_unload_hklm_hive_force(subkey_name: &str) -> anyhow::Result<()> {
+    let target_nt = format!(r"\Registry\Machine\{subkey_name}");
+    let (mut target_w, target_len, target_max) = encode_nt_wide_len(&target_nt, "offline HKLM unload key path")?;
+    let target_us = UNICODE_STRING { Length: target_len, MaximumLength: target_max, Buffer: target_w.as_mut_ptr() };
+    let target_oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: null_mut(),
+        object_name: &raw const target_us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null(),
+        security_quality_of_service: null(),
+    };
+    // SAFETY: `target_oa` references a live `UNICODE_STRING` buffer for the duration of `NtUnloadKey2`.
+    let status = unsafe { NtUnloadKey2(&raw const target_oa, REG_FORCE_UNLOAD) };
+    if status < 0 {
+        // SAFETY: `RtlNtStatusToDosError` is a pure status-code lookup in `ntdll.dll`.
+        let win32 = unsafe { RtlNtStatusToDosError(status) };
+        return Err(win32_io_error(win32))
+            .with_context(|| format!("NtUnloadKey2({target_nt}, REG_FORCE_UNLOAD, status=0x{:08X})", status as u32));
+    }
+    Ok(())
 }
 
 pub struct FindHandle(HANDLE);

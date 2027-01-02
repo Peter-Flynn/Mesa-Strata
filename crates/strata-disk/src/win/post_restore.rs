@@ -3,9 +3,10 @@
 //! Non-mutating Windows post-restore OS boot repair: verifies OS + ESP/boot partitions, clears
 //! `DISK_ATTRIBUTE_OFFLINE` on offline OS target disks, locates the restored volumes strictly by
 //! `(target_disk_number, starting_offset)`, clears `MountedDevices` inside the restored offline
-//! `SYSTEM` registry hive via a process-private `NtLoadKeyEx` app hive, and runs native
-//! `bcdboot.exe` using temporary unused drive letters so any untouched original disk is never
-//! modified.
+//! `SYSTEM` registry hive via `NtLoadKeyEx(REG_HIVE_NO_RM)` + `NtUnloadKey2(REG_FORCE_UNLOAD)`,
+//! scans offline `BCD`/`BCD-Template` hives via process-private `NtLoadKeyEx` app hives, and runs
+//! native `bcdboot.exe` using temporary unused drive letters so any untouched original disk is
+//! never modified.
 
 use std::collections::BTreeSet;
 use std::mem::size_of;
@@ -30,8 +31,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES};
 use windows_sys::Win32::System::Registry::{
-    HKEY, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_LINK, REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW,
-    RegFlushKey, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_LINK, REG_OPTION_BACKUP_RESTORE,
+    REG_OPTION_OPEN_LINK, RegDeleteValueW, RegEnumValueW, RegFlushKey, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -49,9 +50,9 @@ use crate::win::probe::{VolumeOnDisk, enumerate_volumes_on_disk, query_volume_mo
 use crate::win::raw_io::{
     DaclPolicy, FILE_SHARE_ALL, FindHandle, OwnedHandle, OwnedRegKey, RegQueryError, clear_readonly_on_handle,
     device_io_control, enable_privilege, final_path_by_handle, from_wide, is_compact_os_wof_reparse, last_os_error,
-    last_win32_error, mark_handle_for_deletion, nt_load_private_app_hive, open_device, open_existing_raw,
-    open_process_token, system32_exe, to_wide, verify_handle_admin_owner, verify_handle_no_untrusted_dacl_mask,
-    volume_has_persistent_acls, win32_io_error,
+    last_win32_error, mark_handle_for_deletion, nt_load_hklm_hive_no_rm, nt_load_private_app_hive,
+    nt_unload_hklm_hive_force, open_device, open_existing_raw, open_process_token, system32_exe, to_wide,
+    verify_handle_admin_owner, verify_handle_no_untrusted_dacl_mask, volume_has_persistent_acls, win32_io_error,
 };
 
 const VOLUME_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -702,8 +703,10 @@ struct PrivateAppHive {
 
 impl PrivateAppHive {
     fn load(hive_file_path: &str, read_only: bool) -> anyhow::Result<Self> {
-        let desired_access = if read_only { KEY_READ } else { KEY_READ | KEY_SET_VALUE };
-        let (root, unload_event) = nt_load_private_app_hive(hive_file_path, desired_access, read_only)?;
+        // `PrivateAppHive` is used for `BCD` / `BCD-Template` scanning and log-replay flush only;
+        // real `BCD` hives restrict `KEY_SET_VALUE` to `SYSTEM`, while `KEY_READ` without
+        // `REG_APP_HIVE_OPEN_READ_ONLY` still replays `.LOG*` companions and permits `RegFlushKey`.
+        let (root, unload_event) = nt_load_private_app_hive(hive_file_path, KEY_READ, read_only)?;
         Ok(Self { root: Some(root), unload_event, hive_path: hive_file_path.to_string(), read_only })
     }
 
@@ -732,7 +735,7 @@ impl PrivateAppHive {
     fn unload(mut self, flush: bool) -> anyhow::Result<()> {
         if let Some(root) = self.root.take() {
             let flush_res = if flush && !self.read_only {
-                // SAFETY: `root` is an open writable app-hive root handle.
+                // SAFETY: `root` is an open root handle on a writable app hive.
                 let rc = unsafe { RegFlushKey(root.as_raw()) };
                 if rc == ERROR_SUCCESS {
                     Ok(())
@@ -759,6 +762,91 @@ impl Drop for PrivateAppHive {
             drop(root);
             if let Err(err) = self.wait_unloaded() {
                 log::warn!("private app hive {:?} unload cleanup failed: {err:#}", self.hive_path);
+            }
+        }
+    }
+}
+
+struct OfflineHklmHive {
+    subkey_name: String,
+    root: Option<OwnedRegKey>,
+    hive_path: String,
+    loaded: bool,
+}
+
+impl OfflineHklmHive {
+    fn load(hive_file_path: &str) -> anyhow::Result<Self> {
+        let subkey_name = nt_load_hklm_hive_no_rm(hive_file_path)?;
+        let mut guard = Self { subkey_name, root: None, hive_path: hive_file_path.to_string(), loaded: true };
+        let subkey_w = to_wide(&guard.subkey_name);
+        let mut raw: HKEY = null_mut();
+        // SAFETY: `HKEY_LOCAL_MACHINE` is a predefined root handle, `subkey_w` is NUL-terminated
+        // UTF-16, and `raw` is writable.
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey_w.as_ptr(),
+                REG_OPTION_OPEN_LINK | REG_OPTION_BACKUP_RESTORE,
+                KEY_READ | KEY_SET_VALUE,
+                &mut raw,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(win32_io_error(rc))
+                .with_context(|| format!("RegOpenKeyExW(HKLM\\{} for {:?})", guard.subkey_name, guard.hive_path));
+        }
+        // SAFETY: `RegOpenKeyExW` succeeded and returned a newly owned registry key handle.
+        let root = unsafe { OwnedRegKey::from_raw(raw) }
+            .with_context(|| format!("RegOpenKeyExW(HKLM\\{}) returned null handle", guard.subkey_name))?;
+        guard.root = Some(root);
+        Ok(guard)
+    }
+
+    fn root(&self) -> &OwnedRegKey {
+        self.root.as_ref().expect("OfflineHklmHive root handle closed before unload")
+    }
+
+    fn unload(mut self, flush: bool) -> anyhow::Result<()> {
+        let flush_res = if let Some(root) = self.root.take() {
+            let res = if flush {
+                // SAFETY: `root` is an open root handle on a loaded writable HKLM hive.
+                let rc = unsafe { RegFlushKey(root.as_raw()) };
+                if rc == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(win32_io_error(rc)).with_context(|| format!("RegFlushKey({:?})", self.hive_path))
+                }
+            } else {
+                Ok(())
+            };
+            drop(root);
+            res
+        } else {
+            Ok(())
+        };
+        if self.loaded {
+            self.loaded = false;
+            let unload_res = nt_unload_hklm_hive_force(&self.subkey_name);
+            flush_res?;
+            unload_res?;
+        } else {
+            flush_res?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OfflineHklmHive {
+    fn drop(&mut self) {
+        let _ = self.root.take();
+        if self.loaded {
+            self.loaded = false;
+            if let Err(err) = nt_unload_hklm_hive_force(&self.subkey_name) {
+                log::warn!(
+                    "offline HKLM hive {:?} (HKLM\\{}) unload cleanup failed: {err:#}",
+                    self.hive_path,
+                    self.subkey_name
+                );
             }
         }
     }
@@ -887,6 +975,7 @@ fn open_reg_component_no_link(
     parent: &OwnedRegKey,
     component: &str,
     sam: u32,
+    backup_restore: bool,
     key_label: &str,
 ) -> anyhow::Result<Option<OwnedRegKey>> {
     ensure!(
@@ -895,10 +984,14 @@ fn open_reg_component_no_link(
     );
     let comp_w = to_wide(component);
     let mut raw: HKEY = null_mut();
+    let mut opts = REG_OPTION_OPEN_LINK;
+    if backup_restore {
+        opts |= REG_OPTION_BACKUP_RESTORE;
+    }
     // `REG_OPTION_OPEN_LINK` suppresses symlink traversal only on the final path component;
     // rejecting `\` in `component` guarantees strictly single-component opens without following links.
     // SAFETY: `parent` is an open `OwnedRegKey`, `comp_w` is NUL-terminated UTF-16, and `raw` is writable.
-    let st = unsafe { RegOpenKeyExW(parent.as_raw(), comp_w.as_ptr(), REG_OPTION_OPEN_LINK, sam, &mut raw) };
+    let st = unsafe { RegOpenKeyExW(parent.as_raw(), comp_w.as_ptr(), opts, sam, &mut raw) };
     if st == ERROR_FILE_NOT_FOUND {
         return Ok(None);
     }
@@ -963,7 +1056,7 @@ impl HiveWalk<'_> {
                 "offline hive {:?} exceeded depth {MAX_HIVE_WALK_DEPTH} at {child_label}",
                 self.hive_path
             );
-            let child_key = open_reg_component_no_link(key, &child_name, KEY_READ, &child_label)?
+            let child_key = open_reg_component_no_link(key, &child_name, KEY_READ, false, &child_label)?
                 .with_context(|| format!("offline hive subkey {child_label} disappeared during scan"))?;
             self.stack.push((child_key, child_label, depth + 1));
             idx += 1;
@@ -1011,19 +1104,21 @@ fn verify_offline_hive_no_links(
 
 fn verify_control_set_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cs_name: &str) -> anyhow::Result<()> {
     let cs_label = format!("{root_label}\\{cs_name}");
-    let Some(cs_key) = open_reg_component_no_link(root_key, cs_name, KEY_READ, &cs_label)? else {
+    let Some(cs_key) = open_reg_component_no_link(root_key, cs_name, KEY_READ, true, &cs_label)? else {
         return Ok(());
     };
     let ctrl_label = format!("{cs_label}\\Control");
-    let Some(ctrl_key) = open_reg_component_no_link(&cs_key, "Control", KEY_READ, &ctrl_label)? else {
+    let Some(ctrl_key) = open_reg_component_no_link(&cs_key, "Control", KEY_READ, true, &ctrl_label)? else {
         return Ok(());
     };
 
-    if let Some(nls_key) = open_reg_component_no_link(&ctrl_key, "Nls", KEY_READ, &format!("{ctrl_label}\\Nls"))? {
-        let _ = open_reg_component_no_link(&nls_key, "Language", KEY_READ, &format!("{ctrl_label}\\Nls\\Language"))?;
+    if let Some(nls_key) = open_reg_component_no_link(&ctrl_key, "Nls", KEY_READ, true, &format!("{ctrl_label}\\Nls"))?
+    {
+        let _ =
+            open_reg_component_no_link(&nls_key, "Language", KEY_READ, true, &format!("{ctrl_label}\\Nls\\Language"))?;
     }
     for leaf in ["ProductOptions", "Session Manager", "Windows", "MiniNT"] {
-        let _ = open_reg_component_no_link(&ctrl_key, leaf, KEY_READ, &format!("{ctrl_label}\\{leaf}"))?;
+        let _ = open_reg_component_no_link(&ctrl_key, leaf, KEY_READ, true, &format!("{ctrl_label}\\{leaf}"))?;
     }
     Ok(())
 }
@@ -1031,7 +1126,7 @@ fn verify_control_set_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cs_
 fn verify_system_bcdboot_keys(root_key: &OwnedRegKey, root_label: &str, cancel: &AtomicBool) -> anyhow::Result<()> {
     let mut control_sets: BTreeSet<u32> = [1, 2, 3, 4].into_iter().collect();
     let select_label = format!("{root_label}\\Select");
-    if let Some(select_key) = open_reg_component_no_link(root_key, "Select", KEY_READ, &select_label)? {
+    if let Some(select_key) = open_reg_component_no_link(root_key, "Select", KEY_READ, true, &select_label)? {
         for val_name in ["Default", "Current"] {
             if let Some(n) = query_reg_dword_opt(&select_key, val_name, &select_label)? {
                 control_sets.insert(n);
@@ -1085,20 +1180,21 @@ fn mark_offline_cbt_store_invalidated(
             bail!("post-restore cancelled while updating offline strata_drv parameters");
         }
         let cs_label = format!("{root_label}\\{cs_name}");
-        let Some(cs_key) = open_reg_component_no_link(root_key, &cs_name, KEY_READ, &cs_label)? else {
+        let Some(cs_key) = open_reg_component_no_link(root_key, &cs_name, KEY_READ, true, &cs_label)? else {
             continue;
         };
         let services_label = format!("{cs_label}\\Services");
-        let Some(services_key) = open_reg_component_no_link(&cs_key, "Services", KEY_READ, &services_label)? else {
+        let Some(services_key) = open_reg_component_no_link(&cs_key, "Services", KEY_READ, true, &services_label)?
+        else {
             continue;
         };
         let drv_label = format!("{services_label}\\strata_drv");
-        let Some(drv_key) = open_reg_component_no_link(&services_key, "strata_drv", KEY_READ, &drv_label)? else {
+        let Some(drv_key) = open_reg_component_no_link(&services_key, "strata_drv", KEY_READ, true, &drv_label)? else {
             continue;
         };
         let params_label = format!("{drv_label}\\Parameters");
         let Some(params_key) =
-            open_reg_component_no_link(&drv_key, "Parameters", KEY_READ | KEY_SET_VALUE, &params_label)?
+            open_reg_component_no_link(&drv_key, "Parameters", KEY_READ | KEY_SET_VALUE, true, &params_label)?
         else {
             continue;
         };
@@ -1210,7 +1306,7 @@ fn clear_offline_mounted_devices(
     verify_offline_hive_path(os_letter, os_vol_guid, os_acl, cancel)?;
 
     let hive_path = format!("{os_letter}:\\Windows\\System32\\config\\SYSTEM");
-    let hive = PrivateAppHive::load(&hive_path, false)?;
+    let hive = OfflineHklmHive::load(&hive_path)?;
 
     let work_res = (|| -> anyhow::Result<(usize, usize)> {
         let root_label = "SYSTEM";
@@ -1225,7 +1321,7 @@ fn clear_offline_mounted_devices(
 
         let mounted_label = "SYSTEM\\MountedDevices";
         let Some(key) =
-            open_reg_component_no_link(hive.root(), "MountedDevices", KEY_READ | KEY_SET_VALUE, mounted_label)?
+            open_reg_component_no_link(hive.root(), "MountedDevices", KEY_READ | KEY_SET_VALUE, true, mounted_label)?
         else {
             return Ok((0, invalidated_sets));
         };
@@ -1293,15 +1389,13 @@ fn clear_offline_mounted_devices(
         Ok((names.len(), invalidated_sets))
     })();
 
-    // Every subkey handle opened under the app-hive root was dropped when the closure returned.
+    // Every subkey handle opened under the HKLM root was dropped when the closure returned.
     let unload_res = hive.unload(work_res.is_ok());
     match work_res {
         Ok((deleted, invalidated_sets)) => {
             unload_res?;
             let config_dir = format!(r"\\?\{os_letter}:\Windows\System32\config");
             let hive_verbatim = format!(r"{config_dir}\SYSTEM");
-            // `REG_HIVE_NO_RM` skips KTM RM initialization, so `Flags & 0x1` from live capture
-            // remains set across flush/unload while `CheckSum` and `Sequence1 == Sequence2` are updated.
             let _ = verify_hive_base_block(&hive_verbatim, os_vol_guid, os_acl.entry, "SYSTEM", false, true, false)?;
             let unlinked_logs = unlink_standard_hive_logs(&config_dir, "SYSTEM", os_vol_guid, os_acl.entry, cancel)?;
             if unlinked_logs > 0 {
@@ -1311,7 +1405,7 @@ fn clear_offline_mounted_devices(
         }
         Err(err) => {
             if let Err(uerr) = unload_res {
-                log::warn!("private app hive SYSTEM ({hive_path:?}) unload failed after error: {uerr:#}");
+                log::warn!("offline HKLM hive SYSTEM ({hive_path:?}) unload failed after error: {uerr:#}");
             }
             Err(err)
         }
