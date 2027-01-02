@@ -93,13 +93,14 @@
                          OnReinstall="yes"
                          FailureActionsWhen="failedToStopOrReturnedError"
                          PreShutdownDelay="30000" />
-          <ServiceConfigFailureActions OnInstall="yes"
-                                       OnReinstall="yes"
-                                       ResetPeriod="86400">
-            <Failure Action="restartService" Delay="10000" />
-            <Failure Action="restartService" Delay="30000" />
-            <Failure Action="restartService" Delay="60000" />
-          </ServiceConfigFailureActions>
+          <!-- Windows Installer 5.0's MsiServiceConfigFailureActions fails with Error 1939 /
+               ERROR_ACCESS_DENIED (5) when setting restart actions on a service (KB IOA-000068608);
+               util:ServiceConfig configures failure actions via WixToolset.Util.wixext instead. -->
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart"
+                              ResetPeriodInDays="1"
+                              RestartServiceDelayInSeconds="10" />
         </ServiceInstall>
         <ServiceControl Id="ControlMesaStrata"
                         Name="MesaStrata"
