@@ -150,8 +150,12 @@ in
         assert tok1 != "-", "no resume token after the server crash"
         used1 = received_bytes()
         assert 0 < used1 < 140 * MIB, f"unexpected received bytes after server crash: {used1}"
-        client.wait_until_fails(
-            "systemctl is-active strata-backup@big.service",
+        # Type=oneshot exits 3 from `is-active` while still `activating`; wait for terminal state.
+        retry(
+            lambda _: client.succeed(
+                "systemctl show -p ActiveState --value strata-backup@big.service"
+            ).strip()
+            in ("failed", "inactive"),
             timeout=dt.timedelta(seconds=180),
         )
 

@@ -607,7 +607,11 @@ fn main() {
         eprintln!("strata-restore: disabling core dumps: {e}");
         std::process::exit(1);
     }
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    if matches!(std::env::var("RUST_LOG"), Ok(v) if v.trim().is_empty()) {
+        b.parse_filters("warn");
+    }
+    b.init();
     if let Err(e) = run() {
         eprintln!("strata-restore: {e:#}");
         std::process::exit(1);

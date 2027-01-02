@@ -71,8 +71,13 @@ pub struct SendFlags {
 }
 
 impl SendFlags {
+    // Keep `embed` off (`-e` / `LZC_SEND_FLAG_EMBED_DATA`): in OpenZFS 2.4.4 `dmu_send.c`
+    // `do_dump()`, `send_do_embed()` runs before the `DMU_OT_SA` spill check, emitting embedded
+    // SA spill blocks (`DMU_SPILL_BLKID = -2ULL`) as `DRR_WRITE_EMBEDDED` with
+    // `drr_offset = (-2ULL) * blksz`, which `strata-zvalidate` rejects and `dmu_recv` mishandles.
+    // Wire zstd already compresses small blocks.
     pub fn standard(raw: bool) -> SendFlags {
-        SendFlags { large_block: true, embed: !raw, compress: true, raw }
+        SendFlags { large_block: true, embed: false, compress: true, raw }
     }
 }
 

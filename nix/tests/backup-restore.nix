@@ -553,49 +553,12 @@ in
             "systemctl start strata-backup@secret.service",
         )
         assert len(server.succeed("zfs list -H -t snapshot -o name tank/strata/client/ds/secret").split()) == 2
-        # Seed a real interrupted raw incremental receive on the server and resume it through Strata.
-        bm = client.succeed("zfs list -H -t bookmark -o name rpool/secret").strip()
-        client.succeed(
-            "dd if=/dev/urandom of=/rpool/secret/big bs=1M count=8 status=none",
-            "zfs snapshot rpool/secret@strata_secret_20261202T000000Z",
-            f"zfs send -L -c -w -i {bm} rpool/secret@strata_secret_20261202T000000Z | head -c 524288 > /tmp/raw-part.zfs",
-            "test $(stat -c %s /tmp/raw-part.zfs) -eq 524288",
-        )
-        raw_b64 = client.succeed("base64 -w0 /tmp/raw-part.zfs").strip()
-        with tempfile.NamedTemporaryFile(delete=False) as tf:
-            tf.write(base64.b64decode(raw_b64))
-            host_raw = tf.name
-        try:
-            server.copy_from_host(host_raw, "/tmp/raw-part.zfs")
-        finally:
-            os.unlink(host_raw)
-        server.fail(
-            "zfs receive -s -u -o readonly=on tank/strata/client/ds/secret@strata-20261202T000000Z-g3 < /tmp/raw-part.zfs"
-        )
-        assert server.succeed("zfs get -H -o value receive_resume_token tank/strata/client/ds/secret").strip() != "-"
-        client.succeed("systemctl start strata-backup@secret.service")
-        client.succeed("journalctl -u strata-backup@secret.service | grep -q resuming")
-        assert server.succeed("zfs get -H -o value receive_resume_token tank/strata/client/ds/secret").strip() == "-"
-        client.succeed("strata restore secret latest --target rpool/secret-restored")
-        assert client.succeed("zfs get -H -o value mounted,setuid,devices,exec rpool/secret-restored").split() == [
-            "no",
-            "off",
-            "off",
-            "off",
-        ]
-        client.succeed("echo strata-test-passphrase | zfs load-key rpool/secret-restored", "zfs mount rpool/secret-restored")
-        secret_opts = client.succeed("findmnt -no OPTIONS /rpool/secret-restored").strip().split(",")
-        assert {"nosuid", "nodev", "noexec"}.issubset(secret_opts), secret_opts
-        client.succeed("diff -r /rpool/secret /rpool/secret-restored")
-        assert (
-            client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/secret-restored/f")
-            == "b" * 9000
-        )
         # Exercise client-side incremental raw receive (-o origin=) resizing the compressed
-        # 5120 -> 9216 B SA spill block (OpenZFS PR #18861 receive_spill fix on the client kernel).
+        # 5120 -> 9216 B SA spill block (OpenZFS PR #18861 receive_spill fix on the client kernel)
+        # before the resumed g3/g4 runs trigger keep=3 pruning of g1.
         secret_snaps = client.succeed("strata snapshots secret | awk 'NR > 1 {print $1}'").split()
         assert (
-            len(secret_snaps) == 3 and secret_snaps[0].endswith("-g1") and secret_snaps[1].endswith("-g2")
+            len(secret_snaps) == 2 and secret_snaps[0].endswith("-g1") and secret_snaps[1].endswith("-g2")
         ), secret_snaps
         secret_g1, secret_g2 = secret_snaps[0], secret_snaps[1]
         client.succeed(f"strata restore secret {secret_g1} --target rpool/secret-g1")
@@ -633,6 +596,44 @@ in
             "zfs destroy -r rpool/secret-inc",
             "zfs destroy -r rpool/secret-g1",
             "rm -f /tmp/secret-inc.json",
+        )
+        # Seed a real interrupted raw incremental receive on the server and resume it through Strata.
+        bm = client.succeed("zfs list -H -t bookmark -o name rpool/secret").strip()
+        client.succeed(
+            "dd if=/dev/urandom of=/rpool/secret/big bs=1M count=8 status=none",
+            "zfs snapshot rpool/secret@strata_secret_20261202T000000Z",
+            f"(zfs send -L -c -w -i {bm} rpool/secret@strata_secret_20261202T000000Z || true) | head -c 524288 > /tmp/raw-part.zfs",
+            "test $(stat -c %s /tmp/raw-part.zfs) -eq 524288",
+        )
+        raw_b64 = client.succeed("base64 -w0 /tmp/raw-part.zfs").strip()
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(base64.b64decode(raw_b64))
+            host_raw = tf.name
+        try:
+            server.copy_from_host(host_raw, "/tmp/raw-part.zfs")
+        finally:
+            os.unlink(host_raw)
+        server.fail(
+            "zfs receive -s -u -o readonly=on tank/strata/client/ds/secret@strata-20261202T000000Z-g3 < /tmp/raw-part.zfs"
+        )
+        assert server.succeed("zfs get -H -o value receive_resume_token tank/strata/client/ds/secret").strip() != "-"
+        client.succeed("systemctl start strata-backup@secret.service")
+        client.succeed("journalctl -u strata-backup@secret.service | grep -q resuming")
+        assert server.succeed("zfs get -H -o value receive_resume_token tank/strata/client/ds/secret").strip() == "-"
+        client.succeed("strata restore secret latest --target rpool/secret-restored")
+        assert client.succeed("zfs get -H -o value mounted,setuid,devices,exec rpool/secret-restored").split() == [
+            "no",
+            "off",
+            "off",
+            "off",
+        ]
+        client.succeed("echo strata-test-passphrase | zfs load-key rpool/secret-restored", "zfs mount rpool/secret-restored")
+        secret_opts = client.succeed("findmnt -no OPTIONS /rpool/secret-restored").strip().split(",")
+        assert {"nosuid", "nodev", "noexec"}.issubset(secret_opts), secret_opts
+        client.succeed("diff -r /rpool/secret /rpool/secret-restored")
+        assert (
+            client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/secret-restored/f")
+            == "b" * 9000
         )
 
     with subtest("strata-zvalidate rejects malformed and unauthorized raw streams with zero partial state"):
@@ -697,7 +698,8 @@ in
         client.succeed("strata restore vol latest --target rpool/vol-restored")
         client.succeed("udevadm settle")
         client.succeed("cmp -n 16777216 /dev/zvol/rpool/vol /dev/zvol/rpool/vol-restored")
-        client.succeed("strata restore snaps latest --target rpool/snaps-restored 2>&1 | grep -q incrementally")
+        snaps_out = client.succeed("strata restore snaps latest --target rpool/snaps-restored 2>&1")
+        assert "incrementally" in snaps_out, snaps_out
         client.succeed("diff -r /rpool/snaps/.zfs/snapshot/autosnap_2_hourly /rpool/snaps-restored")
         client.succeed("zfs destroy -r rpool/snaps-restored")
 
@@ -726,7 +728,8 @@ in
             "zfs snapshot rpool/snaps@autosnap_3_hourly",
             "systemctl start strata-backup@snaps.service",
         )
-        client.succeed("strata restore snaps latest --target rpool/snaps-rep --replace --yes 2>&1 | grep -q incrementally")
+        snaps_rep_out = client.succeed("strata restore snaps latest --target rpool/snaps-rep --replace --yes 2>&1")
+        assert "incrementally" in snaps_rep_out, snaps_rep_out
         old_snaps = client.succeed("zfs list -H -o name | grep '^rpool/snaps-strata-old-'").strip()
         assert client.succeed("zfs get -H -o value origin rpool/snaps").strip() == "-"
         assert "user strata" in client.succeed("zfs allow rpool/snaps")
@@ -1023,15 +1026,23 @@ in
         assert server.succeed("systemctl show -p LimitNOFILESoft --value strata-zfsd.service").strip() == "16384"
         assert server.succeed("systemctl show -p LimitNOFILE --value strata-zfsd.service").strip() == "16384"
         assert server.succeed("stat -c '%U:%G %a' /var/lib/strata/server").strip() == "root:root 755"
-        assert server.succeed("systemctl show -p PrivateNetwork --value strata-mountd.service").strip() == "yes"
+        assert server.succeed("systemctl show -p RestrictAddressFamilies --value strata-mountd.service").strip() == "AF_UNIX"
+        assert set(server.succeed("systemctl show -p IPAddressDeny --value strata-mountd.service").split()) in (
+            {"0.0.0.0/0", "::/0"},
+            {"any"},
+        )
         assert server.succeed("systemctl show -p RuntimeDirectoryPreserve --value strata-mountd.service").strip() == "yes"
         assert client.succeed("systemctl show -p User --value strata-backup@home").strip() == "strata"
         assert client.succeed("systemctl show -p StateDirectory --value strata-backup@vmimg").strip() == "strata-client"
-        assert client.succeed("systemctl show -p PrivateNetwork --value strata-open.service").strip() == "yes"
+        assert client.succeed("systemctl show -p RestrictAddressFamilies --value strata-open.service").strip() == "AF_UNIX"
+        assert set(client.succeed("systemctl show -p IPAddressDeny --value strata-open.service").split()) in (
+            {"0.0.0.0/0", "::/0"},
+            {"any"},
+        )
         assert client.succeed("systemctl show -p RuntimeDirectory --value strata-open.service").strip() == "strata-open"
         assert client.succeed("systemctl show -p RuntimeDirectoryPreserve --value strata-open.service").strip() == "yes"
         assert client.succeed("stat -c '%U:%G %a' /run/strata-open").strip() == "root:root 700"
-        assert client.succeed("systemctl show -p LoadCredential --value strata-client-net@0.service").strip() == ""
+        assert "LoadCredential=" not in client.succeed("systemctl cat strata-client-net@.service")
         assert client.succeed("systemctl show -p Nice --value strata-client-net@0.service").strip() == "10"
 
     with subtest("wrong key and wrong server pin fail without lockout, rotation works, RestoreOnly enforced"):

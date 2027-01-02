@@ -19,12 +19,12 @@
 
   # Host-mount-namespace hardening for root helpers (strata-init, strata-mountd,
   # strata-client-init, strata-open). Omit mount-namespace directives (ProtectSystem,
-  # ProtectHome, PrivateMounts, PrivateTmp) because systemd downgrades propagation to
-  # MS_SLAVE in any mount namespace, hiding host ZFS/LVM/btrfs mounts and breaking
-  # host unmounts and FIFREEZE.
+  # ProtectHome, PrivateMounts, PrivateTmp) and PrivateNetwork=true (which implicitly
+  # enters a private MS_SLAVE mount namespace in systemd), otherwise host ZFS/LVM/btrfs
+  # mounts fail to propagate to PID 1 and host unmounts / FIFREEZE break.
   rootHardening = {
-    PrivateNetwork = true;
     RestrictAddressFamilies = [ "AF_UNIX" ];
+    IPAddressDeny = "any";
     NoNewPrivileges = true;
     MemoryDenyWriteExecute = true;
     SystemCallArchitectures = "native";

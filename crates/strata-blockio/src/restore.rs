@@ -824,7 +824,9 @@ fn verify_target_with_keepalive<X: RestoreTransport + ?Sized, T: RestoreTarget +
             Ok(hashes)
         })?;
 
-        for gi in 0..g_count {
+        for (gi, (&local_h, &remote_h)) in
+            scanner.local_l1[..g_count].iter().zip(remote_l1[..g_count].iter()).enumerate()
+        {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
@@ -833,8 +835,8 @@ fn verify_target_with_keepalive<X: RestoreTransport + ?Sized, T: RestoreTarget +
             let b_count = b_rel_end - b_rel_start;
             let group_start_b = win_start_b + b_rel_start as u64;
 
-            if scanner.local_l1[gi] != remote_l1[gi] {
-                if remote_l1[gi] == HASH_ZERO {
+            if local_h != remote_h {
+                if remote_h == HASH_ZERO {
                     let bad_bi =
                         scanner.local_l0[b_rel_start..b_rel_end].iter().position(|&h| h != HASH_ZERO).unwrap_or(0);
                     let block = group_start_b + bad_bi as u64;

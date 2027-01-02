@@ -25,6 +25,8 @@ rustPlatform.buildRustPackage {
     cmake
   ];
   dontUseCmakeConfigure = true;
+  # Keep vendored zstd-sys / aws-lc-sys from switching to pkg-config/system libs offline.
+  dontCargoUseSystemLibs = true;
   buildInputs = [ zfs ];
   buildPhase = ''
     runHook preBuild

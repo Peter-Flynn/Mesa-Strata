@@ -26,7 +26,11 @@ fn main() -> anyhow::Result<()> {
 
     #[cfg(not(windows))]
     {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+        let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+        if matches!(std::env::var("RUST_LOG"), Ok(v) if v.trim().is_empty()) {
+            b.parse_filters("info");
+        }
+        b.init();
         let _ = (args.config, args.foreground, args.net_child, args.ctl_handle, args.data_handle);
         anyhow::bail!("strata-svc is only supported on Windows");
     }
@@ -43,7 +47,11 @@ fn main() -> anyhow::Result<()> {
             return unsafe { strata_svc::net_child::run_net_child_handles(ctl, data) };
         }
 
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+        let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+        if matches!(std::env::var("RUST_LOG"), Ok(v) if v.trim().is_empty()) {
+            b.parse_filters("info");
+        }
+        b.init();
 
         let config_path = args.config.unwrap_or_else(strata_svc::config::default_config_path);
         if args.foreground {

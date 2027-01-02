@@ -1707,7 +1707,11 @@ mod win_cli {
 }
 
 fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    if matches!(std::env::var("RUST_LOG"), Ok(v) if v.trim().is_empty()) {
+        b.parse_filters("warn");
+    }
+    b.init();
     let cli = Cli::parse();
     let config_path = cli.config.unwrap_or_else(default_config_path);
 

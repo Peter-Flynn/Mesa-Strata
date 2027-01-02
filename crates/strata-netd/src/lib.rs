@@ -52,7 +52,11 @@ const HASH_RANGE_IPC_CHUNK: u32 = strata_proto::zipc::HASH_CHUNK_MAX as u32;
 const MAX_CLIENT_BLOCK_RANGES: usize = 4096;
 
 pub fn init_logging() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).format_timestamp(None).init();
+    let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if matches!(std::env::var("RUST_LOG"), Ok(v) if v.trim().is_empty()) {
+        b.parse_filters("info");
+    }
+    b.format_timestamp(None).init();
 }
 
 #[must_use]
