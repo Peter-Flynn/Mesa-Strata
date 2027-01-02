@@ -20,6 +20,7 @@ strata-blockio.workspace = true
 strata-proto.workspace = true
 
 [dev-dependencies]
+strata-netd = { path = ".", features = ["test-support"] }
 strata-proto = { workspace = true, features = ["test-support"] }
 
 [lints]

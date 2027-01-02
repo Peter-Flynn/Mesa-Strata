@@ -24,7 +24,7 @@ const WORKER_ZFSD_FD: RawFd = 4;
 /// # Safety
 /// Must be called only inside `CommandExt::pre_exec` with valid open descriptors owned by
 /// the parent across `fork`.
-pub unsafe fn clear_cloexec(fds: &[RawFd]) -> io::Result<()> {
+pub(crate) unsafe fn clear_cloexec(fds: &[RawFd]) -> io::Result<()> {
     for &fd in fds {
         // SAFETY: caller guarantees `fd` is a valid open descriptor inherited across `fork`.
         let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
@@ -41,7 +41,10 @@ pub unsafe fn clear_cloexec(fds: &[RawFd]) -> io::Result<()> {
 /// Must be called at most once during single-threaded process startup before spawning any
 /// threads, with no live `OwnedFd`, `File`, socket, or active descriptor borrow owning or
 /// borrowing any fd `>= 3` other than the raw inherited descriptors being adopted.
-pub unsafe fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io::Result<(TcpStream, LocalSock)> {
+pub(crate) unsafe fn take_worker_fds_and_sandbox(
+    tcp_raw: RawFd,
+    zfsd_raw: RawFd,
+) -> io::Result<(TcpStream, LocalSock)> {
     if tcp_raw < 3 || zfsd_raw < 3 || tcp_raw == zfsd_raw {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -69,7 +72,7 @@ pub unsafe fn take_worker_fds_and_sandbox(tcp_raw: RawFd, zfsd_raw: RawFd) -> io
     Ok((TcpStream::from(tcp_fd), LocalSock::from_fd(zfsd_fd)))
 }
 
-pub fn raw_fds(tcp: &TcpStream, zfsd: &LocalSock) -> (RawFd, RawFd) {
+pub(crate) fn raw_fds(tcp: &TcpStream, zfsd: &LocalSock) -> (RawFd, RawFd) {
     use std::os::fd::AsFd;
     (tcp.as_raw_fd(), zfsd.as_fd().as_raw_fd())
 }

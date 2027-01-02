@@ -7,7 +7,7 @@
 //! open new `zfsd.sock` connections.
 
 pub mod limit;
-pub mod sandbox;
+mod sandbox;
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -42,7 +42,7 @@ const _: () = assert!(MAX_HASH_RANGE == MAX_CLIENT_HASH_RANGE);
 const _: () = assert!(MAX_RESTORE_RANGES == BLOCK_RANGES_MAX);
 
 // Matches strata-zfsd's MAX_PREAUTH_IPC_CONNS (64) + MAX_AUTH_IPC_CONNS (128).
-pub const MAX_TOTAL_WORKERS: usize = crate::limit::MAX_GLOBAL_PREAUTH + 128;
+const MAX_TOTAL_WORKERS: usize = crate::limit::MAX_GLOBAL_PREAUTH + 128;
 const MAX_CONSECUTIVE_BAD_REQUESTS: u32 = 16;
 
 const COMPRESS_THREADS: usize = 2;
@@ -213,10 +213,18 @@ struct Receiving {
 enum Backup {
     Dataset { rx: Option<Receiving> },
     Block { pipe: Option<File> },
-    Disk { pipe: Option<File> },
+    Disk { pipe: Option<File>, partition_selected: bool },
 }
 
-fn ready(s: &mut Session, r: ZResp, kind: SourceKind) -> anyhow::Result<Option<Backup>> {
+fn send_reply_check_closed(s: &mut Session, z: &Zfsd, msg: &Msg) -> anyhow::Result<SessionFlow> {
+    s.writer.send_now(msg)?;
+    if matches!(msg, Msg::Error { .. }) && z.is_closed() {
+        return Ok(SessionFlow::Close("zfsd closed connection after error"));
+    }
+    Ok(SessionFlow::Continue)
+}
+
+fn ready(s: &mut Session, z: &Zfsd, r: ZResp, kind: SourceKind) -> anyhow::Result<(Option<Backup>, SessionFlow)> {
     match r {
         ZResp::Ready { server_gen, head, resume, in_progress } => {
             s.writer.send_now(&Msg::Ready {
@@ -225,16 +233,16 @@ fn ready(s: &mut Session, r: ZResp, kind: SourceKind) -> anyhow::Result<Option<B
                 resume,
                 in_progress,
             })?;
-            Ok(Some(match kind {
-                SourceKind::Block => Backup::Block { pipe: None },
-                SourceKind::Disk => Backup::Disk { pipe: None },
-                SourceKind::Dataset | SourceKind::Zvol => Backup::Dataset { rx: None },
-            }))
+            Ok((
+                Some(match kind {
+                    SourceKind::Block => Backup::Block { pipe: None },
+                    SourceKind::Disk => Backup::Disk { pipe: None, partition_selected: false },
+                    SourceKind::Dataset | SourceKind::Zvol => Backup::Dataset { rx: None },
+                }),
+                SessionFlow::Continue,
+            ))
         }
-        other => {
-            s.writer.send_now(&zresp_to_msg(other))?;
-            Ok(None)
-        }
+        other => Ok((None, send_reply_check_closed(s, z, &zresp_to_msg(other))?)),
     }
 }
 
@@ -296,12 +304,14 @@ fn send_block_write_op(
     client: &str,
     op: WriteOp,
 ) -> anyhow::Result<PipeOpOutcome> {
-    let Some(Backup::Block { pipe } | Backup::Disk { pipe }) = backup.as_mut() else { unreachable!() };
+    let Some(Backup::Block { pipe } | Backup::Disk { pipe, .. }) = backup.as_mut() else { unreachable!() };
     let p = match ensure_block_pipe(z, pipe)? {
         Ok(p) => p,
         Err(m) => {
             *backup = None;
-            s.writer.send_now(&m)?;
+            if matches!(send_reply_check_closed(s, z, &m)?, SessionFlow::Close(_)) {
+                return Ok(PipeOpOutcome::Aborted);
+            }
             return Ok(PipeOpOutcome::Rejected);
         }
     };
@@ -320,7 +330,7 @@ fn finish_block_restore(
     size_bytes: u64,
     block_size: u32,
     fd: OwnedFd,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SessionFlow> {
     s.writer.send_now(&Msg::BlockRestoreReady { size_bytes, block_size })?;
     let pipe_err = forward_block_restore_pipe(s, fd)?;
     s.writer.flush()?;
@@ -329,8 +339,7 @@ fn finish_block_restore(
         (ZResp::Ok, Some(e)) => Msg::Error { code: ErrorCode::Internal, message: e },
         (other, _) => zresp_to_msg(other),
     };
-    s.writer.send_now(&reply)?;
-    Ok(())
+    send_reply_check_closed(s, z, &reply)
 }
 
 fn forward_block_restore_pipe(s: &mut Session, fd: OwnedFd) -> anyhow::Result<Option<String>> {
@@ -360,20 +369,47 @@ fn forward_block_restore_pipe(s: &mut Session, fd: OwnedFd) -> anyhow::Result<Op
 
 fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
     let mut backup: Option<Backup> = None;
-    macro_rules! local_bad_req {
-        ($msg:expr) => {{
-            if let SessionFlow::Close(reason) = local_bad_request(&mut s, z, $msg)? {
-                log::warn!("{client}: closing session after local bad request ({reason})");
+    let mut last_msg_at = Instant::now();
+    let poll_slice = z.idle_timeout.min(Duration::from_secs(1));
+    macro_rules! check_flow {
+        ($flow:expr) => {
+            if let SessionFlow::Close(reason) = $flow {
+                log::warn!("{client}: closing session ({reason})");
                 return Ok(());
             }
+        };
+    }
+    macro_rules! local_bad_req {
+        ($msg:expr) => {{
+            check_flow!(local_bad_request(&mut s, z, $msg)?);
             continue;
         }};
     }
     loop {
-        let msg = match s.reader.recv() {
-            Ok(m) => m,
-            Err(strata_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e.into()),
+        let msg = loop {
+            let rem = z.idle_timeout.saturating_sub(last_msg_at.elapsed());
+            if rem.is_zero() {
+                log::info!("{client}: closing session (idle timeout exceeded)");
+                return Ok(());
+            }
+            match s.reader.recv_timeout(rem.min(poll_slice)) {
+                Ok(m) => {
+                    last_msg_at = Instant::now();
+                    break m;
+                }
+                Err(strata_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    if z.is_closed() {
+                        log::info!("{client}: closing idle session (zfsd connection closed)");
+                        return Ok(());
+                    }
+                    if last_msg_at.elapsed() >= z.idle_timeout {
+                        log::info!("{client}: closing idle session (idle timeout exceeded)");
+                        return Ok(());
+                    }
+                }
+                Err(strata_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
         };
         match msg {
             Msg::ListSources => {
@@ -389,7 +425,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     ),
                     Err(m) => m,
                 };
-                s.writer.send_now(&reply)?;
+                check_flow!(send_reply_check_closed(&mut s, z, &reply)?);
             }
             Msg::ListSnapshots { source } => {
                 if !valid_name(&source) {
@@ -407,7 +443,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     ),
                     Err(m) => m,
                 };
-                s.writer.send_now(&reply)?;
+                check_flow!(send_reply_check_closed(&mut s, z, &reply)?);
             }
             Msg::CheckBlockHead { source } => {
                 if !valid_name(&source) {
@@ -419,7 +455,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     }
                     other => zresp_to_msg(other),
                 };
-                s.writer.send_now(&reply)?;
+                check_flow!(send_reply_check_closed(&mut s, z, &reply)?);
             }
             Msg::BeginBackup { source, kind, raw, geometry, base_gen } => {
                 if backup.is_some() {
@@ -444,7 +480,9 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 }
                 log::info!("{client}: backup of {source} ({kind:?}) requested");
                 let r = z.call(&ZReq::BeginBackup { source, kind, raw, geometry, base_gen })?;
-                backup = ready(&mut s, r, kind)?;
+                let (b, flow) = ready(&mut s, z, r, kind)?;
+                backup = b;
+                check_flow!(flow);
             }
             Msg::PutDiskLayout { layout } => {
                 if !matches!(backup, Some(Backup::Disk { .. })) {
@@ -473,7 +511,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     }
                 }
                 match err_msg {
-                    Some(m) => s.writer.send_now(&m)?,
+                    Some(m) => check_flow!(send_reply_check_closed(&mut s, z, &m)?),
                     None => s.writer.send_now(&Msg::DiskLayoutAck)?,
                 }
             }
@@ -487,20 +525,24 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if let Err(e) = validate_block_geometry(geometry.size_bytes, geometry.block_size) {
                     local_bad_req!(e.to_string());
                 }
-                let Some(Backup::Disk { pipe }) = backup.as_mut() else { unreachable!() };
+                let Some(Backup::Disk { pipe, partition_selected }) = backup.as_mut() else { unreachable!() };
                 if let Some(mut p) = pipe.take() {
                     let _ = WriteOp::Finish.write_to(&mut p);
                     drop(p);
                 }
+                // `zfsd::select_partition` always takes `db.active_part` first before validating
+                // the new partition, so reset before the RPC and set only on `PartitionReady`.
+                *partition_selected = false;
                 match z.call(&ZReq::SelectPartition { part, geometry })? {
                     ZResp::PartitionReady { in_progress } => {
+                        *partition_selected = true;
                         s.writer.send_now(&Msg::PartitionReady { in_progress })?;
                     }
                     other => {
                         if matches!(other, ZResp::Error { code: ErrorCode::Validation | ErrorCode::Internal, .. }) {
                             drop(backup.take());
                         }
-                        s.writer.send_now(&zresp_to_msg(other))?;
+                        check_flow!(send_reply_check_closed(&mut s, z, &zresp_to_msg(other))?);
                     }
                 }
             }
@@ -508,11 +550,13 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 let kind = match &backup {
                     Some(Backup::Dataset { rx: None }) => SourceKind::Dataset,
                     Some(Backup::Block { pipe: None }) => SourceKind::Block,
-                    Some(Backup::Disk { pipe: None }) => SourceKind::Disk,
+                    Some(Backup::Disk { pipe: None, partition_selected: false }) => SourceKind::Disk,
                     _ => bail!("DiscardResume outside a backup that hasn't started streaming"),
                 };
                 let r = z.call(&ZReq::DiscardResume)?;
-                backup = ready(&mut s, r, kind)?;
+                let (b, flow) = ready(&mut s, z, r, kind)?;
+                backup = b;
+                check_flow!(flow);
             }
             Msg::ZfsChunk(data) => {
                 if !matches!(backup, Some(Backup::Dataset { .. })) {
@@ -526,39 +570,46 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 let Some(Backup::Dataset { rx }) = backup.as_mut() else { unreachable!() };
-                if rx.is_none() {
+                let ready_rx = if let Some(r) = rx.as_mut() {
+                    Some(r)
+                } else {
                     let (resp, fd) = z.call_fd(&ZReq::StartReceive, None)?;
                     match (resp, fd) {
                         (ZResp::ReceiveReady, Some(fd)) => {
                             fault::point("netd.receive.started");
-                            *rx = Some(Receiving { pipe: File::from(fd), forwarded: 0 });
+                            Some(rx.insert(Receiving { pipe: File::from(fd), forwarded: 0 }))
                         }
                         (other, _) => {
-                            s.writer.send_now(&zresp_to_msg(other))?;
                             backup = None;
-                            continue;
+                            check_flow!(send_reply_check_closed(&mut s, z, &zresp_to_msg(other))?);
+                            None
                         }
                     }
+                };
+                if let Some(rx) = ready_rx {
+                    let res = rx.pipe.write_all(&data);
+                    let before = rx.forwarded;
+                    rx.forwarded += data.len() as u64;
+                    if before < MIDSTREAM && rx.forwarded >= MIDSTREAM {
+                        fault::point("netd.receive.midstream");
+                    }
+                    if let Err(e) = res {
+                        // Close pipe1.w before Abort so zfsd can reap strata-zvalidate and recover
+                        // any validation diagnostic.
+                        drop(backup.take());
+                        abort_after_pipe_err(&mut s, z, client, "receive pipe closed", e)?;
+                        return Ok(());
+                    }
+                    z.note_stream_activity();
                 }
-                let rx = rx.as_mut().unwrap();
-                let res = rx.pipe.write_all(&data);
-                let before = rx.forwarded;
-                rx.forwarded += data.len() as u64;
-                if before < MIDSTREAM && rx.forwarded >= MIDSTREAM {
-                    fault::point("netd.receive.midstream");
-                }
-                if let Err(e) = res {
-                    // Close pipe1.w before Abort so zfsd can reap strata-zvalidate and recover
-                    // any validation diagnostic.
-                    drop(backup.take());
-                    abort_after_pipe_err(&mut s, z, client, "receive pipe closed", e)?;
-                    return Ok(());
-                }
-                z.note_stream_activity();
             }
             Msg::Extent { offset, data, hashes } => {
-                if !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
-                    bail!("Extent outside a block or disk backup");
+                match &backup {
+                    Some(Backup::Block { .. } | Backup::Disk { partition_selected: true, .. }) => {}
+                    Some(Backup::Disk { partition_selected: false, .. }) => {
+                        local_bad_req!("Extent during disk backup requires an active partition");
+                    }
+                    _ => bail!("Extent outside a block or disk backup"),
                 }
                 if data.is_empty() || hashes.is_empty() {
                     drop(backup.take());
@@ -587,8 +638,12 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 }
             }
             Msg::Discard { offset, len } => {
-                if !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
-                    bail!("Discard outside a block or disk backup");
+                match &backup {
+                    Some(Backup::Block { .. } | Backup::Disk { partition_selected: true, .. }) => {}
+                    Some(Backup::Disk { partition_selected: false, .. }) => {
+                        local_bad_req!("Discard during disk backup requires an active partition");
+                    }
+                    _ => bail!("Discard outside a block or disk backup"),
                 }
                 if len == 0 {
                     drop(backup.take());
@@ -610,20 +665,23 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 }
             }
             Msg::Checkpoint { seq } => {
-                if !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
-                    bail!("Checkpoint outside a block or disk backup");
+                match &backup {
+                    Some(Backup::Block { .. } | Backup::Disk { partition_selected: true, .. }) => {}
+                    Some(Backup::Disk { partition_selected: false, .. }) => {
+                        local_bad_req!("Checkpoint during disk backup requires an active partition");
+                    }
+                    _ => bail!("Checkpoint outside a block or disk backup"),
                 }
                 match send_block_write_op(&mut s, z, &mut backup, client, WriteOp::Checkpoint { seq })? {
-                    PipeOpOutcome::Sent => {}
-                    PipeOpOutcome::Rejected => continue,
+                    PipeOpOutcome::Sent => match z.call(&ZReq::BlockCheckpoint { seq })? {
+                        ZResp::CheckpointAck { seq } => s.writer.send_now(&Msg::CheckpointAck { seq })?,
+                        other => {
+                            drop(backup.take());
+                            check_flow!(send_reply_check_closed(&mut s, z, &zresp_to_msg(other))?);
+                        }
+                    },
+                    PipeOpOutcome::Rejected => {}
                     PipeOpOutcome::Aborted => return Ok(()),
-                }
-                match z.call(&ZReq::BlockCheckpoint { seq })? {
-                    ZResp::CheckpointAck { seq } => s.writer.send_now(&Msg::CheckpointAck { seq })?,
-                    other => {
-                        drop(backup.take());
-                        s.writer.send_now(&zresp_to_msg(other))?;
-                    }
                 }
             }
             Msg::HashRange { source, snapshot, level, start_index, count } => {
@@ -632,27 +690,31 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 {
                     local_bad_req!("invalid source or snapshot name");
                 }
+                if snapshot.is_some() && backup.is_some() {
+                    local_bad_req!("snapshot HashRange not allowed during an active backup");
+                }
                 if snapshot.is_some() && source.is_none() {
                     local_bad_req!("snapshot HashRange requires source");
                 }
-                if snapshot.is_none() && !matches!(backup, Some(Backup::Block { .. } | Backup::Disk { .. })) {
-                    local_bad_req!("HashRange without snapshot requires an active block backup");
+                if snapshot.is_none() {
+                    match &backup {
+                        Some(Backup::Block { .. } | Backup::Disk { partition_selected: true, .. }) => {}
+                        Some(Backup::Disk { partition_selected: false, .. }) => {
+                            local_bad_req!("HashRange during disk backup requires an active partition");
+                        }
+                        _ => local_bad_req!("HashRange without snapshot requires an active block backup"),
+                    }
                 }
                 let drop_on_fatal = snapshot.is_none().then_some(&mut backup);
-                if let SessionFlow::Close(reason) =
-                    forward_hash_range(&mut s, z, level, start_index, count, drop_on_fatal, |cur, chunk| {
-                        ZReq::HashRange {
-                            source: source.clone(),
-                            snapshot: snapshot.clone(),
-                            level,
-                            start_index: cur,
-                            count: chunk,
-                        }
-                    })?
-                {
-                    log::warn!("{client}: closing session after local bad request ({reason})");
-                    return Ok(());
-                }
+                check_flow!(forward_hash_range(&mut s, z, level, start_index, count, drop_on_fatal, |cur, chunk| {
+                    ZReq::HashRange {
+                        source: source.clone(),
+                        snapshot: snapshot.clone(),
+                        level,
+                        start_index: cur,
+                        count: chunk,
+                    }
+                })?);
             }
             Msg::GetDiskLayout { source, snapshot } => {
                 if backup.is_some() {
@@ -665,7 +727,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     Ok(layout) => Msg::DiskLayout { layout },
                     Err(m) => m,
                 };
-                s.writer.send_now(&reply)?;
+                check_flow!(send_reply_check_closed(&mut s, z, &reply)?);
             }
             Msg::HashPartitionRange { source, snapshot, part, level, start_index, count } => {
                 if backup.is_some() {
@@ -674,21 +736,16 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                 if !valid_name(&source) || !valid_name(&part) || !valid_snap_arg(&snapshot) {
                     local_bad_req!("invalid source, snapshot, or partition name");
                 }
-                if let SessionFlow::Close(reason) =
-                    forward_hash_range(&mut s, z, level, start_index, count, None, |cur, chunk| {
-                        ZReq::HashPartitionRange {
-                            source: source.clone(),
-                            snapshot: snapshot.clone(),
-                            part: part.clone(),
-                            level,
-                            start_index: cur,
-                            count: chunk,
-                        }
-                    })?
-                {
-                    log::warn!("{client}: closing session after local bad request ({reason})");
-                    return Ok(());
-                }
+                check_flow!(forward_hash_range(&mut s, z, level, start_index, count, None, |cur, chunk| {
+                    ZReq::HashPartitionRange {
+                        source: source.clone(),
+                        snapshot: snapshot.clone(),
+                        part: part.clone(),
+                        level,
+                        start_index: cur,
+                        count: chunk,
+                    }
+                })?);
             }
             Msg::Commit { generation, meta } => {
                 let Some(b) = backup.take() else { bail!("Commit outside a backup") };
@@ -699,7 +756,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         drop(rx.pipe);
                         fault::point("netd.commit.sent");
                     }
-                    Backup::Block { pipe } | Backup::Disk { pipe } => {
+                    Backup::Block { pipe } | Backup::Disk { pipe, .. } => {
                         if let Some(mut p) = pipe {
                             let _ = WriteOp::Finish.write_to(&mut p);
                             drop(p);
@@ -711,7 +768,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         log::info!("{client}: committed {snapshot}");
                         s.writer.send_now(&Msg::Committed { snapshot })?;
                     }
-                    other => s.writer.send_now(&zresp_to_msg(other))?,
+                    other => check_flow!(send_reply_check_closed(&mut s, z, &zresp_to_msg(other))?),
                 }
             }
             Msg::Abort => {
@@ -731,7 +788,7 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                     ZResp::Ok => Msg::Rebased,
                     other => zresp_to_msg(other),
                 };
-                s.writer.send_now(&reply)?;
+                check_flow!(send_reply_check_closed(&mut s, z, &reply)?);
             }
             Msg::BeginRestore { source, snapshot, mode } => {
                 if backup.is_some() {
@@ -797,25 +854,20 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                                     ZResp::Ok => Msg::RestoreDone,
                                     other => zresp_to_msg(other),
                                 };
-                                s.writer.send_now(&reply)?;
+                                check_flow!(send_reply_check_closed(&mut s, z, &reply)?);
                             }
                             (ZResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
-                                finish_block_restore(&mut s, z, size_bytes, block_size, fd)?;
+                                check_flow!(finish_block_restore(&mut s, z, size_bytes, block_size, fd)?);
                             }
-                            (other, _) => s.writer.send_now(&zresp_to_msg(other))?,
+                            (other, _) => check_flow!(send_reply_check_closed(&mut s, z, &zresp_to_msg(other))?),
                         }
                     }
                     RestoreMode::Ranges { ranges } => {
-                        if let SessionFlow::Close(reason) =
-                            forward_ranges_restore(&mut s, z, &ranges, |chunk| ZReq::BeginBlockRanges {
-                                source: source.clone(),
-                                snapshot: snapshot.clone(),
-                                ranges: chunk.to_vec(),
-                            })?
-                        {
-                            log::warn!("{client}: closing session after local bad request ({reason})");
-                            return Ok(());
-                        }
+                        check_flow!(forward_ranges_restore(&mut s, z, &ranges, |chunk| ZReq::BeginBlockRanges {
+                            source: source.clone(),
+                            snapshot: snapshot.clone(),
+                            ranges: chunk.to_vec(),
+                        })?);
                     }
                 }
             }
@@ -841,28 +893,28 @@ fn session(mut s: Session, z: &Zfsd, client: &str) -> anyhow::Result<()> {
                         };
                         match z.call_fd(&ZReq::BeginPartitionRestore { source, snapshot, part, from }, None)? {
                             (ZResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
-                                finish_block_restore(&mut s, z, size_bytes, block_size, fd)?;
+                                check_flow!(finish_block_restore(&mut s, z, size_bytes, block_size, fd)?);
                             }
-                            (other, _) => s.writer.send_now(&zresp_to_msg(other))?,
+                            (other, _) => check_flow!(send_reply_check_closed(&mut s, z, &zresp_to_msg(other))?),
                         }
                     }
                     RestoreMode::Ranges { ranges } => {
-                        if let SessionFlow::Close(reason) =
-                            forward_ranges_restore(&mut s, z, &ranges, |chunk| ZReq::BeginPartitionRanges {
+                        check_flow!(forward_ranges_restore(&mut s, z, &ranges, |chunk| {
+                            ZReq::BeginPartitionRanges {
                                 source: source.clone(),
                                 snapshot: snapshot.clone(),
                                 part: part.clone(),
                                 ranges: chunk.to_vec(),
-                            })?
-                        {
-                            log::warn!("{client}: closing session after local bad request ({reason})");
-                            return Ok(());
-                        }
+                            }
+                        })?);
                     }
                 }
             }
             other => bail!("unexpected message {other:?}"),
         }
+        // Refresh after RPC/streaming handlers return so long operations never falsely trip the
+        // idle check on the next recv_timeout iteration.
+        last_msg_at = Instant::now();
     }
 }
 
@@ -911,10 +963,12 @@ fn forward_hash_range(
         }
     }
     match err_msg {
-        Some(m) => s.writer.send_now(&m)?,
-        None => s.writer.send_now(&Msg::HashRangeReply { hashes: all })?,
+        Some(m) => send_reply_check_closed(s, z, &m),
+        None => {
+            s.writer.send_now(&Msg::HashRangeReply { hashes: all })?;
+            Ok(SessionFlow::Continue)
+        }
     }
-    Ok(SessionFlow::Continue)
 }
 
 fn forward_ranges_restore(
@@ -947,7 +1001,6 @@ fn forward_ranges_restore(
     let chunks: Vec<&[(u64, u32)]> =
         if ranges.is_empty() { vec![&[][..]] } else { ranges.chunks(BLOCK_RANGES_MAX).collect() };
     let mut sent_ready = false;
-    let mut failed = false;
     for chunk in chunks {
         match z.call_fd(&make_req(chunk), None)? {
             (ZResp::BlockRestoreReady { size_bytes, block_size }, Some(fd)) => {
@@ -960,15 +1013,11 @@ fn forward_ranges_restore(
                     (ZResp::Ok, None) => {}
                     (ZResp::Ok, Some(e)) => {
                         s.writer.flush()?;
-                        s.writer.send_now(&Msg::Error { code: ErrorCode::Internal, message: e })?;
-                        failed = true;
-                        break;
+                        return send_reply_check_closed(s, z, &Msg::Error { code: ErrorCode::Internal, message: e });
                     }
                     (other, _) => {
                         s.writer.flush()?;
-                        s.writer.send_now(&zresp_to_msg(other))?;
-                        failed = true;
-                        break;
+                        return send_reply_check_closed(s, z, &zresp_to_msg(other));
                     }
                 }
             }
@@ -981,23 +1030,16 @@ fn forward_ranges_restore(
                 } else {
                     zresp_to_msg(other)
                 };
-                s.writer.send_now(&reply)?;
-                failed = true;
-                break;
+                return send_reply_check_closed(s, z, &reply);
             }
         }
     }
-    if !failed {
-        s.writer.flush()?;
-        s.writer.send_now(&Msg::RestoreDone)?;
-    }
+    s.writer.flush()?;
+    s.writer.send_now(&Msg::RestoreDone)?;
     Ok(SessionFlow::Continue)
 }
 
-/// Serves one already-accepted TCP connection over its single pre-connected `zfsd` IPC socket.
-/// When `notify_stdout` is true (isolated `--worker`), writes 1 byte to stdout once
-/// authentication completes so the parent acceptor releases the pre-auth slot.
-pub fn serve_connected(tcp: TcpStream, zfsd_sock: LocalSock, notify_stdout: bool) -> anyhow::Result<()> {
+fn serve_connected(tcp: TcpStream, zfsd_sock: LocalSock, notify_stdout: bool) -> anyhow::Result<()> {
     serve_connected_with_idle_timeout(tcp, zfsd_sock, notify_stdout, DEFAULT_IDLE_TIMEOUT)
 }
 
@@ -1110,7 +1152,7 @@ fn spawn_worker_inner(
     cmd.spawn().with_context(|| format!("spawning worker {}", worker_exe.display()))
 }
 
-pub fn spawn_worker(
+fn spawn_worker(
     worker_exe: &Path,
     worker_args: &[&str],
     tcp: &TcpStream,
@@ -1138,7 +1180,7 @@ pub fn accept_loop(
     limiter: Arc<Mutex<RateLimiter>>,
     stop: Option<Arc<AtomicBool>>,
 ) -> anyhow::Result<()> {
-    accept_loop_with_worker_sem(
+    accept_loop_inner(
         listener,
         zfsd_socket,
         worker_exe,
@@ -1149,7 +1191,20 @@ pub fn accept_loop(
     )
 }
 
+#[cfg(feature = "test-support")]
 pub fn accept_loop_with_worker_sem(
+    listener: TcpListener,
+    zfsd_socket: &Path,
+    worker_exe: &Path,
+    worker_args: &[&str],
+    limiter: Arc<Mutex<RateLimiter>>,
+    worker_sem: Arc<ConnSemaphore>,
+    stop: Option<Arc<AtomicBool>>,
+) -> anyhow::Result<()> {
+    accept_loop_inner(listener, zfsd_socket, worker_exe, worker_args, limiter, worker_sem, stop)
+}
+
+fn accept_loop_inner(
     listener: TcpListener,
     zfsd_socket: &Path,
     worker_exe: &Path,
@@ -1692,7 +1747,7 @@ mod tests {
 
     #[test]
     fn local_bad_request_refreshes_after_slow_rpc_and_enforces_idle_timeout() {
-        let idle = Duration::from_millis(80);
+        let idle = Duration::from_millis(120);
         let rpcs = with_authed_netd_timeout(
             idle,
             0usize,
@@ -1701,7 +1756,7 @@ mod tests {
                     *rpcs += 1;
                     if *rpcs == 1 {
                         // Exceeds `idle` inside a single zfsd RPC to verify post-completion refresh.
-                        std::thread::sleep(Duration::from_millis(120));
+                        std::thread::sleep(Duration::from_millis(160));
                     }
                     (ZResp::ListEnd, None)
                 }
@@ -1714,17 +1769,263 @@ mod tests {
                 assert!(matches!(r, Msg::Error { code: ErrorCode::BadRequest, .. }), "{r:?}");
                 assert_eq!(sess.call(&Msg::ListSources).unwrap(), Msg::Sources(Vec::new()));
 
-                // Waiting past `idle` with no zfsd RPC must terminate on the next local bad_request.
-                std::thread::sleep(Duration::from_millis(110));
-                let r = sess.call_raw(&Msg::ListSnapshots { source: String::new() }).unwrap();
-                assert!(matches!(r, Msg::Error { code: ErrorCode::BadRequest, .. }), "{r:?}");
-                let eof = sess.reader.recv();
+                // Periodic local bad requests keep `last_msg_at` fresh (< idle) and stay below
+                // MAX_CONSECUTIVE_BAD_REQUESTS, yet must still close once `last_rpc` exceeds `idle`.
+                let mut closed_at = None;
+                for i in 1..MAX_CONSECUTIVE_BAD_REQUESTS {
+                    std::thread::sleep(Duration::from_millis(45));
+                    let r = sess.call_raw(&Msg::ListSnapshots { source: String::new() }).unwrap();
+                    assert!(matches!(r, Msg::Error { code: ErrorCode::BadRequest, .. }), "iter {i}: {r:?}");
+                    if matches!(
+                        sess.reader.recv_timeout(Duration::from_millis(20)),
+                        Err(strata_proto::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    ) {
+                        closed_at = Some(i);
+                        break;
+                    }
+                }
+                let closed_at = closed_at.expect("expected EOF once zfsd RPC idle timeout elapsed");
                 assert!(
-                    matches!(eof, Err(strata_proto::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof),
-                    "expected EOF after idle local bad_request, got {eof:?}"
+                    closed_at < MAX_CONSECUTIVE_BAD_REQUESTS,
+                    "closed only at spam cap ({closed_at}) instead of RPC idle timeout"
                 );
             },
         );
         assert_eq!(rpcs, 2);
+
+        // Completely silent client must also be closed once `idle` elapses without sending any Msg.
+        let idle_silent = Duration::from_millis(80);
+        with_authed_netd_timeout(
+            idle_silent,
+            (),
+            |_, req| panic!("unexpected ZReq on silent session: {req:?}"),
+            |sess| {
+                let t0 = Instant::now();
+                let eof = sess.reader.recv_timeout(Duration::from_secs(2));
+                assert!(
+                    matches!(eof, Err(strata_proto::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+                    "expected EOF on idle session, got {eof:?}"
+                );
+                assert!(t0.elapsed() >= Duration::from_millis(50) && t0.elapsed() < Duration::from_secs(2));
+            },
+        );
+    }
+
+    #[test]
+    fn local_rejects_snapshot_hash_range_during_backup_and_pre_partition_disk_ops() {
+        let block_rpcs = with_authed_netd(
+            0usize,
+            |rpcs, req| match req {
+                ZReq::BeginBackup { .. } => {
+                    *rpcs += 1;
+                    (ZResp::Ready { server_gen: 0, head: None, resume: None, in_progress: false }, None)
+                }
+                ZReq::Abort => {
+                    *rpcs += 1;
+                    (ZResp::Ok, None)
+                }
+                other => panic!("unexpected ZReq forwarded to zfsd: {other:?}"),
+            },
+            |sess| {
+                let ready = sess
+                    .call(&Msg::BeginBackup {
+                        source: "vm1".into(),
+                        kind: SourceKind::Block,
+                        raw: false,
+                        geometry: Some(BlockGeometry { size_bytes: 65536, block_size: 4096 }),
+                        base_gen: None,
+                    })
+                    .unwrap();
+                assert!(matches!(ready, Msg::Ready { .. }), "{ready:?}");
+
+                // Snapshot HashRange during an active backup must be rejected locally without
+                // reaching zfsd (which would treat it as HandleErr::Fatal and orphan the worker).
+                let r = sess
+                    .call_raw(&Msg::HashRange {
+                        source: Some("vm1".into()),
+                        snapshot: Some("s1".into()),
+                        level: 0,
+                        start_index: 0,
+                        count: 1,
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(r, Msg::Error { code: ErrorCode::BadRequest, ref message } if message.contains("active backup")),
+                    "{r:?}"
+                );
+                sess.abort_and_wait(Duration::from_secs(2)).unwrap();
+            },
+        );
+        assert_eq!(block_rpcs, 2);
+
+        let geom = BlockGeometry { size_bytes: 65536, block_size: 4096 };
+        let (part_selects, hash_calls) = with_authed_netd(
+            (0usize, 0usize),
+            |(selects, hashes), req| match req {
+                ZReq::BeginBackup { .. } => {
+                    (ZResp::Ready { server_gen: 0, head: None, resume: None, in_progress: false }, None)
+                }
+                ZReq::SelectPartition { ref part, .. } => {
+                    *selects += 1;
+                    if part == "p1" {
+                        (ZResp::PartitionReady { in_progress: false }, None)
+                    } else {
+                        (ZResp::error(ErrorCode::BadRequest, "unknown partition"), None)
+                    }
+                }
+                ZReq::HashRange { .. } => {
+                    *hashes += 1;
+                    (ZResp::HashChunk { hashes: vec![[0u8; 16]] }, None)
+                }
+                ZReq::Abort => (ZResp::Ok, None),
+                other => panic!("unexpected ZReq forwarded to zfsd: {other:?}"),
+            },
+            |sess| {
+                let ready = sess
+                    .call(&Msg::BeginBackup {
+                        source: "disk0".into(),
+                        kind: SourceKind::Disk,
+                        raw: false,
+                        geometry: None,
+                        base_gen: None,
+                    })
+                    .unwrap();
+                assert!(matches!(ready, Msg::Ready { .. }), "{ready:?}");
+
+                let pre_part_ops = [
+                    Msg::Extent { offset: 0, data: vec![0xAA; 4096], hashes: vec![[1u8; 16]] },
+                    Msg::Discard { offset: 0, len: 4096 },
+                    Msg::Checkpoint { seq: 1 },
+                    Msg::HashRange { source: Some("disk0".into()), snapshot: None, level: 0, start_index: 0, count: 1 },
+                ];
+                for op in &pre_part_ops {
+                    let r = sess.call_raw(op).unwrap();
+                    assert!(
+                        matches!(r, Msg::Error { code: ErrorCode::BadRequest, ref message } if message.contains("active partition")),
+                        "op {op:?}: unexpected reply {r:?}"
+                    );
+                }
+
+                // Once SelectPartition succeeds, backup HashRange reaches zfsd cleanly.
+                let pr = sess.call(&Msg::SelectPartition { part: "p1".into(), geometry: geom }).unwrap();
+                assert!(matches!(pr, Msg::PartitionReady { in_progress: false }), "{pr:?}");
+                let hr = sess
+                    .call(&Msg::HashRange {
+                        source: Some("disk0".into()),
+                        snapshot: None,
+                        level: 0,
+                        start_index: 0,
+                        count: 1,
+                    })
+                    .unwrap();
+                assert!(matches!(hr, Msg::HashRangeReply { ref hashes } if hashes.len() == 1), "{hr:?}");
+
+                // A subsequent failed SelectPartition clears `partition_selected`, so Extent is
+                // rejected locally again without calling StartBlockWrite.
+                let bad_sel = sess.call_raw(&Msg::SelectPartition { part: "missing".into(), geometry: geom }).unwrap();
+                assert!(matches!(bad_sel, Msg::Error { code: ErrorCode::BadRequest, .. }), "{bad_sel:?}");
+                let post_fail =
+                    sess.call_raw(&Msg::Extent { offset: 0, data: vec![0xBB; 4096], hashes: vec![[2u8; 16]] }).unwrap();
+                assert!(
+                    matches!(post_fail, Msg::Error { code: ErrorCode::BadRequest, ref message } if message.contains("active partition")),
+                    "{post_fail:?}"
+                );
+                sess.abort_and_wait(Duration::from_secs(2)).unwrap();
+            },
+        );
+        assert_eq!((part_selects, hash_calls), (2, 1));
+    }
+
+    #[test]
+    fn zfsd_error_and_idle_hangup_terminate_session_without_extra_client_frame() {
+        let cases = [
+            ("list_sources_err", Msg::ListSources),
+            (
+                "hash_range_err",
+                Msg::HashRange {
+                    source: Some("vm1".into()),
+                    snapshot: Some("s1".into()),
+                    level: 0,
+                    start_index: 0,
+                    count: 1,
+                },
+            ),
+            (
+                "ranges_restore_err",
+                Msg::BeginRestore {
+                    source: "vm1".into(),
+                    snapshot: "s1".into(),
+                    mode: RestoreMode::Ranges { ranges: vec![(0, 1)] },
+                },
+            ),
+        ];
+
+        for (label, req_msg) in cases {
+            let srv_seed = Ed25519Seed::generate();
+            let srv_pk = srv_seed.public_key();
+            let cli_seed = Ed25519Seed::generate();
+            let cli_pk = cli_seed.public_key();
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (zfsd_end, worker_zfsd_end) = LocalSock::pair().unwrap();
+
+            let zfsd_t = std::thread::spawn(move || {
+                let mut nonce = [0u8; 32];
+                while let Some(rcv) = zfsd_end.recv().unwrap() {
+                    let req = ZReq::decode(&rcv.msg).unwrap();
+                    let (resp, hangup) = match req {
+                        ZReq::GetServerKey => (ZResp::ServerKey { pubkey: srv_pk.0 }, false),
+                        ZReq::SignTlsServerVerify { payload } => {
+                            (ZResp::Signed { sig: srv_seed.sign(&payload) }, false)
+                        }
+                        ZReq::Challenge => {
+                            nonce = random32();
+                            (ZResp::Challenge { nonce }, false)
+                        }
+                        ZReq::VerifyClient { version, client, tls_ekm, pubkey, sig } => {
+                            let msg = client_auth_message(&srv_pk, &tls_ekm, &nonce);
+                            assert_eq!(version, PROTOCOL_VERSION);
+                            assert_eq!(client, "nas");
+                            assert_eq!(pubkey, cli_pk.0);
+                            cli_pk.verify(msg.as_slice(), &sig).unwrap();
+                            (ZResp::Authenticated { version: PROTOCOL_VERSION, role: Role::ReadWrite }, false)
+                        }
+                        _ => (ZResp::error(ErrorCode::Forbidden, "restore token revoked"), true),
+                    };
+                    zfsd_end.send(&resp.encode().unwrap(), &[]).unwrap();
+                    if hangup {
+                        drop(zfsd_end);
+                        return;
+                    }
+                }
+            });
+
+            let c_tcp = TcpStream::connect(addr).unwrap();
+            let (s_tcp, _) = listener.accept().unwrap();
+            let srv_t = std::thread::spawn(move || serve_connected(s_tcp, worker_zfsd_end, false));
+
+            let (mut sess, role) = client_handshake(c_tcp, srv_pk, "nas", Compression::Off, 1, None, |ekm, nonce| {
+                let msg = client_auth_message(&srv_pk, ekm, nonce);
+                Ok((cli_pk.0, cli_seed.sign(msg.as_slice())))
+            })
+            .unwrap();
+            assert_eq!(role, Role::ReadWrite);
+
+            let reply = sess.call_raw(&req_msg).unwrap();
+            assert!(
+                matches!(reply, Msg::Error { code: ErrorCode::Forbidden, ref message } if message.contains("revoked")),
+                "{label}: unexpected reply {reply:?}"
+            );
+            // Without sending another client frame, netd must close immediately on zfsd hangup.
+            let eof = sess.reader.recv_timeout(Duration::from_secs(2));
+            assert!(
+                matches!(eof, Err(strata_proto::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+                "{label}: expected EOF right after ZResp::Error + zfsd hangup, got {eof:?}"
+            );
+            drop(sess);
+            srv_t.join().unwrap().unwrap();
+            zfsd_t.join().unwrap();
+        }
     }
 }

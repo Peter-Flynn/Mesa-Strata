@@ -66,7 +66,8 @@ fn sandboxed_netd_worker_completes_option_c_session() {
     let (s_tcp, _) = listener.accept().unwrap();
 
     let worker_exe = Path::new(env!("CARGO_BIN_EXE_strata-netd"));
-    let mut child = strata_netd::spawn_worker(worker_exe, &["--worker"], &s_tcp, &worker_zfsd_end).unwrap();
+    let mut child =
+        strata_netd::spawn_worker_for_test(worker_exe, &["--worker"], &s_tcp, &worker_zfsd_end, &[]).unwrap();
     drop(s_tcp);
     drop(worker_zfsd_end);
 
@@ -94,7 +95,9 @@ fn sandboxed_netd_worker_completes_option_c_session() {
     let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let _c2 = TcpStream::connect(l2.local_addr().unwrap()).unwrap();
     let (s2, _) = l2.accept().unwrap();
-    assert!(strata_netd::spawn_worker(Path::new("/nonexistent/strata-netd"), &["--worker"], &s2, &b).is_err());
+    assert!(
+        strata_netd::spawn_worker_for_test(Path::new("/nonexistent/strata-netd"), &["--worker"], &s2, &b, &[]).is_err()
+    );
     drop((a, b, s2));
 }
 
@@ -251,12 +254,13 @@ fn accept_loop_enforces_worker_cap_past_auth_and_reaps_orphaned_worker() {
         "worker permit was not released after worker 1 exited"
     );
 
-    let (mut sess3, _zfsd_fd3) = connect_authed();
+    let (mut sess3, zfsd_fd3) = connect_authed();
     assert_eq!(sess3.call(&Msg::ListSources).unwrap(), Msg::Sources(Vec::new()));
     assert!(worker_sem.try_acquire().is_none());
 
-    // Shutting down worker 2's zfsd socket (as revoke_restore_tokens does) must cause the real
-    // seccomp-sandboxed worker to exit immediately on the next local BadRequest, releasing its slot.
+    // Refresh worker 2's recv_timeout slice right before shutting down its zfsd socket so the
+    // immediate local BadRequest path is exercised without racing the 1s idle poll.
+    assert_eq!(sess2.call(&Msg::ListSources).unwrap(), Msg::Sources(Vec::new()));
     rustix::net::shutdown(&zfsd_fd2, rustix::net::Shutdown::Both).unwrap();
     let reply = sess2.call_raw(&Msg::ListSnapshots { source: String::new() }).unwrap();
     assert!(matches!(reply, Msg::Error { code: ErrorCode::BadRequest, .. }), "{reply:?}");
@@ -271,15 +275,30 @@ fn accept_loop_enforces_worker_cap_past_auth_and_reaps_orphaned_worker() {
         "worker permit was not released after orphaned sandboxed worker exited"
     );
 
-    sess3.close().unwrap();
+    // Shutting down worker 3's zfsd socket while the client stays completely silent must reap the
+    // idle seccomp-sandboxed worker and release its worker slot within <= 2s without any client Msg.
+    let t_idle_hup = Instant::now();
+    rustix::net::shutdown(&zfsd_fd3, rustix::net::Shutdown::Both).unwrap();
+    let eof3 = sess3.reader.recv_timeout(Duration::from_secs(2));
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        matches!(eof3, Err(strata_proto::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+        "expected EOF from idle sandboxed worker after zfsd hangup, got {eof3:?}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
             let p1 = worker_sem.try_acquire();
             let p2 = worker_sem.try_acquire();
             p1.is_some() && p2.is_some()
         }),
-        "all worker permits were not released after all sessions closed"
+        "idle worker permit was not released within 2s after zfsd hangup ({:?})",
+        t_idle_hup.elapsed()
     );
+    assert!(
+        t_idle_hup.elapsed() <= Duration::from_secs(2),
+        "idle worker took too long to exit after zfsd hangup: {:?}",
+        t_idle_hup.elapsed()
+    );
+    drop(sess3);
 
     stop.store(true, Ordering::Release);
     let _ = TcpStream::connect(addr);

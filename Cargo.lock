@@ -866,6 +866,7 @@ dependencies = [
  "log",
  "rustix",
  "strata-blockio",
+ "strata-netd",
  "strata-proto",
 ]
 
