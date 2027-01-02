@@ -7,6 +7,8 @@
     <ProductVersion Condition="'$(ProductVersion)' == ''">0.1.0</ProductVersion>
     <StageDir Condition="'$(StageDir)' == ''">$(MSBuildProjectDirectory)\..\..\target\msi-stage</StageDir>
     <DefineConstants>StageDir=$(StageDir);ProductVersion=$(ProductVersion)</DefineConstants>
+    <!-- WIX1149 warns on MSI 5.0 ServiceConfig, retained for FailureActionsWhen and PreShutdownDelay (which util:ServiceConfig lacks). -->
+    <SuppressSpecificWarnings>1149</SuppressSpecificWarnings>
   </PropertyGroup>
 
   <ItemGroup>
