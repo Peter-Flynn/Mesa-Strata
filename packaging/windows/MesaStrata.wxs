@@ -45,12 +45,16 @@
                            TerminateProcess="0"
                            RebootPrompt="no" />
 
-    <!-- Default util:CloseApplication runs Before="InstallFiles", which is after both
-         MajorUpgrade's RemoveExistingProducts (After="InstallInitialize") and uninstall's
-         RemoveFiles; override here so strata-ui.exe closes first on upgrades and uninstalls. -->
+    <!-- Default util:CloseApplication runs Before="InstallFiles" (4000), which is after
+         uninstall's RemoveFiles (3500). Sequencing it Before="RemoveExistingProducts" would
+         generate a deferred script record via WcaDoDeferredAction between InstallInitialize
+         and RemoveExistingProducts, violating ICE63 and failing with MSI error 2613. Placing
+         it After="RemoveExistingProducts" (1502) keeps RemoveExistingProducts directly after
+         InstallInitialize while closing strata-ui.exe before StopServices/RemoveFiles on both
+         standalone uninstalls and the old-product uninstall inside MajorUpgrade. -->
     <InstallExecuteSequence>
       <Custom Action="override Wix4CloseApplications_$(sys.BUILDARCHSHORT)"
-              Before="RemoveExistingProducts"
+              After="RemoveExistingProducts"
               Condition="VersionNT &gt; 400" />
     </InstallExecuteSequence>
 

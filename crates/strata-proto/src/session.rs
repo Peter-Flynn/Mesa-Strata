@@ -360,6 +360,12 @@ fn ceil_ms(d: Duration) -> u64 {
     u64::try_from(ns.saturating_add(999_999) / 1_000_000).unwrap_or(u64::MAX).max(1)
 }
 
+#[cfg(not(windows))]
+fn rcvtimeo_needs_update(current: Option<Duration>, target: Duration) -> bool {
+    let tol = (target / 16).min(Duration::from_secs(5));
+    current.is_none_or(|cur| cur > target.saturating_add(tol) || cur < target.saturating_sub(tol))
+}
+
 pub(crate) struct TlsReadHalf {
     core: Arc<TlsCore>,
     read_sock: BufReader<SharedTcp>,
@@ -474,7 +480,7 @@ impl TlsReadHalf {
                 #[cfg(not(windows))]
                 if self.read_sock.buffer().is_empty() {
                     let target = Duration::from_millis(ceil_ms(rem));
-                    if self.current_rcvtimeo != Some(target) {
+                    if rcvtimeo_needs_update(self.current_rcvtimeo, target) {
                         let _ = self.read_sock.get_ref().0.set_read_timeout(Some(target));
                         self.current_rcvtimeo = Some(target);
                     }
@@ -2366,5 +2372,24 @@ mod tests {
                 "{label}: expected timeout near {idle:?}, got {elapsed:?}"
             );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn rcvtimeo_slack_avoids_hot_path_churn_and_tightens_near_deadline() {
+        let idle = Duration::from_secs(900);
+        assert!(rcvtimeo_needs_update(None, idle));
+        assert!(!rcvtimeo_needs_update(Some(idle), Duration::from_millis(899_999)));
+        assert!(!rcvtimeo_needs_update(Some(idle), Duration::from_secs(895)));
+        assert!(rcvtimeo_needs_update(Some(idle), Duration::from_millis(894_999)));
+
+        // Slack shrinks proportionally (target / 16) as remaining time approaches 0.
+        assert!(!rcvtimeo_needs_update(Some(Duration::from_millis(170)), Duration::from_millis(160)));
+        assert!(rcvtimeo_needs_update(Some(Duration::from_millis(171)), Duration::from_millis(160)));
+        assert!(rcvtimeo_needs_update(Some(Duration::from_millis(11)), Duration::from_millis(10)));
+        assert!(rcvtimeo_needs_update(Some(Duration::from_millis(2)), Duration::from_millis(1)));
+
+        // Recovers upward once a fresh batch resets remaining timeout.
+        assert!(rcvtimeo_needs_update(Some(Duration::from_millis(20)), idle));
     }
 }
