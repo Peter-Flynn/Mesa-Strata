@@ -32,9 +32,18 @@ fn valid_stream(fromguid: u64, toguid: u64) -> Vec<u8> {
 fn exit_codes_under_seccomp() {
     let s = valid_stream(0, 77);
 
-    let (code, stdout, stderr) = run_zvalidate(&["--fromguid", "0", "--toguid", "77"], &s);
+    let (code, stdout, stderr) = run_zvalidate(&["--fromguid", "0", "--toguid", "77", "--objset-type", "zfs"], &s);
     assert_eq!(code, Some(0), "stderr: {stderr}");
     assert_eq!(stdout, s);
+
+    let (code, stdout, stderr) = run_zvalidate(&["--fromguid", "0", "--toguid", "77", "--objset-type", "zvol"], &s);
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("objset type"), "stderr: {stderr}");
+
+    let (code, _, stderr) = run_zvalidate(&["--fromguid", "0", "--objset-type", "bogus"], &s);
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("invalid --objset-type"), "stderr: {stderr}");
 
     let (code, stdout, stderr) = run_zvalidate(&["--fromguid", "0", "--toguid", "77", "--require-raw"], &s);
     assert_eq!(code, Some(1), "stderr: {stderr}");

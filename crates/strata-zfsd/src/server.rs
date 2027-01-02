@@ -39,7 +39,7 @@ use strata_proto::msg::{
 };
 use strata_proto::names::{server_snapshot_name, unix_now as now, valid_name};
 use strata_proto::zipc::{BLOCK_RANGES_MAX, CloneOwner, HASH_CHUNK_MAX, LAYOUT_IPC_CHUNK, ZReq, ZResp};
-use strata_zfs::{Job, RecvOpts, SendFlags, ZValidate, ZValidateOpts, ZValidateStatus, Zfs, ZfsError};
+use strata_zfs::{DsType, Job, RecvOpts, SendFlags, ZValidate, ZValidateOpts, ZValidateStatus, Zfs, ZfsError};
 
 use crate::auth::{AuthStore, MAX_RESTORE_TOKEN_TTL_SECS};
 use crate::config::{ClientKeys, ServerConfig};
@@ -1512,6 +1512,7 @@ enum ReapOutcome {
 struct DatasetBackup {
     _slot: Slot,
     source: String,
+    kind: SourceKind,
     raw: bool,
     generation: u64,
     base_guid: u64,
@@ -2752,6 +2753,7 @@ impl Conn {
         self.backup = Some(Backup::Dataset(DatasetBackup {
             _slot: slot,
             source,
+            kind,
             raw,
             generation: 0,
             base_guid: 0,
@@ -3190,11 +3192,17 @@ impl Conn {
                 return err(ErrorCode::Internal, e.to_string());
             }
         };
+        let expected_objset_type = match b.kind {
+            SourceKind::Dataset => Some(DsType::Filesystem),
+            SourceKind::Zvol => Some(DsType::Volume),
+            SourceKind::Block | SourceKind::Disk => unreachable!("DatasetBackup only holds Dataset or Zvol"),
+        };
         let zopts = ZValidateOpts {
             fromguid: expected_fromguid,
             toguid: expected_toguid,
             allow_raw,
             require_raw: false,
+            expected_objset_type,
             drop_to_nobody: false,
         };
         let zval = match ZValidate::spawn(&zopts, pipe1_r, rx.stdin) {
@@ -5190,6 +5198,7 @@ mod tests {
                     toguid: None,
                     allow_raw: expect_raw,
                     require_raw: expect_raw,
+                    expected_objset_type: Some(strata_zstream::record::DMU_OST_ZFS),
                 });
                 let mut validated = Vec::new();
                 v.push(&stream, &mut validated).unwrap();
@@ -6635,5 +6644,57 @@ mod tests {
         eph_b_blk_t.join().unwrap();
         assert!(srv.zfs.children("tank/strata/_clones").unwrap().is_empty());
         assert!(srv.ephemeral_sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_receive_pins_objset_type_to_declared_source_kind() {
+        use std::io::Write;
+        use strata_zstream::record::{DMU_OST_ZFS, DMU_OST_ZVOL};
+        use strata_zstream::writer::{Begin, StreamWriter};
+
+        let make_stream = |ost: u32, toguid: u64| {
+            let mut b = Begin::new(toguid, 0, "rpool/src@s1");
+            b.objset_type = ost;
+            StreamWriter::begin(Vec::new(), &b).unwrap().end().unwrap()
+        };
+
+        let (_dir, srv, rw_seed, _) = test_server(8);
+        init_nas_tree(&*srv.zfs);
+
+        let (rw, rw_t) = connect_authed(&srv, &rw_seed, Role::ReadWrite);
+        let run_case = |source: &str, kind: SourceKind, stream: &[u8]| {
+            assert!(matches!(
+                rpc(
+                    &rw,
+                    &ZReq::BeginBackup { source: source.into(), kind, raw: false, geometry: None, base_gen: None },
+                ),
+                ZResp::Ready { server_gen: 0, .. }
+            ));
+            rw.send(&ZReq::StartReceive.encode().unwrap(), &[]).unwrap();
+            let rcv = rw.recv().unwrap().unwrap();
+            assert_eq!(ZResp::decode(&rcv.msg).unwrap(), ZResp::ReceiveReady);
+            let mut pipe = std::fs::File::from(rcv.fds.into_iter().next().unwrap());
+            let _ = pipe.write_all(stream);
+            drop(pipe);
+            rpc(&rw, &ZReq::Commit { generation: 1, interval_secs: None })
+        };
+
+        // Declared Dataset rejects DMU_OST_ZVOL and leaves no dataset behind; accepts DMU_OST_ZFS.
+        let bad_fs = run_case("fs1", SourceKind::Dataset, &make_stream(DMU_OST_ZVOL, 101));
+        assert!(matches!(bad_fs, ZResp::Error { code: ErrorCode::Validation, .. }), "{bad_fs:?}");
+        assert!(!srv.zfs.exists("tank/strata/nas/ds/fs1").unwrap());
+        assert!(matches!(
+            run_case("fs1", SourceKind::Dataset, &make_stream(DMU_OST_ZFS, 102)),
+            ZResp::Committed { .. }
+        ));
+
+        // Declared Zvol rejects DMU_OST_ZFS and leaves no dataset behind; accepts DMU_OST_ZVOL.
+        let bad_zv = run_case("zv1", SourceKind::Zvol, &make_stream(DMU_OST_ZFS, 201));
+        assert!(matches!(bad_zv, ZResp::Error { code: ErrorCode::Validation, .. }), "{bad_zv:?}");
+        assert!(!srv.zfs.exists("tank/strata/nas/ds/zv1").unwrap());
+        assert!(matches!(run_case("zv1", SourceKind::Zvol, &make_stream(DMU_OST_ZVOL, 202)), ZResp::Committed { .. }));
+
+        drop(rw);
+        rw_t.join().unwrap();
     }
 }

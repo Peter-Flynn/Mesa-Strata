@@ -14,12 +14,18 @@ let
     ;
   cfg = config.services.strata.client;
   zfsPkg = config.boot.zfs.package;
+  baseZfsMod = config.boot.kernelPackages.${zfsPkg.kernelModuleAttribute};
   netSocket = "/run/strata/client-net.sock";
   openHelperSocket = "/run/strata/open.sock";
   stateDir = "/var/lib/strata-client";
   datasetSources = lib.filter (s: s.dataset != null) (lib.attrValues cfg.sources);
   hasDatasetSources = datasetSources != [ ];
   hasBlockSources = lib.any (s: s.file != null || s.device != null) (lib.attrValues cfg.sources);
+  apply18861 =
+    hasDatasetSources
+    && cfg.patchOpenZfs18861
+    && lib.versionAtLeast baseZfsMod.version "2.4.4"
+    && lib.versionOlder baseZfsMod.version "2.4.5";
   # zfs-allow(8) requires `mount` alongside `snapshot` and `destroy`; the strata user still
   # can't mount anything, because Linux doesn't let non-root users mount.
   delegation = "snapshot,send,bookmark,hold,release,destroy,mount";
@@ -149,6 +155,11 @@ in
       type = types.attrsOf (types.submodule sourceModule);
       default = { };
     };
+    patchOpenZfs18861 = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Patch the OpenZFS kernel module with upstream PR #18861 (receive_spill OOB fix, commit 1ff8fc14aa) when dataset sources are configured on OpenZFS 2.4.4 (< 2.4.5).";
+    };
     nice = mkOption {
       type = types.ints.between (-20) 19;
       default = 10;
@@ -160,51 +171,66 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions = lib.concatLists (
-      lib.mapAttrsToList (
-        n: s:
-        let
-          targetCount =
-            (if s.dataset != null then 1 else 0)
-            + (if s.file != null then 1 else 0)
-            + (if s.device != null then 1 else 0);
-          isBlock = s.file != null || s.device != null;
-        in
-        [
-          {
-            assertion = targetCount == 1;
-            message = "services.strata.client.sources.${n}: must set exactly one of dataset, file, or device.";
-          }
-          {
-            assertion = s.file == null || lib.hasPrefix "/" s.file;
-            message = "services.strata.client.sources.${n}: file must be an absolute path.";
-          }
-          {
-            assertion = s.device == null || lib.hasPrefix "/" s.device;
-            message = "services.strata.client.sources.${n}: device must be an absolute path.";
-          }
-          {
-            assertion = isBlock || s.createSnapshots || (s.snapshotPattern != null && s.snapshotPattern != "");
-            message = "services.strata.client.sources.${n}: createSnapshots = false needs a non-empty snapshotPattern.";
-          }
-          {
-            assertion = isBlock || !s.createSnapshots || s.snapshotPattern == null;
-            message = "services.strata.client.sources.${n}: snapshotPattern cannot be set when createSnapshots = true.";
-          }
-          {
-            assertion = !isBlock || !s.raw;
-            message = "services.strata.client.sources.${n}: raw = true is only valid for dataset sources.";
-          }
-          {
-            assertion = !isBlock || s.createSnapshots;
-            message = "services.strata.client.sources.${n}: createSnapshots = false is only valid for dataset sources.";
-          }
-          {
-            assertion = !isBlock || s.snapshotPattern == null;
-            message = "services.strata.client.sources.${n}: snapshotPattern is only valid for dataset sources.";
-          }
-        ]
-      ) cfg.sources
+    assertions =
+      lib.optional hasDatasetSources {
+        assertion = lib.versionAtLeast zfsPkg.version "2.4.4";
+        message = "services.strata.client dataset sources need OpenZFS 2.4.4 or newer (CVE-2026-79619); boot.zfs.package is ${zfsPkg.version}.";
+      }
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          n: s:
+          let
+            targetCount =
+              (if s.dataset != null then 1 else 0)
+              + (if s.file != null then 1 else 0)
+              + (if s.device != null then 1 else 0);
+            isBlock = s.file != null || s.device != null;
+          in
+          [
+            {
+              assertion = targetCount == 1;
+              message = "services.strata.client.sources.${n}: must set exactly one of dataset, file, or device.";
+            }
+            {
+              assertion = s.file == null || lib.hasPrefix "/" s.file;
+              message = "services.strata.client.sources.${n}: file must be an absolute path.";
+            }
+            {
+              assertion = s.device == null || lib.hasPrefix "/" s.device;
+              message = "services.strata.client.sources.${n}: device must be an absolute path.";
+            }
+            {
+              assertion = isBlock || s.createSnapshots || (s.snapshotPattern != null && s.snapshotPattern != "");
+              message = "services.strata.client.sources.${n}: createSnapshots = false needs a non-empty snapshotPattern.";
+            }
+            {
+              assertion = isBlock || !s.createSnapshots || s.snapshotPattern == null;
+              message = "services.strata.client.sources.${n}: snapshotPattern cannot be set when createSnapshots = true.";
+            }
+            {
+              assertion = !isBlock || !s.raw;
+              message = "services.strata.client.sources.${n}: raw = true is only valid for dataset sources.";
+            }
+            {
+              assertion = !isBlock || s.createSnapshots;
+              message = "services.strata.client.sources.${n}: createSnapshots = false is only valid for dataset sources.";
+            }
+            {
+              assertion = !isBlock || s.snapshotPattern == null;
+              message = "services.strata.client.sources.${n}: snapshotPattern is only valid for dataset sources.";
+            }
+          ]
+        ) cfg.sources
+      );
+
+    # Defer boot.zfs.modulePackage to services.strata.server when both modules are enabled on
+    # the same NixOS host so two distinct mkDefault derivations cannot conflict.
+    boot.zfs.modulePackage = mkIf (apply18861 && !(config.services.strata.server.enable or false)) (
+      lib.mkDefault (
+        baseZfsMod.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [ ./patches/openzfs-18861-receive-spill-oob.patch ];
+        })
+      )
     );
 
     environment.etc."strata/client.json".source = clientJson;

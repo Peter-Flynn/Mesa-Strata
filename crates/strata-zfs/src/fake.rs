@@ -718,7 +718,13 @@ fn receive_thread(fake: Fake, target: String, opts: RecvOpts, mut input: File) -
     let (refs, tombs, lengths, resume, start_bytes) = start;
     let mut apply = Apply { objects: fake.load(&refs)?, refs, dirty: BTreeSet::new(), tombs, lengths, resume };
 
-    let mut v = Validator::new(Expect { fromguid, toguid: None, allow_raw: true, require_raw: false });
+    let mut v = Validator::new(Expect {
+        fromguid,
+        toguid: None,
+        allow_raw: true,
+        require_raw: false,
+        expected_objset_type: None,
+    });
     let mut validated = Vec::new();
     let mut pending = Vec::new();
     v.push(&first, &mut validated).map_err(|e| ZfsError::Failed(format!("receive: {e}")))?;

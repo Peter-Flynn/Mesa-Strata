@@ -11,6 +11,7 @@ use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
 use std::process::exit;
 
+use strata_zstream::record::{DMU_OST_ZFS, DMU_OST_ZVOL};
 use strata_zstream::{Expect, PushError, Validator};
 
 const EXIT_OK: i32 = 0;
@@ -38,6 +39,7 @@ fn parse_args() -> Result<Expect, String> {
     let mut toguid: Option<u64> = None;
     let mut allow_raw = false;
     let mut require_raw = false;
+    let mut expected_objset_type: Option<u32> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fromguid" => {
@@ -59,11 +61,22 @@ fn parse_args() -> Result<Expect, String> {
                 allow_raw = true;
                 require_raw = true;
             }
+            "--objset-type" => {
+                if expected_objset_type.is_some() {
+                    return Err("duplicate --objset-type".into());
+                }
+                let val = args.next().ok_or("missing value for --objset-type")?;
+                expected_objset_type = Some(match val.as_str() {
+                    "zfs" => DMU_OST_ZFS,
+                    "zvol" => DMU_OST_ZVOL,
+                    _ => return Err(format!("invalid --objset-type {val:?} (expected zfs or zvol)")),
+                });
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
     let fromguid = fromguid.ok_or("missing required --fromguid")?;
-    Ok(Expect { fromguid, toguid, allow_raw, require_raw })
+    Ok(Expect { fromguid, toguid, allow_raw, require_raw, expected_objset_type })
 }
 
 #[cfg(target_os = "linux")]

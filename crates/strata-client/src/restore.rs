@@ -117,9 +117,13 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
     if zfs.exists(&target)? {
         bail!("{target} already exists; pick another --target");
     }
+    let local_ds_type = match ds {
+        Some(ds) if zfs.exists(ds)? => Some(zfs.dataset_type(ds)?),
+        _ => None,
+    };
     if o.replace
+        && local_ds_type.is_some()
         && let Some(ds) = ds
-        && zfs.exists(ds)?
     {
         let kids = zfs.children(ds)?;
         if !kids.is_empty() {
@@ -132,9 +136,9 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
     let mut base = None;
     // OpenZFS rejects `-o origin=<snap>` across pools, so cross-pool restores must be full.
     if !o.full
+        && local_ds_type.is_some()
         && let Some(ds) = ds
         && ds.split('/').next() == target.split('/').next()
-        && zfs.exists(ds)?
     {
         let local = zfs.snapshots(ds, &[])?;
         let older = snaps.iter().take_while(|x| x.name != s.name);
@@ -149,7 +153,7 @@ pub fn restore(zfs: &dyn Zfs, net: &NetClient, src: Option<&SourceConfig>, o: &R
     retry_busy(BusyBackoff::restore(net.retry_scale()), "restore", || {
         loop {
             let base_ref = base.as_ref().map(|(srv, loc)| (*srv, loc.as_str()));
-            match receive(zfs, net, &o.source, allow_raw, &target, s, base_ref, no_mount)? {
+            match receive(zfs, net, &o.source, allow_raw, local_ds_type, &target, s, base_ref, no_mount)? {
                 Ok(()) => return Ok(Ok(())),
                 Err(Refused::NotAncestor) if base.is_some() => {
                     log::info!("the shared snapshot is not an ancestor of {}; restoring the full snapshot", s.name);
@@ -258,6 +262,7 @@ fn receive(
     net: &NetClient,
     source: &str,
     allow_raw: bool,
+    expected_objset_type: Option<DsType>,
     target: &str,
     s: &SnapshotInfo,
     base: Option<(&SnapshotInfo, &str)>,
@@ -274,6 +279,7 @@ fn receive(
         toguid: Some(s.guid),
         allow_raw,
         require_raw: allow_raw,
+        expected_objset_type,
         drop_to_nobody: true,
     };
     let zval = strata_zfs::ZValidate::spawn(&zopts, pipe1_r, rx.stdin).context("spawning strata-zvalidate")?;
@@ -1089,6 +1095,86 @@ mod tests {
             "rpool/secret-zvol"
         );
         assert_eq!(*vol_spy.events.lock().unwrap(), vec!["receive:rpool/secret-zvol:no_mount=true"]);
+
+        drop(net);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn restore_pins_objset_type_to_local_dataset_type() {
+        use std::sync::Mutex;
+        use strata_zfs::{SendFlags, WrappedZfs};
+
+        let cli_dir = tempfile::tempdir().unwrap();
+        let srv_dir = tempfile::tempdir().unwrap();
+        let z = Fake::open(cli_dir.path()).unwrap();
+        let srv = Fake::open(srv_dir.path()).unwrap();
+        z.create_pool("rpool").unwrap();
+        z.create("rpool/home", &[]).unwrap();
+        srv.create_pool("tank").unwrap();
+        srv.create("tank/home", &[]).unwrap();
+        srv.write_object("tank/home", 1, b"payload").unwrap();
+        srv.snapshot(&["tank/home@s1".into()], &[]).unwrap();
+        let snap = srv.snapshots("tank/home", &[]).unwrap().pop().unwrap();
+        let info = SnapshotInfo { name: "s1".into(), guid: snap.guid, generation: 1, unix_time: 100, used_bytes: 0 };
+
+        let (a, b) = LocalSock::pair().unwrap();
+        let srv_for_peer = srv.clone();
+        let peer = std::thread::spawn(move || {
+            while let Some(m) = b.recv().unwrap() {
+                match CReq::decode(&m.msg).unwrap() {
+                    CReq::ListSnapshots { .. } => {
+                        b.send(&CResp::Snapshot(info.clone()).encode().unwrap(), &[]).unwrap();
+                        b.send(&CResp::ListEnd.encode().unwrap(), &[]).unwrap();
+                    }
+                    CReq::Restore { snapshot, .. } => {
+                        let fd = m.fds.into_iter().next().unwrap();
+                        let job = srv_for_peer
+                            .send(&format!("tank/home@{snapshot}"), None, SendFlags::standard(false), None, fd)
+                            .unwrap();
+                        // Broken pipe is expected when strata-zvalidate rejects a mismatched objset type.
+                        let _ = job.wait();
+                        b.send(&CResp::Restored.encode().unwrap(), &[]).unwrap();
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let net = NetClient::new(a);
+        let src = SourceConfig {
+            dataset: Some("rpool/home".into()),
+            file: None,
+            device: None,
+            interval: None,
+            randomized_delay_sec: None,
+            stale_after: None,
+            create_snapshots: true,
+            snapshot_pattern: None,
+            raw: false,
+        };
+        let mk_opts = |target: &str| RestoreOpts {
+            source: "home".into(),
+            snapshot: Some("s1".into()),
+            target: Some(target.into()),
+            replace: false,
+            yes: true,
+            full: true,
+        };
+
+        // Local source is a Volume, server sends DMU_OST_ZFS: refused by `--objset-type zvol`.
+        let vol_spy = WrappedZfs(SpyZfs {
+            inner: &z,
+            volume_ds: Some("rpool/home"),
+            fail_set_props_ds: None,
+            events: Mutex::new(Vec::new()),
+        });
+        let err = restore(&vol_spy, &net, Some(&src), &mk_opts("rpool/home-mismatch")).unwrap_err();
+        assert!(format!("{err:#}").contains("objset type"), "{err:#}");
+        assert!(!z.exists("rpool/home-mismatch").unwrap());
+
+        // Local source is a Filesystem, server sends DMU_OST_ZFS: passes `--objset-type zfs`.
+        assert_eq!(restore(&z, &net, Some(&src), &mk_opts("rpool/home-ok")).unwrap(), "rpool/home-ok");
 
         drop(net);
         peer.join().unwrap();

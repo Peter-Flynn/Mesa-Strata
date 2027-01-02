@@ -94,6 +94,7 @@ pub struct ZValidateOpts {
     pub toguid: Option<u64>,
     pub allow_raw: bool,
     pub require_raw: bool,
+    pub expected_objset_type: Option<crate::DsType>,
     pub drop_to_nobody: bool,
 }
 
@@ -122,6 +123,12 @@ impl ZValidate {
         }
         if opts.require_raw {
             cmd.arg("--require-raw");
+        }
+        if let Some(ost) = opts.expected_objset_type {
+            cmd.arg("--objset-type").arg(match ost {
+                crate::DsType::Filesystem => "zfs",
+                crate::DsType::Volume => "zvol",
+            });
         }
         cmd.env_clear().current_dir("/").stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout)).stderr(Stdio::piped());
         if opts.drop_to_nobody && rustix::process::geteuid().is_root() {
