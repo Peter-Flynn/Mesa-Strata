@@ -26,6 +26,9 @@ let
     && cfg.patchOpenZfs18861
     && lib.versionAtLeast baseZfsMod.version "2.4.4"
     && lib.versionOlder baseZfsMod.version "2.4.5";
+  serverApplies18861 =
+    (config.services.strata.server.enable or false)
+    && (config.services.strata.server.patchOpenZfs18861 or false);
   # zfs-allow(8) requires `mount` alongside `snapshot` and `destroy`; the strata user still
   # can't mount anything, because Linux doesn't let non-root users mount.
   delegation = "snapshot,send,bookmark,hold,release,destroy,mount";
@@ -223,9 +226,10 @@ in
         ) cfg.sources
       );
 
-    # Defer boot.zfs.modulePackage to services.strata.server when both modules are enabled on
-    # the same NixOS host so two distinct mkDefault derivations cannot conflict.
-    boot.zfs.modulePackage = mkIf (apply18861 && !(config.services.strata.server.enable or false)) (
+    # Defer boot.zfs.modulePackage to services.strata.server only when the server module
+    # also applies PR #18861 so co-enabled hosts cannot hit a mkDefault derivation conflict
+    # while server.patchOpenZfs18861 = false + client.patchOpenZfs18861 = true still patches zfs.ko.
+    boot.zfs.modulePackage = mkIf (apply18861 && !serverApplies18861) (
       lib.mkDefault (
         baseZfsMod.overrideAttrs (old: {
           patches = (old.patches or [ ]) ++ [ ./patches/openzfs-18861-receive-spill-oob.patch ];

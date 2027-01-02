@@ -591,6 +591,49 @@ in
             client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/secret-restored/f")
             == "b" * 9000
         )
+        # Exercise client-side incremental raw receive (-o origin=) resizing the compressed
+        # 5120 -> 9216 B SA spill block (OpenZFS PR #18861 receive_spill fix on the client kernel).
+        secret_snaps = client.succeed("strata snapshots secret | awk 'NR > 1 {print $1}'").split()
+        assert (
+            len(secret_snaps) == 3 and secret_snaps[0].endswith("-g1") and secret_snaps[1].endswith("-g2")
+        ), secret_snaps
+        secret_g1, secret_g2 = secret_snaps[0], secret_snaps[1]
+        client.succeed(f"strata restore secret {secret_g1} --target rpool/secret-g1")
+        assert client.succeed("zfs get -H -o value keystatus rpool/secret-g1").strip() == "unavailable"
+        client.succeed(
+            "jq --arg d rpool/secret-g1 '.sources.secret.dataset = $d' /etc/strata/client.json > /tmp/secret-inc.json"
+        )
+        inc_out = client.succeed(
+            f"strata --config /tmp/secret-inc.json restore secret {secret_g2} --target rpool/secret-inc 2>&1"
+        )
+        assert "incrementally" in inc_out, inc_out
+        assert client.succeed("zfs get -H -o value origin rpool/secret-inc").strip() == f"rpool/secret-g1@{secret_g1}"
+        assert client.succeed("zfs get -H -o value encryptionroot rpool/secret-inc").strip() == "rpool/secret-g1"
+        assert client.succeed("zfs get -H -o value keystatus rpool/secret-inc").strip() == "unavailable"
+        assert client.succeed("zfs get -H -o value mounted,setuid,devices,exec rpool/secret-inc").split() == [
+            "no",
+            "off",
+            "off",
+            "off",
+        ]
+        client.succeed("echo strata-test-passphrase | zfs load-key rpool/secret-g1", "zfs mount rpool/secret-inc")
+        secret_inc_opts = client.succeed("findmnt -no OPTIONS /rpool/secret-inc").strip().split(",")
+        assert {"nosuid", "nodev", "noexec"}.issubset(secret_inc_opts), secret_inc_opts
+        client.succeed(
+            "cmp /rpool/secret/f /rpool/secret-inc/f",
+            "cmp /rpool/secret/f2 /rpool/secret-inc/f2",
+            "cmp /rpool/secret/trunc /rpool/secret-inc/trunc",
+            "test ! -e /rpool/secret-inc/big",
+        )
+        assert (
+            client.succeed("getfattr --only-values --absolute-names -n user.strata_spill /rpool/secret-inc/f")
+            == "b" * 9000
+        )
+        client.succeed(
+            "zfs destroy -r rpool/secret-inc",
+            "zfs destroy -r rpool/secret-g1",
+            "rm -f /tmp/secret-inc.json",
+        )
 
     with subtest("strata-zvalidate rejects malformed and unauthorized raw streams with zero partial state"):
         hsnap = server.succeed("zfs list -H -t snapshot -o name -s createtxg tank/strata/client/ds/home").split()[-1]
