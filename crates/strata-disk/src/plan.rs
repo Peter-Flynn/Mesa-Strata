@@ -452,14 +452,31 @@ impl DiskRestoreEngine {
                             && cur.length_bytes == want.length_bytes
                             && cur.gpt_type_guid == want.gpt_type_guid
                             && cur.mbr_type == want.mbr_type
+                            && (layout.style != PartitionStyle::Mbr || cur.mbr_bootable == want.mbr_bootable)
                     });
                     ensure!(
                         matched,
                         "delta restore refused: target disk lacks matching partition {:?} at range {}..+{} \
-                         with expected partition type",
+                         with expected partition type{}",
                         want.part_name,
                         want.start_offset,
-                        want.length_bytes
+                        want.length_bytes,
+                        if layout.style == PartitionStyle::Mbr {
+                            " and MBR active/bootable flag (use full restore to rewrite the MBR partition table)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                if layout.style == PartitionStyle::Mbr {
+                    let expected_active =
+                        layout.partitions.iter().filter(|p| p.role.has_backup_data() && p.mbr_bootable).count();
+                    let existing_active = existing.partitions.iter().filter(|p| p.mbr_bootable).count();
+                    ensure!(
+                        existing_active == expected_active,
+                        "delta restore refused: target MBR disk has {existing_active} active/bootable partition(s), \
+                         expected {expected_active} from snapshot layout (use full restore to rewrite the MBR \
+                         partition table)"
                     );
                 }
 
@@ -2249,6 +2266,132 @@ mod tests {
         wrong_type.partitions[1].gpt_type_guid = Some(GPT_TYPE_WINRE);
         wrong_type.partitions[1].role = PartitionRole::WinRe;
         assert!(DiskRestoreEngine::restore(&mut backend, &mut transport, &wrong_type, &delta_opts, &cancel).is_err());
+    }
+
+    #[test]
+    fn mbr_delta_restore_verifies_bootable_flag() {
+        let mut p1 = vec![0u8; ONE_MIB as usize];
+        p1[..TEST_BS as usize].fill(0x11);
+        let mut p2 = vec![0u8; (2 * ONE_MIB) as usize];
+        p2[..TEST_BS as usize].fill(0xaa);
+
+        let layout = DiskLayout {
+            version: DISK_LAYOUT_VERSION,
+            style: PartitionStyle::Mbr,
+            disk_size_bytes: 8 * ONE_MIB,
+            logical_sector_size: 512,
+            physical_sector_size: 512,
+            disk_guid: None,
+            mbr_signature: Some(0x1234_5678),
+            mbr_boot_code_hex: None,
+            was_dynamic_system_disk: false,
+            partitions: vec![
+                PartitionRecord {
+                    part_name: "p1_data".into(),
+                    partition_number: 1,
+                    role: PartitionRole::Data,
+                    start_offset: ONE_MIB,
+                    length_bytes: ONE_MIB,
+                    filesystem: Some("NTFS".into()),
+                    gpt_type_guid: None,
+                    gpt_part_guid: None,
+                    gpt_attributes: 0,
+                    gpt_name: String::new(),
+                    mbr_type: Some(0x07),
+                    mbr_bootable: true,
+                    backup_volume_guid: None,
+                },
+                PartitionRecord {
+                    part_name: "p2_os".into(),
+                    partition_number: 2,
+                    role: PartitionRole::WindowsOs,
+                    start_offset: 2 * ONE_MIB,
+                    length_bytes: 2 * ONE_MIB,
+                    filesystem: Some("NTFS".into()),
+                    gpt_type_guid: None,
+                    gpt_part_guid: None,
+                    gpt_attributes: 0,
+                    gpt_name: String::new(),
+                    mbr_type: Some(0x07),
+                    mbr_bootable: false,
+                    backup_volume_guid: None,
+                },
+            ],
+        };
+        let mut parts = BTreeMap::new();
+        parts.insert("p1_data".into(), p1);
+        parts.insert("p2_os".into(), p2);
+        let mut transport = MemDiskTransport::new(parts);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut backend =
+            FileDiskBackend::new(tempfile::tempfile().unwrap(), 8 * ONE_MIB, 512, Arc::clone(&cancel)).unwrap();
+        let full_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Full,
+            verify: false,
+            keep_guids: true,
+            run_post_restore: false,
+        };
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &full_opts, &cancel).unwrap();
+
+        let delta_opts = DiskRestoreOptions {
+            mode: DiskRestoreMode::Delta,
+            verify: true,
+            keep_guids: false,
+            run_post_restore: false,
+        };
+
+        write_all_at(&backend.file, 2 * ONE_MIB, &vec![0x77u8; TEST_BS as usize]).unwrap();
+        let dstats = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
+        assert_eq!(dstats.total_restore.blocks_written, 1);
+
+        let mut cleared = layout.clone();
+        cleared.partitions[0].mbr_bootable = false;
+        backend.write_partition_tables(&cleared).unwrap();
+        let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel)
+            .expect_err("Delta must refuse when active flag is cleared");
+        assert!(format!("{err:#}").contains("active/bootable"), "{err:#}");
+
+        let mut moved = layout.clone();
+        moved.partitions[0].mbr_bootable = false;
+        moved.partitions[1].mbr_bootable = true;
+        backend.write_partition_tables(&moved).unwrap();
+        let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel)
+            .expect_err("Delta must refuse when active flag moved to another partition");
+        assert!(format!("{err:#}").contains("active/bootable"), "{err:#}");
+
+        let mut dup_matched = layout.clone();
+        dup_matched.partitions[1].mbr_bootable = true;
+        backend.write_partition_tables(&dup_matched).unwrap();
+        let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel)
+            .expect_err("Delta must refuse when active flag is duplicated on a matched partition");
+        assert!(format!("{err:#}").contains("active/bootable"), "{err:#}");
+
+        let mut extra_active = layout.clone();
+        extra_active.partitions.push(PartitionRecord {
+            part_name: "p3_data".into(),
+            partition_number: 3,
+            role: PartitionRole::Data,
+            start_offset: 4 * ONE_MIB,
+            length_bytes: ONE_MIB,
+            filesystem: Some("NTFS".into()),
+            gpt_type_guid: None,
+            gpt_part_guid: None,
+            gpt_attributes: 0,
+            gpt_name: String::new(),
+            mbr_type: Some(0x07),
+            mbr_bootable: true,
+            backup_volume_guid: None,
+        });
+        backend.write_partition_tables(&extra_active).unwrap();
+        let err = DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel)
+            .expect_err("Delta must refuse when an extra unmatched MBR partition carries active flag");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("active/bootable") && msg.contains("full restore"), "{msg}");
+
+        extra_active.partitions[2].mbr_bootable = false;
+        backend.write_partition_tables(&extra_active).unwrap();
+        DiskRestoreEngine::restore(&mut backend, &mut transport, &layout, &delta_opts, &cancel).unwrap();
     }
 
     #[test]
