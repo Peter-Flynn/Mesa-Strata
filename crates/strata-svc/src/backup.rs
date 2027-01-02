@@ -2346,7 +2346,8 @@ mod win_backup {
             (logical_size, PreparedVolumeSource::Vss(layout), change_map, exclusions)
         } else {
             let dev_path = check.volume_guid.trim_end_matches('\\');
-            let probe_handle = open_device(dev_path, 0, FILE_SHARE_ALL, 0)
+            // `IOCTL_DISK_GET_LENGTH_INFO` requires `FILE_READ_ACCESS`.
+            let probe_handle = open_device(dev_path, GENERIC_READ, FILE_SHARE_ALL, 0)
                 .with_context(|| format!("opening {dev_path} to query length"))?;
             let logical_size = query_disk_length(&probe_handle, None, dev_path)?;
             drop(probe_handle);
