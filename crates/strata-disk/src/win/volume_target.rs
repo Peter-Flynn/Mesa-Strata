@@ -5,6 +5,7 @@
 //! post-remount `FSCTL_EXTEND_VOLUME` filesystem extension using only `kernel32.dll` and
 //! `advapi32.dll` APIs (zero COM/WMI/GUI dependencies).
 
+use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, bail, ensure};
 use strata_blockio::restore::RestoreTarget;
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_UNRECOGNIZED_VOLUME, GENERIC_READ,
-    GENERIC_WRITE,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_UNRECOGNIZED_VOLUME,
+    GENERIC_READ, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE};
 use windows_sys::Win32::System::Ioctl::{
@@ -29,8 +30,8 @@ use crate::win::probe::{
     resolve_drive_volume_guid,
 };
 use crate::win::raw_io::{
-    AlignedRawIo, FILE_SHARE_ALL, OwnedHandle, RzatTrimGeometry, backend_io_err, device_io_control, ioctl_no_data,
-    lock_and_dismount_handle, open_device, query_disk_length, query_rzat_trim_geometry, win32_io_error,
+    AlignedRawIo, FILE_SHARE_ALL, OwnedHandle, RzatTrimGeometry, backend_io_err, device_io_control, flush_file_buffers,
+    ioctl_no_data, lock_and_dismount_handle, open_device, query_disk_length, query_rzat_trim_geometry, win32_io_error,
     zero_range_or_rzat_trim,
 };
 
@@ -228,6 +229,7 @@ pub struct WinVolumeRestoreTarget {
     delta: bool,
     restored_size: Option<u64>,
     rzat_trim: Option<RzatTrimGeometry>,
+    backing_disks: Vec<u32>,
 }
 
 impl WinVolumeRestoreTarget {
@@ -245,6 +247,9 @@ impl WinVolumeRestoreTarget {
         let volume_size = query_disk_length(&handle, None, &device_path)?;
         let (logical_sector, _) = query_sector_sizes(&handle);
         let rzat_trim = query_volume_rzat_trim(&handle, &device_path, logical_sector);
+        let backing_disks = query_volume_extents_by_handle(&handle, &device_path)
+            .map(|extents| extents.into_iter().map(|e| e.disk_number).collect::<BTreeSet<_>>().into_iter().collect())
+            .unwrap_or_default();
         let io = AlignedRawIo::new(handle, device_path.clone(), volume_size, logical_sector, Arc::clone(&cancel))?;
 
         Ok(Self {
@@ -259,6 +264,7 @@ impl WinVolumeRestoreTarget {
             delta: true,
             restored_size: None,
             rzat_trim,
+            backing_disks,
         })
     }
 
@@ -271,6 +277,37 @@ impl WinVolumeRestoreTarget {
 
     fn io_mut(&mut self) -> anyhow::Result<&mut AlignedRawIo> {
         self.io.as_mut().with_context(|| format!("volume restore target {} already finalized", self.device_path))
+    }
+
+    fn flush_volume(&self) -> anyhow::Result<()> {
+        let Some(io) = &self.io else {
+            return Ok(());
+        };
+        match io.flush() {
+            Ok(()) => Ok(()),
+            // `fastfat.sys` rejects `IRP_MJ_FLUSH_BUFFERS` with `ERROR_NOT_READY` on a dismounted
+            // FAT volume handle after `FSCTL_DISMOUNT_VOLUME`; flush each backing `PhysicalDriveN`
+            // directly so `SYNCHRONIZE_CACHE` still reaches disk.
+            Err(err)
+                if !self.backing_disks.is_empty()
+                    && err
+                        .chain()
+                        .find_map(|c| c.downcast_ref::<std::io::Error>())
+                        .and_then(std::io::Error::raw_os_error)
+                        == Some(ERROR_NOT_READY as i32) =>
+            {
+                for &disk_number in &self.backing_disks {
+                    let disk_path = format!(r"\\.\PhysicalDrive{disk_number}");
+                    let disk_handle = open_device(&disk_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_ALL, 0)
+                        .with_context(|| {
+                            format!("opening {disk_path} to flush dismounted volume {}", self.device_path)
+                        })?;
+                    flush_file_buffers(&disk_handle, &disk_path)?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn unlock(&mut self) {
@@ -331,19 +368,22 @@ impl WinVolumeRestoreTarget {
     fn finish_inner(&mut self, size_bytes: u64) -> anyhow::Result<()> {
         self.check_cancel()?;
         self.restored_size = Some(size_bytes);
-        self.io_mut()?.flush()
+        if self.io.is_none() {
+            bail!("volume restore target {} already finalized", self.device_path);
+        }
+        self.flush_volume()
     }
 
     fn finish_verified_inner(&mut self) -> anyhow::Result<()> {
         self.check_cancel()?;
-        let Some(io) = &self.io else {
+        if self.io.is_none() {
             return Ok(());
-        };
+        }
 
         // Flush and reset CBT baseline while the volume is still locked and dismounted so
         // `strata-drv` is already tracking before unlock, remount, and `FSCTL_EXTEND_VOLUME`
         // write `$Boot`, `$Bitmap`, and the new backup boot sector.
-        if let Err(e) = io.flush() {
+        if let Err(e) = self.flush_volume() {
             // Drop any suppression guard without resetting so `EvtFileCleanup` marks `RESYNC_REQUIRED`.
             drop(self.suppression.take());
             return Err(e);
@@ -411,10 +451,8 @@ impl RestoreTarget for WinVolumeRestoreTarget {
 
 impl Drop for WinVolumeRestoreTarget {
     fn drop(&mut self) {
-        if self.locked
-            && let Some(io) = &self.io
-        {
-            let _ = io.flush();
+        if self.locked {
+            let _ = self.flush_volume();
         }
         // Release any unfinished suppression guard strictly before `FSCTL_UNLOCK_VOLUME` so
         // `EvtFileCleanup` marks `RESYNC_REQUIRED` before Windows remounts the volume.
