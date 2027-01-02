@@ -368,8 +368,6 @@ pub fn spawn_net_child(low_priority: bool) -> anyhow::Result<NetChildHandle> {
     // SAFETY: `LogonUserW` succeeded and returned a newly owned token handle.
     let h_ls = unsafe { OwnedHandle::from_raw(raw_ls) }.context("LogonUserW returned null handle")?;
 
-    // Impersonation ends as soon as `ensure_appcontainer_sid` returns so `CreateProcessAsUserW`
-    // executes under `LocalSystem` with `SE_ASSIGNPRIMARYTOKEN_NAME`.
     let app_sid = ensure_appcontainer_sid(&h_ls)?;
 
     let mut sid_inet = WellKnownSid::new(WinCapabilityInternetClientSid, "WinCapabilityInternetClientSid")?;
@@ -439,27 +437,34 @@ pub fn spawn_net_child(low_priority: bool) -> anyhow::Result<NetChildHandle> {
             creation_flags |= BELOW_NORMAL_PRIORITY_CLASS;
         }
 
-        // SAFETY: `h_ls` is a valid primary token, `exe_w`/`cmdline_w`/`cwd_w` are NUL-terminated UTF-16
-        // (`cmdline_w` mutable as required by Win32), `env_block` is a valid Unicode environment,
-        // and `si` carries a valid `STARTUPINFOEXW` header with `EXTENDED_STARTUPINFO_PRESENT`.
-        let ok = unsafe {
-            CreateProcessAsUserW(
-                h_ls.as_raw(),
-                exe_w.as_ptr(),
-                cmdline_w.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                creation_flags,
-                env_block.as_ptr(),
-                cwd_w.as_ptr(),
-                &si.StartupInfo,
-                &mut pi,
-            )
+        // `CreateProcessInternalW`/`BasepCreateLowBox` looks up the AppContainer profile mapping
+        // under the calling thread's `HKEY_CURRENT_USER`, not `hToken`; impersonating
+        // `LocalService` (`S-1-5-19`) across `CreateProcessAsUserW` resolves `HKU\S-1-5-19`'s
+        // profile while `SeAssignPrimaryTokenPrivilege` is satisfied by the `LocalSystem` process.
+        // Capture `last_os_error()` before `ImpersonationGuard::drop` calls `RevertToSelf`.
+        let create_res = {
+            let _impersonate = ImpersonationGuard::enter(&h_ls)?;
+            // SAFETY: `h_ls` is a valid primary token, `exe_w`/`cmdline_w`/`cwd_w` are NUL-terminated UTF-16
+            // (`cmdline_w` mutable as required by Win32), `env_block` is a valid Unicode environment,
+            // and `si` carries a valid `STARTUPINFOEXW` header with `EXTENDED_STARTUPINFO_PRESENT`.
+            let ok = unsafe {
+                CreateProcessAsUserW(
+                    h_ls.as_raw(),
+                    exe_w.as_ptr(),
+                    cmdline_w.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    creation_flags,
+                    env_block.as_ptr(),
+                    cwd_w.as_ptr(),
+                    &si.StartupInfo,
+                    &mut pi,
+                )
+            };
+            if ok == 0 { Err(last_os_error()) } else { Ok(()) }
         };
-        if ok == 0 {
-            return Err(last_os_error()).context("CreateProcessAsUserW(LocalService AppContainer)");
-        }
+        create_res.context("CreateProcessAsUserW(LocalService AppContainer)")?;
         // SAFETY: `CreateProcessAsUserW` succeeded and returned newly owned process and thread handles.
         let proc_h = unsafe { OwnedHandle::from_raw(pi.hProcess) }.context("CreateProcessAsUserW null hProcess")?;
         // SAFETY: Same as above for primary thread handle.
