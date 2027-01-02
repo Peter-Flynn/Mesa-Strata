@@ -154,6 +154,7 @@ typedef struct _STRATA_VOLUME_CTX {
     BOOLEAN PersistedOnBoot;
     BOOLEAN TeardownDrained;
     BOOLEAN InVolumeList;
+    BOOLEAN IsCbtStore;
 } STRATA_VOLUME_CTX, *PSTRATA_VOLUME_CTX;
 C_ASSERT(FIELD_OFFSET(STRATA_VOLUME_CTX, HotControlPad) <= SYSTEM_CACHE_ALIGNMENT_SIZE);
 C_ASSERT(FIELD_OFFSET(STRATA_VOLUME_CTX, StateLock) -
@@ -284,6 +285,8 @@ _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreUnload(VOID);
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreFillInfo(_Inout_ STRATA_DRIVER_INFO_OUT *Out);
 
 _IRQL_requires_(PASSIVE_LEVEL) VOID StrataStoreTryMergeVolume(_Inout_ PSTRATA_VOLUME_CTX Vol);
+
+_IRQL_requires_max_(DISPATCH_LEVEL) VOID StrataStoreScheduleProbe(VOID);
 
 _Must_inspect_result_ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS StrataStoreOnCheckin(VOID);

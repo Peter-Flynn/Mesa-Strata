@@ -400,6 +400,7 @@ _Use_decl_annotations_ VOID StrataReconcileVolumeSize(PSTRATA_VOLUME_CTX Vol)
     /* Release rundown before StateLock; SelfManagedIoCleanup waits on rundown under StateLock. */
     ExReleaseRundownProtectionCacheAware(rundown);
     if (isCbtStore) {
+        Vol->IsCbtStore = TRUE;
         WriteRelease(&Vol->TrackingEligible, -1);
         StrataUnlockReconcile(Vol);
         return;
@@ -675,6 +676,7 @@ _Use_decl_annotations_ NTSTATUS StrataEvtSelfManagedIoInit(WDFDEVICE Device)
     BOOLEAN hasGpt = StrataQueryPartitionInfoEx(Device, gptGuid, &isCbtStore);
     if (isCbtStore) {
         /* Never track the Model 1B persistence partition itself. */
+        vol->IsCbtStore = TRUE;
         WriteRelease(&vol->TrackingEligible, -1);
         return STATUS_SUCCESS;
     }
@@ -1036,6 +1038,19 @@ StrataTryVetoBypassIo(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION IrpSp, _Out_ NTS
 #endif
 
 static IO_COMPLETION_ROUTINE StrataVolumeChangeCompletion;
+static IO_COMPLETION_ROUTINE StrataSyncVolumeChangeCompletion;
+
+_Use_decl_annotations_ static NTSTATUS StrataSyncVolumeChangeCompletion(PDEVICE_OBJECT DeviceObject,
+                                                                        PIRP Irp, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+
+    if (Context != NULL) {
+        (VOID) KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
 
 _Use_decl_annotations_ static NTSTATUS StrataVolumeChangeCompletion(PDEVICE_OBJECT DeviceObject,
                                                                     PIRP Irp, PVOID Context)
@@ -1049,11 +1064,16 @@ _Use_decl_annotations_ static NTSTATUS StrataVolumeChangeCompletion(PDEVICE_OBJE
     if (Context != NULL) {
         WDFDEVICE device = (WDFDEVICE)Context;
         PSTRATA_VOLUME_CTX vol = StrataGetVolumeCtx(device);
-        PEX_RUNDOWN_REF_CACHE_AWARE rundown = vol->TeardownRundown;
-        if (NT_SUCCESS(Irp->IoStatus.Status) && rundown != NULL &&
-            ExAcquireRundownProtectionCacheAware(rundown)) {
-            StrataEnqueueResize(vol);
-            ExReleaseRundownProtectionCacheAware(rundown);
+        if (NT_SUCCESS(Irp->IoStatus.Status)) {
+            if (vol->IsCbtStore) {
+                StrataStoreScheduleProbe();
+            } else {
+                PEX_RUNDOWN_REF_CACHE_AWARE rundown = vol->TeardownRundown;
+                if (rundown != NULL && ExAcquireRundownProtectionCacheAware(rundown)) {
+                    StrataEnqueueResize(vol);
+                    ExReleaseRundownProtectionCacheAware(rundown);
+                }
+            }
         }
         WdfObjectDereference(device);
     }
@@ -1105,7 +1125,44 @@ _Use_decl_annotations_ NTSTATUS StrataPreprocessDeviceControl(WDFDEVICE Device, 
     case IOCTL_DISK_UPDATE_DRIVE_SIZE:
     case IOCTL_VOLUME_ONLINE:
     case IOCTL_VOLUME_POST_ONLINE:
-        if (!g_Global.PassthroughMode && ReadAcquire(&vol->TrackingEligible) > 0) {
+        if (!g_Global.PassthroughMode &&
+            (ReadAcquire(&vol->TrackingEligible) > 0 ||
+             (vol->IsCbtStore &&
+              (ioctl == IOCTL_VOLUME_ONLINE || ioctl == IOCTL_VOLUME_POST_ONLINE)))) {
+            /*
+             * Activate ActiveState and merge any boot-time Model 1B bitmap synchronously BEFORE
+             * IOCTL_VOLUME_ONLINE returns to MountMgr/filesystems, preventing mount-time writes
+             * from racing ahead of an async resize work item and raising UntrackedWriteObserved.
+             */
+            if (!vol->IsCbtStore &&
+                (ioctl == IOCTL_VOLUME_ONLINE || ioctl == IOCTL_VOLUME_POST_ONLINE) &&
+                ReadPointerAcquire(&vol->ActiveState) == NULL &&
+                KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                WDFIOTARGET target = WdfDeviceGetIoTarget(Device);
+                PDEVICE_OBJECT lower =
+                    (target != NULL) ? WdfIoTargetWdmGetTargetDeviceObject(target) : NULL;
+                if (lower != NULL) {
+                    KEVENT doneEvent;
+                    KeInitializeEvent(&doneEvent, NotificationEvent, FALSE);
+                    IoCopyCurrentIrpStackLocationToNext(Irp);
+                    NTSTATUS syncCompStatus = IoSetCompletionRoutineEx(
+                        WdfDeviceWdmGetDeviceObject(Device), Irp, StrataSyncVolumeChangeCompletion,
+                        &doneEvent, TRUE, TRUE, TRUE);
+                    if (NT_SUCCESS(syncCompStatus)) {
+                        NTSTATUS lowerStatus = IoCallDriver(lower, Irp);
+                        if (lowerStatus == STATUS_PENDING) {
+                            (VOID) KeWaitForSingleObject(&doneEvent, Executive, KernelMode, FALSE,
+                                                         NULL);
+                        }
+                        NTSTATUS finalStatus = Irp->IoStatus.Status;
+                        if (NT_SUCCESS(finalStatus)) {
+                            StrataReconcileVolumeSize(vol);
+                        }
+                        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                        return finalStatus;
+                    }
+                }
+            }
             WdfObjectReference(Device);
             IoCopyCurrentIrpStackLocationToNext(Irp);
             NTSTATUS compStatus =
@@ -1115,10 +1172,14 @@ _Use_decl_annotations_ NTSTATUS StrataPreprocessDeviceControl(WDFDEVICE Device, 
                 return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
             }
             WdfObjectDereference(Device);
-            PEX_RUNDOWN_REF_CACHE_AWARE rundown = vol->TeardownRundown;
-            if (rundown != NULL && ExAcquireRundownProtectionCacheAware(rundown)) {
-                StrataEnqueueResize(vol);
-                ExReleaseRundownProtectionCacheAware(rundown);
+            if (vol->IsCbtStore) {
+                StrataStoreScheduleProbe();
+            } else {
+                PEX_RUNDOWN_REF_CACHE_AWARE rundown = vol->TeardownRundown;
+                if (rundown != NULL && ExAcquireRundownProtectionCacheAware(rundown)) {
+                    StrataEnqueueResize(vol);
+                    ExReleaseRundownProtectionCacheAware(rundown);
+                }
             }
         }
         break;
